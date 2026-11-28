@@ -119,6 +119,12 @@ def governs(collection: str, *, base_dir=DEFAULT_DATA_DIR,
         "formulas": {f["name"]: f["formula"] for f in fields if f.get("formula")},
         "rollups": {f["name"]: f["rollup"] for f in fields if f.get("rollup")},
         "transitions": {},
+        # The two rules object_records enforces inside the write lock, for
+        # every writer (docs/validation-and-logic.md). Listed with the
+        # declarations rather than under "gates": that list is the hook's,
+        # and each of its entries names an object the diagram can draw.
+        "unique": list(schema.get("unique") or []),
+        "locked_when": list(schema.get("locked_when") or []),
     }
     for field in fields:
         if not field.get("transitions"):
@@ -137,7 +143,8 @@ def governs(collection: str, *, base_dir=DEFAULT_DATA_DIR,
 
     hook_id = (schema.get("hooks") or {}).get("before_write")
     gates = [{"kind": "before_write_hook", "object_id": hook_id,
-              "note": "fails closed; runs before validation on every create/update"}] if hook_id else []
+              "note": ("fails closed; runs before validation on every create/update, "
+                       "and on every delete")}] if hook_id else []
 
     reactions, feeds = [], []
     for handler in _handler_index(roots):

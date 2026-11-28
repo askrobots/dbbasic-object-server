@@ -8,6 +8,7 @@ server enforces -- install a handler or add a transition and the next
 render shows it, with no drawing to forget to update.
 """
 
+import json
 import pathlib
 
 from conftest import stage_collection
@@ -100,6 +101,33 @@ def test_unknown_collection_is_a_plain_empty_report(tmp_path, monkeypatch):
     info = object_governance.governs("nothing_here", base_dir=data_dir, roots=ROOTS)
     assert info["collection"] == "nothing_here"
     assert info["gates"] == [] and info["views"] == []
+    assert info["declarations"]["unique"] == []
+    assert info["declarations"]["locked_when"] == []
+
+
+def test_governs_reports_the_rules_enforced_inside_the_write_lock(tmp_path, monkeypatch):
+    """`unique` and `locked_when` refuse writes for every writer. A
+    placement table that left them out would say nothing stops a duplicate
+    or an edit to settled data on a collection where something does."""
+    data_dir = tmp_path / "data"
+    (data_dir / "schemas").mkdir(parents=True)
+    (data_dir / "schemas" / "entries.json").write_text(json.dumps({
+        "name": "entries",
+        "fields": [{"name": "id"}, {"name": "status"}, {"name": "ref"}, {"name": "owner_id"}],
+        "unique": [{"fields": ["ref"], "scope": ["owner_id"]}],
+        "locked_when": [{"when": {"status": "approved"}, "except": ["status"]}],
+        "hooks": {"before_write": "hook_entries"},
+    }))
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+
+    info = object_governance.governs("entries", base_dir=data_dir, roots=ROOTS)
+
+    assert info["declarations"]["unique"] == [
+        {"fields": ["ref"], "scope": ["owner_id"], "ignore_case": False}]
+    assert info["declarations"]["locked_when"] == [
+        {"when": {"status": ["approved"]}, "except": ["status"], "allow_delete": False}]
+    # ...and the hook's note no longer says it only sees creates and updates.
+    assert "delete" in info["gates"][0]["note"]
 
 
 # --- the /flow page -----------------------------------------------------------
