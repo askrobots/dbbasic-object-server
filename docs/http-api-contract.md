@@ -2299,6 +2299,25 @@ raises, or answers outside its contract is a `500` with
 }
 ```
 
+A collection whose schema declares `unique` constraints refuses a `POST` or
+`PUT` that would give a second record a key another record holds. The check
+runs inside the write lock, so of two overlapping requests exactly one
+succeeds. The refusal is a `409`:
+
+```json
+{
+  "status": "error",
+  "error": "Another usage_events record already has this event_id for the same owner_id; event_id is unique in usage_events.",
+  "code": "unique_violation",
+  "fields": ["event_id"],
+  "scope": ["owner_id"]
+}
+```
+
+`fields` and `scope` are the constraint's, so a client can say which input to
+change. The record that holds the key is not identified. A client retrying a
+create it is not sure landed can treat this `409` as "it landed".
+
 If `data/schemas/{collection}.json` exists, `POST` and `PUT` mutations validate
 known fields before the TSV write. Required fields, create defaults, basic
 scalar types, enum values, length/numeric/pattern rules, and computed/read-only

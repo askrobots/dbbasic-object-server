@@ -24,6 +24,7 @@ What is enforced today:
 | Referential integrity | `relation: {collection}` | ✅ (id must exist in the target) |
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |
+| Uniqueness | root-level `unique: [{fields, scope}]` | ✅ (inside the write lock, for every writer — see below) |
 | Storable in TSV | (substrate) | ✅ (size, no NUL/control chars) |
 
 Referential integrity and enforced state transitions are the notable ones —
@@ -36,7 +37,6 @@ if the schema says so.
 
 - **Numeric range** — we bound string length, not numeric value (a price can go
   negative). A `min`/`max` value rule is the fix.
-- **Uniqueness** — no unique constraint (e.g. unique email).
 - **Declarative cross-field rules** — no formula language yet for
   "end_date > start_date" (`visible_when` handles conditional *visibility*,
   not validation). The general mechanism exists, though: a **pre-write hook**
@@ -47,6 +47,107 @@ if the schema says so.
   errors currently surface after a server round-trip, and messages are
   technical ("longer than max_length"). Friendlier, inline feedback is a
   UX polish item, not a safety gap.
+
+## Uniqueness — declared in the schema, enforced inside the write lock
+
+```json
+{
+  "name": "usage_events",
+  "unique": [
+    {"fields": ["event_id"], "scope": ["owner_id"]},
+    {"fields": ["code"], "ignore_case": true, "message": "That code is already in use."}
+  ],
+  "fields": [ ... ]
+}
+```
+
+Each entry says: no two records may hold the same `fields` values — within
+the same `scope` values, when a scope is given.
+
+| key | meaning |
+|---|---|
+| `fields` | Required. The key: one or more field names. With several, records collide only when **all** match. |
+| `scope` | Optional. Field names the key is unique *within* ("per owner", "per bank account"). |
+| `ignore_case` | Optional, default `false`. Compare the `fields` values without regard to case. |
+| `message` | Optional. The error text for a violation, in place of the generated sentence. |
+
+How two records are compared:
+
+- **Values are compared trimmed.** `"evt-1"` and `"evt-1 "` are one key.
+- **A blank `fields` value means the record has no key and is exempt.** Most
+  wallets have no gift-card code and a bank line from a CSV has no bank
+  transaction id; uniqueness is a property of the keys that exist. Make the
+  field `required` if every record must have one.
+- **A blank `scope` value is an ordinary value.** Two ownerless records with
+  the same key *do* collide. (Admin-token writes are not owner-stamped; if a
+  blank scope were exempt, they could duplicate freely.)
+- `ignore_case` folds the `fields` values, not the scope.
+
+**Why this is a schema key and not a hook.** A duplicate check in a pre-write
+hook reads the collection, finds nothing and allows the write — but hooks run
+*before* the write lock, so two overlapping requests both find nothing and
+both land. A handler or scheduled job that asks "have I done this already?"
+before writing has the same gap, and never reaches a hook at all. This is how
+one usage event was billed twice, one wallet top-up credited twice and one
+setting configured twice. `unique` is checked by `object_records` under the
+same lock that performs the append, so the second writer sees the first one's
+row. It applies to **every writer**: HTTP, MCP, handlers, the daemon, imports,
+seeds. There is no bypass flag.
+
+**What a violation looks like.** Nothing is written and no change-log entry
+is made.
+
+- From `object_records.create_collection_record` / `update_collection_record`:
+  `object_records.UniqueConstraintError` (a `ValueError`), with `.collection`,
+  `.fields`, `.scope` and `.existing_id` — the record that holds the key. A
+  storage-level writer that must be idempotent catches it and treats it as
+  "already done":
+
+  ```python
+  try:
+      object_records.create_collection_record("wallet_entries", entry, base_dir=base, actor=ACTOR)
+  except object_records.UniqueConstraintError:
+      return {"status": "already_posted"}   # the marker was used; post nothing
+  ```
+
+- Over HTTP: **409** with `"code": "unique_violation"` and the constraint's
+  `fields` and `scope`. The id of the record that holds the key is *not*
+  returned — the caller may not be allowed to read it.
+
+**Updates.** An update is checked only for a key it *changes*. A record may
+keep its own key and change anything else.
+
+**Data that was already there.** Declaring a constraint over a collection
+that already holds duplicates does not remove them and does not fail. The
+existing records stay and stay editable; no *further* holder of that key is
+admitted, and deleting one duplicate does not free a key another still holds.
+`object_records.find_unique_violations(collection, base_dir=...)` lists them
+(`[{"fields", "scope", "values", "ids"}]`) — run it before declaring a
+constraint, and merge or delete what it reports.
+
+**What is refused at schema load** (a `ValueError`, so an unenforceable
+constraint never loads as "no constraint"): an entry that is not an object (a
+bare list of names is ambiguous — one compound key, or several?), unknown
+keys, `id`, a `computed` field, a `store: extra` field, a field named twice.
+A field does not have to be declared in `fields` to be constrained.
+
+**Cost.** Collections without `unique` pay one cached schema lookup per
+write. A constrained collection keeps an in-memory index of who holds each
+key; it is built once (one pass over the cached rows) and then updated by
+each write, so a write costs a dictionary lookup, not a scan. Measured at
+100,000 rows in append mode, three runs of 200 creates: 1.2–1.4 ms per create
+without a constraint, 1.25–1.5 ms with one; the one write that builds the
+index took about 170 ms longer, most of it reading the file because the
+collection was cold. The index is rebuilt after anything else changes the file —
+another process's write, a compaction, a restore — so several processes
+taking turns writing one collection each pay a rebuild per turn. A collection
+too large for the records cache still holds its keys in memory.
+
+**What it does not do.** It compares stored values for equality. It cannot
+express "one *received* payment per order" (a conditional key) or "amounts
+must not exceed a ceiling" (a sum); a sum-shaped rule checked in a hook is
+still open to two overlapping writes. `unique` is not exposed by
+`/api/schema`.
 
 ## Pre-write hooks — code inside the write path
 
@@ -91,7 +192,9 @@ deleted), like any other answer outside the contract.
 `existing` is read before the write lock is taken, so everything a hook checks
 is advisory against a concurrent writer: two requests can both pass the same
 hook and both write. A hook is the right place for a rule about one request;
-it cannot make a rule hold under a race.
+it cannot make a rule hold under a race. "This value appears once" is declared
+as `unique` (above) and enforced inside the lock; "this record has not changed
+since I read it" is `If-Match` / `expected_rev`.
 
 The contract is deliberately strict:
 

@@ -375,6 +375,10 @@ def _normalize_schema(
                 f"Schema storage must be one of {sorted(VALID_STORAGE_MODES)}: {schema}"
             )
         normalized["storage"] = storage
+    if "unique" in payload:
+        unique = _normalize_unique(payload["unique"], schema=schema, fields=fields)
+        if unique:
+            normalized["unique"] = unique
     metadata_keys = (
         "description",
         "permissions",
@@ -419,6 +423,108 @@ def _normalize_schema(
     for key in metadata_keys:
         if key in payload:
             normalized[key] = _json_compatible(payload[key], field_name=f"{schema}.{key}")
+    return normalized
+
+
+_UNIQUE_KEYS = frozenset({"fields", "scope", "ignore_case", "message"})
+
+
+def _normalize_unique(
+    value: Any,
+    *,
+    schema: str,
+    fields: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Validate a root-level ``unique`` declaration; return its canonical form.
+
+        "unique": [
+          {"fields": ["event_id"], "scope": ["owner_id"]},
+          {"fields": ["code"], "ignore_case": true, "message": "..."}
+        ]
+
+    Each entry says: no two records may hold the same ``fields`` values
+    (within the same ``scope`` values, when a scope is given). It is
+    enforced by object_records inside the write lock -- see
+    object_records._check_unique_constraints for what counts as "the same"
+    and why a hook could not do this.
+
+    Unlike the keys below, this one is INTERPRETED, and it is a gate, so
+    it is validated strictly and anything unenforceable is an error rather
+    than a constraint that quietly is not there:
+
+    - An entry must be an object. A bare name or list of names is refused
+      because it has two readings (`["owner_id", "event_id"]`: one
+      compound key, or two keys?) and the wrong one makes owner_id unique
+      -- every owner limited to one row.
+    - Unknown keys are refused: `ignore_cas` must not load as
+      case-sensitive.
+    - `id` is refused (already unique). A computed field is refused (the
+      server writes it, and a rollup recompute is not a moment to refuse a
+      write). A `store: extra` field is refused (its value lives inside
+      the JSON `extra` column, which the index does not read).
+
+    A named field does NOT have to be declared in ``fields``: records
+    accept undeclared columns, and a constraint over one is enforceable.
+    The canonical form always carries `scope` and `ignore_case`, so a
+    stored (already normalized) schema normalizes to itself.
+    """
+    where = f"Schema unique constraint in {schema}"
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of objects")
+
+    by_name = {field["name"]: field for field in fields}
+    normalized: list[dict[str, Any]] = []
+    for entry in value:
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f'{where} must be an object like {{"fields": ["a"], "scope": ["b"]}}, '
+                f"got {entry!r}"
+            )
+        unknown = sorted(str(key) for key in entry if key not in _UNIQUE_KEYS)
+        if unknown:
+            raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+
+        names: dict[str, list[str]] = {}
+        for key in ("fields", "scope"):
+            listed = entry.get(key, [])
+            if not isinstance(listed, list) or not all(
+                isinstance(name, str) and _FIELD_NAME_RE.fullmatch(name) for name in listed
+            ):
+                raise ValueError(f"{where}: '{key}' must be a list of field names")
+            names[key] = list(listed)
+        if not names["fields"]:
+            raise ValueError(f"{where}: 'fields' must name at least one field")
+
+        every = names["fields"] + names["scope"]
+        if len(set(every)) != len(every):
+            raise ValueError(f"{where} names a field more than once: {', '.join(every)}")
+        for name in every:
+            if name == "id":
+                raise ValueError(f"{where}: 'id' is already unique")
+            declared = by_name.get(name)
+            if declared is None:
+                continue
+            if str(declared.get("type") or "").lower() == "computed" or declared.get("computed"):
+                raise ValueError(f"{where}: '{name}' is computed and cannot be constrained")
+            if declared.get("store") == "extra":
+                raise ValueError(
+                    f"{where}: '{name}' is stored in extra and cannot be constrained"
+                )
+
+        ignore_case = entry.get("ignore_case", False)
+        if not isinstance(ignore_case, bool):
+            raise ValueError(f"{where}: 'ignore_case' must be true or false")
+        constraint: dict[str, Any] = {
+            "fields": names["fields"],
+            "scope": names["scope"],
+            "ignore_case": ignore_case,
+        }
+        if entry.get("message") is not None:
+            message = entry["message"]
+            if not isinstance(message, str) or not message.strip():
+                raise ValueError(f"{where}: 'message' must be a non-empty string")
+            constraint["message"] = message.strip()
+        normalized.append(constraint)
     return normalized
 
 

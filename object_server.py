@@ -7337,6 +7337,9 @@ async def _create_user_file(
             status=404,
         )
         return None
+    except object_records.UniqueConstraintError as exc:
+        await _send_unique_violation(send, exc)
+        return None
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return None
@@ -9359,6 +9362,8 @@ async def _apply_before_write_hook(
 
     `existing` (and so `record` on update and delete) is read BEFORE the
     write lock, so a hook's check is advisory against a concurrent writer.
+    "This value appears once" is a schema `unique` constraint, which
+    object_records enforces inside the lock.
 
     Ordering and safety:
     - Runs AFTER permission/field checks -- a denied subject never reaches the
@@ -9447,6 +9452,27 @@ async def _apply_before_write_hook(
         else:
             final.pop(name, None)
     return final
+
+
+async def _send_unique_violation(send, exc: object_records.UniqueConstraintError) -> None:
+    """409 for a write refused by a schema `unique` constraint.
+
+    Names the constraint (its fields and scope) so a client can say which
+    input to change. Deliberately not the id of the record that holds the
+    key (exc.existing_id): the caller may not be allowed to read it, and
+    "that key is taken" is already everything uniqueness has to disclose.
+    """
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": str(exc),
+            "code": "unique_violation",
+            "fields": exc.fields,
+            "scope": exc.scope,
+        },
+        status=409,
+    )
 
 
 async def _delete_allowed_by_hook(
@@ -9566,6 +9592,9 @@ async def _handle_collection_record_create(
         return
     except object_records.DuplicateRecordIdError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=409)
+        return
+    except object_records.UniqueConstraintError as exc:
+        await _send_unique_violation(send, exc)
         return
     except (object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError) as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
@@ -9902,6 +9931,9 @@ async def _gated_record_update(
             {"status": "error", "error": str(exc), "code": "conflict"},
             status=409,
         )
+        return None
+    except object_records.UniqueConstraintError as exc:
+        await _send_unique_violation(send, exc)
         return None
     except object_records.TransitionNotAllowedError as exc:
         await _send_json(

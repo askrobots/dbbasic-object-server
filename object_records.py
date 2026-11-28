@@ -338,6 +338,48 @@ _OIDX_CACHE: "OrderedDict[str, tuple[int, int, dict[str, int]]]" = OrderedDict()
 # of a plain append. Never acted on from a read path: setting membership
 # here is the only thing a read ever does, and it is not a disk write.
 _PENDING_COMPACTION: set[str] = set()
+
+# UNIQUE INDEX: who holds each key of each schema `unique` constraint (see
+# _check_unique_constraints, the only reader). Keyed by resolved records.tsv
+# path; the value is
+#   (stat_signature, constraints_fingerprint, [ {key: holder} per constraint ])
+# where a holder is the record id, or a tuple of ids when the collection
+# already held duplicates before the constraint was declared.
+#
+# Why not _RecordsCacheEntry.field_index, which is the same idea. That index
+# is positional and is deliberately never carried from one cache entry to
+# the next, so the first lookup after every write rebuilds it from every
+# row. Fine for a list request; for a check that runs ON every write it is
+# an O(n) scan per write, which turns an O(1) append into O(n) and a bulk
+# load into O(n^2). This one is keyed by id, so a write moves one key and
+# nothing shifts: it is built once and then kept current by the writes
+# themselves.
+#
+# Why it can be trusted. It is only read and only changed while holding the
+# collection's _records_file_lock, and it is only believed when its
+# stat_signature is the file's signature at that moment -- the same test
+# _RECORDS_CACHE uses. After this process's own write it is updated with
+# that one change and re-stamped with the new signature. Anything else that
+# touches the file (another process, compaction, prune, a restore) leaves a
+# signature this stamp does not match, and the next write rebuilds from the
+# records. There is no invalidation code: a stale index is one whose stamp
+# is wrong.
+#
+# Cost. One dict entry per row that has a key, per constraint; only for
+# collections whose schema declares `unique`; at most
+# DBBASIC_RECORDS_CACHE_MAX_ENTRIES collections, least recently written
+# first out. Unlike _RECORDS_CACHE there is no row ceiling: a collection too
+# large to cache is exactly where a rebuild per write would hurt most (it is
+# a full fold of the file), so its keys are held here even though its
+# records are not. A build is O(rows); with several processes writing one
+# collection in turn, each rebuilds after the other's write.
+_UNIQUE_INDEX: "OrderedDict[str, tuple[tuple[int, int, int], str, list[dict[Any, Any]]]]" = OrderedDict()
+
+# Guards the OrderedDict itself (insert, reorder, evict) across threads
+# writing DIFFERENT collections. The maps inside an entry are protected by
+# that collection's file lock instead. Never held across IO.
+_UNIQUE_INDEX_LOCK = threading.Lock()
+
 _INTEGER_TYPES = {"int", "integer"}
 _FLOAT_TYPES = {"float", "number", "currency"}
 _BOOLEAN_TYPES = {"bool", "boolean"}
@@ -380,6 +422,38 @@ class VersionConflictError(Exception):
     that map to 400 never swallow it -- the server maps it to a distinct
     409, mirroring how TransitionNotAllowedError maps to 403.
     """
+
+
+class UniqueConstraintError(ValueError):
+    """Raised when a create or update would give a second record a key that
+    a schema ``unique`` constraint says only one record may hold.
+
+    Raised from inside the write lock, before anything is written. A
+    ValueError, like DuplicateRecordIdError (the same kind of refusal, about
+    a declared key instead of the id), so a writer that treats any refused
+    write alike keeps working; the server catches it first and answers 409.
+
+    A storage-level writer that must be idempotent (a handler replaying an
+    event, a scheduled top-up) catches this and treats it as "already
+    done" -- ``existing_id`` is the record that holds the key. That id is
+    for trusted callers: the HTTP response does not carry it, because the
+    caller may not be allowed to read that record.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        collection: str,
+        fields: list[str],
+        scope: list[str],
+        existing_id: str,
+    ) -> None:
+        super().__init__(message)
+        self.collection = collection
+        self.fields = list(fields)
+        self.scope = list(scope)
+        self.existing_id = existing_id
 
 
 # 63: the wire name for the content fingerprint. ETag-shaped -- opaque to
@@ -894,6 +968,14 @@ def create_collection_record(
         if exists:
             raise DuplicateRecordIdError(f"Record already exists: {collection}/{record_id}")
 
+        # Schema `unique` constraints: checked here, under the lock, against
+        # the rows as they are now -- the one place a duplicate check is
+        # atomic with the write it guards. Raises before anything is written.
+        unique_index = _check_unique_constraints(
+            collection, path, record_id=record_id, old_row=None, new_row=clean,
+            records_ref=records_ref, base_dir=base_dir, roots=roots,
+        )
+
         merged_fields = _merge_fields(fields, clean)
 
         def build_folded_records() -> list[dict[str, str]]:
@@ -924,6 +1006,7 @@ def create_collection_record(
             delta_op=OP_UPSERT,
             delta_id=record_id,
         )
+        _commit_unique_index(unique_index, path, record_id=record_id, old_row=None, new_row=clean)
         result = _surface_extra(_project_record(clean, merged_fields), extra_names=extra_names)
         if record_changes:
             object_record_changes.append_record_change(
@@ -1054,6 +1137,13 @@ def update_collection_record(
             collection, updated, base_dir=base_dir, roots=roots
         )
         updated = _route_extra(updated, existing_blob=existing_blob, extra_names=extra_names)
+        # See the matching comment in create_collection_record. An update
+        # that leaves a record's own key alone is never refused, so rows that
+        # were duplicates before a constraint was declared stay editable.
+        unique_index = _check_unique_constraints(
+            collection, path, record_id=record_id, old_row=existing_row, new_row=updated,
+            records_ref=records_ref, base_dir=base_dir, roots=roots,
+        )
         merged_fields = _merge_fields(fields, updated)
 
         def build_folded_records() -> list[dict[str, str]]:
@@ -1079,6 +1169,9 @@ def update_collection_record(
             delta_row=updated,
             delta_op=OP_UPSERT,
             delta_id=record_id,
+        )
+        _commit_unique_index(
+            unique_index, path, record_id=record_id, old_row=existing_row, new_row=updated
         )
         result = _surface_extra(_project_record(updated, merged_fields), extra_names=extra_names)
         if record_changes:
@@ -1129,6 +1222,13 @@ def delete_collection_record(
             raise RecordNotFoundError(f"Record not found: {collection}/{record_id}")
 
         removed = existing_row
+        # A delete cannot violate a `unique` constraint, but it frees a key:
+        # if this collection's unique index is current it is kept current
+        # (None when there are no constraints, or no current index to keep).
+        unique_index = _check_unique_constraints(
+            collection, path, record_id=record_id, old_row=removed, new_row=None,
+            records_ref=records_ref, base_dir=base_dir, roots=roots,
+        )
 
         def build_folded_records() -> list[dict[str, str]]:
             if records_ref is not None:
@@ -1154,6 +1254,7 @@ def delete_collection_record(
             delta_op=OP_DELETE,
             delta_id=record_id,
         )
+        _commit_unique_index(unique_index, path, record_id=record_id, old_row=removed, new_row=None)
         result = _project_record(removed, fields)
         if record_changes:
             object_record_changes.append_record_change(
@@ -1168,6 +1269,45 @@ def delete_collection_record(
             )
         _recompute_rollups_for_source(collection, [result], base_dir=base_dir, roots=roots)
         return result
+
+
+def find_unique_violations(
+    collection: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """List the keys of the collection's schema `unique` constraints that
+    more than one record already holds.
+
+    Declaring a constraint over existing data does not clean it: rows that
+    were duplicates stay, and only NEW holders of a key are refused (see
+    _check_unique_constraints). This is the report to run before declaring
+    one, or after, to see what a person still has to merge or delete. Each
+    entry is {"fields", "scope", "values": {field: compared value}, "ids":
+    [record ids, in row order]}; `values` are as compared (trimmed, and
+    case-folded where the constraint says ignore_case), not as stored.
+    Read-only, takes no lock, [] when there is nothing to report.
+    """
+    _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
+    constraints = _unique_constraints(collection, base_dir=base_dir, roots=roots)
+    if not constraints:
+        return []
+    records = _cached_records_ref(collection, base_dir=base_dir)
+    violations: list[dict[str, Any]] = []
+    for constraint in constraints:
+        names = [*constraint["fields"], *(constraint.get("scope") or [])]
+        for key, held in _build_unique_map(constraint, records).items():
+            if not isinstance(held, tuple):
+                continue
+            parts = key if isinstance(key, tuple) else (key,)
+            violations.append({
+                "fields": list(constraint["fields"]),
+                "scope": list(constraint.get("scope") or []),
+                "values": dict(zip(names, parts)),
+                "ids": list(held),
+            })
+    return violations
 
 
 def compact_collection(
@@ -1714,6 +1854,282 @@ def _field_index_lookup(
         return found
 
     return buckets_for
+
+
+def _unique_constraints(
+    collection: str,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> list[dict[str, Any]]:
+    """The collection's schema `unique` constraints, canonical form (see
+    object_schemas._normalize_unique). [] for a collection with no schema.
+    A schema that cannot be loaded raises: an unreadable constraint is not
+    an absent one."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir, roots=roots)
+    except object_schemas.SchemaNotFoundError:
+        return []
+    return schema.get("unique") or []
+
+
+def _unique_key(constraint: Mapping[str, Any], row: Mapping[str, Any]) -> Any:
+    """The key `row` holds under `constraint`, or None when it holds none.
+
+    - Every value is compared TRIMMED. "evt-1" and "evt-1 " are one key:
+      the second is what a duplicate looks like when it arrives by paste.
+    - A blank `fields` value means the row has no key and is exempt. Most
+      wallets have no gift-card code; a bank line from a CSV has no bank
+      transaction id. Uniqueness is a property of the keys that exist.
+    - A blank `scope` value is an ordinary value. Scope is who the key
+      belongs to (owner_id, bank_account_id); treating "no owner" as exempt
+      would let every admin-token write, which is not owner-stamped,
+      duplicate freely.
+    - `ignore_case` folds the `fields` values (not the scope, which is an
+      id). upper() then casefold(): a code is compared with upper() where
+      it is redeemed (object_promotions.normalize_code, hook_wallets), and
+      casefold() alone keeps dotless i apart from i where upper() does not,
+      so folding with only one of them would let through a pair the other
+      treats as the same code.
+    """
+    fold = constraint.get("ignore_case")
+    parts: list[str] = []
+    for name in constraint["fields"]:
+        value = row.get(name)
+        text = "" if value is None else str(value).strip()
+        if not text:
+            return None
+        parts.append(text.upper().casefold() if fold else text)
+    for name in constraint.get("scope") or ():
+        value = row.get(name)
+        parts.append("" if value is None else str(value).strip())
+    return parts[0] if len(parts) == 1 else tuple(parts)
+
+
+def _unique_map_add(holders: dict[Any, Any], key: Any, record_id: str) -> None:
+    held = holders.get(key)
+    if held is None:
+        holders[key] = record_id
+    elif isinstance(held, tuple):
+        if record_id not in held:
+            holders[key] = held + (record_id,)
+    elif held != record_id:
+        holders[key] = (held, record_id)
+
+
+def _unique_map_discard(holders: dict[Any, Any], key: Any, record_id: str) -> None:
+    held = holders.get(key)
+    if held is None:
+        return
+    if not isinstance(held, tuple):
+        if held == record_id:
+            del holders[key]
+        return
+    rest = tuple(holder for holder in held if holder != record_id)
+    if not rest:
+        del holders[key]
+    else:
+        holders[key] = rest[0] if len(rest) == 1 else rest
+
+
+def _build_unique_map(
+    constraint: Mapping[str, Any], records: Iterable[Mapping[str, Any]]
+) -> dict[Any, Any]:
+    """{key: holder} for one constraint over one records list. A holder is a
+    record id; where the data already holds duplicates (the constraint was
+    declared over existing rows) it is a tuple of every id, in row order,
+    so that deleting one of them does not free a key another still holds."""
+    holders: dict[Any, Any] = {}
+    for record in records:
+        key = _unique_key(constraint, record)
+        if key is not None:
+            _unique_map_add(holders, key, record.get("id") or "")
+    return holders
+
+
+def _check_unique_constraints(
+    collection: str,
+    path: Path,
+    *,
+    record_id: str,
+    old_row: Mapping[str, Any] | None,
+    new_row: Mapping[str, Any] | None,
+    records_ref: list[dict[str, str]] | None,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> tuple[str, str, list[dict[str, Any]], list[dict[Any, Any]]] | None:
+    """Refuse a write that would give `new_row` a key another record holds.
+
+    MUST be called holding `path`'s _records_file_lock, after the row to be
+    written is final and before _persist_write. That placement is the whole
+    feature: a duplicate check anywhere earlier (a pre-write hook, a
+    handler's own "have I done this already?" read) is a read followed by a
+    write with a gap between them, and two writers in that gap both find
+    nothing and both write. This is how one usage event was billed twice,
+    one wallet top-up credited twice and one settings key configured twice.
+    Under the lock, the second writer sees the first one's row.
+
+    `old_row` is the stored row (update, delete) or None (create);
+    `new_row` is the row about to be stored, or None (delete). Raises
+    UniqueConstraintError; otherwise returns what _commit_unique_index
+    needs to keep the index current once the write has landed, or None when
+    there is nothing to keep (no constraints; or no current index and a
+    write that takes no key, which is no reason to build one).
+
+    Rules, beyond _unique_key's:
+    - An update is checked only for a key it CHANGES. A record keeping its
+      own key cannot create a violation, and refusing it would freeze any
+      row that was already a duplicate when the constraint was declared.
+    - Existing duplicates are left alone -- the platform does not pick a
+      winner among rows it did not write (find_unique_violations lists
+      them) -- but no further holder of that key is admitted.
+
+    `records_ref` is _fast_record_lookup's records list when it had one
+    (the warm cache: an index build costs no parse). When it did not (an
+    append collection resolved through the id->offset sidecar, i.e. too
+    large to cache or cold) a build folds the file once, via _cache_entry.
+    See the _UNIQUE_INDEX block comment for why that happens once and not
+    on every write.
+    """
+    constraints = _unique_constraints(collection, base_dir=base_dir, roots=roots)
+    if not constraints:
+        return None
+
+    # The keys this write would newly take: (position of constraint, key).
+    taking: list[tuple[int, Any]] = []
+    if new_row is not None:
+        for position, constraint in enumerate(constraints):
+            key = _unique_key(constraint, new_row)
+            if key is None:
+                continue
+            if old_row is not None and key == _unique_key(constraint, old_row):
+                continue
+            taking.append((position, key))
+
+    cache_key = str(path.resolve(strict=False))
+    fingerprint = json.dumps(constraints, sort_keys=True)
+    signature = _stat_signature(path)
+    with _UNIQUE_INDEX_LOCK:
+        cached = _UNIQUE_INDEX.get(cache_key)
+    if (
+        cached is not None
+        and signature is not None
+        and cached[0] == signature
+        and cached[1] == fingerprint
+    ):
+        maps = cached[2]
+    elif not taking:
+        # Nothing to check, and no current index to keep current: do not
+        # build one for a delete, or for an update that moves no key (a
+        # status flip, a rollup recompute). The next write that takes a key
+        # builds it.
+        return None
+    else:
+        if records_ref is None:
+            # Parsed directly, NOT through _cache_entry: that would also
+            # install the rows in _RECORDS_CACHE, and a warm records cache
+            # makes every later append copy the whole list and id index
+            # (_refresh_records_cache_after_append) where the sidecar path
+            # this lookup came through is O(1). Measured at 100k rows: 1.2ms
+            # per append cold, 3.4ms once warmed. Declaring a constraint
+            # must not move a collection between those regimes.
+            records_ref = _parse_records_file(collection, path)[1] if path.is_file() else []
+        maps = [_build_unique_map(constraint, records_ref) for constraint in constraints]
+        if signature is not None:
+            # Stored now, not only after the write: a refused write changes
+            # nothing, and a burst of refused duplicates (a retry storm is
+            # exactly when this matters) must not rebuild on every attempt.
+            _store_unique_index(cache_key, signature, fingerprint, maps)
+
+    for position, key in taking:
+        held = maps[position].get(key)
+        if held is None:
+            continue
+        others = [
+            holder
+            for holder in (held if isinstance(held, tuple) else (held,))
+            if holder != record_id
+        ]
+        if others:
+            constraint = constraints[position]
+            raise UniqueConstraintError(
+                _unique_violation_message(collection, constraint),
+                collection=collection,
+                fields=constraint["fields"],
+                scope=constraint.get("scope") or [],
+                existing_id=others[0],
+            )
+    return cache_key, fingerprint, constraints, maps
+
+
+def _commit_unique_index(
+    pending: tuple[str, str, list[dict[str, Any]], list[dict[Any, Any]]] | None,
+    path: Path,
+    *,
+    record_id: str,
+    old_row: Mapping[str, Any] | None,
+    new_row: Mapping[str, Any] | None,
+) -> None:
+    """Apply one landed write to the unique index and re-stamp it.
+
+    Called under the same lock as _check_unique_constraints, immediately
+    after _persist_write returns -- so the file now is exactly the file the
+    index described plus this one change, and the new stat signature is
+    this process's own write. If _persist_write raised, this is never
+    reached: the maps are untouched and still carry the old stamp, which
+    still matches the file only if the write changed nothing.
+    """
+    if pending is None:
+        return
+    cache_key, fingerprint, constraints, maps = pending
+    for constraint, holders in zip(constraints, maps):
+        old_key = _unique_key(constraint, old_row) if old_row is not None else None
+        new_key = _unique_key(constraint, new_row) if new_row is not None else None
+        if old_key == new_key:
+            continue
+        if old_key is not None:
+            _unique_map_discard(holders, old_key, record_id)
+        if new_key is not None:
+            _unique_map_add(holders, new_key, record_id)
+
+    signature = _stat_signature(path)
+    if signature is None:
+        with _UNIQUE_INDEX_LOCK:
+            _UNIQUE_INDEX.pop(cache_key, None)
+        return
+    _store_unique_index(cache_key, signature, fingerprint, maps)
+
+
+def _store_unique_index(
+    cache_key: str,
+    signature: tuple[int, int, int],
+    fingerprint: str,
+    maps: list[dict[Any, Any]],
+) -> None:
+    with _UNIQUE_INDEX_LOCK:
+        _UNIQUE_INDEX[cache_key] = (signature, fingerprint, maps)
+        _UNIQUE_INDEX.move_to_end(cache_key)
+        max_entries = _records_cache_max_entries()
+        while len(_UNIQUE_INDEX) > max_entries:
+            _UNIQUE_INDEX.popitem(last=False)
+
+
+def _unique_violation_message(collection: str, constraint: Mapping[str, Any]) -> str:
+    """The schema's own `message` when it gives one, else a sentence that
+    names the fields. Never the conflicting record or its values: the
+    caller may not be allowed to read that record."""
+    message = constraint.get("message")
+    if message:
+        return str(message)
+    fields = constraint["fields"]
+    scope = constraint.get("scope") or []
+    what = " + ".join(fields)
+    within = f" for the same {' + '.join(scope)}" if scope else ""
+    verb = "is" if len(fields) == 1 else "are"
+    return (
+        f"Another {collection} record already has this {what}{within}; "
+        f"{what} {verb} unique in {collection}."
+    )
 
 
 def _env_int(name: str, default: int) -> int:

@@ -42,6 +42,7 @@ flowchart TD
 | Same-record derivation | `formula` (materialized) | `object_computed` via `object_records` | `tax_cents = amount_cents * tax_rate` |
 | Aggregation over children | `rollup` (materialized, live) | same | `invoice.paid_cents = sum(payments)` |
 | Legal state moves, and who may move | `transitions` + `when` | `object_records` | `draft → posted`, owner only |
+| A value that may appear once (a key, a code, an idempotency marker) | schema `unique` | `object_records`, **inside the write lock**, every writer | one usage event per `event_id` per owner; a `generated_from` marker used once |
 | Cross-record gate, computed gate, point-in-time stamp | **pre-write hook** | `hooks.before_write` → `object_server` write path | journal must balance; stamp `tax_rate` |
 | Time-driven state | daemon scheduled pass / `after_hours` auto-transition | `object_daemon` | `sent → overdue` when past due |
 | Reaction: notify, email | `notify_rules` | daemon, **after** the write | dunning email on `overdue` |
@@ -62,6 +63,13 @@ Two hard boundaries hold the map together:
   the write is rejected. Never let a gate read only a derived value it could
   recompute — the journal-balance hook sums the lines itself even though
   rollup totals exist.
+
+One placement the map gets wrong if read quickly: **"has this already been
+written?" is not a hook.** A hook that looks for an existing row runs before
+the write lock, so two overlapping writes both find nothing; and handlers and
+scheduled jobs write below the hook entirely. Declare the key `unique`
+([`validation-and-logic.md`](validation-and-logic.md)) and let the writer
+that loses catch `UniqueConstraintError`.
 
 ## Worked example 1: sales tax (the one everyone leaves out)
 
