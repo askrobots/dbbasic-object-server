@@ -51,8 +51,9 @@ POLICY = {
         # it never narrows the plan, but it must still hide a user's own
         # archived notes -- even ones another rule (public, a shared
         # project) would otherwise show them. (A filtered deny for a
-        # non-owner principal refuses the whole list at the collection
-        # check, before any row is read, so it is not a row-filter case.)
+        # non-owner principal behaves the same way: the collection-level
+        # check skips it and the per-row check applies it --
+        # tests/test_findings_access_control.py, filtered deny.)
         {"effect": "deny", "principal": "owner", "actions": ["read"], "collection": "notes",
          "row_filter": {"status": "archived"}, "reason": "your archived notes are put away"},
         {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],

@@ -984,8 +984,6 @@ def _policy_site(tmp_path, monkeypatch, deny_principal):
     return site, alice
 
 
-@finding("a deny rule with a row_filter and a non-owner principal matches the collection-level check (record=None) and refuses the WHOLE list with 403, while per-record reads filter correctly",
-         "hooks-actions.md / permissions engine (see test_row_filter_pushdown_http POLICY comment)")
 def test_a_filtered_deny_for_registered_hides_only_the_matching_rows(tmp_path, monkeypatch):
     site, alice = _policy_site(tmp_path, monkeypatch, "registered")
     # Controls: per-record decisions are exactly right, so the policy is sound.

@@ -476,6 +476,12 @@ Principal strings are portable on purpose:
 
 Explicit denies are checked before allow rules.
 
+A deny rule with a `row_filter` is about some rows, so it does not match the
+collection-level question (a list, a search, a `/ws` subscribe, asked with
+no record): the list is allowed and the deny hides exactly the rows its
+filter names, per record. Before 2026-11-28 such a deny refused the whole
+list with 403 for every principal except `owner`.
+
 ## Objects That Read Storage Directly
 
 A page or action that reads records with `object_records` gets the raw row:

@@ -646,6 +646,20 @@ def _matching_rule(
             continue
         if not _principal_matches(rule.principal, subject, roles, record=record):
             continue
+        if effect == "deny" and record is None and rule.row_filter:
+            # A filtered deny is about SOME rows, and the collection-level
+            # question (a list, a search, a /ws subscribe: record=None) is
+            # not about any row. Matching it there refused the whole list
+            # with 403 while the same rule, asked per record, correctly hid
+            # only the rows its filter names -- for every principal except
+            # `owner`, which already cannot match without a record
+            # (bug-reports/2026-11-28-06-14-55). Every collection-level
+            # caller re-asks per row before returning one (lists, search,
+            # realtime delivery, the pre-lookup write gate), which is where
+            # this rule now applies. An allow's filter is handed back on the
+            # decision for the same reason; a deny's needs no handing back,
+            # because the per-row check re-runs this loop with the record.
+            continue
         if (
             record is not None
             and rule.row_filter
