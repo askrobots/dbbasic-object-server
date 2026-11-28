@@ -114,6 +114,14 @@ mode keep full temp+rename atomicity.
   deletion falls back to a full fold (deletes shift every later row's
   position, which the cheap merge doesn't model); growth past the cache
   threshold is still evicted per the existing row-count rule above.
+- A process's own append updates its cache entry without re-reading the
+  file (previous entry + the one row) **only when that entry was current
+  up to the byte where the row landed**. If another process appended
+  first, the entry is left stale and the next read catches up with the
+  tail-delta fold above. Until this check existed, the stale entry was
+  extended anyway and stamped as current: the other process's record
+  vanished from this process's lists and lookups, and a create reusing
+  its id was accepted and overwrote it.
 - Cold reads of an append file cost ~1.6x a classic parse (fold
   overhead). Compaction restores parity.
 - Backup **preview/diff** interprets `_op`: for append-mode collections

@@ -227,6 +227,13 @@ _DEFAULT_RECORDS_CACHE_MAX_ROWS = 500_000
 # The reverse -- a new signature paired with old content -- is structurally
 # impossible: content is always read at or after the stat that produced
 # its signature, never before.
+#   That holds for entries built by READING. An append-mode fast append
+# builds its entry without reading: prior entry + this row, stamped with
+# the post-append signature. That is the reverse case unless the prior
+# entry was current up to the byte where the row landed, which is exactly
+# what _refresh_records_cache_after_append now checks (start_offset). It
+# did not, and after another process's append this process cached "their
+# rows missing" under a signature that said "current".
 #
 # Cross-process coherence relies on every writer in this codebase using the
 # same temp-file + atomic-rename pattern, so a fresh inode backs every
@@ -2475,9 +2482,32 @@ def _refresh_records_cache_after_append(
     delta_op: str,
     delta_id: str,
     projected_row: dict[str, str],
+    *,
+    start_offset: int,
 ) -> bool:
     """Incrementally update the cache after a fast append. Returns True if
     it did (the caller then skips the full _refresh_records_cache rebuild).
+
+    `start_offset` is the byte offset at which this append's row begins
+    (what _append_records_rows returned). The prior entry is only built on
+    when it covers the file exactly up to that offset, on the same inode --
+    i.e. when it described the file as it stood just before this append.
+    If ANOTHER PROCESS appended in between, the prior entry stops short of
+    `start_offset`, and deriving the new entry from it would produce a
+    list that is missing their rows yet carries the file's current
+    signature: a stale entry that passes its own freshness check. That
+    shipped. Their record then did not exist in this process -- not in a
+    list, not by id -- and the duplicate-id check passed for it, so a
+    create with their id was accepted and (append mode folds a repeated id
+    as an update) overwrote their record. _update_oidx_after_append, the
+    sidecar's twin of this function, has always had this check.
+      A prior entry that stops short is left exactly as it is: its old
+    signature no longer matches, so the next read goes to
+    _try_incremental_cache_entry, which folds everything after its
+    covered_bytes -- their rows and this one -- which is what that function
+    is for. A prior entry that claims to cover PAST `start_offset` (it was
+    parsed while a torn tail was on disk, since truncated) describes bytes
+    that are gone, and is dropped.
 
     The entire point of the fast-append path is O(1) disk work -- calling
     the general _refresh_records_cache after every append would silently
@@ -2525,7 +2555,11 @@ def _refresh_records_cache_after_append(
     if prior is None or prior[1] != fields:
         return False
 
-    _, _prior_fields, old_records, old_id_index, _prior_covered = prior
+    prior_signature, _prior_fields, old_records, old_id_index, prior_covered = prior
+    if prior_covered != start_offset or prior_signature[2] != signature[2]:
+        if prior_covered > start_offset:
+            _RECORDS_CACHE.pop(cache_key, None)
+        return False
     if len(old_records) > _records_cache_max_rows():
         _RECORDS_CACHE.pop(cache_key, None)
         return True
@@ -3443,7 +3477,8 @@ def _persist_write(
         offsets = _append_records_rows(path, physical_fields, [row])
         projected_row = _project_record(row, merged_fields)
         _refresh_records_cache_after_append(
-            collection, path, merged_fields, delta_op, delta_id, projected_row
+            collection, path, merged_fields, delta_op, delta_id, projected_row,
+            start_offset=offsets[0][0],
         )
         _update_oidx_after_append(path, [row], offsets)
         return
