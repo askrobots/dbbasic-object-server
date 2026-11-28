@@ -66,6 +66,7 @@ from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Any, Iterable
 
+import object_collections
 import object_ids
 import object_records
 from object_versions import DEFAULT_DATA_DIR
@@ -686,7 +687,8 @@ CLOSED_PERIODS_COLLECTION = "fin_closed_periods"
 
 
 def closed_period_for(date_text, *, base_dir: Path | str = DEFAULT_DATA_DIR,
-                      owner_id: str = "", entity_id: str = "") -> dict | None:
+                      owner_id: str = "", entity_id: str = "",
+                      strict: bool = False) -> dict | None:
     """The closed period covering a date, if any -- the period-lock check.
 
     A closed period is the line under settled books: from start_date
@@ -701,6 +703,15 @@ def closed_period_for(date_text, *, base_dir: Path | str = DEFAULT_DATA_DIR,
     Plain string comparison on ISO dates, same as every date filter in
     this module. A journal with no date cannot be inside a closed period
     -- validation owns whether dates are required, not this check.
+
+    `strict`: raise when fin_closed_periods cannot be read. Without it an
+    unreadable collection answers None -- "not closed" -- and the period
+    lock, the one gate on settled books, opens exactly when it cannot see.
+    Under strict a collection that is not installed is still None: books
+    that have never had a period closed have no closed periods, and that
+    is a fact rather than an unknown. The default stays lenient until the
+    two hooks that call this (hook_fin_journals, hook_fin_journal_lines)
+    are moved to strict; same note as object_banking's gate reads.
     """
     date = str(date_text or "").strip()[:10]
     if not date:
@@ -708,7 +719,11 @@ def closed_period_for(date_text, *, base_dir: Path | str = DEFAULT_DATA_DIR,
     try:
         rows = object_records.read_collection_records(
             CLOSED_PERIODS_COLLECTION, base_dir=base_dir)
+    except object_collections.CollectionNotFoundError:
+        return None
     except Exception:
+        if strict:
+            raise
         return None
     for row in rows:
         if owner_id and row.get("owner_id") and row["owner_id"] != owner_id:

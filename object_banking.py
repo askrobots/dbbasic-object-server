@@ -40,6 +40,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
 
+import object_collections
 import object_finance
 import object_records
 from object_versions import DEFAULT_DATA_DIR
@@ -218,12 +219,45 @@ def assign_line_hashes(lines: Iterable[dict]) -> list[dict]:
     return out
 
 
-def existing_line_keys(bank_account_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> tuple[set, set]:
-    """(external_ids, line_hashes) already stored for one bank account."""
+# --- reads that gates depend on -------------------------------------------------
+#
+# The four readers below answer "is it already here?" for a gate: the
+# duplicate-line gate, the file-level idempotency gate, the continuity
+# check. Each used to turn ANY failure to read into "nothing found", so with
+# the ledger unreadable the duplicate gate passed the duplicate and the same
+# deposit went on file twice. A gate that passes because it could not look is
+# not a gate.
+#
+# `strict=True` makes a failed read raise (whatever the read raised) so the
+# caller refuses. A collection that is simply NOT INSTALLED is still "no
+# rows" under strict: nothing can be on file in a collection that does not
+# exist, and that is a true answer rather than an unknown one.
+#
+# The default stays lenient for now, and that is a debt, not a judgement
+# that lenient is right: the importer actions call these AFTER writing
+# their import row, where an exception would leave a half-written import.
+# Each caller has to be moved to strict together with what it does about
+# the refusal.
+#
+# Each function makes its own object_records.read_collection_records call
+# rather than sharing a wrapper: tests/test_findings_money_gates.py injects
+# a read failure "for this caller only" by looking at the calling frame.
+
+
+def existing_line_keys(bank_account_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                       strict: bool = False) -> tuple[set, set]:
+    """(external_ids, line_hashes) already stored for one bank account.
+
+    `strict`: raise when bank_lines cannot be read, instead of answering
+    "none on file" -- see the note above."""
     external_ids, hashes = set(), set()
     try:
         rows = object_records.read_collection_records(LINES_COLLECTION, base_dir=base_dir)
+    except object_collections.CollectionNotFoundError:
+        return external_ids, hashes
     except Exception:
+        if strict:
+            raise
         return external_ids, hashes
     for row in rows:
         if row.get("bank_account_id") != bank_account_id:
@@ -235,21 +269,33 @@ def existing_line_keys(bank_account_id: str, *, base_dir: Path | str = DEFAULT_D
     return external_ids, hashes
 
 
-def is_duplicate_line(record: dict, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> bool:
-    """True when this line is already on file for its bank account."""
+def is_duplicate_line(record: dict, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                      strict: bool = False) -> bool:
+    """True when this line is already on file for its bank account.
+
+    `strict`: raise when bank_lines cannot be read, instead of answering
+    "not a duplicate"."""
     external_ids, hashes = existing_line_keys(
-        str(record.get("bank_account_id") or ""), base_dir=base_dir)
+        str(record.get("bank_account_id") or ""), base_dir=base_dir, strict=strict)
     if record.get("external_id") and record["external_id"] in external_ids:
         return True
     return bool(record.get("line_hash")) and record["line_hash"] in hashes
 
 
 def find_import_by_file_hash(bank_account_id: str, digest: str, *,
-                             base_dir: Path | str = DEFAULT_DATA_DIR) -> dict | None:
-    """The prior import of this exact file, if any (file-level idempotency)."""
+                             base_dir: Path | str = DEFAULT_DATA_DIR,
+                             strict: bool = False) -> dict | None:
+    """The prior import of this exact file, if any (file-level idempotency).
+
+    `strict`: raise when bank_statement_imports cannot be read, instead of
+    answering "never imported"."""
     try:
         rows = object_records.read_collection_records(IMPORTS_COLLECTION, base_dir=base_dir)
+    except object_collections.CollectionNotFoundError:
+        return None
     except Exception:
+        if strict:
+            raise
         return None
     for row in rows:
         if row.get("bank_account_id") == bank_account_id and row.get("file_hash") == digest:
@@ -258,12 +304,19 @@ def find_import_by_file_hash(bank_account_id: str, digest: str, *,
 
 
 def previous_import(bank_account_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
-                    before: str = "") -> dict | None:
+                    before: str = "", strict: bool = False) -> dict | None:
     """The account's latest accepted-or-flagged import before `before`
-    (by period_end) -- the continuity check's comparison point."""
+    (by period_end) -- the continuity check's comparison point.
+
+    `strict`: raise when bank_statement_imports cannot be read, instead of
+    answering "no prior statement"."""
     try:
         rows = object_records.read_collection_records(IMPORTS_COLLECTION, base_dir=base_dir)
+    except object_collections.CollectionNotFoundError:
+        return None
     except Exception:
+        if strict:
+            raise
         return None
     candidates = [r for r in rows
                   if r.get("bank_account_id") == bank_account_id
@@ -276,13 +329,19 @@ def previous_import(bank_account_id: str, *, base_dir: Path | str = DEFAULT_DATA
 
 def run_gates(lines: list[dict], *, bank_account_id: str,
               opening_balance_cents: Any, closing_balance_cents: Any,
-              period_start: str = "", base_dir: Path | str = DEFAULT_DATA_DIR) -> dict:
+              period_start: str = "", base_dir: Path | str = DEFAULT_DATA_DIR,
+              strict: bool = False) -> dict:
     """Run tie-out and continuity, returning the import's flags block.
 
     Shape: {"checks": {...ran/passed...}, "status": accepted|flagged}. The
     flags record which checks RAN, not just which passed -- a balance-less
     CSV that "passed" nothing must not look as trustworthy as a tied-out
     OFX file.
+
+    `strict`: raise when the prior import cannot be read. Without it an
+    unreadable bank_statement_imports is recorded on the import as
+    continuity "not run: no prior statement for this account" -- a reason
+    that is false, written into the evidence.
     """
     checks: dict[str, Any] = {}
     total = sum(int(l.get("amount_cents") or 0) for l in lines)
@@ -304,7 +363,8 @@ def run_gates(lines: list[dict], *, bank_account_id: str,
             "stated_closing_cents": closing,
             "delta_cents": closing - expected,
         }
-        prior = previous_import(bank_account_id, base_dir=base_dir, before=period_start)
+        prior = previous_import(bank_account_id, base_dir=base_dir, before=period_start,
+                                strict=strict)
         if prior is not None and str(prior.get("closing_balance_cents") or "").strip():
             prior_closing = int(prior["closing_balance_cents"])
             checks["continuity"] = {

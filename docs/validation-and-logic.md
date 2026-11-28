@@ -280,6 +280,30 @@ The contract is deliberately strict:
   MCP's record tools (which call them), and the file routes (`/api/files`,
   WebDAV), which create and delete `files` records through their own helpers
   and ask the `files` hook the same way.
+- **A gate's own reads fail closed too.** A hook that reads other records to
+  decide must not treat "I could not read" as "nothing there". Five shipped
+  gates did, and with the ledger unreadable the duplicate gate passed the
+  duplicate. `object_records.read_collection_records` raises on a failed
+  read; what a gate may fold to "no rows" is only a collection that is *not
+  installed*, which is a fact rather than an unknown:
+
+  ```python
+  try:
+      rows = object_records.read_collection_records("refunds", base_dir=base)
+  except object_collections.CollectionNotFoundError:
+      rows = []                      # app-payments' refunds not installed: none exist
+  except Exception:
+      return {"error": "Refund history is unreadable; refusing to record "
+                       "against an unknown history.", "status": 503}
+  ```
+
+  A hook that simply lets the exception escape is also closed (`500
+  hook_failed`, no write); returning its own `503` just says why. The shared
+  readers gates call take `strict=True` for the same behaviour —
+  `object_banking.existing_line_keys`, `is_duplicate_line`,
+  `find_import_by_file_hash`, `previous_import`, `run_gates`, and
+  `object_finance.closed_period_for` — and are lenient by default only
+  until each caller is moved over.
 - **After permissions** — a denied subject never reaches the hook.
 - **Opt-in per collection** — collections without `hooks` pay one cached dict
   lookup; the original latency concern that deferred this feature
