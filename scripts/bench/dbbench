@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# dbbench -- repeatable benchmarks for dbbasic-object-server.
+#
+#   dbbench check                          is this machine in a fair state to measure?
+#   dbbench storage [opts]                 in-process storage micro-benchmarks
+#   dbbench http    [opts]                 HTTP load test against a freshly started server
+#   dbbench all     [opts]                 both, under one label
+#   dbbench compare A B [--threshold 5]    diff two labelled runs (labels or .json paths)
+#   dbbench list                           saved results, newest first
+#
+# Common options:   --label NAME   name this run (default: "run"); compare uses it
+#                   --python PATH  interpreter (default $DBB_PYTHON or the repo's .venv-jit)
+# storage options:  --sizes 1000,10000,100000   --repeat 5
+# http options:     --server uvicorn|granian|granian-rsgi   --workers 1
+#                   --loop auto|asyncio|uvloop|rloop (granian)   --rows 10000
+#                   --conns 32   --duration 10   --repeat 3   --writes 500
+#
+# Runtime switches are plain environment variables, so one script covers every
+# variant:  PYTHON_JIT=0|1   PYTHON_GIL=0|1 (free-threaded build only)
+#
+# Needs: bash, curl, jq, oha, python (+ uvicorn / granian for http). Writes only
+# to a temp dir and to $DBB_RESULTS_DIR (default scripts/bench/results). It never
+# touches real application data: every server runs on a freshly seeded temp dir.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+RESULTS="${DBB_RESULTS_DIR:-$HERE/results}"
+PY="${DBB_PYTHON:-$REPO/.venv-jit/bin/python}"
+TOKEN="benchtoken"
+export PATH="/opt/homebrew/bin:$PATH"
+
+die()  { echo "dbbench: $*" >&2; exit 1; }
+note() { echo "$*" >&2; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1 ($2)"; }
+
+# ---------------------------------------------------------------- environment
+host_json() {
+  local cpu mem ncpu batt lpm
+  cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)"
+  mem="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))"
+  ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 0)"
+  batt="$(pmset -g batt 2>/dev/null | head -1 | sed -e "s/Now drawing from '\(.*\)'/\1/" || true)"
+  lpm="$(pmset -g 2>/dev/null | awk '/lowpowermode/ {print $2}' || true)"
+  jq -n --arg cpu "$cpu" --argjson mem "$mem" --argjson ncpu "$ncpu" --arg power "${batt:-unknown}" \
+        --arg lpm "${lpm:-unknown}" --arg os "$(uname -sr)" \
+     '{cpu:$cpu, mem_gb:$mem, cores:$ncpu, power:$power, low_power_mode:$lpm, os:$os}'
+}
+
+git_json() {
+  local commit dirty
+  commit="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  dirty="$(git -C "$REPO" status --porcelain -- . ':!scripts/bench' 2>/dev/null | wc -l | tr -d ' ')"
+  jq -n --arg c "$commit" --argjson d "${dirty:-0}" '{commit:$c, dirty_files:$d}'
+}
+
+runtime_json() {
+  "$PY" - <<'PY'
+import json, platform, sys, os
+gil = getattr(sys, "_is_gil_enabled", None)
+jit = getattr(sys, "_jit", None)
+try: jit_on = bool(jit.is_enabled()) if jit else False
+except Exception: jit_on = None
+print(json.dumps({"python": sys.version.split()[0], "executable": sys.executable,
+                  "gil_enabled": bool(gil()) if gil else True, "jit_enabled": jit_on,
+                  "PYTHON_JIT": os.environ.get("PYTHON_JIT"), "PYTHON_GIL": os.environ.get("PYTHON_GIL")}))
+PY
+}
+
+# Prints warnings (one per line) about things that make timings unfair.
+preflight_warnings() {
+  local load ncpu busy
+  load="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')"
+  ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+  if [ -n "${load:-}" ] && awk -v l="$load" -v n="$ncpu" 'BEGIN{exit !(l > n*0.35)}'; then
+    echo "1-minute load average is $load on $ncpu cores: the machine is not idle"
+  fi
+  pmset -g batt 2>/dev/null | head -1 | grep -qi "battery power" && echo "running on battery power (CPU may be throttled)"
+  pmset -g 2>/dev/null | awk '/lowpowermode/ {exit !($2 == 1)}' && echo "Low Power Mode is on"
+  busy="$(ps -Ao pcpu,comm 2>/dev/null | awk '$1 > 25 {print $2 " (" $1 "% cpu)"}' | head -3 | tr '\n' ' ' || true)"
+  [ -n "${busy:-}" ] && echo "busy processes: $busy"
+  pgrep -x ollama >/dev/null 2>&1 && echo "ollama is running (holds memory, may compete for the GPU/CPU)"
+  return 0
+}
+
+cmd_check() {
+  need jq "brew install jq"; need curl "built in"
+  echo "repo:     $REPO ($(git_json | jq -r '"\(.commit), \(.dirty_files) modified files"'))"
+  echo "python:   $(runtime_json | jq -c .)"
+  echo "host:     $(host_json | jq -c .)"
+  for t in oha hyperfine; do
+    printf "%-9s %s\n" "$t:" "$(command -v "$t" || echo 'MISSING (brew install '"$t"')')"
+  done
+  for m in uvicorn granian; do
+    printf "%-9s %s\n" "$m:" "$("$PY" -c "import importlib.metadata as m;print(m.version('$m'))" 2>/dev/null || echo 'MISSING')"
+  done
+  local w; w="$(preflight_warnings)"
+  if [ -n "$w" ]; then echo; echo "WARNINGS (timings will be noisier):"; echo "$w" | sed 's/^/  - /'; else echo; echo "machine looks idle: OK to measure"; fi
+}
+
+# ------------------------------------------------------------------- storage
+save_result() {  # save_result KIND LABEL FILE_WITH_BODY_JSON  -> prints path
+  local kind="$1" label="$2" body="$3" out stamp warns
+  mkdir -p "$RESULTS"
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  out="$RESULTS/${stamp}_${label}_${kind}.json"
+  warns="$(preflight_warnings | jq -R . | jq -s .)"
+  jq -n --arg label "$label" --arg kind "$kind" --arg at "$(date -u +%FT%TZ)" \
+        --argjson git "$(git_json)" --argjson host "$(host_json)" --argjson runtime "$(runtime_json)" \
+        --argjson warnings "$warns" --slurpfile body "$body" \
+     '{label:$label, kind:$kind, created:$at, git:$git, host:$host, runtime:$runtime, warnings:$warnings} + $body[0]' > "$out"
+  echo "$out"
+}
+
+cmd_storage() {
+  local sizes="1000,10000,100000" repeat=5 label="run"
+  while [ $# -gt 0 ]; do case "$1" in
+    --sizes) sizes="$2"; shift 2;; --repeat) repeat="$2"; shift 2;;
+    --label) label="$2"; shift 2;; --python) PY="$2"; shift 2;;
+    *) die "storage: unknown option $1";; esac; done
+  need jq "brew install jq"
+  TMP="$(mktemp -d)"; trap 'rm -rf "${TMP:-}"' EXIT
+  local tmp="$TMP"
+  local w; w="$(preflight_warnings)"; [ -n "$w" ] && { note "WARNING: machine is not quiet:"; echo "$w" | sed 's/^/  - /' >&2; }
+  note "storage benchmark: sizes=$sizes repeat=$repeat label=$label"
+  "$PY" "$HERE/storage_bench.py" --sizes "$sizes" --repeat "$repeat" --workdir "$tmp/work" > "$tmp/body.json"
+  local out; out="$(save_result storage "$label" "$tmp/body.json")"
+  note "saved: $out"
+  jq -r '.cases | to_entries[] | .key as $c | .value.ops | to_entries[]
+         | [$c, .key, (.value.median_ms|tostring), (.value.p95_ms|tostring)] | @tsv' "$out" \
+    | (printf 'case\toperation\tmedian_ms\tp95_ms\n'; cat) | column -t -s "$(printf '\t')"
+  rm -rf "$TMP"; trap - EXIT
+}
+
+# ---------------------------------------------------------------------- http
+SERVER_PID=""
+TMP=""
+stop_server() {
+  [ -n "$SERVER_PID" ] || return 0
+  pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
+  kill -TERM "$SERVER_PID" 2>/dev/null || true
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.3; done
+  pkill -KILL -P "$SERVER_PID" 2>/dev/null || true
+  kill -KILL "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+}
+
+server_rss_mb() {  # resident memory of the server and its children, MB
+  [ -n "$SERVER_PID" ] || { echo 0; return; }
+  { echo "$SERVER_PID"; pgrep -P "$SERVER_PID" 2>/dev/null || true; } \
+    | xargs -I{} ps -o rss= -p {} 2>/dev/null | awk '{s+=$1} END {printf "%.0f", s/1024}'
+}
+
+oha_summary() {  # compact JSON from one oha result file
+  jq -c '{rps: ((.summary.requestsPerSec*10|round)/10),
+          p50_ms: ((.latencyPercentiles.p50*1000*100|round)/100),
+          p95_ms: ((.latencyPercentiles.p95*1000*100|round)/100),
+          p99_ms: ((.latencyPercentiles.p99*1000*100|round)/100),
+          max_ms: ((.summary.slowest*1000*10|round)/10),
+          ok: ([.statusCodeDistribution|to_entries[]|select(.key|startswith("2"))|.value]|add // 0),
+          non2xx: ([.statusCodeDistribution|to_entries[]|select(.key|startswith("2")|not)|.value]|add // 0),
+          status: .statusCodeDistribution,
+          errors: ([.errorDistribution|to_entries[]|select(.key!="aborted due to deadline")|.value]|add // 0)}' "$1"
+}
+
+cmd_http() {
+  local server="uvicorn" workers=1 loop="auto" rows=10000 conns=32 duration=10 repeat=3 writes=500 label="run"
+  while [ $# -gt 0 ]; do case "$1" in
+    --server) server="$2"; shift 2;; --workers) workers="$2"; shift 2;; --loop) loop="$2"; shift 2;;
+    --rows) rows="$2"; shift 2;; --conns) conns="$2"; shift 2;; --duration) duration="$2"; shift 2;;
+    --repeat) repeat="$2"; shift 2;; --writes) writes="$2"; shift 2;;
+    --label) label="$2"; shift 2;; --python) PY="$2"; shift 2;;
+    *) die "http: unknown option $1";; esac; done
+  need jq "brew install jq"; need curl "built in"; need oha "brew install oha"
+  [ "$conns" -le 64 ] || note "WARNING: --conns above 64 will hit the server's own DBBASIC_MAX_CONCURRENT_REQUESTS=64 cap (503s)"
+
+  local port base; TMP="$(mktemp -d)"; local tmp="$TMP"
+  port="$("$PY" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+  base="http://127.0.0.1:$port"
+  trap 'stop_server; rm -rf "${TMP:-}"' EXIT INT TERM
+
+  local w; w="$(preflight_warnings)"; [ -n "$w" ] && { note "WARNING: machine is not quiet:"; echo "$w" | sed 's/^/  - /' >&2; }
+  note "http benchmark: server=$server workers=$workers rows=$rows conns=$conns duration=${duration}s repeat=$repeat writes=$writes label=$label"
+
+  "$PY" "$HERE/seed_tsv.py" "$tmp/data" "$tmp/urls" "$base" "$rows"
+  mkdir -p "$tmp/objects"
+
+  local -a cmd
+  case "$server" in
+    uvicorn)       cmd=("$PY" -m uvicorn object_server:app --host 127.0.0.1 --port "$port" --workers "$workers" --log-level warning --no-access-log);;
+    granian)       cmd=("$PY" -m granian --interface asgi --host 127.0.0.1 --port "$port" --workers "$workers" --loop "$loop" --log-level warning object_server:app);;
+    granian-rsgi)  cmd=("$PY" -m granian --interface rsgi --host 127.0.0.1 --port "$port" --workers "$workers" --loop "$loop" --log-level warning "${DBB_RSGI_TARGET:-object_server_rsgi:app}");;
+    *) die "unknown --server $server (uvicorn | granian | granian-rsgi)";;
+  esac
+
+  ( cd "$REPO" && exec env -u DBBASIC_RATE_LIMIT_REQUESTS \
+      DBBASIC_OBJECTS_DIR="$tmp/objects" DBBASIC_DATA_DIR="$tmp/data" \
+      DBBASIC_ADMIN_TOKEN="$TOKEN" DBBASIC_COOKIE_SECURE=false \
+      "${cmd[@]}" ) > "$tmp/server.log" 2>&1 &
+  SERVER_PID=$!
+
+  local i ready=""
+  for i in $(seq 1 80); do
+    kill -0 "$SERVER_PID" 2>/dev/null || { tail -20 "$tmp/server.log" >&2; die "server exited during startup"; }
+    curl -fsS -m 2 "$base/health" >/dev/null 2>&1 && { ready=1; break; }
+    sleep 0.5
+  done
+  [ -n "$ready" ] || { tail -20 "$tmp/server.log" >&2; die "server did not become ready in 40s"; }
+
+  local total
+  total="$(curl -fsS -m 30 -H "Authorization: Token $TOKEN" "$base/collections/bench/records?limit=1" | jq -r '.total')" \
+    || die "could not read the seeded collection"
+  [ "$total" = "$rows" ] || die "seeded $rows rows but the server reports $total -- refusing to benchmark the wrong data"
+  local rss_start; rss_start="$(server_rss_mb)"
+
+  local -a auth=(-H "Authorization: Token $TOKEN" -H "Accept: application/json")
+  local body_create='{"title":"created by bench","qty":"1","status":"open","owner":"bench","note":"load test"}'
+  local body_update='{"status":"done","note":"updated by bench"}'
+  local wl_json="{}" name
+
+  run_workload() {  # run_workload NAME KIND(time|count) oha-args...
+    local name="$1" kind="$2"; shift 2
+    local -a runs=() lim
+    if [ "$kind" = time ]; then lim=(-z "${duration}s"); else lim=(-n "$writes"); fi
+    if [ "$kind" = time ]; then   # warm-up, discarded
+      oha -z 2s -c "$conns" --no-tui --output-format json "$@" > "$tmp/warm.json" 2>/dev/null || true
+    fi
+    local r
+    for r in $(seq 1 "$repeat"); do
+      note "  $name run $r/$repeat"
+      oha "${lim[@]}" -c "$conns" --no-tui --output-format json "$@" > "$tmp/$name.$r.json" 2> "$tmp/oha.err" \
+        || { cat "$tmp/oha.err" >&2; die "oha failed on $name"; }
+      runs+=("$(oha_summary "$tmp/$name.$r.json")")
+    done
+    local arr; arr="$(printf '%s\n' "${runs[@]}" | jq -s '.')"
+    local bad; bad="$(echo "$arr" | jq '[.[].non2xx, .[].errors] | add')"
+    [ "$bad" = "0" ] || note "  !! $name: $bad requests were not 2xx or failed (see 'status' in the saved result) -- numbers are suspect"
+    wl_json="$(echo "$wl_json" | jq --arg n "$name" --argjson a "$arr" \
+      '. + {($n): {runs:$a, rps_median:($a|map(.rps)|sort|.[(length/2|floor)]), rps_min:($a|map(.rps)|min), rps_max:($a|map(.rps)|max),
+                   p99_ms_median:($a|map(.p99_ms)|sort|.[(length/2|floor)])}}')"
+  }
+
+  run_workload health        time "${auth[@]}" "$base/health"
+  run_workload get_one       time "${auth[@]}" --urls-from-file "$tmp/urls/get_one.txt"
+  run_workload list_page     time "${auth[@]}" --urls-from-file "$tmp/urls/list_page.txt"
+  run_workload create_append count "${auth[@]}" -m POST -T application/json -d "$body_create" "$base/collections/bench_log/records"
+  run_workload create_classic count "${auth[@]}" -m POST -T application/json -d "$body_create" "$base/collections/bench_small/records"
+  run_workload update_one    count "${auth[@]}" -m PUT -T application/json -d "$body_update" --urls-from-file "$tmp/urls/update_one.txt"
+
+  local rss_end; rss_end="$(server_rss_mb)"
+  jq -n --arg server "$server" --argjson workers "$workers" --arg loop "$loop" --argjson rows "$rows" \
+        --argjson conns "$conns" --argjson duration "$duration" --argjson repeat "$repeat" --argjson writes "$writes" \
+        --argjson rss0 "${rss_start:-0}" --argjson rss1 "${rss_end:-0}" --argjson wl "$wl_json" \
+        --arg oha "$(oha --version | awk '{print $2}')" \
+     '{http:{server:$server, workers:$workers, loop:$loop, rows:$rows, conns:$conns, duration_s:$duration,
+             repeat:$repeat, writes_per_run:$writes, oha:$oha, server_rss_mb:{start:$rss0, end:$rss1}, workloads:$wl}}' > "$tmp/body.json"
+  stop_server
+  local out; out="$(save_result http "$label" "$tmp/body.json")"
+  note "saved: $out"
+  jq -r '.http.workloads | to_entries[]
+         | [.key, (.value.rps_median|tostring), "\(.value.rps_min)-\(.value.rps_max)", (.value.p99_ms_median|tostring)] | @tsv' "$out" \
+    | (printf 'workload\treq_per_s\trange\tp99_ms\n'; cat) | column -t -s "$(printf '\t')"
+  jq -r '.http | "server rss: \(.server_rss_mb.start) MB -> \(.server_rss_mb.end) MB"' "$out"
+  trap - EXIT INT TERM; rm -rf "$TMP"
+}
+
+# ------------------------------------------------------------------- compare
+resolve() {  # resolve LABEL_OR_FILE KIND -> path or empty
+  local a="$1" kind="$2"
+  if [ -f "$a" ]; then
+    [ "$(jq -r .kind "$a")" = "$kind" ] && echo "$a"
+    return 0
+  fi
+  ls -1 "$RESULTS"/*_"${a}"_"${kind}".json 2>/dev/null | sort | tail -1 || true
+}
+
+cmd_compare() {
+  local a="" b="" threshold=5
+  while [ $# -gt 0 ]; do case "$1" in
+    --threshold) threshold="$2"; shift 2;;
+    *) if [ -z "$a" ]; then a="$1"; elif [ -z "$b" ]; then b="$1"; else die "compare: too many arguments"; fi; shift;; esac; done
+  [ -n "$a" ] && [ -n "$b" ] || die "usage: dbbench compare BEFORE AFTER [--threshold PCT]"
+  need jq "brew install jq"
+  local kind fa fb found=0
+  for kind in storage http; do
+    fa="$(resolve "$a" "$kind")"; fb="$(resolve "$b" "$kind")"
+    [ -n "$fa" ] && [ -n "$fb" ] || continue
+    found=1
+    echo
+    echo "== $kind: $(jq -r .label "$fa") ($(jq -r '.git.commit' "$fa")) -> $(jq -r .label "$fb") ($(jq -r '.git.commit' "$fb"))"
+    jq -nr --slurpfile a "$fa" --slurpfile b "$fb" '
+      def rt: "python \(.runtime.python) gil=\(.runtime.gil_enabled) jit=\(.runtime.jit_enabled)";
+      "   before: \($a[0]|rt)" + (if $a[0].http then " | \($a[0].http|"\(.server) w=\(.workers) loop=\(.loop) rows=\(.rows)")" else "" end),
+      "   after:  \($b[0]|rt)" + (if $b[0].http then " | \($b[0].http|"\(.server) w=\(.workers) loop=\(.loop) rows=\(.rows)")" else "" end),
+      (if ($a[0].git.dirty_files > 0 or $b[0].git.dirty_files > 0) then "   note: a run had uncommitted changes in the repo (before \($a[0].git.dirty_files), after \($b[0].git.dirty_files) files)" else empty end),
+      (if ($a[0].warnings|length) > 0 or ($b[0].warnings|length) > 0 then "   note: a run was measured on a busy machine; treat small differences as noise" else empty end)'
+    if [ "$kind" = storage ]; then
+      jq -nr --slurpfile a "$fa" --slurpfile b "$fb" --argjson t "$threshold" '
+        [ $a[0].cases | to_entries[] | .key as $c | .value.ops | to_entries[] | {k:"\($c)|\(.key)", v:.value.median_ms} ] as $A
+        | [ $b[0].cases | to_entries[] | .key as $c | .value.ops | to_entries[] | {k:"\($c)|\(.key)", v:.value.median_ms} ] as $B
+        | ($B | map({(.k): .v}) | add) as $bm
+        | $A[] | select($bm[.k] != null)
+        | (($bm[.k] - .v) / (if .v == 0 then 1e-9 else .v end) * 100) as $d
+        | ((.k|split("|")) + [(.v|tostring), ($bm[.k]|tostring), (($d*10|round)/10|tostring) + "%",
+           (if ($d|fabs) < $t or (($bm[.k] - .v)|fabs) < 0.02 then "~ same" elif $d < 0 then "FASTER" else "SLOWER" end)]) | @tsv' \
+      | (printf 'case\toperation\tbefore_ms\tafter_ms\tchange\tverdict\n'; cat) | column -t -s "$(printf '\t')"
+    else
+      jq -nr --slurpfile a "$fa" --slurpfile b "$fb" --argjson t "$threshold" '
+        $a[0].http.workloads as $A | $b[0].http.workloads as $B
+        | $A | to_entries[] | select($B[.key] != null) | .key as $k | .value as $x | $B[$k] as $y
+        | (($x.runs|length) >= 2 and ($y.runs|length) >= 2) as $have
+        | ($k | test("^(create|update)_") and ($x.runs|length) == ($y.runs|length) and $have) as $paired
+        # Write workloads change the data they run against (events fill toward their cap,
+        # files grow), so run N is not a repeat of run 1: compare run N with run N, not the
+        # spread between runs, which is built in and would hide a real change as "noise".
+        | ([range(0; ([($x.runs|length), ($y.runs|length)] | min))]
+           | map(($y.runs[.].rps - $x.runs[.].rps) / $x.runs[.].rps * 100)) as $pd
+        | (if $paired then ($pd | sort | .[(length/2|floor)])
+           else (($y.rps_median - $x.rps_median) / $x.rps_median * 100) end) as $d
+        | ([ (($x.rps_max - $x.rps_min) / $x.rps_median * 100), (($y.rps_max - $y.rps_min) / $y.rps_median * 100) ] | max) as $noise
+        | [$k, ($x.rps_median|tostring), ($y.rps_median|tostring), (($d*10|round)/10|tostring) + "%",
+           ($x.p99_ms_median|tostring), ($y.p99_ms_median|tostring),
+           (if $paired then
+              (if ($pd|all(. > $t)) then "FASTER (every paired run)"
+               elif ($pd|all(. < -$t)) then "SLOWER (every paired run)"
+               else "~ same (paired runs disagree)" end)
+            elif ($d|fabs) <= ([$t, (if $have then $noise else 0 end)]|max) then (if $have then "~ same (run-to-run spread \(($noise*10|round)/10)%)" else "~ same (only 1 run: spread unknown)" end)
+            elif $d > 0 then "FASTER" + (if $have then "" else " (1 run: unconfirmed)" end)
+            else "SLOWER" + (if $have then "" else " (1 run: unconfirmed)" end) end)] | @tsv' \
+      | (printf 'workload\tbefore_rps\tafter_rps\tchange\tp99_before_ms\tp99_after_ms\tverdict\n'; cat) | column -t -s "$(printf '\t')"
+    fi
+  done
+  [ "$found" = 1 ] || die "no matching results to compare for '$a' and '$b' (see: dbbench list)"
+}
+
+cmd_list() {
+  [ -d "$RESULTS" ] || { echo "no results yet ($RESULTS)"; return 0; }
+  ls -1 "$RESULTS"/*.json 2>/dev/null | sort -r | while read -r f; do
+    jq -r '[.created, .label, .kind, .git.commit, "py\(.runtime.python) gil=\(.runtime.gil_enabled) jit=\(.runtime.jit_enabled)",
+            (.http // empty | "\(.server) w=\(.workers) rows=\(.rows)")] | join("  ")' "$f"
+  done
+}
+
+cmd_all() {
+  local label="run" a=("$@") i
+  for ((i=0; i<${#a[@]}; i++)); do [ "${a[$i]}" = "--label" ] && label="${a[$((i+1))]}"; done
+  # storage takes --sizes/--repeat, http takes the rest: split what each understands
+  local -a s=(--label "$label") h=(--label "$label")
+  while [ $# -gt 0 ]; do case "$1" in
+    --label) shift 2;; --python) s+=("$1" "$2"); h+=("$1" "$2"); shift 2;;
+    --sizes) s+=("$1" "$2"); shift 2;; --repeat) s+=("$1" "$2"); h+=("$1" "$2"); shift 2;;
+    *) h+=("$1" "$2"); shift 2;; esac; done
+  cmd_storage "${s[@]}"; echo; cmd_http "${h[@]}"
+}
+
+main() {
+  local c="${1:-}"; [ $# -gt 0 ] && shift
+  case "$c" in
+    check) cmd_check "$@";; storage) cmd_storage "$@";; http) cmd_http "$@";;
+    all) cmd_all "$@";; compare) cmd_compare "$@";; list) cmd_list "$@";;
+    ""|-h|--help|help) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
+    *) die "unknown command '$c' (try: dbbench help)";;
+  esac
+}
+main "$@"
