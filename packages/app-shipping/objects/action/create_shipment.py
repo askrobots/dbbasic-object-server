@@ -70,22 +70,30 @@ def _truthy(value):
     return _text(value).strip().lower() in ("true", "1", "yes", "on")
 
 
+class HistoryUnreadable(Exception):
+    """What already shipped cannot be read, so what is still owed is
+    unknown."""
+
+
 def _remaining_by_line(base, order_id, order_lines):
     """How much of each order line is still owed: ordered minus everything
     already sitting on a shipment that has not been lost or bounced back.
+
+    Raises HistoryUnreadable when either collection cannot be read. An
+    unreadable history is not an empty one: read as empty it says nothing
+    has shipped, and the whole order goes into a second box
+    (bug-reports/2026-11-28-06-14-56). hook_shipment_lines, whose gate this
+    mirrors, refuses with 503 in the same situation, and so does this.
     """
     try:
         shipments = object_records.read_collection_records("shipments",
                                                            base_dir=base)
-    except Exception:
-        shipments = []
-    counted = {row["id"] for row in shipments
-               if _text(row.get("status")) not in NOT_DELIVERED_STATUSES}
-    try:
         lines = object_records.read_collection_records("shipment_lines",
                                                        base_dir=base)
-    except Exception:
-        lines = []
+    except Exception as exc:
+        raise HistoryUnreadable(str(exc)[:160]) from exc
+    counted = {row["id"] for row in shipments
+               if _text(row.get("status")) not in NOT_DELIVERED_STATUSES}
 
     shipped = {}
     for line in lines:
@@ -174,7 +182,14 @@ def POST(request):
                          "in a box."}
 
     by_id = {line["id"]: line for line in order_lines}
-    remaining = _remaining_by_line(base, order_id, order_lines)
+    try:
+        remaining = _remaining_by_line(base, order_id, order_lines)
+    except HistoryUnreadable as exc:
+        return {"status": 503,
+                "error": (f"What has already shipped on this order cannot be "
+                          f"read right now ({exc}), so how much is still owed "
+                          f"is unknown and nothing was shipped. Try again in a "
+                          f"moment.")}
 
     requested = request.get("lines")
     blockers = {"unknown_lines": [], "over_ship": [], "bad_quantities": []}

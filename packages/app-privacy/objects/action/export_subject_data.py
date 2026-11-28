@@ -74,12 +74,28 @@ DATA_DIR_ENV = "DBBASIC_DATA_DIR"
 # Collections that carry the subject's email directly, and the field that
 # carries it. This is the whole primary index: everything else is reached
 # through an id on one of these.
+#
+# It has to be EVERY such field a package ships, because an export that
+# leaves a collection out without saying so reads as "we hold nothing
+# else". It was five, and backorders, promotion_redemptions,
+# return_authorizations and subscriptions (customer_email), sent_documents
+# (sent_to), email_outbox (to) and profile_comments (author_email) were
+# neither returned nor named (bug-reports/2026-11-28-06-14-53).
+# tests/test_privacy.py walks every shipped schema and fails when a field
+# holding an email address is in neither this list nor NOT_SEARCHABLE.
 EMAIL_KEYED = (
     ("orders", "customer_email"),
     ("invoices", "customer_email"),
     ("carts", "customer_email"),
     ("disputes", "customer_email"),
     ("contacts", "email"),
+    ("backorders", "customer_email"),
+    ("promotion_redemptions", "customer_email"),
+    ("return_authorizations", "customer_email"),
+    ("subscriptions", "customer_email"),
+    ("sent_documents", "sent_to"),
+    ("email_outbox", "to"),
+    ("profile_comments", "author_email"),
 )
 
 # Collections reached only through a record already proven to be the
@@ -105,6 +121,14 @@ NOT_SEARCHABLE = (
                   "no identity at all. Rows that DO name this subject -- by "
                   "account id, or by naming one of their own orders or "
                   "invoices -- are included in the export above.",
+    },
+    {
+        "collection": "mail_accounts",
+        "reason": "The server's own connected mailboxes (email_address) and "
+                  "their credentials, which belong to the operator rather than "
+                  "to a customer. Not exported by this action, because the "
+                  "row carries secrets; if the subject is the owner of one of "
+                  "these mailboxes, the operator answers for it by hand.",
     },
 )
 

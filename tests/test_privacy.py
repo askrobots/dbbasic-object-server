@@ -610,6 +610,37 @@ def test_the_export_says_what_it_cannot_search_rather_than_omitting_it(
     assert "page_views" in collections
 
 
+def _shipped_email_fields():
+    """(collection, field) for every field a shipped schema uses to hold an
+    email address: named *email*, typed email, or one of the recipient
+    names the mail-sending collections use."""
+    found = set()
+    for path in sorted(PACKAGES.glob("*/schemas/*.json")):
+        schema = json.loads(path.read_text())
+        for field in schema.get("fields", []):
+            name = str(field.get("name") or "")
+            if ("email" in name or field.get("type") == "email"
+                    or name in ("sent_to", "to")):
+                found.add((schema["name"], name))
+    return found
+
+
+def test_every_shipped_email_field_is_exported_or_declared():
+    """The export's completeness, checked against the schemas instead of
+    against memory. Four customer_email collections (and three more keyed
+    by a recipient address) were once in neither list, so the export read
+    as "that is everything" when it was not. A new package with an email
+    field fails here until the export searches it or says why it cannot."""
+    module = _module("app-privacy/objects/action/export_subject_data.py")
+    searched = set(module.EMAIL_KEYED)
+    declared = {entry["collection"] for entry in module.NOT_SEARCHABLE}
+    fields = _shipped_email_fields()
+    assert ("orders", "customer_email") in fields      # the walk sees something
+    silent = sorted(pair for pair in fields
+                    if pair not in searched and pair[0] not in declared)
+    assert silent == [], f"email-keyed and neither exported nor declared: {silent}"
+
+
 def test_an_absent_collection_is_not_an_empty_one(tmp_path, monkeypatch):
     """"This server does not record shipments" and "you have no
     shipments" are different answers to a subject request, and only one

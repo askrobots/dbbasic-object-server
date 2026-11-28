@@ -602,11 +602,6 @@ def test_the_shipment_line_hook_fails_closed_when_history_is_unreadable(
     assert verdict["status"] == 503
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: create_shipment swallows a read error on shipments/shipment_lines "
-    "and treats it as 'nothing shipped yet', so with an unreadable history it "
-    "ships the whole order a second time (the hook it mirrors fails closed "
-    "with 503), see config-inventory/hooks-actions.md"))
 def test_create_shipment_refuses_when_it_cannot_read_what_already_shipped(
         tmp_path, monkeypatch):
     data_dir, root = ts.stocked_shop(tmp_path, monkeypatch, quantity="3")
@@ -1104,11 +1099,6 @@ def test_two_overlapping_runs_do_not_bill_the_same_hours_twice(
 # 13. export_subject_data completeness
 # =============================================================================
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: export_subject_data folds only five email-keyed collections; "
-    "backorders, promotion_redemptions, return_authorizations and "
-    "subscriptions (all keyed by customer_email) are neither returned nor "
-    "listed in not_searchable, see config-inventory/hooks-actions.md"))
 def test_the_export_includes_or_admits_every_collection_keyed_by_the_email(
         tmp_path, monkeypatch):
     """Four more collections on this box hold the subject's email in
