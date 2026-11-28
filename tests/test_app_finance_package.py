@@ -365,17 +365,21 @@ def test_anonymous_cannot_read_any_collection():
 def test_site_pages_are_publicly_executable():
     """Public execute on the *page objects* (they show a sign-in prompt to
     visitors), never public read on a collection -- same split app-invoices
-    and app-catalog use.
+    and app-catalog use. Only on page objects this package SHIPS:
+    site_accounts and site_journals are seeded views now, and a grant for an
+    id nothing ships makes whatever is later created under that id public
+    (bug-reports/2026-11-28-06-14-43).
     """
     # site_journal_view is gone (stage-6 retrofit): the journal detail page
     # is now site_view_render, granted public execute by app-views itself,
     # not by a per-package rule here (see packages/app-views/permissions).
     policy = _app_finance_policy()
-    for object_id in ("site_accounts", "site_journals", "site_trial_balance"):
+    for object_id, expected in (("site_trial_balance", True),
+                                ("site_accounts", False), ("site_journals", False)):
         decision = object_permissions.check_permission(
             None, object_permissions.EXECUTE, policy=policy, object_id=object_id,
         )
-        assert decision.allowed is True
+        assert decision.allowed is expected, object_id
 
 
 def test_no_disallowed_org_names_leak_into_the_package():

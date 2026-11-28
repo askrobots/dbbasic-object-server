@@ -110,7 +110,10 @@ def test_permissions_no_longer_reference_the_removed_object():
     payload = json.loads((APP_INVOICES_DIR / "permissions" / "rules.json").read_text())
     object_ids = {rule.get("object_id") for rule in payload["rules"]}
     assert "site_invoice_view" not in object_ids
-    assert "site_invoices" in object_ids
+    # site_invoices (the deleted list page) lost its grant too: a rule for
+    # an id nothing ships makes whatever is later created under that id
+    # public (bug-reports/2026-11-28-06-14-43).
+    assert "site_invoices" not in object_ids
 
 
 def test_no_public_read_survives_the_retrofit():

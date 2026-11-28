@@ -447,25 +447,19 @@ def test_others_cannot_touch_someone_elses_order_lines():
         assert decision.allowed is False
 
 
-def test_orders_page_is_publicly_executable():
-    """Public execute on the *page object* (it shows a sign-in prompt to
-    visitors), never public read on the *collection* -- same split
-    app-invoices uses for site_invoices. The order detail permalink is now
-    the seeded view_order_detail view rendered by the shared
-    site_view_render object (see test_app_orders_detail_retrofit.py), not
-    a bespoke page object of this package's own, so it carries no
-    per-package permission rule here.
-
-    site_orders' own public-execute rule is left in place even though the
-    object was deleted in 0.3.0 (the /orders list page is now a seeded
-    VIEW record) -- same precedent as app-notes' site_notes rule.
-    """
+def test_the_deleted_orders_page_keeps_no_public_execute_grant():
+    """The site_orders object was deleted in 0.3.0 (the /orders list page is
+    now a seeded VIEW record rendered by site_view_render), and so is its
+    public-execute rule: a grant for an id nothing ships made whatever was
+    later created under that id public without anybody deciding so
+    (bug-reports/2026-11-28-06-14-43). Never public read on the collection
+    either way."""
     policy = _app_orders_policy()
 
     decision = object_permissions.check_permission(
         None, object_permissions.EXECUTE, policy=policy, object_id="site_orders"
     )
-    assert decision.allowed is True
+    assert decision.allowed is False
 
 
 def test_seed_tsvs_have_no_data_rows_and_match_schema_field_order():

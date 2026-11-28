@@ -39,13 +39,6 @@
       "collection": "tags",
       "row_filter": {"owner_id": "$user_id"},
       "reason": "signed-in users manage their own tags"
-    },
-    {
-      "effect": "allow",
-      "principal": "public",
-      "actions": ["execute"],
-      "object_id": "site_contacts",
-      "reason": "the contacts page is public; it shows a sign-in prompt to visitors"
     }
   ]
 }

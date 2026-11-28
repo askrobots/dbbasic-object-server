@@ -13,13 +13,6 @@
       "actions": ["execute"],
       "object_id": "site_kitchen_ticket",
       "reason": "operator-facing, deliberately NOT public, and for the same reason as the packing slip: the ticket is addressed by an internal order id, so a public page here would be an enumeration oracle for every order in the shop. The customer's own door is the order's capability token, which is unguessable; a ticket is printed by the person making the food"
-    },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": ["execute"],
-      "object_id": "system_kitchen_attention",
-      "reason": "the attention band runs this for whoever is looking at it, and it can do nothing else: it reads orders and returns a number, writing nothing anywhere"
     }
   ]
 }

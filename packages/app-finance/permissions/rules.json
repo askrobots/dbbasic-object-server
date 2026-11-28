@@ -111,24 +111,6 @@
       "actions": [
         "execute"
       ],
-      "object_id": "site_accounts",
-      "reason": "the accounts page is public; it shows a sign-in prompt to visitors"
-    },
-    {
-      "effect": "allow",
-      "principal": "public",
-      "actions": [
-        "execute"
-      ],
-      "object_id": "site_journals",
-      "reason": "the journals page is public; it shows a sign-in prompt to visitors"
-    },
-    {
-      "effect": "allow",
-      "principal": "public",
-      "actions": [
-        "execute"
-      ],
       "object_id": "site_trial_balance",
       "reason": "the trial balance page is public; it shows a sign-in prompt to visitors and the page itself scopes the report to the signed-in owner (see objects/site/trial_balance.py)"
     },

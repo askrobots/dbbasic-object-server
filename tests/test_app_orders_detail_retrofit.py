@@ -106,7 +106,11 @@ def test_permissions_no_longer_reference_the_removed_object():
     payload = json.loads((APP_ORDERS_DIR / "permissions" / "rules.json").read_text())
     object_ids = {rule.get("object_id") for rule in payload["rules"]}
     assert "site_order_view" not in object_ids
-    assert "site_orders" in object_ids
+    # The /orders list page is a seeded view rendered by site_view_render;
+    # the old site_orders grant named an object nothing ships, so it made
+    # any object later created under that id public (bug-reports/
+    # 2026-11-28-06-14-43). It is gone too.
+    assert "site_orders" not in object_ids
 
 
 def test_no_public_read_survives_the_retrofit():

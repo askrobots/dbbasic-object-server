@@ -378,24 +378,19 @@ def test_others_cannot_touch_someone_elses_invoice_lines():
         assert decision.allowed is False
 
 
-def test_invoices_page_is_publicly_executable():
-    """Public execute on the *page object* (it shows a sign-in prompt to
-    visitors), never public read on the *collection* -- same split
-    app-notes uses for site_notes. The invoice detail permalink is now a
-    seeded 59 view rendered by site_view_render (app-views' own package),
-    not a per-package object, so it has no rule here anymore -- see
-    tests/test_app_invoices_detail_retrofit.py.
-
-    site_invoices' own public-execute rule is left in place even though the
-    object was deleted in 0.6.0 (the /invoices list page is now a seeded
-    VIEW record) -- same precedent as app-notes' site_notes rule.
-    """
+def test_the_deleted_invoices_page_keeps_no_public_execute_grant():
+    """The site_invoices object was deleted in 0.6.0 (the /invoices list
+    page is a seeded VIEW record, the detail permalink a 59 view rendered by
+    site_view_render -- see tests/test_app_invoices_detail_retrofit.py), and
+    so is its public-execute rule: a grant for an id nothing ships made
+    whatever was later created under that id public without anybody
+    deciding so (bug-reports/2026-11-28-06-14-43)."""
     policy = _app_invoices_policy()
 
     decision = object_permissions.check_permission(
         None, object_permissions.EXECUTE, policy=policy, object_id="site_invoices"
     )
-    assert decision.allowed is True
+    assert decision.allowed is False
 
 
 def test_seed_tsvs_have_no_data_rows_and_match_schema_field_order():

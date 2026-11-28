@@ -451,18 +451,18 @@ def test_anonymous_cannot_read_any_product():
     assert decision.allowed is False
 
 
-def test_products_list_page_is_publicly_executable():
-    """Public execute on the *page object* (it shows a sign-in prompt to
-    visitors), never public read on the *collection* -- same split
-    app-invoices and app-notes use. (The product permalink is now a seeded
-    detail view via site_view_render, not a bespoke page object.)
-    """
+def test_no_public_execute_grant_survives_for_the_deleted_products_page():
+    """/products and the product permalink are seeded views rendered by
+    site_view_render; no package ships site_products, so a public grant for
+    it would make any object later created under that id public without
+    anybody deciding so (bug-reports/2026-11-28-06-14-43). Never public
+    read on the collection either way."""
     policy = _app_catalog_policy()
 
     decision = object_permissions.check_permission(
         None, object_permissions.EXECUTE, policy=policy, object_id="site_products"
     )
-    assert decision.allowed is True
+    assert decision.allowed is False
 
 
 def test_owner_can_crud_own_location():
@@ -544,17 +544,20 @@ def test_anonymous_cannot_read_locations_or_stock_moves():
         assert decision.allowed is False
 
 
-def test_locations_and_stock_pages_are_publicly_executable():
-    """Same split as products/product_view: public execute on the page
-    objects only, never public read on the underlying collections.
-    """
+def test_the_stock_page_is_publicly_executable_and_the_deleted_locations_page_is_not():
+    """site_stock is a real page object (it shows a sign-in prompt to
+    visitors): public execute on the page, never public read on the
+    collections. site_locations is no longer shipped, so it keeps no grant
+    (bug-reports/2026-11-28-06-14-43)."""
     policy = _app_catalog_policy()
 
-    for object_id in ("site_locations", "site_stock"):
-        decision = object_permissions.check_permission(
+    def executable(object_id):
+        return object_permissions.check_permission(
             None, object_permissions.EXECUTE, policy=policy, object_id=object_id
-        )
-        assert decision.allowed is True
+        ).allowed
+
+    assert executable("site_stock") is True
+    assert executable("site_locations") is False
 
 
 def test_seed_tsvs_are_header_only_and_match_schema_field_order():

@@ -365,12 +365,15 @@ def test_anonymous_cannot_read_any_task():
     assert decision.allowed is False
 
 
-def test_site_tasks_page_is_publicly_executable():
+def test_no_public_execute_grant_survives_for_the_deleted_tasks_page():
+    """/tasks is a seeded view; no package ships site_tasks, so a public
+    grant for it would make any object later created under that id public
+    without anybody deciding so (bug-reports/2026-11-28-06-14-43)."""
     policy = _app_tasks_policy()
     decision = object_permissions.check_permission(
         None, object_permissions.EXECUTE, policy=policy, object_id="site_tasks",
     )
-    assert decision.allowed is True
+    assert decision.allowed is False
 
 
 def test_no_disallowed_org_names_leak_into_the_package():

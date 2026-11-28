@@ -31,13 +31,6 @@
       "collection": "project_access",
       "row_filter": {"project_id": "$owned_projects"},
       "reason": "project owners share and revoke access to their own projects"
-    },
-    {
-      "effect": "allow",
-      "principal": "public",
-      "actions": ["execute"],
-      "object_id": "site_projects",
-      "reason": "the projects page is public; it shows a sign-in prompt to visitors"
     }
   ]
 }

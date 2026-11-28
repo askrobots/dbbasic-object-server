@@ -80,10 +80,10 @@ def test_permissions_no_longer_reference_the_removed_object():
     payload = json.loads((APP_ARTICLES_DIR / "permissions" / "rules.json").read_text())
     object_ids = {rule.get("object_id") for rule in payload["rules"]}
     assert "site_article_view" not in object_ids
-    # site_articles' own public-execute rule is left in place even though
-    # the object was deleted in 0.3.0 -- same precedent as app-notes'
-    # site_notes rule (see tests/test_app_notes_package.py).
-    assert "site_articles" in object_ids
+    # site_articles' public-execute rule went with the object (deleted in
+    # 0.3.0): a grant for an id nothing ships makes whatever is later
+    # created under that id public (bug-reports/2026-11-28-06-14-43).
+    assert "site_articles" not in object_ids
 
 
 def test_dry_run_is_safe(tmp_path):

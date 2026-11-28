@@ -228,9 +228,10 @@ def stale_execute_grants():
     return stale
 
 
-# The exact set today (14: thirteen `public` page grants plus app-kitchen's).
-# Hard-coded so the end-to-end cases below are explicit; the static test
-# asserts the live list is empty, and a drift in either direction is visible.
+# The 14 grants that WERE stale (thirteen `public` page grants plus
+# app-kitchen's), deleted from the packages' rules.json. Kept, hard-coded, so
+# the end-to-end cases below go on proving that an object created later under
+# one of these ids is refused; the static test asserts the live list is empty.
 KNOWN_STALE = [
     ("app-articles", "site_articles", "public"),
     ("app-catalog", "site_products", "public"),
@@ -249,19 +250,26 @@ KNOWN_STALE = [
 ]
 
 
-@finding("14 execute grants (13 public, 1 registered) name objects no manifest ships",
-         "pages.md section 5 finding 1")
 def test_no_package_grants_execute_on_an_object_it_does_not_ship():
+    """A grant for an id nothing ships is a rule written for an object that
+    does not exist yet: whatever is later created under that id is public
+    (or registered) without anybody having decided so."""
     stale = stale_execute_grants()
     assert stale == [], (
         f"{len(stale)} stale execute grants: " + ", ".join(
             f"{pkg}:{oid}({who})" for pkg, oid, who in stale))
 
 
-def test_the_stale_grant_list_is_what_this_file_thinks_it_is():
-    """Control for the e2e cases: KNOWN_STALE must not be a stale memory. If a
-    grant is removed (the fix) this fails and the xfails below should go."""
-    assert stale_execute_grants() == KNOWN_STALE
+def test_the_formerly_stale_ids_are_still_shipped_by_nobody():
+    """Control for the e2e cases: they create an object under each id by
+    hand, which only proves anything while no package ships one. A package
+    that starts shipping one of these ids must write its own grant, and this
+    list loses that row."""
+    shipped = set()
+    for manifest_path in PACKAGES_ROOT.glob("*/dbbasic-package.json"):
+        manifest = json.loads(manifest_path.read_text())
+        shipped.update(o["id"] for o in manifest.get("objects", []))
+    assert not shipped & {object_id for _, object_id, _ in KNOWN_STALE}
 
 
 def _object_path(root, object_id):
@@ -274,10 +282,7 @@ SECRET_OBJECT = ('def GET(request):\n'
 
 
 @pytest.mark.parametrize("package_id,object_id,principal", [
-    pytest.param(*row, id=row[1], marks=finding(
-        f"a later object named {row[1]} is executable by {row[2]} with no rule written for it",
-        "pages.md section 5 finding 1"))
-    for row in KNOWN_STALE])
+    pytest.param(*row, id=row[1]) for row in KNOWN_STALE])
 def test_an_object_created_later_with_a_stale_id_is_not_executable_without_a_grant(
         make_site, package_id, object_id, principal):
     site = make_site(package_id)

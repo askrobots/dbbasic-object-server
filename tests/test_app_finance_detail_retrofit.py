@@ -124,8 +124,11 @@ def test_permissions_no_longer_reference_the_removed_object():
     payload = json.loads((APP_FINANCE_DIR / "permissions" / "rules.json").read_text())
     object_ids = {rule.get("object_id") for rule in payload["rules"]}
     assert "site_journal_view" not in object_ids
-    assert "site_accounts" in object_ids
-    assert "site_journals" in object_ids
+    # site_accounts and site_journals name objects nothing ships any more
+    # (seeded views); a rule for an id nothing ships makes whatever is later
+    # created under that id public (bug-reports/2026-11-28-06-14-43).
+    assert "site_accounts" not in object_ids
+    assert "site_journals" not in object_ids
     assert "site_trial_balance" in object_ids
     assert "site_setup_accounts" in object_ids
 

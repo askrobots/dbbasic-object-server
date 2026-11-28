@@ -273,12 +273,15 @@ def test_anonymous_cannot_read_any_template():
     assert decision.allowed is False
 
 
-def test_site_templates_page_is_publicly_executable():
+def test_no_public_execute_grant_survives_for_the_deleted_templates_page():
+    """/templates is a seeded view; no package ships site_templates, so a
+    public grant for it would make any object later created under that id
+    public without anybody deciding so (bug-reports/2026-11-28-06-14-43)."""
     policy = _app_templates_policy()
     decision = object_permissions.check_permission(
         None, object_permissions.EXECUTE, policy=policy, object_id="site_templates",
     )
-    assert decision.allowed is True
+    assert decision.allowed is False
 
 
 def test_no_disallowed_org_names_leak_into_the_package():
