@@ -158,6 +158,12 @@ def _stamp_view(base, invoice: dict) -> None:
     3x, still unpaid" is a different follow-up than "never opened") depends
     on this, but no counter is worth breaking the page a customer is
     actively trying to read -- any failure here is swallowed.
+
+    Called from POST (the page's beacon), never from GET: a mail scanner
+    or link prefetcher GETs every link on delivery, so a GET-side counter
+    said "viewed" for invoices nobody had opened, and each bump changed
+    the invoice's record rev under an owner's expected_rev edit
+    (bug-reports/2026-11-28-06-14-54).
     """
     try:
         views = int(str(invoice.get("portal_views") or "0").strip() or "0")
@@ -275,7 +281,10 @@ def _page(model, *, title, before="", after="", settings=None):
         # chrome=False is the posture this page has always had: handed to a
         # stranger's inbox, so never one click from anything but this invoice.
         chrome=False, pdf=pdf["available"],
-        size=settings.get(object_documents.PAGE_SIZE_SETTING))
+        size=settings.get(object_documents.PAGE_SIZE_SETTING),
+        # The view counter is the page POSTing back once a browser has it
+        # open (POST below), never a write during the GET.
+        beacon=True)
     # The portal's own furniture rides in the same <head>, after the shared
     # document CSS so a tile can override a document rule and never the other
     # way round.
@@ -404,7 +413,6 @@ def GET(request):
     if invoice is None:
         return _not_found()
 
-    _stamp_view(base, invoice)
     settings = _settings(base)
     currency = str(invoice.get("currency") or "USD").strip() or "USD"
     status = str(invoice.get("status") or "")
@@ -417,3 +425,15 @@ def GET(request):
     if status == STATUS_PARTIAL:
         return _render_partial(invoice, currency, base, lines, settings)
     return _render_unpaid(invoice, currency, base, lines, settings)
+
+
+def POST(request):
+    """The page's view beacon (object_documents.VIEW_BEACON): count one
+    view and nothing else. Same token lookup and the same 404 as the GET."""
+    base = _base_dir()
+    invoice = _find_invoice_by_token(base, request.get("token"))
+    if invoice is None:
+        return _not_found()
+    _stamp_view(base, invoice)
+    return {"status": 200, "content_type": "application/json",
+            "body": '{"ok": true}'}

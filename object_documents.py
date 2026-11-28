@@ -944,8 +944,13 @@ def render_page(
     setup_nudge: bool | None = None,
     size: Any = DEFAULT_PAGE_SIZE,
     status: int = 200,
+    beacon: bool = False,
 ) -> dict[str, Any]:
     """One whole HTML page around one document, as an object response.
+
+    `beacon` adds VIEW_BEACON: the page POSTs to its own URL once open in a
+    browser, which is how a tokened page records a view without its GET
+    writing anything.
 
     `chrome=False` drops the ``/nav`` script -- the posture site_invoice_portal
     established for a page handed to a stranger's inbox: never one click from
@@ -990,9 +995,25 @@ def render_page(
 {body}
 </div>
 {'<script src="/nav"></script>' if chrome else ''}
+{VIEW_BEACON if beacon else ''}
 </body>
 </html>""",
     }
     if status != 200:
         page["status"] = status
     return page
+
+
+# A tokened page records that it was opened by POSTing back to its own URL
+# once a browser has rendered it, never by writing during the GET: a GET is
+# a safe method, and in an inbox the first GET of a link is usually a mail
+# scanner or a prefetcher, not the person (bug-reports/2026-11-28-06-14-54).
+# sendBeacon survives the reader navigating away; fetch keepalive is the
+# fallback. Scripts off means the view goes unrecorded -- the honest failure
+# for a read receipt.
+VIEW_BEACON = (
+    '<script>(function(){try{var u=location.pathname,b="{}";'
+    'if(navigator.sendBeacon){navigator.sendBeacon(u,new Blob([b],'
+    '{type:"application/json"}));}else{fetch(u,{method:"POST",'
+    'headers:{"content-type":"application/json"},body:b,keepalive:true});}'
+    '}catch(e){}})();</script>')

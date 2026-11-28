@@ -443,22 +443,34 @@ def test_an_unchanged_source_shows_no_banner_at_all(tmp_path, monkeypatch):
     assert "36.00 USD" in body
 
 
+def beacon(objects_root, token):
+    """What the rendered page's VIEW_BEACON sends once a browser has it open."""
+    return run(objects_root, "site_document", "POST", {"token": token})
+
+
 def test_opened_at_stamps_once_and_is_idempotent(tmp_path, monkeypatch):
     """'Did they read it?' is the first thing anyone asks after sending a
     quote. The fact worth keeping is that they opened it, not how many times,
-    so it is written only while the field is empty."""
+    so it is written only while the field is empty. It is written by the
+    page's own beacon POST, never by the GET: a mail scanner or prefetcher
+    GETs every link on delivery, and that is not the customer reading it."""
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
     make_order(data_dir)
     token = send(objects_root)["link"].rsplit("/", 1)[1]
     assert sent_rows(data_dir)[0]["opened_at"] == ""
 
-    open_link(objects_root, token)
+    page = open_link(objects_root, token)
+    assert object_documents.VIEW_BEACON in page["body"]
+    assert sent_rows(data_dir)[0]["opened_at"] == ""      # the GET wrote nothing
+
+    beacon(objects_root, token)
     first = sent_rows(data_dir)[0]["opened_at"]
     assert first
 
-    open_link(objects_root, token)
+    beacon(objects_root, token)
     open_link(objects_root, token, v="current")
     assert sent_rows(data_dir)[0]["opened_at"] == first
+    assert beacon(objects_root, "not-a-token")["status"] == 404
 
 
 def test_an_unknown_or_blank_token_is_the_same_404_as_one_that_never_existed(

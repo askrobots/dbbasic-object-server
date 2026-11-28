@@ -23,6 +23,7 @@ link invalidates whatever token was live before.
 import json
 import pathlib
 
+import object_documents
 import object_execution
 import object_permissions
 import object_records
@@ -252,19 +253,56 @@ def test_blank_token_is_404_even_when_no_invoice_has_minted_one(tmp_path, monkey
 
 # --- view counters ------------------------------------------------------
 
+def portal_beacon(token):
+    """What the rendered page's VIEW_BEACON sends once a browser has it open."""
+    return object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            "site_invoice_portal", method="POST", payload={"token": token}),
+        roots=[APP_INVOICES / "objects"])
+
+
 def test_portal_view_stamps_counter_and_timestamp_on_every_view(tmp_path, monkeypatch):
+    """A view is counted by the page's beacon POST, once per page a browser
+    actually rendered."""
     data_dir = setup_env(tmp_path, monkeypatch)
     make_invoice(data_dir)
     token = token_for(data_dir)
 
     assert invoice(data_dir)["portal_views"] in ("0", "", None)
-    portal_get(token)
+    assert object_documents.VIEW_BEACON in portal_get(token).result["body"]
+    portal_beacon(token)
     row = invoice(data_dir)
     assert row["portal_views"] == "1"
     assert row["last_viewed_at"]
 
-    portal_get(token)
+    portal_beacon(token)
     assert invoice(data_dir)["portal_views"] == "2"
+
+
+def test_the_get_itself_writes_nothing(tmp_path, monkeypatch):
+    """A mail scanner or link prefetcher GETs every link in a message on
+    delivery. Counting that as a view said "viewed" about an invoice nobody
+    had opened, and each bump changed the invoice's record rev under the
+    owner's own expected_rev edit."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    make_invoice(data_dir)
+    token = token_for(data_dir)
+    rev = object_records.compute_record_rev(invoice(data_dir))
+
+    portal_get(token)
+    portal_get(token)
+    assert invoice(data_dir)["portal_views"] in ("0", "", None)
+    assert object_records.compute_record_rev(invoice(data_dir)) == rev
+
+
+def test_a_beacon_with_a_wrong_token_writes_nothing(tmp_path, monkeypatch):
+    data_dir = setup_env(tmp_path, monkeypatch)
+    make_invoice(data_dir)
+    token_for(data_dir)
+    assert portal_beacon("not-the-token").result["status"] == 404
+    assert portal_beacon("").result["status"] == 404
+    assert invoice(data_dir)["portal_views"] in ("0", "", None)
 
 
 # --- line items -----------------------------------------------------------

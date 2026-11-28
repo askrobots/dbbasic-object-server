@@ -47,6 +47,17 @@ tokened link. Idempotent by construction (written only when the field is
 empty), and best-effort: no read receipt is worth breaking the page somebody is
 actively trying to read.
 
+**The stamp is a POST the rendered page sends, never a side effect of the
+GET** (bug-reports/2026-11-28-06-14-54). A GET is supposed to be safe, and in
+an inbox it is not even a person: mail security scanners and link
+prefetchers GET every link in a message on delivery, so a GET-side stamp
+answered "did they read it?" with "yes" for a quote nobody had looked at --
+and wrote to the record, bumping its rev, for anybody holding the link. The
+page now carries one line of script that POSTs back to its own URL
+(navigator.sendBeacon) once it is open in a browser; POST /d/{token} does the
+stamp and nothing else. A reader with scripts off goes unrecorded, which is
+the honest failure for a read receipt: "not seen" rather than "seen" by a bot.
+
 The PDF button is drawn only when a PDF engine is actually configured
 (object_documents.pdf_engine_status), which today is never. Print -> Save as
 PDF already works and the page says so instead.
@@ -264,7 +275,6 @@ def GET(request):
         return _not_found()
 
     settings = _settings(base)
-    _stamp_opened(base, row)
 
     try:
         snapshot = object_documents.model_from_snapshot(row.get("snapshot"))
@@ -300,11 +310,25 @@ def GET(request):
         if model is not None:
             return object_documents.render_page(
                 model, banner=_current_banner(token, sent_on, changed_on),
-                chrome=False, pdf=pdf["available"], size=size)
+                chrome=False, pdf=pdf["available"], size=size, beacon=True)
         # Could not re-render the live record -- fall through to the snapshot
         # rather than showing an error page to somebody who asked a reasonable
         # question. The banner below still says the document changed.
 
     banner = _changed_banner(token, sent_on, changed_on) if changed else ""
     return object_documents.render_page(
-        snapshot, banner=banner, chrome=False, pdf=pdf["available"], size=size)
+        snapshot, banner=banner, chrome=False, pdf=pdf["available"], size=size,
+        beacon=True)
+
+
+def POST(request):
+    """The page's own view beacon: stamp opened_at (once) and nothing else.
+    Same token lookup and same 404 as the GET, so it answers no question
+    about which tokens exist that the GET does not already answer."""
+    base = _base_dir()
+    row = _find_by_token(base, request.get("token"))
+    if row is None:
+        return _not_found()
+    _stamp_opened(base, row)
+    return {"status": 200, "content_type": "application/json",
+            "body": '{"ok": true}'}

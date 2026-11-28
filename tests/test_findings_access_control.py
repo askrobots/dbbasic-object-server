@@ -902,8 +902,6 @@ def _sent_document(site):
     return "tok-doc-1"
 
 
-@finding("GET /d/{token} (public) writes sent_documents.opened_at: a state change on a safe method, triggerable by anyone holding the link, a mail scanner or a link prefetcher",
-         "pages.md app-documents / document")
 def test_opening_a_document_link_with_get_does_not_modify_the_record(make_site):
     site = make_site("app-documents")
     token = _sent_document(site)
@@ -928,8 +926,6 @@ def _portal_invoice(site):
     return "tok-inv-1"
 
 
-@finding("GET /pay/{token} (public) writes invoices.portal_views and last_viewed_at (and bumps the invoice's record rev)",
-         "pages.md app-invoices / invoice_portal")
 def test_opening_the_invoice_portal_with_get_does_not_modify_the_invoice(make_site):
     site = make_site("app-invoices")
     token = _portal_invoice(site)
