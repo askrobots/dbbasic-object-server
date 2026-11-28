@@ -2284,6 +2284,21 @@ record mutations require the admin token. With
 `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`, mutations can also be authorized
 by persisted policy rules using `create`, `update`, and `delete`.
 
+A collection whose schema declares a pre-write hook (`hooks.before_write`,
+see [`validation-and-logic.md`](validation-and-logic.md)) runs it on `POST`,
+`PUT` and `DELETE`, after the permission check. A refusal is the hook's own
+4xx status and message with `"code": "hook_rejected"`; a hook that is missing,
+raises, or answers outside its contract is a `500` with
+`"code": "hook_failed"`. Either way nothing is written or deleted:
+
+```json
+{
+  "status": "error",
+  "error": "This time entry is approved and cannot be deleted.",
+  "code": "hook_rejected"
+}
+```
+
 If `data/schemas/{collection}.json` exists, `POST` and `PUT` mutations validate
 known fields before the TSV write. Required fields, create defaults, basic
 scalar types, enum values, length/numeric/pattern rules, and computed/read-only

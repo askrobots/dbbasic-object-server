@@ -7584,8 +7584,13 @@ async def _user_file_allowed(
 
 async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any]) -> bool:
     """Delete a file's record, then its bytes (already authorized). Sends
-    the error and returns False when the record is gone or unreadable."""
+    the error and returns False when the files hook refuses the delete, or
+    the record is gone or unreadable."""
     file_id = str(record.get("id") or "")
+    if not await _delete_allowed_by_hook(
+        send, headers, collection=USER_FILES_COLLECTION, existing=record
+    ):
+        return False
     try:
         object_records.delete_collection_record(
             USER_FILES_COLLECTION, file_id, base_dir=_data_dir(), actor=_record_change_actor(headers)
@@ -9337,6 +9342,24 @@ async def _apply_before_write_hook(
     returns None/{} to allow, {"error", "status"?} to reject (4xx, its own
     message), or {"record": {...}} to transform.
 
+    `action` is "create", "update" or "delete":
+    - create: `record` is the row to be written, `existing` is None,
+      `changes` is the same row.
+    - update: `existing` is the stored row before this write, `record` is
+      that row with the caller's changes applied, `changes` is only what
+      the caller sent.
+    - delete: `existing` is the row about to go, `record` is the same row
+      (the row being acted on, as the permission check sees it), `changes`
+      is {}. A hook may allow or reject a delete. It may NOT transform
+      one: there is nothing to persist, so {"record": ...} in answer to a
+      delete means the hook decided about some other question, and is
+      treated like any other non-contract answer (500, nothing deleted).
+      Before deletes reached hooks at all, a rule such as "approved time
+      is frozen" held against an edit and not against removing the row.
+
+    `existing` (and so `record` on update and delete) is read BEFORE the
+    write lock, so a hook's check is advisory against a concurrent writer.
+
     Ordering and safety:
     - Runs AFTER permission/field checks -- a denied subject never reaches the
       hook, so a hook side effect can't leak that a write was attempted.
@@ -9414,7 +9437,7 @@ async def _apply_before_write_hook(
     transformed = outcome.get("record")
     if transformed is None:
         return record
-    if not isinstance(transformed, dict):
+    if action == "delete" or not isinstance(transformed, dict):
         await _fail()
         return None
     final = dict(transformed)
@@ -9424,6 +9447,32 @@ async def _apply_before_write_hook(
         else:
             final.pop(name, None)
     return final
+
+
+async def _delete_allowed_by_hook(
+    send,
+    headers: dict[str, str],
+    *,
+    collection: str,
+    existing: dict[str, Any],
+) -> bool:
+    """Ask the collection's pre-write hook about a delete (already
+    permission-checked). False when a response has been sent: the hook
+    refused, failed, or answered with a transform.
+
+    One function so that every surface that deletes a record on a caller's
+    behalf (the collection route, /api/files, WebDAV) asks the same way.
+    """
+    hooked = await _apply_before_write_hook(
+        send,
+        headers,
+        collection=collection,
+        action="delete",
+        record=existing,
+        existing=existing,
+        changes={},
+    )
+    return hooked is not None
 
 
 async def _handle_collection_record_create(
@@ -9928,6 +9977,9 @@ async def _handle_collection_record_delete(
         gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
     )
     if permission_check is None:
+        return
+
+    if not await _delete_allowed_by_hook(send, headers, collection=collection, existing=existing):
         return
 
     try:

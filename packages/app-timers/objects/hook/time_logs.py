@@ -54,6 +54,16 @@ def _int(value):
 
 def BEFORE_WRITE(request):
     action = request.get("action")
+    if action not in ("create", "update"):
+        # Every rule below reads "what status would this record have", and
+        # was written when only create and update arrived here. A delete of
+        # an approved entry has that status and no approved `existing`, so
+        # it ran the APPROVAL gate: the owner was refused for "approving
+        # their own hours" and anybody else got a rate stamp back. Neither
+        # is a decision about a delete, so this hook takes no position on
+        # one yet. Whether approved or billed time may be deleted at all is
+        # its own gate, to be written as one.
+        return None
     record = dict(request.get("record") or {})
     existing = request.get("existing") or {}
     changes = request.get("changes") or {}

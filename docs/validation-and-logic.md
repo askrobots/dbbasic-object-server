@@ -58,18 +58,50 @@ For rules the schema can't express, a collection declares a **hook object**:
 
 The object's `BEFORE_WRITE(request)` runs **synchronously inside the generic
 HTTP write path** — after permission checks, before persist — for every public
-create/update on that collection. `request` carries `{collection, action,
-record, existing, changes, subject}`. It returns `None` to allow,
-`{"error": "...", "status": 4xx}` to reject with its own message, or
+create, update **and delete** on that collection. `request` carries
+`{collection, action, record, existing, changes, subject}`. It returns `None`
+to allow, `{"error": "...", "status": 4xx}` to reject with its own message, or
 `{"record": {...}}` to transform (the transformed record still passes full
 schema validation, and can never touch `id`, `owner_id`, or read-only/computed
 fields).
+
+What the request holds depends on `action`:
+
+| `action` | `existing` | `record` | `changes` | may answer |
+|---|---|---|---|---|
+| `"create"` | `None` | the row to be written | the same row | allow, reject, transform |
+| `"update"` | the stored row before this write | that row with the caller's changes applied | only what the caller sent | allow, reject, transform |
+| `"delete"` | the row about to be removed | the same row | `{}` | allow, reject |
+
+`subject` is `{"user_id": ..., "roles": [...]}` in all three.
+
+**Branch on `action` first.** A hook is called for all three and every rule in
+it has to say which it is about. The delete path ran no hook until a review
+found that "approved time is frozen" stopped an edit and not a `DELETE`; when
+deletes started arriving, two shipped hooks that decided "is this being
+approved?" from the record's status mistook the removal of an approved row for
+an approval, and answered with the self-approval refusal. A hook that has no
+rule about deletes starts with
+`if request["action"] not in ("create", "update"): return None`.
+
+A delete cannot be transformed — there is nothing to persist — so a hook that
+answers one with `{"record": ...}` is treated as broken (`500`, nothing
+deleted), like any other answer outside the contract.
+
+`existing` is read before the write lock is taken, so everything a hook checks
+is advisory against a concurrent writer: two requests can both pass the same
+hook and both write. A hook is the right place for a rule about one request;
+it cannot make a rule hold under a race.
 
 The contract is deliberately strict:
 
 - **Fail closed** — a declared hook that is missing, raises, or returns a
   non-contract shape rejects the write. A gate that silently passes on error
   is not a gate.
+- **Every surface that writes on a caller's behalf** — the collection routes,
+  MCP's record tools (which call them), and the file routes (`/api/files`,
+  WebDAV), which create and delete `files` records through their own helpers
+  and ask the `files` hook the same way.
 - **After permissions** — a denied subject never reaches the hook.
 - **Opt-in per collection** — collections without `hooks` pay one cached dict
   lookup; the original latency concern that deferred this feature

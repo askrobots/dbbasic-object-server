@@ -57,6 +57,13 @@ def _setting(base, key, default=""):
 
 def BEFORE_WRITE(request):
     action = request.get("action")
+    if action not in ("create", "update"):
+        # Same guard, same reason, as hook_time_logs: asked about a delete,
+        # the rules below mistook an approved expense for one being
+        # approved and answered with the self-approval refusal or a markup
+        # stamp. This hook takes no position on a delete yet; whether an
+        # approved or billed expense may be deleted is its own gate.
+        return None
     record = dict(request.get("record") or {})
     existing = request.get("existing") or {}
     changes = request.get("changes") or {}

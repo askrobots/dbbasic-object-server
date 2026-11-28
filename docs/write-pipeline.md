@@ -32,6 +32,13 @@ not a gate; a caption that blanks on error is just a blank caption), and
 **hooks run before validation** so that what a hook stamps is still checked
 like any client input.
 
+**A delete is the short version of the same path**: stage 1 (permission,
+checked against the stored row), stage 4, stage 8. The hook is called with
+`action: "delete"` and the row about to go; it may allow or reject, and a
+transform is a broken answer (500, nothing deleted). There is nothing to
+stamp, compute or validate. Until deletes reached stage 4, any rule a hook
+enforced about a settled record could be walked round by deleting it.
+
 ## The fan-out (after the write, same request, best-effort)
 
 Once the record is durably written, the server fans out — in this order,
