@@ -72,11 +72,25 @@ Two corollaries that were learned the hard way and are not obvious:
 
 These do not raise. They just quietly never happen.
 
-**`def EVENT`, with `POST = EVENT` as an alias.** The change dispatcher and
-the scheduler call `EVENT`. An object that declares only `POST` is a
-handler that never runs and never complains. This has been a production
-bug here more than once, and it survives in-process tests that call `POST`
-directly.
+**`def EVENT`, with `POST = EVENT` as an alias.** The change dispatcher
+(and the synchronous HTTP dispatcher) call `EVENT`. The scheduler does
+not: it calls the task's `method`, which is `POST` unless the schedule in
+`dbbasic-package.json` names another (`object_daemon.process_scheduler`,
+`object_packages._normalize_schedules`). So a `HANDLES` object that
+declares only `POST` never runs, and a scheduled object that declares only
+`EVENT` never runs — neither complains. Declaring both names covers both
+callers. This has been a production bug here more than once, and it
+survives in-process tests that call the method directly.
+
+**Reactions are off on a stock install.** Event handlers run only with
+`DBBASIC_ENABLE_EVENT_HANDLERS` (HTTP writes) or
+`DBBASIC_ENABLE_CHANGE_DISPATCH` (the daemon's change-log replay, which
+also covers storage-level writes); both default off. Scheduled passes run
+only in the daemon (`object_daemon.py`), and cron schedules need the
+optional `croniter` (`pip install -e '.[scheduler]'`). When packages
+declare handlers or schedules that cannot run, the server's startup log,
+the daemon's boot banner and `GET /daemon/status` (`daemon.reactions`)
+say so by name — read those before concluding a handler is broken.
 
 **A gate must sum the evidence, not read the cache.** `hook_wallet_entries`
 sums the ledger rather than trusting `wallets.balance_minor`. A gate that

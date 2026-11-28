@@ -52,12 +52,14 @@ import object_cart
 import object_change_dispatch
 import object_computed
 import object_daemon
+import object_daemon_status
 import object_execution
 import object_handlers
 import object_lines
 import object_packages
 import object_records
 import object_server
+import object_stripe
 import python_object_runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1469,8 +1471,73 @@ def test_platform_fact_with_stock_flags_a_payment_in_full_leaves_the_invoice_sen
     assert _paid_state(env, "inv2") == ("paid", 2000, 0)
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING P2: croniter is imported optionally by object_daemon (:29-32) but is in no dependency group of pyproject.toml, and install.sh installs only .[server], so no cron schedule can fire on a stock install, see config-inventory/handlers.md")
+def _lifespan_startup_stderr(capsys):
+    """Boot the ASGI app's lifespan once and return what it said on stderr."""
+    async def boot():
+        messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+
+        async def receive():
+            return next(messages)
+
+        async def send(message):
+            pass
+
+        await object_server.app({"type": "lifespan"}, receive, send)
+
+    capsys.readouterr()
+    asyncio.run(boot())
+    return capsys.readouterr().err
+
+
+def test_platform_inert_handlers_are_named_at_boot_and_in_daemon_status(env, capsys):
+    """event-handlers-off-on-a-stock-install, made visible. The flags keep
+    their default (off) -- turning reactions on is the operator's call --
+    but a box whose installed packages declare handlers that cannot run now
+    says so by name: in the server's startup log and in /daemon/status
+    (daemon.reactions), instead of an invoice that silently never flips."""
+    env.install("app-settings", "app-invoices", "app-payments")
+    assert object_handlers.handlers_enabled() is False
+    assert object_change_dispatch.change_dispatch_enabled(base_dir=env.data_dir) is False
+
+    reactions = object_daemon_status.reactions_status(
+        base_dir=env.data_dir, object_roots=[env.object_root])
+    assert reactions["status"] == "degraded"
+    inert = next(p for p in reactions["problems"] if p["id"] == "handlers_inert")
+    assert "system_invoice_status" in inert["impact"]
+    assert "DBBASIC_ENABLE_CHANGE_DISPATCH" in inert["fix"]
+
+    err = _lifespan_startup_stderr(capsys)
+    assert "Reactions NOT RUNNING (handlers_inert)" in err
+    assert "system_invoice_status" in err
+
+    status, payload = env.http("GET", "/daemon/status")
+    assert status == 200
+    assert "handlers_inert" in [p["id"] for p in payload["daemon"]["reactions"]["problems"]]
+
+    # app-invoices also installs cron schedules (invoice aging); whether
+    # croniter is present is this machine's business, so it is set aside
+    # here and pinned by the croniter tests below.
+    def ids(**kwargs):
+        return [p["id"] for p in object_daemon_status.reactions_status(
+            base_dir=env.data_dir, object_roots=[env.object_root], **kwargs)["problems"]
+            if p["id"] != "cron_needs_croniter"]
+
+    # HTTP handlers on, replay off: storage-level writes still reach nothing.
+    env.enable_handlers()
+    assert ids() == ["storage_writes_unreacted", "daemon_not_running"]
+
+    # Both on, but no daemon has run: the replay (and the schedules) never happen.
+    env.monkeypatch.setenv(object_change_dispatch.ENABLE_ENV, "true")
+    assert ids() == ["daemon_not_running"]
+
+    # A live daemon heartbeat clears it; a stale one does not.
+    object_daemon._last_beat = 0.0
+    object_daemon._beat(env.data_dir)
+    assert ids() == []
+    later = int(time.time()) + object_daemon_status.DAEMON_STALE_AFTER_SECONDS + 5
+    assert ids(now=later) == ["daemon_not_running"]
+
+
 def test_platform_croniter_is_declared_where_a_stock_install_would_get_it():
     """FACT (b), checked: `dependencies = []` and the dev/test/server extras
     (pyproject.toml:36-52) never name croniter; scripts/install.sh:91 runs
@@ -1517,11 +1584,20 @@ def test_platform_fact_without_croniter_a_cron_task_is_never_scheduled_and_never
     """FACT (b), behaviour: with croniter absent (which is what a stock
     install has; it is absent from this test environment too)
     _calculate_next_run returns None for a cron task (object_daemon.py:
-    246-251), process_scheduler `continue`s past it (:157-160) and nothing
-    is logged or recorded. The only trace is one boot line
-    ("Croniter: NOT installed (cron tasks disabled)", :1965)."""
+    246-251) and process_scheduler `continue`s past it. That part is
+    still true -- the task cannot run without croniter. What changed is
+    that it is no longer SILENT: the reason is recorded on the task, logged
+    as an ERROR once per daemon process, and reported by /daemon/status
+    (daemon.reactions, problem cron_needs_croniter). It used to leave no
+    trace but one boot line."""
     objects_dir, data_dir = _scheduler_objects(tmp_path, monkeypatch)
     monkeypatch.setattr(object_daemon, "croniter", None)
+    monkeypatch.setattr(object_daemon, "_REPORTED_UNSCHEDULABLE", set())
+    import importlib.util
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: None if name == "croniter"
+                        else real_find_spec(name, *a, **k))
     task = {"id": "aging", "object_id": "system_post_only", "method": "POST",
             "payload": {}, "schedule": "* * * * *", "type": "cron",
             "status": "active"}
@@ -1534,6 +1610,14 @@ def test_platform_fact_without_croniter_a_cron_task_is_never_scheduled_and_never
     assert after.get("next_run") is None
     assert after.get("run_count", 0) == 0
     assert not (data_dir / "ran.txt").exists()
+    assert "croniter is not installed" in after["error"]
+
+    reactions = object_daemon_status.reactions_status(
+        base_dir=data_dir, object_roots=[objects_dir])
+    assert reactions["status"] == "degraded"
+    problems = {problem["id"]: problem for problem in reactions["problems"]}
+    assert "aging" in problems["cron_needs_croniter"]["impact"]
+    assert "daemon_not_running" in problems
 
 
 def test_platform_fact_the_scheduler_calls_the_tasks_method_which_defaults_to_post(

@@ -451,6 +451,39 @@ reachable only from a private admin surface. The first install path writes
 objects and schemas, creates seed TSV files only when no data exists, and
 rejects permissions/migrations until merge/run semantics are explicit.
 
+## Reactions and Scheduled Passes
+
+Installing a package does not by itself make its reactions run. Three
+separate things have to be true, and on a stock install none of them is:
+
+- **Event handlers** (`HANDLES` objects: an invoice flipping to paid, a
+  journal composing, a sale moving stock) run only when
+  `DBBASIC_ENABLE_EVENT_HANDLERS=true` (writes made over HTTP) and/or
+  `DBBASIC_ENABLE_CHANGE_DISPATCH=true` (the daemon replays the change log,
+  which also reaches writes actions, runners and webhooks make at storage
+  level -- a Stripe payment, a checkout, a shipment). Both default off.
+  Turning them on is a deliberate act: read the open handler findings
+  (tax basis, order totals) before you do.
+- **Scheduled passes** (invoice aging, recurring journals, the biller, the
+  usage rollup, tracking polls) run only in the daemon, `object_daemon.py`.
+  `install.sh` does not create a service for it.
+- **Cron schedules** -- every schedule the shipped packages declare --
+  need `croniter`, which is an optional extra and not installed by
+  `install.sh` (`.[server]`). Install it into the server's virtualenv with
+  `pip install -e '.[server,scheduler]'`.
+
+None of this is silent any more. The server's startup log prints one
+`[dbbasic] Reactions NOT RUNNING (...)` line per gap, naming the handler
+objects or schedules affected and the setting that fixes it; the daemon's
+boot banner prints a `Reactions:` block; and
+`GET /daemon/status` reports `daemon.reactions` with `status`, the flags,
+whether a daemon heartbeat (`data/.daemon_heartbeat`, touched every 30s
+by a running daemon) is fresh, and a `problems` list
+(`handlers_inert`, `storage_writes_unreacted`, `cron_needs_croniter`,
+`daemon_not_running`). A cron task that cannot be scheduled also carries
+the reason in its own `error` field (`GET /daemon/scheduler/tasks`) and is
+logged as an ERROR once per daemon start.
+
 ## Minimal Object
 
 Create one object so the VM can prove execution, state, and logs:

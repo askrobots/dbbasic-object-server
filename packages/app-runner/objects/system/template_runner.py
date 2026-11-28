@@ -432,9 +432,11 @@ def _execute_one(base, run, timeout):
 
 
 def EVENT(request):
-    """The daemon entry point. EVENT with POST aliased, because the
-    scheduler calls EVENT and declaring only POST is a pass that silently
-    never runs -- a real production bug here, twice."""
+    """The daemon entry point. EVENT with POST aliased, because the change
+    dispatcher calls EVENT while the scheduler calls the task's `method`
+    (POST unless the schedule names another), so an object that is both a
+    handler and a scheduled pass needs both names -- declaring only one is
+    a pass that silently never runs, a real production bug here, twice."""
     request = request or {}
     base = _base_dir()
 

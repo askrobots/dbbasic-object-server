@@ -16,10 +16,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import object_change_dispatch
 import object_events
+import object_handlers
 import object_state
 from object_namespace import find_trigger_file, get_object_roots
 from object_versions import DEFAULT_DATA_DIR
+
+# The daemon touches this file in the data dir on every poll loop
+# (object_daemon._beat), throttled to once per DAEMON_HEARTBEAT_EVERY
+# seconds. It is one small file, overwritten, never appended -- bounded by
+# construction. Its only reader is reactions_status below: "is any daemon
+# actually running against this data dir?" had no answer before, so a box
+# with a dozen scheduled passes and no daemon looked exactly like a quiet one.
+DAEMON_HEARTBEAT_NAME = ".daemon_heartbeat"
+DAEMON_HEARTBEAT_EVERY = 30
+# A heartbeat older than this means no daemon is running here now.
+DAEMON_STALE_AFTER_SECONDS = 600
 
 
 def daemon_status(
@@ -64,6 +77,8 @@ def daemon_status(
             "mode": "polling",
             "croniter_available": importlib.util.find_spec("croniter") is not None,
             "object_roots": {"count": len(roots)},
+            "reactions": reactions_status(base_dir=data_dir, object_roots=roots,
+                                          now=current_time),
             "triggers": {
                 "scheduler": {"object_id": "scheduler", "source_present": scheduler_source},
                 "queue": {"object_id": "queue", "source_present": queue_source},
@@ -75,6 +90,136 @@ def daemon_status(
         "events": events,
         "cleanup": cleanup,
     }
+
+
+def reactions_status(
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    object_roots: Iterable[Path | str] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Would the reactions installed packages declare actually run here?
+
+    Read-only, like object_books_status: it changes nothing, it only says
+    out loud what used to be silent. Four ways an installed app quietly
+    does nothing, each found on a real install:
+
+      handlers_inert        system objects declare HANDLES, but neither
+                            DBBASIC_ENABLE_EVENT_HANDLERS nor
+                            DBBASIC_ENABLE_CHANGE_DISPATCH is set (the
+                            default), so no invoice flips to paid, no
+                            journal composes, no stock moves.
+      storage_writes_unreacted
+                            handlers are on for HTTP writes only; writes an
+                            action, runner or webhook makes at storage
+                            level reach no handler without change dispatch.
+      cron_needs_croniter   active cron schedules exist and croniter is not
+                            installed, so the daemon can never compute a
+                            next run for them.
+      daemon_not_running    there is daemon work (active schedules, or the
+                            change-dispatch replay) and no daemon heartbeat
+                            in this data dir, or only a stale one.
+
+    Problems are reported only when something is installed that they
+    affect -- a box with no handlers and no schedules has nothing to say.
+    The flags' defaults are NOT changed here; turning reactions on is an
+    operator decision (see docs/single-vm-deployment.md).
+    """
+    data_dir = Path(base_dir)
+    current = int(time.time() if now is None else now)
+    roots = None if object_roots is None else [Path(root) for root in object_roots]
+
+    try:
+        index = object_handlers.build_index(roots)
+    except Exception:  # a status read must never raise
+        index = {}
+    handler_ids = sorted({object_id for ids in index.values() for object_id in ids})
+    http_on = object_handlers.handlers_enabled()
+    replay_on = object_change_dispatch.change_dispatch_enabled(base_dir=data_dir)
+
+    try:
+        tasks, _invalid = _prefixed_json_rows(data_dir, "scheduler", "task_")
+    except Exception:
+        tasks = []
+    active = [t for t in tasks if _status_name(t.get("status")) == "active"]
+    cron = [t for t in active if str(t.get("type") or "") == "cron"]
+    croniter_available = importlib.util.find_spec("croniter") is not None
+
+    heartbeat = data_dir / DAEMON_HEARTBEAT_NAME
+    try:
+        last_seen = int(heartbeat.stat().st_mtime)
+    except OSError:
+        last_seen = None
+    daemon_running = last_seen is not None and current - last_seen <= DAEMON_STALE_AFTER_SECONDS
+
+    problems: list[dict[str, str]] = []
+    if handler_ids and not http_on and not replay_on:
+        problems.append({
+            "id": "handlers_inert", "severity": "error",
+            "impact": (f"{len(handler_ids)} installed handler object(s) declare HANDLES "
+                       f"({_names(handler_ids)}) and none of them runs: "
+                       f"{object_handlers.HANDLERS_ENABLED_ENV} and "
+                       f"{object_change_dispatch.ENABLE_ENV} are both unset"),
+            "fix": (f"set {object_change_dispatch.ENABLE_ENV}=true (and run the daemon) "
+                    f"and/or {object_handlers.HANDLERS_ENABLED_ENV}=true"),
+        })
+    elif handler_ids and http_on and not replay_on:
+        problems.append({
+            "id": "storage_writes_unreacted", "severity": "warning",
+            "impact": ("handlers run for HTTP writes only: writes that actions, "
+                       "scheduled runners and webhooks make at storage level reach "
+                       f"no handler while {object_change_dispatch.ENABLE_ENV} is unset"),
+            "fix": f"set {object_change_dispatch.ENABLE_ENV}=true and run the daemon",
+        })
+    if cron and not croniter_available:
+        problems.append({
+            "id": "cron_needs_croniter", "severity": "error",
+            "impact": (f"{len(cron)} active cron schedule(s) ({_names(_task_names(cron))}) "
+                       "can never run: croniter is not installed, so the daemon "
+                       "cannot compute their next run"),
+            "fix": "pip install -e '.[scheduler]' (croniter) in the server's virtualenv",
+        })
+    if (active or replay_on) and not daemon_running:
+        work = []
+        if active:
+            work.append(f"{len(active)} active scheduled task(s)")
+        if replay_on:
+            work.append("the change-dispatch replay")
+        seen = ("no daemon has ever run against this data dir" if last_seen is None
+                else f"the daemon was last seen {current - last_seen}s ago")
+        problems.append({
+            "id": "daemon_not_running", "severity": "error",
+            "impact": f"{' and '.join(work)} need the daemon, and {seen}",
+            "fix": "run `python object_daemon.py` as a service alongside the server",
+        })
+
+    return {
+        "status": "degraded" if any(p["severity"] == "error" for p in problems) else "ok",
+        "handlers": {
+            "objects": len(handler_ids),
+            "event_handlers_enabled": http_on,
+            "change_dispatch_enabled": replay_on,
+        },
+        "schedules": {
+            "active": len(active),
+            "active_cron": len(cron),
+            "croniter_available": croniter_available,
+        },
+        "daemon": {
+            "running": daemon_running,
+            "last_seen": _epoch_iso(last_seen),
+        },
+        "problems": problems,
+    }
+
+
+def _task_names(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
+    return sorted(str(t.get("id") or t.get("object_id") or "?") for t in tasks)
+
+
+def _names(items: list[str], limit: int = 6) -> str:
+    shown = ", ".join(items[:limit])
+    return shown + (f", and {len(items) - limit} more" if len(items) > limit else "")
 
 
 def _scheduler_status(base_dir: Path, source_present: bool, now: int) -> dict[str, Any]:

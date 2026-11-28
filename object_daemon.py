@@ -37,6 +37,7 @@ import object_books_status
 import object_change_dispatch
 import object_collections
 import object_connectors
+import object_daemon_status
 import object_email
 import object_events
 import object_identity
@@ -117,6 +118,66 @@ def log(msg, level='INFO'):
     print(f"[{ts}] [{level}] {msg}")
 
 
+_last_beat = 0.0
+
+
+def _beat(base_dir, *, now=None):
+    """Touch the data dir's daemon heartbeat (object_daemon_status.
+    DAEMON_HEARTBEAT_NAME), at most once per DAEMON_HEARTBEAT_EVERY seconds.
+    It is what lets /daemon/status and the server's startup line say "no
+    daemon is running" instead of a box with scheduled passes simply looking
+    quiet. One small file, overwritten in place: bounded by construction."""
+    global _last_beat
+    current = time.time() if now is None else now
+    if current - _last_beat < object_daemon_status.DAEMON_HEARTBEAT_EVERY:
+        return
+    _last_beat = current
+    try:
+        path = Path(base_dir) / object_daemon_status.DAEMON_HEARTBEAT_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": os.getpid(), "at": int(current)}) + "\n")
+    except OSError as exc:
+        log(f"Heartbeat not written: {exc}", 'WARN')
+
+
+# Task ids already reported as unschedulable in this process, so the ERROR
+# line appears once per task per daemon start rather than once per poll.
+_REPORTED_UNSCHEDULABLE: set[str] = set()
+
+
+def _unschedulable_reason(task) -> str | None:
+    """Why a task can never get a next run, or None when it can.
+
+    A cron task with croniter missing, or with an expression croniter
+    rejects, used to be skipped with no trace at all (the only hint was one
+    boot line about croniter), so a stock install ran none of its 15
+    package schedules and nothing anywhere said so."""
+    task_type = task.get('type', '')
+    if task_type == 'cron':
+        if not croniter:
+            return ("croniter is not installed, so this cron schedule can never "
+                    "run; install the 'scheduler' extra: pip install -e '.[scheduler]'")
+        return f"cron expression {task.get('schedule', '')!r} is not valid"
+    if task_type == 'onetime':
+        return f"onetime schedule {task.get('schedule', '')!r} is not an ISO timestamp"
+    return f"unknown schedule type {task_type!r} (expected cron or onetime)"
+
+
+def _report_unschedulable(obj, key, task):
+    """Record on the task itself (visible in GET /daemon/scheduler/tasks and
+    counted by /daemon/status) and log once per process -- never a silent
+    skip."""
+    reason = _unschedulable_reason(task)
+    if task.get('error') != reason:
+        task['error'] = reason
+        obj.state_manager.set(key, json.dumps(task))
+    task_id = str(task.get('id') or key)
+    if task_id not in _REPORTED_UNSCHEDULABLE:
+        _REPORTED_UNSCHEDULABLE.add(task_id)
+        log(f"Scheduler: task {task_id} ({task.get('object_id')}) cannot be "
+            f"scheduled: {reason}", 'ERROR')
+
+
 def _object_roots() -> list[Path]:
     """Return object source roots in lookup order."""
     return get_object_roots()
@@ -157,8 +218,10 @@ def process_scheduler(runtime: ObjectRuntime):
         if next_run is None:
             next_run = _calculate_next_run(task)
             if next_run is None:
+                _report_unschedulable(obj, key, task)
                 continue
             task['next_run'] = next_run
+            task.pop('error', None)
             obj.state_manager.set(key, json.dumps(task))
 
         if next_run > now:
@@ -1962,7 +2025,7 @@ def main():
         print(f"Scheduler: {'enabled' if _find_trigger_file('scheduler') else 'no scheduler object'}")
         print(f"Queue: {'enabled' if _find_trigger_file('queue') else 'no queue object'}")
         print(f"Events: {'enabled' if _find_trigger_file('events') else 'no events object'}")
-    print(f"Croniter: {'available' if croniter else 'NOT installed (cron tasks disabled)'}")
+    print(f"Croniter: {'available' if croniter else 'NOT installed (cron tasks cannot run; pip install -e .[scheduler])'}")
     print(f"Rate limit cleanup: {'enabled' if (Path(base_dir) / 'ratelimit').exists() else 'no ratelimit dir yet'}")
     print(f"Compaction interval: {_env_int(COMPACTION_INTERVAL_SECONDS_ENV, _DEFAULT_COMPACTION_INTERVAL_SECONDS)}s")
     _startup_rules = auto_transition_rules_from_env()
@@ -2006,6 +2069,21 @@ def main():
                 print(f"  - {_problem.get('id')}: {_problem.get('impact')}")
     except Exception as _exc:  # never let a status check stop the daemon
         print(f"Books: status unavailable ({_exc})")
+    # Same posture for reactions: packages that declare handlers or
+    # schedules which cannot run here are named at boot, not discovered
+    # weeks later as invoices that never flipped to paid.
+    try:
+        _reactions = object_daemon_status.reactions_status(base_dir=base_dir)
+        if not _reactions["problems"]:
+            print("Reactions: every installed handler and schedule can run")
+        else:
+            print("Reactions: NOT ALL RUNNING")
+            for _problem in _reactions["problems"]:
+                if _problem["id"] == "daemon_not_running":
+                    continue  # this process IS the daemon
+                print(f"  - {_problem['id']}: {_problem['impact']} -- {_problem['fix']}")
+    except Exception as _exc:
+        print(f"Reactions: status unavailable ({_exc})")
     _smtp_config = object_email.smtp_config_from_env()
     if not object_email.email_pass_enabled(base_dir=base_dir):
         _email_state = "disabled (email_enabled flag off)"
@@ -2060,6 +2138,7 @@ def main():
     last_event_cleanup = 0.0
 
     while _running:
+        _beat(base_dir)
         if runtime is not None:
             try:
                 process_scheduler(runtime)

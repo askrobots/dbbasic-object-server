@@ -14096,11 +14096,25 @@ def _note_analytics_posture_once() -> None:
           file=sys.stderr)
 
 
+def _note_reactions_posture() -> None:
+    """Name, at boot, the installed handlers and schedules that cannot run here
+    (flags off, croniter missing, no daemon) -- object_daemon_status.reactions_status.
+    They used to do nothing in silence. Never raises; changes nothing."""
+    try:
+        problems = object_daemon_status.reactions_status(base_dir=_data_dir())["problems"]
+    except Exception as exc:  # noqa: BLE001
+        problems = [{"id": "unavailable", "impact": str(exc)[:200], "fix": "see GET /daemon/status"}]
+    for problem in problems:
+        print(f"[dbbasic] Reactions NOT RUNNING ({problem['id']}): {problem['impact']} "
+              f"-- {problem['fix']}", file=sys.stderr)
+
+
 async def _handle_lifespan(receive, send) -> None:
     while True:
         message = await receive()
         if message["type"] == "lifespan.startup":
             _note_analytics_posture_once()
+            _note_reactions_posture()
             await send({"type": "lifespan.startup.complete"})
         elif message["type"] == "lifespan.shutdown":
             await _shutdown_worker_pool()

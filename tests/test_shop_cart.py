@@ -1053,14 +1053,28 @@ def test_a_totals_recompute_never_zeroes_tax_it_cannot_see(tmp_path, monkeypatch
         "invoices", quoted["invoice_id"], base_dir=data_dir)
     assert int(invoice["total_cents"]) == quoted["total_cents"]
 
-    # Now run the recompute the live server runs on every line write.
-    object_execution.execute_object(
-        RUNTIME,
-        object_execution.ObjectExecutionRequest(
-            "system_invoice_totals", method="EVENT",
-            payload={"collection": "invoice_lines", "action": "created",
-                     "record_id": ""}),
-        roots=[PACKAGES / "app-invoices" / "objects"])
+    # Now run the recompute the live server runs on every line write, with
+    # the payload the dispatcher really sends: the RAW verb in `action`, the
+    # participle only in `event`, and a real record id. (This test used to
+    # send action "created" and record_id "", which invoice_totals returns
+    # on at its first guard -- so it passed whether or not the fold's
+    # "must not replace a value it cannot reproduce" rule existed.)
+    lines = [line for line in object_records.read_collection_records(
+                 "invoice_lines", base_dir=data_dir)
+             if line["invoice_id"] == quoted["invoice_id"]]
+    assert sorted(line["description"] for line in lines) == ["Mug", "Shipping"]
+    for line in lines:
+        ran = object_execution.execute_object(
+            RUNTIME,
+            object_execution.ObjectExecutionRequest(
+                "system_invoice_totals", method="EVENT",
+                payload={"event": "invoice_lines.record.created",
+                         "collection": "invoice_lines", "action": "create",
+                         "record_id": line["id"]}),
+            roots=[PACKAGES / "app-invoices" / "objects"])
+        assert ran.ok, ran.error
+        # Proof the fold was reached for this line, not skipped at a guard.
+        assert ran.result.get("invoice_id") == quoted["invoice_id"], ran.result
 
     after = object_records.get_collection_record(
         "invoices", quoted["invoice_id"], base_dir=data_dir)

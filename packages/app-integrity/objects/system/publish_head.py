@@ -280,9 +280,10 @@ def _anchor_one(base, collection, endpoints, anchors, *, own_base_url=""):
 def EVENT(request):
     """The daemon entry point.
 
-    Named EVENT with POST aliased below because the change dispatcher and
-    the scheduler call EVENT -- declaring only POST is a pass that silently
-    never runs, which has been a real production bug here twice.
+    Named EVENT with POST aliased below because the change dispatcher calls
+    EVENT while the scheduler calls the task's `method` (POST unless the
+    schedule names another) -- declaring only one of the two is a pass that
+    silently never runs, which has been a real production bug here twice.
     """
     request = request or {}
     base = _base_dir()

@@ -50,6 +50,17 @@ server = [
     # for realtime push. Without it uvicorn rejects websocket connections.
     "websockets>=12.0",
 ]
+# The daemon's scheduler computes the next run of a cron schedule with
+# croniter. Every schedule the shipped packages declare is cron, so without
+# this extra no scheduled pass (invoice aging, recurring journals, the
+# biller, tracking polls) can run. It is not in `server` because the server
+# itself never needs it and the base install stays dependency-free; a box
+# that runs the daemon installs `.[server,scheduler]`. A missing croniter is
+# reported loudly (daemon boot, GET /daemon/status, the task's own error),
+# never skipped in silence.
+scheduler = [
+    "croniter>=2.0",
+]
 
 [project.urls]
 Homepage = "https://dbbasic.com"
