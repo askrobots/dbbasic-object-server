@@ -43,7 +43,9 @@ import contextlib
 import hashlib
 import hmac
 import json
+import socket
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -1276,7 +1278,16 @@ def test_m11_usage_is_bucketed_by_when_it_occurred_not_by_the_current_period(env
 STRIPE_WEBHOOK_SECRET = "whsec_findings_test"
 
 
+def _no_network(*args, **kwargs):
+    raise AssertionError("a test tried to open a network connection")
+
+
 def _stripe(env):
+    # Nothing on the webhook path calls out, and it must stay that way in
+    # a test: every route to a socket is stubbed BEFORE the object runs.
+    env.monkeypatch.setattr(object_stripe, "_default_transport", _no_network)
+    env.monkeypatch.setattr(urllib.request.OpenerDirector, "open", _no_network)
+    env.monkeypatch.setattr(socket.socket, "connect", _no_network)
     env.install("app-settings", "app-invoices", "app-payments")
     env.monkeypatch.setenv("DBBASIC_STRIPE_SECRET_KEY", "sk_test_findings")
     env.monkeypatch.setenv("DBBASIC_STRIPE_WEBHOOK_SECRET", STRIPE_WEBHOOK_SECRET)
@@ -1319,8 +1330,6 @@ def test_m6_a_paid_usd_session_records_one_payment(env):
     assert len(env.rows("payments")) == 1
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M6: when payments cannot be read the webhook answers 200 'duplicate', so Stripe stops redelivering and a payment the customer made is never recorded, see config-inventory/handlers.md")
 def test_m6_unreadable_payments_do_not_acknowledge_the_event_as_a_duplicate(env):
     """The webhook's own contract: 2xx for handled and deliberately ignored
     events, because anything else makes Stripe redeliver. An event it could
@@ -1334,8 +1343,6 @@ def test_m6_unreadable_payments_do_not_acknowledge_the_event_as_a_duplicate(env)
                    f"{result}")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M6: the webhook never reads payment_status, so a checkout.session.completed whose payment_status is 'unpaid' (delayed-notification methods) is recorded as 2500.00 received, see config-inventory/handlers.md")
 def test_m6_an_unpaid_checkout_session_records_no_received_payment(env):
     """Stripe sends checkout.session.completed with payment_status "unpaid"
     for delayed methods (bank debits, vouchers); the money, if it ever
@@ -1348,8 +1355,6 @@ def test_m6_an_unpaid_checkout_session_records_no_received_payment(env):
            "payments recorded for a session whose payment_status is 'unpaid'")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M6: the webhook never compares the session currency with the invoice currency, so 2500 JPY is recorded as 2500 cents received on a USD invoice, see config-inventory/handlers.md")
 def test_m6_a_session_in_another_currency_is_not_recorded_as_invoice_cents(env):
     _stripe(env)
     result = _stripe_event(env, "evt_3", amount=2500, payment_status="paid",

@@ -66,10 +66,14 @@ def signed(payload: bytes, *, secret=SECRET, when=None):
 
 
 def event_bytes(*, event_id="evt_1", event_type="checkout.session.completed",
-                invoice_id="inv-1", amount=250000, session_id="cs_1"):
+                invoice_id="inv-1", amount=250000, session_id="cs_1",
+                payment_status="paid", currency="usd"):
+    # payment_status and currency are always present on a real Checkout
+    # Session, and the webhook now refuses to record money without them.
     return json.dumps({
         "id": event_id, "type": event_type, "created": 1785000000,
         "data": {"object": {"id": session_id, "amount_total": amount,
+                            "payment_status": payment_status, "currency": currency,
                             "metadata": ({"invoice_id": invoice_id} if invoice_id else {})}},
     }).encode()
 

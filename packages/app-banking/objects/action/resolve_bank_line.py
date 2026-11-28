@@ -165,6 +165,23 @@ def POST(request):
                 return {"status": 400,
                         "error": ("nsf needs payment_id (or a line already matched to a "
                                   "payment) so the right payment can be bounced.")}
+            basis = _setting(base, "payments.accounting_basis", "cash")
+            counter_key = ("payments.journal.receivable_account" if basis == "accrual"
+                           else "payments.journal.revenue_account")
+            counter = _setting(base, counter_key)
+            book_cash = _setting(base, "payments.journal.cash_account") or cash
+            # Refuse BEFORE bouncing when the payment is on the books and its
+            # reversal cannot be: bouncing it anyway used to return 200 with
+            # the journal "skipped", leaving cash and revenue overstated. A
+            # payment that never reached the ledger has nothing to reverse,
+            # so it still bounces (the harm the mapping guards is nil there).
+            booked = object_finance.find_journal_by_provenance(
+                base, f"payments/{payment_id}") is not None
+            if booked and (not counter or not book_cash):
+                return {"status": 409,
+                        "error": (f"Payment {payment_id} is on the books, but its reversal "
+                                  f"cannot be: set app_settings {counter_key} "
+                                  f"({basis} basis) first. Nothing was changed.")}
             if payment.get("status") != "bounced":
                 try:
                     object_records.update_collection_record(
@@ -173,12 +190,9 @@ def POST(request):
                 except Exception as exc:
                     return {"status": 409,
                             "error": f"Could not bounce payment {payment_id}: {str(exc)[:160]}"}
-            basis = _setting(base, "payments.accounting_basis", "cash")
-            counter = _setting(base, "payments.journal.receivable_account") if basis == "accrual" \
-                else _setting(base, "payments.journal.revenue_account")
-            book_cash = _setting(base, "payments.journal.cash_account") or cash
             if not counter:
-                journal = {"ok": True, "skipped": "payment accounts unconfigured"}
+                journal = {"ok": True, "skipped": "payment accounts unconfigured "
+                                                  "(no original entry to reverse)"}
             else:
                 # Same marker system_books stamps, so whichever path composes
                 # the reversal first, the other is a no-op.

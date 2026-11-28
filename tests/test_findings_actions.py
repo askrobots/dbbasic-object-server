@@ -763,12 +763,6 @@ def nsf_shop(tmp_path, monkeypatch):
     return data_dir
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: resolve_bank_line kind=nsf bounces the payment and resolves the "
-    "bank line, then returns 200 with journal={'skipped': 'payment accounts "
-    "unconfigured'} and NO reversal when the books mapping is missing; the "
-    "payment's original journal stays on the books, see "
-    "config-inventory/hooks-actions.md"))
 def test_nsf_with_no_books_mapping_is_refused_not_a_silent_200(
         tmp_path, monkeypatch):
     """The payment was journaled while the mapping existed. The mapping is
