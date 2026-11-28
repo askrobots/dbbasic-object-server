@@ -948,7 +948,7 @@ def test_the_page_says_what_to_configure_when_no_funnel_is_set(
     page_env(tmp_path, monkeypatch,
              views=[view("a", "/shop", at="") for _ in range(2)],
              goals=[conversion("order_confirmed", source="orders/ord-1")])
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
 
     assert "No funnel is configured" in body
     assert "analytics.funnel_steps" in body
@@ -964,7 +964,7 @@ def test_the_page_renders_a_configured_funnel(tmp_path, monkeypatch):
         views=[view("a", "/shop", at=""), view("a", "/checkout", at=""),
                view("b", "/shop", ip="10.0.0.2", at="")],
         goals=[conversion("order_confirmed", source="orders/ord-1")])
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
 
     assert "No funnel is configured" not in body
     assert "IP-stitched" in body
@@ -976,14 +976,14 @@ def test_the_page_reports_a_broken_funnel_setting_rather_than_an_empty_one(
     page_env(tmp_path, monkeypatch,
              settings=(("analytics.funnel_steps", "{nope"),),
              views=[view("a", "/shop", at="")])
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "could not be read" in body
 
 
 def test_the_page_shows_new_versus_returning_with_the_floor_note(
         tmp_path, monkeypatch):
     page_env(tmp_path, monkeypatch, views=[view("a", "/shop", at="")])
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "New versus returning" in body
     assert "floor, never a census" in body.lower() or "A floor, never a census" in body
     assert "cleared cookie" in body
@@ -993,7 +993,7 @@ def test_the_page_lists_goals_by_event_type(tmp_path, monkeypatch):
     page_env(tmp_path, monkeypatch, views=[view("a", "/shop", at="")],
              goals=[conversion("order_confirmed", source="orders/ord-1"),
                     conversion("payment_received", source="payments/pay-1")])
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "order_confirmed" in body and "payment_received" in body
 
 
@@ -1005,7 +1005,7 @@ def test_the_page_says_so_when_conversions_was_never_installed(
     stage_collection(data_dir, "app-analytics", "page_views")
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
     monkeypatch.setenv("DBBASIC_ANALYTICS", "on")
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "No <code>conversions</code> collection" in body
 
 
@@ -1014,7 +1014,7 @@ def test_the_page_still_says_an_ip_is_not_a_person(tmp_path, monkeypatch):
     all. The day that note disappears is the day this page starts
     over-claiming."""
     page_env(tmp_path, monkeypatch, views=[view("a", "/shop", at="")])
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "distinct IP address" in body
     assert "dbbasic_visitor" in body
     assert "Do Not Track" in body
@@ -1028,7 +1028,7 @@ def test_the_page_does_not_answer_new_versus_returning_when_no_cookie_is_set(
     disagreeing with /privacy, which says no identifier is stored."""
     page_env(tmp_path, monkeypatch, views=[view("a", "/shop", at="")])
     monkeypatch.delenv("DBBASIC_ANALYTICS_VISITOR_COOKIE", raising=False)
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "Not measured on this server" in body
     assert "% returning" not in body
     assert "asks the browser to remember nothing at all" in body

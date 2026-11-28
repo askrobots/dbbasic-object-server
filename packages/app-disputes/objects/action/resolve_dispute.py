@@ -65,6 +65,7 @@ rather than recomputed here.
 import os
 from datetime import date, datetime, timezone
 
+import object_access
 import object_execution
 import object_ids
 import object_records
@@ -289,6 +290,15 @@ def POST(request):
         dispute = object_records.get_collection_record("disputes", dispute_id,
                                                        base_dir=base)
     except Exception:
+        return {"status": 404, "error": f"No such dispute: {dispute_id}"}
+    # Only someone the disputes API would let UPDATE this dispute may
+    # resolve it. Every write below is a trusted server-side write, so this
+    # object is the only gate -- it used to let any signed-in user close
+    # (and compensate) anyone's dispute (bug-reports/2026-11-28-06-14-26).
+    # Asked first, before even the already-resolved answer, which carries
+    # the resolution; refused reads exactly like missing.
+    if not object_access.Access(request.get("_identity"), base_dir=base).can(
+            "update", "disputes", dispute):
         return {"status": 404, "error": f"No such dispute: {dispute_id}"}
 
     status = _text(dispute.get("status"))

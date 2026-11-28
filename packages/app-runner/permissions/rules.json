@@ -12,7 +12,15 @@
       "principal": "registered",
       "actions": ["read"],
       "collection": "template_runs",
-      "reason": "READ ONLY, and the absence of update is the enforcement of the state machine: the only hands that may move a run between statuses are the runner and the sweeper, in process, walking the transitions the schema declares. A person who could PUT a run from abandoned back to queued through the API would be re-running a paid, non-idempotent provider call from a form field. No create either -- action_run_template is the one door in, because a run typed by hand is a job with no hold behind it, which the runner would execute for free"
+      "row_filter": {"owner_id": "$user_id"},
+      "reason": "a person reads THEIR OWN runs: a run carries the stamped rendered_body and instructions of a template that may be private, the form_data somebody typed, and the output and error, so a registered read with no row filter handed every user every other user's work (bug-reports/2026-11-28-06-14-31). READ ONLY, and the absence of update is the enforcement of the state machine: the only hands that may move a run between statuses are the runner and the sweeper, in process, walking the transitions the schema declares. A person who could PUT a run from abandoned back to queued through the API would be re-running a paid, non-idempotent provider call from a form field. No create either -- action_run_template is the one door in, because a run typed by hand is a job with no hold behind it, which the runner would execute for free"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": ["execute"],
+      "object_id": "action_resolve_run",
+      "reason": "a run's owner decides their own needs_review run -- it is their money the hold is keeping down. Registered at the door because the object itself refuses anybody who is neither the run's owner nor an admin (asked of the permission engine); without this grant the default-deny made the action admin-only and its owner path dead code (bug-reports/2026-11-28-06-14-44)"
     },
     {
       "effect": "allow",

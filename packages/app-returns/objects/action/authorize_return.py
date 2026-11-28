@@ -51,10 +51,12 @@ to edit; the cost is that returns have exactly one entrance, which is
 where the authorization argument wanted them anyway.
 """
 
+import hmac
 import os
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_ids
 import object_records
 
@@ -165,6 +167,26 @@ def _returnable_by_line(base, order_id, order_lines):
     return returnable, shipped, authorized
 
 
+def _may_raise_a_return(base, request, order):
+    """Who may raise an RMA against this order: whoever the permission
+    engine lets UPDATE it through the orders API (its owner, an admin), or
+    the bearer of the order's own portal_token -- the guest credential
+    site_return_form accepts and forwards as `token`.
+
+    Writes here are trusted server-side writes, so without this any
+    signed-in user could raise a return on any order by id
+    (bug-reports/2026-11-28-06-14-27). Checked before any other refusal,
+    so the 409s below (with the order's lines and quantities in them) are
+    only ever shown to somebody allowed to see them.
+    """
+    access = object_access.Access(request.get("_identity"), base_dir=base)
+    if access.can("update", "orders", order):
+        return True
+    token = _text(request.get("token"))
+    stored = _text(order.get("portal_token"))
+    return bool(token and stored and hmac.compare_digest(stored, token))
+
+
 def POST(request):
     base = _base_dir()
     order_id = _text(request.get("order_id"))
@@ -175,6 +197,9 @@ def POST(request):
         order = object_records.get_collection_record("orders", order_id,
                                                      base_dir=base)
     except Exception:
+        return {"status": 404, "error": f"No such order: {order_id}"}
+    if not _may_raise_a_return(base, request, order):
+        # The same answer as a missing order, so a guessed id learns nothing.
         return {"status": 404, "error": f"No such order: {order_id}"}
 
     order_status = _text(order.get("status"))

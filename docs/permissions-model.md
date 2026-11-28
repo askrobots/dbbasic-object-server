@@ -476,6 +476,31 @@ Principal strings are portable on purpose:
 
 Explicit denies are checked before allow rules.
 
+## Objects That Read Storage Directly
+
+A page or action that reads records with `object_records` gets the raw row:
+the collection API's rules, row filters and owner checks do not run. Such an
+object is the only gate in front of what it shows or changes, so it asks the
+same engine with `object_access`:
+
+```python
+access = object_access.Access(request.get("_identity"), base_dir=base)
+order = access.get("orders", order_id)        # None when missing OR refused
+if order is None:
+    return not_found()                        # one answer for both: no oracle
+if not access.can("update", "disputes", dispute):
+    return {"status": 404, ...}
+rows = access.visible("wallet_entries", rows) # the rows the API would list
+```
+
+It answers what the API would for the same subject under the active policy,
+with three differences, all towards refusing: a request with no `_identity`
+is anonymous (an in-process caller that wants authority passes one
+explicitly); an unreadable policy refuses everybody; and project and
+record-share grants are not resolved, so a rule that matches only through
+`$accessible_projects` or `$shared_records` does not match. Field redaction
+is not applied: the object renders the fields it chooses.
+
 ## Ownership
 
 The old object convention still matters:

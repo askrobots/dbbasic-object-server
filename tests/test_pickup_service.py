@@ -169,9 +169,12 @@ def kitchen(objects_root, user_id="dan"):
     return run(objects_root, "site_kitchen", "GET", payload)["body"]
 
 
-def ticket(objects_root, order_id):
+def ticket(objects_root, order_id, user_id="shop"):
+    """As the shop that owns the order (checkout stamps the cart's owner,
+    which for a guest basket is the shop): the ticket asks the permission
+    engine whether the caller may read the order."""
     return run(objects_root, "site_kitchen_ticket", "GET",
-               {"order_id": order_id})
+               {"order_id": order_id, "_identity": {"user_id": user_id}})
 
 
 def fire(objects_root, order_id, action="update"):
@@ -368,7 +371,8 @@ def test_the_kitchen_ticket_shows_no_prices(tmp_path, monkeypatch):
     cook cannot act on what it cost, and the money conversation already
     happened with somebody who may not be the person cooking."""
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
-    pickup_order(data_dir, "ord-t", number="PU-TICKET", promised=when(20))
+    pickup_order(data_dir, "ord-t", number="PU-TICKET", promised=when(20),
+                 owner="shop")
     order_line(data_dir, "line-t", order_id="ord-t", quantity="1",
                cents=1234, modifier=567, note="extra hot")
 
@@ -384,6 +388,32 @@ def test_an_unknown_order_is_a_friendly_404_not_a_traceback(tmp_path, monkeypatc
     page = ticket(objects_root, "no-such-order")
     assert page["status"] == 404
     assert "Not found" in page["body"]
+
+
+def test_the_ticket_is_printed_only_for_someone_who_may_read_the_order(
+        tmp_path, monkeypatch):
+    """The page reads storage directly, so it is the only gate in front of
+    the order: it asks the permission engine the question the orders API
+    would. The owner and an admin get the ticket; another signed-in user,
+    and an anonymous call, get the SAME page as a mistyped id -- a guessed
+    id learns nothing."""
+    data_dir, objects_root = setup_env(tmp_path, monkeypatch)
+    pickup_order(data_dir, "ord-t", number="PU-TICKET", promised=when(20),
+                 owner="shop", customer_note="ALLERGIC TO NUTS")
+    missing = ticket(objects_root, "no-such-order", user_id="mallory")
+
+    assert "ALLERGIC TO NUTS" in ticket(objects_root, "ord-t")["body"]
+    admin = run(objects_root, "site_kitchen_ticket", "GET",
+                {"order_id": "ord-t",
+                 "_identity": {"user_id": "ops", "roles": ["admin"]}})
+    assert "ALLERGIC TO NUTS" in admin["body"]
+
+    for refused in (ticket(objects_root, "ord-t", user_id="mallory"),
+                    run(objects_root, "site_kitchen_ticket", "GET",
+                        {"order_id": "ord-t"})):
+        assert refused["status"] == 404
+        assert "ALLERGIC TO NUTS" not in refused["body"]
+        assert refused["body"] == missing["body"]
 
 
 # --- 3. the queue, and the clock in it ---------------------------------------

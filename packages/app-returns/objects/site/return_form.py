@@ -56,6 +56,7 @@ import html
 import os
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_execution
 import object_records
 import python_object_runtime
@@ -412,21 +413,30 @@ def _way_in(base, request):
     from a wrong order id -- otherwise the 404 itself becomes an oracle
     confirming which guessed ids are real orders, and the token would be
     guarding a door with a window next to it.
+
+    A session is a credential for the orders that session may READ through
+    the orders API -- asked of the permission engine (object_access), not
+    "any signed-in user": this page reads storage directly, so it is the
+    only gate, and it used to open any order by id for anybody with an
+    account (bug-reports/2026-11-28-06-14-27). A signed-in caller who may
+    not read the order gets the same "no order with that id" as a mistyped
+    id, unless they also hold the order's token (a guest who later made an
+    account), which opens it exactly as it would for anybody.
     """
     order_id = _text(request.get("order_id"))
     identity = request.get("_identity") or {}
-    signed_in = bool(_text(identity.get("user_id")))
+    access = object_access.Access(identity, base_dir=base)
     order = _order_for(base, order_id) if order_id else None
 
-    if signed_in:
-        if order is None:
-            return None, "", _not_found(
-                "There is no order with that id. It may have been mistyped.")
+    if order is not None and access.can("read", "orders", order):
         return order, "", None
 
     token = _text(request.get("token"))
     if order is not None and _token_matches(order, token):
         return order, token, None
+    if access.signed_in:
+        return None, "", _not_found(
+            "There is no order with that id. It may have been mistyped.")
     return None, "", _no_way_in(order_id)
 
 
@@ -461,5 +471,8 @@ def POST(request):
         "lines": lines,
         "reason": form.get("reason"),
         "reason_note": form.get("reason_note"),
+        # The action checks the caller again (it is reachable on its own);
+        # the token is the guest's credential there exactly as it is here.
+        "token": token,
         "_identity": identity})
     return _render(base, order, notice=_notice(result), token=token)

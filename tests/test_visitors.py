@@ -247,7 +247,7 @@ def test_the_page_says_so_when_capture_is_off(tmp_path, monkeypatch):
     'nothing was recorded'."""
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("DBBASIC_ANALYTICS", raising=False)
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "capture is off" in body
 
 
@@ -265,6 +265,6 @@ def test_the_page_reports_real_numbers(tmp_path, monkeypatch):
         object_records.create_collection_record(
             "page_views", row, base_dir=data_dir, actor="test")
 
-    body = render({"_identity": {"user_id": "dan"}})["body"]
+    body = render({"_identity": {"user_id": "dan", "roles": ["admin"]}})["body"]
     assert "unique visitors" in body
     assert "distinct IP address" in body       # the honesty note is not optional

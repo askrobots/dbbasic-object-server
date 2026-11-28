@@ -33,12 +33,21 @@ in, which is exactly the failure the queue page exists to prevent.
 An unknown order is a friendly 404 in the same shell, never a traceback:
 a mistyped link is somebody who is still standing in a kitchen trying to
 make food.
+
+**The page is the only gate in front of the order**, because it reads
+storage directly, so it asks the permission engine the question the orders
+API would (object_access): an order the caller may not read through
+/collections/orders is "not found" here too -- the same page as a mistyped
+id, so a guessed id learns nothing. The registered execute rule alone let
+any signed-in user print any order's customer, note and lines
+(bug-reports/2026-11-28-06-14-28).
 """
 
 import html
 import os
 from datetime import datetime
 
+import object_access
 import object_records
 
 ACTOR = "site_kitchen_ticket"
@@ -157,14 +166,16 @@ def GET(request):
     if not order_id:
         return _not_found()
 
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        order = object_records.get_collection_record("orders", order_id,
-                                                     base_dir=base)
+        order = access.get("orders", order_id)
     except Exception:
         return _not_found()
     if not order:
         return _not_found()
 
+    # The order is the unit of access: its lines are part of it, and a
+    # ticket missing a line is a dish nobody makes.
     try:
         lines = [row for row in object_records.read_collection_records(
             "order_lines", base_dir=base)

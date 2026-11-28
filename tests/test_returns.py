@@ -212,6 +212,9 @@ def on_shelf(data_dir, product_id="p1", location_id="loc-shelf"):
 
 
 def authorize(objects_root, **payload):
+    """As the shop that owns the order: the action refuses anybody the
+    permission engine would not let update it (or who lacks its token)."""
+    payload.setdefault("_identity", {"user_id": "shop"})
     return run(objects_root, "action_authorize_return", "POST", payload)
 
 

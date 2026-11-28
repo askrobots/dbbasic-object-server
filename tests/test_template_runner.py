@@ -41,9 +41,11 @@ RUNTIME = python_object_runtime.PythonObjectRuntime()
 # --- the pure module -----------------------------------------------------------
 
 def template(**fields):
+    # dan's own template: action_run_template asks the permission engine
+    # whether the caller may read it (owner, is_public, admin).
     row = {"id": "t1", "name": "Greeting", "handler": "echo",
            "body": "Hello {name}, welcome to {place}.",
-           "run_cost_cents": "50",
+           "run_cost_cents": "50", "owner_id": "dan",
            "schema": json.dumps({"properties": {"name": {"title": "Name"},
                                                 "place": {}},
                                  "required": ["name"]})}
@@ -615,13 +617,16 @@ def test_a_run_cannot_be_linked_to_someone_elses_task(data_dir):
     """Refused at queue time, same 'refused while somebody is looking'
     posture as the capability-boundary checks beside it -- letting the
     link through would leak a stranger's task existence and status
-    through what the run settles against."""
+    through what the run settles against. Refused with the SAME 404 as a
+    task that does not exist: a 403 here confirmed the id was real."""
     seed_template(data_dir)
     seed_wallet(data_dir, 200)
     seed_task(data_dir, task_id="not-mine", owner="mallory")
 
     result = queue(data_dir, task_id="not-mine")
-    assert result["status"] == 403
+    assert result["status"] == 404
+    missing = queue(data_dir, task_id="no-such-task")
+    assert missing["error"].replace("no-such-task", "not-mine") == result["error"]
     assert object_records.read_collection_records("template_runs",
                                                   base_dir=data_dir) == []
     # And nothing was held either -- the check runs before the hold.
@@ -636,7 +641,7 @@ def test_an_admin_can_link_a_run_to_anyones_task(data_dir):
     seed_wallet(data_dir, 200, wallet_id="w-ops", owner="ops")
 
     result = queue(data_dir, task_id="someones",
-                   **{"_identity": {"user_id": "ops", "is_admin": True}})
+                   **{"_identity": {"user_id": "ops", "roles": ["admin"]}})
     assert result["ok"] is True, result
 
 

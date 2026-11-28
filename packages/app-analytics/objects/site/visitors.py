@@ -54,6 +54,7 @@ import html
 import json
 import os
 
+import object_access
 import object_analytics
 import object_conversions
 import object_records
@@ -363,6 +364,20 @@ def GET(request):
                 'to see visitor numbers.</p>')
         return _page(body)
 
+    # page_views and conversions are admin-read collections; this page
+    # reads them from storage, so it asks the permission engine the
+    # question the API would. Signed in was the only gate, and any
+    # registered user got the traffic, landing paths and funnel the API
+    # refuses them (bug-reports/2026-11-28-06-14-41). A caller the policy
+    # does not let read page_views at all is told so rather than shown a
+    # board of zeros, which would read as "nobody came"; one it lets read
+    # SOME rows (a filtered rule, none ships today) sees those rows only.
+    access = object_access.Access(identity, base_dir=_data_dir())
+    if not access.can("read", object_analytics.PAGE_VIEWS_COLLECTION, None):
+        return _page('<p class="hint">Visitor numbers are for the people who '
+                     'run this server. Your account cannot read page views; '
+                     'an administrator can.</p>')
+
     if not object_analytics.analytics_enabled():
         return _page('<p class="hint">Analytics capture is off. Set '
                      '<code>DBBASIC_ANALYTICS=on</code> to start recording '
@@ -370,8 +385,10 @@ def GET(request):
                      'because nothing was written.</p>')
 
     try:
-        rows = object_records.read_collection_records(
-            object_analytics.PAGE_VIEWS_COLLECTION, base_dir=_data_dir())
+        rows = access.visible(
+            object_analytics.PAGE_VIEWS_COLLECTION,
+            object_records.read_collection_records(
+                object_analytics.PAGE_VIEWS_COLLECTION, base_dir=_data_dir()))
     except Exception:
         return _page('<p class="hint">No page_views collection yet — install '
                      'app-analytics and let one request through.</p>')
@@ -395,6 +412,9 @@ def GET(request):
     scoped = ([row for row in rows if str(row.get("host") or "") == host]
               if host else rows)
     conversions = _rows(object_conversions.CONVERSIONS_COLLECTION, base)
+    if conversions is not None:      # None is "never installed", kept apart
+        conversions = access.visible(
+            object_conversions.CONVERSIONS_COLLECTION, conversions)
 
     cards = "".join(
         f'<div class="vis-card"><div class="n">{value}</div>'

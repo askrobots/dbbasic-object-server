@@ -40,6 +40,7 @@ import json
 import os
 from datetime import datetime, timezone
 
+import object_access
 import object_agents
 import object_state
 import object_records
@@ -157,17 +158,50 @@ def _scheduled_tasks(base):
     return tasks
 
 
-def report(*, base=None, now=None):
-    """One fold, two surfaces."""
+def _hide_spend_the_caller_cannot_read(fold, access):
+    """Spend is a fold over an agent's wallet_entries, and that ledger is
+    owner-scoped in the API (`owner_id == $user_id`); the registry rows are
+    registered-readable by design, the money is not. Folding the raw
+    ledger here showed every signed-in user every agent's committed spend
+    and over-cap flag (bug-reports/2026-11-28-06-14-42).
+
+    So the ledger is filtered to the rows the caller may read, AND an
+    agent whose ledger the caller may not read at all shows no spend --
+    not "0 of 1000": the cap is on the readable registry row, and a zero
+    computed from rows you were not shown is a confident wrong number.
+    "May read this agent's ledger" is asked of the engine as a read of a
+    row keyed the way the ledger is keyed (owner_id = the agent id).
+    """
+    for row in fold["agents"]:
+        if row["spend"] and not access.can(
+                "read", "wallet_entries", {"owner_id": row["agent_id"]}):
+            row["spend"] = None
+    fold["over_cap"] = [row["agent_id"] for row in fold["agents"]
+                        if row["spend"] and row["spend"]["over"]]
+    return fold
+
+
+def report(*, base=None, now=None, access=None):
+    """One fold, two surfaces.
+
+    `access` (object_access.Access) is the caller; the page always passes
+    it. Without one this is an in-process fold by code that can read
+    storage itself, and it sees everything.
+    """
     base = _base_dir() if base is None else base
     now = now or _now()
 
+    entries = _rows("wallet_entries", base)
+    if access is not None:
+        entries = access.visible("wallet_entries", entries)
     fold = object_agents.board(
-        _rows(REGISTRY, base), _rows("wallet_entries", base), now=now,
+        _rows(REGISTRY, base), entries, now=now,
         stale_seconds=_setting(base, STALE_KEY,
                                object_agents.DEFAULT_STALE_SECONDS),
         lost_seconds=_setting(base, LOST_KEY,
                               object_agents.DEFAULT_LOST_SECONDS))
+    if access is not None:
+        fold = _hide_spend_the_caller_cannot_read(fold, access)
 
     # The box's own scheduled work, folded from the run log rather than
     # from a heartbeat somebody would have to remember to send. Every
@@ -372,7 +406,8 @@ pool by accident.</p>
 def GET(request):
     request = request or {}
     path = _text((request or {}).get("_path") or "/agents").lower()
-    fold = report()
+    fold = report(access=object_access.Access(request.get("_identity"),
+                                              base_dir=_base_dir()))
 
     if path.endswith(".json"):
         return {"status": 200,

@@ -286,7 +286,8 @@ def test_retrying_confirm_on_a_scan_that_cannot_transition_books_one_expense(
     make(data_dir, "scans", id="sc1", filename="r.png", status="pending",
          owner_id="dana", source="web", category_hint="receipt")
     payload = {"scan_id": "sc1", "amount_cents": "1079",
-               "description": "Lunch", "incurred_on": "2026-06-15"}
+               "description": "Lunch", "incurred_on": "2026-06-15",
+               "_identity": {"user_id": "dana"}}     # the scan's owner
 
     outcomes = [execute(root, "action_confirm_scan", payload) for _ in range(3)]
 

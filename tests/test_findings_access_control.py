@@ -337,8 +337,6 @@ def _api_refuses_other_users_order(site, bob, order_id):
                  f"bob's order list is not empty: {_text(listing)[:200]}")
 
 
-@finding("site_kitchen_ticket prints any order's ticket for any signed-in user (no owner check)",
-         "pages.md app-kitchen / kitchen_ticket")
 def test_kitchen_ticket_refuses_another_users_order(make_site):
     site = make_site("app-kitchen")
     alice, bob = site.user("alice"), site.user("bob")
@@ -357,8 +355,6 @@ def test_kitchen_ticket_refuses_another_users_order(make_site):
         f"bob got HTTP {theirs.status} with alice's customer, note and lines")
 
 
-@finding("site_dropship_margin shows any order's revenue/cost/margin to any signed-in user (no owner check)",
-         "pages.md app-orders / dropship_margin")
 def test_dropship_margin_refuses_another_users_order(make_site):
     site = make_site("app-orders")
     alice, bob = site.user("alice"), site.user("bob")
@@ -377,8 +373,6 @@ def test_dropship_margin_refuses_another_users_order(make_site):
         f"bob got HTTP {theirs.status}: revenue 20.00, cost 8.00, margin 12.00 (60%) of alice's order")
 
 
-@finding("site_receiving_sheet opens any purchase order by id for any signed-in user (checks only user_id)",
-         "pages.md app-receiving / receiving_sheet")
 def test_receiving_sheet_refuses_another_users_purchase_order(make_site):
     site = make_site("app-receiving")
     alice, bob = site.user("alice"), site.user("bob")
@@ -414,8 +408,6 @@ def _seed_shipped_order(site):
         "owner_id": "alice"})
 
 
-@finding("site_return_form (public execute; any signed-in user is a credential) opens any order's return form by id",
-         "pages.md app-returns / return_form")
 def test_return_form_refuses_another_users_order(make_site):
     site = make_site("app-returns")
     alice, bob = site.user("alice"), site.user("bob")
@@ -435,8 +427,6 @@ def test_return_form_refuses_another_users_order(make_site):
         f"bob got HTTP {theirs.status} with alice's customer name, order number and lines")
 
 
-@finding("action_authorize_return (reached through the return form POST) raises an RMA against any order for any signed-in user",
-         "pages.md app-returns / return_form + hooks-actions.md authorize_return")
 def test_a_signed_in_stranger_cannot_authorize_a_return_on_someone_elses_order(make_site):
     site = make_site("app-returns")
     alice, bob = site.user("alice"), site.user("bob")
@@ -460,8 +450,6 @@ def _seed_page_views(site):
             "session_id": f"sess-{i}", "created_at": stamp})
 
 
-@finding("site_visitors (registered execute) renders page_views/conversions, which are admin-read-only collections",
-         "pages.md app-analytics / visitors")
 def test_visitors_page_does_not_show_admin_only_analytics_to_a_registered_user(make_site):
     site = make_site("app-analytics", env={"DBBASIC_ANALYTICS": "on"})
     bob = site.user("bob")
@@ -505,8 +493,6 @@ def test_agent_registry_rows_are_readable_by_registered_users_through_the_api(ma
     assert [r["agent_id"] for r in _json(listing)["records"]] == ["agent-x"]
 
 
-@finding("site_agents folds wallet_entries (owner-scoped in the API) into every agent's spend/over-cap for any registered user",
-         "pages.md app-agents / agents")
 def test_agents_board_does_not_expose_ledger_spend_the_api_hides(make_site):
     site = make_site("app-agents", "app-billing")
     bob = site.user("bob")
@@ -546,8 +532,6 @@ def _seed_thread(site):
             "body": body, "owner_id": "alice", "status": status})
 
 
-@finding("thread_comments is registered-readable with no row filter: removed/flagged/pending comments come back from the API",
-         "pages.md app-thread / thread")
 def test_thread_comments_api_does_not_return_moderated_comments_to_other_users(make_site):
     site = make_site("app-thread")
     alice, bob = site.user("alice"), site.user("bob")
@@ -567,8 +551,6 @@ def test_thread_comments_api_does_not_return_moderated_comments_to_other_users(m
     assert not leaked, f"bob (not the author, not a moderator) read: {sorted(leaked)}"
 
 
-@finding("the widget's moderation filter (c.status / c.owner_id) cannot work: the API hides `status` and `owner_id` from everyone but a moderator, the author included",
-         "pages.md app-thread / thread (thread.py:92-95)")
 def test_the_widgets_client_side_moderation_filter_has_the_fields_it_filters_on(make_site):
     site = make_site("app-thread")
     alice = site.user("alice")
@@ -618,8 +600,6 @@ def _template(site, template_id, owner, *, public="false"):
         "is_public": public, "owner_id": owner})
 
 
-@finding("action_run_template reads any template by id (trusted read, no owner/is_public check) and stamps its body and instructions onto a run the caller can read",
-         "hooks-actions.md action_run_template bug 1")
 def test_a_user_cannot_run_another_users_private_template(make_site):
     site = make_site("app-runner")
     bob = site.user("bob")
@@ -643,8 +623,6 @@ def test_a_user_cannot_run_another_users_private_template(make_site):
         f"{[r['rendered_body'] for r in stamped]} and instructions {[r['instructions'] for r in stamped]}")
 
 
-@finding("template_runs is registered-read with no row_filter: every user reads every run's form_data, rendered_body, instructions, output, error",
-         "hooks-actions.md action_run_template bug 1 (second half)")
 def test_template_runs_are_only_readable_by_their_owner(make_site):
     site = make_site("app-runner")
     alice, bob = site.user("alice"), site.user("bob")
@@ -666,8 +644,6 @@ def test_template_runs_are_only_readable_by_their_owner(make_site):
         f"{_text(direct)[:160] if direct.status == 200 else ''}")
 
 
-@finding("action_run_template answers 404 for a missing template but 200 for someone else's private one: a template-existence oracle",
-         "hooks-actions.md action_run_template bug 1/2")
 def test_run_template_does_not_distinguish_a_private_template_from_a_missing_one(make_site):
     site = make_site("app-runner")
     carol = site.user("carol")
@@ -680,8 +656,6 @@ def test_run_template_does_not_distinguish_a_private_template_from_a_missing_one
         f"carol: missing template -> {missing.status}, alice's private template -> {private.status}")
 
 
-@finding("action_run_template answers 404 for a missing task but 403 for someone else's: the existence oracle its own comment says it prevents",
-         "hooks-actions.md action_run_template bug 2")
 def test_run_template_does_not_distinguish_a_foreign_task_from_a_missing_one(make_site):
     site = make_site("app-runner", "app-tasks")
     carol = site.user("carol")
@@ -723,8 +697,6 @@ def _resolve(site, run_id, headers, decision="charge"):
     return site.execute("action_resolve_run", {"run_id": run_id, "decision": decision}, headers)
 
 
-@finding("action_resolve_run has no execute rule, so its documented owner path is dead: the owner is refused by default-deny before the action runs",
-         "hooks-actions.md action_resolve_run bug 1")
 def test_the_owner_of_a_needs_review_run_can_resolve_it(make_site):
     site = make_site("app-runner")
     alice = site.user("alice")
@@ -752,8 +724,6 @@ def test_a_stranger_cannot_resolve_someone_elses_run(make_site):
     assert [r for r in site.rows("wallet_entries")] == []
 
 
-@finding("action_resolve_run turns a wallet_entries read error into an empty ledger, so an already-released hold is released and charged again",
-         "hooks-actions.md action_resolve_run (fail open)")
 def test_resolve_run_refuses_to_settle_when_it_cannot_read_the_ledger(make_site, monkeypatch):
     site = make_site("app-runner")
     _needs_review_run(site, "run-settled")
@@ -801,8 +771,6 @@ def _dispute(site, dispute_id, owner="alice"):
                              "status": "open", "owner_id": owner})
 
 
-@finding("action_resolve_dispute has no owner check and writes status=resolved directly, skipping the schema guard `owner_id == $user_id`",
-         "hooks-actions.md action_resolve_dispute (CC1)")
 def test_a_stranger_cannot_resolve_someone_elses_dispute(make_site):
     site = make_site("app-disputes")
     alice, bob = site.user("alice"), site.user("bob")
@@ -838,8 +806,6 @@ def _scan(site, scan_id, owner):
         "ocr_engine": "test", "owner_id": owner})
 
 
-@finding("action_confirm_scan has no owner check: any signed-in user confirms another user's scan (creating an expense in their books and consuming the scan)",
-         "hooks-actions.md action_confirm_scan")
 def test_a_stranger_cannot_confirm_someone_elses_scan(make_site):
     site = make_site("app-intake", "app-finance")
     alice, bob = site.user("alice"), site.user("bob")
@@ -860,8 +826,6 @@ def test_a_stranger_cannot_confirm_someone_elses_scan(make_site):
         f"new expense owners: {[e['owner_id'] for e in site.rows('expenses')[expenses_before:]]}")
 
 
-@finding("action_confirm_scan preview returns another user's extraction (vendor, date, total) that the scans collection refuses him",
-         "hooks-actions.md action_confirm_scan")
 def test_confirm_scan_preview_does_not_disclose_another_users_scan(make_site):
     site = make_site("app-intake", "app-finance")
     site.user("alice")
@@ -876,8 +840,6 @@ def test_confirm_scan_preview_does_not_disclose_another_users_scan(make_site):
         f"bob's preview of alice's scan: HTTP {response.status} {_text(response)[:260]}")
 
 
-@finding("action_confirm_scan takes owner_id from the request body before the caller's identity: a user can plant an expense in anyone's books",
-         "hooks-actions.md action_confirm_scan (owner_id from payload)")
 def test_confirm_scan_ignores_a_caller_supplied_owner_id(make_site):
     site = make_site("app-intake", "app-finance")
     bob = site.user("bob")

@@ -30,12 +30,23 @@ Requires a signed-in identity, the same gate site_pick_list uses (and the
 same shape: a sign-in prompt, not a 403). An unknown or non-purchase order
 is a friendly page in the same shell, never a traceback: a mistyped link is
 somebody who is still trying to receive a delivery.
+
+Signed in is not enough: the purchase order must be one the caller may
+read through the orders API, asked of the permission engine
+(object_access). This page reads storage directly, so it is the only gate,
+and it used to open any purchase order by id -- supplier, number, lines --
+for any signed-in user (bug-reports/2026-11-28-06-14-30). A purchase order
+the caller may not read gets the same "no purchase order with that id" as
+a mistyped one. Its lines and receipts are shown as parts of the order:
+the order is the unit of access, and a sheet that silently dropped a
+receipt would invite booking the same carton in twice.
 """
 
 import html
 import os
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_records
 
 # A receipt abandoned before anything was counted describes no goods.
@@ -219,8 +230,8 @@ def GET(request):
     if not order_id:
         return _not_found("No purchase order was named in that link.")
     try:
-        order = object_records.get_collection_record("orders", order_id,
-                                                     base_dir=base)
+        order = object_access.Access(identity, base_dir=base).get(
+            "orders", order_id)
     except Exception:
         order = None
     if not order:

@@ -63,8 +63,12 @@ def resolve(payload, *, user_id="dan", is_admin=False):
         RUNTIME,
         object_execution.ObjectExecutionRequest(
             "action_resolve_run", method="POST",
+            # An admin is a ROLE, the way the server describes one in
+            # _identity; the action asks the permission engine, which reads
+            # roles (and the policy's admin_roles), never an is_admin flag.
             payload={**payload,
-                     "_identity": {"user_id": user_id, "is_admin": is_admin}}),
+                     "_identity": {"user_id": user_id,
+                                   "roles": ["admin"] if is_admin else []}}),
         roots=[RUNNER_OBJECTS]).result
 
 

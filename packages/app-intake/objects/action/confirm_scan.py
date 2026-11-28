@@ -32,6 +32,7 @@ is a small object.
 import json
 import os
 
+import object_access
 import object_ids
 import object_intake
 import object_records
@@ -64,8 +65,15 @@ def POST(request):
     if not scan_id:
         return {"status": 400, "error": "scan_id is required"}
 
+    # Only someone the scans API would let UPDATE this scan may confirm it,
+    # preview it included: the preview is the scan's extraction. Asked of
+    # the permission engine because this object writes server-side and is
+    # the only gate (bug-reports/2026-11-28-06-14-25). Refused and missing
+    # are one answer, so the action is not an existence oracle for scan ids.
+    identity = request.get("_identity") or {}
+    access = object_access.Access(identity, base_dir=base)
     try:
-        scan = object_records.get_collection_record("scans", scan_id, base_dir=base)
+        scan = access.get("scans", scan_id, action="update")
     except Exception:
         return {"status": 404, "error": f"No such scan: {scan_id}"}
     if not scan:
@@ -93,10 +101,10 @@ def POST(request):
     if _text(request.get("amount_cents")):
         draft["amount_cents"] = _int(request.get("amount_cents"))
 
-    identity = request.get("_identity") or {}
-    owner = (_text(request.get("owner_id"))
-             or _text(scan.get("owner_id"))
-             or _text(identity.get("user_id")))
+    # The expense lands in the books of whoever owns the scan -- never of
+    # an owner_id named in the request body, which let a caller plant an
+    # expense in anybody's books.
+    owner = _text(scan.get("owner_id")) or access.user_id
 
     expense = {
         "id": object_ids.new_uuid4(),

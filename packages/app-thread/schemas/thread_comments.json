@@ -1,7 +1,7 @@
 {
   "name": "thread_comments",
   "title": "Comments",
-  "version": 2,
+  "version": 3,
   "storage": "append",
   "description": "Generic discussion: one comment shape attachable to a record in any collection via parent_collection/parent_id. This is the thread block's data shape landed early -- no widget, config records, or moderation surfaces yet; the schema matches the full design so no re-migration is ever needed.",
   "fields": [
@@ -43,8 +43,11 @@
       "name": "owner_id",
       "type": "text",
       "label": "Author",
+      "help": "Server-owned (stamped from the session on create). Visible to the author and to moderators, hidden from everyone else, who see author_name. It was `public: hidden`, and `public` matches EVERY caller -- the most restrictive match wins -- so the author could not see it either, and the widget's own-comment checks (delete button, seeing your own moderated comment) compared against a field that never arrived.",
       "permissions": {
-        "public": "hidden"
+        "owner": "read",
+        "role:moderator": "read",
+        "default": "hidden"
       }
     },
     {
@@ -65,9 +68,11 @@
         "removed"
       ],
       "default": "published",
+      "help": "Moderation is enforced by the read rules (permissions/rules.json): other readers only ever receive published rows, so this field tells them nothing and is hidden from them; the author may read it (so their own removed comment says so) and a moderator may edit it. It was `public: hidden` beside `role:moderator: edit`, and since `public` matches everyone and the most restrictive match wins, nobody -- moderators included -- could read or set it through the API.",
       "permissions": {
-        "public": "hidden",
-        "role:moderator": "edit"
+        "owner": "read",
+        "role:moderator": "edit",
+        "default": "hidden"
       },
       "transitions": {
         "published": [

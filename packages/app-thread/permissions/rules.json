@@ -21,7 +21,31 @@
         "read"
       ],
       "collection": "thread_comments",
-      "reason": "signed-in users read comments on records they can reach -- the widget's fetch narrows to one (parent_collection,parent_id) thread; per-parent visibility inheritance is a follow-on (22-thread-spec)"
+      "row_filter": {
+        "status": {"op": "in", "value": ["published", ""]}
+      },
+      "reason": "signed-in users read PUBLISHED comments (a blank status is a comment from before moderation, which the schema defaults to published) on records they can reach -- the widget's fetch narrows to one (parent_collection,parent_id) thread; per-parent visibility inheritance is a follow-on (22-thread-spec). Moderation is enforced HERE, not in the widget: with no row filter every removed, flagged and pending body came back from the API to anybody signed in (bug-reports/2026-11-28-06-14-40)"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "read"
+      ],
+      "collection": "thread_comments",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "an author reads their own comments whatever a moderator did to them, so a removed comment is not silently gone from the one person it concerns"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:moderator",
+      "actions": [
+        "read"
+      ],
+      "collection": "thread_comments",
+      "reason": "moderators read every comment, which is the only way to moderate one"
     },
     {
       "effect": "allow",

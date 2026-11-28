@@ -198,6 +198,9 @@ def gate(objects_root, record, action="update"):
 
 
 def resolve(objects_root, **payload):
+    """As the shop that owns the dispute: the action refuses anybody the
+    permission engine would not let update it."""
+    payload.setdefault("_identity", {"user_id": "shop"})
     return run(objects_root, "action_resolve_dispute", "POST", payload)
 
 

@@ -82,6 +82,7 @@ from datetime import datetime, timezone
 
 import object_execution
 import object_ids
+import object_access
 import object_records
 import object_service_keys
 import object_template_runs
@@ -167,13 +168,24 @@ def POST(request):
                          "held against a wallet, and an anonymous run would "
                          "be an open tap."}
 
+    # Every read below is a trusted read, so this object is the gate for
+    # both records it touches, and it asks the permission engine the
+    # question the API would (object_access). It used to run anybody's
+    # PRIVATE template -- stamping its body and instructions onto a run the
+    # caller could then read -- and to answer 404 for a missing id but
+    # 200/403 for somebody else's, an existence oracle for template and
+    # task ids (bug-reports/2026-11-28-06-14-31). A record the caller may
+    # not read is now the same 404 as one that does not exist.
+    access = object_access.Access(identity, base_dir=base)
+
     template_id = _text(request.get("template_id"))
     if not template_id:
         return {"status": 400, "error": "template_id is required."}
     try:
-        template = object_records.get_collection_record(
-            "templates", template_id, base_dir=base)
+        template = access.get("templates", template_id)
     except Exception:
+        template = None
+    if template is None:
         return {"status": 404,
                 "error": f"There is no template {template_id!r} on this server."}
 
@@ -187,20 +199,20 @@ def POST(request):
     # infer the task exists (its id, its status) through what the run
     # settles against. Same posture as the attachments capability, which
     # gates a file to the record it is attached to the same way.
+    #
+    # "Cannot see" is the engine's answer to reading the task through the
+    # tasks API (owner, assignee, admin), and it is one 404 whether the
+    # task is missing or not the caller's: a 403 for the second case was
+    # the very inference this check exists to prevent.
     task_id = _text(request.get("task_id"))
     if task_id:
         try:
-            task = object_records.get_collection_record(
-                "tasks", task_id, base_dir=base)
+            task = access.get("tasks", task_id)
         except Exception:
             task = None
         if task is None:
             return {"status": 404,
                     "error": f"There is no task {task_id!r} on this server."}
-        is_admin = bool(identity.get("is_admin")) or "admin" in (identity.get("roles") or [])
-        if not is_admin and _text(task.get("owner_id")) != user_id:
-            return {"status": 403,
-                    "error": "You can only run a template against a task you own."}
 
     form_data = request.get("form_data")
     if isinstance(form_data, str):

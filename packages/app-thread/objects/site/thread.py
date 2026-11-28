@@ -88,7 +88,9 @@ _JS = r"""
           + "&parent_collection=" + encodeURIComponent(pc) + "&parent_id=" + encodeURIComponent(pid));
         if (!ok) { listEl.innerHTML = '<div class="state">Could not load comments.</div>'; return; }
         let rows = (body.records || []).filter((c) => c.parent_collection === pc && c.parent_id === pid);
-        // Moderated comments are hidden from everyone but their author.
+        // Moderated comments are hidden from everyone but their author BY
+        // THE SERVER (the thread_comments read rules); this filter is only
+        // a second opinion for display, never the gate.
         rows = rows.filter((c) => {
           const st = c.status || "published";
           return st === "published" || (viewer && c.owner_id === viewer);
@@ -109,10 +111,10 @@ _JS = r"""
             id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()),
             parent_collection: pc, parent_id: pid, body: text,
           };
-          // Do NOT send owner_id: it carries a `public: hidden` policy and is
-          // server-owned (set from the session on create; a client value is
-          // rejected as not-editable). author_name IS a normal display field --
-          // stamp it, because owner_id is redacted from other readers, so
+          // Do NOT send owner_id: it is server-owned (set from the session on
+          // create; a client value is rejected as not-editable) and readable
+          // only by its author and moderators. author_name IS a normal display
+          // field -- stamp it, because owner_id is redacted from other readers, so
           // without it every other person's comment would read as "someone".
           if (viewer) rec.author_name = viewer;
           const [ok, resp] = await api("POST", "/collections/thread_comments/records", rec);

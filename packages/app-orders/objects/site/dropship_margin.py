@@ -42,11 +42,21 @@ parsing a page for them.
 Requires a signed-in identity, the same gate and the same shape as
 site_pick_list: a sign-in prompt rather than a 403, and margin is a
 number about somebody's business that no visitor is entitled to.
+
+Signed in is not enough: BOTH orders must be ones the caller may read
+through the orders API, asked of the permission engine (object_access).
+The page reads storage directly, so it is the only gate, and it used to
+show any order's revenue, vendor cost and vendor name to any signed-in
+user (bug-reports/2026-11-28-06-14-29). An order the caller may not read
+is "No such order", the same answer as a mistyped id; a readable sale
+whose purchase order is not readable is "not part of a drop-ship pair",
+because the vendor's price is exactly the thing being protected.
 """
 
 import html
 import os
 
+import object_access
 import object_billing
 import object_records
 
@@ -144,10 +154,12 @@ def GET(request):
                               'somebody\'s business. Please sign in.</p>',
                               user_id, path)}
 
+    access = object_access.Access(identity, base_dir=base)
     try:
-        order = object_records.get_collection_record("orders", order_id,
-                                                     base_dir=base)
+        order = access.get("orders", order_id)
     except Exception:
+        order = None
+    if not order:
         return {"status": 404, "content_type": "text/html; charset=utf-8",
                 "body": _page("Margin",
                               '<p class="hint">No such order.</p>',
@@ -157,8 +169,7 @@ def GET(request):
     linked = {}
     if linked_id:
         try:
-            linked = object_records.get_collection_record("orders", linked_id,
-                                                          base_dir=base)
+            linked = access.get("orders", linked_id) or {}
         except Exception:
             linked = {}
 

@@ -56,6 +56,13 @@ def run(object_id, payload=None, *, roots=None):
         roots=roots or [INTAKE_OBJECTS]).result
 
 
+def confirm(payload):
+    """As dana, who owns the scans ingest() makes: the action refuses
+    anybody the permission engine would not let update the scan."""
+    return run("action_confirm_scan",
+               {"_identity": {"user_id": "dana"}, **payload})
+
+
 def ingest(text=RECEIPT, **fields):
     payload = {"text": text, "owner_id": "dana", "filename": "coffee.txt"}
     payload.update(fields)
@@ -260,7 +267,7 @@ def test_confirming_creates_a_draft_expense_with_its_provenance(
     scan_id = ingest()["scan_id"]
     run("system_scan_processor")
 
-    result = run("action_confirm_scan", {"scan_id": scan_id, "project_id": ""})
+    result = confirm({"scan_id": scan_id, "project_id": ""})
     assert result["ok"] and result["status_of_expense"] == "draft"
 
     row = expenses(data_dir)[0]
@@ -276,8 +283,8 @@ def test_one_scan_one_record_however_many_clicks(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     scan_id = ingest()["scan_id"]
     run("system_scan_processor")
-    run("action_confirm_scan", {"scan_id": scan_id})
-    again = run("action_confirm_scan", {"scan_id": scan_id})
+    confirm({"scan_id": scan_id})
+    again = confirm({"scan_id": scan_id})
     assert again["duplicate"] is True
     assert len(expenses(data_dir)) == 1
 
@@ -288,7 +295,7 @@ def test_what_a_person_types_beats_what_the_machine_read(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     scan_id = ingest()["scan_id"]
     run("system_scan_processor")
-    run("action_confirm_scan", {"scan_id": scan_id, "amount_cents": "1079",
+    confirm({"scan_id": scan_id, "amount_cents": "1079",
                                 "description": "Coffee with the Acme team"})
 
     row = expenses(data_dir)[0]
@@ -302,7 +309,7 @@ def test_an_unread_document_asks_for_the_amount_rather_than_posting_zero(
     scan_id = ingest_bytes()["scan_id"]
     run("system_scan_processor")
 
-    result = run("action_confirm_scan", {"scan_id": scan_id})
+    result = confirm({"scan_id": scan_id})
     assert result["status"] == 400 and "type it in from the image" in result["error"]
     assert expenses(data_dir) == []
 
@@ -312,7 +319,7 @@ def test_preview_shows_the_draft_without_writing_it(tmp_path, monkeypatch):
     scan_id = ingest()["scan_id"]
     run("system_scan_processor")
 
-    result = run("action_confirm_scan", {"scan_id": scan_id, "preview": "true"})
+    result = confirm({"scan_id": scan_id, "preview": "true"})
     assert result["would_create"]["amount_cents"] == "899"
     assert expenses(data_dir) == []
     assert scan(data_dir, scan_id)["status"] == "extracted"
@@ -323,7 +330,7 @@ def test_confirmed_evidence_is_closed(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     scan_id = ingest()["scan_id"]
     run("system_scan_processor")
-    run("action_confirm_scan", {"scan_id": scan_id})
+    confirm({"scan_id": scan_id})
 
     existing = scan(data_dir, scan_id)
     verdict = hook({"ocr_text": "something else"}, existing=existing,
@@ -333,8 +340,8 @@ def test_confirmed_evidence_is_closed(tmp_path, monkeypatch):
 
 def test_confirming_a_scan_that_does_not_exist_says_so(tmp_path, monkeypatch):
     setup_env(tmp_path, monkeypatch)
-    assert run("action_confirm_scan", {"scan_id": "nope"})["status"] == 404
-    assert run("action_confirm_scan", {})["status"] == 400
+    assert confirm({"scan_id": "nope"})["status"] == 404
+    assert confirm({})["status"] == 400
 
 
 # --- the door (0.3.0) --------------------------------------------------------

@@ -41,6 +41,7 @@ else uses, so a double-submitted decision writes money once.
 
 import os
 
+import object_access
 import object_records
 import object_template_runs
 
@@ -93,9 +94,13 @@ def POST(request):
     if run is None:
         return {"status": 404, "error": f"There is no run {run_id!r}."}
 
-    # Owner or admin. A run's money is its owner's money.
-    is_admin = bool(identity.get("is_admin")) or "admin" in (identity.get("roles") or [])
-    if not is_admin and _text(run.get("owner_id")) != user_id:
+    # Owner or admin. A run's money is its owner's money. Asked of the
+    # permission engine (whoever may read the run through the
+    # template_runs API: its owner, an admin role in the policy), so the
+    # answer cannot drift from the API's. The registered execute grant
+    # that lets an owner reach this line at all is in rules.json.
+    access = object_access.Access(identity, base_dir=base)
+    if not access.can("read", RUNS, run):
         return {"status": 403,
                 "error": "Only the run's owner or an admin can resolve it."}
 
@@ -115,11 +120,21 @@ def POST(request):
     # Money first, then status -- the same ordering the runner uses, and
     # for the same reason: a crash between them leaves money correct and
     # a status the next pass can see is behind, rather than the reverse.
+    #
+    # An unreadable ledger is NOT an empty one. Read as empty, the
+    # already-settled check cannot see a release that is already there, and
+    # the run is released and charged a second time -- exactly the crash
+    # (money written, status not yet) the markers exist to survive. Refuse
+    # and write nothing; the decision can simply be made again.
     try:
         entries = object_records.read_collection_records("wallet_entries",
                                                          base_dir=base)
-    except Exception:
-        entries = []
+    except Exception as exc:
+        return {"status": 503,
+                "error": (f"The wallet ledger could not be read "
+                          f"({str(exc)[:160]}), so whether run {run_id} is "
+                          f"already settled is unknown. Nothing was written; "
+                          f"try again once the ledger is readable.")}
     if object_template_runs.already_settled(run_id, entries):
         settled = "already settled"
     else:
