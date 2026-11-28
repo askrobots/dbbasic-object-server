@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 from object_namespace import parse_user_object_id
 
@@ -24,6 +24,19 @@ PUBLIC_USER_ID = "public"
 # their own condition matcher.
 FILTER_OPERATORS = frozenset({"eq", "ne", "in", "gte", "lte", "gt", "lt"})
 _ORDERED_FILTER_OPERATORS = frozenset({"gte", "lte", "gt", "lt"})
+# The operators whose answer is "the field's value is one of a known set of
+# strings" (`_equality_match_values` computes the set). They are the only
+# conditions a per-field equality index can answer, so they are the only ones
+# the row-filter planner (`plan_row_filter`) narrows on. One constant, read
+# by the evaluator and by the planner: an operator added here without the
+# helper being taught its set is a visible mistake in one place, where a
+# planner keeping its own list would simply have gone on hiding rows.
+_EQUALITY_FILTER_OPERATORS = frozenset({"eq", "in"})
+
+# The record fields that make a subject the owner of a row: `_subject_owns`
+# reads them, and so does everything that must find "the rows this user
+# owns" without asking the engine about every row (`plan_row_filter`).
+OWNER_KEYS = ("owner_id", "user_id", "created_by")
 
 READ = "read"
 CREATE = "create"
@@ -511,7 +524,10 @@ def record_matches_filter(
 
     - a literal string, or a $-variable (see ``_resolve_filter_value``):
       the pre-existing row-filter/transition-guard shape, an implicit
-      ``eq``. An empty stored field never matches a $-variable.
+      ``eq``. An empty stored field never matches a $-variable, and a
+      field the record does not have at all (or holds as None) never
+      matches ``eq`` against anything -- not a $-variable that resolved to
+      nothing, not a literal null (see ``_condition_matches``).
     - a single condition, ``{"op": <FILTER_OPERATORS>, "value": ...}``
       (see ``filter_condition``).
     - a list of such conditions, ANDed -- lets one field carry more than
@@ -673,6 +689,353 @@ def _resource_matches(
     return True
 
 
+# ---------------------------------------------------------------------------
+# Row-filter pushdown: which rows does a permission-filtered LIST have to
+# look at?
+#
+# THE PROBLEM. A list of a collection calls check_permission once per row of
+# the WHOLE collection, and each call walks every rule twice (_matching_rule,
+# a deny pass and an allow pass). Measured at 1,000 users / 10,000 notes in a
+# full install (246 rules): 10,044 calls, ~94% of a 375 ms request, for a
+# user who can see forty rows. /api/search does it across every collection.
+#
+# THE ANSWER. Before the loop, derive from the policy and the subject ALONE
+# a set of equality lookups -- "owner_id is u7", "project_id is one of
+# p1, p2", "is_public is true" -- whose rows are a SUPERSET of everything
+# the engine would allow. A per-field index (object_records) turns the
+# lookups into row positions; the caller then runs the real, unmodified
+# check_permission on those candidates only. The engine stays the final
+# authority on every row that is returned, so a bug here can never SHOW a
+# row. It can HIDE one, silently, which is what tests/
+# test_row_filter_pushdown.py exists to catch: random policies, every
+# shipped rule, and a set of deliberately broken planners that the
+# differential must notice.
+#
+# WHY IT LIVES HERE and not beside the index or in the server: it has to
+# agree with _matching_rule about five things -- which rules apply to a
+# subject, the order admin -> deny -> access mode -> allow -> owner
+# fallback, the owner keys, which operators are equality-shaped, and what
+# `eq` / `in` match. A planner in another module mirrors those; a mirror
+# drifts (the prototype's own tripwire did not notice the engine's
+# fail-closed fix to scalar `eq`). So this calls the engine's functions
+# (_rule_is_active, _action_matches, _resource_matches, _principal_matches,
+# _access_mode_decision, _iter_conditions, _condition_op_value,
+# _resolve_filter_value, _equality_match_values) and reads its constants
+# (OWNER_KEYS, OWNER_ACTIONS, FILTER_OPERATORS, _EQUALITY_FILTER_OPERATORS)
+# instead of restating them. It does no IO and knows nothing about the
+# index: it only describes lookups.
+#
+# WHAT WAS REJECTED.
+#   - Narrowing on deny rules. Ignoring a deny is always a superset, and a
+#     deny's filter says which rows to drop, which an equality index cannot
+#     subtract from an unknown set. The one exact case kept: an unfiltered,
+#     non-owner deny that matches the subject denies every row.
+#   - A "rows lacking the field" bucket. The engine once matched `eq`
+#     against an unresolved variable to every such row; it no longer does
+#     (see _condition_matches), so no lookup needs one.
+#   - Treating `ne` or a range as indexable. `ne` is a complement and is
+#     NOT `not eq` (tests/test_permission_missing_column.py); a rule with
+#     nothing but those falls back to all rows.
+#   - Guessing. Every case this does not recognise returns "all rows",
+#     which is exactly today's behaviour and cost.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RowFilterPlan:
+    """Which rows a permission-filtered list has to run the engine on.
+
+    ``groups is None`` means EVERY row (the fallback: today's behaviour).
+    Otherwise the candidates are the union, over the groups, of one option
+    from each group:
+
+    - a GROUP is one way a row can come to be allowed: the owner fallback,
+      or one allow rule that applies to the subject;
+    - an OPTION is a tuple of ``(field, values)`` lookups, a row being a
+      candidate when ``str(row[field])`` is in ``values`` for ANY of them.
+      Each option of a group is, on its own, a superset of the rows that
+      group can allow (any one of a rule's ANDed conditions is), so the
+      reader picks whichever option it can index most cheaply and falls
+      back to every row if it can index none of a group's options.
+
+    ``groups == ()`` is zero candidates: nothing can be allowed.
+
+    A plan is only a superset for the (subject, action, policy, collection)
+    it was made for, and -- when rules carry time windows -- for the ``now``
+    it was given: see ``plan_row_filter``.
+    """
+
+    groups: tuple[tuple[tuple[tuple[str, frozenset[str]], ...], ...], ...] | None
+    reason: str = ""
+
+    @property
+    def all_rows(self) -> bool:
+        return self.groups is None
+
+    def fields(self) -> frozenset[str]:
+        """Every field some option looks up (what an index may be asked for)."""
+        return frozenset(
+            name
+            for group in self.groups or ()
+            for option in group
+            for name, _values in option
+        )
+
+
+def plan_row_filter(
+    subject: PermissionSubject | None,
+    action: str,
+    *,
+    policy: PermissionPolicy | None,
+    collection: str | None,
+    now: datetime | None = None,
+) -> RowFilterPlan:
+    """Describe a superset of the rows ``check_permission(record=row)`` allows.
+
+    For a LIST only: no object id, and the per-row checks must be made with
+    the same subject, action, policy and collection.
+
+    ``now``: pass the SAME datetime the per-row checks will be given and
+    time-windowed rules are planned exactly. Pass None and they are planned
+    conservatively -- an allow rule that could be active at some instant
+    widens the plan, and a deny rule with a window never short-circuits --
+    which stays a superset whatever time the checks run at.
+
+    Falls back to all rows (``groups is None``) when:
+      1. there is no explicit policy; the subject has an admin role; or the
+         access mode allows the action with no rule at all (public /
+         registered / subscription reads);
+      2. an allow rule that applies has no row filter and a non-owner
+         principal (the subject sees everything);
+      3. an allow rule that applies has only `ne` / range conditions;
+      4. ANY filter in the policy uses an unknown operator: the engine
+         raises ValueError when a row reaches it, and the same rows must
+         reach it;
+      5. the subject or policy is not shaped like something
+         subject_from_dict / policy_from_dict / a session produces;
+      6. anything at all goes wrong while planning. This never raises.
+    (The index adds two more, which are its business: a collection too big
+    to cache, and a field it cannot index -- object_records.)
+    """
+    try:
+        return _plan_row_filter(subject, action, policy=policy, collection=collection, now=now)
+    except Exception as exc:  # noqa: BLE001 - never be the reason a request differs
+        return RowFilterPlan(None, f"planner error: {type(exc).__name__}: {exc}")
+
+
+def _plan_row_filter(
+    subject: PermissionSubject | None,
+    action: str,
+    *,
+    policy: PermissionPolicy | None,
+    collection: str | None,
+    now: datetime | None,
+) -> RowFilterPlan:
+    if policy is None:
+        return RowFilterPlan(None, "no explicit policy")
+    actor = subject or PermissionSubject.anonymous()
+    problem = _plan_shape_problem(actor, action, policy, collection, now)
+    if problem:
+        return RowFilterPlan(None, f"unrecognised shape: {problem}")
+    if _plan_policy_has_unknown_operator(policy):
+        return RowFilterPlan(None, "policy contains an unknown filter operator")
+
+    normalized_action = action.lower()
+    roles = _subject_roles(actor, policy)
+    if _has_admin_role(roles, policy):
+        return RowFilterPlan(None, "admin role")
+
+    # Deny runs before the access mode and before any allow rule, so an
+    # unfiltered deny that matches the subject denies every row. Only that
+    # shape: a deny with a row filter, or for the `owner` principal, depends
+    # on the row.
+    for rule in policy.rules:
+        if rule.effect != "deny" or rule.row_filter or rule.principal == "owner":
+            continue
+        if (
+            _plan_rule_certainly_active(rule, now)
+            and _plan_static_match(rule, normalized_action, collection)
+            and _principal_matches(rule.principal, actor, roles, record=None)
+        ):
+            return RowFilterPlan((), "an unfiltered deny rule matches the subject")
+
+    if _plan_mode_allows_without_rules(actor, policy, normalized_action, collection):
+        return RowFilterPlan(None, f"access mode {policy.access_mode} allows {normalized_action} without a rule")
+
+    groups: list[tuple[tuple[tuple[str, frozenset[str]], ...], ...]] = []
+    fallback_group = _plan_owner_fallback_group(actor, normalized_action)
+    if fallback_group is not None:
+        groups.append(fallback_group)
+
+    for number, rule in enumerate(policy.rules):
+        if (
+            rule.effect != "allow"
+            or not _plan_rule_possibly_active(rule, now)
+            or not _plan_static_match(rule, normalized_action, collection)
+        ):
+            continue
+        options: list[tuple[tuple[str, frozenset[str]], ...]] = []
+        if rule.principal == "owner":
+            if actor.user_id is None:
+                continue  # _subject_owns is False for every row
+            options.append(_plan_owner_option(actor.user_id))
+        elif not _principal_matches(rule.principal, actor, roles, record=None):
+            continue
+        for field_name, expected in rule.row_filter.items():
+            for condition in _iter_conditions(expected):
+                operator, raw_value = _condition_op_value(condition)
+                resolved = _resolve_filter_value(raw_value, actor, collection=collection)
+                values = _plan_condition_values(operator, resolved)
+                if values is not None:
+                    # Any ONE of a rule's ANDed conditions is a superset of
+                    # the rule; the engine checks the rest.
+                    options.append(((field_name, values),))
+        if not options:
+            return RowFilterPlan(
+                None, f"allow rule #{number} ({rule.principal}) has no equality condition to index"
+            )
+        groups.append(tuple(options))
+
+    return RowFilterPlan(tuple(groups), "indexed")
+
+
+def _plan_owner_option(user_id: str) -> tuple[tuple[str, frozenset[str]], ...]:
+    """The rows `_subject_owns` is True for: any owner key holding the user id."""
+    owner = frozenset((user_id,))
+    return tuple((key, owner) for key in OWNER_KEYS)
+
+
+def _plan_owner_fallback_group(
+    actor: PermissionSubject, action: str
+) -> tuple[tuple[tuple[str, frozenset[str]], ...], ...] | None:
+    """`_owner_fallback` allows an owned row with no rule at all."""
+    if actor.user_id is None or action not in OWNER_ACTIONS:
+        return None
+    return (_plan_owner_option(actor.user_id),)
+
+
+def _plan_condition_values(op: str, resolved: Any) -> frozenset[str] | None:
+    """The values an index lookup needs for one condition, or None when the
+    condition is not equality-shaped (`ne`, a range) and cannot be indexed."""
+    if op not in _EQUALITY_FILTER_OPERATORS:
+        return None
+    return frozenset(_equality_match_values(op, resolved))
+
+
+def _plan_policy_has_unknown_operator(policy: PermissionPolicy) -> bool:
+    for rule in policy.rules:
+        for expected in rule.row_filter.values():
+            for condition in _iter_conditions(expected):
+                if _condition_op_value(condition)[0] not in FILTER_OPERATORS:
+                    return True
+    return False
+
+
+def _plan_mode_allows_without_rules(
+    actor: PermissionSubject, policy: PermissionPolicy, action: str, collection: str | None
+) -> bool:
+    """Would check_permission allow every row no deny rule matches?"""
+    return _access_mode_decision(
+        actor, policy.access_mode, action, collection=collection, object_id=None
+    ).allowed
+
+
+def _plan_static_match(rule: PermissionRule, action: str, collection: str | None) -> bool:
+    """The parts of _matching_rule that depend on neither the row nor the subject."""
+    return _action_matches(rule, action) and _resource_matches(
+        rule, collection=collection, object_id=None
+    )
+
+
+def _plan_rule_possibly_active(rule: PermissionRule, now: datetime | None) -> bool:
+    """May this rule be active when the engine evaluates a row?"""
+    if now is not None:
+        return _rule_is_active(rule, now)  # the caller pins the same `now` for the checks
+    for stamp in (rule.valid_from, rule.expires_at):
+        if stamp is not None and _parse_timestamp(stamp) is None:
+            return False  # unparseable: _rule_is_active is False at every instant
+    return True
+
+
+def _plan_rule_certainly_active(rule: PermissionRule, now: datetime | None) -> bool:
+    if now is not None:
+        return _rule_is_active(rule, now)
+    return rule.valid_from is None and rule.expires_at is None
+
+
+_PLAN_SEQUENCES = (tuple, list)
+
+
+def _plan_shape_problem(
+    subject: Any, action: Any, policy: Any, collection: Any, now: Any
+) -> str | None:
+    """Refuse anything policy_from_dict / subject_from_dict / a session could
+    not have produced.
+
+    With these shapes the engine has exactly one way to raise while it
+    filters rows -- an unknown operator, handled separately -- so a
+    narrowed row set cannot swallow an error the full scan would have
+    raised. (A Python caller can build a policy the JSON loaders never
+    would; such a policy is simply not planned.)
+    """
+    if not isinstance(action, str):
+        return "action is not a string"
+    if collection is not None and not isinstance(collection, str):
+        return "collection is not a string"
+    if now is not None and not isinstance(now, datetime):
+        return "now is not a datetime"
+    if not isinstance(subject, PermissionSubject):
+        return "subject is not a PermissionSubject"
+    if subject.user_id is not None and not isinstance(subject.user_id, str):
+        return "subject.user_id is not a string"
+    if subject.account_id is not None and not isinstance(subject.account_id, str):
+        return "subject.account_id is not a string"
+    for name in ("roles", "subscriptions", "project_ids", "owned_project_ids", "writable_project_ids"):
+        value = getattr(subject, name)
+        if not isinstance(value, _PLAN_SEQUENCES) or not all(isinstance(item, str) for item in value):
+            return f"subject.{name} is not a sequence of strings"
+    for name in ("shared_records", "writable_shared_records"):
+        value = getattr(subject, name)
+        if not isinstance(value, Mapping) or not all(
+            isinstance(item, _PLAN_SEQUENCES) for item in value.values()
+        ):
+            return f"subject.{name} is not a mapping of sequences"
+    if not isinstance(policy, PermissionPolicy):
+        return "policy is not a PermissionPolicy"
+    if not isinstance(policy.access_mode, str):
+        return "access_mode is not a string"
+    if not isinstance(policy.admin_roles, _PLAN_SEQUENCES) or not all(
+        isinstance(role, str) for role in policy.admin_roles
+    ):
+        return "admin_roles is not a sequence of strings"
+    if not isinstance(policy.user_roles, Mapping) or not all(
+        isinstance(value, _PLAN_SEQUENCES) and all(isinstance(role, str) for role in value)
+        for value in policy.user_roles.values()
+    ):
+        return "user_roles is not a mapping of string sequences"
+    if not isinstance(policy.rules, _PLAN_SEQUENCES):
+        return "rules is not a sequence"
+    for rule in policy.rules:
+        if not isinstance(rule, PermissionRule):
+            return "a rule is not a PermissionRule"
+        if not isinstance(rule.effect, str) or not isinstance(rule.principal, str):
+            return "rule effect/principal is not a string"
+        if not isinstance(rule.actions, (frozenset, set, tuple, list)):
+            return "rule.actions is not a collection"
+        if rule.collection is not None and not isinstance(rule.collection, str):
+            return "rule.collection is not a string"
+        if rule.object_id is not None and not isinstance(rule.object_id, str):
+            return "rule.object_id is not a string"
+        if not isinstance(rule.row_filter, Mapping) or not all(
+            isinstance(key, str) for key in rule.row_filter
+        ):
+            return "rule.row_filter is not a mapping with string keys"
+        for stamp in (rule.valid_from, rule.expires_at):
+            if stamp is not None and not isinstance(stamp, str):
+                return "rule time window is not a string"
+    return None
+
+
 def _principal_matches(
     principal: str,
     subject: PermissionSubject,
@@ -726,7 +1089,7 @@ def _subject_owns(
     if record is None or subject.user_id is None:
         return False
 
-    for key in ("owner_id", "user_id", "created_by"):
+    for key in OWNER_KEYS:
         if _string_value(record.get(key)) == subject.user_id:
             return True
 
@@ -776,18 +1139,77 @@ def _condition_op_value(condition: Any) -> tuple[str, Any]:
     return "eq", condition
 
 
-def _condition_matches(op: str, actual: str | None, resolved: Any) -> bool:
+def _equality_match_values(op: str, resolved: Any) -> Collection[str]:
+    """The stored values that satisfy one equality-shaped condition.
+
+    For ``op`` in ``_EQUALITY_FILTER_OPERATORS`` a condition matches exactly
+    when the field is present (not missing, not None) AND its string value
+    is in the set returned here. That sentence is the whole equality and
+    membership contract, and this is its ONE implementation: the evaluator
+    (``_condition_matches``) decides a row with it, and the row-filter
+    planner (``plan_row_filter``) asks it which index buckets could hold a
+    matching row. They cannot disagree about what `eq` means because
+    neither of them knows.
+
+    - ``in``: the non-None members, stringified; a scalar is a set of one.
+    - ``eq`` against a tuple: the same. A tuple only ever arrives here as a
+      $-variable that resolved to a membership set ($accessible_projects),
+      which is the eq-with-tuple behavior row filters have always relied
+      on. A LIST is not that: a literal list is compared as one string.
+    - ``eq`` against anything else: that one value, stringified -- and
+      nothing at all when it is None. See the fail-closed note in
+      ``_condition_matches``: a value that resolved to nothing matches no
+      row, so there is deliberately no "rows lacking the field" member.
+
+    Returns a container to test membership in (a set, or a tuple of at most
+    one value for the scalar case: this runs once per condition per row on
+    the unindexed path, and a one-element tuple costs what the plain `==`
+    it replaced did).
+    """
     if op == "in":
         members = resolved if isinstance(resolved, (tuple, list, set, frozenset)) else (resolved,)
-        allowed = {_string_value(item) for item in members}
+    elif isinstance(resolved, tuple):
+        members = resolved
+    elif resolved is None:
+        return ()
+    else:
+        return (str(resolved),)
+    return {str(item) for item in members if item is not None}
+
+
+def _condition_matches(op: str, actual: str | None, resolved: Any) -> bool:
+    if op == "in":
+        allowed = _equality_match_values(op, resolved)
         return actual is not None and actual in allowed
     if op == "eq":
-        if isinstance(resolved, tuple):
-            # A $-variable (e.g. $accessible_projects) resolved to a
-            # membership set: matches the pre-existing eq-with-tuple
-            # behavior row filters have always relied on.
-            return actual is not None and actual in {_string_value(item) for item in resolved}
-        return actual == _string_value(resolved)
+        # `actual is not None` is the fail-closed half of this line, and it
+        # is what every other positive operator here already had (`in`, `eq`
+        # against a set-valued $-variable, the ordered ops). Without it a
+        # scalar that resolves to nothing -- $user_id for an anonymous
+        # visitor, $account_id for a signed-in user with no account -- compared
+        # None == None against a record that has no such key at all, and
+        # the rule MATCHED: every row of a collection whose records.tsv
+        # header lacks the column (a column exists only once some record
+        # has been written with it) was readable, and updatable/deletable
+        # where the rule said so. The same column present but empty was
+        # always refused ("" != None), which is why this survived: the hole
+        # closed itself the first time anyone wrote the field.
+        #
+        # Deliberately NOT "only when the value came from a $-variable": a
+        # literal null is refused too. That literal was the same trap
+        # (matches every row until the column first appears, then none), is
+        # undocumented and untested, and the other filter parsers in the
+        # repo (object_rollups, object_materialize) reject a null filter
+        # value outright. One rule with no provenance to track is also the
+        # only one an index planner can mirror without a "rows lacking the
+        # field" bucket. `ne` is untouched: see tests/
+        # test_permission_missing_column.py for the pinned table.
+        #
+        # The set itself comes from _equality_match_values (one value for a
+        # scalar, none for a None, the members for a $-variable that
+        # resolved to a tuple) so that the index planner asks the same
+        # function instead of mirroring this line.
+        return actual is not None and actual in _equality_match_values(op, resolved)
     if op == "ne":
         if isinstance(resolved, tuple):
             return actual is None or actual not in {_string_value(item) for item in resolved}

@@ -227,6 +227,48 @@ def _read_changes(
     return changes
 
 
+def latest_record_change(
+    collection: str,
+    record_id: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> dict[str, Any] | None:
+    """The newest change for one record, or None. Exactly what
+    `list_record_changes(collection, record_id=..., limit=1)` would put first,
+    without parsing the whole log to find it.
+
+    The change a write just appended is the last line of the file, so a
+    newest-first scan finds it in a few lines. `list_record_changes` cannot do
+    that for a record-scoped query (a record's older history can be anywhere,
+    so a tail-only read would silently drop it) -- but asking only for the
+    NEWEST entry has no such problem: the first match from the end IS it. A
+    record that is old, or absent, widens the window (4x each time) until the
+    whole file has been covered, so the answer is never approximate.
+    """
+    path = record_changes_file(collection, base_dir=base_dir)
+    if not object_records.validate_record_id(record_id):
+        raise object_records.InvalidRecordIdError(f"Invalid record id: {record_id}")
+    if not path.exists():
+        return None
+
+    wanted = 64
+    with _file_lock(path):
+        while True:
+            lines = _tail_lines(path, wanted)
+            for line in reversed(lines):
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and entry.get("record_id") == record_id:
+                    return entry
+            if len(lines) < wanted:     # fewer than asked for: that was the whole file
+                return None
+            wanted *= 4
+
+
 def _normalize_snapshot(record: dict[str, Any] | None) -> dict[str, Any] | None:
     if record is None:
         return None

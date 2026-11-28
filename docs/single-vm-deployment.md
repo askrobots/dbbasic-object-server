@@ -186,6 +186,7 @@ DBBASIC_MAX_OBJECT_FILE_BYTES=1048576
 DBBASIC_MAX_CONCURRENT_REQUESTS=64
 DBBASIC_MAX_CONCURRENT_EXECUTIONS=8
 DBBASIC_OBJECT_TIMEOUT_SECONDS=5
+DBBASIC_WORKER_POOL_SIZE=2
 DBBASIC_TRUSTED_IN_PROCESS_OBJECTS=site_home
 DBBASIC_RATE_LIMIT_REQUESTS=1000
 DBBASIC_RATE_LIMIT_WINDOW_SECONDS=60
@@ -215,6 +216,10 @@ DBBASIC_ENABLE_FEED=false
 DBBASIC_ENABLE_FILTERING=false
 DBBASIC_ENABLE_CONCURRENCY=false
 DBBASIC_ENABLE_SESSION_ADMIN_GATES=false
+# off | shadow | on. Makes a permission-filtered list cost what the user can
+# see instead of the whole collection (docs/permissions-model.md#row-filter-index).
+# Run `shadow` first: it serves the old result and logs any disagreement.
+DBBASIC_ROW_FILTER_INDEX=off
 # Copy new mail from members' own IMAP mailboxes into their inbox
 # (app-mail-sync; see docs/http-api-contract.md#mail-sync-imap-inbound).
 # The second line lets it reach mail servers on private addresses.
@@ -356,9 +361,17 @@ limit stays in place because proxy configuration can drift.
 
 The concurrency limits are per process. Under overload, the server returns
 `503` rather than queueing unlimited work on a small VM. Future production
-hardening still needs CPU/memory isolation and a longer-lived worker pool.
+hardening still needs CPU/memory isolation.
 `DBBASIC_OBJECT_TIMEOUT_SECONDS` runs object methods in a worker process and
-returns `504` if the wall-clock timeout is exceeded.
+returns `504` if the wall-clock timeout is exceeded. On its own that means a
+new Python interpreter for every object call, including every page object and
+site route. `DBBASIC_WORKER_POOL_SIZE` (default `0`, off) keeps that many warm
+worker processes instead. Isolation, the `504` timeout and live source edits
+are unchanged; the interpreter start-up cost is not paid per request. Start
+with `2` on a small VM; each worker holds roughly 32 MB of RSS after serving a
+page. Size it near the number of objects you expect to run at once, and keep it
+at or below `DBBASIC_MAX_CONCURRENT_EXECUTIONS`. Measured numbers are in
+[`traffic-limits.md`](traffic-limits.md#warm-worker-pool).
 `DBBASIC_TRUSTED_IN_PROCESS_OBJECTS` is a comma-separated allowlist for
 reviewed server-owned objects that should keep the fast in-process path, such as
 the public homepage. Do not add user-created objects to this list.

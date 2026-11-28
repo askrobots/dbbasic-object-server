@@ -269,7 +269,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "limit": _LIMIT_ARG,
-                "kind": {"type": "string", "enum": ["execution_error", "auth"]},
+                "kind": {"type": "string", "enum": ["execution_error", "auth", "row_filter_shadow"]},
                 "event": {"type": "string", "description": "Auth event filter, like login_failed"},
             },
         },

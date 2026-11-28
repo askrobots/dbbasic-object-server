@@ -1493,6 +1493,16 @@ tokens, or hashes. The feed lives in `data/ops/events.jsonl`, capped to the
 most recent 5000 rows. Failed-login rows are queryable per identifier, which
 is the data the future login-lockout gate will read.
 
+A third kind, `row_filter_shadow` (`GET /admin/ops?kind=row_filter_shadow`),
+appears only while `DBBASIC_ROW_FILTER_INDEX=shadow`: one row when the
+permission row filter's index would have returned different rows than the
+full scan that was served. It carries `collection`, `user_id`, the `plan`
+reason, `full_scan_count`, `index_count`, and up to five record ids under
+`missing_from_index` / `only_in_index` -- never record contents. Its writer
+throttles itself (one row per collection per minute, 200 per process) so it
+cannot push failed-login rows out of the cap. See
+[permissions-model.md](permissions-model.md#row-filter-index).
+
 ## MCP Endpoint
 
 AI agents can operate the server through MCP (Model Context Protocol) instead
@@ -1799,7 +1809,7 @@ are closed. Then speak a tiny JSON protocol:
 // server -> client
 {"type": "welcome",    "user": "dan"}
 {"type": "subscribed", "collections": ["notifications", "notes"]}
-{"type": "record", "collection": "notes", "record_id": "…", "action": "created"}
+{"type": "record", "collection": "notes", "record_id": "…", "action": "create"}   // or "update" / "delete"
 {"type": "pong"}
 ```
 
@@ -3338,7 +3348,9 @@ terminated and the client receives:
 ```
 
 The timeout is a wall-clock boundary. It is not a complete CPU or memory
-sandbox.
+sandbox. By default each call spawns a new subprocess; setting
+`DBBASIC_WORKER_POOL_SIZE` above zero serves the same calls from warm worker
+processes with the same responses and the same `504` behavior.
 
 Objects named in `DBBASIC_TRUSTED_IN_PROCESS_OBJECTS` keep the fast in-process
 execution path even when timeouts are enabled. This is for reviewed

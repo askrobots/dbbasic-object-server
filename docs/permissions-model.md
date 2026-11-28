@@ -274,6 +274,61 @@ admin token unless permission enforcement is enabled and the active policy
 allows the matching `create`, `update`, or `delete` action. Audit-only mode logs
 write decisions, but it does not authorize mutations by itself.
 
+### Row-filter index
+
+With enforcement on, a list of a collection (and `/api/search`, an
+anonymous visitor's public rows, and the relation-label fetches a form
+makes) runs the decision engine once per row of the WHOLE collection, for a
+user who may see a handful. Measured in a full install: 10,044 engine calls
+and about 94% of the request to list 40 visible notes out of 10,000.
+
+```text
+DBBASIC_ROW_FILTER_INDEX=off | shadow | on      (default: off)
+```
+
+- `off` -- every row is read and checked. Today's behaviour.
+- `on` -- the server first plans, from the policy and the subject alone,
+  the equality lookups that are a superset of the rows the subject could be
+  allowed ("`owner_id` is u7", "`project_id` is one of p1, p2",
+  "`is_public` is true"), finds those rows through a per-field index kept
+  beside the records cache, and runs the engine on them only. The engine
+  still decides every row that is returned, so the index can never show a
+  row it should not; the differential tests
+  (`tests/test_row_filter_pushdown.py`, `..._http.py`) are what stop it
+  from hiding one. Responses are identical to `off`: same rows, order,
+  `total`, `count`, `has_more`, `revs`, redaction.
+- `shadow` -- both are computed, the full scan is served, and any
+  difference is recorded as a `row_filter_shadow` row in the ops log
+  (`GET /admin/ops?kind=row_filter_shadow`): ids and counts, never record
+  contents. At most one row per collection per minute and 200 in the life
+  of a process, so a wrong index cannot crowd login failures out of the
+  log the lockout reads. Run this before `on`; it costs more than `off`.
+
+A list is not narrowed, and costs what it does today, when: the subject is
+an admin; the access mode allows reads without rules (`public`,
+`registered`, `subscription`); a rule that applies has no row filter (the
+subject sees everything) or only `ne` / range conditions; any filter in the
+policy uses an unknown operator; the collection is too large for the
+records cache (`DBBASIC_RECORDS_CACHE_MAX_ROWS`); or the only equality a
+rule has is on a `store: extra` field. Deny rules never narrow.
+
+The index is built lazily, one field at a time, by the first narrowed read
+after each write to a collection, and only for the fields that rules and
+the owner keys (`owner_id`, `user_id`, `created_by`) compare by equality.
+It costs 4 bytes per row per field plus about 120 bytes per distinct value
+of that field, and 0.3-0.9 ms per field per 10,000 rows to build. Measured
+on 10,000 notes with the five fields the notes rules use: 3 ms to build,
+0.4 MiB (40 bytes per row in all); 30,000 notes: 9 ms, 1.2 MiB. The worst
+case is a field whose every value is different, about 120 bytes per row
+(60 MB for one such field at the cache's 500,000-row ceiling); `id`, the
+usual such field, reuses the cache's existing id index and costs nothing.
+The index lives and dies with the records cache entry it describes, so it
+has no invalidation of its own, no file, and no knob beyond the cache's
+(`DBBASIC_RECORDS_CACHE_MAX_ENTRIES`, `DBBASIC_RECORDS_CACHE_MAX_ROWS`).
+
+With `on` and `shadow`, time-windowed rules (`valid_from` / `expires_at`)
+are evaluated at one instant per request instead of once per row.
+
 Audit-only mode logs decisions without blocking the request:
 
 ```text
@@ -553,6 +608,39 @@ PermissionRule.allow(
     row_filter={"owner_id": "$user_id"},
 )
 ```
+
+A row filter never matches a field the record does not have. A collection's
+file only gains a column once some record is written with it, so "the record
+has no `owner_id` at all" is an ordinary state, not a corrupt one, and it is
+treated exactly like the column being present and empty:
+
+| the filter value | field missing or null | field present, empty | field has a value |
+|---|---|---|---|
+| `$user_id` / `$account_id`, resolved | no match | no match | match when equal |
+| `$user_id` / `$account_id`, unresolved (anonymous visitor, user with no account) | no match | no match | no match |
+| `$accessible_projects` and the other set-valued variables | no match | no match | match when a member |
+| a literal value | no match | match only for the literal `""` | match when equal |
+| a literal `null` | no match | no match | no match |
+
+This is the same answer for an allow rule and for a deny rule: there is one
+comparison, and the effect only decides what a match means. So the account
+example above stays correct if it is generalised from
+`account:customer-acme` to `registered` ("every customer sees their own
+invoices"): a signed-in user with no account matches no invoice, including
+in a collection where no invoice has a `customer_account_id` yet. Before
+this was pinned (tests/test_permission_missing_column.py) an unresolved
+variable compared equal to a missing field and such a rule matched every
+row until the column was first written.
+
+(The set-valued row assumes what the server guarantees: it drops grant rows
+with an empty id before building those sets, so `""` is never a member.)
+
+The table is about equality and membership. The `ne` operator is not part
+of it and is unchanged: `{"op": "ne", "value": X}` is plain inequality with
+a missing field read as null, so a missing field matches `ne` for any real
+`X` and does not match it when `X` is unresolved or null -- while an empty
+field does match `ne` against an unresolved `X`. A rule that depends on
+that corner should say what it means with a second clause.
 
 Field rules model cases like hiding salary, internal notes, cost, or private
 metadata:

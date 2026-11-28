@@ -190,7 +190,7 @@ def test_deleting_a_line_recovers_order_id_from_record_changes_and_resums(tmp_pa
     assert order["total_cents"] == "11491"
 
     object_records.delete_collection_record("order_lines", "ol_2", base_dir=data_dir, actor="test")
-    result = _fire(runtime, object_root, "ol_2", "deleted")
+    result = _fire(runtime, object_root, "ol_2", "delete")
     assert result.ok is True
     assert result.result["order_id"] == "ord_1"
 
@@ -198,6 +198,34 @@ def test_deleting_a_line_recovers_order_id_from_record_changes_and_resums(tmp_pa
     assert order_after["subtotal_cents"] == "5997"
     assert order_after["tax_cents"] == "494"
     assert order_after["total_cents"] == "6491"
+
+
+def test_deleting_a_line_with_the_real_dispatcher_verb_resums_the_order(tmp_path):
+    """object_server's dispatcher passes the RAW change verb ("create" /
+    "update" / "delete") in request["action"] -- only request["event"] uses
+    the past-participle form (see object_change_dispatch's payload-parity
+    note). The handler once compared against "deleted", so a real delete
+    fell through to the live-record lookup, found nothing, and silently
+    skipped the recompute.
+    """
+    data_dir, object_root, runtime = _install(tmp_path)
+    _make_order(data_dir)
+    _make_line(data_dir, id="ol_1", quantity="3", unit_price_cents="1999", tax_rate_bps="825")
+    _make_line(data_dir, id="ol_2", quantity="1", unit_price_cents="5000")
+    _fire(runtime, object_root, "ol_1", "create")
+    _fire(runtime, object_root, "ol_2", "create")
+
+    before = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
+    assert before["total_cents"] == "11491"
+
+    object_records.delete_collection_record("order_lines", "ol_2", base_dir=data_dir, actor="test")
+    result = _fire(runtime, object_root, "ol_2", "delete")
+    assert result.ok is True
+    assert result.result["order_id"] == "ord_1"
+
+    after = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
+    assert after["subtotal_cents"] == "5997"
+    assert after["total_cents"] == "6491"
 
 
 def test_zero_lines_leaves_order_at_zero_totals(tmp_path):

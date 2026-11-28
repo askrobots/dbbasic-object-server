@@ -164,9 +164,48 @@ Use that only for reviewed objects shipped or controlled by the server operator,
 such as a public homepage that receives frequent hits. Untrusted user objects
 should stay on the timeout-enabled worker path.
 
+### Warm worker pool
+
+With a timeout set and nothing else, every HTTP-invoked object (page objects
+served by site routes, `/objects/*`, webhooks) runs in a freshly spawned
+interpreter. That is safe but slow. `DBBASIC_WORKER_POOL_SIZE` is off by
+default (`0`); set it to keep that many long-lived worker processes warm:
+
+```text
+DBBASIC_OBJECT_TIMEOUT_SECONDS=5
+DBBASIC_WORKER_POOL_SIZE=2
+```
+
+What stays the same: objects still run outside the server process, a call that
+exceeds the timeout still returns the same `504` (the worker is replaced and
+the pool keeps serving), errors come back in the same shape, and a source edit
+to an object is picked up on the next request. The pool's workers are shut down
+with the server. Objects listed in `DBBASIC_TRUSTED_IN_PROCESS_OBJECTS` still
+bypass the pool and run in the server process. `DBBASIC_MAX_CONCURRENT_EXECUTIONS`
+still caps how many executions are admitted; the pool size is how many of them
+can actually run in parallel, so keep the pool at or below that cap.
+
+A reasonable starting size is `2` on a small VM. Each worker used about 32 MB
+of RSS after rendering one page, so budget that per worker.
+
+Measured on one machine (Apple M1 Pro), rendering the real app-notes `/notes`
+page (`site_view_render`) with 200 notes, so treat these as indicative, not as
+a capacity plan:
+
+| Mode | Page shell | Throughput |
+| --- | --- | --- |
+| in-process (no timeout) | about 5 ms | |
+| timeout, no pool (spawn per call) | about 68 ms | about 14 req/s at 8 connections, p50 544 ms |
+| timeout + pool of 4 | about 5.7 ms | about 257 req/s at 8 connections |
+
+The benchmark is `scripts/bench/experiments/real_page_modes.sh`. The test
+`tests/test_worker_pool_real_pages.py` checks that the real notes page, the
+identity payload, error shape, live edits and the timeout behave the same with
+and without the pool.
+
 This boundary is intentionally narrow. It stops hung object work and releases
-the execution slot, but it is not the final sandbox. CPU quotas, memory limits,
-and a longer-lived worker pool are still future hardening steps.
+the execution slot, but it is not the final sandbox. CPU quotas and memory
+limits are still future hardening steps.
 
 ## Capacity Health
 
@@ -219,6 +258,7 @@ DBBASIC_MAX_REQUEST_BYTES=1048576
 DBBASIC_MAX_CONCURRENT_REQUESTS=64
 DBBASIC_MAX_CONCURRENT_EXECUTIONS=8
 DBBASIC_OBJECT_TIMEOUT_SECONDS=5
+DBBASIC_WORKER_POOL_SIZE=2
 DBBASIC_RATE_LIMIT_REQUESTS=1000
 DBBASIC_RATE_LIMIT_WINDOW_SECONDS=60
 DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS=true

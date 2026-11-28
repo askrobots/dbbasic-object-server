@@ -116,7 +116,7 @@ def _resolve_invoice_id(record_id: str, action: str, base_dir: str) -> str | Non
     _record_change_for_publish already uses to recover a just-committed
     write for its own downstream publish step.
     """
-    if action == "deleted":
+    if action == "delete":
         try:
             payload = object_record_changes.list_record_changes(
                 "invoice_lines", record_id=record_id, limit=1, base_dir=base_dir
@@ -143,7 +143,7 @@ def _sync_triggering_line(record_id: str, action: str, base_dir: str) -> None:
     No-op for delete (nothing left to write) and for a line already
     carrying the correct stamped values (the idempotence guard).
     """
-    if action == "deleted":
+    if action == "delete":
         return
     try:
         line = object_records.get_collection_record("invoice_lines", record_id, base_dir=base_dir)

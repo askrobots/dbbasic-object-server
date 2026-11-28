@@ -58,8 +58,10 @@ def EVENT(request):
     """
     collection = str((request or {}).get("collection") or "")
     record_id = str((request or {}).get("record_id") or "")
+    # request["action"] is the RAW change verb ("create"/"update"/"delete");
+    # only request["event"] uses the past-participle form.
     action = str((request or {}).get("action") or "")
-    if not collection or not record_id or action != "created":
+    if not collection or not record_id or action != "create":
         return {"ok": True, "skipped": "not a record.created event"}
 
     base_dir = _data_dir()

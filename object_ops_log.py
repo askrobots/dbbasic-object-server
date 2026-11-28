@@ -6,6 +6,14 @@ versions and logs) and authentication activity (login success/failure,
 logout, session mints). Auth failures are recorded per identifier, which is
 the foundation the future login-lockout slice reads from.
 
+A third kind, ``row_filter_shadow``, records a disagreement between the
+permission row filter's full scan and its index (``DBBASIC_ROW_FILTER_INDEX
+=shadow``, see object_server). It shares this file's row cap, and because
+the login lockout counts failures out of the same capped window, its writer
+(object_server._log_row_filter_shadow) throttles itself rather than rely on
+the cap: a flood of shadow rows must not be able to push login failures out
+of the window.
+
 Rows never contain passwords, tokens, or hashes.
 """
 
@@ -24,7 +32,8 @@ EVENTS_FILE = "events.jsonl"
 DEFAULT_MAX_ROWS = 5000
 EXECUTION_ERROR = "execution_error"
 AUTH = "auth"
-VALID_KINDS = frozenset({EXECUTION_ERROR, AUTH})
+ROW_FILTER_SHADOW = "row_filter_shadow"
+VALID_KINDS = frozenset({EXECUTION_ERROR, AUTH, ROW_FILTER_SHADOW})
 
 _LOCK = threading.Lock()
 

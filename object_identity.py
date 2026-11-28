@@ -6,9 +6,11 @@ import csv
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -67,6 +69,17 @@ _LEGACY_SESSION_ID_RE = re.compile(r"^sess_[A-Za-z0-9_-]{12,96}$")
 _IDENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
 _FILE_LOCKS_LOCK = threading.Lock()
+
+# Parsed-session cache, one entry per sessions file.  Entries are keyed on the
+# file's stat signature and dropped by _write_sessions.  See _sessions_snapshot.
+_SESSION_CACHE: dict[str, tuple[tuple[int, int, int, int], "_SessionSnapshot"]] = {}
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE_GENERATION = 0
+_SESSION_CACHE_MAX_PATHS = 64
+# A file whose mtime is younger than this when we parse it is not cached: a
+# same-size rewrite inside the filesystem's timestamp granularity would be
+# indistinguishable by stat.  Comfortably above coarse (4-10 ms) granularities.
+_SESSION_CACHE_RACY_NS = 50_000_000
 
 
 class SessionNotFoundError(LookupError):
@@ -497,13 +510,21 @@ def resolve_session_token(
 
     token_hash = hash_token(token)
     checked_at = now or _now()
-    for session in _read_sessions(sessions_path(base_dir)):
-        if not hmac.compare_digest(session.token_hash, token_hash):
-            continue
-        if session.is_active(checked_at):
-            return session
+    snapshot = _sessions_snapshot(sessions_path(base_dir))
+    # First matching row wins; an inactive first match means no session.  The
+    # dict only locates the row; the comparison stays constant-time.
+    position = snapshot.first_position.get(token_hash)
+    bad = snapshot.first_non_ascii
+    if bad is not None and (position is None or position > bad):
+        # The linear scan this replaces would have raised TypeError at this row.
+        hmac.compare_digest(snapshot.sessions[bad].token_hash, token_hash)
+    if position is None:
         return None
-
+    session = snapshot.sessions[position]
+    if not hmac.compare_digest(session.token_hash, token_hash):
+        return None
+    if session.is_active(checked_at):
+        return session
     return None
 
 
@@ -582,7 +603,76 @@ def _lookup_account(
         return None
 
 
+@dataclass(frozen=True)
+class _SessionSnapshot:
+    """Immutable parsed view of one sessions file (never handed to callers)."""
+
+    sessions: tuple[IdentitySession, ...]
+    first_position: dict[str, int]
+    first_non_ascii: int | None
+
+
 def _read_sessions(path: Path) -> list[IdentitySession]:
+    """Return a fresh, caller-owned list of the stored sessions."""
+    return list(_sessions_snapshot(path).sessions)
+
+
+def _sessions_snapshot(path: Path) -> _SessionSnapshot:
+    """Return the parsed sessions, re-parsing only when the file changed.
+
+    Only parsed rows are cached, never the is-active answer, so expiry is
+    still judged against the caller's clock on every lookup.  The stat is
+    taken before the parse: a write that lands mid-parse leaves a key that no
+    longer matches, so the next call re-parses.  Other processes write this
+    file too, hence the stat check on every call.
+    """
+    global _SESSION_CACHE_GENERATION
+    cache_key = str(path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        # Missing or unreadable: defer to the parser's own behaviour.
+        _drop_session_cache(cache_key)
+        return _build_snapshot(_parse_sessions_file(path))
+    signature = (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        generation = _SESSION_CACHE_GENERATION
+    parsed_at = time.time_ns()
+    snapshot = _build_snapshot(_parse_sessions_file(path))
+    racy = parsed_at - info.st_mtime_ns < _SESSION_CACHE_RACY_NS
+    with _SESSION_CACHE_LOCK:
+        # A concurrent in-module write bumps the generation; do not store a
+        # snapshot that may predate it.
+        if generation == _SESSION_CACHE_GENERATION and not racy:
+            if cache_key not in _SESSION_CACHE and len(_SESSION_CACHE) >= _SESSION_CACHE_MAX_PATHS:
+                _SESSION_CACHE.clear()
+            _SESSION_CACHE[cache_key] = (signature, snapshot)
+        elif cache_key in _SESSION_CACHE:
+            del _SESSION_CACHE[cache_key]
+    return snapshot
+
+
+def _drop_session_cache(cache_key: str) -> None:
+    global _SESSION_CACHE_GENERATION
+    with _SESSION_CACHE_LOCK:
+        _SESSION_CACHE_GENERATION += 1
+        _SESSION_CACHE.pop(cache_key, None)
+
+
+def _build_snapshot(sessions: list[IdentitySession]) -> _SessionSnapshot:
+    first_position: dict[str, int] = {}
+    first_non_ascii: int | None = None
+    for position, session in enumerate(sessions):
+        first_position.setdefault(session.token_hash, position)
+        if first_non_ascii is None and not session.token_hash.isascii():
+            first_non_ascii = position
+    return _SessionSnapshot(tuple(sessions), first_position, first_non_ascii)
+
+
+def _parse_sessions_file(path: Path) -> list[IdentitySession]:
     if not path.exists():
         return []
 
@@ -641,7 +731,11 @@ def _write_sessions(path: Path, sessions: Iterable[IdentitySession]) -> None:
         writer.writeheader()
         for session in sessions:
             writer.writerow(_session_to_row(session))
-    temp_path.replace(path)
+    try:
+        temp_path.replace(path)
+    finally:
+        # Drop even on failure: never leave a parse of a file we just touched.
+        _drop_session_cache(str(path))
 
 
 def _write_accounts(path: Path, accounts: Iterable[IdentityAccount]) -> None:

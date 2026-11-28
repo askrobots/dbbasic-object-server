@@ -15,11 +15,12 @@ import math
 import os
 import re
 import threading
+from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import object_collections
 import object_computed
@@ -234,7 +235,65 @@ _DEFAULT_RECORDS_CACHE_MAX_ROWS = 500_000
 # writer (~line 1022, os.replace), and object_backup.py's restore writer
 # (~line 607, Path.replace) were all checked and write via a temp path
 # followed by an atomic replace, never an in-place open("w").
-_RECORDS_CACHE: "OrderedDict[str, tuple[tuple[int, int, int], list[str], list[dict[str, str]], dict[str, int], int]]" = OrderedDict()
+#
+# FIELD INDEX (row-filter pushdown; see read_collection_records_for_plan).
+# Every entry also carries `field_index`: {field: {value: positions}}, the
+# id_index idea for the other fields a permission rule compares by
+# equality (owner_id, project_id, is_public, ...). It starts empty and is
+# filled lazily, one field at a time, by the first reader that asks.
+#   - It is an ATTRIBUTE of the entry (_RecordsCacheEntry, a tuple
+#     subclass), not a sixth element and not a second dict keyed by path.
+#     Not a sixth element because the entry is unpacked as five values in
+#     several places, tests included. Not a side dict because that is a
+#     second cache with its own invalidation to get wrong: it would need a
+#     hook at every place an entry is replaced, popped (five sites) or
+#     LRU-evicted, and a missed hook pins a stale copy of up to
+#     DBBASIC_RECORDS_CACHE_MAX_ROWS rows. As an attribute the index lives
+#     and dies with the one entry whose `records` list it describes: every
+#     write installs a NEW entry (nothing cached is mutated in place -- the
+#     ALIASING SAFETY note), so a new records list always starts with an
+#     empty index, and there is no invalidation code at all.
+#   - Unlike id_index it is never carried over to the next entry, not even
+#     by the incremental paths: an update can move a row between buckets
+#     and a delete shifts every later position. The first planned read
+#     after a write rebuilds the fields it needs (measured: 0.3-0.9 ms per
+#     field per 10,000 rows; 3 ms for the five fields the notes rules use).
+#   - Positions are only ever applied to the list of the SAME entry: the
+#     reader takes (records, id_index) from _cache_entry, then accepts the
+#     index only from an entry whose records list IS that list. A
+#     concurrent write in between means "no index for this request", never
+#     "old positions into new rows".
+#   - Memory: one unsigned 4-byte position per row per indexed field, plus
+#     a dict slot and an array header (~120 bytes) per DISTINCT value of
+#     that field. Measured: 4 bytes/row for a boolean, 17 bytes/row for an
+#     owner with ten rows each, 122 bytes/row when every value is distinct
+#     (which is why `id` reuses id_index instead: _IdIndexBuckets); 40
+#     bytes/row in all for the five fields the notes rules use. Only fields
+#     a permission rule (or the owner keys) actually looks up are ever
+#     built, only for collections in this cache, so it is bounded by the
+#     same two knobs as the cache itself.
+_RECORDS_CACHE: "OrderedDict[str, _RecordsCacheEntry]" = OrderedDict()
+
+
+class _RecordsCacheEntry(tuple):
+    """One _RECORDS_CACHE value: (stat_signature, fields, records, id_index,
+    covered_bytes), plus the lazily filled `field_index` attribute. See the
+    block comment above."""
+
+    field_index: dict[str, Any]
+
+    def __new__(cls, values: tuple) -> "_RecordsCacheEntry":
+        entry = super().__new__(cls, values)
+        entry.field_index = {}
+        return entry
+
+
+# Serializes lazy field-index builds so that N readers arriving at a cold
+# index build it once, not N times. Never held across IO or while taking
+# any other lock; the result is installed with one dict assignment, so a
+# reader that does not take the lock sees a field's buckets whole or not at
+# all.
+_FIELD_INDEX_LOCK = threading.Lock()
 
 # Observability-only counter: incremented once per successful tail-delta
 # incremental fold in _cache_entry (see _try_incremental_cache_entry).
@@ -504,6 +563,155 @@ def read_collection_records(
     records = _read_collection_records(collection, base_dir=base_dir)
     extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
     return [_surface_extra(record, extra_names=extra_names) for record in records]
+
+
+def read_collection_records_for_plan(
+    collection: str,
+    groups: Sequence[Sequence[Sequence[tuple[str, Any]]]] | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> tuple[list[dict[str, str]], bool]:
+    """Return the records a row-filter plan asks for, in file order.
+
+    `groups` is `object_permissions.RowFilterPlan.groups`: equality lookups
+    whose rows are a superset of what a subject may read. Returns
+    `(records, narrowed)`:
+
+    - `narrowed` True: `records` are exactly the candidate rows, copied and
+      surfaced the way read_collection_records returns them, in the order
+      they have in the collection. The caller still runs the permission
+      engine on each one; this only decides which rows it has to look at.
+    - `narrowed` False: `records` is every row -- exactly what
+      read_collection_records returns -- because `groups` is None (the
+      planner's own fallback), the collection is too large to be in
+      _RECORDS_CACHE (over DBBASIC_RECORDS_CACHE_MAX_ROWS, so there is no
+      index), some rule's every lookup is on a field that cannot be indexed
+      (a `store: extra` field), or anything went wrong while resolving the
+      lookups.
+
+    Raises exactly what read_collection_records raises, at the same points.
+    """
+    records_ref, extra_names, positions = _plan_snapshot(
+        collection, groups, base_dir=base_dir, roots=roots
+    )
+    # Copy before surfacing: `records_ref` is the module cache's own list of
+    # its own dicts (ALIASING SAFETY above) and _surface_extra mutates.
+    if positions is None:
+        return [
+            _surface_extra(dict(record), extra_names=extra_names) for record in records_ref
+        ], False
+    return [
+        _surface_extra(dict(records_ref[position]), extra_names=extra_names)
+        for position in positions
+    ], True
+
+
+def read_collection_records_and_candidates(
+    collection: str,
+    groups: Sequence[Sequence[Sequence[tuple[str, Any]]]] | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> tuple[list[dict[str, str]], list[int] | None]:
+    """Return EVERY record (exactly what read_collection_records returns)
+    plus the plan's candidate positions into that same list, or None where
+    read_collection_records_for_plan would not have narrowed.
+
+    For a caller that wants to compare the full scan with the index
+    (object_server's shadow mode): both views come from the one snapshot,
+    so a write landing between "read all" and "read candidates" cannot
+    show up as a difference that is not there.
+    """
+    records_ref, extra_names, positions = _plan_snapshot(
+        collection, groups, base_dir=base_dir, roots=roots
+    )
+    return [
+        _surface_extra(dict(record), extra_names=extra_names) for record in records_ref
+    ], positions
+
+
+def _plan_snapshot(
+    collection: str,
+    groups: Sequence[Sequence[Sequence[tuple[str, Any]]]] | None,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> tuple[list[dict[str, str]], set[str], list[int] | None]:
+    """(cached records list, extra field names, candidate positions | None).
+
+    ONE SNAPSHOT. The rows and the index come from a single _cache_entry
+    call: positions are computed from, and only ever applied to, the
+    records list returned here. The alternative -- read the rows, then ask
+    for an index a moment later -- pairs positions from a newer entry with
+    an older list after a concurrent write. The engine would still refuse
+    anything not allowed, but rows would go missing for that request.
+
+    Same calls in the same order as read_collection_records, so the same
+    errors surface at the same points. The returned list is the module
+    cache's own: callers copy (see the two public readers above).
+    """
+    _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
+    path = collection_records_file(collection, base_dir=base_dir)
+    _fields, records_ref, id_index_ref = _cache_entry(collection, path)
+    extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
+
+    positions: list[int] | None = None
+    if groups is not None:
+        try:
+            lookup = _field_index_lookup(path, records_ref, id_index_ref, extra_names)
+            if lookup is not None:
+                positions = candidate_positions(groups, lookup)
+        except Exception:  # noqa: BLE001 - an index problem must never change a response
+            positions = None
+    return records_ref, extra_names, positions
+
+
+def candidate_positions(
+    groups: Sequence[Sequence[Sequence[tuple[str, Any]]]],
+    buckets_for: Callable[[str], Any],
+) -> list[int] | None:
+    """Resolve a row-filter plan against per-field buckets.
+
+    `buckets_for(field)` returns that field's `{value: positions}` mapping
+    (anything with `.get`), or None when the field cannot be indexed.
+    Returns the ascending positions of every candidate row, or None when
+    the plan cannot be narrowed (some group has no option whose every field
+    is indexable): the caller then looks at every row.
+
+    Per group, the option with the fewest rows is used -- each option alone
+    is a superset of what the group can allow (see RowFilterPlan), so this
+    choice affects cost only, never the result. Ascending order is what
+    keeps a narrowed list in the collection's own row order.
+    """
+    chosen: list[Sequence[int]] = []
+    for group in groups:
+        best: list[Sequence[int]] | None = None
+        best_size = 0
+        for option in group:
+            lists: list[Sequence[int]] | None = []
+            for field, values in option:
+                buckets = buckets_for(field)
+                if buckets is None:
+                    lists = None
+                    break
+                for value in values:
+                    found = buckets.get(value)
+                    if found:
+                        lists.append(found)
+            if lists is None:
+                continue
+            size = sum(len(found) for found in lists)
+            if best is None or size < best_size:
+                best, best_size = lists, size
+        if best is None:
+            return None
+        chosen.extend(best)
+
+    positions: set[int] = set()
+    for found in chosen:
+        positions.update(found)
+    return sorted(positions)
 
 
 def collection_records_payload(
@@ -1405,6 +1613,102 @@ def _build_id_index(records: list[dict[str, str]]) -> dict[str, int]:
     return index
 
 
+def _build_field_buckets(
+    records: Sequence[Mapping[str, Any]], field: str
+) -> dict[str, "array[int]"]:
+    """{str(value): ascending positions} for one field of one records list.
+
+    The id_index idea for a field whose values repeat. Keys are stringified
+    exactly as the permission engine stringifies a field before comparing
+    it (str(); cached rows only ever hold strings, the general case is for
+    the pure callers and tests). A row whose field is missing or None is in
+    NO bucket: no equality or membership condition can match it
+    (object_permissions._condition_matches), so nothing ever looks it up --
+    and an empty string is an ordinary value with its own bucket.
+
+    Positions are stored as unsigned 4-byte ints (array("I")): a list of
+    Python ints costs about ten times that per row.
+    """
+    built: dict[str, "array[int]"] = {}
+    for position, record in enumerate(records):
+        value = record.get(field)
+        if value is None:
+            continue
+        key = value if type(value) is str else str(value)
+        bucket = built.get(key)
+        if bucket is None:
+            built[key] = array("I", (position,))
+        else:
+            bucket.append(position)
+    return built
+
+
+class _IdIndexBuckets:
+    """`id_index` presented as buckets, for a collection whose ids are all
+    present and unique: every id's bucket is its one position, which is
+    exactly what id_index already holds -- no second copy, no build.
+
+    Only valid under that condition (see _field_index_lookup): id_index is
+    first-occurrence-wins and skips blank ids, so in a hand-edited file
+    with duplicate ids it would silently omit the second row.
+    """
+
+    __slots__ = ("_id_index",)
+
+    def __init__(self, id_index: Mapping[str, int]) -> None:
+        self._id_index = id_index
+
+    def get(self, value: str, default: Any = None) -> Any:
+        position = self._id_index.get(value)
+        return default if position is None else (position,)
+
+
+def _field_index_lookup(
+    path: Path,
+    records: list[dict[str, str]],
+    id_index: Mapping[str, int],
+    extra_names: set[str],
+) -> Callable[[str], Any] | None:
+    """Return `buckets_for(field)` over `records`, or None when `records` is
+    not the list of the current _RECORDS_CACHE entry (the collection is too
+    large to cache, or a write replaced the entry since `records` was
+    taken) -- in which case there is no index and the caller reads every
+    row.
+
+    `records` and `id_index` must be what ONE _cache_entry call returned.
+    The identity check is the whole invalidation scheme: the index is an
+    attribute of the entry, and an entry's records list never changes.
+
+    A `store: extra` field is refused (buckets_for returns None): its value
+    lives inside the JSON `extra` column and is surfaced onto the row only
+    on the way out, so the cached column of that name -- if one exists at
+    all -- is not what the permission engine compares.
+    """
+    entry = _RECORDS_CACHE.get(str(path.resolve(strict=False)))
+    if entry is None or entry[2] is not records:
+        return None
+    field_index = getattr(entry, "field_index", None)
+    if field_index is None:
+        return None
+    ids_exact = len(id_index) == len(records)
+
+    def buckets_for(field: str) -> Any:
+        if field in extra_names:
+            return None
+        if field == "id" and ids_exact:
+            return _IdIndexBuckets(id_index)
+        found = field_index.get(field)
+        if found is None:
+            with _FIELD_INDEX_LOCK:
+                found = field_index.get(field)
+                if found is None:
+                    found = _build_field_buckets(records, field)
+                    field_index[field] = found  # one assignment: whole or absent
+        return found
+
+    return buckets_for
+
+
 def _env_int(name: str, default: int) -> int:
     """Read an int env var, falling back to `default` when unset or unparseable."""
     raw = os.environ.get(name)
@@ -1447,7 +1751,9 @@ def _store_records_cache(
     see the _RECORDS_CACHE block comment above for what it means and the
     one case where it differs.
     """
-    _RECORDS_CACHE[cache_key] = (signature, fields, records, id_index, covered_bytes)
+    _RECORDS_CACHE[cache_key] = _RecordsCacheEntry(
+        (signature, fields, records, id_index, covered_bytes)
+    )
     _RECORDS_CACHE.move_to_end(cache_key)
     max_entries = _records_cache_max_entries()
     while len(_RECORDS_CACHE) > max_entries:
@@ -1767,26 +2073,27 @@ def _committed_prefix_len(text: str) -> int:
     and is excluded. This can only ever trim a torn TAIL, never bisect a
     committed row.
     """
-    in_quote = False
-    last_row_end = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if in_quote:
-            if c == '"':
-                if i + 1 < n and text[i + 1] == '"':
-                    i += 2          # escaped "" -- stays inside the quoted field
-                    continue
-                in_quote = False
-            i += 1
-        else:
-            if c == '"':
-                in_quote = True
-            elif c == "\n":
-                last_row_end = i + 1
-            i += 1
-    return last_row_end
+    # Whether a position is inside a quoted field is just "has an odd number
+    # of '"' gone by": a quote toggles the state, and an escaped "" inside a
+    # field is two toggles, which cancels. So instead of walking every
+    # character in Python (this runs over the WHOLE file on every append-mode
+    # write that finds no warm sidecar -- ~270ms at 100k rows), look for the
+    # last "\n" with str.rfind and decide quoted-or-not from a quote COUNT,
+    # both at C speed. Quotes are counted once per segment, so the whole scan
+    # stays O(len) even for a file that is mostly newlines inside quotes.
+    # Identical result to the character loop this replaced (checked against
+    # it on 300k random strings and on the repo's torn-tail suites).
+    total_quotes = text.count('"')
+    tail_quotes = 0                  # quotes in text[end:]
+    end = len(text)
+    while True:
+        i = text.rfind("\n", 0, end)
+        if i < 0:
+            return 0
+        tail_quotes += text.count('"', i + 1, end)
+        if (total_quotes - tail_quotes) % 2 == 0:   # not inside a quoted field
+            return i + 1
+        end = i
 
 
 # Public alias. `_committed_prefix_len` is the one correct answer to "where

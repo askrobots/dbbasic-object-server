@@ -13,7 +13,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 import object_ids
@@ -84,20 +84,22 @@ def publish_event(
         "created_at": _utc_timestamp(),
     }
 
+    # ONE read of the events file and ONE rewrite of it. This used to be set()
+    # (re-read + rewrite), then a json.loads pass over every row to ask
+    # "should we prune?", then prune_events() (two more reads, another json
+    # pass, another rewrite) -- on every publish, over a file that sits at its
+    # retention cap (1000 rows by default) in steady state. With neither
+    # retention option set there is nothing to prune, as before: corrupt rows
+    # are only ever removed when retention is asked for.
     manager = _state_manager(base_dir)
-    manager.set(_event_state_key(event), _json_dumps(event))
-    if _should_prune_after_publish(
-        manager.get_all(),
-        keep_count=clean_keep_count,
-        keep_seconds=clean_keep_seconds,
-        now=timestamp,
-    ):
-        prune_events(
-            base_dir=base_dir,
-            keep_count=clean_keep_count,
-            keep_seconds=clean_keep_seconds,
-            now=timestamp,
-        )
+    prune_after = None
+    if clean_keep_count is not None or clean_keep_seconds is not None:
+        def prune_after(state: dict[str, Any]) -> set[str]:
+            return _plan_event_pruning(
+                state, keep_count=clean_keep_count, keep_seconds=clean_keep_seconds, now=timestamp
+            ).keys_to_delete
+
+    manager.update({_event_state_key(event): _json_dumps(event)}, after_set=prune_after)
     return event
 
 
@@ -168,7 +170,50 @@ def prune_events(
     current_time = int(time.time() if now is None else now)
 
     manager = _state_manager(base_dir)
-    state = manager.get_all()
+    plan = _plan_event_pruning(
+        manager.get_all(),
+        keep_count=clean_keep_count,
+        keep_seconds=clean_keep_seconds,
+        now=current_time,
+    )
+    keys_to_delete = plan.keys_to_delete
+    events = plan.events
+
+    deleted = manager.delete_many(sorted(keys_to_delete)) if keys_to_delete else 0
+    valid_deleted = len(keys_to_delete.intersection(plan.event_keys)) - plan.corrupt_deleted
+
+    return {
+        "deleted": deleted,
+        "kept": len(events) - valid_deleted,
+        "scanned": len(plan.event_keys),
+        "protected": sum(1 for _key, _event, _timestamp, protected in events if protected),
+        "corrupt_deleted": plan.corrupt_deleted,
+        "keep_count": clean_keep_count,
+        "keep_seconds": clean_keep_seconds,
+    }
+
+
+class _PrunePlan(NamedTuple):
+    keys_to_delete: set[str]
+    events: list[tuple[str, dict[str, Any], int, bool]]   # (key, event, timestamp, protected)
+    event_keys: set[str]
+    corrupt_deleted: int
+
+
+def _plan_event_pruning(
+    state: dict[str, Any],
+    *,
+    keep_count: int | None,
+    keep_seconds: int | None,
+    now: int,
+) -> _PrunePlan:
+    """Decide which event rows retention would delete from `state`, without
+    deleting anything. The ONE statement of the retention rules: prune_events()
+    applies it to a freshly read file, publish_event() to the file it is already
+    holding, so a publish can retire old rows in the same write that adds the new
+    one. Corrupt rows are always planned for deletion; expired and over-count
+    rows never include one a subscription still points at (its last event, or a
+    failed delivery attempt)."""
     protected_ids = _subscription_last_event_ids(state)
     events: list[tuple[str, dict[str, Any], int, bool]] = []
     event_keys: set[str] = set()
@@ -195,34 +240,23 @@ def prune_events(
             )
         )
 
-    if clean_keep_seconds is not None:
-        cutoff = current_time - clean_keep_seconds
+    if keep_seconds is not None:
+        cutoff = now - keep_seconds
         for key, _event, timestamp, protected in events:
             if not protected and timestamp < cutoff:
                 keys_to_delete.add(key)
 
     remaining = [row for row in events if row[0] not in keys_to_delete]
-    if clean_keep_count is not None:
+    if keep_count is not None:
         unprotected = [row for row in remaining if not row[3]]
         unprotected.sort(
             key=lambda row: (_coerce_int(row[1].get("timestamp")), str(row[1].get("id", ""))),
             reverse=True,
         )
-        for key, _event, _timestamp, _protected in unprotected[clean_keep_count:]:
+        for key, _event, _timestamp, _protected in unprotected[keep_count:]:
             keys_to_delete.add(key)
 
-    deleted = manager.delete_many(sorted(keys_to_delete)) if keys_to_delete else 0
-    valid_deleted = len(keys_to_delete.intersection(event_keys)) - corrupt_deleted
-
-    return {
-        "deleted": deleted,
-        "kept": len(events) - valid_deleted,
-        "scanned": len(event_keys),
-        "protected": sum(1 for _key, _event, _timestamp, protected in events if protected),
-        "corrupt_deleted": corrupt_deleted,
-        "keep_count": clean_keep_count,
-        "keep_seconds": clean_keep_seconds,
-    }
+    return _PrunePlan(keys_to_delete, events, event_keys, corrupt_deleted)
 
 
 def subscribe_event(
@@ -665,35 +699,6 @@ def _subscription_last_event_ids(state: dict[str, Any]) -> set[str]:
                 if isinstance(event_id, str) and event_id:
                     protected.add(event_id)
     return protected
-
-
-def _should_prune_after_publish(
-    state: dict[str, Any],
-    *,
-    keep_count: int | None,
-    keep_seconds: int | None,
-    now: int,
-) -> bool:
-    if keep_count is None and keep_seconds is None:
-        return False
-
-    protected_ids = _subscription_last_event_ids(state)
-    cutoff = None if keep_seconds is None else now - keep_seconds
-    unprotected_count = 0
-    for key, value in state.items():
-        if not key.startswith("event_"):
-            continue
-        event = _load_json_object(value)
-        if event is None:
-            return True
-        event_id = str(event.get("id", ""))
-        if event_id in protected_ids:
-            continue
-        unprotected_count += 1
-        if cutoff is not None and _coerce_int(event.get("timestamp")) < cutoff:
-            return True
-
-    return keep_count is not None and unprotected_count > keep_count
 
 
 def _json_safe_value(value: Any) -> Any:

@@ -158,6 +158,25 @@ CONCURRENCY_ENABLED_ENV = "DBBASIC_ENABLE_CONCURRENCY"
 # response (spec's Degradation section) -- `follows` itself, and the
 # follow button, are untouched by this flag, only the composed read is.
 FEED_ENABLED_ENV = "DBBASIC_ENABLE_FEED"
+# Row-filter pushdown: off | shadow | on, default OFF. With enforcement on,
+# a permission-filtered list runs the engine on every row of the collection;
+# `on` runs it only on the rows object_permissions.plan_row_filter says could
+# be allowed, found through a per-field index (object_records). `shadow`
+# computes both, serves the full scan, and records any difference in the ops
+# log. See _read_records_for_row_filter and docs/permissions-model.md.
+ROW_FILTER_INDEX_ENV = "DBBASIC_ROW_FILTER_INDEX"
+ROW_FILTER_INDEX_OFF = "off"
+ROW_FILTER_INDEX_SHADOW = "shadow"
+ROW_FILTER_INDEX_ON = "on"
+# Bounds on what shadow mode may write to the ops log, per process: one row
+# per collection per interval, and a lifetime cap. The ops log is capped at
+# 5000 rows already, but the login lockout counts failures out of that same
+# window, so "bounded" is not enough -- a planner that is wrong on every
+# request must not be able to evict login failures. 200 rows a process is
+# plenty of evidence that the index disagrees; the counters keep counting.
+ROW_FILTER_SHADOW_MIN_INTERVAL_SECONDS = 60.0
+ROW_FILTER_SHADOW_MAX_EVENTS = 200
+ROW_FILTER_SHADOW_MAX_IDS = 5
 # Query params the collection-records GET route reserves for pagination/
 # sort/search rather than treating as a field filter (58's Encoding
 # section); every other param is a `field` or `field.op` filter condition.
@@ -8839,19 +8858,26 @@ async def _handle_search(
             if enforced and not decision.allowed:
                 continue
 
+        row_filtered = subject is not None and policy is not None and enforced
+        row_read = None
         try:
-            records = object_records.read_collection_records(name, base_dir=_data_dir())
+            if row_filtered:
+                row_read = _read_records_for_row_filter(name, subject=subject, policy=policy)
+                records = row_read.records
+            else:
+                records = object_records.read_collection_records(name, base_dir=_data_dir())
         except (
             object_collections.CollectionNotFoundError,
             object_collections.InvalidCollectionNameError,
         ):
             records = []
+            row_read = None
         except ValueError:
             continue
 
-        if subject is not None and policy is not None and enforced:
-            records = _filter_records_for_permission(
-                records,
+        if row_filtered and row_read is not None:
+            records = _filter_records_for_row_read(
+                row_read,
                 collection=name,
                 subject=subject,
                 policy=policy,
@@ -8993,10 +9019,24 @@ async def _handle_collection_records_get(
             await _send_json(send, {"status": "error", "error": message}, status=status)
             return
 
+    enforced = permission_check is not None and permission_check["enforced"]
+
+    row_read = None
     try:
         limit = _query_int(query, "limit", default=100, minimum=1, maximum=1000)
         offset = _query_int(query, "offset", default=0, minimum=0)
-        records = object_records.read_collection_records(collection, base_dir=_data_dir())
+        if enforced:
+            # Every row, unless DBBASIC_ROW_FILTER_INDEX narrows the read to
+            # the rows the subject could be allowed -- the row filter below
+            # then runs on those. Same errors at the same point either way.
+            row_read = _read_records_for_row_filter(
+                collection,
+                subject=permission_check["subject"],
+                policy=permission_check["policy"],
+            )
+            records = row_read.records
+        else:
+            records = object_records.read_collection_records(collection, base_dir=_data_dir())
     except object_collections.InvalidCollectionNameError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
@@ -9006,8 +9046,6 @@ async def _handle_collection_records_get(
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
-
-    enforced = permission_check is not None and permission_check["enforced"]
 
     # 58's field filter (plan/vocabulary/58-query-filter-spec.md). Parsed
     # here, against the schema now known-valid (the read above already
@@ -9054,8 +9092,8 @@ async def _handle_collection_records_get(
             # field an admin may filter but not see (schema-hidden) can
             # still match against its real value -- see
             # _filter_records_for_permission's docstring.
-            records = _filter_records_for_permission(
-                records,
+            records = _filter_records_for_row_read(
+                row_read,
                 collection=collection,
                 subject=permission_check["subject"],
                 policy=permission_check["policy"],
@@ -12435,6 +12473,282 @@ def _parse_collection_record_filters(
     return normalized
 
 
+def _row_filter_index_mode() -> str:
+    """off | shadow | on, from DBBASIC_ROW_FILTER_INDEX. Anything unset or
+    unrecognised is `off` (today's behaviour); the usual truthy spellings
+    (TRUE_VALUES) mean `on`."""
+    value = os.environ.get(ROW_FILTER_INDEX_ENV, "").strip().lower()
+    if value == ROW_FILTER_INDEX_SHADOW:
+        return ROW_FILTER_INDEX_SHADOW
+    if value in TRUE_VALUES:
+        return ROW_FILTER_INDEX_ON
+    return ROW_FILTER_INDEX_OFF
+
+
+# Observability-only counters (the precedent is object_records.
+# _INCREMENTAL_CACHE_FOLDS): how many permission-filtered reads were narrowed
+# by the index, how many looked at every row, and what shadow mode found.
+# Nothing reads them at runtime; tests use them to prove a comparison was
+# not vacuous. A Counter over a fixed handful of keys: it cannot grow.
+_ROW_FILTER_INDEX_COUNTS: "Counter[str]" = Counter()
+
+
+class _RowFilterRead:
+    """The rows one permission-filtered read will run the engine on, plus
+    what the row filter needs to stay consistent with how they were chosen.
+
+    `now` is the instant the plan was made for (None = the index is off and
+    every check reads the clock itself, as before). It MUST be the `now`
+    the per-row checks are given: a plan made for one instant is a superset
+    only at that instant when a rule carries a time window.
+    `shadow_positions` / `shadow_error` are set in shadow mode only.
+    """
+
+    __slots__ = ("records", "now", "plan", "narrowed", "shadow_positions", "shadow_error")
+
+    def __init__(
+        self,
+        records: list[dict[str, str]],
+        *,
+        now: datetime | None = None,
+        plan: object_permissions.RowFilterPlan | None = None,
+        narrowed: bool = False,
+    ) -> None:
+        self.records = records
+        self.now = now
+        self.plan = plan
+        self.narrowed = narrowed
+        self.shadow_positions: list[int] | None = None
+        self.shadow_error: str | None = None
+
+
+def _read_records_for_row_filter(
+    collection: str,
+    *,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+) -> _RowFilterRead:
+    """Read the rows of `collection` that the permission row filter for
+    `subject` has to look at. Pair with _filter_records_for_row_read.
+
+    WHY. _filter_records_for_permission runs check_permission once per row
+    it is handed, and it used to be handed the whole collection: 10,044
+    engine calls and ~94% of a 375 ms request to list forty visible notes
+    out of 10,000 (1,000 users, 246 rules), and the same again per
+    collection for /api/search, for an anonymous visitor's public rows, and
+    for the relation-label fetches a form makes.
+
+    off (default): every row, exactly as before -- this is then just
+        object_records.read_collection_records.
+    on: object_permissions.plan_row_filter turns the policy and the subject
+        into equality lookups that are a SUPERSET of the allowed rows;
+        object_records returns only those rows, in file order. The real
+        check_permission still decides each one, so this can only ever
+        hide a row, never show one -- and tests/test_row_filter_pushdown*.py
+        exist to prove it hides none. Whenever the planner or the index
+        cannot narrow (see plan_row_filter's fallback list) the read is
+        every row again.
+    shadow: every row is read and filtered as in `off` and THAT is what is
+        served; the index's answer is computed beside it, from the same
+        snapshot of the collection, and any difference is recorded
+        (_log_row_filter_shadow). The step between off and on.
+
+    The time. In `on` and `shadow` one `now` is taken here and used for the
+    plan and for every per-row check, which is what makes a time-windowed
+    rule exact. In `off` each check reads the clock itself, as it always
+    has; the two differ only for a request that straddles the instant a
+    rule's window opens or closes.
+
+    Raises what read_collection_records raises, at the same point in a
+    handler: the planner never raises and the index never adds an error.
+    """
+    mode = _row_filter_index_mode()
+    if mode == ROW_FILTER_INDEX_OFF:
+        return _RowFilterRead(
+            object_records.read_collection_records(collection, base_dir=_data_dir())
+        )
+
+    now = datetime.now(timezone.utc)
+    if mode == ROW_FILTER_INDEX_ON:
+        plan = object_permissions.plan_row_filter(
+            subject, object_permissions.READ, policy=policy, collection=collection, now=now
+        )
+        records, narrowed = object_records.read_collection_records_for_plan(
+            collection, plan.groups, base_dir=_data_dir()
+        )
+        _ROW_FILTER_INDEX_COUNTS["narrowed" if narrowed else "all_rows"] += 1
+        return _RowFilterRead(records, now=now, plan=plan, narrowed=narrowed)
+
+    # shadow: the full scan is authoritative; the index only gets compared.
+    plan = None
+    try:
+        plan = object_permissions.plan_row_filter(
+            subject, object_permissions.READ, policy=policy, collection=collection, now=now
+        )
+        groups = plan.groups
+        shadow_error = None
+    except Exception as exc:  # noqa: BLE001 - shadow must never change a response
+        groups = None
+        shadow_error = f"planning raised {type(exc).__name__}: {exc}"
+    records, positions = object_records.read_collection_records_and_candidates(
+        collection, groups, base_dir=_data_dir()
+    )
+    read = _RowFilterRead(records, now=now, plan=plan)
+    read.shadow_positions = positions
+    read.shadow_error = shadow_error
+    return read
+
+
+def _filter_records_for_row_read(
+    read: _RowFilterRead,
+    *,
+    collection: str,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+    redact: bool = True,
+) -> list[dict[str, str]]:
+    """The permission row filter over what _read_records_for_row_filter
+    read, at the instant it was read for. In shadow mode, also compare the
+    index's answer and record a difference; what is returned is always the
+    full scan's result."""
+    allowed = _filter_records_for_permission(
+        read.records,
+        collection=collection,
+        subject=subject,
+        policy=policy,
+        redact=redact,
+        now=read.now,
+    )
+    if read.shadow_positions is not None or read.shadow_error is not None:
+        _row_filter_shadow_check(
+            read, allowed, collection=collection, subject=subject, policy=policy, redact=redact
+        )
+    return allowed
+
+
+def _row_filter_shadow_check(
+    read: _RowFilterRead,
+    allowed: list[dict[str, str]],
+    *,
+    collection: str,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+    redact: bool,
+) -> None:
+    """Shadow mode: would the index have produced `allowed`? Never raises
+    and never alters `allowed` -- a shadow that can break the request it is
+    watching is worse than no shadow."""
+    try:
+        error = read.shadow_error
+        indexed: list[dict[str, str]] | None = None
+        if error is None:
+            try:
+                indexed = _filter_records_for_permission(
+                    [read.records[position] for position in read.shadow_positions or ()],
+                    collection=collection,
+                    subject=subject,
+                    policy=policy,
+                    redact=redact,
+                    now=read.now,
+                )
+            except Exception as exc:  # noqa: BLE001
+                error = f"filtering the candidates raised {type(exc).__name__}: {exc}"
+        _ROW_FILTER_INDEX_COUNTS["shadow_compared"] += 1
+        if error is None and indexed == allowed:
+            return
+        _ROW_FILTER_INDEX_COUNTS["shadow_differences"] += 1
+
+        full_ids = [str(record.get("id", "")) for record in allowed]
+        index_ids = [str(record.get("id", "")) for record in indexed or ()]
+        index_set, full_set = set(index_ids), set(full_ids)
+        missing = [record_id for record_id in full_ids if record_id not in index_set]
+        extra = [record_id for record_id in index_ids if record_id not in full_set]
+        _log_row_filter_shadow(
+            {
+                "event": "error" if error is not None else "difference",
+                "collection": collection,
+                "user_id": subject.user_id,
+                "plan": read.plan.reason if read.plan is not None else None,
+                "full_scan_count": len(allowed),
+                "index_count": len(indexed) if indexed is not None else None,
+                "candidate_count": len(read.shadow_positions or ()),
+                # Ids only, a handful, never record bodies: this row is read
+                # by operators, not filtered for the reader's own permissions.
+                "missing_from_index": missing[:ROW_FILTER_SHADOW_MAX_IDS] or None,
+                "missing_from_index_count": len(missing) or None,
+                "only_in_index": extra[:ROW_FILTER_SHADOW_MAX_IDS] or None,
+                "only_in_index_count": len(extra) or None,
+                "same_rows_different_content_or_order": (
+                    True if error is None and not missing and not extra else None
+                ),
+                "error": error[:500] if error is not None else None,
+                "correlation_id": object_correlation.current_correlation_id(),
+            }
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_ROW_FILTER_SHADOW_LOCK = threading.Lock()
+# collection -> time.monotonic() of the last row written for it. Keyed by
+# collections that were actually read, so it cannot outgrow the data dir.
+_ROW_FILTER_SHADOW_LAST: dict[str, float] = {}
+_ROW_FILTER_SHADOW_LOGGED = 0
+_ROW_FILTER_SHADOW_SUPPRESSED = 0
+
+
+def _log_row_filter_shadow(details: dict[str, Any]) -> None:
+    """Record one shadow-mode difference in the ops log, throttled.
+
+    BOUNDED, twice over (AGENTS.md: three incidents of a log nobody told
+    how big it may get). The ops log itself keeps its newest 5000 rows. On
+    top of that this writes at most one row per collection per
+    ROW_FILTER_SHADOW_MIN_INTERVAL_SECONDS and at most
+    ROW_FILTER_SHADOW_MAX_EVENTS rows in the life of the process; everything
+    else is counted and reported as `suppressed_before` on the next row
+    that is written. The second bound exists because the cap alone protects
+    the disk but not the login lockout, which counts failed logins out of
+    that same 5000-row window.
+    """
+    global _ROW_FILTER_SHADOW_LOGGED, _ROW_FILTER_SHADOW_SUPPRESSED
+    collection = str(details.get("collection") or "")
+    moment = time.monotonic()
+    with _ROW_FILTER_SHADOW_LOCK:
+        last = _ROW_FILTER_SHADOW_LAST.get(collection)
+        if _ROW_FILTER_SHADOW_LOGGED >= ROW_FILTER_SHADOW_MAX_EVENTS or (
+            last is not None and moment - last < ROW_FILTER_SHADOW_MIN_INTERVAL_SECONDS
+        ):
+            _ROW_FILTER_SHADOW_SUPPRESSED += 1
+            _ROW_FILTER_INDEX_COUNTS["shadow_suppressed"] += 1
+            return
+        _ROW_FILTER_SHADOW_LAST[collection] = moment
+        _ROW_FILTER_SHADOW_LOGGED += 1
+        first = _ROW_FILTER_SHADOW_LOGGED == 1
+        last_allowed = _ROW_FILTER_SHADOW_LOGGED >= ROW_FILTER_SHADOW_MAX_EVENTS
+        suppressed, _ROW_FILTER_SHADOW_SUPPRESSED = _ROW_FILTER_SHADOW_SUPPRESSED, 0
+
+    entry = dict(details)
+    entry["suppressed_before"] = suppressed or None
+    if last_allowed:
+        entry["note"] = (
+            f"{ROW_FILTER_SHADOW_MAX_EVENTS} rows written by this process; "
+            "further differences are counted but not logged until it restarts"
+        )
+    try:
+        object_ops_log.append_event(
+            object_ops_log.ROW_FILTER_SHADOW, entry, base_dir=_data_dir()
+        )
+    except (OSError, ValueError):
+        pass
+    if first:
+        print(
+            f"[dbbasic] {ROW_FILTER_INDEX_ENV}=shadow: the row-filter index disagreed with the "
+            f"full scan for collection '{collection}'. The full scan was served. "
+            f"See GET /admin/ops?kind={object_ops_log.ROW_FILTER_SHADOW}.",
+            file=sys.stderr,
+        )
+
+
 def _filter_records_for_permission(
     records: list[dict[str, str]],
     *,
@@ -12442,10 +12756,17 @@ def _filter_records_for_permission(
     subject: object_permissions.PermissionSubject,
     policy: object_permissions.PermissionPolicy,
     redact: bool = True,
+    now: datetime | None = None,
 ) -> list[dict[str, str]]:
     """Return the records `subject` may read from `collection` -- the
     permission ROW filter, applied first and unconditionally (58's
     Permissions Posture) ahead of any field filter a caller adds on top.
+
+    `records` is whatever the caller read: the whole collection, or -- when
+    it came from _read_records_for_row_filter with the index on -- only the
+    rows that could be allowed. Either way every record returned was
+    decided here, by the engine. `now` is the instant a narrowed read was
+    planned for (None: the engine reads the clock per row, as before).
 
     `redact=False` skips the per-record field-redaction step (schema
     hidden-field stripping plus the matched rule's fields/denied_fields)
@@ -12466,6 +12787,7 @@ def _filter_records_for_permission(
             policy=policy,
             collection=collection,
             record=record,
+            now=now,
         )
         if not decision.allowed:
             continue
@@ -12959,14 +13281,14 @@ def _record_change_for_publish(collection: str, record_id: str) -> dict[str, Any
     only costs the realtime/event-bus publish, not the write or its log
     entry, which are already safely on disk.
     """
+    # Newest-first lookup, not list_record_changes(): that parses the entire
+    # (uncapped) change log to return one row, on every write.
     try:
-        payload = object_record_changes.list_record_changes(
-            collection, record_id=record_id, limit=1, base_dir=_data_dir()
+        return object_record_changes.latest_record_change(
+            collection, record_id, base_dir=_data_dir()
         )
     except (OSError, ValueError):
         return None
-    changes = payload.get("changes") or []
-    return changes[0] if changes else None
 
 
 def _publish_record_change_event(

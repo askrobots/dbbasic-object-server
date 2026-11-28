@@ -269,3 +269,32 @@ def test_worked_example_creatework_seed_via_materialize_run(tmp_path):
 
     updated = object_records.get_collection_record("tasks", "task1", base_dir=data_dir, roots=[object_root])
     assert updated["title"] == "Seeded title"
+
+
+def _load_materialize_seed():
+    import importlib.util
+
+    path = APP_MATERIALIZE_DIR / "objects" / "system" / "materialize_seed.py"
+    spec = importlib.util.spec_from_file_location("materialize_seed_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_materialize_seed_event_recognises_the_raw_create_verb(tmp_path, monkeypatch):
+    """object_server's dispatcher passes the RAW change verb in
+    request["action"] ("create"/"update"/"delete"); only request["event"] uses
+    the past-participle form. The handler once compared against "created", so
+    a real create was rejected at the verb gate and could never dispatch.
+    A create that passes the gate goes on to look for event-mode definitions
+    (none exist here), so it stops with a different skip reason.
+    """
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "data"))
+    seed = _load_materialize_seed()
+    base = {"event": "notes.record.created", "collection": "notes", "record_id": "n1"}
+
+    create = seed.EVENT({**base, "action": "create"})
+    assert create["skipped"] == "no enabled event-mode definition for notes"
+
+    for verb in ("update", "delete", ""):
+        assert seed.EVENT({**base, "action": verb})["skipped"] == "not a record.created event"
