@@ -120,6 +120,7 @@ future change to a sentence.
 """
 
 import os
+import secrets
 
 import object_email
 import object_money
@@ -241,10 +242,45 @@ def _base_url(base):
     return _setting(base, "portal.base_url").rstrip("/")
 
 
-def _track_link(base, order):
+def _ensure_track_token(base, order):
+    """The order's portal_token, minted here if it has none yet.
+
+    system_order_portal_link mints it too, but handlers run in sorted
+    object-id order, so on a hand-entered order this handler composed the
+    confirmation BEFORE that one ran: the mail went out without the
+    tracking link, and its sent marker then blocked a corrected resend, so
+    the customer never got the door at all. Minting here is the same act
+    portal_link performs (a fresh token_urlsafe(32), written with
+    preserve_read_only, never rotating one that exists), done as a
+    compare-and-set so a token another writer minted a moment ago is
+    adopted rather than overwritten -- it may already be in an inbox.
+    Draft orders get nothing, for portal_link's reason."""
     token = _text(order.get("portal_token"))
+    if token or (_text(order.get("status")) or "draft") == "draft" or not order.get("id"):
+        return token
+    current = order
+    for _attempt in range(2):
+        try:
+            object_records.update_collection_record(
+                "orders", order["id"], {"portal_token": secrets.token_urlsafe(32)},
+                base_dir=base, actor=ACTOR, preserve_read_only=True,
+                expected_rev=object_records.compute_record_rev(current))
+        except Exception:
+            pass  # a concurrent writer won, or our copy was stale: re-read
+        current = _order(base, order["id"]) or {}
+        token = _text(current.get("portal_token"))
+        if token:
+            order["portal_token"] = token
+            return token
+    return ""
+
+
+def _track_link(base, order):
     origin = _base_url(base)
-    if not token or not origin:
+    if not origin:
+        return ""
+    token = _ensure_track_token(base, order)
+    if not token:
         return ""
     return f"{origin}/orders/track/{token}"
 

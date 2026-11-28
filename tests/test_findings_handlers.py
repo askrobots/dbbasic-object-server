@@ -626,7 +626,7 @@ def test_m3_a_part_payment_refunded_in_full_does_not_leave_the_invoice_partial(e
 
 
 @pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M4: a deleted payment is skipped by invoice_status ('the daily aging pass trues it up') but invoice_aging never visits paid invoices, so the invoice stays paid with the whole balance owing, see config-inventory/handlers.md")
+                   reason="FINDING M4: invoice_status now follows a deleted payment (before-image) and computes paid -> sent, but the invoices ladder refuses paid -> sent -- the same open owner decision as M3 (refunded-or-bounced-invoice-stays-paid) -- and invoice_aging never visits paid invoices, so the invoice stays paid with the whole balance owing, see config-inventory/handlers.md")
 def test_m4_deleting_a_payment_un_pays_the_invoice_at_the_latest_by_the_aging_pass(env):
     """Payments are owner-deletable (app-payments/permissions/rules.json).
     The delete goes through the ASGI app with handlers on, and then the
@@ -651,8 +651,6 @@ def test_m4_deleting_a_payment_un_pays_the_invoice_at_the_latest_by_the_aging_pa
                    "invoice_status and invoice_aging both ran")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M4: refunds.record.deleted is not in invoice_status HANDLES, so deleting a refund leaves a fully paid invoice at partial, see config-inventory/handlers.md")
 def test_m4_deleting_a_refund_restores_the_paid_status(env):
     """Pay 2000, refund 800 (invoice correctly drops to partial), then the
     refund is deleted as entered in error. Paid 2000 of 2000, balance 0 --
@@ -852,8 +850,6 @@ def _move_shipment(env, shipment_id, status):
     return env.replay()
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M5: order_fulfillment writes the sale stock move at storage level with no unit_cost_cents (the stamping hook is HTTP-only), so system_stock_books skips it and cost of goods never books on a real sale, see config-inventory/handlers.md")
 def test_m5_shipping_a_sale_books_its_cost_of_goods(env):
     """Three mugs bought at 250 leave the shelf: the books should show DR
     cost of goods sold 750 / CR inventory 750. The real chain is shipment
@@ -881,8 +877,6 @@ def test_m5_shipping_a_sale_books_its_cost_of_goods(env):
     expect(cogs_debits, [750], "cost of goods sold debits for the shipped sale")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING S5: when one of two shipped parcels is lost order_fulfillment derives `partial`, the orders ladder refuses shipped -> partial (shipped allows only delivered) and the order stays shipped, see config-inventory/handlers.md")
 def test_s5_an_order_with_a_lost_parcel_drops_back_to_partial(env):
     _warehouse(env)
     env.start_change_dispatch()
@@ -899,8 +893,6 @@ def test_s5_an_order_with_a_lost_parcel_drops_back_to_partial(env):
            "order status after one of its two shipped parcels was lost")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING S5: an order whose only parcel was lost stays `shipped`, and order_attention counts only confirmed/processing/partial, so the goods that must be re-picked appear in no queue, see config-inventory/handlers.md")
 def test_s5_an_order_whose_only_parcel_was_lost_is_back_in_the_pick_queue(env):
     """With every counted shipment gone the derivation returns "" and the
     order is left where it was. Nothing tells anybody the customer still
@@ -921,8 +913,6 @@ def test_s5_an_order_whose_only_parcel_was_lost_is_back_in_the_pick_queue(env):
            f"status is {env.get('orders', 'o1')['status']!r})")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING R7: handlers dispatch in sorted object-id order, so system_order_email composes the confirmation before system_order_portal_link mints the token; the mail has no tracking link and its marker blocks a resend, see config-inventory/handlers.md")
 def test_r7_the_confirmation_email_of_a_hand_entered_order_carries_its_tracking_link(env):
     """A confirmed order entered over the API (not a web checkout, which
     mints its own token). Both handlers fire on the one write; the token
@@ -986,8 +976,6 @@ def _net_expense_on_the_books(env):
                if line["journal_id"] in posted and line["account_id"] == "acct-rent")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M9: expense_books posts on approval but composes no reversing entry on approved -> rejected, so a rejected expense stays on the books (300.00 of expense nobody approved), see config-inventory/handlers.md")
 def test_m9_rejecting_an_approved_expense_takes_it_back_off_the_books(env):
     """approved -> rejected is a declared transition on expenses.status.
     Both moves are real PUTs with handlers on."""
@@ -1000,8 +988,6 @@ def test_m9_rejecting_an_approved_expense_takes_it_back_off_the_books(env):
            "net posted expense for a rejected expense (cents)")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M9: re-approving an expense after it was rejected and corrected finds the old expenses/{id} provenance marker and keeps the old journal, so the books show 300.00 for an expense approved at 120.00, see config-inventory/handlers.md")
 def test_m9_reapproving_a_corrected_expense_books_the_corrected_amount(env):
     """rejected -> draft -> (amount corrected 30000 -> 12000) -> submitted
     -> approved. The owner's own moves are guarded transitions, written at

@@ -13,7 +13,9 @@ point of the shipment noun is that it can.
 
 **The order's status is derived, never set.** Some of the ordered quantity
 on shipped-or-beyond shipments is `partial`; all of it is `shipped`; all of
-it delivered is `delivered` (docs/logic-decisions.md #1: the QUANTITIES on
+it delivered is `delivered`; a lost or returned parcel does not count, so an
+order can go back from `shipped` to `partial`, or to `processing` when no
+parcel reached the customer at all (docs/logic-decisions.md #1: the QUANTITIES on
 shipment lines are the facts, the order's status is a read of them). A
 human never types `partial` and no surface computes it at read time; it is
 stored, so the order list, the pick list and a report cannot disagree.
@@ -41,6 +43,17 @@ an empty page for a morning's real work. An operator-typed date is never
 overwritten: somebody backdating a parcel knows something this handler does
 not.
 
+**The sale move carries its cost.** This handler writes at storage level,
+so hook_stock_moves -- which stamps unit_cost_cents on a move written over
+HTTP -- never sees it (doctrine #9: a storage-level writer performs its
+own reactions). Each sale move is therefore stamped here with the same
+valuation the hook uses: the moving weighted average of what is on the
+shelf (object_stock.average_cost_for_product), read BEFORE the move joins
+the log, falling back to the product's standard cost_cents. Without it the
+move landed costless, system_stock_books skipped it as "no stamped cost",
+and cost of goods never booked on a real sale -- every sale read as pure
+margin and the inventory asset never came down.
+
 Missing settings do not cost anybody a shipment. If shop.stock_location is
 unconfigured the parcel still ships, the order status still derives, and
 the gap is reported in `warning` -- the same posture the payment-side
@@ -53,6 +66,7 @@ from decimal import Decimal, InvalidOperation
 
 import object_ids
 import object_records
+import object_stock
 
 HANDLES = [
     "shipments.record.created",
@@ -163,6 +177,25 @@ def _lines_of(base, shipment_id):
     return [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
 
 
+def _sale_unit_cost(base, product_id):
+    """What one unit leaving the shelf is carried at, as hook_stock_moves
+    stamps it for an HTTP-written sale: the weighted average on hand, else
+    the product's standard cost, else "" (stock_books then skips it with a
+    reason rather than this handler inventing a valuation)."""
+    try:
+        average = object_stock.average_cost_for_product(product_id, base_dir=base)
+    except Exception:
+        average = None
+    if average:
+        return str(average)
+    try:
+        product = object_records.get_collection_record("products", product_id,
+                                                       base_dir=base)
+    except Exception:
+        return ""
+    return _text(product.get("cost_cents"))
+
+
 def _move_stock(base, shipment, order, moves):
     """One sale move per line, idempotent per line by provenance marker.
 
@@ -205,21 +238,23 @@ def _move_stock(base, shipment, order, moves):
             warning = ("shop.stock_location is not configured, so nothing "
                        "left the shelf; the shipment still stands")
             break
+        move = {
+            "id": object_ids.new_uuid4(),
+            "product_id": product_id,
+            "from_location_id": from_location,
+            "to_location_id": to_location,
+            "quantity": _text(line.get("quantity")) or "1",
+            "reason": "sale",
+            "reference": f"{marker} {_text(order.get('number'))}".strip(),
+            "occurred_at": today,
+            "owner_id": _text(shipment.get("owner_id")),
+            "entity_id": _text(shipment.get("entity_id")),
+        }
+        unit_cost = _sale_unit_cost(base, product_id)
+        if unit_cost:
+            move["unit_cost_cents"] = unit_cost
         object_records.create_collection_record(
-            "stock_moves",
-            {
-                "id": object_ids.new_uuid4(),
-                "product_id": product_id,
-                "from_location_id": from_location,
-                "to_location_id": to_location,
-                "quantity": _text(line.get("quantity")) or "1",
-                "reason": "sale",
-                "reference": f"{marker} {_text(order.get('number'))}".strip(),
-                "occurred_at": today,
-                "owner_id": _text(shipment.get("owner_id")),
-                "entity_id": _text(shipment.get("entity_id")),
-            },
-            base_dir=base, actor=ACTOR)
+            "stock_moves", move, base_dir=base, actor=ACTOR)
         existing.append(marker)
         moved += 1
     return moved, warning
@@ -251,8 +286,14 @@ def _derive_order_status(base, order):
 
     counted = {row["id"]: _text(row.get("status")) for row in shipments
                if _text(row.get("status")) not in NOT_DELIVERED_STATUSES}
+    # Every parcel that left was lost or came back: nothing has reached the
+    # customer, so an order that SAYS goods left goes back to the pick
+    # queue. "" (leave it alone) is only right when nothing ever shipped --
+    # returning it here used to leave the order at `shipped` with all of
+    # its goods still owed, in no queue at all.
+    regress = "processing" if _text(order.get("status")) in ("partial", "shipped") else ""
     if not counted:
-        return ""
+        return regress
 
     shipped_lines = [line for line in _all_shipment_lines(base)
                      if counted.get(_text(line.get("shipment_id")), "")
@@ -266,7 +307,7 @@ def _derive_order_status(base, order):
 
     total_shipped = sum(shipped_by_line.values(), Decimal(0))
     if total_shipped <= 0:
-        return ""
+        return regress
 
     everything = all(
         shipped_by_line.get(line["id"], Decimal(0)) >= _quantity(line.get("quantity"))

@@ -26,8 +26,28 @@ Configuration (app_settings):
   expenses.journal.paid_account          CR for company-paid spend
   expenses.journal.reimbursable_account  CR for personally-paid spend
 
-Idempotency by provenance: generated_from "expenses/{id}", so a replayed
-event composes nothing (doctrine #7).
+The books follow the expense's state, by compensating entries only
+(doctrine #3). An approved (or billed) expense must have exactly one live
+booking matching its amount and accounts; any other status must have none.
+"Live" means posted and not reversed -- a reversal is a journal stamped
+generated_from "reversal:{journal_id}", the same marker
+action_reverse_journal uses, so a hand reversal and this handler never
+reverse one entry twice. So:
+
+  approved -> rejected        the booking is reversed (it used to stay on
+                              the books: rejected spend nobody approved)
+  rejected -> ... -> approved after a correction, the booking matches
+                              nothing live, so a new one is composed for
+                              the corrected amount (the old "expenses/{id}"
+                              marker used to block it, so the books kept
+                              the first amount)
+  an edit while approved      reverse the stale booking, book the new one
+
+Idempotency by provenance (doctrine #7): the first booking is
+"expenses/{id}" (as before), the n-th "expenses/{id}:{n}"; n is the count
+of bookings that already exist, so a replayed event finds its own journal
+and composes nothing, and a state that already matches the books is a
+no-op.
 """
 
 import os
@@ -81,50 +101,129 @@ def _record_for(request, base):
         return None
 
 
+_ON_THE_BOOKS = ("approved", "billed")
+
+
+def _bookings(base, expense_id):
+    """(bookings, reversed_ids, lines_by_journal) for one expense, or None
+    when the books cannot be read -- never act on a guess about money."""
+    marker = f"expenses/{expense_id}"
+    try:
+        journals = object_records.read_collection_records("fin_journals", base_dir=base)
+        lines = object_records.read_collection_records("fin_journal_lines", base_dir=base)
+    except Exception:
+        return None
+    bookings = [j for j in journals
+                if j.get("generated_from") == marker
+                or str(j.get("generated_from") or "").startswith(marker + ":")]
+    reversed_ids = {str(j.get("generated_from"))[len("reversal:"):] for j in journals
+                    if str(j.get("generated_from") or "").startswith("reversal:")}
+    by_journal = {}
+    for line in lines:
+        by_journal.setdefault(line.get("journal_id"), []).append(line)
+    return bookings, reversed_ids, by_journal
+
+
+def _shape(lines):
+    return sorted((_text(l.get("account_id")), _int(l.get("debit_cents")),
+                   _int(l.get("credit_cents"))) for l in lines)
+
+
+def _reverse(base, journal, lines):
+    return object_finance.compose_posted_journal(
+        base,
+        generated_from=f"reversal:{journal['id']}",
+        date=_text(journal.get("date")),
+        description=f"Reversal of {_text(journal.get('description')) or journal['id']}",
+        lines=[{"account_id": l.get("account_id", ""),
+                "debit_cents": l.get("credit_cents", "0"),     # swapped
+                "credit_cents": l.get("debit_cents", "0"),     # swapped
+                "memo": l.get("memo", ""), "entity_id": l.get("entity_id", "")}
+               for l in lines],
+        owner_id=_text(journal.get("owner_id")),
+        entity_id=_text(journal.get("entity_id")),
+        kind="reversing",
+        actor=ACTOR,
+    )
+
+
 def EVENT(request):
     base = _base_dir()
     expense = _record_for(request, base)
     if not expense:
         return {"ok": True, "skipped": "no expense in the event"}
-    if _text(expense.get("status")) not in ("approved", "billed"):
-        # Nothing is owed and nothing was authorised until somebody
-        # approved it; a draft expense is a note to self.
-        return {"ok": True, "skipped": "not approved"}
 
+    # What the books SHOULD hold for this expense: nothing until somebody
+    # approved it (a draft expense is a note to self), and nothing again
+    # once it is rejected.
+    wanted = None
     amount = _int(expense.get("amount_cents"))
-    if amount <= 0:
-        return {"ok": True, "skipped": "zero amount"}
-
-    debit = (_text(expense.get("account_id"))
-             or _setting(base, "expenses.journal.expense_account"))
-    personal = _text(expense.get("paid_by")) == "personal"
-    credit = _setting(
-        base,
-        "expenses.journal.reimbursable_account" if personal
-        else "expenses.journal.paid_account")
-    if not debit or not credit:
-        return {"ok": True, "skipped": "accounts unconfigured",
-                "needs": ["expenses.journal.expense_account",
-                          "expenses.journal.reimbursable_account" if personal
-                          else "expenses.journal.paid_account"]}
-
-    memo = ("reimbursable to " + _text(expense.get("owner_id")) if personal
-            else "paid by the company")
-    return object_finance.compose_posted_journal(
-        base,
-        generated_from=f"expenses/{expense['id']}",
-        date=_text(expense.get("incurred_on")),
-        description=f"Expense: {_text(expense.get('description')) or expense['id']}",
-        lines=[
+    if _text(expense.get("status")) in _ON_THE_BOOKS and amount > 0:
+        debit = (_text(expense.get("account_id"))
+                 or _setting(base, "expenses.journal.expense_account"))
+        personal = _text(expense.get("paid_by")) == "personal"
+        credit = _setting(
+            base,
+            "expenses.journal.reimbursable_account" if personal
+            else "expenses.journal.paid_account")
+        if not debit or not credit:
+            return {"ok": True, "skipped": "accounts unconfigured",
+                    "needs": ["expenses.journal.expense_account",
+                              "expenses.journal.reimbursable_account" if personal
+                              else "expenses.journal.paid_account"]}
+        memo = ("reimbursable to " + _text(expense.get("owner_id")) if personal
+                else "paid by the company")
+        wanted = [
             {"account_id": debit, "debit_cents": amount, "credit_cents": 0,
              "memo": _text(expense.get("description"))},
             {"account_id": credit, "debit_cents": 0, "credit_cents": amount,
              "memo": memo},
-        ],
+        ]
+
+    books = _bookings(base, expense["id"])
+    if books is None:
+        return {"ok": True, "skipped": "books unreadable; not risking a duplicate"}
+    bookings, reversed_ids, by_journal = books
+    live = [j for j in bookings
+            if j.get("status") == "posted" and j.get("id") not in reversed_ids]
+
+    reversals = []
+    keep = None
+    for journal in live:
+        lines = by_journal.get(journal.get("id"), [])
+        if wanted is not None and keep is None and _shape(lines) == _shape(wanted):
+            keep = journal          # already on the books exactly as wanted
+            continue
+        reversed_entry = _reverse(base, journal, lines)
+        if not reversed_entry.get("ok"):
+            return reversed_entry
+        reversals.append(reversed_entry.get("journal_id", ""))
+
+    if wanted is None or keep is not None:
+        if reversals:
+            return {"ok": True, "reversed": reversals}
+        if wanted is None:
+            return {"ok": True, "skipped": "not approved"
+                    if _text(expense.get("status")) not in _ON_THE_BOOKS else "zero amount"}
+        return {"ok": True, "skipped": f"already composed: {keep.get('generated_from')}",
+                "journal_id": keep.get("id"), "posted": True}
+
+    marker = f"expenses/{expense['id']}"
+    if bookings:
+        marker = f"{marker}:{len(bookings) + 1}"
+    composed = object_finance.compose_posted_journal(
+        base,
+        generated_from=marker,
+        date=_text(expense.get("incurred_on")),
+        description=f"Expense: {_text(expense.get('description')) or expense['id']}",
+        lines=wanted,
         owner_id=_text(expense.get("owner_id")),
         entity_id=_text(expense.get("entity_id")),
         actor=ACTOR,
     )
+    if reversals:
+        composed = {**composed, "reversed": reversals}
+    return composed
 
 
 # EVENT is the verb the change dispatcher calls handlers with (see

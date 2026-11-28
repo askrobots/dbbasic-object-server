@@ -11,10 +11,22 @@ Reads the invoice's DERIVED truth (amount_paid_cents -- the payments/refunds
 rollup chain) after the write that changed it; the storage layer has already
 recomputed it by dispatch time. Only touches workflow states (sent, partial,
 overdue, paid); draft and void are never auto-flipped.
+
+A DELETED payment or refund is followed too. The row is gone by dispatch
+time, so its invoice_id comes from the change log's before-image -- the
+same recovery invoice_totals uses for a deleted line. This used to skip
+("the daily aging pass trues it up"), but aging never visits a paid
+invoice, and refunds.record.deleted was not handled at all, so deleting a
+refund left a settled invoice at partial. Whether payments and refunds
+should be deletable at all is a separate, open question; this handler only
+makes the status follow the money that remains. (An invoice whose last
+payment is deleted would move paid -> sent, which the invoices ladder
+refuses today -- the same unresolved edge as a fully refunded invoice.)
 """
 
 import os
 
+import object_record_changes
 import object_records
 
 HANDLES = [
@@ -22,6 +34,7 @@ HANDLES = [
     "payments.record.updated",
     "payments.record.deleted",
     "refunds.record.created",
+    "refunds.record.deleted",
 ]
 
 ACTOR = "system_invoice_status"
@@ -32,12 +45,25 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
+def _deleted_invoice_id(collection, record_id, base):
+    """The invoice a just-deleted payment/refund belonged to, from the
+    newest change-log entry's before-image, or "" when it cannot be told."""
+    try:
+        change = object_record_changes.latest_record_change(
+            collection, record_id, base_dir=base)
+    except Exception:
+        return ""
+    before = (change or {}).get("before") or {}
+    return str(before.get("invoice_id") or "")
+
+
 def EVENT(request):
     collection = str(request.get("collection") or "")
     record_id = str(request.get("record_id") or "")
     if not record_id:
         return {"ok": True, "skipped": "no record id"}
     base = _base_dir()
+    action = str(request.get("action") or "")
 
     invoice_id = ""
     try:
@@ -46,10 +72,12 @@ def EVENT(request):
                 row = object_records.get_collection_record(collection, record_id, base_dir=base)
                 invoice_id = row.get("invoice_id", "")
             except Exception:
-                # deleted payment: the change log's before-image isn't in the
-                # payload; recompute every invoice is overkill -- skip, the
-                # daily aging pass trues it up.
-                return {"ok": True, "skipped": "source row gone"}
+                if action not in ("delete", "deleted"):
+                    return {"ok": True, "skipped": "source row gone"}
+                invoice_id = _deleted_invoice_id(collection, record_id, base)
+                if not invoice_id:
+                    return {"ok": True, "skipped": "source row gone; its invoice "
+                                                   "is not in the change log"}
         if not invoice_id:
             return {"ok": True, "skipped": "no invoice"}
         invoice = object_records.get_collection_record("invoices", invoice_id, base_dir=base)

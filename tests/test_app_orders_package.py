@@ -139,7 +139,7 @@ def test_schema_json_files_are_valid_and_versioned():
     # order and has no SKU, and "oat milk +60c" is that instruction with a
     # price delta, which is why the delta lives on the line rather than in
     # the price book. See tests/test_pickup_service.py.
-    expected_versions = {"orders": 8, "order_lines": 3}
+    expected_versions = {"orders": 9, "order_lines": 3}
     for name in ("orders", "order_lines"):
         payload = json.loads((APP_ORDERS_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
@@ -248,12 +248,17 @@ def test_orders_guarded_status_transitions_match_the_real_lifecycle():
     assert processing_targets == {"partial": owner_guard, "shipped": owner_guard,
                                   "received": owner_guard, "cancelled": owner_guard}
 
+    # v9: a lost or returned parcel sends the derived status BACK --
+    # shipped -> partial when some of the goods never arrived, and
+    # shipped/partial -> processing when none did -- so the order returns
+    # to the pick queue instead of sitting at `shipped` with goods owed.
     partial_targets = {entry["to"]: entry["when"] for entry in transitions["partial"]}
-    assert partial_targets == {"shipped": owner_guard, "received": owner_guard,
-                               "cancelled": owner_guard}
+    assert partial_targets == {"shipped": owner_guard, "processing": owner_guard,
+                               "received": owner_guard, "cancelled": owner_guard}
 
     shipped_targets = {entry["to"]: entry["when"] for entry in transitions["shipped"]}
-    assert shipped_targets == {"delivered": owner_guard}
+    assert shipped_targets == {"delivered": owner_guard, "partial": owner_guard,
+                               "processing": owner_guard}
 
     # The PICKUP ladder (v7): confirmed -> preparing -> ready -> collected.
     # cancelled hangs off both middle rungs, for the customer who calls
