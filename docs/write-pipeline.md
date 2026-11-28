@@ -24,14 +24,17 @@ Everything here happens before the client gets its response, in this order:
 | 5 | **auto `created_at`**, then **computed fields materialize** — rollups first, then formulas, so a formula may read a rollup | a broken formula stores `""` — **fails SOFT**, the write proceeds | `object_computed` |
 | 6 | **schema validation** — types, required, enums, relations-exist, integer-cents; runs on the *final* record, so a hook's transform is validated too | 400, no write | schema |
 | 7 | **transition check** — is this status move declared, and may *this* subject make it (`when` guards) | 403/409, no write | schema |
-| 8 | **take the collection's file lock**, and inside it check what must hold against the rows *as they are now*: the id is new (create), `If-Match`/`expected_rev` still matches (update), and no other record holds a key a schema **`unique`** constraint covers | 409, no write | `object_records` |
+| 8 | **take the collection's file lock**, and inside it check what must hold against the rows *as they are now*: the id is new (create), `If-Match`/`expected_rev` still matches (update), the stored record is not frozen by a schema **`locked_when`** rule (update, delete), and no other record holds a key a schema **`unique`** constraint covers (create, update) | 409, no write | `object_records` |
 | 9 | still inside the lock: **persist**, then the **change-log entry** (actor, before/after, changed fields) | write errors surface as 4xx/5xx | `object_records` |
 
 **Only stage 8 is atomic with the write.** Stages 1–4 read whatever they
 read *before* the lock: two overlapping requests can both pass the same hook
 and both arrive at stage 8. A rule of the form "this value appears once"
 therefore belongs in `unique`, not in a hook that looks for an existing row
-— that hook passes twice. (An update re-reads its record under the lock and
+— that hook passes twice. A rule of the form "this record is settled"
+belongs in `locked_when`, not in a hook that reads `existing.status` — that
+hook is handed the record as it was before the lock, and an edit overlapping
+the approval is written onto the approved row. (An update re-reads its record under the lock and
 runs stages 5–7 there; that makes them consistent with the stored record, not
 with other records.) Stage 8 also runs for writers that never see stages 1–4:
 handlers, the daemon, imports and seeds call `object_records` directly.
@@ -43,7 +46,8 @@ not a gate; a caption that blanks on error is just a blank caption), and
 like any client input.
 
 **A delete is the short version of the same path**: stage 1 (permission,
-checked against the stored row), stage 4, stage 9. The hook is called with
+checked against the stored row), stage 4, stage 8 (`locked_when` only),
+stage 9. The hook is called with
 `action: "delete"` and the row about to go; it may allow or reject, and a
 transform is a broken answer (500, nothing deleted). There is nothing to
 stamp, compute or validate. Until deletes reached stage 4, any rule a hook

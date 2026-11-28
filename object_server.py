@@ -7598,6 +7598,9 @@ async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any
         object_records.delete_collection_record(
             USER_FILES_COLLECTION, file_id, base_dir=_data_dir(), actor=_record_change_actor(headers)
         )
+    except object_records.RecordLockedError as exc:
+        await _send_record_locked(send, exc)
+        return False
     except (LookupError, ValueError) as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
         return False
@@ -9362,8 +9365,9 @@ async def _apply_before_write_hook(
 
     `existing` (and so `record` on update and delete) is read BEFORE the
     write lock, so a hook's check is advisory against a concurrent writer.
-    "This value appears once" is a schema `unique` constraint, which
-    object_records enforces inside the lock.
+    "This value appears once" is a schema `unique` constraint and "this
+    record is settled" a schema `locked_when` rule; object_records
+    enforces both inside the lock.
 
     Ordering and safety:
     - Runs AFTER permission/field checks -- a denied subject never reaches the
@@ -9470,6 +9474,24 @@ async def _send_unique_violation(send, exc: object_records.UniqueConstraintError
             "code": "unique_violation",
             "fields": exc.fields,
             "scope": exc.scope,
+        },
+        status=409,
+    )
+
+
+async def _send_record_locked(send, exc: object_records.RecordLockedError) -> None:
+    """409 for an update or delete refused by a schema `locked_when` rule.
+
+    `fields` are the frozen fields the update tried to change (empty for a
+    delete), so a form can mark them rather than only failing the save.
+    """
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": str(exc),
+            "code": "record_locked",
+            "fields": exc.fields,
         },
         status=409,
     )
@@ -9935,6 +9957,9 @@ async def _gated_record_update(
     except object_records.UniqueConstraintError as exc:
         await _send_unique_violation(send, exc)
         return None
+    except object_records.RecordLockedError as exc:
+        await _send_record_locked(send, exc)
+        return None
     except object_records.TransitionNotAllowedError as exc:
         await _send_json(
             send,
@@ -10023,6 +10048,9 @@ async def _handle_collection_record_delete(
         )
     except object_records.RecordNotFoundError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+    except object_records.RecordLockedError as exc:
+        await _send_record_locked(send, exc)
         return
     except object_records.InvalidRecordIdError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)

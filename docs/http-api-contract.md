@@ -2318,6 +2318,23 @@ succeeds. The refusal is a `409`:
 change. The record that holds the key is not identified. A client retrying a
 create it is not sure landed can treat this `409` as "it landed".
 
+A collection whose schema declares `locked_when` rules refuses a `PUT` that
+changes a frozen field of a record in a settled state, and a `DELETE` of one.
+The check reads the stored record inside the write lock, and no caller is
+exempt, the admin token included. The refusal is a `409`:
+
+```json
+{
+  "status": "error",
+  "error": "This time_logs record is locked while status is approved: duration_seconds cannot be changed.",
+  "code": "record_locked",
+  "fields": ["duration_seconds"]
+}
+```
+
+`fields` are the frozen fields the update tried to change; it is `[]` for a
+refused `DELETE`.
+
 If `data/schemas/{collection}.json` exists, `POST` and `PUT` mutations validate
 known fields before the TSV write. Required fields, create defaults, basic
 scalar types, enum values, length/numeric/pattern rules, and computed/read-only

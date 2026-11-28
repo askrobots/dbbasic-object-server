@@ -456,6 +456,35 @@ class UniqueConstraintError(ValueError):
         self.existing_id = existing_id
 
 
+class RecordLockedError(ValueError):
+    """Raised when an update or delete is refused by a schema ``locked_when``
+    rule: the stored record is in a state the schema declares settled.
+
+    Raised from inside the write lock, before anything is written. A
+    ValueError for the same reason UniqueConstraintError is one; the server
+    catches it first and answers 409. ``action`` is "update" or "delete";
+    ``fields`` are the frozen fields the update tried to change (empty for
+    a delete); ``when`` is the rule's condition.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        collection: str,
+        record_id: str,
+        action: str,
+        fields: list[str],
+        when: dict[str, list[str]],
+    ) -> None:
+        super().__init__(message)
+        self.collection = collection
+        self.record_id = record_id
+        self.action = action
+        self.fields = list(fields)
+        self.when = {name: list(values) for name, values in when.items()}
+
+
 # 63: the wire name for the content fingerprint. ETag-shaped -- opaque to
 # callers, compared for equality only, never parsed, never a schema field.
 REV_FIELD = "_rev"
@@ -1136,6 +1165,16 @@ def update_collection_record(
         updated = _canonicalize_schema_values(
             collection, updated, base_dir=base_dir, roots=roots
         )
+        # Schema `locked_when`: judged here, against the row just read under
+        # the lock, not against whatever an earlier gate read. Before
+        # _route_extra, while a `store: extra` field is still a top-level
+        # value that can be compared like any other.
+        lock_rules = _record_lock_rules(collection, base_dir=base_dir, roots=roots)
+        if lock_rules:
+            _check_record_locks(
+                lock_rules, collection, record_id, existing, updated,
+                submitted=submitted_fields, base_dir=base_dir, roots=roots,
+            )
         updated = _route_extra(updated, existing_blob=existing_blob, extra_names=extra_names)
         # See the matching comment in create_collection_record. An update
         # that leaves a record's own key alone is never refused, so rows that
@@ -1222,6 +1261,18 @@ def delete_collection_record(
             raise RecordNotFoundError(f"Record not found: {collection}/{record_id}")
 
         removed = existing_row
+        # Schema `locked_when`: a settled record is not removed either. See
+        # the matching comment in update_collection_record.
+        lock_rules = _record_lock_rules(collection, base_dir=base_dir, roots=roots)
+        if lock_rules:
+            _check_record_locks(
+                lock_rules, collection, record_id,
+                _surface_extra(
+                    dict(removed),
+                    extra_names=_extra_field_names(collection, base_dir=base_dir, roots=roots),
+                ),
+                None, submitted=frozenset(), base_dir=base_dir, roots=roots,
+            )
         # A delete cannot violate a `unique` constraint, but it frees a key:
         # if this collection's unique index is current it is kept current
         # (None when there are no constraints, or no current index to keep).
@@ -1854,6 +1905,134 @@ def _field_index_lookup(
         return found
 
     return buckets_for
+
+
+def _record_lock_rules(
+    collection: str,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> list[dict[str, Any]]:
+    """The collection's schema `locked_when` rules, canonical form (see
+    object_schemas._normalize_locked_when). [] for a collection with no
+    schema; a schema that cannot be loaded raises."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir, roots=roots)
+    except object_schemas.SchemaNotFoundError:
+        return []
+    return schema.get("locked_when") or []
+
+
+def _check_record_locks(
+    rules: list[dict[str, Any]],
+    collection: str,
+    record_id: str,
+    existing: Mapping[str, Any],
+    updated: Mapping[str, Any] | None,
+    *,
+    submitted: Iterable[str],
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> None:
+    """Refuse an update or delete of a record a `locked_when` rule freezes.
+
+    MUST be called holding the collection's _records_file_lock, with
+    `existing` the row read under that lock (surfaced, i.e. `store: extra`
+    fields at the top level). `updated` is the row as it would be stored,
+    in the same surfaced form, or None for a delete; `submitted` is the
+    field names this write actually sent.
+
+    Why here and not in a hook, where the first three of these rules
+    lived. A hook is handed the record as it was read BEFORE the lock. An
+    edit that overlaps an approval is checked against the draft, passes,
+    and is then written onto the approved row -- the hours somebody
+    approved are no longer the hours on file, and nothing refused
+    anything. The hook also never ran on delete, and never runs for
+    storage-level writers. This check reads the state the write will
+    actually land on, for every writer.
+
+    Rules:
+    - A rule applies when the STORED row matches `when`. The row the write
+      would produce is irrelevant: the write that moves a draft to approved
+      may change anything, and a write that moves an approved row back to
+      draft is still a write to an approved row -- it may touch only the
+      `except` fields, so unlocking and editing take two writes. (Were it
+      judged by the outcome, having `status` in `except` would let one
+      request un-approve, rewrite and re-approve.)
+    - A change is a SUBMITTED field whose value would differ. A field sent
+      back unchanged is not a change (a form posts everything it shows).
+      A field not sent cannot be an edit, whatever recomputation or
+      canonicalization does to it.
+    - Computed and read-only fields are never frozen. A client cannot
+      submit either; what changes them is the server (a rollup recomputed
+      on a posted journal, a trusted writer's stamp), and that is not
+      somebody editing settled data.
+    - Every matching rule applies; each can only restrict.
+    - Nobody is exempt. The rule is about the record, not the caller, and
+      there is deliberately no bypass argument: a way round a gate gets
+      used. A settled record is corrected by a compensating record, or
+      unlocked by a transition out of the state if the schema allows one.
+    """
+    matching = [
+        rule
+        for rule in rules
+        if all(
+            ("" if existing.get(name) is None else str(existing.get(name))) in values
+            for name, values in rule["when"].items()
+        )
+    ]
+    if not matching:
+        return
+
+    def state(rule: Mapping[str, Any]) -> str:
+        return " and ".join(
+            f"{name} is {str(existing.get(name) or '') or 'blank'}" for name in rule["when"]
+        )
+
+    if updated is None:
+        for rule in matching:
+            if not rule.get("allow_delete"):
+                raise RecordLockedError(
+                    rule.get("message")
+                    or f"This {collection} record cannot be deleted while {state(rule)}.",
+                    collection=collection,
+                    record_id=record_id,
+                    action="delete",
+                    fields=[],
+                    when=rule["when"],
+                )
+        return
+
+    server_owned = {
+        field["name"]
+        for field in _schema_fields(collection, base_dir=base_dir, roots=roots)
+        if _is_computed_or_read_only(field)
+    }
+    changed = sorted(
+        name
+        for name in submitted
+        if name != "id"
+        and name not in server_owned
+        and ("" if existing.get(name) is None else str(existing.get(name)))
+        != ("" if updated.get(name) is None else str(updated.get(name)))
+    )
+    if not changed:
+        return
+    for rule in matching:
+        frozen = [name for name in changed if name not in rule["except"]]
+        if frozen:
+            raise RecordLockedError(
+                rule.get("message")
+                or (
+                    f"This {collection} record is locked while {state(rule)}: "
+                    f"{', '.join(frozen)} cannot be changed."
+                ),
+                collection=collection,
+                record_id=record_id,
+                action="update",
+                fields=frozen,
+                when=rule["when"],
+            )
 
 
 def _unique_constraints(

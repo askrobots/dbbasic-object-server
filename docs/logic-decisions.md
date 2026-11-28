@@ -96,8 +96,16 @@ Format per decision: **Decision · Rationale · Applies to · Status.**
   transitions? The hooks will tell us.
 - **Applies to:** posted journals/invoices, completed orders, archived
   records.
-- **Status:** pattern named; first hook instances pending (journals are the
-  natural first).
+- **Status:** the key exists: schema `locked_when`
+  ([`validation-and-logic.md`](validation-and-logic.md)). The third hook
+  arrived (time logs, expenses, scans each carry an allow-list), and a review
+  found what all three share: none ran on delete, and each reads the record
+  before the write lock, so an edit overlapping an approval lands on the
+  approved row. What the hooks told us: it locks per *record* with an
+  allow-list of fields that may still change (so a field added later is
+  frozen by default); nobody bypasses it; it leaves the state field to
+  `transitions`. The hooks themselves have **not** been moved onto it yet —
+  no shipped schema declares `locked_when`.
 
 ### 6. Gates before the write; reactions after — never crossed.
 - **Decision:** A pre-write hook may reject or stamp but never notify, email,

@@ -25,6 +25,7 @@ What is enforced today:
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |
 | Uniqueness | root-level `unique: [{fields, scope}]` | ✅ (inside the write lock, for every writer — see below) |
+| Frozen once settled | root-level `locked_when: [{when, except}]` | ✅ (update and delete, inside the write lock, for every writer — see below) |
 | Storable in TSV | (substrate) | ✅ (size, no NUL/control chars) |
 
 Referential integrity and enforced state transitions are the notable ones —
@@ -148,6 +149,80 @@ express "one *received* payment per order" (a conditional key) or "amounts
 must not exceed a ceiling" (a sum); a sum-shaped rule checked in a hook is
 still open to two overlapping writes. `unique` is not exposed by
 `/api/schema`.
+
+## Locked when settled — declared in the schema, enforced inside the write lock
+
+```json
+{
+  "name": "time_logs",
+  "locked_when": [
+    {"when": {"status": ["approved", "billed"]},
+     "except": ["status", "invoice_id", "notes"],
+     "message": "Approved time is settled. Correct it with a new entry."}
+  ],
+  "fields": [ ... ]
+}
+```
+
+Each rule says: while the **stored** record has `when`, an update may change
+only the `except` fields, and the record cannot be deleted.
+
+| key | meaning |
+|---|---|
+| `when` | Required, at least one field. `{field: value}` or `{field: [values]}`; the rule applies when *every* named field holds one of its values (compared exactly, as stored). |
+| `except` | Optional, default `[]`. The fields an update may still change while the rule applies. Everything else is frozen — including fields added to the schema later, and fields the schema does not declare. |
+| `allow_delete` | Optional, default `false`. `true` freezes the fields but still lets the record be deleted. |
+| `message` | Optional. The error text for a refusal, in place of the generated sentence. |
+
+How a write is judged:
+
+- **By the stored record, not by what the write would produce.** The write
+  that moves a draft to `approved` may change anything — the stored row is a
+  draft. A write to an approved row may change only the `except` fields, even
+  if it also moves the row out of `approved`: unlocking and editing take two
+  writes.
+- **A change is a submitted field whose value would differ.** Sending a frozen
+  field back unchanged is fine (a form posts everything it shows).
+- **Computed and read-only fields are never frozen.** A client cannot submit
+  either; what changes them is the server — a rollup recomputed on a posted
+  journal, a trusted writer's stamp.
+- **Every matching rule applies**, and each can only restrict.
+- **Nobody is exempt**: not the owner, not an admin, not the admin token, not
+  a storage-level writer, and there is no bypass argument. A trusted writer
+  that must touch a settled record (the invoice generator moving `approved` to
+  `billed` and stamping `invoice_id`) does it through the `except` fields.
+- **Creates are not affected**: a record may be created already in the state.
+
+**The state field decides whether the lock can be left.** Put the field that
+`when` tests in `except` and the `transitions` map decides which moves out of
+the state are legal; leave it out and the state is terminal.
+
+**Why this is a schema key and not a hook.** Three hooks each carried their
+own `_ALLOWED_AFTER_…` set (time logs, expenses, scans), which is the point
+[`logic-decisions.md`](logic-decisions.md) #5 said to promote the pattern.
+They also shared three gaps a hook cannot close: the hook did not run on
+delete, so the frozen record could be removed; the hook reads the record
+*before* the write lock, so an edit that overlaps the approval is checked
+against the draft and written onto the approved row; and storage-level
+writers never reach a hook. `locked_when` is checked by `object_records`
+against the row read under the lock.
+
+**What a refusal looks like.** Nothing is written and no change-log entry is
+made.
+
+- From `object_records.update_collection_record` / `delete_collection_record`:
+  `object_records.RecordLockedError` (a `ValueError`), with `.collection`,
+  `.record_id`, `.action` (`"update"` or `"delete"`), `.fields` (the frozen
+  fields the update tried to change; `[]` for a delete) and `.when`.
+- Over HTTP: **409** with `"code": "record_locked"` and `fields`.
+
+**What it does not do.** It reads one record. It cannot freeze a journal's
+*lines* because the *journal* is posted — that rule is about another
+collection, and stays in the line's hook (where it is advisory against a
+concurrent post). Retention pruning (`prune_collection_records`) rewrites the
+file and is not subject to it. `locked_when` is not exposed by `/api/schema`,
+so the generated form does not yet grey out frozen fields; it learns from the
+409.
 
 ## Pre-write hooks — code inside the write path
 

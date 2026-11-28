@@ -379,6 +379,10 @@ def _normalize_schema(
         unique = _normalize_unique(payload["unique"], schema=schema, fields=fields)
         if unique:
             normalized["unique"] = unique
+    if "locked_when" in payload:
+        locked_when = _normalize_locked_when(payload["locked_when"], schema=schema)
+        if locked_when:
+            normalized["locked_when"] = locked_when
     metadata_keys = (
         "description",
         "permissions",
@@ -525,6 +529,97 @@ def _normalize_unique(
                 raise ValueError(f"{where}: 'message' must be a non-empty string")
             constraint["message"] = message.strip()
         normalized.append(constraint)
+    return normalized
+
+
+_LOCKED_WHEN_KEYS = frozenset({"when", "except", "allow_delete", "message"})
+
+
+def _normalize_locked_when(value: Any, *, schema: str) -> list[dict[str, Any]]:
+    """Validate a root-level ``locked_when`` declaration; return its canonical form.
+
+        "locked_when": [
+          {"when": {"status": ["approved", "billed"]},
+           "except": ["status", "invoice_id", "notes"]}
+        ]
+
+    Each rule says: while the stored record has ``when`` (every named field
+    holding one of its listed values), an update may change only the
+    ``except`` fields, and the record cannot be deleted unless
+    ``allow_delete`` is true. Enforced by object_records inside the write
+    lock -- see object_records._check_record_locks.
+
+    This is docs/logic-decisions.md #5's "working name `locked_when`",
+    promoted from the per-module hooks once three of them carried the same
+    allow-list, and its three open questions answered by what those hooks
+    actually do: it locks per RECORD with an allow-list of fields (not a
+    list of locked fields -- a new field added to the schema is frozen by
+    default, which is the safe direction); nobody bypasses it; and it
+    composes with `transitions` by leaving `status` to them (put the state
+    field in ``except`` and the transitions map decides which moves out of
+    the state are legal -- leave it out and the state is terminal).
+
+    Validated strictly, like `unique`: this is a gate, so a rule that
+    cannot be read is an error, never "no rule". In particular ``when``
+    must name at least one field -- an always-true rule is not a state,
+    and `{"when": {}}` is what a mistyped rule looks like.
+
+    Canonical form: ``when`` values are always lists; ``except`` and
+    ``allow_delete`` are always present.
+    """
+    where = f"Schema locked_when rule in {schema}"
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of objects")
+
+    normalized: list[dict[str, Any]] = []
+    for entry in value:
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f'{where} must be an object like {{"when": {{"status": "posted"}}}}, got {entry!r}'
+            )
+        unknown = sorted(str(key) for key in entry if key not in _LOCKED_WHEN_KEYS)
+        if unknown:
+            raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+
+        when_payload = entry.get("when")
+        if not isinstance(when_payload, Mapping) or not when_payload:
+            raise ValueError(f"{where}: 'when' must name at least one field and its value(s)")
+        when: dict[str, list[str]] = {}
+        for name, wanted in when_payload.items():
+            if not isinstance(name, str) or not _FIELD_NAME_RE.fullmatch(name):
+                raise ValueError(f"{where}: 'when' has an invalid field name: {name!r}")
+            values = [wanted] if isinstance(wanted, str) else wanted
+            if (
+                not isinstance(values, list)
+                or not values
+                or not all(isinstance(item, str) for item in values)
+            ):
+                raise ValueError(
+                    f"{where}: 'when.{name}' must be a string or a non-empty list of strings"
+                )
+            when[name] = list(values)
+
+        allowed = entry.get("except", [])
+        if not isinstance(allowed, list) or not all(
+            isinstance(name, str) and _FIELD_NAME_RE.fullmatch(name) for name in allowed
+        ):
+            raise ValueError(f"{where}: 'except' must be a list of field names")
+
+        allow_delete = entry.get("allow_delete", False)
+        if not isinstance(allow_delete, bool):
+            raise ValueError(f"{where}: 'allow_delete' must be true or false")
+
+        rule: dict[str, Any] = {
+            "when": when,
+            "except": list(allowed),
+            "allow_delete": allow_delete,
+        }
+        if entry.get("message") is not None:
+            message = entry["message"]
+            if not isinstance(message, str) or not message.strip():
+                raise ValueError(f"{where}: 'message' must be a non-empty string")
+            rule["message"] = message.strip()
+        normalized.append(rule)
     return normalized
 
 
