@@ -1,7 +1,7 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 5,
+  "version": 6,
   "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md.",
   "fields": [
     {
@@ -297,6 +297,13 @@
       "type": "text",
       "label": "Source Order",
       "help": "Provenance link to the order this invoice was converted from (real predecessor's convert_to_invoice). No orders/catalog package exists yet in this codebase -- the field is kept so a future app-orders package has somewhere to record it without a backfill."
+    },
+    {
+      "name": "generated_from",
+      "type": "text",
+      "read_only": true,
+      "label": "Generated From",
+      "help": "Provenance of a machine-raised invoice, e.g. subscriptions/{id}:{period_start} from system_billing_runner. It is what makes a re-run of the biller a no-op, so it is read_only: the marker used to live only inside the editable notes field, and an ordinary edit of the note let the same period be billed a second time. Blank on a hand-entered invoice. Written server-side with preserve_read_only, the same posture portal_token documents."
     },
     {
       "name": "owner_id",

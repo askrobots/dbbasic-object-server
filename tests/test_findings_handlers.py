@@ -726,8 +726,6 @@ def test_m8_weekly_monthly_and_yearly_schedules_advance_by_their_own_period(env)
         "yearly": ("2026-03-10", "2027-03-10")}
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M8: fin_recurring_runner advances a `daily` template (a value of the frequency enum) by a month, 2026-03-10 to 2026-04-10, see config-inventory/handlers.md")
 def test_m8_a_daily_schedule_advances_by_one_day(env):
     """A daily accrual books once and then goes quiet for a month: 30 of
     every 31 entries are never composed."""
@@ -740,8 +738,6 @@ def test_m8_a_daily_schedule_advances_by_one_day(env):
            "next_run of a daily template after its 2026-03-10 run")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M8: fin_recurring_runner advances a `quarterly` template (a value of the frequency enum) by a month, 2026-03-10 to 2026-04-10, so it books three times too often, see config-inventory/handlers.md")
 def test_m8_a_quarterly_schedule_advances_by_three_months(env):
     """A quarterly adjusting entry is composed every month instead: the
     expense is booked three times over in each quarter."""
@@ -753,8 +749,6 @@ def test_m8_a_quarterly_schedule_advances_by_three_months(env):
            "next_run of a quarterly template after its 2026-03-10 run")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M8: a yearly template due on Feb 29 raises ValueError in _advance after composing, which aborts the pass and blocks every later template on every run, see config-inventory/handlers.md")
 def test_m8_a_yearly_schedule_from_feb_29_does_not_block_the_templates_after_it(env):
     """`date.replace(year=2029)` on 2028-02-29 raises. The leap template has
     already composed its journal and never advances, so it raises again on
@@ -778,8 +772,6 @@ def test_m8_a_yearly_schedule_from_feb_29_does_not_block_the_templates_after_it(
            "the monthly template after the leap-day one was composed")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M8: when compose_posted_journal skips ('books unreadable; not risking a duplicate') the runner still advances next_run, so the period is consumed with no journal and is never retried, see config-inventory/handlers.md")
 def test_m8_a_skipped_compose_does_not_consume_the_period(env):
     """fin_journals cannot be read for one pass. The composer correctly
     declines to risk a duplicate -- and the runner then advances the
@@ -1078,15 +1070,18 @@ def test_m10_the_biller_bills_a_closed_period_once_and_a_rerun_is_a_no_op(env):
     assert _subscription_invoices(env, "sub-a") == [("SUB-sub-a-2026-06", 4900)]
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M10: when billing_plans cannot be read the biller treats every plan as missing, reports 'nothing to bill for this period' and still advances the subscription, so June is never invoiced, see config-inventory/handlers.md")
 def test_m10_an_unreadable_plan_does_not_consume_the_billing_period(env):
     _billing(env)
     _subscribe(env, "sub-a")
     with _unreadable(env.monkeypatch, "billing_plans"):
         during = env.run("system_billing_runner", today="2026-07-01")
+    # The unreadable pass used to answer "nothing to bill for this period"
+    # (and advance); now it says it could not look and leaves June open.
     assert during["results"] == [
-        {"subscription": "sub-a", "skipped": "nothing to bill for this period"}]
+        {"subscription": "sub-a",
+         "error": "billing_plans unreadable; period left open for the next pass",
+         "retry": True}]
+    assert _period(env, "sub-a") == ("2026-06-01", "2026-06-30")
 
     env.run("system_billing_runner", today="2026-07-01")
     expect(_subscription_invoices(env, "sub-a"), [("SUB-sub-a-2026-06", 4900)],
@@ -1095,26 +1090,27 @@ def test_m10_an_unreadable_plan_does_not_consume_the_billing_period(env):
 
 
 def test_m10_a_deleted_plan_does_not_consume_the_billing_period(env):
-    """REFUTED for the deleted-plan case: the period is NOT consumed. What
-    prevents it is not the biller but the schema: subscriptions.plan_id is a
-    relation, so the biller's own period-advancing update is rejected
-    ("references a missing record") and the subscription stays on June.
-    (The rejection is uncaught and aborts the pass -- see the next test.)"""
+    """REFUTED for the deleted-plan case when found: the period was NOT
+    consumed, but only because the schema rejected the biller's own
+    advancing update (subscriptions.plan_id is a relation), and that
+    rejection aborted the whole pass. Since the M10 fix the biller itself
+    refuses to advance a subscription whose plan is gone and reports it,
+    so the pass completes and the subscription stays on June."""
     _billing(env)
     _subscribe(env, "sub-a")
     status, body = env.http("DELETE", "/collections/billing_plans/records/plan-pro")
     assert status == 200, body
 
     result = env.execute("system_billing_runner", today="2026-07-01")
-    assert not result.ok
-    assert ("Record field 'plan_id' references a missing record: "
-            "billing_plans/plan-pro") in result.error.message
+    assert result.ok, result.error
+    assert result.result["results"] == [{
+        "subscription": "sub-a",
+        "error": "plan 'plan-pro' not found; period left open until the "
+                 "subscription names a plan that exists"}]
     assert _period(env, "sub-a") == ("2026-06-01", "2026-06-30")
     assert env.rows("invoices") == []
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M10: the biller has no per-subscription isolation, so one subscription whose plan was deleted raises out of the pass and every subscription after it goes unbilled, every day, see config-inventory/handlers.md")
 def test_m10_one_subscription_with_a_deleted_plan_does_not_stop_the_others_being_billed(env):
     _billing(env)
     _plan(env, "plan-old")
@@ -1132,8 +1128,6 @@ def test_m10_one_subscription_with_a_deleted_plan_does_not_stop_the_others_being
            f"(pass ok={result.ok})")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M10: when invoices cannot be read _existing_invoice answers True, the biller reports 'already invoiced' and advances the period, so the month is never billed, see config-inventory/handlers.md")
 def test_m10_unreadable_invoices_are_not_read_as_already_invoiced(env):
     """"Cannot tell -> do not risk a second invoice" is the right instinct
     for the invoice. It is the wrong one for the period: advancing past a
@@ -1142,9 +1136,14 @@ def test_m10_unreadable_invoices_are_not_read_as_already_invoiced(env):
     _subscribe(env, "sub-a")
     with _unreadable(env.monkeypatch, "invoices"):
         during = env.run("system_billing_runner", today="2026-07-01")
+    # The unreadable pass used to answer "already invoiced" (and advance);
+    # now it says it could not look and leaves June open.
     assert during["results"] == [
-        {"subscription": "sub-a", "skipped": "already invoiced",
-         "marker": "subscriptions/sub-a:2026-06-01"}]
+        {"subscription": "sub-a",
+         "error": "invoices unreadable; not risking a second invoice, "
+                  "period left open for the next pass",
+         "marker": "subscriptions/sub-a:2026-06-01", "retry": True}]
+    assert _period(env, "sub-a") == ("2026-06-01", "2026-06-30")
     assert env.rows("invoices") == []
 
     env.run("system_billing_runner", today="2026-07-01")
@@ -1153,8 +1152,6 @@ def test_m10_unreadable_invoices_are_not_read_as_already_invoiced(env):
            f"(subscription period is now {_period(env, 'sub-a')})")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M10: the only double-billing guard is a substring of the invoice's editable `notes`; once somebody edits the note, a re-run of the same period raises a second 49.00 invoice, see config-inventory/handlers.md")
 def test_m10_editing_an_invoice_note_does_not_allow_the_period_to_be_billed_twice(env):
     """The docstring's promise is "a biller that runs twice, or is re-run
     after a crash, cannot double-bill". The crash is staged by putting the
@@ -1199,8 +1196,6 @@ def _usage_summaries(env):
                    row["event_count"]) for row in env.rows("usage_summaries"))
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M11: usage_rollup increments the summary before it marks the events rated, so a crash between the two double-counts the usage on the next pass (16 calls become 32), see config-inventory/handlers.md")
 def test_m11_a_crash_between_the_summary_write_and_the_rated_marks_does_not_double_count(env):
     """The docstring claims "a re-run after a crash adds nothing twice".
     The crash is one OSError on the first `rated=true` write, after the
@@ -1229,6 +1224,41 @@ def test_m11_a_crash_between_the_summary_write_and_the_rated_marks_does_not_doub
     env.run("system_usage_rollup", today="2026-07-05")
     expect(_usage_summaries(env), [("2026-07-01", "2026-07-31", "16", "2")],
            "usage summaries for 7 + 9 calls after a crashed pass and a clean re-run")
+
+
+def test_m11_a_crash_then_the_period_closing_before_the_rerun_still_counts_once(env):
+    """The same crash, but the biller runs before the next fold: it bills
+    July from the summary that already counted the two unmarked events and
+    advances to August. The re-run then finds the events still unrated in
+    August's period -- and must not count them again there, because the
+    July summary (now invoiced) already holds them."""
+    _billing(env)
+    _subscribe(env, "sub-u", start="2026-07-01", end="2026-07-31")
+    _usage_event(env, "e1", 7, "2026-07-04T10:00:00Z")
+    _usage_event(env, "e2", 9, "2026-07-04T11:00:00Z")
+
+    original = object_records.update_collection_record
+    state = {"crashed": False}
+
+    def killed_once(collection, *args, **kwargs):
+        if collection == "usage_events" and not state["crashed"]:
+            state["crashed"] = True
+            raise OSError("process killed")
+        return original(collection, *args, **kwargs)
+
+    with env.monkeypatch.context() as patcher:
+        patcher.setattr(object_records, "update_collection_record", killed_once)
+        assert not env.execute("system_usage_rollup", today="2026-07-05").ok
+    billed = env.run("system_billing_runner", today="2026-07-31")
+    assert billed["advanced"] == 1
+    assert _period(env, "sub-u") == ("2026-07-31", "2026-08-31")
+
+    env.run("system_usage_rollup", today="2026-08-01")
+    assert [event["rated"] for event in env.rows("usage_events")] == ["true", "true"]
+    expect(sorted((row[0], row[2], row[3]) for row in _usage_summaries(env)
+                  if row[2] != "0"),
+           [("2026-07-01", "16", "2")],
+           "non-empty usage summaries after a crash, a period close and a re-run")
 
 
 @pytest.mark.xfail(strict=True, raises=FindingReproduced,
