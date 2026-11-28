@@ -293,9 +293,9 @@ def test_deleting_a_file_runs_the_files_hook_and_a_refusal_keeps_the_bytes(tmp_p
 # about deleting rows in every state its own gates care about, by the owner
 # and by somebody else, with no data directory to read from. The lasting
 # invariant is NOT "always allows" -- a later change may teach a hook to
-# refuse deleting settled evidence, and should -- but that a hook never
-# answers a delete with a crash, a transform, or a refusal that was written
-# about something else.
+# refuse deleting settled evidence, or any row of an append-only ledger, and
+# should -- but that a hook never answers a delete with a crash, a
+# transform, or a refusal that was written about something else.
 
 HOOKS = sorted(PACKAGES.glob("*/objects/hook/*.py"))
 
@@ -365,11 +365,13 @@ def test_no_shipped_hook_crashes_on_transforms_or_wrongly_refuses_a_delete(path,
             assert isinstance(answer, dict), f"{where} answered {answer!r}"
             assert answer.get("record") is None, f"{where} answered with a transform"
             # A refusal is allowed only as a deliberate delete gate: it must
-            # be a 409 ("this is settled"), never the 400/403 of a create or
-            # update rule misfiring on a row that is merely being removed.
-            assert answer.get("error") and answer.get("status") == 409, f"{where} answered {answer!r}"
-            assert status not in ("", "draft", "open"), (
-                f"{where} was refused, but nothing about that row is settled: {answer!r}")
+            # be a 409 ("this is settled", or "this ledger is append-only"
+            # for a collection where no row may ever go) or a 503 (the gate
+            # could not read what it needs, and nothing is installed here),
+            # never the 400/403 of a create or update rule misfiring on a
+            # row that is merely being removed.
+            assert answer.get("error") and answer.get("status") in (409, 503), (
+                f"{where} answered {answer!r}")
 
 
 def test_deleting_an_approved_time_log_is_not_mistaken_for_approving_it(tmp_path, monkeypatch):
