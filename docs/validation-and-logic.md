@@ -312,8 +312,15 @@ The contract is deliberately strict:
   `object_finance.closed_period_for` — and are lenient by default only
   until each caller is moved over. Moved so far: both bank statement
   importers (every gate read strict; an import that fails part-way is
-  resumed by re-importing the file) and `action_reverse_journal`'s
-  closed-period check.
+  resumed by re-importing the file), `action_reverse_journal`'s
+  closed-period check, and the hooks that gate on these reads
+  (`hook_bank_lines`, `hook_fin_journals`, `hook_fin_journal_lines`).
+
+  One wrinkle: a hook's `503` currently reaches the client as a `400`. The
+  server relays a hook's status only when it is a 4xx
+  (`_apply_before_write_hook`), so "I could not read" is refused — which is
+  the part that matters — but reads to the client as a bad request rather
+  than something to retry.
 - **After permissions** — a denied subject never reaches the hook.
 - **Opt-in per collection** — collections without `hooks` pay one cached dict
   lookup; the original latency concern that deferred this feature

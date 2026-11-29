@@ -10,6 +10,13 @@ documents is how one dinner becomes two expenses. The content hash is the
 identity, per owner -- two businesses receiving the same invoice PDF are
 two genuinely separate facts.
 
+This hook finds the earlier scan and names it, which is what a person
+needs. It cannot make the rule hold by itself: it runs before the write
+lock, so the same receipt uploaded twice at once became two scans. The
+schema declares content_sha256 unique per owner, which object_records
+checks inside the lock for every writer (a scan with no bytes has no
+hash and is exempt).
+
 **Confirmed evidence is closed.** Once a human has turned a scan into an
 expense, the thing to correct is the expense; editing what the machine
 read afterwards would leave the ledger explained by evidence that no

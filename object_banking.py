@@ -238,8 +238,8 @@ def assign_line_hashes(lines: Iterable[dict]) -> list[dict]:
 # with what it does about the refusal. Moved (2026-11-28): both statement
 # importers -- every read before their import row refuses with a 409, and
 # the reads after it are recoverable because re-importing the file resumes
-# a half-written import (land_import, below). Still lenient:
-# hook_bank_lines' is_duplicate_line.
+# a half-written import (land_import, below); and hook_bank_lines, whose
+# duplicate gate answers 503 when it cannot read the lines on file.
 #
 # Each function makes its own object_records.read_collection_records call
 # rather than sharing a wrapper: tests/test_findings_money_gates.py injects
@@ -423,11 +423,11 @@ def flags_json(gates: dict) -> str:
 # An unreadable bank_lines read as "no lines on file" would put every line
 # on file twice.
 #
-# Not closed here: two retries of the SAME interrupted import racing each
-# other can both write a missing line, because the dedup is a read. A
-# `unique` key on bank_lines (line_hash / external_id within
-# bank_account_id) closes it; a UniqueConstraintError from a line write is
-# already treated as "on file".
+# Two retries of the SAME interrupted import racing each other would both
+# write a missing line if the dedup were only this read. It is not:
+# bank_lines declares external_id and line_hash unique within
+# bank_account_id, so the second write is refused inside the write lock,
+# and a UniqueConstraintError from a line write is treated as "on file".
 
 def import_id_for(bank_account_id: str, digest: str) -> str:
     """The deterministic id of the import of this file into this account."""

@@ -1,8 +1,8 @@
 {
   "name": "scans",
   "title": "Scans",
-  "version": 1,
-  "description": "A photographed or emailed document on its way into the books. The record is EVIDENCE and is never edited (docs/logic-decisions.md #8): the image is what an auditor actually wants, the OCR text is what a machine read, and the extraction is what a machine GUESSED. None of it posts anything. The write that matters happens when a human confirms, which creates a draft expense (or bill, or bank import) stamped generated_from scans/{id} and attributed to them -- so a weak extractor costs somebody thirty seconds of typing rather than putting a wrong number in the ledger. That boundary is why this can ship with no AI at all: the free path reads totals with regex over OCR text, an AI vision pass simply guesses better, and confirmation cannot tell them apart. content_sha256 makes re-snapping the same receipt land on the same scan, because the second photo of a crumpled receipt is the normal case, not the exception.",
+  "version": 2,
+  "description": "A photographed or emailed document on its way into the books. The record is EVIDENCE and is never edited (docs/logic-decisions.md #8): the image is what an auditor actually wants, the OCR text is what a machine read, and the extraction is what a machine GUESSED. None of it posts anything. The write that matters happens when a human confirms, which creates a draft expense (or bill, or bank import) stamped generated_from scans/{id} and attributed to them -- so a weak extractor costs somebody thirty seconds of typing rather than putting a wrong number in the ledger. That boundary is why this can ship with no AI at all: the free path reads totals with regex over OCR text, an AI vision pass simply guesses better, and confirmation cannot tell them apart. content_sha256 makes re-snapping the same receipt land on the same scan, because the second photo of a crumpled receipt is the normal case, not the exception. v2 declares content_sha256 unique per owner, enforced inside the write lock (docs/validation-and-logic.md): the hook's look-before-write check runs before the lock, and the same receipt uploaded twice at once became two scans. A scan with no bytes has no hash and is exempt.",
   "fields": [
     {"name": "id"},
     {"name": "filename", "type": "text", "label": "File"},
@@ -47,6 +47,10 @@
     {"name": "entity_id", "type": "text", "label": "Entity",
      "relation": {"collection": "entities", "display_field": "name"}},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Received"}
+  ],
+  "unique": [
+    {"fields": ["content_sha256"], "scope": ["owner_id"],
+     "message": "This document is already here as a scan. Photographing the same receipt twice must not become two expenses."}
   ],
   "hooks": {"before_write": "hook_scans"},
   "search": {"fields": ["filename", "ocr_text", "notes"]},

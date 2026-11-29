@@ -6,6 +6,14 @@ supplies an event_id precisely so that retry is safe, and this gate is
 what makes the promise real -- a repeat within the same owner records
 nothing rather than quietly adding to the bill.
 
+This hook is the half of that promise a person reads: it finds the
+earlier event and says so. It cannot be the whole of it -- it runs before
+the write lock, so two overlapping retries each found nothing and both
+landed, 10 units metered as 20. The schema declares event_id unique per
+owner, which object_records checks inside the lock for every writer; the
+retry that loses that race gets a 409 `unique_violation` instead of this
+hook's sentence.
+
 Also refuses non-positive quantities. Negative usage is not a
 correction, it is a mistake or an attack: usage is measured, and a
 correction to a bill is a credit on the invoice or a wallet entry, never

@@ -1148,10 +1148,6 @@ BANK_LINE = {"bank_account_id": "bank-1", "posted_on": "2026-07-02",
              "amount_cents": "150000", "description": "ACME CORP PAYMENT INV-1001"}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: object_banking.existing_line_keys swallows a read error and answers 'no "
-    "lines on file', so hook_bank_lines' duplicate gate fails open: the same 150000 "
-    "statement line lands twice, see config-inventory/hooks-actions.md"))
 def test_the_bank_line_duplicate_gate_refuses_when_its_read_fails(tmp_path, monkeypatch):
     """With the ledger readable, the same line again is refused (409,
     "already on file") -- the control. Then the helper's own read of
@@ -1278,10 +1274,6 @@ def test_an_overlapping_statement_import_skips_lines_already_on_file(tmp_path, m
 SETTING = {"key": "inventory.journal.inventory_account"}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_app_settings returns None (allow) when it cannot read app_settings: a "
-    "second row for an already-configured key is accepted and silently loses to the "
-    "first, see config-inventory/hooks-actions.md"))
 def test_the_settings_key_gate_refuses_when_its_read_fails(tmp_path, monkeypatch):
     """Driven with the admin token: no rule lets a signed-in user write
     app_settings, so that is the only door to this hook (the 403 for ann is
@@ -1348,10 +1340,6 @@ def billing_site(tmp_path, monkeypatch):
                        "app-invoices", "app-payments", "app-billing"])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_usage_events' event_id dedupe runs before the write lock: two "
-    "overlapping retries of one event both pass and both land, so 10 units are metered "
-    "as 20, see config-inventory/hooks-actions.md"))
 def test_two_overlapping_retries_of_one_usage_event_are_recorded_once(tmp_path, monkeypatch):
     """Serially the second is refused (409, "already recorded ... must not
     be billed twice") -- the control, with a different event. Then two
@@ -1376,10 +1364,6 @@ def test_two_overlapping_retries_of_one_usage_event_are_recorded_once(tmp_path, 
         f"{sum(Decimal(row['quantity']) for row in recorded)} units metered for 10 used")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_scans' content-hash dedupe runs before the write lock: the same "
-    "receipt uploaded twice at once becomes two scans (and so two expenses), see "
-    "config-inventory/hooks-actions.md"))
 def test_two_overlapping_uploads_of_one_receipt_are_one_scan(tmp_path, monkeypatch):
     """Serially the second is refused (409, "already here as scan ...") --
     the control. Then two uploads of the same bytes overlap.
@@ -1400,9 +1384,6 @@ def test_two_overlapping_uploads_of_one_receipt_are_one_scan(tmp_path, monkeypat
         f"scans {[row['id'] for row in stored]} share one content hash")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_bank_lines' duplicate check runs before the write lock: one 150000 "
-    "statement line posted twice at once lands twice, see config-inventory/hooks-actions.md"))
 def test_two_overlapping_posts_of_one_bank_line_land_once(tmp_path, monkeypatch):
     """Serial duplicates are refused (see the fail-open test's control).
     Here two creates of the same line overlap.
@@ -1421,10 +1402,6 @@ def test_two_overlapping_posts_of_one_bank_line_land_once(tmp_path, monkeypatch)
         f"with line_hash {sorted({row['line_hash'][:12] for row in stored})}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_app_settings' used-once key check runs before the write lock: two "
-    "overlapping creates of one key both land and the second value is silently ignored, "
-    "see config-inventory/hooks-actions.md"))
 def test_two_overlapping_creates_of_one_setting_key_land_once(tmp_path, monkeypatch):
     """Admin token (the only writer of app_settings). Two creates of the
     same key overlap.

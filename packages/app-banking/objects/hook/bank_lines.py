@@ -18,6 +18,16 @@ two identical $4.50 coffees on the same day are both real and both land,
 but re-importing last month's file adds nothing (plan/bank-import-
 reconciliation-spec.md section 2).
 
+The duplicate gate has two halves, because a hook alone cannot make it
+hold. This hook reads the ledger and refuses a line already on file, with
+a sentence a person can act on. But it runs BEFORE the write lock, so two
+overlapping posts of one line each found nothing and both landed; and
+with the ledger unreadable object_banking answered "none on file" and the
+duplicate passed. So the schema also declares both keys `unique` per bank
+account (external_id, line_hash), which object_records checks inside the
+lock for every writer, and this hook's read is strict: unreadable is a
+503, never "not a duplicate".
+
 Gates only, per docs/business-logic-patterns.md: this rejects, it never
 reacts. The importer action performs the same check itself (it writes at
 the storage level, which never reaches this hook) -- this hook is what
@@ -80,7 +90,14 @@ def BEFORE_WRITE(request):
             str(stamped.get("posted_on") or ""), amount,
             str(stamped.get("description") or ""))
 
-    if object_banking.is_duplicate_line(stamped, base_dir=_base_dir()):
+    try:
+        duplicate = object_banking.is_duplicate_line(
+            stamped, base_dir=_base_dir(), strict=True)
+    except Exception:
+        return {"error": ("The bank lines already on file could not be read, so "
+                          "nothing can say whether this one is a duplicate. "
+                          "Nothing was recorded."), "status": 503}
+    if duplicate:
         which = "transaction id" if stamped.get("external_id") else "date/amount/description"
         return {
             "error": (f"This statement line is already on file for this bank account "

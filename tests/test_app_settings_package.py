@@ -22,7 +22,9 @@ def test_get_package_normalizes_app_settings_manifest():
 
     assert package["id"] == "app-settings"
     assert package["name"] == "Settings"
-    assert package["version"] == "0.4.0"
+    # 0.5.0: app_settings v2 declares `key` unique, so one-row-per-key holds
+    # inside the write lock and not only in the hook's look-before-write.
+    assert package["version"] == "0.5.0"
     # 0.3.0's only object: the gate that makes one-row-per-key true rather
     # than merely intended (see tests/test_settings_uniqueness.py).
     assert package["objects"] == [

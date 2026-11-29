@@ -19,6 +19,15 @@ and start ENFORCING it at the one write path they all share. A duplicate
 key is refused with the id of the row that already owns it, because the
 operator's next question is always "then where IS it set?".
 
+Two things this hook got wrong, both since corrected. It ran before the
+write lock, so two overlapping creates of one key each found nothing and
+both landed -- the schema now also declares `key` unique, which
+object_records checks inside the lock for every writer; this hook stays
+for the message, which says where the key IS set. And when it could not
+read the collection it returned None, "not this hook's problem": the
+duplicate it exists to stop was accepted precisely when it could not
+look. An unreadable collection is now a 503.
+
 Updates are allowed to keep their own key -- that is just editing a
 setting -- and only a COLLISION with a different row is refused.
 """
@@ -48,9 +57,9 @@ def BEFORE_WRITE(request):
         rows = object_records.read_collection_records(
             COLLECTION, base_dir=_base_dir())
     except Exception:
-        # An unreadable settings collection is not this hook's problem to
-        # report; the write path itself will fail properly if it matters.
-        return None
+        return {"error": ("The settings already configured could not be read, so "
+                          "nothing can say whether this key is already set. "
+                          "Nothing was changed."), "status": 503}
 
     for row in rows:
         if str(row.get("key") or "").strip() != key:
