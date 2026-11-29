@@ -406,6 +406,22 @@ def test_a_rollup_refresh_runs_under_the_locks_its_write_planned(tmp_path, monke
     assert locks == ("budget", "tagging")
 
 
+def test_an_unrelated_schema_that_does_not_load_keeps_the_plan_and_the_refresh(tmp_path, monkeypatch):
+    """With a broken schema file nothing is indexed and the write plans from
+    the scan. The scan skips the broken file (it used to raise after the
+    row had landed), so the plan still names budgets as the parent and
+    takes its "budget" lock, and the nested refresh runs under it."""
+    data, _ = toy(tmp_path, monkeypatch)
+    (data / "schemas" / "scratch_things.json").write_text("{ this is not json")
+    assert object_records._schema_write_indexes(data, None) is None
+    locks, parents = object_records._write_plan("tags", base_dir=data, roots=None)
+    assert locks == ("budget", "tagging")
+    assert [name for name, _specs in parents] == ["budgets"]
+    object_records.create_collection_record("tags", {"id": "t0", "budget_id": "b1"}, base_dir=data)
+    budget = object_records.get_collection_record("budgets", "b1", base_dir=data)
+    assert budget["tag_count"] == "1"
+
+
 _WORKER = """\
 import os, random, sys, time
 repo, data, objects, who, ops, barrier = sys.argv[1:7]

@@ -205,31 +205,31 @@ def test_two_schema_changes_in_the_same_instant_are_both_seen(data_dir, builds):
     assert len(builds) == before + 1, "once the files have settled the index is kept again"
 
 
-def test_a_schema_that_does_not_load_fails_every_write_as_it_did_and_is_never_cached(data_dir, builds):
-    """The scan raised for a broken schema file on every write to any other
-    collection (and not for writes to the broken collection itself). An
-    error must not be remembered past the file being fixed, and must not be
-    swallowed while it is there."""
+def test_a_schema_that_does_not_load_is_skipped_and_never_cached(data_dir, builds):
+    """The lookup runs after the write has landed, so a schema file that
+    does not load is skipped rather than raised (it used to fail every write
+    to any other collection after the row was written; see
+    test_rollup_broken_schema.py). Its own rollups are unknowable while it is
+    broken. Nothing about the broken state may be remembered past the file
+    being fixed."""
     settle()
     path = data_dir / "schemas" / "batches.json"
     good = path.read_text()
     path.write_text("{ not json")
     settle()
+    before = len(builds)
     for _ in range(2):
-        with pytest.raises(ValueError, match="invalid JSON"):
-            parents(data_dir, "lines")
-        with pytest.raises(ValueError, match="invalid JSON"):
-            scanned(data_dir, "lines")
+        assert parent_names(data_dir, "lines") == ["orders"]
+        assert [name for name, _ in scanned(data_dir, "lines")] == ["orders"]
+    assert len(builds) == before + 2, "an index with a schema that does not load is never kept"
     assert parents(data_dir, "batches") == scanned(data_dir, "batches") == []
     path.write_text(good)
     assert parent_names(data_dir, "lines") == ["batches", "orders"]
 
-    (data_dir / "schemas" / "bad-name.json").write_text(schema_text())
+    (data_dir / "schemas" / "bad-name.json").write_text(schema_text(rollup("line_count", "lines")))
     settle()
-    with pytest.raises(object_schemas.InvalidSchemaNameError):
-        parents(data_dir, "lines")
-    with pytest.raises(object_schemas.InvalidSchemaNameError):
-        scanned(data_dir, "lines")
+    assert parent_names(data_dir, "lines") == ["batches", "orders"]
+    assert [name for name, _ in scanned(data_dir, "lines")] == ["batches", "orders"]
     (data_dir / "schemas" / "bad-name.json").unlink()
     assert parent_names(data_dir, "lines") == ["batches", "orders"]
 

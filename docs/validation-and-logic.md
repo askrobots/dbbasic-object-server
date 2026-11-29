@@ -593,6 +593,19 @@ posture of hooks. Definition changes are backfilled explicitly with
 `object_records.recompute_computed_fields(collection)` (install step, admin
 action, or cron — never a runtime loop).
 
+Finding a written collection's rollup parents happens after the row has
+landed, so it is best-effort like the refresh: a schema file in
+`<data>/schemas/` that does not load (invalid JSON, a name outside the
+schema-name rules) is skipped, exactly as the check-lock plan skips it, and
+the write is answered as written. Writes to that file's own collection are
+refused before anything is written, since its schema is what they validate
+against. A rollup the broken file declares is not refreshed while it is
+broken — nobody can read the declaration — so its parent rows are stale until
+the file is fixed and then either a child of that parent is written again
+(the refresh recomputes from every child) or
+`recompute_computed_fields(<parent>)` is run. The broken file itself is what
+to look for: `GET /schemas/<name>` answers its error.
+
 **Declarative validation rules** (cross-field formula + message) remain the
 natural next sugar over the hook.
 

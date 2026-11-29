@@ -19,7 +19,9 @@ after `scripts/bench/experiments/profile_requests_results.md` being the first.
 The baseline re-read everything on every request, so it is the oracle for
 "this cache is never stale". A change that is MEANT to alter a response makes
 this fail by design: move the baseline with DBBASIC_DIFFERENTIAL_BASELINE (any
-commit-ish) to the last commit before the change under test.
+commit-ish) to the last commit before the change under test -- or, when the
+baseline must stay where it is (it is the oracle for the caches), state that
+response's exact old and new answer in INTENDED below, and nothing else.
 
 What is not compared, and why: the wall-clock time of the run. That is every
 instant in a response (INSTANT), the `_rev` content hash of a row that itself
@@ -138,14 +140,82 @@ def _comparable(entry: list, tree: Path) -> tuple:
     )
 
 
+# Responses this tree answers differently from the baseline ON PURPOSE, each
+# stated exactly: (status before, status after, body before, body after),
+# compared after _normalise. A response listed here may also match the
+# baseline unchanged (a baseline moved past the change); any other difference
+# in it, or in any response not listed, still fails.
+#
+# m06 (a schema file that is not JSON sits in <data>/schemas/): a write to a
+# collection another schema could roll up used to land and then be answered
+# 400 with the broken file's error, because the post-write lookup of rollup
+# parents raised it. It is now answered as written, and the order's rollup is
+# refreshed by the write instead of staying stale until m07's line. The probe
+# note that is now created also gets its update and delete (INTENDED_EXTRA).
+_M06 = "m06 schema file broken/"
+_SCHEMA_ERROR = '{"status": "error", "error": "Schema file contains invalid JSON: scratch_things"}'
+INTENDED: dict[str, tuple[int, int, str, str]] = {
+    _M06 + "create :: POST /collections/notes/records": (
+        400, 201, _SCHEMA_ERROR,
+        '{"status": "ok", "collection": "notes", "record": {"id": "5a446b0a-2b2f-49ea-8030-b2001a6b8c8a", '
+        '"content": "probe m06 schema file broken", "project_id": "p1_0", "is_public": "false", '
+        '"owner_id": "u1", "created_at": "<instant>", "zz": "", "diff_flag": "", "diff_flug": ""}}'),
+    _M06 + "orderline-create :: POST /collections/order_lines/records": (
+        400, 201, _SCHEMA_ERROR,
+        '{"status": "ok", "collection": "order_lines", "record": {"id": "efdcf2ac-f1e5-4585-b72f-b00badb7b4d1", '
+        '"order_id": "o1_0", "product_id": "", "description": "m06 schema file broken", "quantity": "2", '
+        '"unit_price_cents": "500", "line_note": "", "modifier_cents": "0", "backordered": "false", '
+        '"discount_bps": "", "line_discount_cents": "", "line_total_cents": "0", "tax_rate_bps": "", '
+        '"line_tax_cents": "0", "owner_id": "u1", "created_at": "<instant>"}}'),
+}
+# Same status; the body differs only by these replacements (old -> new).
+INTENDED_EDITS: dict[str, list[tuple[str, str]]] = {
+    _M06 + "order-after :: GET /collections/orders/records/o1_0": [
+        ('"subtotal_cents": "10000"', '"subtotal_cents": "11000"'),
+        ('"total_cents": "10000"', '"total_cents": "11000"'),
+    ],  # its _rev moves too; the row holds an instant, so the rev is masked
+}
+# Requests only this tree's session issues (the driver follows a 201 probe
+# create with an update and a delete), and the status each must have.
+_PROBE_NOTE = "/collections/notes/records/5a446b0a-2b2f-49ea-8030-b2001a6b8c8a"
+INTENDED_EXTRA: dict[str, int] = {
+    _M06 + "update :: PUT " + _PROBE_NOTE: 200,
+    _M06 + "delete :: DELETE " + _PROBE_NOTE: 200,
+}
+
+
+def _intended(a: tuple, b: tuple) -> bool:
+    """Whether the difference between comparable entries a (baseline) and b
+    is exactly one stated above."""
+    label = a[0]
+    if a[2] != b[2]:
+        return False
+    if label in INTENDED:
+        return (a[1], b[1], a[3], b[3]) == INTENDED[label]
+    if label in INTENDED_EDITS:
+        body = a[3]
+        for old_text, new_text in INTENDED_EDITS[label]:
+            if body.count(old_text) != 1:
+                return False
+            body = body.replace(old_text, new_text)
+        return a[1] == b[1] and body == b[3]
+    return False
+
+
 def compare(old: list[list], new: list[list], old_tree: Path, new_tree: Path) -> list[str]:
     """Human-readable differences between two recordings, [] when none."""
     problems: list[str] = []
+    old_labels = {e[0] for e in old}
+    extra = [e for e in new if e[0] in INTENDED_EXTRA and e[0] not in old_labels]
+    for entry in extra:
+        if entry[1] != INTENDED_EXTRA[entry[0]]:
+            problems.append(f"{entry[0]}: status {entry[1]}, expected {INTENDED_EXTRA[entry[0]]}")
+    new = [e for e in new if e not in extra]
     if [e[0] for e in old] != [e[0] for e in new]:
         problems.append(f"the two sessions issued different requests ({len(old)} vs {len(new)})")
     for before, after in zip(old, new):
         a, b = _comparable(before, old_tree), _comparable(after, new_tree)
-        if a == b:
+        if a == b or _intended(a, b):
             continue
         what = []
         if a[1] != b[1]:

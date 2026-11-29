@@ -4565,9 +4565,13 @@ def _write_plan(
     indexes = _schema_write_indexes(base_dir, roots)
     if indexes is None:
         lock_index = _build_check_lock_index(base_dir, roots)
+        # The scan skips a schema that does not load, as the lock index
+        # does, so the parents planned here are the ones the refresh writes
+        # and their locks are taken. It raises nothing a schema file can
+        # cause; anything else leaves the refresh to look again.
         try:
             parents = _scan_rollup_parents_for_source(collection, base_dir=base_dir, roots=roots)
-        except Exception:  # noqa: BLE001 -- the refresh after the write scans again and raises it
+        except Exception:  # noqa: BLE001
             return tuple(sorted(lock_index.get(collection, ()))), None
     else:
         rollup_index, lock_index = indexes
@@ -4933,8 +4937,8 @@ def _rollup_parents_for_source(
     built on the first ask and kept while the schemas directory and every
     schema file in it still have the stat they had (_rollup_parent_index).
     When no index can be vouched for -- a schema file that does not load, a
-    symlink, a file changed a moment ago -- this falls back to the scan it
-    always did, which also raises whatever that scan always raised.
+    symlink, a file changed a moment ago -- this falls back to the scan,
+    which skips a schema that does not load (see its docstring).
     """
     index = _rollup_parent_index(base_dir, roots)
     if index is None:
@@ -5099,7 +5103,17 @@ def _scan_rollup_parents_for_source(
     roots: Iterable[Path] | None,
 ) -> list[tuple[str, list[dict[str, Any]]]]:
     """The uncached answer: load every schema and keep the ones that roll
-    up `source_collection`. Unchanged from before the index existed."""
+    up `source_collection`.
+
+    A schema file that does not load (invalid JSON, a name outside the
+    schema-name rules, anything get_schema raises) is skipped, as the
+    check-lock index skips it. This is asked after the write it serves has
+    landed, so raising here told the caller a written row was refused
+    (bug report 2026-11-29 11:07). A rollup the broken file declares cannot
+    be honoured while it does not load -- nobody can read it -- and writes to
+    that file's own collection are refused before anything is written. Its
+    parent rows are brought current by the next write to one of their
+    children once the file is fixed, or by recompute_computed_fields."""
     parents: list[tuple[str, list[dict[str, Any]]]] = []
     schema_dir = Path(base_dir) / "schemas"
     try:
@@ -5107,9 +5121,12 @@ def _scan_rollup_parents_for_source(
     except OSError:
         return parents
     for name in names:
-        if name == source_collection:
+        if name == source_collection or not object_schemas.validate_schema_name(name):
             continue
-        fields = _schema_fields(name, base_dir=base_dir, roots=roots)
+        try:
+            fields = _schema_fields(name, base_dir=base_dir, roots=roots)
+        except Exception:  # noqa: BLE001 -- see the docstring
+            continue
         specs = [
             field
             for field in object_computed.rollup_fields(fields)
@@ -5138,7 +5155,10 @@ def _recompute_rollups_for_source(
     if getattr(_ROLLUP_LOCAL, "active", False):
         return
     if parents is None:
-        parents = _rollup_parents_for_source(source_collection, base_dir=base_dir, roots=roots)
+        try:
+            parents = _rollup_parents_for_source(source_collection, base_dir=base_dir, roots=roots)
+        except Exception:  # noqa: BLE001 -- the write has landed; never report it refused
+            return
     if not parents:
         return
     _ROLLUP_LOCAL.active = True
