@@ -801,6 +801,51 @@ def test_a_seed_row_the_collection_refuses_is_named_in_the_install_result(tmp_pa
     assert ids == {"c2", "live"}
 
 
+def test_a_fresh_seed_with_two_rows_on_one_unique_key_is_reported(tmp_path):
+    """A first install writes the seed file into the fresh collection byte
+    for byte, so two seed rows on one `unique` key both landed and the
+    install said "written" with nothing more. The file is still written
+    (the trusted package-author path; shipped seeds are checked in CI by
+    tests/test_package_schema_rules.py), but the duplicates are named."""
+    packages_root = tmp_path / "packages"
+    data_dir = tmp_path / "data"
+    schema = {"name": "contacts", "fields": [{"name": "id"}, {"name": "email"}],
+              "unique": [{"fields": ["email"], "ignore_case": True,
+                          "message": "That email is taken."}]}
+    manifest = {"id": "dup-seed", "name": "Dup Seed", "version": "0.1.0",
+                "schemas": [{"collection": "contacts", "path": "schemas/contacts.json"}],
+                "seed": [{"collection": "contacts", "path": "seed/contacts.tsv"}]}
+    write_package(
+        packages_root, "dup-seed", manifest,
+        files=(("schemas/contacts.json", json.dumps(schema)),
+               ("seed/contacts.tsv",
+                "id\temail\nc1\tann@example.com\nc2\tAnn@example.com\nc3\tbo@example.com\n")),
+    )
+    result = object_packages.install_package("dup-seed", root=packages_root, base_dir=data_dir)
+    entry = result["seed"][0]
+    assert entry["status"] == "written"
+    assert [v["ids"] for v in entry["unique_violations"]] == [["c1", "c2"]]
+    assert any("email on c1, c2" in w for w in result["warnings"]), result["warnings"]
+
+
+def test_a_clean_fresh_seed_reports_no_unique_violations(tmp_path):
+    packages_root = tmp_path / "packages"
+    data_dir = tmp_path / "data"
+    schema = {"name": "contacts", "fields": [{"name": "id"}, {"name": "email"}],
+              "unique": [{"fields": ["email"], "message": "That email is taken."}]}
+    manifest = {"id": "ok-seed", "name": "Ok Seed", "version": "0.1.0",
+                "schemas": [{"collection": "contacts", "path": "schemas/contacts.json"}],
+                "seed": [{"collection": "contacts", "path": "seed/contacts.tsv"}]}
+    write_package(
+        packages_root, "ok-seed", manifest,
+        files=(("schemas/contacts.json", json.dumps(schema)),
+               ("seed/contacts.tsv", "id\temail\nc1\tann@example.com\n")),
+    )
+    result = object_packages.install_package("ok-seed", root=packages_root, base_dir=data_dir)
+    assert "unique_violations" not in result["seed"][0]
+    assert not any("unique" in w for w in result.get("warnings", []))
+
+
 def test_install_package_validates_schema_before_writing_objects(tmp_path):
     packages_root = tmp_path / "packages"
     data_dir = tmp_path / "data"

@@ -632,13 +632,32 @@ def install_package(
             continue
         _write_file_atomic_bytes(destination, content)
         _attribute_seed_records(entry["collection"], package_id=package_id, base_dir=base)
-        installed_seed.append(
-            {
-                **planned,
-                "status": "written",
-                "destination": f"collections/{entry['collection']}/records.tsv",
-            }
-        )
+        written = {
+            **planned,
+            "status": "written",
+            "destination": f"collections/{entry['collection']}/records.tsv",
+        }
+        # A fresh collection takes the seed file byte for byte (the trusted
+        # package-author path; tests/test_package_schema_rules.py checks every
+        # shipped seed in CI). The file is not refused here, but two seed rows
+        # on one `unique` key are reported, so the install does not claim a
+        # clean collection that the next writer will trip over.
+        duplicates = _seed_unique_violations(entry["collection"], base_dir=base)
+        if duplicates is None:
+            seed_warnings.append(
+                f"Seed {entry['collection']}: its unique keys could not be checked "
+                f"after the seed was written."
+            )
+        elif duplicates:
+            written["unique_violations"] = duplicates
+            seed_warnings.append(
+                f"Seed {entry['collection']}: {len(duplicates)} unique key(s) held by "
+                f"more than one seed row: " + "; ".join(
+                    f"{', '.join(v['fields'])} on {', '.join(v['ids'])}"
+                    for v in duplicates[:10])
+                + (" ..." if len(duplicates) > 10 else "")
+            )
+        installed_seed.append(written)
 
     # Retire before merging: the rules this package used to ship and no
     # longer does leave the policy first, then this version's are appended.
@@ -2465,6 +2484,16 @@ def _seed_refusal(record_id: str, exc: Exception) -> dict[str, str]:
     else:
         code = type(exc).__name__
     return {"id": record_id, "code": code, "error": str(exc)[:300]}
+
+
+def _seed_unique_violations(collection: str, *, base_dir: Path) -> list[dict[str, Any]] | None:
+    """The `unique` keys more than one row of a just-written seed holds,
+    or None when the check could not run. Read-only: a report, never a
+    gate on an install whose files are already written."""
+    try:
+        return object_records.find_unique_violations(collection, base_dir=base_dir)
+    except Exception:  # noqa: BLE001 -- a report, never a gate
+        return None
 
 
 def _merge_seed_rows(
