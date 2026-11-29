@@ -113,6 +113,29 @@ def test_disposition_refuses_when_the_rma_cannot_be_read(tmp_path, monkeypatch):
     assert tr.refunds(data_dir) == [] and tr.moves(data_dir, "return") == []
 
 
+@pytest.mark.parametrize("unreadable", ["stock_moves", "shipment_lines", "payments"])
+def test_disposition_refuses_when_what_it_decides_from_cannot_be_read(
+        tmp_path, monkeypatch, unreadable):
+    """An unreadable stock ledger read as "stock is not installed", and the
+    return was closed with its moves silently missing -- the one outcome
+    the module docstring says it must refuse, because a dispositioned
+    parcel never comes back for a second pass. Unreadable lines or
+    payments read as "no such line" and "no payment", which refused with
+    words that were not true."""
+    data_dir, root, created, line_id = _received(tmp_path, monkeypatch)
+    real = _break_reads(monkeypatch, unreadable)
+    result = tr.disposition(root, shipment_id=created["shipment_id"], refund="full",
+                            lines=[{"shipment_line_id": line_id,
+                                    "disposition": "restock", "quantity": "3"}])
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+    assert result["status"] == 503, result
+    assert unreadable in result["error"]
+    assert tr.refunds(data_dir) == [] and tr.moves(data_dir, "return") == []
+    parcel = object_records.get_collection_record(
+        "shipments", created["shipment_id"], base_dir=data_dir)
+    assert parcel["status"] == "received" and parcel["action_claim"] == ""
+
+
 def test_a_requested_rma_that_was_never_granted_is_not_dispositioned(
         tmp_path, monkeypatch):
     data_dir, root, created, line_id = _received(tmp_path, monkeypatch)

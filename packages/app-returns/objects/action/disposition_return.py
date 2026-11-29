@@ -180,6 +180,13 @@ class Unreadable(Exception):
     """A record this decision depends on cannot be read."""
 
 
+def _unreadable(exc):
+    return {"status": 503,
+            "error": (f"Something this disposition decides from cannot be read "
+                      f"right now ({exc}), so nothing was moved, refunded or "
+                      f"closed. Try again in a moment.")}
+
+
 def _rma_for(base, shipment_id):
     """The RMA that points at this parcel, or None when there is none.
 
@@ -202,11 +209,15 @@ def _rma_for(base, shipment_id):
 
 
 def _lines_of(base, shipment_id):
+    """What came back in this parcel. Unreadable raises: read as empty,
+    every line the request named was refused as unknown."""
     try:
         rows = object_records.read_collection_records("shipment_lines",
                                                       base_dir=base)
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         return []
+    except Exception as exc:
+        raise Unreadable(f"shipment_lines: {str(exc)[:160]}") from exc
     return [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
 
 
@@ -244,8 +255,12 @@ def _payment_for(base, order):
     try:
         payments = object_records.read_collection_records("payments",
                                                           base_dir=base)
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         return None
+    except Exception as exc:
+        # Not "no payment": that refusal tells the operator the order was
+        # never paid, which an unreadable collection does not say.
+        raise Unreadable(f"payments: {str(exc)[:160]}") from exc
     candidates = [row for row in payments
                   if _text(row.get("invoice_id")) == invoice_id
                   and _text(row.get("status") or "received") != "bounced"]
@@ -434,7 +449,10 @@ def _disposition(base, request, shipment, shipment_id):
                           f"in transit is a guess about the contents of a box "
                           f"nobody has opened.")}
 
-    lines = {row["id"]: row for row in _lines_of(base, shipment_id)}
+    try:
+        lines = {row["id"]: row for row in _lines_of(base, shipment_id)}
+    except Unreadable as exc:
+        return _unreadable(exc)
     requested = request.get("lines")
     blockers = {"unknown_lines": [], "over_disposition": [],
                 "bad_quantities": [], "bad_disposition": [], "refund": ""}
@@ -497,12 +515,18 @@ def _disposition(base, request, shipment, shipment_id):
                               f"of {', '.join(REFUND_MODES)}.")
 
     # --- locations, checked BEFORE anything is written -------------------
+    # Not installed is a fact (nothing to move); unreadable is an unknown.
+    # Read as "not installed", a transient read error closed the return
+    # with its moves silently missing -- the outcome this action exists to
+    # refuse, because a dispositioned parcel never comes back.
     try:
         moves = object_records.read_collection_records("stock_moves",
                                                        base_dir=base)
         stock_installed = True
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         moves, stock_installed = [], False
+    except Exception as exc:
+        return _unreadable(Unreadable(f"stock_moves: {str(exc)[:160]}"))
 
     from_location = (_setting(base, "returns.customer_location")
                      or _setting(base, "shop.customer_location"))
@@ -556,7 +580,10 @@ def _disposition(base, request, shipment, shipment_id):
                 "partial, or refund: none if no money is going back (which is "
                 "a perfectly ordinary outcome and needs no excuse).")
         else:
-            payment = _payment_for(base, order)
+            try:
+                payment = _payment_for(base, order)
+            except Unreadable as exc:
+                return _unreadable(exc)
             if payment is None:
                 blockers["refund"] = (
                     "No payment on this order to refund against. Money can "
