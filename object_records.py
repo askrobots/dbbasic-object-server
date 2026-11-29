@@ -15,6 +15,7 @@ import math
 import os
 import re
 import threading
+import time
 from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -4307,6 +4308,19 @@ def _apply_computed_fields(
     return object_computed.apply_formulas(fields, out)
 
 
+# Which schemas roll up which collection, one index per schemas directory:
+# {schemas dir: (signature, {source collection: ((parent, (field, ...)), ...)})}.
+# See _rollup_parent_index for the signature and for when an index is kept.
+_ROLLUP_PARENTS_CACHE: dict[str, tuple[tuple, dict[str, tuple[tuple[str, tuple[Any, ...]], ...]]]] = {}
+_ROLLUP_PARENTS_CACHE_LOCK = threading.Lock()
+_ROLLUP_PARENTS_CACHE_MAX_DIRS = 32
+# A schema file (or the schemas directory) changed more recently than this
+# when the index was built is not cached: a second change inside the
+# filesystem's timestamp granularity would leave the same stat behind. The
+# margin object_identity's session cache uses.
+_ROLLUP_PARENTS_RACY_NS = 50_000_000
+
+
 def _rollup_parents_for_source(
     source_collection: str,
     *,
@@ -4315,7 +4329,170 @@ def _rollup_parents_for_source(
 ) -> list[tuple[str, list[dict[str, Any]]]]:
     """(parent_collection, rollup_fields) pairs whose rollups aggregate the
     given source collection. Declared schemas only (the schemas dir); a
-    collection cannot roll up itself (v1 loop guard)."""
+    collection cannot roll up itself (v1 loop guard).
+
+    Every write asks this, and answering it meant loading every schema (102
+    on a 57-package install, about 8 ms) to find the two or three that
+    declare a rollup. The answer for every source collection at once is
+    built on the first ask and kept while the schemas directory and every
+    schema file in it still have the stat they had (_rollup_parent_index).
+    When no index can be vouched for -- a schema file that does not load, a
+    symlink, a file changed a moment ago -- this falls back to the scan it
+    always did, which also raises whatever that scan always raised.
+    """
+    index = _rollup_parent_index(base_dir, roots)
+    if index is None:
+        return _scan_rollup_parents_for_source(source_collection, base_dir=base_dir, roots=roots)
+    return [
+        (parent, list(specs))
+        for parent, specs in index.get(source_collection, ())
+        if parent != source_collection
+    ]
+
+
+def _rollup_parent_index(
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] | None:
+    """The kept index for this schemas directory, rebuilt when the disk
+    moved; None when there is nothing safe to keep (the caller scans).
+
+    Nothing tells this process that a schema changed: the API, the package
+    installer, the daemon, another worker and an operator's editor all write
+    these files. So every call stats the directory and every schema file
+    again (about a hundred stats, a fraction of a millisecond) and rebuilds
+    on any difference:
+
+    - the directory's stat changes when a schema file is created, deleted
+      or renamed (and its ctime when its mtime is set back by a restore);
+    - a file's (mtime, ctime, size, inode, device) changes when it is
+      edited in place or replaced. ctime is there because mtime can be set;
+      inode because an atomic replace inside one timestamp tick keeps the
+      mtime and can keep the size.
+
+    Stats are taken BEFORE the files are read, so a write landing during
+    the build leaves a signature older than the index and the next call
+    rebuilds. An index is not kept at all when a stat cannot vouch for it:
+    anything changed within _ROLLUP_PARENTS_RACY_NS of the build, an entry
+    that is not a regular file (a symlink's target changes without touching
+    it), or any schema that fails to load (errors are never cached).
+    """
+    try:
+        directory = os.path.join(os.fspath(base_dir), "schemas")
+    except TypeError:
+        return None
+    cached = _ROLLUP_PARENTS_CACHE.get(directory)
+    if cached is not None and _schemas_signature_holds(cached[0]):
+        return cached[1]
+
+    signature = _schemas_signature(directory)
+    built_at = time.time_ns()
+    index: dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] | None = None
+    if signature is not None and _schemas_signature_settled(signature, built_at):
+        try:
+            index = _build_rollup_parent_index(base_dir, roots)
+        except Exception:  # noqa: BLE001 - the scan the caller falls back to raises it
+            index = None
+    with _ROLLUP_PARENTS_CACHE_LOCK:
+        if index is None:
+            _ROLLUP_PARENTS_CACHE.pop(directory, None)
+        else:
+            if (
+                directory not in _ROLLUP_PARENTS_CACHE
+                and len(_ROLLUP_PARENTS_CACHE) >= _ROLLUP_PARENTS_CACHE_MAX_DIRS
+            ):
+                _ROLLUP_PARENTS_CACHE.clear()
+            _ROLLUP_PARENTS_CACHE[directory] = (signature, index)
+    return index
+
+
+def _build_rollup_parent_index(
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> dict[str, tuple[tuple[str, tuple[Any, ...]], ...]]:
+    """One pass of the scan below for every source collection at once:
+    the same names in the same order, the same fields in schema order."""
+    schema_dir = Path(base_dir) / "schemas"
+    names = sorted(path.stem for path in schema_dir.glob("*.json"))
+    found: dict[str, list[tuple[str, tuple[Any, ...]]]] = {}
+    for name in names:
+        fields = _schema_fields(name, base_dir=base_dir, roots=roots)
+        by_source: dict[str, list[Any]] = {}
+        for field in object_computed.rollup_fields(fields):
+            source = field["rollup"]["collection"]
+            if isinstance(source, str):  # only a str can equal a collection name
+                by_source.setdefault(source, []).append(field)
+        for source, specs in by_source.items():
+            found.setdefault(source, []).append((name, tuple(specs)))
+    return {source: tuple(parents) for source, parents in found.items()}
+
+
+def _schemas_signature(directory: str) -> tuple | None:
+    """((directory, stat), (file, stat), ...) for the schemas directory and
+    every `*.json` entry in it, or None when an entry is not a regular file
+    or the directory cannot be read. A missing directory has a signature
+    too: (directory, None) and no files."""
+    try:
+        info = os.stat(directory)
+    except OSError:
+        return ((directory, None),)
+    entries: list[tuple] = [
+        (directory, (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev, info.st_mode))
+    ]
+    try:
+        names = sorted(name for name in os.listdir(directory) if name.endswith(".json"))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(directory, name)
+        found = _schema_file_stat(path)
+        if found is None:
+            return None
+        entries.append((path, found))
+    return tuple(entries)
+
+
+def _schema_file_stat(path: str) -> tuple[int, int, int, int, int] | None:
+    """(mtime_ns, ctime_ns, size, inode, device) of a regular file; None
+    for anything else, a symlink included (lstat does not follow)."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if (info.st_mode & 0o170000) != 0o100000:
+        return None
+    return (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, info.st_dev)
+
+
+def _schemas_signature_holds(signature: tuple) -> bool:
+    directory, recorded = signature[0]
+    try:
+        info = os.stat(directory)
+    except OSError:
+        return recorded is None and len(signature) == 1
+    if recorded != (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev, info.st_mode):
+        return False
+    for path, expected in signature[1:]:
+        if _schema_file_stat(path) != expected:
+            return False
+    return True
+
+
+def _schemas_signature_settled(signature: tuple, built_at_ns: int) -> bool:
+    for _path, recorded in signature:
+        if recorded is not None and built_at_ns - max(recorded[0], recorded[1]) < _ROLLUP_PARENTS_RACY_NS:
+            return False
+    return True
+
+
+def _scan_rollup_parents_for_source(
+    source_collection: str,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """The uncached answer: load every schema and keep the ones that roll
+    up `source_collection`. Unchanged from before the index existed."""
     parents: list[tuple[str, list[dict[str, Any]]]] = []
     schema_dir = Path(base_dir) / "schemas"
     try:
