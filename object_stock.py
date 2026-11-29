@@ -416,9 +416,13 @@ def average_cost_for_product(
 
     The locations are read strictly: one that cannot be read raises rather
     than reading as "nothing is virtual", which would turn every sale into
-    a transfer again. Not installed is still "nothing is virtual". Both
-    callers (hook_stock_moves, order_fulfillment) catch the raise and fall
-    back to the product's standard cost, as for no average at all.
+    a transfer again. Not installed is still "nothing is virtual". What a
+    caller does with the raise differs, and has to: hook_stock_moves is a
+    gate and REFUSES the sale (falling back there wrote the typed-in
+    standard cost down as that sale's cost for good, which is the fail-open
+    this read was made strict to prevent); order_fulfillment is a reaction
+    to a parcel that has already shipped, cannot refuse, and still falls
+    back to the product's standard cost.
     """
     try:
         locations = object_records.read_collection_records(

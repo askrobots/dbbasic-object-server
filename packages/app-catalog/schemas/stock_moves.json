@@ -1,12 +1,12 @@
 {
   "name": "stock_moves",
   "title": "Stock Moves",
-  "version": 3,
+  "version": 4,
   "storage": "append",
   "hooks": {
     "before_write": "hook_stock_moves"
   },
-  "description": "Immutable ledger of inventory movement: product_id moves quantity from from_location_id to to_location_id. Never updated once written -- stock LEVELS are derived by folding this log (see object_stock.py), never stored on this collection or anywhere else. Reconciled against a private predecessor-system catalog audit, not part of this repo (its StockMove model: 'immutable, levels DERIVED not stored'). This is the textbook append-mode collection per docs/append-only-storage-design.md: write-heavy, never updated, an inspectable audit trail by design -- see docs/storage-modes.md's 'Append (opt-in per collection)' section for what that changes about how this collection is physically written and read. TAX POSTURE: some jurisdictions assess business personal property tax on inventory VALUE as of a specific date, per location -- this log supports that by construction (fold moves up to any date, per location, at stamped unit_cost_cents); nothing may ever collapse the location dimension or overwrite stamped costs.",
+  "description": "Immutable ledger of inventory movement: product_id moves quantity from from_location_id to to_location_id. Never updated once written -- stock LEVELS are derived by folding this log (see object_stock.py), never stored on this collection or anywhere else. Reconciled against a private predecessor-system catalog audit, not part of this repo (its StockMove model: 'immutable, levels DERIVED not stored'). This is the textbook append-mode collection per docs/append-only-storage-design.md: write-heavy, never updated, an inspectable audit trail by design -- see docs/storage-modes.md's 'Append (opt-in per collection)' section for what that changes about how this collection is physically written and read. TAX POSTURE: some jurisdictions assess business personal property tax on inventory VALUE as of a specific date, per location -- this log supports that by construction (fold moves up to any date, per location, at stamped unit_cost_cents); nothing may ever collapse the location dimension or overwrite stamped costs. v4: 'never updated once written' was true of the storage mode and not of the API -- the permission rule let the owner PUT and DELETE, and the hook gated create only. hook_stock_moves now refuses any edit and any delete for anybody who is not an admin; the correction is a new compensating move.",
   "fields": [
     {
       "name": "id"

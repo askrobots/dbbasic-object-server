@@ -1,6 +1,6 @@
 """Pre-write hook for stock_moves: loss-shape gates + cost stamping.
 
-Two jobs (plan/inventory-adjustments-spec.md):
+Three jobs (the first two from plan/inventory-adjustments-spec.md):
 
 - GATES the schema can't express: quantity must be positive (direction
   comes from from/to locations, corrections are new compensating moves --
@@ -17,27 +17,81 @@ Two jobs (plan/inventory-adjustments-spec.md):
   a sale with no priced acquisitions behind it, falls back to
   products.cost_cents.
 
-Create-only: stock_moves is an append collection, so updates never carry
-business meaning here.
+- THE LEDGER IS APPEND-ONLY. Stock levels ARE the moves (AGENTS.md): there
+  is no other number, so editing or deleting a move rewrites what is on the
+  shelf with nothing to show for it. This docstring used to say "updates
+  never carry business meaning here" and the hook returned None for them,
+  while the permission rule let the owner PUT and DELETE: a purchase of 10
+  was edited to -1000, a waste move was given a destination and became a
+  receipt, and a deleted purchase took on-hand from 10 to 0. Now somebody
+  who is not an admin can change nothing about a move and cannot delete
+  one -- the correction is a new compensating move, which is what the
+  quantity gate's own refusal has always said. An admin can do both (a
+  mistyped ledger has to be repairable by somebody), but an admin's edit
+  still passes the shape gates above. The cost stamp is create-only: an
+  edit never re-prices a move.
+
+Trusted server-side writers (receipt posting, order fulfilment, counts,
+returns, drop-ship) go through object_records and do not reach this hook.
+
+A read this hook needs and cannot make is a refusal (503), never a
+fallback: stamping a sale at the typed-in standard cost because the
+average could not be read is a wrong number written down for good.
 """
 
 import os
 from decimal import Decimal, InvalidOperation
 
+import object_collections
 import object_records
 import object_stock
 
 LOSS_REASONS = {"waste", "breakage", "theft", "expiry", "damage", "disaster"}
+
+_MISSING = (object_records.RecordNotFoundError,
+            object_collections.CollectionNotFoundError,
+            object_records.InvalidRecordIdError)
 
 
 def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
+def _stored(value):
+    return "" if value is None else str(value)
+
+
+def _is_admin(request):
+    roles = (request.get("subject") or {}).get("roles") or []
+    return "admin" in roles
+
+
 def BEFORE_WRITE(request):
-    if request.get("action") != "create":
+    action = request.get("action")
+    if action == "delete":
+        if not _is_admin(request):
+            return {"error": "A stock move is not deleted: stock levels are the "
+                             "moves. Correct it with a new compensating move.",
+                    "status": 409}
+        return None
+    if action not in ("create", "update"):
         return None
     record = request.get("record") or {}
+
+    if action == "update":
+        existing = request.get("existing") or {}
+        changes = request.get("changes") or {}
+        # A change is a submitted field whose value would differ: a form
+        # posts everything it shows.
+        changed = sorted(name for name in changes
+                         if name != "id" and _stored(record.get(name)) != _stored(existing.get(name)))
+        if not changed:
+            return None
+        if not _is_admin(request):
+            return {"error": f"A stock move is not edited ({', '.join(changed)}): "
+                             "stock levels are the moves. Correct it with a new "
+                             "compensating move.",
+                    "status": 409}
 
     try:
         quantity = Decimal(str(record.get("quantity") or "0"))
@@ -62,6 +116,9 @@ def BEFORE_WRITE(request):
                              "to_location_id, or use reason=transfer.",
                     "status": 400}
 
+    if action != "create":
+        return None  # the cost is stamped at the moment of movement, once
+
     if not str(record.get("unit_cost_cents") or "").strip():
         product_id = record.get("product_id") or ""
 
@@ -82,7 +139,13 @@ def BEFORE_WRITE(request):
                 average = object_stock.average_cost_for_product(
                     product_id, base_dir=_base_dir())
             except Exception:
-                average = None
+                # Falling through to products.cost_cents here stamped a
+                # sale of stock bought at 800 with the typed-in 500, for
+                # good: the stamp is a point-in-time fact.
+                return {"error": "The stock ledger could not be read, so this "
+                                 "sale cannot be costed at what the goods on "
+                                 "hand actually cost. Nothing was recorded.",
+                        "status": 503}
             if average:
                 stamped = dict(record)
                 stamped["unit_cost_cents"] = str(average)
@@ -91,8 +154,13 @@ def BEFORE_WRITE(request):
         try:
             product = object_records.get_collection_record(
                 "products", product_id, base_dir=_base_dir())
-        except Exception:
+        except _MISSING:
             return None  # relation validation owns a missing product
+        except Exception:
+            return {"error": "The product could not be read, so this move "
+                             "cannot be stamped with its cost. Nothing was "
+                             "recorded.",
+                    "status": 503}
         cost = str(product.get("cost_cents") or "").strip()
         if cost:
             stamped = dict(record)

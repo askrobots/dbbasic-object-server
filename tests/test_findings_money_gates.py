@@ -638,9 +638,6 @@ def on_hand(site):
     return object_stock.total_quantity("mug", base_dir=site.data)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_stock_moves gates create only and the owner may update: a purchase "
-    "of 10 can be edited to quantity -1000, see config-inventory/hooks-actions.md"))
 def test_a_stock_move_cannot_be_edited_to_a_negative_quantity(tmp_path, monkeypatch):
     """Creating a move of -5 is refused (400, "must be positive") -- the
     control. ann creates a purchase of 10 and PUTs quantity=-1000.
@@ -659,10 +656,6 @@ def test_a_stock_move_cannot_be_edited_to_a_negative_quantity(tmp_path, monkeypa
     assert stored > 0, f"PUT answered {status}: move m1 now reads {stored}, on hand {on_hand(site)}"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_stock_moves' loss-shape gate is create only: a waste move can be "
-    "edited to have a destination and no source, turning a write-off into a receipt, "
-    "see config-inventory/hooks-actions.md"))
 def test_a_loss_move_cannot_be_edited_into_a_shelf(tmp_path, monkeypatch):
     """A waste move with a destination is refused on create (400, "cannot
     have a destination") -- the control. ann wastes 1 mug from the shelf,
@@ -687,10 +680,6 @@ def test_a_loss_move_cannot_be_edited_into_a_shelf(tmp_path, monkeypatch):
         f"{stored['from_location_id']!r} to {stored['to_location_id']!r}, on hand {on_hand(site)}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete stock_moves: "
-    "deleting a purchase move takes on-hand from 10 to 0 with no compensating move, "
-    "see config-inventory/hooks-actions.md"))
 def test_a_stock_move_cannot_be_deleted(tmp_path, monkeypatch):
     """Stock levels ARE the moves (AGENTS.md), and corrections are new
     compensating moves (the hook's own refusal text). ann DELETEs a purchase
@@ -1366,10 +1355,6 @@ def test_the_settings_key_gate_refuses_when_its_read_fails(tmp_path, monkeypatch
         f"{[(row['id'], row['value']) for row in rows]} all claim {SETTING['key']}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_stock_moves swallows an exception from the weighted-average read and "
-    "silently stamps products.cost_cents instead: a sale of stock bought at 800 is "
-    "costed at the typed-in 500, see config-inventory/hooks-actions.md"))
 def test_a_sale_is_not_stamped_at_standard_cost_when_the_average_cannot_be_read(tmp_path, monkeypatch):
     """Standard cost 500; ten units actually bought at 800. A sale with the
     ledger readable is stamped 800 -- the control. Then object_stock's read

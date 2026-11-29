@@ -310,10 +310,18 @@ def test_the_next_sale_is_stamped_with_what_is_actually_on_the_shelf(
     assert stamped["unit_cost_cents"] == "350"
 
 
-def test_unreadable_locations_fall_back_to_the_standard_cost(tmp_path, monkeypatch):
+def test_unreadable_locations_refuse_the_sale_rather_than_stamp_the_standard_cost(
+        tmp_path, monkeypatch):
     """Reading the locations as "nothing is virtual" would quietly bring
-    the old answer back; the average refuses instead and the stamp falls
-    back to products.cost_cents, as for no average at all."""
+    the old answer back; the average refuses instead. And so does the
+    hook: this test first pinned a fall back to products.cost_cents "as
+    for no average at all", but could-not-read is not no-average. The
+    stamp is a point-in-time fact, so falling back wrote a planning figure
+    somebody typed (250) down as the cost of goods bought at 400, for
+    good -- the fail-open bug-reports/...gates-fail-open-on-read-errors
+    names. A sale that cannot be costed is refused and nothing is stamped;
+    a product with no priced acquisitions is a different, known answer and
+    still falls back (the tests above)."""
     data_dir = _typed_shop(tmp_path, monkeypatch)
     _move(data_dir, "b1", 10, cost=400, when="2026-01-01")
     real = object_records.read_collection_records
@@ -330,4 +338,6 @@ def test_unreadable_locations_fall_back_to_the_standard_cost(tmp_path, monkeypat
         pass
     else:
         raise AssertionError("an unreadable locations read must raise")
-    assert hook(sale_record())["record"]["unit_cost_cents"] == "250"
+    answer = hook(sale_record())
+    assert answer.get("status") == 503 and "record" not in answer, answer
+    assert "could not be read" in answer["error"]
