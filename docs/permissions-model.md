@@ -340,6 +340,14 @@ DBBASIC_ENABLE_PERMISSION_AUDIT=true
 That is useful before turning enforcement on for a live app. Enforcement also
 writes audit entries.
 
+The audit log is bounded like object logs. When `data/permissions/audit.jsonl`
+reaches `DBBASIC_PERMISSION_AUDIT_MAX_BYTES` (default `10485760`; `0` or less
+never rotates) it is cut into `audit-<sequence>-<timestamp>.jsonl` beside it.
+Each segment is gzip-compressed at the following cut, and only the newest
+`DBBASIC_PERMISSION_AUDIT_KEEP_ROTATED` segments are kept (default `32`; `0` or
+less keeps all). The audit endpoint reads back through the segments when the
+active file holds fewer matching entries than `limit`.
+
 Operators and Scroll can read recent audit entries through the admin-gated audit
 endpoint:
 
