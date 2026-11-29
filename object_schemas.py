@@ -11,6 +11,8 @@ import json
 import os
 import re
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -32,8 +34,42 @@ STORAGE_CLASSIC = "classic"
 STORAGE_APPEND = "append"
 VALID_STORAGE_MODES = frozenset({STORAGE_CLASSIC, STORAGE_APPEND})
 
-# Module-level cache for parsed+normalized manual schemas, keyed by the
-# resolved schema file path. Value is ((mtime_ns, size), normalized_schema).
+# Module-level cache for parsed+normalized manual schemas.
+#
+#   key    (base_dir exactly as the caller spelled it, schema name)
+#   value  (schema file path, stat signature, normalized schema)
+#
+# A HIT IS ONE DICT LOOKUP AND ONE lstat(). It used to be four
+# Path.resolve() calls and three stats (71 us), because the path-safety
+# check ran before the cache was consulted, on a name the cache had already
+# validated; get_schema is called 50 times per list and 120-340 times per
+# write, so that check was a third to a half of those requests. The check is
+# not skipped, it is made unnecessary: an entry is only stored for a schema
+# file that passed it AND is a regular file, and the signature is taken with
+# lstat, so a schema file later replaced by a symlink (the one way the path
+# could start pointing outside the schemas directory) no longer matches and
+# goes back through _schema_path.
+#
+# INVALIDATION IS BY WHAT IS ON DISK. The server may be several workers,
+# and the daemon, the package installer, the schema API in another worker
+# and an operator's editor all write these files; nothing tells this
+# process. Every call stats the file and compares
+# (mtime_ns, ctime_ns, size, inode, device):
+#   - an in-place edit moves mtime (and ctime, which unlike mtime cannot be
+#     set back by a restore or `touch -r`);
+#   - an atomic replace (replace_schema, the installer) is a new inode even
+#     when it lands in the same timestamp tick with the same size, which
+#     the (mtime_ns, size) signature this replaces could not tell apart;
+#   - device and inode also cover a relative base_dir after a chdir.
+# The stat is taken BEFORE the file is read, so a write landing mid-read
+# leaves a signature older than the content and the next call re-reads. A
+# file changed within _SCHEMA_CACHE_RACY_NS of being read is not cached at
+# all: a second in-place write inside the filesystem's timestamp
+# granularity would leave the same stat behind (the margin and reasoning of
+# object_identity's session cache). Missing files, symlinks and files that
+# fail to parse are never cached: a schema created or fixed later is picked
+# up on the very next call, and an error is raised every time.
+#
 # Every caller of get_schema/_load_manual_schema was audited (object_records,
 # object_field_permissions, object_packages, object_server, object_mcp
 # argument-building, and the test suite) and none of them mutate the
@@ -41,9 +77,10 @@ VALID_STORAGE_MODES = frozenset({STORAGE_CLASSIC, STORAGE_APPEND})
 # for field lookups, dict/set comprehensions that copy). So cache hits
 # return the cached dict directly rather than paying for a defensive copy;
 # if a future caller starts mutating it, that would need revisiting.
-# Missing files are never cached (see _load_manual_schema): a schema being
-# created later must be picked up on the very next call.
-_SCHEMA_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_SCHEMA_CACHE: dict[tuple[str, str], tuple[str, tuple[int, int, int, int, int], dict[str, Any]]] = {}
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE_MAX_ENTRIES = 4096
+_SCHEMA_CACHE_RACY_NS = 50_000_000
 
 
 class InvalidSchemaNameError(ValueError):
@@ -88,7 +125,7 @@ def list_append_storage_collections(
     collection with no schema file -- always defaults to classic; see
     _collection_storage_mode in object_records.py), so this only needs to
     glob the schemas directory and load each manual schema through
-    _load_manual_schema's existing mtime/size-keyed _SCHEMA_CACHE, rather
+    _load_manual_schema's stat-keyed _SCHEMA_CACHE, rather
     than walking every collection's records directory. Repeated calls
     (e.g. object_records.list_append_collection_stats on every /admin/
     storage poll, or the daemon's compaction pass on every tick) are cheap
@@ -110,6 +147,10 @@ def get_schema(
     roots: Iterable[Path] | None = None,
 ) -> dict[str, Any]:
     """Return one manual schema, or an empty derived schema for a collection."""
+    cached = _cached_manual_schema(schema, base_dir)
+    if cached is not None:
+        return cached
+
     if not validate_schema_name(schema):
         raise InvalidSchemaNameError(f"Invalid schema name: {schema}")
 
@@ -165,11 +206,10 @@ def replace_schema(
             except FileNotFoundError:
                 pass
 
-    # Explicit invalidate rather than relying solely on the next read's stat
-    # mismatch: mtime_ns has nanosecond resolution on APFS/ext4, but some
-    # filesystems (and clocks) are coarser, so a write that lands in the
-    # same tick as the cached signature could otherwise look unchanged.
-    _SCHEMA_CACHE.pop(str(path.resolve(strict=False)), None)
+    # Hygiene only: the replace above is a new inode, which no cached
+    # signature matches, in this process or any other.
+    for spelling in {_base_dir_key(base_dir), _base_dir_key(base)}:
+        _SCHEMA_CACHE.pop((spelling, schema), None)
 
     return normalized
 
@@ -281,24 +321,54 @@ def _iter_manual_schema_names(base_dir: Path) -> list[str]:
     return names
 
 
+def _base_dir_key(base_dir: Path | str) -> str | None:
+    try:
+        return os.fspath(base_dir)
+    except TypeError:
+        return None
+
+
+def _schema_file_signature(path: str) -> tuple[int, int, int, int, int] | None:
+    """(mtime_ns, ctime_ns, size, inode, device) of a regular file, without
+    following a symlink; None for a symlink, a directory or nothing."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if (info.st_mode & 0o170000) != 0o100000:
+        return None
+    return (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, info.st_dev)
+
+
+def _cached_manual_schema(schema: str, base_dir: Path | str) -> dict[str, Any] | None:
+    """The cached schema when its file still has the stat it was read
+    under, else None (which says nothing about whether the schema exists)."""
+    try:
+        entry = _SCHEMA_CACHE.get((_base_dir_key(base_dir), schema))
+    except TypeError:  # an unhashable "name": let validation refuse it
+        return None
+    if entry is None or _schema_file_signature(entry[0]) != entry[1]:
+        return None
+    return entry[2]
+
+
 def _load_manual_schema(schema: str, *, base_dir: Path) -> dict[str, Any] | None:
+    cached = _cached_manual_schema(schema, base_dir)
+    if cached is not None:
+        return cached
+
     path = _schema_path(schema, base_dir)
+    cache_key = (_base_dir_key(base_dir), schema)
+    # A miss drops whatever was kept, before anything below can raise: an
+    # entry only ever comes back from a successful, settled read.
+    _SCHEMA_CACHE.pop(cache_key, None)
+    # Signature first, read second (see the note on _SCHEMA_CACHE).
+    signature = _schema_file_signature(str(path))
+    read_at = time.time_ns()
     if not path.exists():
         return None
     if not path.is_file():
         raise ValueError(f"Schema path is not a file: {schema}")
-
-    cache_key = str(path.resolve(strict=False))
-    try:
-        stat_result = path.stat()
-    except OSError:
-        stat_result = None
-
-    if stat_result is not None:
-        signature = (stat_result.st_mtime_ns, stat_result.st_size)
-        cached = _SCHEMA_CACHE.get(cache_key)
-        if cached is not None and cached[0] == signature:
-            return cached[1]
 
     try:
         payload = json.loads(path.read_text())
@@ -306,8 +376,11 @@ def _load_manual_schema(schema: str, *, base_dir: Path) -> dict[str, Any] | None
         raise ValueError(f"Schema file contains invalid JSON: {schema}") from exc
 
     normalized = _normalize_schema(schema, payload, source="manual")
-    if stat_result is not None:
-        _SCHEMA_CACHE[cache_key] = (signature, normalized)
+    if signature is not None and read_at - max(signature[0], signature[1]) >= _SCHEMA_CACHE_RACY_NS:
+        with _SCHEMA_CACHE_LOCK:
+            if len(_SCHEMA_CACHE) >= _SCHEMA_CACHE_MAX_ENTRIES:
+                _SCHEMA_CACHE.clear()
+            _SCHEMA_CACHE[cache_key] = (str(path), signature, normalized)
     return normalized
 
 
