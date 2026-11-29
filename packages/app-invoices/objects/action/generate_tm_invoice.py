@@ -57,6 +57,7 @@ object only adds up numbers other people already agreed to.
 import os
 from datetime import date, timedelta
 
+import object_collections
 import object_ids
 import object_rates
 import object_records
@@ -104,8 +105,10 @@ def _billable_entries(base, project_id, through):
     """
     try:
         rows = object_records.read_collection_records("time_logs", base_dir=base)
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         return None
+    except Exception as exc:
+        raise Unreadable(f"time_logs: {str(exc)[:160]}") from exc
     out = []
     for row in rows:
         if _text(row.get("status")) != "approved":
@@ -123,6 +126,10 @@ def _billable_entries(base, project_id, through):
     return out
 
 
+class Unreadable(Exception):
+    """What is billable could not be read: an unknown, not "nothing"."""
+
+
 def _billable_expenses(base, project_id, through):
     """Approved, unbilled, billable costs for this project up to a date.
 
@@ -132,8 +139,12 @@ def _billable_expenses(base, project_id, through):
     """
     try:
         rows = object_records.read_collection_records("expenses", base_dir=base)
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         return []
+    except Exception as exc:
+        # Read as "no expenses", the invoice went out with the hours alone
+        # and the costs silently waited for a later one.
+        raise Unreadable(f"expenses: {str(exc)[:160]}") from exc
     out = []
     for row in rows:
         if _text(row.get("status")) != "approved":
@@ -219,10 +230,17 @@ def POST(request):
         return {"status": 400,
                 "error": f"grouping must be one of {', '.join(GROUPINGS)}"}
 
-    entries = _billable_entries(base, project_id, through)
-    if entries is None:
-        return {"ok": True, "skipped": "time tracking not installed (time_logs absent)"}
-    expenses = _billable_expenses(base, project_id, through)
+    try:
+        entries = _billable_entries(base, project_id, through)
+        if entries is None:
+            return {"ok": True, "skipped": "time tracking not installed (time_logs absent)"}
+        expenses = _billable_expenses(base, project_id, through)
+    except Unreadable as exc:
+        return {"status": 503,
+                "error": (f"What is billable could not be read ({exc}), so no "
+                          f"invoice was raised: one raised now could leave out "
+                          f"work or costs the client owes. Try again once it "
+                          f"is readable.")}
     if not entries and not expenses:
         return {"ok": True, "invoiced": 0,
                 "note": "no approved, unbilled time or expenses in range"}

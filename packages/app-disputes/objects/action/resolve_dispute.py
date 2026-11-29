@@ -240,28 +240,32 @@ def _marker(dispute_id):
 def _already_refunded(base, dispute_id):
     """Belt and braces behind the status check: a refund carrying this
     dispute's marker means the money already went back, whatever the
-    dispute row says."""
-    for row in _rows("refunds", base) or []:
+    dispute row says.
+
+    This and its two siblings read strictly (_history): an unreadable
+    history used to read as "not yet", so a retry after a crash between
+    the compensation and the close sent a second replacement."""
+    for row in _history(base, "refunds"):
         if _marker(dispute_id) in _text(row.get("reason")):
             return row
     return None
 
 
 def _already_replaced(base, dispute_id):
-    for row in _rows("orders", base) or []:
+    for row in _history(base, "orders"):
         if _marker(dispute_id) in _text(row.get("notes")):
             return row
     return None
 
 
 def _already_credited(base, dispute_id):
-    for row in _rows("wallet_entries", base) or []:
+    for row in _history(base, "wallet_entries"):
         if _marker(dispute_id) in _text(row.get("generated_from")):
             return row
     return None
 
 
-def _copy_lines(base, from_order_id, to_order_id, owner):
+def _copy_lines(base, lines, from_order_id, to_order_id, owner):
     """The goods, again, at no charge.
 
     Zero price is the decision worth naming: the customer already paid on
@@ -271,7 +275,7 @@ def _copy_lines(base, from_order_id, to_order_id, owner):
     giving away.
     """
     created = []
-    for line in _rows("order_lines", base) or []:
+    for line in lines:
         if _text(line.get("order_id")) != from_order_id:
             continue
         line_id = object_ids.new_uuid4()
@@ -365,6 +369,12 @@ def POST(request):
     try:
         result = _compose_and_close(base, request, access, dispute, kind, note,
                                     claim)
+    except Unreadable as exc:
+        _release_the_claim(base, dispute_id, claim)
+        return {"status": 503,
+                "error": (f"What this dispute has already been given cannot be "
+                          f"read right now ({exc}), so nothing was issued and "
+                          f"the dispute is still open. Try again in a moment.")}
     except Exception:
         _release_the_claim(base, dispute_id, claim)
         raise
@@ -597,6 +607,9 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   "This dispute names no order_id, so there "
                                   "are no lines to send again and no customer "
                                   "to send them to.")}
+            # Read before the replacement order exists: an unreadable
+            # order_lines used to make a replacement with no lines at all.
+            lines = _history(base, "order_lines")
             replacement_id = object_ids.new_uuid4()
             number = (_text(request.get("number"))
                       or f"{_text(order.get('number'))}-R")
@@ -624,7 +637,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                     "owner_id": owner,
                 },
                 base_dir=base, actor=ACTOR)
-            _copy_lines(base, order["id"], replacement_id, owner)
+            _copy_lines(base, lines, order["id"], replacement_id, owner)
             resolution_ref = f"orders/{replacement_id}"
 
     elif kind == "credit":

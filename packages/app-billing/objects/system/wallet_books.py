@@ -35,6 +35,7 @@ import os
 
 import object_billing
 import object_finance
+import object_collections
 import object_records
 
 HANDLES = [
@@ -61,12 +62,33 @@ def _setting(base, key, default=""):
 
 
 def _books_ready(base):
+    """True when the books can be read, False when they are not installed
+    (a fact: nothing to post into), BooksUnreadable for anything else.
+
+    It used to answer False for both, so an unreadable fin_journals read as
+    "books not installed" and the movement was never booked -- and this
+    handler fires once, on create, so nothing ever booked it later."""
     try:
         object_records.read_collection_records("fin_journals", base_dir=base)
         object_records.read_collection_records("fin_journal_lines", base_dir=base)
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         return False
+    except Exception as exc:
+        raise BooksUnreadable(str(exc)[:160]) from exc
     return True
+
+
+class BooksUnreadable(Exception):
+    """The books are installed but could not be read."""
+
+
+def _books_unreadable(exc, record_id):
+    return {"ok": False, "skipped": "books unreadable; nothing was booked",
+            "books_unreadable": str(exc), "record_id": record_id,
+            "error": (f"The books could not be read ({exc}), so nothing was "
+                        f"booked for {record_id}. This handler books once, when "
+                        f"the record is created: post the journal by hand once "
+                        f"the books are readable.")}
 
 
 def _accounts(base):
@@ -92,7 +114,11 @@ def EVENT(request):
         return {"ok": True, "skipped": "only new entries compose"}
 
     base = _base_dir()
-    if not _books_ready(base):
+    try:
+        ready = _books_ready(base)
+    except BooksUnreadable as exc:
+        return _books_unreadable(exc, f"wallet_entries/{record_id}")
+    if not ready:
         return {"ok": True, "skipped": "books not installed (fin_journals absent)"}
 
     try:

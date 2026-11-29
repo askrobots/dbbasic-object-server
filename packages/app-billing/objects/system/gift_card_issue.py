@@ -65,6 +65,7 @@ entry with the same marker, so the card is credited once.
 import os
 import secrets
 
+import object_collections
 import object_ids
 import object_records
 
@@ -144,7 +145,16 @@ def _invoice_is_settled(base, invoice_id):
         if (_text(row.get("invoice_id")) == invoice_id
                 and _text(row.get("status")) == "received"):
             paid += _int(row.get("amount_cents"))
-    for row in _rows("refunds", base) or []:
+    # Unreadable payments already fail safe (nothing paid, nothing issued).
+    # Unreadable refunds read as "none" and opened a card for money that
+    # had gone back; not installed is still none.
+    try:
+        refunds = object_records.read_collection_records("refunds", base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        refunds = []
+    except Exception as exc:
+        return False, f"refunds unreadable ({str(exc)[:120]})"
+    for row in refunds:
         if _text(row.get("invoice_id")) == invoice_id:
             paid -= _int(row.get("amount_cents"))
     if paid >= total:

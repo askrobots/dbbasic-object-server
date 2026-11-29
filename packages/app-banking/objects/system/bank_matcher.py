@@ -89,16 +89,13 @@ def _candidates(base, owner_id):
     return out
 
 
-def _already_matched(base):
-    """Refs already claimed by another line -- one book record, one line."""
-    claimed = set()
-    try:
-        for row in object_records.read_collection_records("bank_lines", base_dir=base):
-            if row.get("matched_to"):
-                claimed.add(row["matched_to"])
-    except Exception:
-        pass
-    return claimed
+def _already_matched(lines):
+    """Refs already claimed by another line -- one book record, one line.
+
+    From the bank lines POST already read, every owner's: this used to
+    read them a second time and fold a failure to "nothing is claimed",
+    so a payment another line already held could be auto-matched again."""
+    return {row["matched_to"] for row in lines if row.get("matched_to")}
 
 
 def POST(request):
@@ -123,7 +120,7 @@ def POST(request):
         return {"ok": True, "scanned": 0, "suggested": 0, "auto_matched": 0, "results": []}
 
     pool = _candidates(base, owner_id)
-    claimed = _already_matched(base)
+    claimed = _already_matched(lines)
     available = [c for c in pool if c["ref"] not in claimed]
 
     suggested = auto_matched = 0
