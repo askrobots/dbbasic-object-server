@@ -23,12 +23,38 @@ Three things follow from that, and they are the whole object:
    and makes the leak visible as a number that accumulates. Pretending the
    drawer always balances is how years go by.
 
+The count row is written FIRST, the variance journal second, and the link
+between them last. Until 2026-11-28 the journal came first: when the count
+write then failed, a posted cash-over/short journal stood in the books with
+no count to explain it, and a retry saw variance 0 and never linked it
+(bug-reports/2026-11-28-06-14-50-CST-record-count-orphan-journal). Now:
+
+- count write fails -> nothing was written; the error says so.
+- journal fails -> the count (a real observation) stays, journal_id blank,
+  and the error says the variance was NOT booked. The books still say what
+  they said, so the next count sees the same variance and books it once.
+- link write fails -> the journal is posted and its generated_from
+  (value_account_counts/{count_id}) names the count, so nothing is orphaned;
+  the answer carries a warning.
+
+Two counts against the same books book one variance. A double click, or
+two people counting one drawer at once, used to read the same book balance
+and BOTH post the shortage, so a 2.50 short till lost 5.00 in the books.
+A count that books a variance now stamps `book_basis` -- a fingerprint of
+the posted lines its book balance was folded from -- and
+value_account_counts declares it unique per account, inside the write
+lock. The second count against the same books is refused (409) before it
+books anything; once the first journal posts, the books have moved and a
+recount gets a new basis. A count whose journal then fails clears its
+basis, so the recount that books it is not refused.
+
 Structurally this is the same verb as action_apply_count in app-catalog:
 count the thing, compare to the derived book figure, write ONE compensating
 record for the difference. Inventory shrinkage and cash shortage are the
 same event in different denominations, and they book the same way.
 """
 
+import hashlib
 import os
 from datetime import date
 
@@ -62,19 +88,41 @@ def _book_balance_minor(base, fin_account_id, as_of):
     Same fold and same posted-only rule the trial balance and the bank
     reconciliation use -- an asset account, so debits increase it.
     """
+    return _book_state(base, fin_account_id, as_of)[0]
+
+
+def _book_state(base, fin_account_id, as_of):
+    """(balance, basis): the balance, and a fingerprint of exactly which
+    posted lines it was folded from -- the claim key that stops two counts
+    against the same books from both booking the variance."""
     if not fin_account_id:
-        return None
+        return None, ""
     posted = {j.get("id") for j in
               object_records.read_collection_records("fin_journals", base_dir=base)
               if j.get("status") == "posted"
               and (not as_of or (j.get("date") or "") <= as_of)}
     debits = credits = 0
+    folded = []
     for line in object_records.read_collection_records("fin_journal_lines", base_dir=base):
         if line.get("journal_id") not in posted or line.get("account_id") != fin_account_id:
             continue
         debits += int(line.get("debit_cents") or 0)
         credits += int(line.get("credit_cents") or 0)
-    return debits - credits
+        folded.append(str(line.get("id") or ""))
+    basis = hashlib.sha256(
+        f"{fin_account_id}|{as_of}|{','.join(sorted(folded))}".encode()).hexdigest()
+    return debits - credits, basis
+
+
+def _release_basis(base, count_id):
+    """A count whose variance was NOT booked gives up its claim on the
+    books, so the recount that books it is not refused as a duplicate."""
+    try:
+        object_records.update_collection_record(
+            "value_account_counts", count_id, {"book_basis": ""},
+            base_dir=base, actor=ACTOR, preserve_read_only=True)
+    except Exception:
+        pass
 
 
 def POST(request):
@@ -124,12 +172,10 @@ def POST(request):
 
     counted_on = str(request.get("counted_on") or "").strip() or date.today().isoformat()
     fin_account_id = account.get("fin_account_id") or ""
-    book_balance = _book_balance_minor(base, fin_account_id, counted_on)
+    book_balance, book_basis = _book_state(base, fin_account_id, counted_on)
     variance = None if book_balance is None else counted - book_balance
 
-    count_id = object_ids.new_uuid4()
-    journal = None
-    journal_id = ""
+    over_short = ""
     if variance:
         over_short = _setting(base, "reconcile.journal.cash_over_short_account")
         if not over_short:
@@ -138,26 +184,8 @@ def POST(request):
                               "reconcile.journal.cash_over_short_account first. "
                               "Cash over/short is a real expense and must not be "
                               "silently dropped.")}
-        amount = abs(variance)
-        shortage = variance < 0
-        journal = object_finance.compose_posted_journal(
-            base,
-            generated_from=f"value_account_counts/{count_id}",
-            date=counted_on,
-            description=(f"Cash {'shortage' if shortage else 'overage'} on "
-                         f"{account.get('name') or account_id} ({counted_on})"),
-            lines=[
-                {"account_id": over_short if shortage else fin_account_id,
-                 "debit_cents": amount, "credit_cents": 0},
-                {"account_id": fin_account_id if shortage else over_short,
-                 "debit_cents": 0, "credit_cents": amount},
-            ],
-            owner_id=account.get("owner_id") or user_id,
-            entity_id=account.get("entity_id", ""),
-            actor=ACTOR,
-        )
-        journal_id = journal.get("journal_id", "") if journal.get("ok") else ""
 
+    count_id = object_ids.new_uuid4()
     record = {
         "id": count_id,
         "value_account_id": account_id,
@@ -167,14 +195,76 @@ def POST(request):
         "variance_minor": "" if variance is None else str(variance),
         "counted_by": user_id,
         "witnessed_by": witnessed_by,
-        "journal_id": journal_id,
+        "journal_id": "",
+        # Only a count that books something claims the books it read.
+        "book_basis": book_basis if variance else "",
         "notes": str(request.get("notes") or "").strip(),
         "owner_id": account.get("owner_id") or user_id,
     }
     if account.get("entity_id"):
         record["entity_id"] = account["entity_id"]
-    object_records.create_collection_record(
-        "value_account_counts", record, base_dir=base, actor=ACTOR)
+    # The evidence first: if this write fails, nothing has been booked.
+    try:
+        object_records.create_collection_record(
+            "value_account_counts", record, base_dir=base, actor=ACTOR,
+            preserve_read_only=True)
+    except object_records.UniqueConstraintError as exc:
+        return {"status": 409, "count_id": exc.existing_id,
+                "error": ("Another count of this account was just recorded "
+                          f"against the same books ({exc.existing_id}) and is "
+                          f"booking the same variance of {variance}. Nothing "
+                          "was booked for this one; count again if the drawer "
+                          "still disagrees.")}
+
+    journal = None
+    journal_id = ""
+    warning = None
+    if variance:
+        amount = abs(variance)
+        shortage = variance < 0
+        try:
+            journal = object_finance.compose_posted_journal(
+                base,
+                generated_from=f"value_account_counts/{count_id}",
+                date=counted_on,
+                description=(f"Cash {'shortage' if shortage else 'overage'} on "
+                             f"{account.get('name') or account_id} ({counted_on})"),
+                lines=[
+                    {"account_id": over_short if shortage else fin_account_id,
+                     "debit_cents": amount, "credit_cents": 0},
+                    {"account_id": fin_account_id if shortage else over_short,
+                     "debit_cents": 0, "credit_cents": amount},
+                ],
+                owner_id=account.get("owner_id") or user_id,
+                entity_id=account.get("entity_id", ""),
+                actor=ACTOR,
+            )
+        except Exception as exc:
+            _release_basis(base, count_id)
+            return {"status": 500, "count_id": count_id,
+                    "error": (f"The count was recorded ({count_id}) but its "
+                              f"variance of {variance} was NOT booked: "
+                              f"{str(exc)[:200]}. The books are unchanged, so "
+                              "the next count will show the same variance and "
+                              "book it.")}
+        journal_id = journal.get("journal_id", "") if journal.get("ok") else ""
+        if not journal_id:
+            # compose refused (unusable amounts) or skipped (books unreadable):
+            # the variance is not in the books, and a 200 would say it was.
+            _release_basis(base, count_id)
+            return {"status": 409, "count_id": count_id, "journal": journal,
+                    "error": (f"The count was recorded ({count_id}) but its "
+                              f"variance of {variance} was NOT booked: "
+                              f"{journal.get('error') or journal.get('skipped')}.")}
+        if journal_id:
+            try:
+                object_records.update_collection_record(
+                    "value_account_counts", count_id, {"journal_id": journal_id},
+                    base_dir=base, actor=ACTOR)
+            except Exception as exc:
+                warning = (f"journal {journal_id} was booked, but linking it to "
+                           f"the count failed ({str(exc)[:120]}); the journal's "
+                           f"generated_from still names this count")
 
     return {
         "status": 200,
@@ -188,4 +278,5 @@ def POST(request):
         "note": ("counted balance agrees with the books" if variance == 0 else
                  "no book account set, so no variance could be computed"
                  if variance is None else None),
+        **({"warning": warning} if warning else {}),
     }

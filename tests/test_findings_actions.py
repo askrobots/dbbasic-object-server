@@ -640,10 +640,6 @@ def test_record_count_books_the_variance_journal_with_a_count_row(
     assert tcc.counts(data_dir)[0]["journal_id"] == result["journal"]["journal_id"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: record_count posts the variance journal BEFORE it writes the "
-    "count row, so if the count write fails a posted cash-over/short journal "
-    "exists that no count row points at, see config-inventory/hooks-actions.md"))
 def test_a_failed_count_write_leaves_no_orphan_journal(tmp_path, monkeypatch):
     import test_cash_counts as tcc
     data_dir = tcc.setup_env(tmp_path, monkeypatch)

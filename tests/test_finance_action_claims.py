@@ -229,3 +229,95 @@ def test_unreadable_closed_periods_refuse_the_reversal(tmp_path, monkeypatch):
     monkeypatch.setattr(object_records, "read_collection_records", real)
     assert result["status"] == 409 and "closed periods" in result["error"]
     assert mirrors(data_dir) == []
+
+
+# =============================================================================
+# record_count: the evidence before the journal
+# =============================================================================
+
+import test_cash_counts as tcc   # noqa: E402
+
+
+def till_balance(data_dir):
+    return sum(int(l["debit_cents"]) - int(l["credit_cents"])
+               for l in object_records.read_collection_records(
+                   "fin_journal_lines", base_dir=data_dir)
+               if l["account_id"] == tcc.CASH
+               and l["journal_id"] in {j["id"] for j in object_records.read_collection_records(
+                   "fin_journals", base_dir=data_dir) if j["status"] == "posted"})
+
+
+def test_a_count_whose_journal_fails_keeps_the_count_and_says_nothing_was_booked(
+        tmp_path, monkeypatch):
+    import object_finance
+    data_dir = tcc.setup_env(tmp_path, monkeypatch)
+    tcc.make_till(data_dir)
+    tcc.book_cash(data_dir, 20000)
+
+    def broken(*a, **k):
+        raise OSError("ledger write failed")
+
+    real = object_finance.compose_posted_journal
+    monkeypatch.setattr(object_finance, "compose_posted_journal", broken)
+    result = tcc.count({"value_account_id": tcc.TILL, "counted_minor": 19750,
+                        "counted_on": "2026-07-31"})
+    monkeypatch.setattr(object_finance, "compose_posted_journal", real)
+    assert result["status"] == 500 and "NOT booked" in result["error"]
+    [row] = tcc.counts(data_dir)
+    assert row["variance_minor"] == "-250" and row["journal_id"] == ""
+    assert till_balance(data_dir) == 20000
+
+    # The books still say 20000, so the next count books the shortage once.
+    again = tcc.count({"value_account_id": tcc.TILL, "counted_minor": 19750,
+                       "counted_on": "2026-07-31"})
+    assert again["status"] == 200 and again["journal"]["posted"] is True
+    assert till_balance(data_dir) == 19750
+
+
+def test_racing_counts_of_one_till_book_the_shortage_once(tmp_path, monkeypatch):
+    """A double click, or two people at one drawer: both counts read the
+    same 20000 book balance before either writes (the barrier sits at the
+    first write). Found while fixing the orphan journal: the books lost
+    500 for a 250 shortage. Now one count books it and the other is
+    refused against the same books."""
+    data_dir = tcc.setup_env(tmp_path, monkeypatch)
+    tcc.make_till(data_dir)
+    tcc.book_cash(data_dir, 20000)
+
+    results = race(3, lambda i: tcc.count({"value_account_id": tcc.TILL,
+                                           "counted_minor": 19750,
+                                           "counted_on": "2026-07-31"}),
+                   object_records, "create_collection_record")
+
+    assert till_balance(data_dir) == 19750, results
+    assert sorted(r["status"] for r in results) == [200, 409, 409], results
+    booked = [c for c in tcc.counts(data_dir) if c["journal_id"]]
+    assert len(booked) == 1 and len(tcc.counts(data_dir)) == 1
+
+    # The books moved, so a later recount is an ordinary count again.
+    later = tcc.count({"value_account_id": tcc.TILL, "counted_minor": 19750,
+                       "counted_on": "2026-07-31"})
+    assert later["status"] == 200 and later["variance_minor"] == 0
+
+
+def test_a_count_whose_link_fails_still_names_the_count_from_the_journal(
+        tmp_path, monkeypatch):
+    data_dir = tcc.setup_env(tmp_path, monkeypatch)
+    tcc.make_till(data_dir)
+    tcc.book_cash(data_dir, 20000)
+    real = object_records.update_collection_record
+
+    def failing(collection, *a, **k):
+        if collection == "value_account_counts":
+            raise OSError("disk full while linking")
+        return real(collection, *a, **k)
+
+    monkeypatch.setattr(object_records, "update_collection_record", failing)
+    result = tcc.count({"value_account_id": tcc.TILL, "counted_minor": 19750,
+                        "counted_on": "2026-07-31"})
+    monkeypatch.setattr(object_records, "update_collection_record", real)
+    assert result["status"] == 200 and "linking it to the count failed" in result["warning"]
+    [row] = tcc.counts(data_dir)
+    journal = object_records.get_collection_record(
+        "fin_journals", result["journal"]["journal_id"], base_dir=data_dir)
+    assert journal["generated_from"] == f"value_account_counts/{row['id']}"
