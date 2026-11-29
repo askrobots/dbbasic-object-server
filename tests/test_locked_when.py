@@ -400,3 +400,40 @@ def test_a_locked_delete_over_http_is_a_409_and_admin_is_not_exempt(tmp_path, mo
 
     assert (status, payload["code"], payload["fields"]) == (409, "record_locked", [])
     assert get(data_dir, "t1")["status"] == "billed"
+
+
+# --- retention ---------------------------------------------------------------------
+
+
+def test_retention_refuses_a_collection_that_declares_settled_records(tmp_path):
+    """prune_collection_records rewrites the file to the rows it keeps, so
+    the delete check never ran: pointed at an append-mode collection it
+    aged an approved entry out like a page view. Its only caller is the
+    page_views retention pass, but the primitive took any collection. A
+    collection that declares locked_when is not a log, and is refused."""
+    data_dir = stage(tmp_path, FROZEN, storage="append",
+                     fields=FIELDS + [{"name": "created_at", "type": "datetime", "read_only": True}])
+    object_records.create_collection_record(
+        "entries", {"id": "t1", "status": "approved", "hours": "2",
+                    "created_at": "2020-01-01T00:00:00Z"},
+        base_dir=data_dir, roots=[], preserve_read_only=True)
+
+    with pytest.raises(ValueError, match="locked_when"):
+        object_records.prune_collection_records(
+            "entries", keep_newer_than="2026-01-01T00:00:00Z", base_dir=data_dir, roots=[])
+    with pytest.raises(ValueError, match="locked_when"):
+        object_records.prune_collection_records(
+            "entries", keep_newer_than="2000-01-01T00:00:00Z", keep_last=0,
+            base_dir=data_dir, roots=[])
+    assert get(data_dir, "t1")["status"] == "approved"
+
+
+def test_retention_still_ages_out_a_collection_without_locked_when(tmp_path):
+    data_dir = stage(tmp_path, [], storage="append",
+                     fields=FIELDS + [{"name": "created_at", "type": "datetime", "read_only": True}])
+    object_records.create_collection_record(
+        "entries", {"id": "t1", "status": "approved", "created_at": "2020-01-01T00:00:00Z"},
+        base_dir=data_dir, roots=[], preserve_read_only=True)
+    result = object_records.prune_collection_records(
+        "entries", keep_newer_than="2026-01-01T00:00:00Z", base_dir=data_dir, roots=[])
+    assert result["removed"] == 1

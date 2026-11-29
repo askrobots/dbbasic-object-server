@@ -1506,8 +1506,22 @@ def prune_collection_records(
     that fails on the worst day rather than an ordinary one.
 
     Returns ``{"rows_before", "rows_after", "removed", "pruned"}``.
+
+    A collection whose schema declares ``locked_when`` is refused
+    (ValueError), before anything is read or written. The rewrite removes
+    rows without passing each through delete_collection_record, so the
+    lock check never ran: pointed at such a collection, this aged a posted
+    or approved record out like a page view. Its one caller is the
+    page_views retention pass (object_daemon.process_analytics_retention),
+    and a collection that can hold settled records is not a log; "nobody
+    is exempt" (_check_record_locks) has no retention exception.
     """
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
+    if _record_lock_rules(collection, base_dir=base_dir, roots=roots):
+        raise ValueError(
+            f"{collection} declares locked_when, so its records can be settled; "
+            f"retention does not remove records from it"
+        )
     path = collection_records_file(collection, base_dir=base_dir)
 
     with _records_file_lock(path):
