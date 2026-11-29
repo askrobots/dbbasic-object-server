@@ -842,9 +842,10 @@ Signup refuses to run (`403` page, reasons listed under `identity` in
 - permission enforcement is on, or a stranger's account would not be limited
   to their own data;
 - no permission rule gives the `registered` principal anything without a
-  collection, object or row filter. The starter policy's "signed-in users can
-  read and run objects" is such a rule: right for invited users, wrong once
-  anyone with an email address is "registered";
+  collection, object or row filter. The starter policy used to carry one
+  ("signed-in users can read and run objects") and boxes that started from it
+  still do: right for invited users, wrong once anyone with an email address
+  is "registered";
 - email can go out: `DBBASIC_SMTP_MODE` configured, the `app-email` package
   installed, and the `email_enabled` feature flag not off;
 - `DBBASIC_PUBLIC_URL` is this server's `https://` address. Emailed links are
@@ -1189,12 +1190,19 @@ Response:
   "count": 1,
   "policy_rules": 12,
   "installed_packages": ["app-notes"],
+  "wide_rules": [],
   "warnings": []
 }
 ```
 
 `state` is one of `operator`, `retracted`, `unaccounted`, `package_missing`;
-`index` is the rule's position in `GET /permissions/policy`. See "Package
+`index` is the rule's position in `GET /permissions/policy`. A listed rule
+that is wide (an allow for `registered` or `public` with no `collection` and
+no `object_id`: it grants its actions on every object and collection) also
+carries `"wide": "<one line>"`, and `wide_rules` lists every such rule in the
+policy, listed or not, as `{index, package, why, rule}`. The starter policy
+used to ship one; see "A wide rule left over from an older starter policy" in
+[`permissions-model.md`](permissions-model.md). See "Package
 Rules And Upgrades" in [`permissions-model.md`](permissions-model.md).
 
 ## Optimistic Concurrency (`_rev` / `If-Match`)

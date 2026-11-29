@@ -35,8 +35,8 @@ untrusted public users.
 - A documented starter policy (`object_permission_store.starter_policy_payload`)
   and a completed audit-then-enforce rollout on public staging: enforcement is
   ON at object.dbbasic.com with public grants for the public pages and probe
-  reads, registered-user grants for object execution and probe writes, and
-  admin-role bypass
+  reads, a registered-user grant for probe writes (object and collection
+  access comes from the installed packages' rules), and admin-role bypass
 - Request size limits, request concurrency limits, execution concurrency limits,
   rate limits, wall-clock timeout path, and health/capacity metrics
 - Token-gated admin status with detailed health, inventory, capability flags,

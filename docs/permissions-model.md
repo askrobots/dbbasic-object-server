@@ -93,8 +93,10 @@ real policy is written. `object_permission_store.starter_policy_payload()`
 returns the documented starter policy for a fresh deployment: anonymous
 visitors can execute the public pages (`site_home`, `system_dashboard`,
 `system_write_probe`) and read the `dbbasic_probe` demo records; signed-in
-users can read and execute objects and write probe records; admin-role
-subjects bypass rules. Install it with the policy endpoint:
+users can write probe records; admin-role subjects bypass rules. It grants a
+signed-in user nothing else: what they can read and run is what the
+installed packages' rules (and your own, written per collection or object)
+give them. Install it with the policy endpoint:
 
 ```bash
 python3 -c "import json, object_permission_store as s; print(json.dumps({'policy': s.starter_policy_payload()}))" \
@@ -105,6 +107,58 @@ python3 -c "import json, object_permission_store as s; print(json.dumps({'policy
 
 Then edit grants per app instead of widening the starter rules in place. Run
 audit mode before enforcement to see what live traffic would be denied.
+
+### A wide rule left over from an older starter policy
+
+Until 2026-11-29 the starter policy also carried
+
+```json
+{"effect": "allow", "principal": "registered", "actions": ["read", "execute"],
+ "reason": "signed-in users can read and run objects"}
+```
+
+with no collection and no object_id. A rule that names no resource matches
+every resource, and the engine returns the first allow rule that matches
+without comparing it with the others, so on a box that started from that
+policy every signed-in account could run every object (the billing runner,
+recurring journals, sweepers, every hook, generators a package restricts to a
+role) and read every collection, and the row filters packages ship on
+`wallets`, `notes` and the rest decided nothing. With open signup,
+"signed-in" means anyone with an email address.
+
+New boxes no longer get it. **An existing box still has it**, and nothing
+removes it for you: it carries no `package` tag, so a package upgrade's
+retraction never touches it, and the server will not delete an operator's rule
+on its own. It is made visible instead:
+
+- `GET /permissions/unshipped` lists it (state `operator`) with a `wide` line
+  saying what it grants, and `wide_rules` lists every wide rule in the policy
+  (an allow for `registered` or `public` with no `collection` and no
+  `object_id`), whoever it is tagged for;
+- the startup log prints one `[dbbasic] WIDE permission rule #N ...` line per
+  such rule when permission checks are on.
+
+To remove it: read the policy, drop the rule at the `index` the report gives,
+and write the policy back. Take the policy as it is, do not retype it.
+
+```bash
+curl -s https://your-host/permissions/policy -H "Authorization: Token $TOKEN" \
+  | python3 -c '
+import json, sys
+policy = json.load(sys.stdin)["policy"]
+policy["rules"] = [r for r in policy["rules"]
+                   if not (r["effect"] == "allow" and r["principal"] in ("registered", "public")
+                           and not r.get("collection") and not r.get("object_id"))]
+print(json.dumps({"policy": policy}))' \
+  | curl -s -X PUT https://your-host/permissions/policy \
+      -H "Authorization: Token $TOKEN" -H "Content-Type: application/json" --data-binary @-
+```
+
+Before you do, run audit mode (or read `GET /permissions/audit`) to see
+whether anything you rely on was only reachable through it. Packages ship the
+grants their own pages need; a page or action no package grants and your users
+must reach needs a rule of your own naming that object or collection. The
+changed policy takes effect without a restart.
 
 The policy endpoints are still admin-gated while broader login, account
 management, and permission editing mature:
@@ -594,6 +648,7 @@ Authorization: Token <admin-token>
   "count": 1,
   "policy_rules": 212,
   "installed_packages": ["app-notes", "app-tasks"],
+  "wide_rules": [],
   "warnings": []
 }
 ```
@@ -601,8 +656,10 @@ Authorization: Token <admin-token>
 `state` is `operator` (no package tag), `retracted` (the package's next
 install will remove it), `unaccounted` (tagged for an installed package
 that neither ships nor retracts it) or `package_missing` (tagged for a
-package that is not installed or whose files are not on this box). The
-report is read-only.
+package that is not installed or whose files are not on this box). A listed
+rule that is wide (see "A wide rule left over from an older starter policy")
+also has a `wide` string, and `wide_rules` lists every wide rule in the whole
+policy as `{index, package, why, rule}`. The report is read-only.
 
 **Upgrading a box that predates this:** reinstall each installed package
 (`POST /packages/{id}/install` with `{"allow_replace": true}`; take one

@@ -70,6 +70,20 @@ operator's rule simply stays in force. Boxes installed before rules were
 baselined rely on the package's explicit `retracted` list. See "Package
 Rules And Upgrades" in [`permissions-model.md`](permissions-model.md).
 
+**One rule an upgrade can never remove: the old starter grant.** The starter
+policy used to ship `{"effect": "allow", "principal": "registered", "actions":
+["read", "execute"]}` with no collection and no object ("signed-in users can
+read and run objects"). It is the operator's (no `package` tag), so
+retraction leaves it, and it quietly overrides everything a package grants:
+every signed-in user can run every object and read every collection. New
+boxes no longer start with it. On a box that does, `GET /permissions/unshipped`
+flags it as `wide` (and `wide_rules` lists it), and the startup log names it.
+Remove it deliberately after an upgrade: `GET /permissions/policy`, drop the
+rule, `PUT /permissions/policy` with the rest unchanged (the exact commands
+are in "A wide rule left over from an older starter policy" in
+[`permissions-model.md`](permissions-model.md)). Packages ship the grants
+their own pages need, so most boxes lose nothing; audit mode shows the rest.
+
 ## Rule 2: Customize By Overlay, Not By Editing Core
 
 The reconcile engine is the safety net. The *preferred* path makes conflicts

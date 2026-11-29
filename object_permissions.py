@@ -499,6 +499,32 @@ def rule_to_dict(rule: PermissionRule) -> dict[str, Any]:
     return payload
 
 
+WIDE_PRINCIPALS = ("registered", "public")
+
+
+def wide_rule_reason(rule: PermissionRule) -> str | None:
+    """One line saying why an allow rule is "wide", or None when it is not.
+
+    Wide: an allow for everyone signed in (`registered`) or everyone at all
+    (`public`) that names neither a collection nor an object. A rule that
+    names no resource matches every resource (`_resource_matches`), so it
+    grants its actions on every object and every collection at once, and the
+    engine returns the first allow rule that matches without comparing it
+    with the narrower ones: a package's row filter or object grant after it
+    decides nothing it already covered. The starter policy used to ship one
+    ("signed-in users can read and run objects"); a box that started from it
+    still has it, and nothing removes it (it carries no `package` tag).
+    """
+    if rule.effect != "allow" or rule.principal not in WIDE_PRINCIPALS:
+        return None
+    if rule.collection or rule.object_id:
+        return None
+    who = "every signed-in user" if rule.principal == "registered" else "everyone, signed in or not"
+    actions = ", ".join(sorted(rule.actions)) or "nothing"
+    return (f"gives {who} {actions} on EVERY object and collection, whatever the packages "
+            f"grant or filter; remove it or give it a collection or object_id")
+
+
 def policy_to_dict(policy: PermissionPolicy) -> dict[str, Any]:
     """Return a JSON-compatible policy."""
     return {

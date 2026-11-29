@@ -2306,6 +2306,12 @@ def unshipped_permission_rules(
     - `package_missing` -- tagged for a package that is not installed, or
       whose files are not on this box.
 
+    A listed rule that is "wide" (an allow for `registered` or `public` with
+    no collection and no object_id) also carries a one-line `wide`
+    explanation, and `wide_rules` lists every such rule in the policy,
+    listed or not. The starter policy used to ship one; it has no package
+    tag, so no retraction removes it.
+
     A rule identical to one an installed package ships is not listed,
     whoever it is tagged for. Raises ValueError for an unreadable policy.
     """
@@ -2351,19 +2357,42 @@ def unshipped_permission_rules(
             state = "retracted"
         else:
             state = "unaccounted"
-        listed.append({
+        entry = {
             "index": index,
             "state": state,
             "package": rule.package,
             "rule": object_permissions.rule_to_dict(rule),
-        })
+        }
+        why = object_permissions.wide_rule_reason(rule)
+        if why is not None:
+            entry["wide"] = why
+        listed.append(entry)
     return {
         "rules": listed,
         "count": len(listed),
         "policy_rules": len(policy.rules),
         "installed_packages": installed,
+        "wide_rules": wide_permission_rules(policy),
         "warnings": warnings,
     }
+
+
+def wide_permission_rules(policy: object_permissions.PermissionPolicy) -> list[dict[str, Any]]:
+    """Every rule in the policy that is "wide" (object_permissions.wide_rule_
+    reason), listed or not: a package could ship one, and it would still be
+    the first thing to read. `index` is the position in GET /permissions/
+    policy, which is what a person removing it needs."""
+    found = []
+    for index, rule in enumerate(policy.rules):
+        why = object_permissions.wide_rule_reason(rule)
+        if why is not None:
+            found.append({
+                "index": index,
+                "package": rule.package,
+                "why": why,
+                "rule": object_permissions.rule_to_dict(rule),
+            })
+    return found
 
 
 def _merge_permission_rules(

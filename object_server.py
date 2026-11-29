@@ -14373,12 +14373,33 @@ def _note_reactions_posture() -> None:
               f"-- {problem['fix']}", file=sys.stderr)
 
 
+def _note_wide_permission_rules() -> None:
+    """Name, at boot, any allow rule that gives every signed-in user (or
+    everyone) something on EVERY object and collection -- what the starter
+    policy used to ship, and what no package retraction removes because it
+    carries no package tag. Only says so when permission checks (enforcement
+    or audit) are on, because that is when it decides anything. Never raises;
+    changes nothing."""
+    try:
+        if not _permission_checks_enabled():
+            return
+        policy = object_permission_store.load_policy(_data_dir())
+        wide = object_packages.wide_permission_rules(policy)
+    except Exception:  # noqa: BLE001
+        return
+    for entry in wide:
+        print(f"[dbbasic] WIDE permission rule #{entry['index']} ({entry['rule'].get('reason') or 'no reason'}): "
+              f"{entry['why']} -- GET /permissions/unshipped, then PUT /permissions/policy without it "
+              f"(docs/permissions-model.md)", file=sys.stderr)
+
+
 async def _handle_lifespan(receive, send) -> None:
     while True:
         message = await receive()
         if message["type"] == "lifespan.startup":
             _note_analytics_posture_once()
             _note_reactions_posture()
+            _note_wide_permission_rules()
             await send({"type": "lifespan.startup.complete"})
         elif message["type"] == "lifespan.shutdown":
             await _shutdown_worker_pool()
