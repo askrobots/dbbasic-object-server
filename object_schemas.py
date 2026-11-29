@@ -66,7 +66,7 @@ def list_schemas(
 ) -> list[dict[str, Any]]:
     """Return summaries for manual schemas and derived collection schemas."""
     base = Path(base_dir)
-    collection_names = {item["name"] for item in object_collections.list_collections(base_dir=base, roots=roots)}
+    collection_names = object_collections.collection_names(base_dir=base, roots=roots)
     manual_names = set(_iter_manual_schema_names(base))
     schemas = [
         _schema_summary(name, _load_manual_schema(name, base_dir=base), source="manual")
@@ -118,11 +118,9 @@ def get_schema(
     if manual_schema is not None:
         return manual_schema
 
-    collection_names = {
-        item["name"]
-        for item in object_collections.list_collections(base_dir=base, roots=roots)
-    }
-    if schema in collection_names:
+    # Not list_collections(): that summarises every object (state, files,
+    # logs) to answer a yes/no question about one name.
+    if object_collections.is_known_collection(schema, base_dir=base, roots=roots):
         return _derived_schema(schema)
 
     raise SchemaNotFoundError(f"Schema not found: {schema}")

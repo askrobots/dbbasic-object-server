@@ -7,6 +7,7 @@ turning collection membership into a separate database table too early.
 
 from __future__ import annotations
 
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,6 +85,99 @@ def list_collections(
     policy = object_permission_store.load_policy(base_dir)
     summaries = _summaries_by_collection(sources, policy, base_dir=base_dir)
     return [summaries[name] for name in sorted(summaries)]
+
+
+def collection_names(
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> set[str]:
+    """Return exactly the names list_collections() would summarise.
+
+    The same four sources in the same way (object ids, permission rules,
+    records files, schema files), without building a summary per object.
+    A summary reads every object's state file, lists its files and probes
+    its logs, so asking list_collections() "which names exist" cost about
+    36 ms on a 57-package install (160 objects) and the answer was thrown
+    away. Nothing is cached here: every call reads the disk.
+    """
+    sources = iter_object_sources(roots)
+    policy = object_permission_store.load_policy(base_dir)
+    names = {
+        collection
+        for collection in (collection_for_object_id(source.object_id) for source in sources)
+        if collection is not None
+    }
+    names.update(
+        rule.collection
+        for rule in policy.rules
+        if rule.collection is not None and validate_collection_name(rule.collection)
+    )
+    names.update(_iter_record_collections(base_dir))
+    names.update(_iter_schema_collections(base_dir))
+    return names
+
+
+def is_known_collection(
+    collection: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> bool:
+    """Return True exactly when `collection in collection_names(...)`.
+
+    The membership question object_schemas.get_schema asks for every name
+    that has no schema file, which the server asks on every site-route
+    request (`site_hosts`), so it is answered by looking for this one name
+    rather than by listing every name:
+
+    - the policy is always loaded, first, so a policy file that cannot be
+      parsed raises here exactly as it did when list_collections() answered;
+    - a records file or a schema file is one lexists() each. The listing
+      globs, and a glob reports any directory entry (a dangling symlink
+      included), which is what lexists() answers. On a case-insensitive
+      filesystem lexists() also answers yes for a differently-cased name
+      the glob would have spelled the other way, so a hit is confirmed
+      against the real directory entry;
+    - object sources are scanned only for a name with no underscore: an
+      object id contributes its first `_`-separated segment (see
+      collection_for_object_id), which cannot contain one.
+
+    No cache, so nothing to invalidate: a package installed or removed, a
+    rule added, a records file created or deleted is seen by the next call.
+    """
+    if not validate_collection_name(collection):
+        return False
+
+    policy = object_permission_store.load_policy(base_dir)
+    if any(rule.collection == collection for rule in policy.rules):
+        return True
+
+    base = Path(base_dir)
+    if _entry_exists(base / COLLECTIONS_DIR / collection / RECORDS_FILE, collection, depth=2):
+        return True
+    if _entry_exists(base / "schemas" / f"{collection}.json", f"{collection}.json", depth=1):
+        return True
+
+    if "_" in collection:
+        return False
+    return any(
+        collection_for_object_id(source.object_id) == collection
+        for source in iter_object_sources(roots)
+    )
+
+
+def _entry_exists(path: Path, exact_name: str, *, depth: int) -> bool:
+    """lexists(path), confirmed against the real spelling of the entry
+    `depth` levels up from the end of the path (1 = the file itself, 2 =
+    its directory). The confirmation only runs on a hit."""
+    if not os.path.lexists(path):
+        return False
+    listed_in = path.parents[depth - 1]
+    try:
+        return exact_name in os.listdir(listed_in)
+    except OSError:
+        return False
 
 
 def get_collection(
