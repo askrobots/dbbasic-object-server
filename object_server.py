@@ -13180,8 +13180,8 @@ def _with_accessible_projects(
 
     access_rows = [
         record
-        for record in _read_records_or_empty(PROJECT_ACCESS_COLLECTION)
-        if record.get("user_id") == subject.user_id and record.get("project_id")
+        for record in _read_records_where_or_empty(PROJECT_ACCESS_COLLECTION, "user_id", subject.user_id)
+        if record.get("project_id")
     ]
     project_ids = [record["project_id"] for record in access_rows]
     writable_project_ids = [
@@ -13189,8 +13189,8 @@ def _with_accessible_projects(
     ]
     owned_project_ids = [
         record["id"]
-        for record in _read_records_or_empty(PROJECTS_COLLECTION)
-        if record.get("owner_id") == subject.user_id and record.get("id")
+        for record in _read_records_where_or_empty(PROJECTS_COLLECTION, "owner_id", subject.user_id)
+        if record.get("id")
     ]
     if not project_ids and not owned_project_ids:
         return subject
@@ -13220,9 +13220,7 @@ def _with_shared_records(
         return subject
     shared: dict[str, list[str]] = {}
     writable: dict[str, list[str]] = {}
-    for row in _read_records_or_empty(RECORD_SHARES_COLLECTION):
-        if row.get("user_id") != subject.user_id:
-            continue
+    for row in _read_records_where_or_empty(RECORD_SHARES_COLLECTION, "user_id", subject.user_id):
         coll, rid = row.get("collection"), row.get("record_id")
         if not coll or not rid:
             continue
@@ -13240,6 +13238,24 @@ def _with_shared_records(
 def _read_records_or_empty(collection: str) -> list[dict[str, str]]:
     try:
         return object_records.read_collection_records(collection, base_dir=_data_dir())
+    except (
+        object_collections.CollectionNotFoundError,
+        object_collections.InvalidCollectionNameError,
+        OSError,
+        ValueError,
+    ):
+        return []
+
+
+def _read_records_where_or_empty(collection: str, field: str, value: Any) -> list[dict[str, str]]:
+    """`_read_records_or_empty(collection)` narrowed to the rows whose
+    `field` equals `value`, read fresh on every call. Identity resolution
+    runs two to five times per request and only ever wants one user's rows;
+    this copies those rows instead of the whole collection."""
+    try:
+        return object_records.read_collection_records_where(
+            collection, field, value, base_dir=_data_dir()
+        )
     except (
         object_collections.CollectionNotFoundError,
         object_collections.InvalidCollectionNameError,

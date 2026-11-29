@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import stat
 import threading
 import time
 from array import array
@@ -674,6 +675,54 @@ def read_collection_records(
     records = _read_collection_records(collection, base_dir=base_dir)
     extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
     return [_surface_extra(record, extra_names=extra_names) for record in records]
+
+
+def read_collection_records_where(
+    collection: str,
+    field: str,
+    value: Any,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> list[dict[str, str]]:
+    """Return the records whose `field` equals `value`, in file order:
+    exactly `[r for r in read_collection_records(...) if r.get(field) ==
+    value]`, without copying (or even looking at) every other row.
+
+    For a caller that wants one user's handful of rows out of a collection
+    that grows with the number of users. The server resolves a signed-in
+    user's project grants, owned projects and record shares this way two to
+    five times per request, and read_collection_records copied the whole of
+    all three collections each time (about 1.5 ms of a 1.8 ms record read
+    at 1,000 users).
+
+    Not a cache of its own. The rows come from the current records snapshot
+    and the candidates from that same entry's field index (see FIELD INDEX
+    and _plan_snapshot: one _cache_entry call, positions only ever applied
+    to the list they were computed from), so a file changed on disk by any
+    writer is seen on the very next call, exactly as by
+    read_collection_records. Every candidate is tested again with `==`, so
+    the index can only make the answer cheaper, never different. Without an
+    index (a collection too large to cache, a value that is not a string,
+    or a `store: extra` field, whose value exists only on the surfaced
+    copy) every row is tested, as before. Same calls in the same order as
+    read_collection_records, so the same errors at the same points.
+    """
+    groups = (((((field, (value,)),),),) if type(value) is str else None)
+    records_ref, extra_names, positions = _plan_snapshot(
+        collection, groups, base_dir=base_dir, roots=roots
+    )
+    if field in extra_names:
+        surfaced = (_surface_extra(dict(record), extra_names=extra_names) for record in records_ref)
+        return [record for record in surfaced if record.get(field) == value]
+    candidates = records_ref if positions is None else [records_ref[p] for p in positions]
+    # `records_ref` is the module cache's own list of its own dicts (ALIASING
+    # SAFETY above): read here, copied before anything leaves.
+    return [
+        _surface_extra(dict(record), extra_names=extra_names)
+        for record in candidates
+        if record.get(field) == value
+    ]
 
 
 def read_collection_records_for_plan(
@@ -1710,6 +1759,8 @@ def collection_records_file(collection: str, base_dir: Path | str = DEFAULT_DATA
 
     root = Path(base_dir) / COLLECTIONS_DIR
     path = root / collection / RECORDS_FILE
+    if _no_link_below_root(path):
+        return path
     resolved_root = root.resolve(strict=False)
     resolved_path = path.resolve(strict=False)
 
@@ -1721,6 +1772,42 @@ def collection_records_file(collection: str, base_dir: Path | str = DEFAULT_DATA
         ) from exc
 
     return path
+
+
+def _no_link_below_root(path: Path) -> bool:
+    """True when `root/<collection>/records.tsv` provably resolves inside
+    `root`, by two lstat()s instead of two Path.resolve()s.
+
+    The name is one validated component (no slash, no dot), so the only way
+    the path can leave the collections directory is a symlink at the
+    collection directory or at the records file; whatever `root` itself is
+    (a link, missing, relative) is resolved identically on both sides of
+    the check below. So: neither of the two is a link, and each one is
+    either missing or (for the directory) a real directory, means the
+    check would pass. Anything else -- a link, a collection "directory"
+    that is a file, an lstat that fails for any reason but "not there" --
+    returns False and the full resolve check runs, unchanged. Not a cache:
+    asked again on every call, so a link created later is seen at once.
+
+    Each resolve() walked every component of the absolute path with one
+    lstat per component; the record read of every request does this four
+    to six times (each identity resolution alone reads three collections).
+    """
+    try:
+        st = os.lstat(path.parent)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode)
 
 
 def collection_has_records(collection: str, base_dir: Path | str = DEFAULT_DATA_DIR) -> bool:
