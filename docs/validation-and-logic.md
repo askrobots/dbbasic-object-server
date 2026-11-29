@@ -371,11 +371,11 @@ The contract is deliberately strict:
   closed-period check, and the hooks that gate on these reads
   (`hook_bank_lines`, `hook_fin_journals`, `hook_fin_journal_lines`).
 
-  One wrinkle: a hook's `503` currently reaches the client as a `400`. The
-  server relays a hook's status only when it is a 4xx
-  (`_apply_before_write_hook`), so "I could not read" is refused — which is
-  the part that matters — but reads to the client as a bad request rather
-  than something to retry.
+  The server relays a hook's status when it is a 4xx or `503`
+  (`_apply_before_write_hook`); anything else a refusing hook returns
+  reaches the client as `400`. So "I could not read" arrives as something
+  to retry, not as a bad request, and a hook still cannot call a refused
+  write a success or a server fault of its own.
 - **After permissions** — a denied subject never reaches the hook.
 - **Opt-in per collection** — collections without `hooks` pay one cached dict
   lookup; the original latency concern that deferred this feature

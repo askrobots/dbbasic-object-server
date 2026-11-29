@@ -2323,7 +2323,9 @@ by persisted policy rules using `create`, `update`, and `delete`.
 A collection whose schema declares a pre-write hook (`hooks.before_write`,
 see [`validation-and-logic.md`](validation-and-logic.md)) runs it on `POST`,
 `PUT` and `DELETE`, after the permission check. A refusal is the hook's own
-4xx status and message with `"code": "hook_rejected"`; a hook that is missing,
+4xx status (or `503` when the hook could not read what it gates on; any
+other status it gives is sent as `400`) and message with
+`"code": "hook_rejected"`; a hook that is missing,
 raises, or answers outside its contract is a `500` with
 `"code": "hook_failed"`. Either way nothing is written or deleted:
 

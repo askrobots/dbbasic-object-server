@@ -38,12 +38,11 @@ def hook_refused(result, status=409):
 
 
 def refused_as_unreadable(result):
-    """The hook answers 503 for a read it could not make. The server
-    currently relays any non-4xx hook status as 400
-    (object_server._apply_before_write_hook), so what is asserted is what
-    matters and is stable either way: refused by the hook, saying why."""
+    """The hook answers 503 for a read it could not make, and the server
+    relays it (object_server._apply_before_write_hook), so the client sees
+    something to retry rather than a bad request."""
     got, body = result
-    assert got in (400, 503) and body.get("code") == "hook_rejected", (got, body)
+    assert got == 503 and body.get("code") == "hook_rejected", (got, body)
     assert "could not be read" in body["error"], body
 
 

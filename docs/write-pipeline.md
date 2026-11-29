@@ -20,7 +20,7 @@ Everything here happens before the client gets its response, in this order:
 | 1 | **permission check** (collection + row rules) | 403, nothing ran | policy |
 | 2 | **field-write denial** (schema field permissions) | 403, names the fields | schema |
 | 3 | **owner stamp** — sessions get `owner_id` written server-side; clients cannot spoof it (admin *tokens* skip this: seeding and migration set ownership deliberately) | — | server |
-| 4 | **pre-write hook** (`hooks.before_write`) — may reject (its own 4xx) or transform (stamp fields; id/owner/read-only/computed protected) | **fails CLOSED**: a broken hook is a 500 and no write | `hook/` object |
+| 4 | **pre-write hook** (`hooks.before_write`) — may reject (its own 4xx, or 503 for an unreadable read) or transform (stamp fields; id/owner/read-only/computed protected) | **fails CLOSED**: a broken hook is a 500 and no write | `hook/` object |
 | 5 | **auto `created_at`**, then **computed fields materialize** — rollups first, then formulas, so a formula may read a rollup | a broken formula stores `""` — **fails SOFT**, the write proceeds | `object_computed` |
 | 6 | **schema validation** — types, required, enums, relations-exist, integer-cents; runs on the *final* record, so a hook's transform is validated too | 400, no write | schema |
 | 7 | **transition check** — is this status move declared, and may *this* subject make it (`when` guards) | 403/409, no write | schema |

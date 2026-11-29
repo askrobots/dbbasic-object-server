@@ -243,10 +243,11 @@ def test_the_machine_composer_still_drafts_writes_lines_and_posts(tmp_path, monk
 
 
 def unreadable(result):
-    """The hook answers 503; the server currently relays a non-4xx hook
-    status as 400 (object_server._apply_before_write_hook)."""
+    """The hook answers 503 for a read it could not make, and the server
+    relays it (object_server._apply_before_write_hook), so the client sees
+    something to retry rather than a bad request."""
     got, body = result
-    assert got in (400, 503) and body.get("code") == "hook_rejected", (got, body)
+    assert got == 503 and body.get("code") == "hook_rejected", (got, body)
     assert "could not be read" in body["error"], body
 
 

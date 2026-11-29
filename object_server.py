@@ -9395,8 +9395,8 @@ async def _apply_before_write_hook(
     write, or the hook itself failed). The contract
     (plan/pre-write-hook-spec.md): the hook object's BEFORE_WRITE(request)
     receives {collection, action, record, existing, changes, subject} and
-    returns None/{} to allow, {"error", "status"?} to reject (4xx, its own
-    message), or {"record": {...}} to transform.
+    returns None/{} to allow, {"error", "status"?} to reject (4xx, or 503
+    for a read it could not make; its own message), or {"record": {...}} to transform.
 
     `action` is "create", "update" or "delete":
     - create: `record` is the row to be written, `existing` is None,
@@ -9485,7 +9485,11 @@ async def _apply_before_write_hook(
             status = int(outcome.get("status") or 400)
         except (TypeError, ValueError):
             status = 400
-        if not 400 <= status <= 499:
+        # A refusal is a 4xx, or a 503 for "I could not read what I gate on"
+        # (validation-and-logic.md): the client should retry that, not fix
+        # its input. Nothing else is relayed -- a hook does not get to say
+        # 200, 3xx or 500 for a write it refused.
+        if not (400 <= status <= 499 or status == 503):
             status = 400
         await _send_json(
             send,

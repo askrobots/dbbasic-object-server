@@ -13,6 +13,8 @@ form still POSTs to /collections/{c}/records; the hook lives server-side.
 
 import json
 
+import pytest
+
 import object_records
 import object_server
 from test_object_server import (
@@ -103,18 +105,31 @@ def test_hook_rejects_with_its_own_message_and_status(tmp_path, monkeypatch):
     assert [r["id"] for r in list_gadgets()] == ["g2"]
 
 
-def test_hook_reject_status_is_clamped_to_4xx(tmp_path, monkeypatch):
+@pytest.mark.parametrize("returned,relayed", [
+    (409, 409), (422, 422), (499, 499),
+    # "I could not read what I gate on": something to retry, not a bad request.
+    (503, 503),
+    # Anything else a refusing hook says is clamped: it may not call a
+    # refused write a success, a redirect, or a server fault of its own.
+    (200, 400), (201, 400), (302, 400), (399, 400), (500, 400), (502, 400),
+    (504, 400), ("nonsense", 400), (None, 400),
+])
+def test_hook_reject_status_is_a_4xx_or_503(tmp_path, monkeypatch, returned, relayed):
+    """A gate that could not read its collection answers 503. Relaying only
+    4xx turned that into a 400, which tells a client its input was wrong
+    when the right move is to retry. 503 is the one 5xx a hook may give."""
     setup_env(
         tmp_path,
         monkeypatch,
         hook_source=(
             "def BEFORE_WRITE(request):\n"
-            "    return {'error': 'no', 'status': 200}\n"
+            f"    return {{'error': 'no', 'status': {returned!r}}}\n"
         ),
     )
     status, _, payload = create_gadget({"id": "g1", "name": "widget", "qty": "1"})
-    assert status == 400
+    assert status == relayed
     assert payload["code"] == "hook_rejected"
+    assert list_gadgets() == []
 
 
 def test_hook_transform_persists_and_still_schema_validates(tmp_path, monkeypatch):
