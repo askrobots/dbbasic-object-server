@@ -110,3 +110,33 @@ Not hot (measured): session lookup (cached) 0.06 ms = 0.6% of a list, 1-5% of th
 * Inferred: browser behaviour (the page's call list comes from reading the served HTML/JS, not from running it; `/ws`, realtime subscription and any call made only after user interaction are not included; `/api/flags` is not requested by the loaded scripts); that missing cache headers make browsers refetch the assets; the 10k-user extrapolations (linear scaling of the O(rows)/O(users) terms was observed between 10 and 1000, not tested beyond).
 * Did not run / not covered: real HTTP and TLS, concurrency (everything single-threaded), the daemon passes, analytics (off by default), packages' schemas other than the ones driven. `DBBASIC_OBJECT_TIMEOUT_SECONDS` is unset (in-process objects). Event-handler dispatch was verified for order lines and payments only; invoice-line writes were not driven.
 * Everything installed; no package failed. No handler failed to fire. The one surprise was the 403 on creates without `owner_id` (above), found while building the harness.
+
+## After (2026-11-29, at 0d564b2)
+
+Same script, same 57 packages and seed, `--budget 1.0 --no-cprofile`, one subprocess per size (`--users 10` and `--users 1000`, then `--from-json` to combine; `--compare` needs `.venv-jit` inside the checkout). Median ms, bare wall time; "before" is the table above (c145348). Every response was status- and shape-checked as before.
+
+| request | before 10u | after 10u | before 1000u | after 1000u |
+|---|---:|---:|---:|---:|
+| 1 list notes limit=20 | 10.2 | 6.1 | 375.6 | 403.4 |
+| 2 get one note | 2.3 | 0.63 | 3.1 | 0.65 |
+| 3 create note | 16.2 | 6.1 | 38.6 | 26.9 |
+| 4 update note | 20.1 | 6.8 | 44.3 | 28.2 |
+| 4 delete note | 17.4 | 6.3 | 40.8 | 27.6 |
+| 5 order line create | 37.3 | 10.7 | 93.2 | 67.5 |
+| 5 order line update | 41.9 | 12.3 | 98.1 | 68.3 |
+| 5 order line delete | 30.3 | 12.8 | 66.4 | 45.9 |
+| 5b payment create | 40.6 | 18.8 | 50.5 | 27.7 |
+| 5c contact create | 16.6 | 6.9 | 28.5 | 16.9 |
+| 6 page GET /notes (signed in) | 93.4 | 3.0 | 94.8 | 2.9 |
+| 7 search q=note | 345 | 26.7 | 1092 | 859 |
+| 8 GET views?limit=200 | 7.0 | 2.2 | 7.8 | 2.4 |
+| 8 GET projects?limit=500 | 3.4 | 1.35 | 76.5 | 79.4 |
+| 8 page asset, each (9 per page) | 39.5-40.9 | 1.65-2.5 | 41.6-42.3 | 1.6-2.8 |
+| 9 anonymous public page /notes | 92.6 | 2.6 | 91.7 | 2.3 |
+| 9 anonymous public rows | 5.3 | 4.2 | 347.6 | 371.7 |
+| /notes page load (html + 9 assets + 9 data calls) | 486 | 33.4 | 938 | 507 |
+
+* What is left is the two O(data) items that were not touched: `check_permission` once per row of the whole collection (#5: still 95% of a 1000-user list, of the notes?limit=500 and projects?limit=500 loads and of anonymous rows, and most of search), and classic-mode `persist_write` rewriting the whole TSV (#8: 21 ms of a 1000-user note write, 75%). The 1000-user list / anon-rows medians are within this shared machine's run-to-run noise of before.
+* Payment update and delete are no longer measured: `hook_payments` now refuses both (409 "money moves, it does not mutate"), a package change made on this branch by other work, so those rows have no after number.
+* One identity resolution, session lookup included, is now 0.33 ms at 10 users and 0.31 ms at 1000 (it was 0.8 -> 1.7 ms and grew with users), measured with the stage wrappers.
+* Page assets are 1.6-2.8 ms each because the full object scan per request (#1, #2) is gone; they still send no cache headers and run their object every time, deliberately. An ETag/304 would save bytes but none of this time (the object must run to know the body). A freshness lifetime (`Cache-Control: max-age`) would stop the re-execution but would keep serving an old /style after a theme switch and old /list after a package upgrade, the stale-script failure `_html_cache_headers` was written for, and objects cannot set cache headers themselves by design (`_object_set_cookie_headers`). A server-side cache of object output is not provably correct: an object's output may depend on its state, records, the viewer and the clock, and the platform cannot see which.
