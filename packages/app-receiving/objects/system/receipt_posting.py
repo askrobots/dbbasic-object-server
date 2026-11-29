@@ -78,6 +78,7 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import object_collections
 import object_ids
 import object_records
 
@@ -181,21 +182,31 @@ def _receipt_for(request, base):
         return None
 
 
-def _lines_of(base, receipt_id):
+class LedgerUnreadable(Exception):
+    """An installed collection the stock move decides from could not be
+    read: an unknown, not "nothing to move"."""
+
+
+def _ledger(collection, base):
+    """Every row of `collection`, None only when it is not installed (a
+    fact), LedgerUnreadable for anything else."""
     try:
-        rows = object_records.read_collection_records("receipt_lines",
-                                                      base_dir=base)
-    except Exception:
-        return []
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return None
+    except Exception as exc:
+        raise LedgerUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+
+
+def _lines_of(base, receipt_id):
+    rows = _ledger("receipt_lines", base) or []
     return [row for row in rows if _text(row.get("receipt_id")) == receipt_id]
 
 
 def _order_lines_of(base, order_id):
-    try:
-        rows = object_records.read_collection_records("order_lines",
-                                                      base_dir=base)
-    except Exception:
-        return []
+    """Raises LedgerUnreadable; _derive_order_status reads it as "say
+    nothing", _move_stock as "move nothing" (no price to stamp)."""
+    rows = _ledger("order_lines", base) or []
     return [row for row in rows if _text(row.get("order_id")) == order_id]
 
 
@@ -273,7 +284,10 @@ def _derive_order_status(base, order):
     is left exactly as a human last set it rather than being dragged
     backwards by a machine that knows less than they do.
     """
-    order_lines = _order_lines_of(base, order["id"])
+    try:
+        order_lines = _order_lines_of(base, order["id"])
+    except LedgerUnreadable:
+        return ""
     if not order_lines:
         return ""
 
@@ -344,11 +358,19 @@ def EVENT(request):
 
     if _text(receipt.get("status")) in RECEIVED_STATUSES:
         try:
-            moves = object_records.read_collection_records("stock_moves",
-                                                           base_dir=base)
-        except Exception:
-            moves = None
-        moved, warning = _move_stock(base, receipt, order, moves)
+            moves = _ledger("stock_moves", base)
+            moved, warning = _move_stock(base, receipt, order, moves)
+        except LedgerUnreadable as exc:
+            # Installed but unreadable is not "stock not installed": the
+            # per-line markers (or the PO prices) cannot be read, so nothing
+            # lands and the result says so. The receipt stands; the next
+            # event for it lands the goods once, costed.
+            moved = 0
+            result["stock_unreadable"] = str(exc)
+            warning = (f"The stock for this receipt did not move: {exc}. The "
+                       f"receipt still stands; once the ledger can be read, "
+                       f"re-save the receipt (or replay its event) and its "
+                       f"lines will land exactly once.")
         result["moved"] = moved
         if warning:
             # The receipt stands and the gap is visible, which is the right

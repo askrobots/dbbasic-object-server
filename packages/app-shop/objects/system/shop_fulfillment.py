@@ -52,6 +52,7 @@ post anything itself.
 
 import os
 
+import object_collections
 import object_execution
 import object_records
 import python_object_runtime
@@ -111,16 +112,25 @@ def _invoice_is_settled(base, invoice_id):
     with app-payments' status handler absent would otherwise never ship
     anything, and "your money arrived and nothing happened" is a worse
     failure than shipping a shade early.
+
+    A bill, payments or refunds that cannot be READ are a different case:
+    whether the money is there is unknown, and this used to answer
+    "settled" ("do not hold the goods hostage to a lookup failure"), so a
+    part-paid or refunded order went out of the door. Goods that have left
+    cannot be called back; a held order is retried by the next payment
+    event. Not installed (no invoices or refunds app) is still a fact.
     """
     if not invoice_id:
         return True, ""          # nothing to settle; not a web order's bill
     try:
         invoice = object_records.get_collection_record(
             "invoices", invoice_id, base_dir=base)
-    except Exception:
-        # Cannot read the bill: do not hold the goods hostage to a lookup
-        # failure. The stock move is idempotent and visible either way.
-        return True, ""
+    except (object_collections.CollectionNotFoundError,
+            object_records.RecordNotFoundError):
+        return True, ""          # no bill to hold the goods to
+    except Exception as exc:
+        return False, (f"invoices unreadable ({str(exc)[:120]}); whether the "
+                       f"bill is paid is unknown, so nothing shipped")
     if _text(invoice.get("status")) in ("paid", "void"):
         return True, ""
     total = _int(invoice.get("total_cents"))
@@ -140,14 +150,18 @@ def _invoice_is_settled(base, invoice_id):
             if (_text(row.get("invoice_id")) == invoice_id
                     and _text(row.get("status")) == "received"):
                 paid += _int(row.get("amount_cents"))
-    except Exception:
-        return True, ""          # cannot tell; do not hold the goods
+    except Exception as exc:
+        return False, (f"payments unreadable ({str(exc)[:120]}); whether the "
+                       f"bill is paid is unknown, so nothing shipped")
     try:
         for row in object_records.read_collection_records("refunds", base_dir=base):
             if _text(row.get("invoice_id")) == invoice_id:
                 paid -= _int(row.get("amount_cents"))
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         pass                     # no refunds app installed is not a refund
+    except Exception as exc:
+        return False, (f"refunds unreadable ({str(exc)[:120]}); whether the "
+                       f"bill is paid is unknown, so nothing shipped")
 
     if paid >= total:
         return True, ""

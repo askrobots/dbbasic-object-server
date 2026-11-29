@@ -240,6 +240,7 @@ import secrets
 from datetime import date, datetime, timedelta
 
 import object_cart
+import object_collections
 import object_execution
 import object_ids
 import object_promotions
@@ -398,9 +399,18 @@ def _on_hand(base, products):
         try:
             levels[product_id] = object_stock.total_quantity(
                 product_id, base_dir=base)
-        except Exception:
-            continue
+        except object_collections.CollectionNotFoundError:
+            continue               # no stock ledger installed: not tracked
+        except Exception as exc:
+            # Skipping it here is what availability() reads as "not
+            # tracked", so a basket of five sold against two on the shelf.
+            raise StockUnreadable(str(exc)[:160]) from exc
     return levels, tracked
+
+
+class StockUnreadable(Exception):
+    """A tracked product's level could not be read: an unknown, not
+    "always available"."""
 
 
 # --- the collection-time gate ------------------------------------------------
@@ -1138,7 +1148,14 @@ def POST(request):
     items = [i for i in all_items if _text(i.get("cart_id")) == cart["id"]]
 
     products = _products(base, {_text(i.get("product_id")) for i in items})
-    levels, tracked = _on_hand(base, products)
+    try:
+        levels, tracked = _on_hand(base, products)
+    except StockUnreadable as exc:
+        return {"status": 503,
+                "error": (f"The stock levels could not be read right now "
+                          f"({exc}), so whether this basket can be filled is "
+                          f"unknown. Nothing was ordered; try again in a "
+                          f"moment.")}
     blockers = object_cart.checkout_blockers(items, products, levels, tracked=tracked)
     # Gathered HERE, beside the price and stock checks, and reported with
     # them below -- never on its own and never first. For a shipping order

@@ -8,6 +8,8 @@ the shelf when money arrives and not one moment sooner.
 
 import pathlib
 
+import pytest
+
 from conftest import stage_collection
 
 import object_cart
@@ -399,6 +401,85 @@ def test_preview_prices_the_basket_without_ordering(tmp_path, monkeypatch):
 # --- money arrives, the sale becomes real -----------------------------------------
 
 SHIPPING_OBJECTS = PACKAGES / "app-shipping" / "objects"
+
+
+def test_an_unreadable_stock_ledger_stops_checkout_rather_than_selling_blind(
+        tmp_path, monkeypatch):
+    """A tracked product whose level could not be read was skipped, which
+    availability() reads as "not tracked": two on the shelf, five ordered,
+    and the order went through. Unknown stock is a 503 with nothing
+    ordered, and the same checkout is refused for the real numbers once the
+    ledger reads again."""
+    from test_findings_money_gates import failing_reads
+
+    data_dir = setup_env(tmp_path, monkeypatch)
+    location(data_dir, "loc-shelf", "Shelf")
+    product(data_dir, "p1", "Mug", 1000)
+    stock_in(data_dir, "p1", 2)
+    cart("add", product_id="p1", quantity="5")
+
+    with failing_reads("stock_moves", "object_stock.py") as fired:
+        refused = checkout(customer_email="buyer@example.test")
+    assert fired, "the simulated failure never reached the stock read"
+    assert refused.get("status") == 503, refused
+    assert "stock" in refused["error"]
+    assert orders(data_dir) == []
+
+    assert checkout(customer_email="buyer@example.test")["status"] == 409
+
+
+def test_a_shop_with_no_stock_ledger_installed_still_sells(tmp_path, monkeypatch):
+    """Not installed is a fact: nothing is tracked, so nothing runs out."""
+    import shutil
+
+    data_dir = setup_env(tmp_path, monkeypatch)
+    product(data_dir, "p1", "Mug", 1000)
+    shutil.rmtree(data_dir / "collections" / "stock_moves")
+    (data_dir / "schemas" / "stock_moves.json").unlink()
+    cart("add", product_id="p1", quantity="5")
+    placed = checkout(customer_email="buyer@example.test")
+    assert placed.get("order_id"), placed
+
+
+@pytest.mark.parametrize("unreadable", ["payments", "refunds", "invoices"])
+def test_money_that_cannot_be_counted_ships_nothing(tmp_path, monkeypatch, unreadable):
+    """Unreadable payments, refunds or invoice read as "settled" ("do not
+    hold the goods hostage to a lookup failure"), so a part-paid or
+    refunded order went out of the door. Not knowing whether the bill is
+    paid is not knowing: the order is left as it was, the result says why,
+    and the next payment event ships it once the money can be counted."""
+    from test_findings_money_gates import failing_reads
+
+    data_dir = setup_env(tmp_path, monkeypatch,
+                         settings=(("shop.stock_location", "loc-shelf"),
+                                   ("shop.customer_location", "loc-customer")))
+    stage_collection(data_dir, "app-payments", "refunds")
+    with_shipping(tmp_path, monkeypatch, data_dir)
+    order_id, payment = paid_order(data_dir)
+
+    if unreadable == "invoices":
+        real = object_records.get_collection_record
+
+        def failing(collection, *args, **kwargs):
+            if collection == "invoices":
+                raise OSError("simulated: invoices unreadable")
+            return real(collection, *args, **kwargs)
+
+        monkeypatch.setattr(object_records, "get_collection_record", failing)
+        result = fulfil(payment)
+        monkeypatch.setattr(object_records, "get_collection_record", real)
+    else:
+        with failing_reads(unreadable, "shop_fulfillment.py") as fired:
+            result = fulfil(payment)
+        assert fired, "the simulated failure never reached the handler"
+
+    assert unreadable in result["skipped"], result
+    assert shipments(data_dir) == []
+    assert object_records.get_collection_record(
+        "orders", order_id, base_dir=data_dir)["status"] == "draft"
+
+    again = fulfil(payment)
+    assert again["confirmed"] and again["moved"] == 1
 
 
 def with_shipping(tmp_path, monkeypatch, data_dir):

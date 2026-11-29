@@ -21,6 +21,8 @@ be reconstructed later.
 import pathlib
 import shutil
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -460,6 +462,35 @@ def test_a_missing_stock_location_still_lets_the_receipt_stand(
     assert "stock_location" in result["warning"]
     assert result["order_status"] == "received"
     assert len(receipts(data_dir)) == 1
+
+
+@pytest.mark.parametrize("unreadable", ["stock_moves", "receipt_lines", "order_lines"])
+def test_an_unreadable_ledger_lands_nothing_and_says_so(tmp_path, monkeypatch, unreadable):
+    """An installed stock_moves that could not be read was taken for "stock
+    not installed; nothing to move", unreadable receipt lines for a receipt
+    with no lines, and unreadable PO lines put the goods on the shelf with
+    no cost (no price to stamp) -- each with nothing saying so. Now nothing
+    lands, the receipt stands, the result says the stock did not move, and
+    the next event for the receipt lands it once, costed."""
+    from test_findings_money_gates import failing_reads
+
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    created = receive(objects_root, order_id="po-1")
+    for move in purchases(data_dir):          # start from an unposted receipt
+        object_records.delete_collection_record("stock_moves", move["id"],
+                                                base_dir=data_dir)
+    with failing_reads(unreadable, "receipt_posting.py") as fired:
+        result = post_receipt(objects_root, created["receipt_id"])
+    assert fired, "the simulated failure never reached the handler"
+    assert result["moved"] == 0 and purchases(data_dir) == []
+    assert unreadable in result["stock_unreadable"]
+    assert "did not move" in result["warning"]
+    assert len(receipts(data_dir)) == 1
+
+    again = post_receipt(objects_root, created["receipt_id"])
+    assert again["moved"] == 1 and "stock_unreadable" not in again
+    assert purchases(data_dir)[0]["unit_cost_cents"] == "450"
+    assert post_receipt(objects_root, created["receipt_id"])["moved"] == 0
 
 
 def test_the_stock_location_falls_back_to_the_shops_own_setting(
