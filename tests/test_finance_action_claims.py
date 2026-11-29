@@ -156,3 +156,76 @@ def test_no_client_write_can_set_an_expense_generated_from(tmp_path, monkeypatch
             {"id": "e-squat", "description": "x", "incurred_on": "2026-06-15",
              "amount_cents": "1", "generated_from": "scans/abc"},
             base_dir=data_dir)
+
+
+# =============================================================================
+# reverse_journal: the period lock
+# =============================================================================
+
+FINANCE_OBJECTS = PACKAGES / "app-finance" / "objects"
+DAN = {"user_id": "dan", "roles": []}
+
+
+def q1_journal(tmp_path, monkeypatch):
+    import test_findings_actions as tfa
+    data_dir = tpl.setup_env(tmp_path, monkeypatch)
+    tfa.posted_journal_in_q1(data_dir)
+    return data_dir
+
+
+def mirrors(data_dir):
+    return [j for j in object_records.read_collection_records(
+        "fin_journals", base_dir=data_dir)
+        if j.get("generated_from") == "reversal:j-q1"]
+
+
+def test_a_reversal_of_a_closed_period_journal_names_the_period(
+        tmp_path, monkeypatch):
+    data_dir = q1_journal(tmp_path, monkeypatch)
+    result = execute(FINANCE_OBJECTS, "action_reverse_journal",
+                     {"journal_id": "j-q1", "_identity": DAN}).result
+    assert result["status"] == 409
+    assert "2026-01-01 to 2026-03-31" in result["error"]
+    assert mirrors(data_dir) == []
+
+
+def test_a_reversal_dated_in_an_open_period_posts_there(tmp_path, monkeypatch):
+    data_dir = q1_journal(tmp_path, monkeypatch)
+    result = execute(FINANCE_OBJECTS, "action_reverse_journal",
+                     {"journal_id": "j-q1", "date": "2026-04-01",
+                      "_identity": DAN}).result
+    assert result["status"] == 200 and result["posted"] is True, result
+    [mirror] = mirrors(data_dir)
+    assert mirror["date"] == "2026-04-01" and mirror["status"] == "posted"
+
+
+def test_a_reversal_cannot_be_dated_into_a_closed_period_either(
+        tmp_path, monkeypatch):
+    data_dir = q1_journal(tmp_path, monkeypatch)
+    result = execute(FINANCE_OBJECTS, "action_reverse_journal",
+                     {"journal_id": "j-q1", "date": "2026-03-31",
+                      "_identity": DAN}).result
+    assert result["status"] == 409 and mirrors(data_dir) == []
+    bad = execute(FINANCE_OBJECTS, "action_reverse_journal",
+                  {"journal_id": "j-q1", "date": "next tuesday",
+                   "_identity": DAN}).result
+    assert bad["status"] == 400 and mirrors(data_dir) == []
+
+
+def test_unreadable_closed_periods_refuse_the_reversal(tmp_path, monkeypatch):
+    """An unreadable lock is not an open one."""
+    data_dir = q1_journal(tmp_path, monkeypatch)
+    real = object_records.read_collection_records
+
+    def failing(collection, *a, **k):
+        if collection == "fin_closed_periods":
+            raise OSError("closed periods unreadable")
+        return real(collection, *a, **k)
+
+    monkeypatch.setattr(object_records, "read_collection_records", failing)
+    result = execute(FINANCE_OBJECTS, "action_reverse_journal",
+                     {"journal_id": "j-q1", "date": "2026-04-01",
+                      "_identity": DAN}).result
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+    assert result["status"] == 409 and "closed periods" in result["error"]
+    assert mirrors(data_dir) == []

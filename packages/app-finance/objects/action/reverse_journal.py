@@ -5,15 +5,38 @@ correction is a new compensating record (docs/logic-decisions.md #3). This
 action is the one-click version of that doctrine -- and the first real
 instance of a schema-derived action (the record's real verb, not an edit).
 
-POST payload: {"journal_id": "..."}. Allowed for the journal's owner or an
-admin (the executing identity arrives in request["_identity"]). Refuses
-non-posted journals and journals already reversed (generated_from scan).
-The mirror swaps every line's debit/credit, stamps kind=reversing +
-generated_from="reversal:{id}", and posts (a mirror of a balanced entry is
-balanced by construction; re-verified anyway).
+POST payload: {"journal_id": "...", "date"?: "YYYY-MM-DD"}. Allowed for
+the journal's owner or an admin (the executing identity arrives in
+request["_identity"]). Refuses non-posted journals and journals already
+reversed (generated_from scan). The mirror swaps every line's debit/credit,
+stamps kind=reversing + generated_from="reversal:{id}", and posts (a mirror
+of a balanced entry is balanced by construction; re-verified anyway).
+
+The period lock (docs/logic-decisions.md #7: a generated entry faces the
+same gates). The mirror is dated `date` when given, else the original's
+date, and is refused (409) when that date lies in a closed period of the
+journal's books -- or when the closed periods cannot be read, because an
+unreadable lock is not an open one. compose_posted_journal writes at the
+storage level, so hook_fin_journals never sees this entry; the check has to
+be here. Until 2026-11-28 it was not, and reversing a journal from a filed
+quarter posted a mirror INTO the filed quarter
+(bug-reports/2026-11-28-06-14-37-CST-reverse-journal-posts-into-closed-period).
+
+What was rejected: silently dating the mirror "today" when the original's
+period is closed. That is the usual answer in accounting, but it moves an
+entry between periods without anybody choosing to, and "today" may itself
+be closed or belong to a different set of books' calendar. Refusing names
+the closed period and asks for a date; the person correcting filed books
+picks the open period the correction belongs to.
+
+Not closed here: a period closed between this check and the write lands
+the mirror in it. Closing a period is a rare, deliberate admin act and the
+window is one request long; the lock that would close it (a schema rule
+against a date RANGE in another collection) does not exist.
 """
 
 import os
+import re
 
 import object_finance
 import object_records
@@ -50,6 +73,26 @@ def POST(request):
     if existing is not None:
         return {"status": 409, "error": f"Already reversed by journal {existing.get('id')}."}
 
+    date = str(request.get("date") or "").strip() or str(journal.get("date") or "")
+    if request.get("date") and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return {"status": 400, "error": "date must be YYYY-MM-DD"}
+    try:
+        period = object_finance.closed_period_for(
+            date, base_dir=base, owner_id=journal.get("owner_id", ""),
+            entity_id=journal.get("entity_id", ""), strict=True)
+    except Exception as exc:
+        return {"status": 409,
+                "error": ("Could not read the closed periods, so the reversal "
+                          f"was not posted: {str(exc)[:200]}")}
+    if period is not None:
+        return {"status": 409,
+                "error": (f"{date} falls in a closed period "
+                          f"({period.get('start_date')} to {period.get('end_date')}"
+                          f"{': ' + period['reason'] if period.get('reason') else ''}). "
+                          "Pass a date in an open period for the reversal."),
+                "closed_period": {"start_date": period.get("start_date", ""),
+                                  "end_date": period.get("end_date", "")}}
+
     lines = [
         l for l in object_records.read_collection_records("fin_journal_lines", base_dir=base)
         if l.get("journal_id") == journal_id
@@ -60,7 +103,7 @@ def POST(request):
     composed = object_finance.compose_posted_journal(
         base,
         generated_from=marker,
-        date=journal.get("date", ""),
+        date=date,
         description=f"Reversal of {journal.get('reference') or journal.get('description') or journal_id}",
         lines=[
             {

@@ -608,11 +608,6 @@ def test_the_period_gate_does_refuse_a_direct_write_into_a_closed_period(
     assert verdict["status"] == 409 and "are closed" in verdict["error"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: reverse_journal dates the mirror on the original date and "
-    "writes it through compose_posted_journal, which bypasses the closed-"
-    "period hook, so reversing a journal in a closed period posts INTO the "
-    "closed period, see config-inventory/hooks-actions.md"))
 def test_reversing_a_journal_in_a_closed_period_does_not_post_into_it(
         tmp_path, monkeypatch):
     data_dir = tpl.setup_env(tmp_path, monkeypatch)
