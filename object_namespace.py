@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal
@@ -19,6 +21,19 @@ OVERRIDES_DIR_ENV = "DBBASIC_OVERRIDES_DIR"
 
 _OBJECT_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _USER_OBJECT_RE = re.compile(r"^u_(\d+)_([A-Za-z][A-Za-z0-9_]{0,49})$")
+
+# iter_object_sources() listings, one per (roots, override root) asked for.
+# The value is (tree signature, sources); see _tree_signature for what the
+# signature is and why it is enough, and iter_object_sources for when a
+# listing is stored at all.
+_SOURCES_CACHE: dict[tuple, tuple[tuple, tuple["ObjectSource", ...]]] = {}
+_SOURCES_CACHE_LOCK = threading.Lock()
+_SOURCES_CACHE_MAX_KEYS = 32
+# A directory changed more recently than this when it was listed is not
+# cached: a second change inside the filesystem's timestamp granularity would
+# leave the same stat behind. The same margin object_identity's session cache
+# uses, comfortably above coarse (4-10 ms) granularities.
+_SOURCES_CACHE_RACY_NS = 50_000_000
 
 
 @dataclass(frozen=True)
@@ -195,9 +210,131 @@ def object_id_from_path(path: Path | str, root: Path | str) -> str:
 
 
 def iter_object_sources(roots: Iterable[Path] | None = None) -> list[ObjectSource]:
-    """List object source files from configured roots in deterministic order."""
+    """List object source files from configured roots in deterministic order.
+
+    The listing is a recursive glob of every root (about 16 ms for the 160
+    objects of a 57-package install) and it used to run on every call: once
+    per page for a site route the convention lookup misses, and again for
+    every collection question a schema-less name raises. It depends only on
+    which files and directories exist, so it is kept and re-used for as long
+    as every directory it walked still has the stat it had (_tree_signature).
+
+    Nothing in this process is told about writes: the server may be several
+    workers, and the daemon, the package installer and an operator's editor
+    all create and delete object files. Each call re-stats the directories
+    (one stat each, a few dozen microseconds in all) and lists again when any
+    of them moved. A listing is NOT stored when it cannot be trusted to show
+    its own staleness: a directory changed within the last
+    _SOURCES_CACHE_RACY_NS, or a symlink anywhere in the tree (a link's
+    target can change without touching any directory walked here). Those
+    calls simply list every time, as all calls did before.
+    """
     search_roots = list(roots) if roots is not None else get_object_roots()
     override_root = get_override_root()
+    try:
+        key = (
+            tuple(os.fspath(root) for root in search_roots),
+            None if override_root is None else os.fspath(override_root),
+        )
+        cached = _SOURCES_CACHE.get(key)
+    except TypeError:
+        return _list_object_sources(search_roots, override_root)
+    if cached is not None and _tree_signature_holds(cached[0]):
+        return list(cached[1])
+
+    # Signature first, listing second: a change that lands between the two
+    # leaves a signature older than the listing, which the next call rejects.
+    signature = _tree_signature(search_roots, override_root)
+    listed_at = time.time_ns()
+    sources = _list_object_sources(search_roots, override_root)
+    with _SOURCES_CACHE_LOCK:
+        if signature is not None and _tree_signature_settled(signature, listed_at):
+            if key not in _SOURCES_CACHE and len(_SOURCES_CACHE) >= _SOURCES_CACHE_MAX_KEYS:
+                _SOURCES_CACHE.clear()
+            _SOURCES_CACHE[key] = (signature, tuple(sources))
+        else:
+            _SOURCES_CACHE.pop(key, None)
+    return sources
+
+
+def _tree_signature(roots: list[Path], override_root: Path | None) -> tuple | None:
+    """Stat of every directory a listing of `roots` walks, or None when the
+    tree holds something a stat cannot vouch for.
+
+    One (path, _directory_stat) pair per directory. That is enough to notice
+    every way the listing can change:
+
+    - a file or directory created, deleted or renamed moves the mtime of the
+      directory that holds it (a new subdirectory moves its parent's);
+    - ctime moves with chmod and with utime, so a directory made unreadable,
+      or one whose mtime a restore (rsync -a, tar) set back, still differs;
+    - inode and device catch a root replaced, remounted or reached through a
+      different working directory (roots may be relative paths), and an
+      override root that starts or stops being one of the roots.
+
+    A symlink is the exception: what it resolves to is decided outside the
+    directories walked here, so a tree holding any is never cached (None).
+    The walk follows what the glob follows: real directories, not links.
+    """
+    entries: list[tuple] = []
+    if override_root is not None:
+        text = os.fspath(override_root)
+        entries.append((text, _directory_stat(text)))
+    for root in roots:
+        text = os.fspath(root)
+        found = _directory_stat(text)
+        entries.append((text, found))
+        if found is None:
+            continue
+        pending = [text]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as scan:
+                    for entry in scan:
+                        if entry.is_symlink():
+                            return None
+                        if entry.is_dir(follow_symlinks=False):
+                            entries.append((entry.path, _directory_stat(entry.path)))
+                            pending.append(entry.path)
+            except OSError:
+                return None
+    return tuple(entries)
+
+
+def _directory_stat(path: str) -> tuple[int, int, int, int] | None:
+    """(mtime_ns, ctime_ns, inode, device) of a directory; None when the
+    path is missing or is not a directory (a listing skips both alike)."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if (info.st_mode & 0o170000) != 0o040000:
+        return None
+    return (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)
+
+
+def _tree_signature_holds(signature: tuple) -> bool:
+    """True when every directory still has exactly the stat recorded."""
+    for path, recorded in signature:
+        if _directory_stat(path) != recorded:
+            return False
+    return True
+
+
+def _tree_signature_settled(signature: tuple, listed_at_ns: int) -> bool:
+    """False when any directory changed too recently for its stat to prove
+    that nothing changed after it was listed."""
+    for _path, recorded in signature:
+        if recorded is not None and listed_at_ns - max(recorded[0], recorded[1]) < _SOURCES_CACHE_RACY_NS:
+            return False
+    return True
+
+
+def _list_object_sources(
+    search_roots: list[Path],
+    override_root: Path | None,
+) -> list[ObjectSource]:
     sources: list[ObjectSource] = []
 
     for root in search_roots:
