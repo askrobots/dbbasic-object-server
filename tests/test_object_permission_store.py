@@ -91,7 +91,7 @@ def test_starter_policy_validates_and_clears_readiness(tmp_path):
     policy = object_permission_store.replace_policy(payload, tmp_path)
 
     assert policy.access_mode == "role_based"
-    assert len(policy.rules) == 6
+    assert len(policy.rules) == 5
 
     readiness = object_permission_status.readiness_status(
         object_permission_status.policy_status(base_dir=tmp_path),
@@ -134,8 +134,15 @@ def test_starter_policy_decisions(tmp_path):
     assert not object_permissions.check_permission(
         anonymous, "create", policy=policy, collection="dbbasic_probe"
     ).allowed
-    assert object_permissions.check_permission(
+    # Nothing names secret_tool, so a signed-in user cannot run it: the
+    # starter policy used to say "signed-in users can read and run objects"
+    # with no resource, which made every object and collection theirs
+    # (tests/test_starter_policy_scope.py).
+    assert not object_permissions.check_permission(
         registered, "execute", policy=policy, object_id="secret_tool"
+    ).allowed
+    assert not object_permissions.check_permission(
+        registered, "read", policy=policy, collection="contacts"
     ).allowed
     assert object_permissions.check_permission(
         registered, "update", policy=policy, collection="dbbasic_probe"

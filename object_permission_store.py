@@ -165,9 +165,21 @@ def starter_policy_payload() -> dict[str, Any]:
 
     Role-based, with the smallest grants that keep a public staging site
     working once enforcement is on: anonymous visitors can run the public
-    pages and read the probe demo records; signed-in users can run objects
-    and write probe records. Admin-role subjects bypass rules entirely.
-    Deployments should edit this per app rather than widen it in place.
+    pages and read the probe demo records; signed-in users can write probe
+    records. Admin-role subjects bypass rules entirely. Deployments should edit
+    this per app rather than widen it in place.
+
+    There is deliberately no rule for `registered` (or `public`) without a
+    collection or an object_id. It used to be here -- "signed-in users can
+    read and run objects" -- and a rule that names no resource matches every
+    resource, so every signed-in account could run every object (runners,
+    sweepers, hooks, generators a package gives only to a manager) and read
+    every collection, and the row filters packages ship decided nothing: the
+    engine returns the first allow rule that matches and never compares it
+    with the others. What users may reach is what the installed packages'
+    rules (and the operator's own, written per resource) grant.
+    GET /permissions/unshipped flags such a rule as "wide" on a box that
+    still has one. tests/test_starter_policy_scope.py pins this.
     """
     return {
         "access_mode": "role_based",
@@ -199,12 +211,6 @@ def starter_policy_payload() -> dict[str, Any]:
                 "actions": ["read"],
                 "collection": "dbbasic_probe",
                 "reason": "probe records are public demo data",
-            },
-            {
-                "effect": "allow",
-                "principal": "registered",
-                "actions": ["read", "execute"],
-                "reason": "signed-in users can read and run objects",
             },
             {
                 "effect": "allow",

@@ -237,9 +237,18 @@ def test_public_url_must_be_https_except_on_this_machine(value, expected):
     assert object_signup.public_url({object_signup.PUBLIC_URL_ENV: value}) == expected
 
 
-def test_the_starter_policy_blocks_open_signup():
+def test_the_starter_policy_no_longer_blocks_open_signup_but_the_rule_it_used_to_carry_does():
     starter = object_permissions.policy_from_dict(object_permission_store.starter_policy_payload())
-    assert object_signup.unscoped_registered_rules(starter)
+    assert object_signup.unscoped_registered_rules(starter) == []
+
+    # The rule the starter policy used to ship, still present on a box that
+    # started from it and that nobody removed.
+    legacy = object_permissions.policy_from_dict({
+        "access_mode": "role_based",
+        "rules": [{"effect": "allow", "principal": "registered", "actions": ["read", "execute"],
+                   "reason": "signed-in users can read and run objects"}],
+    })
+    assert object_signup.unscoped_registered_rules(legacy)
 
     scoped = object_permissions.PermissionPolicy(rules=(
         object_permissions.PermissionRule.allow("registered", ["read", "create"], collection="notes", row_filter={"owner_id": "$user_id"}),
