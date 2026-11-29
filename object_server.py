@@ -929,6 +929,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
             await _handle_permissions_audit(send, method, query, headers)
             return
 
+        if path == http_api_contract.PERMISSIONS_UNSHIPPED_PATH:
+            await _handle_permissions_unshipped(send, method, headers)
+            return
+
         if path == http_api_contract.EVENTS_PATH:
             await _handle_events(send, method, query, body, headers)
             return
@@ -4976,6 +4980,52 @@ async def _handle_permissions_check(
             "decision": object_permissions.decision_to_dict(decision),
         },
     )
+
+
+async def _handle_permissions_unshipped(
+    send,
+    method: str,
+    headers: dict[str, str],
+) -> None:
+    """GET /permissions/unshipped: the rules in the active policy that no
+    installed package ships (object_packages.unshipped_permission_rules).
+
+    Read-only and admin-gated like the policy it describes. It exists
+    because an upgrade removes only what it can prove a package shipped;
+    everything else it leaves and reports once, in an install response
+    that scrolls away. This is the same list, on demand, for the whole box.
+    """
+    gate_error = _permissions_gate_error(headers)
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+
+    if method != "GET":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+
+    try:
+        report = object_packages.unshipped_permission_rules(
+            roots=_package_roots(),
+            base_dir=_data_dir(),
+        )
+    except ValueError as exc:
+        await _send_json(
+            send,
+            {"status": "error", "error": f"Permission policy is invalid: {exc}"},
+            status=500,
+        )
+        return
+    except OSError as exc:
+        await _send_json(
+            send,
+            {"status": "error", "error": f"Could not read permission policy: {exc}"},
+            status=500,
+        )
+        return
+
+    await _send_json(send, {"status": "ok", **report})
 
 
 async def _handle_permissions_audit(

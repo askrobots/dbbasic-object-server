@@ -1,4 +1,8 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "thread_comments", "reason": "replaced by the published-or-own reads: without a row filter removed, flagged and pending comments were readable by anybody signed in (bug-reports/2026-11-28-06-14-40)"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "thread_comments", "row_filter": {"owner_id": "$user_id"}, "reason": "an earlier version's combined grant, since split into the write rule and the read rules this package ships"}
+  ],
   "rules": [
     {
       "effect": "allow",

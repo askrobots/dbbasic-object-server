@@ -83,6 +83,7 @@ def test_contract_keeps_objects_paths_as_public_surface():
     assert http_api_contract.PERMISSIONS_STATUS_PATH == "/permissions/status"
     assert http_api_contract.PERMISSIONS_CHECK_PATH == "/permissions/check"
     assert http_api_contract.PERMISSIONS_AUDIT_PATH == "/permissions/audit"
+    assert http_api_contract.PERMISSIONS_UNSHIPPED_PATH == "/permissions/unshipped"
 
 
 def test_contract_keeps_existing_introspection_query_flags():
@@ -409,6 +410,11 @@ def test_contract_keeps_existing_introspection_query_flags():
             "permissions_audit",
             {"status": "ok", "entries": [], "count": 0},
         ),
+        (
+            "permissions_unshipped",
+            {"status": "ok", "rules": [], "count": 0, "policy_rules": 0,
+             "installed_packages": [], "warnings": []},
+        ),
     ],
 )
 def test_existing_client_response_shapes_have_required_fields(response_name, payload):
@@ -509,6 +515,7 @@ def test_http_contract_doc_mentions_required_compatibility_surface():
         "GET /permissions/status",
         "POST /permissions/check",
         "GET /permissions/audit",
+        "GET /permissions/unshipped",
         "source=true",
         "state=true",
         "metadata=true",

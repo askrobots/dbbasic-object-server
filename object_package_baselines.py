@@ -15,7 +15,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from object_versions import DEFAULT_DATA_DIR
 
@@ -46,6 +46,23 @@ def load_baseline(package_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -
         return None
 
 
+def list_baselines(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> dict[str, dict[str, Any]]:
+    """Every readable recorded baseline, keyed by package id.
+
+    A package with a baseline is an installed package: this directory is the
+    only record of that. Unreadable files are skipped, as load_baseline does.
+    """
+    root = Path(base_dir) / BASELINES_DIR
+    if not root.is_dir():
+        return {}
+    baselines: dict[str, dict[str, Any]] = {}
+    for path in sorted(root.glob("*.json")):
+        baseline = load_baseline(path.stem, base_dir=base_dir)
+        if isinstance(baseline, dict):
+            baselines[path.stem] = baseline
+    return baselines
+
+
 def record_baseline(
     package_id: str,
     *,
@@ -53,6 +70,7 @@ def record_baseline(
     objects: Mapping[str, str],
     schemas: Mapping[str, str],
     schema_bodies: Mapping[str, Any] | None = None,
+    permissions: Iterable[Mapping[str, Any]] | None = None,
     installed_at: str | None = None,
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> dict[str, Any]:
@@ -63,6 +81,16 @@ def record_baseline(
     lists instead of only detecting a hash mismatch (see
     docs/upgrade-and-customization.md, Rule 3: Data Fields That Survive
     Schema Upgrades).
+
+    `permissions` is the list of permission rules the package shipped, as
+    rule dicts. It is what lets the NEXT install tell "a rule this package
+    used to ship and no longer does" (retire it) from "a rule somebody else
+    wrote" (leave it): the `package` tag on a live rule says who added it,
+    not whether it is still the rule that was shipped. The key is written
+    only when the caller passes a list, and its ABSENCE is meaningful -- a
+    baseline stamped before permissions were recorded says nothing about
+    what was shipped, which is not the same as "shipped no rules" (see
+    object_packages._permission_retractions).
     """
     baseline = {
         "package": package_id,
@@ -72,6 +100,8 @@ def record_baseline(
         "schemas": dict(schemas),
         "schema_bodies": {k: v for k, v in (schema_bodies or {}).items()},
     }
+    if permissions is not None:
+        baseline["permissions"] = [dict(rule) for rule in permissions]
     _write_baseline(baseline, baseline_path(package_id, base_dir=base_dir))
     return baseline
 

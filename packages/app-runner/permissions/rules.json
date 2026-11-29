@@ -1,4 +1,7 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "template_runs", "reason": "replaced by the owner-filtered read: without a row filter every signed-in user read every other user's runs (bug-reports/2026-11-28-06-14-31)"}
+  ],
   "rules": [
     {
       "effect": "allow",

@@ -641,7 +641,13 @@ curl -s -X POST https://dbbasic.example.com/packages/app-shell/install \
 
 (swap `app-shell` for whichever package changed; `DBBASIC_ENABLE_PACKAGE_INSTALLS`
 must be `true`). Check the response's `install.objects[].status` — `"updated"`
-means a real change landed, `"unchanged"` means nothing to sync. A schema-only
+means a real change landed, `"unchanged"` means nothing to sync. Read
+`install.permission_retractions` too: it lists every permission rule the
+install removed because the package withdrew it, and every rule it left in
+place for you to decide about (`GET /permissions/unshipped` shows those for
+the whole box; see "Package Rules And Upgrades" in
+[`permissions-model.md`](permissions-model.md)). A package's tightened
+permission rules do not reach a running box until it is reinstalled. A schema-only
 change can also go straight to `PUT /admin/schemas/{collection}` with the
 updated schema JSON, same admin-token gate. Either way, **restart the
 service afterward** — object modules are cached in the running process, so

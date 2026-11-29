@@ -1,4 +1,7 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "site_return_form", "reason": "superseded: the return form's execute grant is now the public one this package ships"}
+  ],
   "rules": [
     {
       "effect": "allow",

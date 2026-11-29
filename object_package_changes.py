@@ -138,6 +138,49 @@ def dry_run_change_details(plan: Mapping[str, Any]) -> dict[str, Any]:
     """Return compact dry-run details safe for package change history."""
     package = plan.get("package")
     summary = package if isinstance(package, Mapping) else {}
+    details = _plan_counts(plan, summary)
+    details.update(_permission_retraction_details(plan.get("permission_retractions")))
+    return details
+
+
+def _permission_retraction_details(entries: Any) -> dict[str, Any]:
+    """What an install did (or a dry run would do) to rules already in the
+    policy, for the durable record.
+
+    Everything else in these details is a count, because the artifact can be
+    read back from the package. A removed permission rule cannot: once it is
+    out of the policy this log is the only place that says what it was, and
+    "an upgrade took a grant away" is exactly the event an operator comes
+    here to reconstruct. So a rule that is removed or changes hands is kept
+    whole. That happens once per rule, so it is bounded by the number of
+    rules packages ever retire. A rule that was only LEFT in place is
+    reported again by every install until somebody deals with it, so those
+    are counted, not copied (GET /permissions/unshipped lists them in full).
+
+    Both keys are absent when there is nothing to say, which is every
+    install that retires nothing.
+    """
+    if not isinstance(entries, list):
+        return {}
+    changed = []
+    kept: dict[str, int] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("action") == "keep":
+            because = str(entry.get("because") or "kept")
+            kept[because] = kept.get(because, 0) + 1
+        else:
+            changed.append(_json_safe_value(dict(entry)))
+    details: dict[str, Any] = {}
+    if changed:
+        details["permission_retractions"] = changed
+    if kept:
+        details["permission_rules_kept"] = kept
+    return details
+
+
+def _plan_counts(plan: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "package": {
             "id": summary.get("id"),

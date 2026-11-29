@@ -1,4 +1,7 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "system_kitchen_attention", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"}
+  ],
   "rules": [
     {
       "effect": "allow",

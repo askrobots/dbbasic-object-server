@@ -842,6 +842,12 @@ The first install contract is intentionally conservative:
   `package` provenance, and merged into the deployment policy, skipping rules
   that already exist so reinstalls stay idempotent; invalid fragments block
   the install
+- before that merge, rules the package has withdrawn are retired: a live rule
+  tagged as this package's and identical to one in the package's recorded
+  baseline that it no longer ships, or to one in the fragment's `retracted`
+  list, is removed and reported in `permission_retractions`; untagged and
+  hand-edited rules are left and reported (permissions-model.md, "Package
+  Rules And Upgrades")
 - migrations are rejected until explicit run semantics are added
 
 Package change history lives here:

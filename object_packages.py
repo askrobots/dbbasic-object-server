@@ -14,6 +14,7 @@ import json
 import os
 import re
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -217,6 +218,27 @@ def dry_run_package(
         )
         for entry in package["permissions"]
     ]
+    # What the install would do to rules ALREADY in the policy: the ones this
+    # package no longer ships (see _permission_retractions). A fragment that
+    # cannot be read has already put its warning above; an unreadable policy
+    # is the install's error to raise, as it is for the merge counts.
+    permission_retractions: list[dict[str, Any]] = []
+    try:
+        shipped_rules, retracted_rules = _package_permission_rules(
+            package, package_dir, package_id=package_id)
+        permission_retractions, _ = _plan_permission_retractions(
+            package_id,
+            shipped=shipped_rules,
+            retracted=retracted_rules,
+            baseline=object_package_baselines.load_baseline(package_id, base_dir=base),
+            policy=object_permission_store.load_policy(base),
+            base_dir=base,
+        )
+    except PackageInstallError as exc:
+        if str(exc) not in warnings:
+            warnings.append(str(exc))
+    except ValueError:
+        pass
     seed = [
         _seed_change(entry, package_dir=package_dir, base_dir=base, warnings=warnings)
         for entry in package["seed"]
@@ -286,6 +308,7 @@ def dry_run_package(
         "objects": objects,
         "schemas": schemas,
         "permissions": permissions,
+        "permission_retractions": permission_retractions,
         "seed": seed,
         "migrations": migrations,
         "schedules": schedules,
@@ -396,6 +419,8 @@ def install_package(
     for entry, planned in zip(package["permissions"], plan["permissions"], strict=True):
         rules = _load_permission_rules(package_dir, entry, package_id=package_id)
         permission_writes.append((planned, rules))
+    shipped_rules, retracted_rules = _package_permission_rules(
+        package, package_dir, package_id=package_id)
 
     restore_point = before_write(plan) if before_write is not None else None
 
@@ -601,6 +626,18 @@ def install_package(
             }
         )
 
+    # Retire before merging: the rules this package used to ship and no
+    # longer does leave the policy first, then this version's are appended.
+    # The reverse order would leave a tightened rule in force beside the
+    # wide one it replaces between the two writes.
+    installed_retractions = _apply_permission_retractions(
+        package_id,
+        shipped=shipped_rules,
+        retracted=retracted_rules,
+        baseline=existing_baseline,
+        base_dir=base,
+    )
+
     installed_permissions = []
     for planned, rules in permission_writes:
         total, added = _merge_permission_rules(rules, base_dir=base)
@@ -640,6 +677,9 @@ def install_package(
         objects=new_baseline_objects,
         schemas=new_baseline_schemas,
         schema_bodies=new_baseline_schema_bodies,
+        # What this version shipped, so the next install can retire what it
+        # no longer does (see _permission_retractions).
+        permissions=[_rule_baseline_payload(rule) for rule in shipped_rules],
         base_dir=base,
     )
 
@@ -656,6 +696,7 @@ def install_package(
         "objects": installed_objects,
         "schemas": installed_schemas,
         "permissions": installed_permissions,
+        "permission_retractions": installed_retractions,
         "seed": installed_seed,
         "migrations": plan["migrations"],
         "schedules": installed_schedules,
@@ -1832,6 +1873,21 @@ def _load_permission_rules(
     *,
     package_id: str,
 ) -> list[object_permissions.PermissionRule]:
+    return _load_permission_fragment(package_dir, entry, package_id=package_id)[0]
+
+
+def _load_permission_fragment(
+    package_dir: Path,
+    entry: Mapping[str, str],
+    *,
+    package_id: str,
+) -> tuple[list[object_permissions.PermissionRule], list[object_permissions.PermissionRule]]:
+    """One fragment file as (rules it ships, rules it retracts).
+
+    `retracted` is optional and has the same rule shape as `rules`; see
+    `_permission_retractions` for what it does and why it exists. A fragment
+    that is a bare list has no retractions.
+    """
     source = _package_file(package_dir, entry["path"])
     try:
         payload = json.loads(source.read_text(encoding="utf-8"))
@@ -1859,7 +1915,59 @@ def _load_permission_rules(
             raise PackageInstallError(
                 f"Package permission rule is invalid in {entry['path']}: {exc}"
             ) from exc
-    return rules
+
+    retracted_payload = payload.get("retracted", []) if isinstance(payload, dict) else []
+    if not isinstance(retracted_payload, list):
+        raise PackageInstallError(
+            f"Package permissions retracted must be a list: {entry['path']}"
+        )
+    retracted = []
+    for rule_payload in retracted_payload:
+        if not isinstance(rule_payload, dict):
+            raise PackageInstallError(
+                f"Package permissions retracted rules must be objects: {entry['path']}"
+            )
+        try:
+            retracted.append(
+                object_permissions.rule_from_dict({**rule_payload, "package": package_id})
+            )
+        except ValueError as exc:
+            raise PackageInstallError(
+                f"Package retracted permission rule is invalid in {entry['path']}: {exc}"
+            ) from exc
+    return rules, retracted
+
+
+def _package_permission_rules(
+    package: Mapping[str, Any],
+    package_dir: Path,
+    *,
+    package_id: str,
+) -> tuple[list[object_permissions.PermissionRule], list[object_permissions.PermissionRule]]:
+    """Everything a package ships and everything it retracts, across all of
+    its fragment files.
+
+    Retirement is decided per PACKAGE, not per file: a rule moved from one
+    fragment to another has not been retired. A rule that is both shipped
+    and retracted is a contradiction the installer will not guess about --
+    whichever it applied last would win -- so it blocks the install like any
+    other invalid fragment.
+    """
+    shipped: list[object_permissions.PermissionRule] = []
+    retracted: list[object_permissions.PermissionRule] = []
+    for entry in package["permissions"]:
+        rules, gone = _load_permission_fragment(package_dir, entry, package_id=package_id)
+        shipped.extend(rules)
+        retracted.extend(gone)
+    shipped_keys = {_rule_merge_key(rule) for rule in shipped}
+    for rule in retracted:
+        if _rule_merge_key(rule) in shipped_keys:
+            target = rule.collection or rule.object_id or "everything"
+            raise PackageInstallError(
+                f"Package {package_id} both ships and retracts a permission rule: "
+                f"{rule.effect} {rule.principal} {sorted(rule.actions)} on {target}"
+            )
+    return shipped, retracted
 
 
 def _rule_merge_key(rule: object_permissions.PermissionRule) -> str:
@@ -1869,12 +1977,346 @@ def _rule_merge_key(rule: object_permissions.PermissionRule) -> str:
     return json.dumps(payload, sort_keys=True)
 
 
+# ---------------------------------------------------------------------------
+# Retiring rules a package no longer ships
+#
+# THE PROBLEM. _merge_permission_rules only appends. A package that deleted
+# a rule (2026-11-28: fourteen public execute grants for objects nothing
+# ships) or tightened one (template_runs and thread_comments reads gained a
+# row filter -- a different rule, by the merge key) fixed FRESH installs
+# only. A box that already had the package kept the old, wider rule beside
+# the new one, and an allow that is still in the policy still allows.
+#
+# WHAT IS KNOWN ABOUT A LIVE RULE. Its `package` tag: who appended it. That
+# has been stamped since the first merge, but it is not enough on its own to
+# remove anything, because the operator edits policy by GET / change / PUT
+# and the tag rides along: a rule tagged app-notes that app-notes does not
+# ship is EITHER what an old app-notes shipped OR the operator's edit of it.
+# Removing every such rule would undo the operator's work on every upgrade
+# (docs/upgrade-and-customization.md: an upgrade replaces the package layer
+# and never the local one).
+#
+# SO A RULE IS REMOVED ONLY WHEN TWO THINGS AGREE: the live rule is tagged
+# as this package's, AND it is identical (the merge key: everything but
+# `reason`) to a rule this package is KNOWN to have shipped and no longer
+# ships. "Known" comes from one of two places:
+#
+#   1. the recorded baseline (`permissions` in data/package_baselines/
+#      <id>.json, written by every install from now on): what the installed
+#      version shipped. Baseline minus shipped is retired automatically, the
+#      same three-way comparison objects and schemas already get.
+#   2. the fragment's `retracted` list: rules an earlier version shipped,
+#      written out by the package author. This is the only thing that
+#      reaches a box installed before (1) existed, which has no record of
+#      what it was given.
+#
+# An operator's edit changes the key, so it matches neither; an operator's
+# own rule has no tag. Both are left and REPORTED, as is a tagged rule
+# nothing accounts for (`unaccounted`): the installer says what it saw and
+# a person decides. GET /permissions/unshipped lists them at any time.
+#
+# WHAT WAS REJECTED.
+#   - Treating the tag as ownership and dropping every tagged rule the
+#     package does not ship: see above, it destroys edits.
+#   - Removing an untagged rule identical to a retired one. It was in the
+#     policy before the package was installed (the merge skipped it and
+#     never tagged it), so it is the operator's; it is reported instead,
+#     because it is now the only thing keeping that grant alive.
+#   - Withholding a rule the operator deleted. Re-adding a shipped rule that
+#     is missing is the existing append behaviour and is left alone here: a
+#     reinstall is also how a wiped policy gets its package rules back.
+#
+# Two packages may ship the same rule; only the first to install is tagged.
+# When that one retires the rule and another installed package's baseline
+# still lists it, the rule changes hands instead of disappearing.
+# ---------------------------------------------------------------------------
+
+
+def _rule_baseline_payload(rule: object_permissions.PermissionRule) -> dict[str, Any]:
+    payload = object_permissions.rule_to_dict(rule)
+    payload.pop("package", None)
+    return payload
+
+
+def _baseline_permission_rules(
+    baseline: Mapping[str, Any] | None,
+) -> list[object_permissions.PermissionRule] | None:
+    """The rules a recorded baseline says were shipped, or None when it does
+    not say (no baseline, one from before permissions were recorded, or one
+    that cannot be read as rules). None means "unknown", never "no rules"."""
+    if not isinstance(baseline, Mapping) or "permissions" not in baseline:
+        return None
+    recorded = baseline["permissions"]
+    if not isinstance(recorded, list):
+        return None
+    try:
+        return [object_permissions.rule_from_dict(payload) for payload in recorded]
+    except ValueError:
+        return None
+
+
+def _other_package_shippers(package_id: str, *, base_dir: Path) -> dict[str, str]:
+    """merge key -> another installed package whose baseline lists that rule."""
+    shippers: dict[str, str] = {}
+    baselines = object_package_baselines.list_baselines(base_dir=base_dir)
+    for other_id, baseline in sorted(baselines.items()):
+        if other_id == package_id:
+            continue
+        for rule in _baseline_permission_rules(baseline) or ():
+            shippers.setdefault(_rule_merge_key(rule), other_id)
+    return shippers
+
+
+def _permission_retractions(
+    policy_rules: Iterable[object_permissions.PermissionRule],
+    *,
+    package_id: str,
+    shipped: Iterable[object_permissions.PermissionRule],
+    retracted: Iterable[object_permissions.PermissionRule],
+    baseline_rules: Iterable[object_permissions.PermissionRule] | None,
+    other_shippers: Callable[[], Mapping[str, str]],
+) -> tuple[list[dict[str, Any]], tuple[object_permissions.PermissionRule, ...]]:
+    """Decide what an install does to the rules already in the policy.
+
+    Pure: returns (report entries, the policy's rules afterwards) and
+    writes nothing, so a dry run and an install cannot disagree. New rules
+    are not added here (_merge_permission_rules appends them afterwards).
+
+    Each entry is `{"action", "because", "why", "rule"}`:
+
+    - `remove` -- tagged as this package's and identical to a rule it
+      retracts (`because: "retracted"`) or shipped at the last install and
+      no longer ships (`"no_longer_shipped"`).
+    - `reassign` -- the same, but another installed package still ships the
+      rule (`"still_shipped_by:<id>"`): the tag moves to it.
+    - `keep` -- left in place and worth a person's attention: an untagged
+      rule identical to a retired one (`"operator_rule"`), or a rule tagged
+      as this package's that it neither ships nor retires
+      (`"unaccounted"`).
+    """
+    shipped_keys = {_rule_merge_key(rule) for rule in shipped}
+    retire: dict[str, tuple[str, str]] = {}
+    for rule in retracted:
+        retire[_rule_merge_key(rule)] = (
+            "retracted",
+            rule.reason or "retracted by the package",
+        )
+    for rule in baseline_rules or ():
+        key = _rule_merge_key(rule)
+        if key not in shipped_keys:
+            retire.setdefault(
+                key,
+                ("no_longer_shipped", "shipped by the installed version and not by this one"),
+            )
+
+    entries: list[dict[str, Any]] = []
+    remaining: list[object_permissions.PermissionRule] = []
+    shippers: Mapping[str, str] | None = None
+    for rule in policy_rules:
+        key = _rule_merge_key(rule)
+        payload = object_permissions.rule_to_dict(rule)
+        if key in retire and rule.package == package_id:
+            because, why = retire[key]
+            if shippers is None:
+                shippers = other_shippers()
+            other = shippers.get(key)
+            if other is not None:
+                entries.append({
+                    "action": "reassign",
+                    "because": f"still_shipped_by:{other}",
+                    "why": f"{why}; {other} still ships it, so it is now recorded as {other}'s",
+                    "rule": payload,
+                })
+                remaining.append(replace(rule, package=other))
+            else:
+                entries.append({"action": "remove", "because": because, "why": why, "rule": payload})
+            continue
+        if key in retire and rule.package is None:
+            entries.append({
+                "action": "keep",
+                "because": "operator_rule",
+                "why": (
+                    f"identical to a rule {package_id} has withdrawn ({retire[key][1]}), but "
+                    "not recorded as installed by it, so it is treated as yours and left in "
+                    "place; delete it from the policy if you do not want it"
+                ),
+                "rule": payload,
+            })
+        elif key not in retire and rule.package == package_id and key not in shipped_keys:
+            entries.append({
+                "action": "keep",
+                "because": "unaccounted",
+                "why": (
+                    f"recorded as installed by {package_id}, which neither ships nor "
+                    "retracts it: either edited by hand, or shipped by a version from "
+                    "before this box recorded what packages ship. Left in place; delete "
+                    "it, or remove its package tag to keep it as your own"
+                ),
+                "rule": payload,
+            })
+        remaining.append(rule)
+    return entries, tuple(remaining)
+
+
+def _plan_permission_retractions(
+    package_id: str,
+    *,
+    shipped: list[object_permissions.PermissionRule],
+    retracted: list[object_permissions.PermissionRule],
+    baseline: Mapping[str, Any] | None,
+    policy: object_permissions.PermissionPolicy,
+    base_dir: Path,
+) -> tuple[list[dict[str, Any]], tuple[object_permissions.PermissionRule, ...]]:
+    return _permission_retractions(
+        policy.rules,
+        package_id=package_id,
+        shipped=shipped,
+        retracted=retracted,
+        baseline_rules=_baseline_permission_rules(baseline),
+        other_shippers=lambda: _other_package_shippers(package_id, base_dir=base_dir),
+    )
+
+
+_RETRACTION_STATUS = {"remove": "removed", "reassign": "reassigned", "keep": "kept"}
+
+
+def _apply_permission_retractions(
+    package_id: str,
+    *,
+    shipped: list[object_permissions.PermissionRule],
+    retracted: list[object_permissions.PermissionRule],
+    baseline: Mapping[str, Any] | None,
+    base_dir: Path,
+) -> list[dict[str, Any]]:
+    """Retire this package's withdrawn rules from the policy; return the
+    report entries with a `status`. Runs BEFORE the merge appends this
+    version's rules, so a tightened rule is never in force beside the wide
+    one it replaces, not even between the two writes."""
+    try:
+        policy = object_permission_store.load_policy(base_dir)
+    except ValueError:
+        if shipped or retracted or _baseline_permission_rules(baseline):
+            raise
+        # A package with no rules, now or at its last install, has nothing
+        # to retire and nothing to merge; an unreadable policy was never its
+        # install's to fail on, and still is not.
+        return []
+    entries, remaining = _plan_permission_retractions(
+        package_id,
+        shipped=shipped,
+        retracted=retracted,
+        baseline=baseline,
+        policy=policy,
+        base_dir=base_dir,
+    )
+    if any(entry["action"] != "keep" for entry in entries):
+        object_permission_store.save_policy(
+            object_permissions.PermissionPolicy(
+                access_mode=policy.access_mode,
+                rules=remaining,
+                roles=policy.roles,
+                user_roles=policy.user_roles,
+                admin_roles=policy.admin_roles,
+            ),
+            base_dir=base_dir,
+        )
+    return [{**entry, "status": _RETRACTION_STATUS[entry["action"]]} for entry in entries]
+
+
+def unshipped_permission_rules(
+    *,
+    roots: Iterable[Path | str] = (PACKAGES_DIR,),
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """The rules in the active policy that no installed package ships.
+
+    The standing answer to "what is in my policy that did not come from the
+    apps I have, as they are now?" -- what an upgrade's `permission_
+    retractions` reports per package, for the whole box at once and without
+    installing anything. Read-only.
+
+    An installed package is one with a recorded baseline; what it ships is
+    read from its package directory under `roots` (first root that has it
+    wins, the way the server resolves a package id). Each listed rule has a
+    `state`:
+
+    - `operator` -- no package tag: written by hand, or by a tool.
+    - `retracted` -- tagged for an installed package whose files retract it:
+      the next install of that package removes it.
+    - `unaccounted` -- tagged for an installed package that neither ships
+      nor retracts it: an edited package rule, or one from an older version.
+    - `package_missing` -- tagged for a package that is not installed, or
+      whose files are not on this box.
+
+    A rule identical to one an installed package ships is not listed,
+    whoever it is tagged for. Raises ValueError for an unreadable policy.
+    """
+    base = resolve_base_dir(base_dir)
+    policy = object_permission_store.load_policy(base)
+    installed = sorted(object_package_baselines.list_baselines(base_dir=base))
+
+    shipped_keys: set[str] = set()
+    retracted_keys: dict[str, set[str]] = {}
+    readable: set[str] = set()
+    warnings: list[str] = []
+    for package_id in installed:
+        if not validate_package_id(package_id):
+            continue
+        package_dir = next(
+            (Path(root) / package_id for root in roots
+             if (Path(root) / package_id / MANIFEST_FILE).is_file()),
+            None,
+        )
+        if package_dir is None:
+            continue
+        try:
+            package = _load_package(package_id, package_dir)
+            shipped, retracted = _package_permission_rules(
+                package, package_dir, package_id=package_id)
+        except (InvalidPackageManifestError, PackageInstallError, PackageNotFoundError) as exc:
+            warnings.append(f"{package_id}: {exc}")
+            continue
+        readable.add(package_id)
+        shipped_keys.update(_rule_merge_key(rule) for rule in shipped)
+        retracted_keys[package_id] = {_rule_merge_key(rule) for rule in retracted}
+
+    listed = []
+    for index, rule in enumerate(policy.rules):
+        key = _rule_merge_key(rule)
+        if key in shipped_keys:
+            continue
+        if rule.package is None:
+            state = "operator"
+        elif rule.package not in readable:
+            state = "package_missing"
+        elif key in retracted_keys[rule.package]:
+            state = "retracted"
+        else:
+            state = "unaccounted"
+        listed.append({
+            "index": index,
+            "state": state,
+            "package": rule.package,
+            "rule": object_permissions.rule_to_dict(rule),
+        })
+    return {
+        "rules": listed,
+        "count": len(listed),
+        "policy_rules": len(policy.rules),
+        "installed_packages": installed,
+        "warnings": warnings,
+    }
+
+
 def _merge_permission_rules(
     rules: list[object_permissions.PermissionRule],
     *,
     base_dir: Path,
 ) -> tuple[int, int]:
-    """Append new package rules to the policy; return (total, newly added)."""
+    """Append new package rules to the policy; return (total, newly added).
+
+    Append-only on purpose: what a package no longer ships is retired
+    separately and first, by _apply_permission_retractions."""
     policy = object_permission_store.load_policy(base_dir)
     existing_keys = {_rule_merge_key(rule) for rule in policy.rules}
 

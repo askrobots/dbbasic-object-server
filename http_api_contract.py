@@ -96,6 +96,7 @@ PERMISSIONS_POLICY_PATH = "/permissions/policy"
 PERMISSIONS_STATUS_PATH = "/permissions/status"
 PERMISSIONS_CHECK_PATH = "/permissions/check"
 PERMISSIONS_AUDIT_PATH = "/permissions/audit"
+PERMISSIONS_UNSHIPPED_PATH = "/permissions/unshipped"
 
 SOURCE_QUERY = {"source": "true", "format": "json"}
 STATE_QUERY = {"state": "true"}
@@ -177,6 +178,9 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     ),
     "permissions_check": frozenset({"status", "decision"}),
     "permissions_audit": frozenset({"status", "entries", "count"}),
+    "permissions_unshipped": frozenset(
+        {"status", "rules", "count", "policy_rules", "installed_packages", "warnings"}
+    ),
     "prefs": frozenset({"status", "prefs"}),
     "pref": frozenset({"status", "key", "value"}),
     "flags": frozenset({"status", "flags"}),

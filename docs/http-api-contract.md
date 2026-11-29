@@ -1161,6 +1161,42 @@ Response:
 }
 ```
 
+The rules in the active policy that no installed package ships -- the
+operator's own, plus anything an upgrade left in place because it could not
+prove a package put it there -- are listed by a read-only, admin-gated
+endpoint:
+
+```http
+GET /permissions/unshipped
+Authorization: Token <token>
+```
+
+Response:
+
+```json
+{
+  "status": "ok",
+  "rules": [
+    {
+      "index": 3,
+      "state": "unaccounted",
+      "package": "app-notes",
+      "rule": {"effect": "allow", "principal": "registered", "actions": ["read"],
+               "collection": "notes", "row_filter": {}, "denied_fields": [],
+               "reason": "", "package": "app-notes"}
+    }
+  ],
+  "count": 1,
+  "policy_rules": 12,
+  "installed_packages": ["app-notes"],
+  "warnings": []
+}
+```
+
+`state` is one of `operator`, `retracted`, `unaccounted`, `package_missing`;
+`index` is the rule's position in `GET /permissions/policy`. See "Package
+Rules And Upgrades" in [`permissions-model.md`](permissions-model.md).
+
 ## Optimistic Concurrency (`_rev` / `If-Match`)
 
 Record updates are last-write-wins by default. To make a read-then-write
@@ -2812,8 +2848,15 @@ The first install implementation is deliberately narrow:
 - seed TSV is written only when `data/collections/{collection}/records.tsv`
   does not already exist
 - replacing objects or schemas requires `{"allow_replace": true}`
-- package permissions and migrations are rejected until merge/run semantics are
-  explicit
+- package permission rules are merged into the policy: rules the package has
+  withdrawn are retired first, then the rules it ships are appended. The
+  response's `permission_retractions` lists every rule already in the policy
+  that the install removed (`status: "removed"`), handed to another package
+  that still ships it (`"reassigned"`), or left in place and wants a person's
+  attention (`"kept"`), each with `because`, `why` and the whole `rule`. The
+  dry run carries the same list without `status`. An install that retires
+  nothing returns `[]`
+- package migrations are rejected until run semantics are explicit
 - a runtime restore point is created before any live object, schema, or seed
   file is changed
 

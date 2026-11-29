@@ -1,4 +1,7 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "bank_accounts", "row_filter": {"owner_id": "$user_id"}, "reason": "bank_accounts was replaced by value_accounts in 0.4.0; this grant is for a collection the package no longer ships"}
+  ],
   "rules": [
     {
       "effect": "allow",

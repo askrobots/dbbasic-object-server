@@ -507,6 +507,86 @@ record-share grants are not resolved, so a rule that matches only through
 `$accessible_projects` or `$shared_records` does not match. Field redaction
 is not applied: the object renders the fields it chooses.
 
+## Package Rules And Upgrades
+
+An installed package's rules sit in the same policy file as the operator's,
+each stamped `"package": "<id>"` when the install appended it. Installing a
+package again (an upgrade) does two things to that file, in this order:
+
+1. **Retires the rules the package has withdrawn.** A live rule is removed
+   only when BOTH hold: it is tagged as this package's, and it is identical
+   (everything but `reason`) to a rule the package is known to have shipped
+   and no longer ships. "Known" is the rules recorded at the package's last
+   install (`permissions` in `data/package_baselines/<id>.json`), or the
+   `retracted` list in the package's permissions file
+   ([`package-authoring.md`](package-authoring.md)).
+2. **Appends the rules it ships that are not in the policy.**
+
+Until 2026-11-28 only step 2 existed, so a package that deleted a grant or
+added a row filter to one (a different rule) fixed new installs only: an
+existing box kept the old, wider rule, and an allow rule that is still in
+the policy still allows.
+
+What an upgrade will not do is remove something it cannot prove the package
+put there:
+
+- a rule with no `package` tag is the operator's, even when it is identical
+  to one a package withdrew (reported as `operator_rule`: it is now the
+  only thing keeping that grant alive);
+- a rule the operator edited keeps its tag but no longer matches what was
+  shipped, so it stays (reported as `unaccounted`). To keep such a rule and
+  stop it being reported, delete its `package` field; to drop it, delete the
+  rule;
+- a rule another installed package still ships changes hands
+  (`reassign`) instead of being removed.
+
+A box installed before the baseline recorded rules has no record of what it
+was given. On it, only the rules a package explicitly `retracted` are
+removed; any other tagged rule the package does not ship is `unaccounted`
+until its first upgrade has recorded a baseline.
+
+Where to look:
+
+- the dry run (`GET /packages/{id}?dry_run=true`) and the install response
+  carry `permission_retractions`: one entry per rule with `action`
+  (`remove`, `reassign`, `keep`), `because`, `why` and the whole `rule`;
+- `GET /packages/{id}/changes` keeps every removed or reassigned rule
+  whole, so a grant an upgrade took away can be read back and, if it was
+  wanted, put back by hand without a package tag;
+- the restore point taken before the install includes the policy file;
+- at any time, the rules in the policy that no installed package ships:
+
+```http
+GET /permissions/unshipped
+Authorization: Token <admin-token>
+```
+
+```json
+{
+  "status": "ok",
+  "rules": [
+    {"index": 41, "state": "retracted", "package": "app-notes",
+     "rule": {"effect": "allow", "principal": "public", "actions": ["execute"],
+              "object_id": "site_notes", "package": "app-notes", "...": "..."}}
+  ],
+  "count": 1,
+  "policy_rules": 212,
+  "installed_packages": ["app-notes", "app-tasks"],
+  "warnings": []
+}
+```
+
+`state` is `operator` (no package tag), `retracted` (the package's next
+install will remove it), `unaccounted` (tagged for an installed package
+that neither ships nor retracts it) or `package_missing` (tagged for a
+package that is not installed or whose files are not on this box). The
+report is read-only.
+
+**Upgrading a box that predates this:** reinstall each installed package
+(`POST /packages/{id}/install` with `{"allow_replace": true}`), read
+`permission_retractions` in each response, then read
+`GET /permissions/unshipped` once and decide about whatever is left.
+
 ## Ownership
 
 The old object convention still matters:

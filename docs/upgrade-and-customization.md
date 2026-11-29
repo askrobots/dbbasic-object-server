@@ -57,6 +57,17 @@ customization requires a separate explicit force. The existing version stores
 restore point is the rollback. A "reconcile inbox" (Scroll screen + CLI list)
 holds parked conflicts — upgrades never block on them.
 
+**Permission rules** follow the same comparison with one difference in
+shape: the unit is a rule, not a file, and the policy file is shared with
+the operator. The baseline records the rules a package shipped; an upgrade
+removes a rule that is in the baseline, is no longer shipped, and is still
+in the policy exactly as shipped and tagged as the package's (pristine →
+fast-forward). A rule the operator edited or wrote is never removed; it is
+kept and reported, never parked, because there is nothing to merge — the
+operator's rule simply stays in force. Boxes installed before rules were
+baselined rely on the package's explicit `retracted` list. See "Package
+Rules And Upgrades" in [`permissions-model.md`](permissions-model.md).
+
 ## Rule 2: Customize By Overlay, Not By Editing Core
 
 The reconcile engine is the safety net. The *preferred* path makes conflicts

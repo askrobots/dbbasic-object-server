@@ -99,6 +99,44 @@ Installs are deliberately conservative:
   are idempotent. This is how a site package makes its own pages public:
   ship the grant with the code instead of hand-editing policy after install.
   Invalid fragments block the whole install.
+- **Deleting or changing a rule is a retirement, and an upgrade performs
+  it.** Two rules are the same rule when everything but `reason` matches,
+  so adding a row filter to a grant, or dropping an action from it, ships a
+  NEW rule and withdraws the old one. Every install records the rules the
+  package shipped (`permissions` in `data/package_baselines/<id>.json`);
+  the next install removes from the policy any rule that is in that record,
+  is no longer shipped, and is still tagged as this package's. Nothing to
+  write: delete the rule from `rules` and it goes on upgrade.
+
+  A box installed before 2026-11-28 has no such record, so for it (and for
+  any rule you want gone whatever the box's history) list the withdrawn
+  rule in the fragment's optional `retracted` array, in the same shape,
+  with a `reason` that says why it was withdrawn:
+
+  ```json
+  {
+    "retracted": [
+      {"effect": "allow", "principal": "registered", "actions": ["read"],
+       "collection": "template_runs",
+       "reason": "replaced by the owner-filtered read"}
+    ],
+    "rules": [ ... ]
+  }
+  ```
+
+  **When you delete or tighten a shipped rule, add the old rule to
+  `retracted` in the same commit** and leave it there: it is how every
+  older install finds out. A rule may not be in both lists (the install is
+  refused).
+
+  Either way a live rule is removed only if it is tagged as this package's
+  AND identical to the withdrawn one. A rule the operator edited no longer
+  matches and a rule the operator wrote has no tag; both stay, and the
+  install reports them (`permission_retractions` in the dry run and the
+  install response; removed rules are kept whole in the package change
+  log). `GET /permissions/unshipped` lists every rule in the policy that no
+  installed package ships. See "Package Rules And Upgrades" in
+  [`permissions-model.md`](permissions-model.md).
 - `migrations` are accepted in the manifest and reported in dry-runs, but
   install rejects them until explicit run semantics land.
 - `schedules` become `task_<id>` rows in the scheduler trigger's state,
