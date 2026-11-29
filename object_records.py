@@ -385,6 +385,26 @@ _UNIQUE_INDEX: "OrderedDict[str, tuple[tuple[int, int, int], str, list[dict[Any,
 # that collection's file lock instead. Never held across IO.
 _UNIQUE_INDEX_LOCK = threading.Lock()
 
+# LOCKED CHECKS (schema `locked_checks`; see _run_locked_checks and
+# docs/validation-and-logic.md "Locked checks"). Per-thread lock state:
+#   held        {check lock file path: open file} -- the named check
+#               locks this thread holds, re-entrant (a rollup refresh nested
+#               in a write asks again for a lock its outer write took);
+#   file_depth  how many collection file locks (_records_file_lock) this
+#               thread holds right now -- a check lock is never WAITED for
+#               while this is non-zero (CheckLockOrderError instead);
+#   in_check    the name of the locked check running on this thread, or
+#               None. While set, nothing may write (LockedCheckWriteError).
+_LOCK_STATE = threading.local()
+CHECK_LOCKS_DIR = ".locks"
+CHECK_LOCK_TIMEOUT_ENV = "DBBASIC_CHECK_LOCK_TIMEOUT_SECONDS"
+_DEFAULT_CHECK_LOCK_TIMEOUT_SECONDS = 30.0
+# Loaded check modules: {source path: (stat signature, module)}. A module is
+# kept while its file keeps the stat it was loaded under (an upgrade or an
+# override replaces the file and the next write loads the new one).
+_CHECK_MODULES: dict[str, tuple[tuple[int, int, int, int], Any]] = {}
+_CHECK_MODULES_LOCK = threading.Lock()
+
 _INTEGER_TYPES = {"int", "integer"}
 _FLOAT_TYPES = {"float", "number", "currency"}
 _BOOLEAN_TYPES = {"bool", "boolean"}
@@ -488,6 +508,57 @@ class RecordLockedError(ValueError):
         self.action = action
         self.fields = list(fields)
         self.when = {name: list(values) for name, values in when.items()}
+
+
+class CheckRefusedError(ValueError):
+    """Raised when a schema ``locked_checks`` entry refuses a write, or
+    cannot decide it.
+
+    Raised from inside the write lock (and the check's named lock), before
+    anything is written. A ValueError for the same reason
+    UniqueConstraintError is one; the server catches it first and answers
+    with ``status``:
+
+    - 409 ``check_refused``: the check said no (``status`` may be another
+      4xx the check chose);
+    - 503 ``check_unavailable``: the check could not decide -- it said so
+      (a read it could not make), it raised, its object is not installed,
+      or its lock could not be had in time. Retrying may succeed;
+    - 500 ``check_failed``: the check answered outside its contract or tried
+      to write.
+
+    ``check`` is the entry's name. In every case nothing was written.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        collection: str,
+        check: str,
+        status: int = 409,
+        code: str = "check_refused",
+    ) -> None:
+        super().__init__(message)
+        self.collection = collection
+        self.check = check
+        self.status = status
+        self.code = code
+
+
+class CheckLockOrderError(RuntimeError):
+    """A write asked for a check lock it would have to take while already
+    holding a collection's file lock. Locks are only ever taken check locks
+    first, in sorted order, then file locks; waiting the other way round is
+    how two writers deadlock, so this refuses instead of waiting. Only a
+    write nested inside another (a rollup refresh) can get here, and only
+    when the schemas changed between the outer write planning its locks and
+    the inner one running; the rollup refresh is best-effort and skips."""
+
+
+class LockedCheckWriteError(RuntimeError):
+    """A locked check (or something it called) tried to write. A check runs
+    holding locks other writers wait on; it reads, decides and returns."""
 
 
 # 63: the wire name for the content fingerprint. ETag-shaped -- opaque to
@@ -997,6 +1068,7 @@ def create_collection_record(
     trusted, explicit, opt-in, same posture as ``preserve_read_only``, never
     wired to a request payload.
     """
+    _refuse_write_in_check(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
     clean = _normalize_record_payload(record, require_id=True)
@@ -1021,7 +1093,10 @@ def create_collection_record(
     clean = _route_extra(clean, existing_blob={}, extra_names=extra_names)
 
     path = collection_records_file(collection, base_dir=base_dir)
-    with _records_file_lock(path):
+    checks, check_locks, rollup_parents = _write_checks_plan(
+        collection, base_dir=base_dir, roots=roots)
+    with _check_locks(check_locks, base_dir=base_dir, collection=collection), \
+            _records_file_lock(path):
         # _fast_record_lookup resolves the duplicate check via the
         # cheapest source available: warm cache, then (append mode, over
         # threshold) the id->offset sidecar -- neither of which needs a
@@ -1057,6 +1132,14 @@ def create_collection_record(
             collection, path, record_id=record_id, old_row=None, new_row=clean,
             records_ref=records_ref, base_dir=base_dir, roots=roots,
         )
+        # Schema `locked_checks`: called here, holding their check locks and
+        # this file lock, so what they read cannot move before the append.
+        if checks:
+            _run_locked_checks(
+                checks, collection, "create", existing=None,
+                record=_surface_extra(dict(clean), extra_names=extra_names),
+                base_dir=base_dir, roots=roots,
+            )
 
         merged_fields = _merge_fields(fields, clean)
 
@@ -1101,7 +1184,8 @@ def create_collection_record(
                 correlation_id=object_correlation.current_correlation_id(),
                 base_dir=base_dir,
             )
-        _recompute_rollups_for_source(collection, [result], base_dir=base_dir, roots=roots)
+        _recompute_rollups_for_source(collection, [result], base_dir=base_dir, roots=roots,
+                                      parents=rollup_parents)
         return result
 
 
@@ -1150,6 +1234,7 @@ def update_collection_record(
     to the same record resolve as "first wins, second sees the changed row
     and 409s" rather than a silent clobber -- see the spec's worked example.
     """
+    _refuse_write_in_check(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     if not validate_record_id(record_id):
         raise InvalidRecordIdError(f"Invalid record id: {record_id}")
@@ -1161,7 +1246,10 @@ def update_collection_record(
     submitted_fields = frozenset(clean)
 
     path = collection_records_file(collection, base_dir=base_dir)
-    with _records_file_lock(path):
+    checks, check_locks, rollup_parents = _write_checks_plan(
+        collection, base_dir=base_dir, roots=roots)
+    with _check_locks(check_locks, base_dir=base_dir, collection=collection), \
+            _records_file_lock(path):
         # See the matching comment in create_collection_record: this
         # resolves via warm cache, then (append mode, over threshold) the
         # id->offset sidecar, before a full fold -- see
@@ -1236,6 +1324,14 @@ def update_collection_record(
             collection, path, record_id=record_id, old_row=existing_row, new_row=updated,
             records_ref=records_ref, base_dir=base_dir, roots=roots,
         )
+        # See the matching comment in create_collection_record. `existing`
+        # is the row read under this lock, not a hook's earlier read.
+        if checks:
+            _run_locked_checks(
+                checks, collection, "update", existing=existing,
+                record=_surface_extra(dict(updated), extra_names=extra_names),
+                base_dir=base_dir, roots=roots,
+            )
         merged_fields = _merge_fields(fields, updated)
 
         def build_folded_records() -> list[dict[str, str]]:
@@ -1278,7 +1374,8 @@ def update_collection_record(
                 base_dir=base_dir,
             )
         _recompute_rollups_for_source(
-            collection, [existing, result], base_dir=base_dir, roots=roots
+            collection, [existing, result], base_dir=base_dir, roots=roots,
+            parents=rollup_parents,
         )
         return result
 
@@ -1298,12 +1395,16 @@ def delete_collection_record(
     successful delete is durably attributed, defaulting to
     ``"unattributed"`` when the caller doesn't identify itself.
     """
+    _refuse_write_in_check(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     if not validate_record_id(record_id):
         raise InvalidRecordIdError(f"Invalid record id: {record_id}")
 
     path = collection_records_file(collection, base_dir=base_dir)
-    with _records_file_lock(path):
+    checks, check_locks, rollup_parents = _write_checks_plan(
+        collection, base_dir=base_dir, roots=roots)
+    with _check_locks(check_locks, base_dir=base_dir, collection=collection), \
+            _records_file_lock(path):
         # See the matching comment in create_collection_record.
         # `existing_row` is already a fresh, independent copy -- safe to
         # hand back across the API as-is.
@@ -1333,6 +1434,15 @@ def delete_collection_record(
             collection, path, record_id=record_id, old_row=removed, new_row=None,
             records_ref=records_ref, base_dir=base_dir, roots=roots,
         )
+        if checks:
+            surfaced = _surface_extra(
+                dict(removed),
+                extra_names=_extra_field_names(collection, base_dir=base_dir, roots=roots),
+            )
+            _run_locked_checks(
+                checks, collection, "delete", existing=surfaced, record=surfaced,
+                base_dir=base_dir, roots=roots,
+            )
 
         def build_folded_records() -> list[dict[str, str]]:
             if records_ref is not None:
@@ -1371,7 +1481,8 @@ def delete_collection_record(
                 correlation_id=object_correlation.current_correlation_id(),
                 base_dir=base_dir,
             )
-        _recompute_rollups_for_source(collection, [result], base_dir=base_dir, roots=roots)
+        _recompute_rollups_for_source(collection, [result], base_dir=base_dir, roots=roots,
+                                      parents=rollup_parents)
         return result
 
 
@@ -1518,12 +1629,24 @@ def prune_collection_records(
     page_views retention pass (object_daemon.process_analytics_retention),
     and a collection that can hold settled records is not a log; "nobody
     is exempt" (_check_record_locks) has no retention exception.
+
+    For the same reason a collection that a schema's ``locked_checks``
+    guards, or reads, is refused: removing a refund's payment, or an
+    invoice's line, by retention would move a ceiling no check was asked
+    about.
     """
+    _refuse_write_in_check(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     if _record_lock_rules(collection, base_dir=base_dir, roots=roots):
         raise ValueError(
             f"{collection} declares locked_when, so its records can be settled; "
             f"retention does not remove records from it"
+        )
+    check_locks, _parents = _write_plan(collection, base_dir=base_dir, roots=roots)
+    if check_locks or _locked_check_specs(collection, base_dir=base_dir, roots=roots):
+        raise ValueError(
+            f"{collection} is guarded or read by a locked check "
+            f"({', '.join(check_locks) or collection}); retention does not remove records from it"
         )
     path = collection_records_file(collection, base_dir=base_dir)
 
@@ -4249,11 +4372,350 @@ def _records_file_lock(records_file: Path):
         if fcntl is not None:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
 
+        _LOCK_STATE.file_depth = getattr(_LOCK_STATE, "file_depth", 0) + 1
         try:
             yield
         finally:
+            _LOCK_STATE.file_depth -= 1
             if fcntl is not None:
                 fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+# --- locked checks ---------------------------------------------------------------
+#
+# A schema's `locked_checks` names read-only functions that decide a write
+# from rows in OTHER collections (a sum against a ceiling). A pre-write hook
+# can make that decision only before the write lock, so it is advisory: a
+# writer that lands between the hook's read and the write -- or one that
+# never reaches a hook at all -- is not seen. A locked check is called by
+# create/update/delete_collection_record themselves, so every writer meets
+# it, and it is called holding two things:
+#
+#   1. the CHECK LOCK named by the entry (`lock`), a flock on
+#      <data>/.locks/<lock>.lock. Every write to the declaring collection AND
+#      to every collection in `reads` takes that lock first, so nothing the
+#      check reads can change between its read and the write it decides.
+#   2. the declaring collection's own file lock, as every write does.
+#
+# Lock order, which is what makes this deadlock-free: a write takes ALL the
+# check locks it will need, in sorted order, before it takes any file lock,
+# and never waits for a check lock while holding a file lock. "All it will
+# need" is the locks covering the collection written plus those covering the
+# collections its rollups refresh (the only writes nested inside a write), so
+# a nested write finds its locks already held (re-entrant per thread). A
+# thread waiting for a check lock therefore holds only check locks that sort
+# before it and no file lock; a thread waiting for a file lock holds every
+# check lock it will take. No cycle can form across check locks (sorted), or
+# between a check lock and a file lock (check locks always first). File lock
+# waits among themselves are the pre-existing child -> rollup-parent order,
+# unchanged. The same holds across processes: flock is per open file.
+
+
+def in_locked_check() -> str | None:
+    """The name of the locked check running on this thread, or None.
+    Anything that would write or run another object asks this first."""
+    return getattr(_LOCK_STATE, "in_check", None)
+
+
+def _refuse_write_in_check(collection: str) -> None:
+    running = in_locked_check()
+    if running is not None:
+        raise LockedCheckWriteError(
+            f"Locked check {running!r} tried to write {collection}; a check only reads."
+        )
+
+
+def _check_lock_timeout() -> float:
+    raw = os.environ.get(CHECK_LOCK_TIMEOUT_ENV)
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+    return _DEFAULT_CHECK_LOCK_TIMEOUT_SECONDS
+
+
+def _check_lock_path(base_dir: Path | str, name: str) -> str:
+    return str((Path(base_dir) / CHECK_LOCKS_DIR / f"{name}.lock").resolve(strict=False))
+
+
+@contextmanager
+def _check_locks(names: Iterable[str], *, base_dir: Path | str, collection: str):
+    """Hold the named check locks for the duration: the ones this thread
+    does not hold yet are taken in sorted order. See the block comment
+    above for the order rule this enforces."""
+    held: dict[str, Any] = getattr(_LOCK_STATE, "held", None)
+    if held is None:
+        held = _LOCK_STATE.held = {}
+    wanted = sorted({_check_lock_path(base_dir, name): name for name in names}.items())
+    missing = [(path, name) for path, name in wanted if path not in held]
+    if missing:
+        if getattr(_LOCK_STATE, "file_depth", 0):
+            raise CheckLockOrderError(
+                f"A write to {collection} needs check lock(s) "
+                f"{', '.join(name for _, name in missing)} while a collection file lock is "
+                "held; refusing rather than risk a deadlock."
+            )
+        if held and missing[0][0] < max(held):
+            raise CheckLockOrderError(
+                f"A write to {collection} needs check lock {missing[0][1]} out of order."
+            )
+    acquired: list[str] = []
+    try:
+        for path, name in missing:
+            held[path] = _acquire_check_lock(path, name, collection=collection)
+            acquired.append(path)
+        yield
+    finally:
+        # Only what this frame took: a lock an outer write holds stays held.
+        for path in reversed(acquired):
+            _release_check_lock(held.pop(path))
+
+
+def _acquire_check_lock(path: str, name: str, *, collection: str):
+    try:
+        import fcntl
+    except ImportError:  # no flock on this platform: file locks are best-effort too
+        fcntl = None
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(path, "a")
+    if fcntl is None:
+        return lock_file
+    deadline = time.monotonic() + _check_lock_timeout()
+    pause = 0.0005
+    try:
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock_file
+            except BlockingIOError:
+                pass
+            if time.monotonic() >= deadline:
+                raise CheckRefusedError(
+                    f"The {name} lock that writes to {collection} wait on was not free in "
+                    f"{_check_lock_timeout():g}s. Nothing was written; try again.",
+                    collection=collection, check=name, status=503, code="check_unavailable",
+                )
+            time.sleep(pause)
+            pause = min(pause * 2, 0.005)
+    except BaseException:
+        lock_file.close()
+        raise
+
+
+def _release_check_lock(lock_file) -> None:
+    try:
+        import fcntl
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+    except ImportError:
+        pass
+    finally:
+        lock_file.close()
+
+
+def _locked_check_specs(
+    collection: str, *, base_dir: Path | str, roots: Iterable[Path] | None
+) -> list[dict[str, Any]]:
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir, roots=roots)
+    except object_schemas.SchemaNotFoundError:
+        return []
+    return list(schema.get("locked_checks") or [])
+
+
+def _build_check_lock_index(
+    base_dir: Path | str, roots: Iterable[Path] | None
+) -> dict[str, tuple[str, ...]]:
+    """{collection: sorted check lock names a write to it must take}: the
+    locks of every check declared ON it and every check that READS it.
+
+    A schema file that does not load contributes no lock. That is safe, not
+    lenient: a lock exists to hold a collection still for the checked
+    writes of the schema that declares it, and that schema's collection
+    cannot be written at all while its schema does not load (every write
+    reads it first). Refusing every OTHER write on the box because one
+    unrelated schema file is mid-edit would be an outage, not a gate."""
+    schema_dir = Path(base_dir) / "schemas"
+    names = sorted(path.stem for path in schema_dir.glob("*.json"))
+    covered: dict[str, set[str]] = {}
+    for name in names:
+        if not object_schemas.validate_schema_name(name):
+            continue
+        try:
+            checks = _locked_check_specs(name, base_dir=base_dir, roots=roots)
+        except Exception:  # noqa: BLE001 -- see the docstring
+            continue
+        for check in checks:
+            for member in (name, *check["reads"]):
+                covered.setdefault(member, set()).add(check["lock"])
+    return {member: tuple(sorted(locks)) for member, locks in covered.items()}
+
+
+def _write_plan(
+    collection: str, *, base_dir: Path | str, roots: Iterable[Path] | None
+) -> tuple[tuple[str, ...], list[tuple[str, list[dict[str, Any]]]]]:
+    """(the check locks a write to `collection` takes, its rollup parents).
+
+    One look at the schemas per write, shared by the lock plan and the
+    rollup refresh. The locks include those of the rollup parents, because
+    the refresh writes them while this write's file lock is held (see the
+    lock-order note above)."""
+    indexes = _schema_write_indexes(base_dir, roots)
+    if indexes is None:
+        lock_index = _build_check_lock_index(base_dir, roots)
+        try:
+            parents = _scan_rollup_parents_for_source(collection, base_dir=base_dir, roots=roots)
+        except Exception:  # noqa: BLE001 -- the refresh after the write scans again and raises it
+            return tuple(sorted(lock_index.get(collection, ()))), None
+    else:
+        rollup_index, lock_index = indexes
+        parents = [
+            (parent, list(specs))
+            for parent, specs in rollup_index.get(collection, ())
+            if parent != collection
+        ]
+    locks = set(lock_index.get(collection, ()))
+    for parent, _specs in parents:
+        locks.update(lock_index.get(parent, ()))
+    return tuple(sorted(locks)), parents
+
+
+def _write_checks_plan(
+    collection: str, *, base_dir: Path | str, roots: Iterable[Path] | None
+) -> tuple[list[dict[str, Any]], tuple[str, ...], list[tuple[str, list[dict[str, Any]]]]]:
+    """(this collection's locked checks, every check lock the write takes,
+    its rollup parents) -- planned before any lock is taken."""
+    checks = _locked_check_specs(collection, base_dir=base_dir, roots=roots)
+    locks, parents = _write_plan(collection, base_dir=base_dir, roots=roots)
+    if checks:
+        locks = tuple(sorted(set(locks) | {check["lock"] for check in checks}))
+    return checks, locks, parents
+
+
+def _check_selected(spec: Mapping[str, Any], action: str,
+                    existing: Mapping[str, Any] | None, record: Mapping[str, Any] | None) -> bool:
+    on = spec["on"]
+    if action != "update":
+        return bool(on[action])
+    update = on["update"]
+    if update is False:
+        return False
+    before = existing or {}
+    after = record or {}
+    names = (set(before) | set(after)) if update is True else update
+    return any(str(before.get(name, "") or "") != str(after.get(name, "") or "") for name in names)
+
+
+def _load_check_function(spec: Mapping[str, Any], *, roots: Iterable[Path] | None):
+    """The check's function, from its installed object; None when the object
+    or the function is not there (the caller refuses: a declared gate that
+    is missing is not 'no gate')."""
+    import object_namespace          # lazy: object_namespace is above this layer
+    import python_object_runtime
+
+    path = object_namespace.resolve_object_id(spec["object"], roots)
+    if path is None:
+        return None
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    signature = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+    key = str(path)
+    cached = _CHECK_MODULES.get(key)
+    if cached is not None and cached[0] == signature:
+        module = cached[1]
+    else:
+        module = python_object_runtime._load_module(Path(path), spec["object"])
+        with _CHECK_MODULES_LOCK:
+            if len(_CHECK_MODULES) >= 64:
+                _CHECK_MODULES.clear()
+            _CHECK_MODULES[key] = (signature, module)
+    function = getattr(module, spec["function"], None)
+    return function if callable(function) else None
+
+
+def _run_locked_checks(
+    specs: list[dict[str, Any]],
+    collection: str,
+    action: str,
+    *,
+    existing: Mapping[str, Any] | None,
+    record: Mapping[str, Any] | None,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> None:
+    """Call every selected locked check; raise CheckRefusedError on the
+    first that does not allow the write.
+
+    MUST be called holding every check lock in `specs` and the collection's
+    file lock, after everything else that can refuse the write and before
+    anything is written. `existing` is the row read under the file lock
+    (surfaced), `record` the row that would be stored (surfaced); for a
+    delete, `record` is the row being removed.
+
+    The contract a check function is held to (CHECK(request)):
+      request = {collection, action, record, existing, check, reads, base_dir}
+      returns None or {} to allow; {"error": str, "status": 4xx or 503} to
+      refuse. It may read any collection through object_records (the
+      `reads` it declared are the ones held still); it may not write or run
+      another object (LockedCheckWriteError, answered 500). An exception is
+      'could not decide' (503); any other answer is a broken check (500).
+    """
+    for spec in specs:
+        if not _check_selected(spec, action, existing, record):
+            continue
+        name = spec["name"]
+
+        def refuse(message: str, status: int, code: str) -> CheckRefusedError:
+            return CheckRefusedError(message, collection=collection, check=name,
+                                     status=status, code=code)
+
+        try:
+            function = _load_check_function(spec, roots=roots)
+        except Exception as exc:  # noqa: BLE001 -- a check that does not load is closed
+            raise refuse(f"The {name} check on {collection} could not be loaded "
+                         f"({type(exc).__name__}); nothing was written.", 503,
+                         "check_unavailable") from exc
+        if function is None:
+            raise refuse(f"The {name} check on {collection} ({spec['object']}."
+                         f"{spec['function']}) is not installed; nothing was written.", 503,
+                         "check_unavailable")
+        request = {
+            "collection": collection,
+            "action": action,
+            "record": dict(record) if record is not None else None,
+            "existing": dict(existing) if existing is not None else None,
+            "check": name,
+            "reads": list(spec["reads"]),
+            "base_dir": os.fspath(base_dir),
+        }
+        previous = getattr(_LOCK_STATE, "in_check", None)
+        _LOCK_STATE.in_check = name
+        try:
+            answer = function(request)
+        except LockedCheckWriteError as exc:
+            raise refuse(f"The {name} check on {collection} tried to write; nothing was "
+                         "written.", 500, "check_failed") from exc
+        except Exception as exc:  # noqa: BLE001 -- could not decide: closed
+            raise refuse(f"The {name} check on {collection} could not decide "
+                         f"({type(exc).__name__}: {str(exc)[:160]}); nothing was written.",
+                         503, "check_unavailable") from exc
+        finally:
+            _LOCK_STATE.in_check = previous
+        if answer is None or answer == {}:
+            continue
+        if isinstance(answer, Mapping) and isinstance(answer.get("error"), str) \
+                and answer["error"].strip() and set(answer) <= {"error", "status"}:
+            status = answer.get("status", 409)
+            if status == 503:
+                raise refuse(answer["error"], 503, "check_unavailable")
+            if isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 500:
+                raise refuse(answer["error"], status, "check_refused")
+        raise refuse(f"The {name} check on {collection} answered outside its contract; "
+                     "nothing was written.", 500, "check_failed")
 
 
 def _validate_header(collection: str, fields: list[str] | None) -> None:
@@ -4445,7 +4907,7 @@ def _apply_computed_fields(
 # Which schemas roll up which collection, one index per schemas directory:
 # {schemas dir: (signature, {source collection: ((parent, (field, ...)), ...)})}.
 # See _rollup_parent_index for the signature and for when an index is kept.
-_ROLLUP_PARENTS_CACHE: dict[str, tuple[tuple, dict[str, tuple[tuple[str, tuple[Any, ...]], ...]]]] = {}
+_ROLLUP_PARENTS_CACHE: dict[str, tuple[tuple, tuple[dict[str, Any], dict[str, tuple[str, ...]]]]] = {}
 _ROLLUP_PARENTS_CACHE_LOCK = threading.Lock()
 _ROLLUP_PARENTS_CACHE_MAX_DIRS = 32
 # A schema file (or the schemas directory) changed more recently than this
@@ -4488,8 +4950,18 @@ def _rollup_parent_index(
     base_dir: Path | str,
     roots: Iterable[Path] | None,
 ) -> dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] | None:
-    """The kept index for this schemas directory, rebuilt when the disk
-    moved; None when there is nothing safe to keep (the caller scans).
+    indexes = _schema_write_indexes(base_dir, roots)
+    return None if indexes is None else indexes[0]
+
+
+def _schema_write_indexes(
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> tuple[dict[str, tuple[tuple[str, tuple[Any, ...]], ...]], dict[str, tuple[str, ...]]] | None:
+    """(rollup parents by source collection, check locks by collection) --
+    the two facts every write needs from ALL the schemas -- kept for this
+    schemas directory and rebuilt when the disk moved; None when there is
+    nothing safe to keep (the caller scans).
 
     Nothing tells this process that a schema changed: the API, the package
     installer, the daemon, another worker and an operator's editor all write
@@ -4521,10 +4993,11 @@ def _rollup_parent_index(
 
     signature = _schemas_signature(directory)
     built_at = time.time_ns()
-    index: dict[str, tuple[tuple[str, tuple[Any, ...]], ...]] | None = None
+    index: tuple[Any, Any] | None = None
     if signature is not None and _schemas_signature_settled(signature, built_at):
         try:
-            index = _build_rollup_parent_index(base_dir, roots)
+            index = (_build_rollup_parent_index(base_dir, roots),
+                     _build_check_lock_index(base_dir, roots))
         except Exception:  # noqa: BLE001 - the scan the caller falls back to raises it
             index = None
     with _ROLLUP_PARENTS_CACHE_LOCK:
@@ -4653,14 +5126,19 @@ def _recompute_rollups_for_source(
     *,
     base_dir: Path | str,
     roots: Iterable[Path] | None,
+    parents: list[tuple[str, list[dict[str, Any]]]] | None = None,
 ) -> None:
     """After a write/delete in source_collection, bring affected parents'
     rollup fields current. Single-hop: the parent update this performs never
     triggers further rollup scans (thread-local guard). Best-effort by design:
-    a failed parent refresh must never fail the child's own write."""
+    a failed parent refresh must never fail the child's own write.
+
+    `parents` is the write's own _write_plan answer when it has one: the
+    same parents its check locks were planned for."""
     if getattr(_ROLLUP_LOCAL, "active", False):
         return
-    parents = _rollup_parents_for_source(source_collection, base_dir=base_dir, roots=roots)
+    if parents is None:
+        parents = _rollup_parents_for_source(source_collection, base_dir=base_dir, roots=roots)
     if not parents:
         return
     _ROLLUP_LOCAL.active = True

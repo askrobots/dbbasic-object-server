@@ -630,6 +630,31 @@ def install_package(
                 }
             )
             continue
+        if _seed_meets_locked_checks(entry["collection"], content, base_dir=base):
+            # A collection whose schema declares locked_checks does not take
+            # its seed as a byte copy: each row is a write the checks decide
+            # (a seeded payment against a seeded invoice is checked against
+            # it like any other). Same result shape as a fresh copy.
+            added, rejected = _merge_seed_rows(
+                entry["collection"], content, base_dir=base, package_id=package_id
+            )
+            if rejected:
+                seed_warnings.append(
+                    f"Seed {entry['collection']}: {len(rejected)} row(s) refused and not "
+                    f"written: " + ", ".join(
+                        f"{row['id'] or '?'} ({row['code']})" for row in rejected[:10])
+                    + (" ..." if len(rejected) > 10 else "")
+                )
+            installed_seed.append(
+                {
+                    **planned,
+                    "status": "written",
+                    "added": added,
+                    "rejected": rejected,
+                    "destination": f"collections/{entry['collection']}/records.tsv",
+                }
+            )
+            continue
         _write_file_atomic_bytes(destination, content)
         _attribute_seed_records(entry["collection"], package_id=package_id, base_dir=base)
         written = {
@@ -2479,6 +2504,8 @@ def _seed_refusal(record_id: str, exc: Exception) -> dict[str, str]:
         code = "unique_violation"
     elif isinstance(exc, object_records.RecordLockedError):
         code = "record_locked"
+    elif isinstance(exc, object_records.CheckRefusedError):
+        code = exc.code
     elif isinstance(exc, ValueError):
         code = "invalid_record"
     else:
@@ -2494,6 +2521,20 @@ def _seed_unique_violations(collection: str, *, base_dir: Path) -> list[dict[str
         return object_records.find_unique_violations(collection, base_dir=base_dir)
     except Exception:  # noqa: BLE001 -- a report, never a gate
         return None
+
+
+def _seed_meets_locked_checks(collection: str, content: bytes, *, base_dir: Path) -> bool:
+    """True when a fresh seed must go row by row: its collection's schema
+    declares locked_checks and the file has at least one data row. A
+    header-only seed has nothing to check and is copied as before."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir)
+    except Exception:  # noqa: BLE001 -- no schema: nothing declared
+        return False
+    if not schema.get("locked_checks"):
+        return False
+    lines = [line for line in content.decode("utf-8", "replace").splitlines() if line.strip()]
+    return len(lines) > 1
 
 
 def _merge_seed_rows(

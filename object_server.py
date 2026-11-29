@@ -7390,6 +7390,9 @@ async def _create_user_file(
     except object_records.UniqueConstraintError as exc:
         await _send_unique_violation(send, exc)
         return None
+    except object_records.CheckRefusedError as exc:
+        await _send_check_refused(send, exc)
+        return None
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return None
@@ -7650,6 +7653,9 @@ async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any
         )
     except object_records.RecordLockedError as exc:
         await _send_record_locked(send, exc)
+        return False
+    except object_records.CheckRefusedError as exc:
+        await _send_check_refused(send, exc)
         return False
     except (LookupError, ValueError) as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
@@ -9533,6 +9539,19 @@ async def _send_unique_violation(send, exc: object_records.UniqueConstraintError
     )
 
 
+async def _send_check_refused(send, exc: object_records.CheckRefusedError) -> None:
+    """The answer for a write a schema `locked_checks` entry refused (409
+    `check_refused`, or the 4xx the check chose), could not decide (503
+    `check_unavailable`: retry), or that broke its contract (500
+    `check_failed`). `check` names the entry. The message is the check's own
+    sentence: it was written for the person whose write it refuses."""
+    await _send_json(
+        send,
+        {"status": "error", "error": str(exc), "code": exc.code, "check": exc.check},
+        status=exc.status,
+    )
+
+
 async def _send_record_locked(send, exc: object_records.RecordLockedError) -> None:
     """409 for an update or delete refused by a schema `locked_when` rule.
 
@@ -9671,6 +9690,9 @@ async def _handle_collection_record_create(
         return
     except object_records.UniqueConstraintError as exc:
         await _send_unique_violation(send, exc)
+        return
+    except object_records.CheckRefusedError as exc:
+        await _send_check_refused(send, exc)
         return
     except (object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError) as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
@@ -10011,6 +10033,9 @@ async def _gated_record_update(
     except object_records.UniqueConstraintError as exc:
         await _send_unique_violation(send, exc)
         return None
+    except object_records.CheckRefusedError as exc:
+        await _send_check_refused(send, exc)
+        return None
     except object_records.RecordLockedError as exc:
         await _send_record_locked(send, exc)
         return None
@@ -10105,6 +10130,9 @@ async def _handle_collection_record_delete(
         return
     except object_records.RecordLockedError as exc:
         await _send_record_locked(send, exc)
+        return
+    except object_records.CheckRefusedError as exc:
+        await _send_check_refused(send, exc)
         return
     except object_records.InvalidRecordIdError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)

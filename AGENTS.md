@@ -105,8 +105,11 @@ passes both read, both write, and both proceed — the transition guard does
 
 **Hooks cannot close a race.** A `BEFORE_WRITE` hook runs *before* the
 write lock, so its checks are advisory. Layered advisory checks do not
-compose into an atomic one. The only atomic operation available is
-`expected_rev` on a single record.
+compose into an atomic one. What is atomic with the write: `expected_rev`
+on a single record, and the schema keys object_records checks inside the
+lock for every writer -- `unique`, `locked_when`, and `locked_checks` (a
+read-only function deciding from other collections, which the check's lock
+holds still; docs/validation-and-logic.md "Locked checks").
 
 **A handler in the override root never fires.** `object_handlers.build_index`
 indexes only sources whose `kind` is `"system"` (event-hooks-decisions.md

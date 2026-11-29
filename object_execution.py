@@ -125,6 +125,16 @@ def execute_object(
     raise_on_error: bool = False,
 ) -> ObjectExecutionResult:
     """Execute an object and capture success or failure as structured data."""
+    import object_records  # lazy: object_records sits below this module
+
+    running = object_records.in_locked_check()
+    if running is not None:
+        # A locked check holds locks every ledger writer waits on; running
+        # another object from inside one is running code nobody declared
+        # read-only. Refused, never queued (see object_records).
+        raise object_records.LockedCheckWriteError(
+            f"Locked check {running!r} tried to run object {request.object_id}; a check only reads."
+        )
     correlation_id = object_correlation.ensure_correlation_id(
         request.correlation_id or object_correlation.current_correlation_id()
     )

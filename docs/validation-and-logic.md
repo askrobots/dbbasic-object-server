@@ -202,12 +202,10 @@ What makes it sound, and so what breaks it:
   says nothing about the parent changing in another collection between the
   hook and the write.
 
-What would close the rest is a platform mechanism this does not attempt: a
-check run by `object_records` *inside* the lock that can read other
-collections consistently (a declared sum constraint, or a hook stage called
-with the lock held), or one lock a writer can hold across its hook and its
-write for a parent's key. Until one exists, a ceiling whose inputs live in
-two collections is serialized only on the collection it is written to.
+What closes the rest is a schema `locked_checks` entry (a
+[locked check](#locked-checks--a-decision-across-collections-made-inside-the-write-lock)):
+a read-only check `object_records` calls inside the write lock, for every
+writer, with the collections it reads held still by a named lock.
 
 ## Locked when settled — declared in the schema, enforced inside the write lock
 
@@ -288,6 +286,179 @@ collection that declares `locked_when` outright (its one caller ages out
 so the generated form does not yet grey out frozen fields; it learns from the
 409.
 
+## Locked checks — a decision across collections, made inside the write lock
+
+```json
+{
+  "name": "payments",
+  "locked_checks": [
+    {"name": "overpayment",
+     "object": "hook_payments",
+     "function": "LOCKED_CHECK",
+     "reads": ["invoices", "invoice_lines", "refunds", "app_settings"],
+     "lock": "ledger",
+     "on": {"create": true, "update": ["amount_cents", "invoice_id", "status"], "delete": true}}
+  ],
+  "fields": [ ... ]
+}
+```
+
+Each entry says: before any write that `on` selects lands in this
+collection, call `function` of the installed object `object`, holding the
+named `lock`, and do not write unless it allows. `unique` and `locked_when`
+are rules about one collection; a locked check is for the rule that needs
+rows from **other** collections — a sum against a ceiling ("payments on an
+invoice do not exceed what the invoice is worth"), a headroom ("refunds do
+not exceed the payment"), a parent that must still be in a state.
+
+| key | meaning |
+|---|---|
+| `object` | Required. The installed object that ships the check (usually the collection's hook object). |
+| `function` | Optional, default `LOCKED_CHECK`. A function of that object, not one of its request verbs (`GET`, `POST`, …) or `BEFORE_WRITE` — those are refused at schema load. |
+| `name` | Optional, default the object id. Named in errors (`check`) and in the 409. Unique within the schema. |
+| `reads` | Collections the check reads besides this one. **Every write to them takes the lock too** — that is what holds them still. List every collection whose rows the verdict depends on. |
+| `lock` | Optional, default this collection's name. A lock name (`[a-z0-9_]+`). Checks that read each other's collections should share one (`payments` and `refunds` both use `ledger`). |
+| `on` | Optional, default all three. `create` / `delete`: `true` or `false`. `update`: `true` (any field changes), `false`, or a list of fields — the check runs only when a write changes one of them. |
+
+Unknown keys, a misspelled collection in `reads`, an `on` that selects
+nothing: refused at schema load (a `ValueError`), so a check that cannot be
+enforced never loads as "no check". Not exposed by `/api/schema`.
+
+**Why a declaration and a function, not a declarative sum.** The owner
+prefers configuration, and `"ceilings": [{"sum": ..., "group_by": ...,
+"max_from": ...}]` was the first candidate. It cannot state the ceilings
+that ship: the overpayment ceiling is the smaller of the invoice's stamped
+total and what its lines say (subtotal by `object_lines`, plus the larger of
+line and document tax), and the refund headroom is the payment's amount net
+of the *other* refunds, refused outright for a bounced payment. A
+declarative form would need an expression language to say that, or it would
+change what the ceiling is computed from. So the *locking* is declared —
+which collections, which lock, which writes — and the *verdict* is a named,
+read-only function the package ships beside its hook, sharing the hook's
+code so the early answer and the locked answer cannot drift.
+
+**When it runs.** `object_records.create/update/delete_collection_record`
+call it for every writer — HTTP and MCP, actions, handlers, webhooks, the
+daemon, imports (`object_import`), materialize, merged seeds — after schema
+validation, transitions, `locked_when` and `unique`, and before anything is
+written. There is no bypass argument. Its request:
+
+| key | create | update | delete |
+|---|---|---|---|
+| `record` | the row to be stored | the stored row with the changes applied | the row being removed |
+| `existing` | `None` | the stored row, read **under the lock** | the same row |
+| `collection`, `action`, `check`, `reads`, `base_dir` | | | |
+
+There is no `subject`: a locked check states a fact about the data, not a
+permission. Who may do what stays in the hook.
+
+**What it answers.** `None` (or `{}`) allows. `{"error": "...", "status":
+409}` refuses (any 4xx; the default is 409); `{"error": ..., "status":
+503}` says it could not decide. Anything else is a broken check.
+
+| outcome | `CheckRefusedError` `.status` / `.code` | over HTTP |
+|---|---|---|
+| the check refused | 409 (or its 4xx) / `check_refused` | 409 `{"code": "check_refused", "check": name, "error": its sentence}` |
+| it said 503, raised, is not installed, or its lock was not free within `DBBASIC_CHECK_LOCK_TIMEOUT_SECONDS` (default 30) | 503 / `check_unavailable` | 503 — retry |
+| it answered outside the contract, or tried to write or to run another object | 500 / `check_failed` | 500 |
+
+Nothing is written and no change-log entry is made in any of these.
+`CheckRefusedError` is a `ValueError` (like `UniqueConstraintError`), with
+`.collection`, `.check`, `.status`, `.code`. A storage-level writer that
+records money which has already moved must decide what a refusal means for
+it — the Stripe webhook answers 409 with `needs_attention` (not
+acknowledged, so Stripe redelivers once a person makes room); checkout's
+gift-card payment reverses the wallet debit it just made.
+
+**What a check may do.** Read, through `object_records`, and decide. It
+runs holding locks other writers wait on, so:
+
+- it may not write (`create/update/delete_collection_record`, retention)
+  or run another object (`object_execution.execute_object`) — both raise
+  `LockedCheckWriteError`, answered 500, nothing written;
+- it must fail closed on a read it cannot make: return 503, or let the
+  exception escape (also 503) — never treat "unreadable" as "nothing
+  there";
+- it should be quick: its cost is paid inside the lock by every writer of
+  every collection the lock covers. A check that hangs makes the others
+  time out with 503 after `DBBASIC_CHECK_LOCK_TIMEOUT_SECONDS` rather than
+  wait forever; the platform does not interrupt the check itself.
+
+**The lock, and why it cannot deadlock.** A check lock is an `flock` on
+`<data>/.locks/<lock>.lock`, so it holds across threads and processes like
+the collection file locks. The rules:
+
+1. A write plans its locks **before taking any**: every lock whose check is
+   declared on, or reads, the collection it writes — plus those of the
+   collections its rollups refresh, because that refresh writes them while
+   this write's file lock is held.
+2. It takes those check locks **in sorted order**, then its collection file
+   lock. A lock this thread already holds is not taken again (a rollup
+   refresh nested in a write finds its locks held).
+3. A thread **never waits for a check lock while holding a file lock**. If a
+   nested write needs one it does not hold (only possible if the schemas
+   changed between the outer write's plan and the inner write), it gets
+   `CheckLockOrderError` instead; a rollup refresh is best-effort and skips.
+
+So a thread waiting for a check lock holds only check locks that sort
+before it and no file lock, and a thread waiting for a file lock already
+holds every check lock it will ever take in that write. Waits among check
+locks follow one total order (no cycle); no thread holding a file lock waits
+on a check lock (no cycle through both kinds); waits among file locks are
+the existing child → rollup-parent order, unchanged. Multiple named locks are
+supported and tested (a write to a collection two checks read takes both).
+
+What the lock buys and costs: every write to a covered collection waits for
+any other covered write in flight — for payments that is every write to
+payments, refunds, invoices, invoice lines and settings, one at a time,
+for the length of one check and one append. It is one lock per name, not
+one per invoice; the ledger's writes are few and short, and a per-key lock
+would need the key of every input (a line's invoice, a refund's payment's
+invoice, both sides of a re-point) to be planned before the write, which a
+name does not.
+
+**Nobody routes around it.**
+
+- Every storage write goes through the three functions above.
+- Retention (`prune_collection_records`) refuses a collection a check is
+  declared on or reads, as it refuses one with `locked_when`.
+- A package's seed into a collection that already has records is merged row
+  by row through `create_collection_record` (checked, as before); a
+  **fresh** seed is normally a byte copy, but into a collection that
+  declares a locked check it is written row by row as well, and refused
+  rows are listed in the install result (`code: check_refused`).
+- `compact_collection` rewrites a file without changing what it holds and
+  takes no check lock. A backup **restore** replaces files wholesale, as it
+  does for `unique` and `locked_when`: it is an operator's act on a stopped
+  or quiet server, not a writer.
+- A server running code from before this key ignores it (unknown root keys
+  are dropped at schema load), as it would ignore `unique`.
+
+**Cost.** Collections no check covers pay one look at the schema index
+(already made for rollups; shared). A covered write pays one `flock` round
+trip (open, lock, unlock, close) and waits for other covered writes; a write
+the check is selected for also pays the check's reads, inside the lock. Measured on one machine, append mode,
+storage-level creates, median of 200 (50 at 100,000 rows); "rows" is the
+number of payments, with a tenth as many invoices and refunds and a fifth
+as many invoice lines:
+
+| write | 1,000 rows: without / with the declaration | 100,000 rows: without / with |
+|---|---|---|
+| a collection nothing covers (vs 246b3e5, before the mechanism) | 0.68 / 0.68 ms | 2.50 / 2.50 ms |
+| `invoice_lines` create (takes the `ledger` lock, not checked) | 1.27 / 1.32 ms | 41.8 / 39.3 ms |
+| `payments` create (takes the lock, runs `overpayment`) | 2.37 / 3.06 ms | 133.8 / 143.4 ms |
+
+The check costs about 0.7 ms at 1,000 payments and 10 ms at 100,000 (it
+reads one invoice's payments, refunds and lines through
+`read_collection_records_where`; the field index it uses is rebuilt after
+each write to the collection). Most of a payment write at 100,000 rows is
+not the check: it is the `invoices` rollup refresh, which reads every
+payment, and was there before.
+
+Tests: `tests/test_locked_checks.py` (the mechanism, on a toy package:
+every writer, every failure mode, the lock order, six processes writing
+every covered collection in random order).
+
 ## Pre-write hooks — code inside the write path
 
 For rules the schema can't express, a collection declares a **hook object**:
@@ -332,8 +503,10 @@ deleted), like any other answer outside the contract.
 is advisory against a concurrent writer: two requests can both pass the same
 hook and both write. A hook is the right place for a rule about one request;
 it cannot make a rule hold under a race. "This value appears once" is declared
-as `unique` (above) and enforced inside the lock; "this record has not changed
-since I read it" is `If-Match` / `expected_rev`.
+as `unique` (above) and enforced inside the lock; "this sum stays under what
+another collection says" is a `locked_checks` entry (above), whose function
+the hook can share so its early answer and the locked one agree; "this record
+has not changed since I read it" is `If-Match` / `expected_rev`.
 
 The contract is deliberately strict:
 

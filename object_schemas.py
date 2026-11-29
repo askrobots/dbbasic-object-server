@@ -454,6 +454,10 @@ def _normalize_schema(
         locked_when = _normalize_locked_when(payload["locked_when"], schema=schema)
         if locked_when:
             normalized["locked_when"] = locked_when
+    if "locked_checks" in payload:
+        locked_checks = _normalize_locked_checks(payload["locked_checks"], schema=schema)
+        if locked_checks:
+            normalized["locked_checks"] = locked_checks
     metadata_keys = (
         "description",
         "permissions",
@@ -691,6 +695,126 @@ def _normalize_locked_when(value: Any, *, schema: str) -> list[dict[str, Any]]:
                 raise ValueError(f"{where}: 'message' must be a non-empty string")
             rule["message"] = message.strip()
         normalized.append(rule)
+    return normalized
+
+
+_LOCKED_CHECK_KEYS = frozenset({"name", "object", "function", "reads", "lock", "on"})
+_LOCKED_CHECK_ON_KEYS = frozenset({"create", "update", "delete"})
+_LOCKED_CHECK_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_LOCK_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_FUNCTION_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+# What a check function may NOT be: an object's request verbs and its
+# pre-write hook are code paths that answer callers and may write. A check
+# is its own, read-only function.
+_NOT_A_CHECK_FUNCTION = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "COUNT",
+                                   "BEFORE_WRITE"})
+DEFAULT_CHECK_FUNCTION = "LOCKED_CHECK"
+
+
+def _normalize_locked_checks(value: Any, *, schema: str) -> list[dict[str, Any]]:
+    """Validate a root-level ``locked_checks`` declaration; return its canonical form.
+
+        "locked_checks": [
+          {"name": "overpayment",
+           "object": "hook_payments",
+           "function": "LOCKED_CHECK",
+           "reads": ["invoices", "invoice_lines", "refunds"],
+           "lock": "ledger",
+           "on": {"create": true, "update": ["amount_cents", "invoice_id"], "delete": true}}
+        ]
+
+    Each entry names a read-only function an installed object ships, which
+    object_records calls INSIDE the write lock for the writes ``on`` selects
+    -- every writer, hooked or not -- with every collection in ``reads``
+    held still by the named ``lock`` (see object_records._run_locked_checks
+    and docs/validation-and-logic.md, "Locked checks").
+
+    Validated strictly, like `unique`: an unreadable declaration is an
+    error, never "no check". ``reads`` is what decides which OTHER writers
+    take the lock, so a misspelled collection there would silently leave a
+    ceiling input unlocked; it must be a list of valid collection names.
+
+    Canonical form: every key present; ``reads`` sorted without repeats;
+    ``lock`` defaults to the declaring collection's name, ``function`` to
+    LOCKED_CHECK, ``name`` to the object id; ``on`` keys default to true and
+    ``on.update`` is true (any change) or a sorted list of field names.
+    """
+    where = f"Schema locked_checks entry in {schema}"
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of objects")
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, Mapping):
+            raise ValueError(f'{where} must be an object like {{"object": "hook_x", '
+                             f'"reads": ["y"]}}, got {entry!r}')
+        unknown = sorted(str(key) for key in entry if key not in _LOCKED_CHECK_KEYS)
+        if unknown:
+            raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+
+        object_id = entry.get("object")
+        if not isinstance(object_id, str) or not object_collections.validate_object_id(object_id):
+            raise ValueError(f"{where}: 'object' must name an installed object")
+        name = entry.get("name", object_id)
+        if not isinstance(name, str) or not _LOCKED_CHECK_NAME_RE.fullmatch(name):
+            raise ValueError(f"{where}: 'name' must be letters, digits and underscores")
+        if name in seen:
+            raise ValueError(f"{where}: two checks are named {name!r}")
+        seen.add(name)
+
+        function = entry.get("function", DEFAULT_CHECK_FUNCTION)
+        if not isinstance(function, str) or not _FUNCTION_NAME_RE.fullmatch(function):
+            raise ValueError(f"{where}: 'function' must be a function name")
+        if function.upper() in _NOT_A_CHECK_FUNCTION:
+            raise ValueError(f"{where}: 'function' may not be {function}; a check is its own "
+                             "read-only function, not a request handler or a hook")
+
+        reads = entry.get("reads", [])
+        if not isinstance(reads, list) or not all(
+            isinstance(item, str) and object_collections.validate_collection_name(item)
+            for item in reads
+        ):
+            raise ValueError(f"{where}: 'reads' must be a list of collection names")
+
+        lock = entry.get("lock", schema)
+        if not isinstance(lock, str) or not _LOCK_NAME_RE.fullmatch(lock):
+            raise ValueError(f"{where}: 'lock' must be lower-case letters, digits and underscores")
+
+        on_payload = entry.get("on", {})
+        if not isinstance(on_payload, Mapping):
+            raise ValueError(f"{where}: 'on' must be an object")
+        unknown = sorted(str(key) for key in on_payload if key not in _LOCKED_CHECK_ON_KEYS)
+        if unknown:
+            raise ValueError(f"{where}: 'on' has unknown keys: {', '.join(unknown)}")
+        on: dict[str, Any] = {}
+        for key in ("create", "delete"):
+            flag = on_payload.get(key, True)
+            if not isinstance(flag, bool):
+                raise ValueError(f"{where}: 'on.{key}' must be true or false")
+            on[key] = flag
+        update = on_payload.get("update", True)
+        if isinstance(update, list):
+            if not update or not all(
+                isinstance(item, str) and _FIELD_NAME_RE.fullmatch(item) for item in update
+            ):
+                raise ValueError(f"{where}: 'on.update' must be true, false or a non-empty "
+                                 "list of field names")
+            update = sorted(set(update))
+        elif not isinstance(update, bool):
+            raise ValueError(f"{where}: 'on.update' must be true, false or a list of field names")
+        on["update"] = update
+        if not (on["create"] or on["delete"] or on["update"]):
+            raise ValueError(f"{where}: 'on' selects no write at all")
+
+        normalized.append({
+            "name": name,
+            "object": object_id,
+            "function": function,
+            "reads": sorted(set(reads)),
+            "lock": lock,
+            "on": on,
+        })
     return normalized
 
 
