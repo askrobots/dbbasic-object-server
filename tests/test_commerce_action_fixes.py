@@ -336,3 +336,51 @@ def test_a_live_claim_refuses_and_a_dead_one_is_taken_over(tmp_path, monkeypatch
     done = td.resolve(root, dispute_id="dis-1", resolution_kind="refund",
                       amount_cents="1200")
     assert done["ok"] and len(td.refunds(data_dir)) == 1
+
+
+# --- checkout: a session token that outlives its first cart ---------------------
+
+def _second_basket_on_one_token(tmp_path, monkeypatch):
+    """action_cart opens a NEW cart for a token whose cart was checked out,
+    so a shopper who buys, keeps browsing and buys again has two carts on
+    one token: the old one checked out, the new one open."""
+    data_dir, root = tfa.shop(tmp_path, monkeypatch)
+    tfa.add_to_cart(root, "tok-1")
+    first = tfa.checkout(root, "tok-1")
+    assert first["ok"] and not first.get("duplicate")
+    tfa.add_to_cart(root, "tok-1", "2")
+    carts = tfa.rows(data_dir, "carts")
+    assert len(carts) == 2 and {c["session_token"] for c in carts} == {"tok-1"}
+    return data_dir, root, first
+
+
+def test_a_retried_second_checkout_names_the_second_order_not_the_first(
+        tmp_path, monkeypatch):
+    """The retry (a reload, a double click landing after the first finished)
+    used to be answered with the FIRST cart on the token that had a claim,
+    which is the older purchase: the shopper was shown, and sent to pay,
+    an order they had already paid."""
+    data_dir, root, first = _second_basket_on_one_token(tmp_path, monkeypatch)
+    second = tfa.checkout(root, "tok-1")
+    assert second["ok"] and not second.get("duplicate")
+    assert second["order_id"] != first["order_id"]
+
+    retry = tfa.checkout(root, "tok-1")
+    assert retry["duplicate"] is True
+    assert retry["order_id"] == second["order_id"], (retry, first, second)
+    assert len(tfa.rows(data_dir, "orders")) == 2
+
+
+def test_a_click_during_the_second_checkout_names_the_one_being_written(
+        tmp_path, monkeypatch):
+    """While the second basket is claimed (its order is being written), the
+    overlapping click must be told about THAT order, not the old one."""
+    data_dir, root, first = _second_basket_on_one_token(tmp_path, monkeypatch)
+    basket = next(c for c in tfa.rows(data_dir, "carts") if c["status"] == "open")
+    object_records.update_collection_record(
+        "carts", basket["id"], {"checkout_claim": "order-being-written"},
+        base_dir=data_dir, actor="test", preserve_read_only=True)
+
+    overlap = tfa.checkout(root, "tok-1")
+    assert overlap["duplicate"] is True
+    assert overlap["order_id"] == "order-being-written", (overlap, first)

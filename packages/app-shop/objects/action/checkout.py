@@ -996,6 +996,28 @@ def _claim_of(cart):
             or _text(cart.get("checkout_claim")))
 
 
+def _latest_claimed(carts, token):
+    """The cart a retried submit on this token is about, or None.
+
+    A token outlives its first cart: action_cart opens a NEW cart for a
+    token whose cart was checked out, so a shopper who buys, keeps browsing
+    and buys again holds two carts on one token. This used to answer with
+    the FIRST cart on the token that carried a claim -- the older purchase
+    -- so the retry of a second checkout (or a click overlapping it) was
+    shown, and sent to pay, the order before. A cart still being checked
+    out (open, claimed) is the one the browser is on; otherwise the newest
+    settled one, by created_at and then by position in the file, which is
+    the order the carts were opened in.
+    """
+    mine = [(index, cart) for index, cart in enumerate(carts)
+            if _text(cart.get("session_token")) == token and _claim_of(cart)]
+    in_flight = [pair for pair in mine if _text(pair[1].get("status")) == "open"]
+    pool = in_flight or mine
+    if not pool:
+        return None
+    return max(pool, key=lambda pair: (_text(pair[1].get("created_at")), pair[0]))[1]
+
+
 def _claim_the_cart(base, cart, order_id):
     """Claim the cart for this order BEFORE the order exists, as a
     compare-and-set. Returns (claimed_cart, None) or (None, answer).
@@ -1114,9 +1136,7 @@ def POST(request):
                  and _text(c.get("status")) == "open"
                  and not _claim_of(c)), None)
     if cart is None:
-        settled = next((c for c in carts
-                        if _text(c.get("session_token")) == token
-                        and _claim_of(c)), None)
+        settled = _latest_claimed(carts, token)
         if settled:
             return _already_checked_out(base, settled)
         return {"status": 404, "error": "No open basket for this session."}
