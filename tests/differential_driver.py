@@ -268,6 +268,10 @@ def probes(s: Session, tag: str) -> None:
     c("site-other-host", "GET", "/", user=None, accept="text/html", host="other.test")
     c("object-hello-diff", "GET", "/objects/site_hello_diff", user=1)
     c("object-brandnew", "GET", "/objects/brandnew_thing", user=None)
+    c("object-hello-world", "GET", "/objects/hello_world", user=1)
+    s.admin(f"{tag}/object-hello-world-admin", "GET", "/objects/hello_world")
+    s.admin(f"{tag}/permissions-audit", "GET", "/permissions/audit", query="limit=5")
+    s.admin(f"{tag}/permissions-audit-denied", "GET", "/permissions/audit", query="limit=3&allowed=false")
 
 
 def base_requests(s: Session) -> None:
@@ -499,6 +503,47 @@ def mutations(s: Session, work: Path) -> None:
     access.write_text("".join(line for line in access.read_text().splitlines(True) if not line.startswith("a_diff\t")))
     s.call("m31 foreign project note after revoke", "GET", "/collections/notes/records/n4_2", user=1)
     s.call("m31 list after revoke", "GET", "/collections/notes/records", query="limit=500", user=1)
+
+    # a project created and deleted through the API: ownership must follow at once
+    status, _, raw = s.call("m31b create project", "POST", "/collections/projects/records",
+                            body={"name": "Differential", "status": "active", "owner_id": "u1"}, user=1)
+    if status == 201:
+        pid = json.loads(raw)["record"]["id"]
+        s.call("m31b note in the new project", "POST", "/collections/notes/records",
+               body={"content": "in new project", "project_id": pid, "owner_id": "u1"}, user=1)
+        s.call("m31b other user note in the new project", "POST", "/collections/notes/records",
+               body={"content": "not mine", "project_id": pid, "owner_id": "u2"}, user=2)
+        s.call("m31b share the new project", "POST", "/collections/project_access/records",
+               body={"project_id": pid, "user_id": "u2", "permission": "write", "granted_by": "u1"}, user=1)
+        s.call("m31b other user note after the share", "POST", "/collections/notes/records",
+               body={"content": "shared in", "project_id": pid, "owner_id": "u2"}, user=2)
+        s.call("m31b other user list after the share", "GET", "/collections/notes/records", query="limit=500", user=2)
+        s.call("m31b delete project", "DELETE", f"/collections/projects/records/{pid}", user=1)
+        s.call("m31b note in the deleted project", "POST", "/collections/notes/records",
+               body={"content": "orphan", "project_id": pid, "owner_id": "u1"}, user=1)
+        s.call("m31b list after the delete", "GET", "/collections/notes/records", query="limit=500", user=1)
+
+    # a record share written by hand, then removed
+    shares = data / "collections" / "record_shares" / "records.tsv"
+    share_fields = [f["name"] for f in json.loads((data / "schemas" / "record_shares.json").read_text())["fields"]] \
+        if (data / "schemas" / "record_shares.json").exists() else []
+    if share_fields:
+        had_file = shares.exists()
+        kept_shares = shares.read_text() if had_file else "\t".join(share_fields) + "\n"
+        row = dict(id="s_diff", collection="notes", record_id="n4_3", user_id="u1", permission="write", owner_id="u4",
+                   granted_by="u4")
+        s.call("m31c shared note before the share", "GET", "/collections/notes/records/n4_3", user=1)
+        write_text(shares, kept_shares + "\t".join(row.get(name, "") for name in share_fields) + "\n")
+        s.call("m31c shared note after the share", "GET", "/collections/notes/records/n4_3", user=1)
+        s.call("m31c update shared note", "PUT", "/collections/notes/records/n4_3", body={"content": "edited by u1"}, user=1)
+        s.call("m31c identity", "GET", "/identity", user=1)
+        if had_file:
+            shares.write_text(kept_shares)
+        else:
+            shares.unlink()
+        s.call("m31c shared note after the unshare", "GET", "/collections/notes/records/n4_3", user=1)
+        s.call("m31c update after the unshare", "PUT", "/collections/notes/records/n4_3", body={"content": "again"}, user=1)
+
     sessions = data / "identity" / "sessions.tsv"
     if sessions.exists():
         kept = sessions.read_text()
