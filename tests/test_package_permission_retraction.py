@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -636,3 +637,68 @@ def test_the_unshipped_endpoint_is_admin_only_and_reports_the_policy(tmp_path, m
     assert status == 200 and body["status"] == "ok"
     assert [(e["state"], e["package"], e["rule"]["object_id"]) for e in body["rules"]] == [
         ("retracted", "app-notes", "site_notes")]
+
+
+# =============================================================================
+# The retraction lists are complete (read from this checkout's git history)
+# =============================================================================
+
+def _git(*args):
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True,
+                          text=True, timeout=120)
+
+
+def _rule_key(rule):
+    return object_packages._rule_merge_key(object_permissions.rule_from_dict(rule))
+
+
+def test_every_rule_a_package_shipped_and_then_dropped_is_retracted():
+    """A box installed before baselines recorded rules only loses a withdrawn
+    rule if the package RETRACTS it, and nothing reminds an author to write
+    that entry: deleting or tightening a rule in rules.json looks finished,
+    passes every other test, and fixes fresh installs only -- the bug this
+    file exists for.
+
+    So this reads every version of every package's permissions file that
+    git can reach from HEAD and requires each rule that was ever shipped,
+    and is not shipped now, to be in that package's `retracted` list. If it
+    fails, paste the printed rules into `retracted` (with a `reason` saying
+    why they went). Local history only; skipped where there is none (an
+    export without .git), and a shallow clone simply checks less.
+    """
+    if shutil.which("git") is None or _git("rev-parse", "--is-inside-work-tree").returncode != 0:
+        pytest.skip("no git history to read")
+
+    missing = []
+    for manifest_path in sorted(PACKAGES_ROOT.glob("*/dbbasic-package.json")):
+        manifest = json.loads(manifest_path.read_text())
+        for entry in manifest.get("permissions", []):
+            relative = f"packages/{manifest_path.parent.name}/{entry['path']}"
+            fragment = json.loads((ROOT / relative).read_text())
+            accounted = {_rule_key(rule) for rule in fragment["rules"]}
+            accounted |= {_rule_key(rule) for rule in fragment.get("retracted", [])}
+            commits = _git("log", "--format=%H", "--", relative)
+            if commits.returncode != 0:
+                pytest.skip(f"git log failed: {commits.stderr.strip()[:200]}")
+            for commit in commits.stdout.split():
+                shown = _git("show", f"{commit}:{relative}")
+                if shown.returncode != 0:
+                    continue                      # the commit that deleted or moved the file
+                try:
+                    old = json.loads(shown.stdout)
+                except json.JSONDecodeError:
+                    continue
+                for rule in (old.get("rules", []) if isinstance(old, dict) else old):
+                    try:
+                        key = _rule_key(rule)
+                    except (ValueError, AttributeError):
+                        continue                  # never installable, so never installed
+                    if key not in accounted:
+                        accounted.add(key)
+                        slim = {k: v for k, v in rule.items() if k != "reason"}
+                        missing.append(f"{manifest['id']} (last shipped in {commit[:7]}): "
+                                       f"{json.dumps(slim)}")
+    assert missing == [], (
+        f"{len(missing)} rule(s) were shipped and are no longer shipped, but are not in "
+        "their package's `retracted` list, so an installed box keeps them:\n  "
+        + "\n  ".join(missing))
