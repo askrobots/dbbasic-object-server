@@ -298,7 +298,8 @@ def test_a_finished_job_settles_on_a_later_pass(
     assert run["provider_cost_cents"] == "12"
 
     kinds = [e["kind"] for e in entries_for(data_dir, "r1")]
-    assert kinds == ["hold", "release", "debit"]
+    # Debit before release (tests/test_wallet_debit_claims.py).
+    assert kinds == ["hold", "debit", "release"]
 
 
 def test_a_job_that_fails_at_the_provider_costs_the_user_nothing(

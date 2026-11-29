@@ -92,12 +92,15 @@ def run_row(**fields):
     return row
 
 
-def test_success_settles_as_release_plus_an_ordinary_debit():
+def test_success_settles_as_an_ordinary_debit_then_the_release():
+    """Debit first: written release-first, the hold's money was free for one
+    write and a hold placed in it spent the money twice
+    (tests/test_wallet_debit_claims.py)."""
     entries = object_template_runs.settlement(run_row(), succeeded=True)
-    assert [e["kind"] for e in entries] == ["release", "debit"]
-    assert [int(e["amount_minor"]) for e in entries] == [50, -50]
-    assert entries[0]["generated_from"] == "template_run/r1/release"
-    assert entries[1]["generated_from"] == "template_run/r1/charge"
+    assert [e["kind"] for e in entries] == ["debit", "release"]
+    assert [int(e["amount_minor"]) for e in entries] == [-50, 50]
+    assert entries[0]["generated_from"] == "template_run/r1/charge"
+    assert entries[1]["generated_from"] == "template_run/r1/release"
 
 
 def test_failure_settles_as_release_alone():

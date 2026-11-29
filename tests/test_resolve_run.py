@@ -84,7 +84,9 @@ def test_charging_settles_the_run_as_delivered(tmp_path, monkeypatch):
                       "note": "file landed in the bucket"})
     assert result["ok"] and result["settlement"] == "settled"
 
-    assert kinds(data_dir) == ["hold", "release", "debit"]
+    # Debit before release: written the other way round the hold's money
+    # was free for one write (tests/test_wallet_debit_claims.py).
+    assert kinds(data_dir) == ["hold", "debit", "release"]
     run = object_records.get_collection_record("template_runs", "r1",
                                                base_dir=data_dir)
     assert run["status"] == "succeeded"

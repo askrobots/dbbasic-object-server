@@ -20,7 +20,8 @@ pay, whatever it cost us. That cost is already recorded on the run
 (provider_cost_cents), so eating it is a visible number rather than a
 silent one.
 
-**charge** is the release-plus-debit that a successful run gets. The
+**charge** is the debit-plus-release that a successful run gets
+(debit first: see object_template_runs, "The money model"). The
 operator has confirmed the work arrived. Note what this does NOT do: it
 never re-runs anything and never contacts the provider. This verb settles
 money against a job whose fate somebody has established by other means --
@@ -44,6 +45,7 @@ import os
 import object_access
 import object_records
 import object_template_runs
+import object_wallet
 
 ACTOR = "action_resolve_run"
 RUNS = "template_runs"
@@ -83,7 +85,7 @@ def POST(request):
         return {"status": 400,
                 "error": (f"decision must be one of {', '.join(DECISIONS)}. "
                           f"'charge' settles the run as delivered (release "
-                          f"the hold, then debit the stamped price); "
+                          f"the hold and debit the stamped price); "
                           f"'refund' settles it as not delivered (release "
                           f"the hold, charge nothing).")}
 
@@ -138,10 +140,17 @@ def POST(request):
     if object_template_runs.already_settled(run_id, entries):
         settled = "already settled"
     else:
+        # The charge is a debit: written first, claiming the balance
+        # (object_wallet), then the release -- each at most once by its
+        # marker, so a double-submitted decision writes money once.
         written = object_template_runs.settlement(run, succeeded=succeeded)
-        for entry in written:
-            object_records.create_collection_record(
-                "wallet_entries", entry, base_dir=base, actor=user_id)
+        # A charge decision that died after its debit and is now decided
+        # the other way: the refund undoes that charge too.
+        reversal = (None if succeeded
+                    else object_template_runs.charge_reversal(run, entries))
+        if reversal and written:
+            written.append(reversal)
+        object_wallet.write_each_once(written, base_dir=base, actor=user_id)
         settled = "settled" if written else "nothing to settle (free run)"
 
     note = _text(request.get("note"))

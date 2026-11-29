@@ -86,6 +86,7 @@ import object_access
 import object_records
 import object_service_keys
 import object_template_runs
+import object_wallet
 import python_object_runtime
 
 ACTOR = "action_run_template"
@@ -270,23 +271,43 @@ def POST(request):
             run_id, wallet_id, price, user_id,
             template_name=stamped["template_name"])
 
-        verdict, error = _call("hook_wallet_entries",
-                               {"action": "create",
-                                "collection": "wallet_entries",
-                                "record": hold},
-                               method="BEFORE_WRITE")
-        if error:
-            return {"status": 409,
-                    "error": (f"The wallet gate could not be consulted "
-                              f"({error}), so nothing was held and nothing "
-                              f"was queued.")}
-        if isinstance(verdict, dict) and verdict.get("error"):
-            return {"status": int(verdict.get("status") or 402),
-                    "error": _text(verdict.get("error"))}
+        # The gate is asked on every attempt, and the hold CLAIMS the balance
+        # it was asked about (object_wallet: the next spend_seq of this
+        # wallet, unique inside the write lock). The gate alone runs before
+        # the lock, so four runs queued at once all passed it against one
+        # balance and a wallet with room for two held four.
+        gate_status = [402]
+
+        def gate(entry):
+            verdict, error = _call("hook_wallet_entries",
+                                   {"action": "create",
+                                    "collection": "wallet_entries",
+                                    "record": entry},
+                                   method="BEFORE_WRITE")
+            if error:
+                gate_status[0] = 409
+                return (f"The wallet gate could not be consulted ({error}), "
+                        f"so nothing was held and nothing was queued.")
+            if isinstance(verdict, dict) and verdict.get("error"):
+                gate_status[0] = int(verdict.get("status") or 402)
+                return _text(verdict.get("error")) or "The wallet gate refused the hold."
+            return ""
 
         try:
-            object_records.create_collection_record(
-                "wallet_entries", hold, base_dir=base, actor=user_id)
+            object_wallet.append_debit(wallet_id, hold, base_dir=base,
+                                       actor=user_id, gate=gate)
+        except object_wallet.Refused as refused:
+            return {"status": gate_status[0], "error": refused.message}
+        except object_wallet.Unreadable as exc:
+            return {"status": 503,
+                    "error": (f"The wallet's balance cannot be read right now "
+                              f"({exc}), so nothing was held and nothing was "
+                              f"queued.")}
+        except object_wallet.Contended:
+            return {"status": 409,
+                    "error": ("This wallet is being spent by other requests "
+                              "right now, so nothing was held and nothing was "
+                              "queued. Try again in a moment.")}
         except Exception as exc:
             return {"status": 500,
                     "error": f"The hold could not be placed: {str(exc)[:160]}"}
@@ -308,15 +329,15 @@ def POST(request):
         # The one wrong this ordering can leave is a hold with no run; give
         # the money back now rather than leaving it to be noticed.
         if price > 0:
-            for entry in object_template_runs.settlement(
-                    {"id": run_id, "price_cents": str(price),
-                     "wallet_id": wallet_id, "owner_id": user_id},
-                    succeeded=False):
-                try:
-                    object_records.create_collection_record(
-                        "wallet_entries", entry, base_dir=base, actor=ACTOR)
-                except Exception:
-                    pass
+            try:
+                object_wallet.write_each_once(
+                    object_template_runs.settlement(
+                        {"id": run_id, "price_cents": str(price),
+                         "wallet_id": wallet_id, "owner_id": user_id},
+                        succeeded=False),
+                    base_dir=base, actor=ACTOR)
+            except Exception:
+                pass
         return {"status": 500,
                 "error": f"The run could not be queued: {str(exc)[:160]}"}
 

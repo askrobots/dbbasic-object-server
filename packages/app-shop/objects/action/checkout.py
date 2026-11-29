@@ -246,6 +246,7 @@ import object_promotions
 import object_records
 import object_schemas
 import object_stock
+import object_wallet
 import python_object_runtime
 
 ACTOR = "action_checkout"
@@ -726,26 +727,19 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
     """
     wallet_id = _text(wallet.get("id"))
     wanted = int(amount_cents)
-    for _attempt in range(SPEND_ATTEMPTS):
-        # Re-read the card every attempt: the balance the gate offered was
-        # read before the order was written, and another checkout may have
-        # spent the card since.
-        try:
-            rows = [row for row in object_records.read_collection_records(
-                        "wallet_entries", base_dir=base)
-                    if _text(row.get("wallet_id")) == wallet_id]
-        except Exception as exc:
-            return 0, (f"the gift card's balance cannot be read right now "
-                       f"({str(exc)[:100]}), so it was not charged")
-        balance = sum(_int(row.get("amount_minor")) for row in rows)
-        amount = min(wanted, balance)
+
+    def compose(rows):
+        # Asked again on every attempt, against the rows that attempt read:
+        # the balance the gate offered was read before the order was
+        # written, and another checkout may have spent the card since.
+        amount = min(wanted, object_wallet.balance_of(rows))
         if amount <= 0:
-            return 0, (f"the gift card {_text(wallet.get('code'))} has nothing "
-                       f"left on it (it was spent by another checkout a moment "
-                       f"ago), so it was not charged")
-        entry = {
+            raise object_wallet.Refused(
+                f"the gift card {_text(wallet.get('code'))} has nothing left on "
+                f"it (it was spent by another checkout a moment ago), so it was "
+                f"not charged")
+        return {
             "id": object_ids.new_uuid4(),
-            "wallet_id": wallet_id,
             # Negative: money leaving. The sign convention is the ledger's.
             "amount_minor": str(-amount),
             "kind": "debit",
@@ -755,48 +749,47 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
             # of charging the card twice (docs/logic-decisions.md #7) -- and
             # wallet_entries declares it unique, so the ledger enforces it.
             "generated_from": f"checkout/{order_id}",
-            # THE CLAIM ON THE BALANCE. The next number in this wallet's
-            # spend sequence, from the rows just summed; wallet_entries
-            # declares (wallet_id, spend_seq) unique, checked inside the
-            # write lock. Two checkouts that summed the same rows propose
-            # the same number and only one lands; the other re-reads (the
-            # loop) and sees the first one's debit. That is what makes "the
-            # card can afford this" hold under a race, which the gate below
-            # cannot: it runs before the lock, so two debits both passed it
-            # and a 1000 card paid for two 1000 orders.
-            "spend_seq": str(1 + max((_int(row.get("spend_seq")) for row in rows),
-                                     default=0)),
             "owner_id": _text(wallet.get("owner_id")) or owner_id,
         }
 
+    def gate(entry):
         verdict, error = _call("hook_wallet_entries",
                                {"action": "create", "collection": "wallet_entries",
                                 "record": entry},
                                method="BEFORE_WRITE")
         if error:
-            return 0, (f"the wallet gate could not be consulted ({error}), so the "
-                       f"gift card was not charged")
+            return (f"the wallet gate could not be consulted ({error}), so the "
+                    f"gift card was not charged")
         if isinstance(verdict, dict) and verdict.get("error"):
-            return 0, _text(verdict.get("error"))
+            return _text(verdict.get("error")) or "the wallet gate refused the charge"
+        return ""
 
-        try:
-            # preserve_read_only: spend_seq is read_only so no API client can
-            # write one; this trusted writer is the one that claims.
-            object_records.create_collection_record(
-                "wallet_entries", entry, base_dir=base, actor=ACTOR,
-                preserve_read_only=True)
-        except object_records.UniqueConstraintError as exc:
-            if "spend_seq" in exc.fields:
-                continue                 # another spend landed first: re-read
-            # The marker: this order has already charged the card.
-            return 0, ("this order has already charged the gift card; it was "
-                       "not charged again")
-        except Exception as exc:
-            return 0, f"the gift card could not be charged: {str(exc)[:120]}"
-        break
-    else:
+    # THE CLAIM ON THE BALANCE. object_wallet.append_debit stamps the next
+    # number in this wallet's spend sequence from the rows compose() summed;
+    # wallet_entries declares (wallet_id, spend_seq) unique, checked inside
+    # the write lock. Two checkouts that summed the same rows propose the
+    # same number and only one lands; the other re-reads and sees the first
+    # one's debit. That is what makes "the card can afford this" hold under a
+    # race, which the gate cannot: it runs before the lock, so two debits
+    # both passed it and a 1000 card paid for two 1000 orders.
+    try:
+        stored = object_wallet.append_debit(wallet_id, compose, base_dir=base,
+                                            actor=ACTOR, gate=gate)
+    except object_wallet.Refused as refused:
+        return 0, refused.message
+    except object_wallet.Unreadable as exc:
+        return 0, (f"the gift card's balance cannot be read right now "
+                   f"({str(exc)[:100]}), so it was not charged")
+    except object_wallet.AlreadyWritten:
+        # The marker: this order has already charged the card.
+        return 0, ("this order has already charged the gift card; it was "
+                   "not charged again")
+    except object_wallet.Contended:
         return 0, ("the gift card is being spent by other checkouts right now, "
                    "so it was not charged; the whole bill is still owed")
+    except Exception as exc:
+        return 0, f"the gift card could not be charged: {str(exc)[:120]}"
+    amount = -_int(stored.get("amount_minor"))
     amount_cents = amount
 
     try:
@@ -851,9 +844,6 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
         return amount, (f"only {amount} was left on the gift card when it was "
                         f"charged, so {wanted - amount} more is owed")
     return int(amount_cents), ""
-
-
-SPEND_ATTEMPTS = 20
 
 
 def _record_backorders(base, lines, order_id, line_ids, email, today, cart):

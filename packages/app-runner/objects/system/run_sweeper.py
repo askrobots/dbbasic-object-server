@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 
 import object_records
 import object_template_runs
+import object_wallet
 
 ACTOR = "system_run_sweeper"
 RUNS = "template_runs"
@@ -91,11 +92,14 @@ def EVENT(request):
         return {"ok": True, "swept": 0,
                 "note": "No template_runs collection on this box."}
 
+    # None, not [], when the ledger cannot be read: step 2 then pays back
+    # nothing this pass, rather than deciding from an empty ledger which
+    # runs are unsettled and which charges have nothing to answer for.
     try:
         entries = object_records.read_collection_records("wallet_entries",
                                                          base_dir=base)
     except Exception:
-        entries = []
+        entries = None
 
     max_run_seconds = max(stale_seconds, _int(_setting(base, MAX_RUN_SETTING,
                                                        DEFAULT_MAX_RUN_SECONDS),
@@ -160,7 +164,20 @@ def EVENT(request):
     # pass instead of leaving money reserved against a run that is over.
     # Idempotent by the release marker, so this is a no-op for the runs
     # the runner already settled itself.
+    #
+    # A run written off after its charge landed (settlement is debit
+    # first, and the worker died before the release and the status) also
+    # gets the charge reversed: its output was never recorded, so the
+    # customer has nothing to show for it (object_template_runs.
+    # charge_reversal).
     released = []
+    if entries is None:
+        return {"ok": True, "swept": len(swept), "runs": swept,
+                "needs_review": review, "holds_released": released,
+                "stale_seconds": stale_seconds,
+                "max_run_seconds": max_run_seconds,
+                "note": ("The wallet ledger could not be read, so no hold was "
+                         "released this pass; the next pass will.")}
     for run in object_records.read_collection_records(RUNS, base_dir=base):
         if _text(run.get("status")) not in object_template_runs.TERMINAL_STATUSES:
             continue
@@ -170,9 +187,14 @@ def EVENT(request):
         entries_written = object_template_runs.settlement(run, succeeded=False)
         if not entries_written:
             continue                       # a free run: nothing was held
-        for entry in entries_written:
-            object_records.create_collection_record(
-                "wallet_entries", entry, base_dir=base, actor=ACTOR)
+        reversal = object_template_runs.charge_reversal(run, entries)
+        if reversal:
+            entries_written.append(reversal)
+        # Each entry once by its marker: a runner settling this same run at
+        # this moment, or an earlier pass that died part-way, has already
+        # written what it wrote, and the ledger's unique key says so.
+        object_wallet.write_each_once(entries_written, base_dir=base,
+                                      actor=ACTOR)
         entries.extend(entries_written)     # so a second hit this pass skips
         released.append(run_id)
 

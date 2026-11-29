@@ -63,6 +63,7 @@ import object_ai
 import object_records
 import object_service_keys
 import object_template_runs
+import object_wallet
 
 ACTOR = "system_template_runner"
 RUNS = "template_runs"
@@ -239,9 +240,14 @@ def _settle(base, run, *, succeeded):
     if object_template_runs.already_settled(run.get("id"), entries):
         return "already settled"
 
-    for entry in object_template_runs.settlement(run, succeeded=succeeded):
-        object_records.create_collection_record(
-            "wallet_entries", entry, base_dir=base, actor=ACTOR)
+    # Debit first, claiming the balance (wallet_entries.spend_seq), then the
+    # release; each entry at most once by its marker, so a settlement that
+    # died part-way is finished here rather than doubled. Written
+    # release-first with no claim, a hold placed between the two spent the
+    # released money again and the debit took the wallet below zero.
+    object_wallet.write_each_once(
+        object_template_runs.settlement(run, succeeded=succeeded),
+        base_dir=base, actor=ACTOR)
     return "settled"
 
 

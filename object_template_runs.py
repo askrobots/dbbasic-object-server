@@ -34,8 +34,16 @@ Three wallet movements, and the naming is the design:
   refund. A hold is not a debit that got undone; it is money that was
   never spent, and the ledger should read that way.
 
-A successful run settles as release + debit (sum: the price). A failed
-run settles as release alone (sum: zero). Nothing is ever mutated and the
+A successful run settles as debit + release (sum: the price). A failed
+run settles as release alone (sum: zero). The debit comes FIRST: written
+release-first, the hold's money was back on the balance for the length of
+one write, a hold placed in that window spent it again, and the debit then
+took the wallet below zero. Debit-first, the balance only ever
+under-states what is free; a settlement that dies between the two leaves
+the wallet short by one hold, visibly, and the next settler (the sweeper,
+or a retry) writes the release and skips the debit it finds by marker.
+Writers write these through object_wallet.write_each_once, which claims
+the balance on the debit (wallet_entries.spend_seq). Nothing is ever mutated and the
 balance stays derived, so every state -- reserved, spent, given back --
 is reconstructible from the entries alone.
 
@@ -197,10 +205,12 @@ def settlement(run, *, succeeded):
     """The wallet movements that close this run. Pure: returns a list of
     entries for the caller to write, after checking the release marker.
 
-    Success: release the hold in full, then an ordinary debit for the
-    stamped price. Failure: release alone -- the user pays nothing for a
-    run that did not do the thing, whatever it cost US at the provider
-    (our cost is recorded on the run for margin, not billed to them).
+    Success: an ordinary debit for the stamped price, then the hold
+    released in full -- in that order, written in that order (see "The
+    money model" above). Failure: release alone -- the user pays nothing
+    for a run that did not do the thing, whatever it cost US at the
+    provider (our cost is recorded on the run for margin, not billed to
+    them).
 
     A free run (price 0) had no hold and settles to no entries at all.
     """
@@ -210,7 +220,7 @@ def settlement(run, *, succeeded):
     if price <= 0 or not wallet_id:
         return []
 
-    entries = [{
+    release = {
         "wallet_id": wallet_id,
         "amount_minor": str(price),
         "kind": "release",
@@ -218,7 +228,8 @@ def settlement(run, *, succeeded):
         "reference": f"template_runs/{run_id}",
         "generated_from": RELEASE_MARKER.format(run_id=run_id),
         "owner_id": _text(run.get("owner_id")),
-    }]
+    }
+    entries = []
     if succeeded:
         entries.append({
             "wallet_id": wallet_id,
@@ -230,7 +241,41 @@ def settlement(run, *, succeeded):
             "generated_from": CHARGE_MARKER.format(run_id=run_id),
             "owner_id": _text(run.get("owner_id")),
         })
+    entries.append(release)
     return entries
+
+
+def charge_reversal(run, wallet_entries):
+    """The compensating credit for a charge whose run did not end
+    `succeeded`, or None.
+
+    Debit-first settlement has one crash of its own: the charge is written,
+    the worker dies before the release and before the run's status, and the
+    sweeper later writes the run off as abandoned -- a run whose output was
+    never recorded, so the customer has nothing to show for the charge.
+    The sweeper releases the hold as for any abandoned run, and this undoes
+    the charge with an entry that says so (doctrine #3: money moves, it is
+    never edited). A run that did end `succeeded` keeps its charge.
+    """
+    run_id = _text(run.get("id"))
+    if _text(run.get("status")) == "succeeded" or not run_id:
+        return None
+    marker = CHARGE_MARKER.format(run_id=run_id)
+    charged = [row for row in wallet_entries or ()
+               if _text(row.get("generated_from")) == marker]
+    if not charged:
+        return None
+    return {
+        "wallet_id": _text(charged[0].get("wallet_id")),
+        "amount_minor": str(-sum(_int(row.get("amount_minor")) for row in charged)),
+        "kind": "adjustment",
+        "description": (f"Charge reversed: run {run_id} ended "
+                        f"{_text(run.get('status')) or 'unfinished'} after it was "
+                        f"charged, so its output was never recorded"),
+        "reference": f"template_runs/{run_id}",
+        "generated_from": f"template_run/{run_id}/charge_reversal",
+        "owner_id": _text(charged[0].get("owner_id")) or _text(run.get("owner_id")),
+    }
 
 
 def hold_entry(run_id, wallet_id, price_cents, owner_id, template_name=""):
