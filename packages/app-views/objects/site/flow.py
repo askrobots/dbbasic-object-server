@@ -12,7 +12,8 @@ the system, read back.
 
 Per collection: the state machine drawn as SVG (server-side, zero JS
 dependencies -- a diagram that needs a CDN is a diagram that breaks),
-every transition with its guard, what gates writes, what reacts, what gets
+every transition with its guard, what gates writes, what the record layer
+refuses inside the write lock (`unique` keys, `locked_when` freezes), what reacts, what gets
 composed, who gets notified, when the clock touches it, and where it
 renders. Plus the Mermaid source in a copy block, because the same text
 pastes into GitHub, docs, or a whiteboard tool.
@@ -95,9 +96,38 @@ def _state_svg(transitions):
     return "".join(parts)
 
 
-def _rows(items, render):
+def _rows(items, render, empty="none"):
     return "".join(render(item) for item in items) or \
-        '<tr><td colspan="9" class="muted">none</td></tr>'
+        f'<tr><td colspan="9" class="muted">{_esc(empty)}</td></tr>'
+
+
+def _codes(names):
+    return ", ".join(f"<code>{_esc(name)}</code>" for name in names)
+
+
+def _unique_row(rule):
+    """One schema `unique` constraint, in the words a refused writer meets."""
+    key = _codes(rule.get("fields") or [])
+    if rule.get("scope"):
+        key += f" per {_codes(rule['scope'])}"
+    if rule.get("ignore_case"):
+        key += " <span class='muted'>(ignoring case)</span>"
+    return (f"<tr><td>Unique</td><td>{key}</td>"
+            f"<td class='muted'>{_esc(rule.get('message'))}</td></tr>")
+
+
+def _locked_row(rule):
+    """One schema `locked_when` rule: when a record is settled, and what
+    may still change on it."""
+    when = " and ".join(
+        f"<code>{_esc(name)}</code> is {_esc(' or '.join(values) or 'blank')}"
+        for name, values in (rule.get("when") or {}).items())
+    allowed = rule.get("except") or []
+    rest = (f"may still change: {_codes(allowed)}" if allowed
+            else "nothing may change")
+    rest += "; can be deleted" if rule.get("allow_delete") else "; cannot be deleted"
+    return (f"<tr><td>Frozen when {when}</td><td>{rest}</td>"
+            f"<td class='muted'>{_esc(rule.get('message'))}</td></tr>")
 
 
 def _collection_page(collection, base):
@@ -124,6 +154,8 @@ enforces &mdash; this page cannot disagree with the system, because it is the sy
 <tbody>{''.join(transitions_rows) or '<tr><td colspan="2" class="muted">no state machine — plain records</td></tr>'}</tbody></table>
 <h2>Gates (before the write, fail closed)</h2>
 <table><tbody>{_rows(info["gates"], lambda g: f"<tr><td><code>{_esc(g['object_id'])}</code></td><td>{_esc(g['note'])}</td></tr>")}</tbody></table>
+<h2>Inside the write lock (every writer, nobody exempt)</h2>
+<table><tbody>{_rows(decl.get("unique") or [], _unique_row, "no unique keys")}{_rows(decl.get("locked_when") or [], _locked_row, "nothing frozen")}</tbody></table>
 <h2>Reactions (after the write, never block it)</h2>
 <table><tbody>{_rows(info["reactions"], lambda r: f"<tr><td><code>{_esc(r['object_id'])}</code></td><td>on {_esc(r['on'])}</td></tr>")}</tbody></table>
 <h2>Composes into</h2>

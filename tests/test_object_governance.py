@@ -162,6 +162,44 @@ def test_flow_page_renders_the_compiled_picture(tmp_path, monkeypatch):
     assert "flowchart LR" in body              # mermaid source for reuse
 
 
+def test_flow_page_shows_the_rules_enforced_inside_the_write_lock(tmp_path, monkeypatch):
+    """governs() reports `unique` and `locked_when`, and the page dropped
+    them: a collection whose posted rows nobody can touch read on /flow as
+    if only its hook stood in the way. Each rule is shown with its fields,
+    its scope and condition, and the message a refused writer gets."""
+    data_dir = tmp_path / "data"
+    (data_dir / "schemas").mkdir(parents=True)
+    (data_dir / "schemas" / "entries.json").write_text(json.dumps({
+        "name": "entries",
+        "fields": [{"name": "id"}, {"name": "status"}, {"name": "ref"},
+                   {"name": "notes"}, {"name": "owner_id"}],
+        "unique": [{"fields": ["ref"], "scope": ["owner_id"], "ignore_case": True,
+                    "message": "That <ref> is taken."}],
+        "locked_when": [{"when": {"status": ["approved", "billed"]},
+                         "except": ["status", "notes"],
+                         "message": "Approved entries are final."}],
+    }))
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+
+    body = _flow({"_identity": {"user_id": "dan"}, "collection": "entries"})["body"]
+
+    assert "Unique" in body and "Frozen" in body
+    assert "<code>ref</code>" in body and "per <code>owner_id</code>" in body
+    assert "ignoring case" in body
+    assert "That &lt;ref&gt; is taken." in body          # escaped, like everything else
+    assert "<code>status</code> is approved or billed" in body
+    assert "may still change: <code>status</code>, <code>notes</code>" in body
+    assert "cannot be deleted" in body
+    assert "Approved entries are final." in body
+
+
+def test_flow_page_says_when_nothing_is_enforced_in_the_lock(tmp_path, monkeypatch):
+    data_dir = setup_env(tmp_path, monkeypatch)
+    body = _flow({"_identity": {"user_id": "dan"}, "collection": "payments"})["body"]
+    assert "Inside the write lock" in body
+    assert "nothing frozen" in body
+
+
 def test_flow_page_rejects_an_invalid_collection_name(tmp_path, monkeypatch):
     setup_env(tmp_path, monkeypatch)
     detail = _flow({"_identity": {"user_id": "dan"},
