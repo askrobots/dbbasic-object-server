@@ -766,7 +766,7 @@ def test_the_operators_own_printable_is_told_quietly_and_off_the_paper(
 def test_the_package_manifest_declares_its_door_routes_and_permissions():
     manifest = json.loads(
         (PACKAGES / "app-documents" / "dbbasic-package.json").read_text())
-    assert manifest["version"] == "0.1.0"
+    assert manifest["version"] == "0.1.1"   # 0.1.1: render_pdf asks object_access
     assert [entry["id"] for entry in manifest["nav"]] == ["documents"]
     assert manifest["nav"][0]["group"] == "Work"
 

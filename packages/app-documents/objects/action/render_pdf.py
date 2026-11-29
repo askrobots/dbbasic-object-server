@@ -44,6 +44,7 @@ same document, not a promise that it would be.
 import hmac
 import os
 
+import object_access
 import object_documents
 import object_money
 import object_records
@@ -88,9 +89,15 @@ def _document_by_token(base, token):
     return None
 
 
-def _model_from_source(base, kind, source, settings):
+def _model_from_source(base, kind, source, settings, access):
     """Render a document straight from its source record -- the operator path,
-    for a document that has not been sent to anybody yet."""
+    for a document that has not been sent to anybody yet.
+
+    Only a record this subject may READ through the API, and only the lines
+    it may read. Until 2026-11-28 this read the raw row, so any signed-in
+    user could name another user's invoice and get its whole rendered page
+    back in the 409 (customer, lines, amounts). Refused and missing are one
+    404, so the action is no existence oracle for record ids."""
     try:
         spec = object_documents.source_spec(kind)
     except object_documents.UnknownKindError as exc:
@@ -108,8 +115,7 @@ def _model_from_source(base, kind, source, settings):
                       "error": (f"a '{kind}' is rendered from "
                                 f"{spec['collection']}, not {collection}")}
     try:
-        record = object_records.get_collection_record(collection, record_id,
-                                                      base_dir=base)
+        record = access.get(collection, record_id)
     except Exception:
         record = None
     if not record:
@@ -120,8 +126,10 @@ def _model_from_source(base, kind, source, settings):
         try:
             rows = object_records.read_collection_records(
                 spec["lines_collection"], base_dir=base)
-            lines = [row for row in rows
-                     if _text(row.get(spec["lines_fk"])) == record_id]
+            lines = access.visible(
+                spec["lines_collection"],
+                [row for row in rows
+                 if _text(row.get(spec["lines_fk"])) == record_id])
             lines.sort(key=lambda row: _text(row.get("description")))
         except Exception:
             lines = []
@@ -173,7 +181,9 @@ def POST(request):
         # same thing the link shows. A PDF built from the live record would be
         # a second version of a document somebody already has.
     else:
-        model, refusal = _model_from_source(base, kind, source, settings)
+        model, refusal = _model_from_source(
+            base, kind, source, settings,
+            object_access.Access(identity, base_dir=base))
         if refusal is not None:
             return refusal
 

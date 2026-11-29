@@ -15,6 +15,12 @@ storage level, which never reaches the event dispatcher, so it cannot rely
 on system_stock_books firing. The shared generated_from marker
 ("stock_moves/{id}") keeps the two paths idempotent against each other.
 
+Who may count: only someone the API would let UPDATE the product and READ
+the location (object_access, the same policy file). Until 2026-11-28 any
+signed-in user could post a count against anybody's product at anybody's
+location, which wrote a stock move into the owner's derived stock and told
+the caller the owner's on-hand quantity. Refused and missing are one 404.
+
 Deliberately per-product v1: count-sheet workflows (a counts collection +
 a runner) arrive when someone actually counts more than a shelf at a time
 (docs/logic-decisions.md #4).
@@ -24,6 +30,7 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
+import object_access
 import object_finance
 import object_ids
 import object_records
@@ -80,7 +87,9 @@ def _compose_variance_journal(base, move, direction):
 
 def POST(request):
     identity = request.get("_identity") or {}
-    user_id = identity.get("user_id") or ""
+    base = _base_dir()
+    access = object_access.Access(identity, base_dir=base)
+    user_id = access.user_id
     if not user_id:
         return {"status": 403, "error": "Sign in to apply a count."}
 
@@ -95,11 +104,15 @@ def POST(request):
     if counted < 0:
         return {"status": 400, "error": "counted_qty must not be negative."}
 
-    base = _base_dir()
     try:
-        product = object_records.get_collection_record("products", product_id, base_dir=base)
+        product = access.get("products", product_id, action=object_access.UPDATE)
+        location = access.get("locations", location_id) if product else None
     except Exception:
+        product = location = None
+    if not product:
         return {"status": 404, "error": f"Product not found: {product_id}"}
+    if not location:
+        return {"status": 404, "error": f"Location not found: {location_id}"}
 
     on_hand = object_stock.quantity_at_location(product_id, location_id, base_dir=base)
     variance = counted - on_hand
