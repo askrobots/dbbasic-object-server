@@ -525,3 +525,58 @@ def test_racing_counts_of_one_shelf_adjust_the_stock_once(tmp_path, monkeypatch)
     again = tia.apply_count({"product_id": "prod1", "location_id": "loc1",
                              "counted_qty": "6"})
     assert again["status"] == 200 and again["variance"] == "-1"
+
+
+# =============================================================================
+# compose_posted_journal: one journal per provenance marker
+# =============================================================================
+
+def test_racing_reversals_of_one_journal_post_one_mirror(tmp_path, monkeypatch):
+    """Four clicks on Reverse, every one past the "already reversed?" read
+    before any writes (the barrier sits at the first write). Before the
+    unique key, all four mirrors posted and the books reversed a 500 sale
+    four times. Now one lands; the others are told it is already reversed."""
+    import object_finance
+    data_dir = q1_journal(tmp_path, monkeypatch)
+
+    results = race(4, lambda i: execute(
+        FINANCE_OBJECTS, "action_reverse_journal",
+        {"journal_id": "j-q1", "date": "2026-04-01", "_identity": DAN}).result,
+        object_records, "create_collection_record")
+
+    [mirror] = mirrors(data_dir)
+    assert mirror["status"] == "posted"
+    assert sorted(r["status"] for r in results) == [200, 409, 409, 409], results
+    assert object_finance.journal_totals(mirror["id"], base_dir=data_dir)[
+        "total_debits_cents"] == 500
+    stray = [l for l in object_records.read_collection_records(
+                 "fin_journal_lines", base_dir=data_dir)
+             if l["journal_id"] not in {"j-q1", mirror["id"]}]
+    assert stray == [], "a losing reversal left lines behind"
+
+
+def test_a_journal_already_composed_under_a_marker_is_answered_not_repeated(
+        tmp_path, monkeypatch):
+    """The storage-level answer, for every caller of compose_posted_journal
+    (payments, refunds, stock losses, wallet books, recurring journals):
+    a write that loses the marker to another is "already composed", with
+    the journal that holds it, and writes no lines."""
+    import object_finance
+    data_dir = tpl.setup_env(tmp_path, monkeypatch)
+    spec = dict(generated_from="payments/p-1", date="2026-05-01",
+                description="Payment", owner_id="dan",
+                lines=[{"account_id": "acct-cash", "debit_cents": 700},
+                       {"account_id": "acct-cash", "credit_cents": 700}])
+    # The second call is made as if its provenance scan had found nothing,
+    # which is exactly what a call that overlapped the first one saw.
+    first = object_finance.compose_posted_journal(data_dir, **spec)
+    monkeypatch.setattr(object_finance, "_scan_provenance", lambda *a, **k: None)
+    second = object_finance.compose_posted_journal(data_dir, **spec)
+
+    assert first["posted"] is True
+    assert second["ok"] is True and second["journal_id"] == first["journal_id"]
+    assert "already composed" in second["skipped"]
+    assert len(object_records.read_collection_records(
+        "fin_journals", base_dir=data_dir)) == 1
+    assert len(object_records.read_collection_records(
+        "fin_journal_lines", base_dir=data_dir)) == 2

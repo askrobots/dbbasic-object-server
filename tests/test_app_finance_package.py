@@ -149,7 +149,9 @@ def test_schema_json_files_are_valid_and_versioned():
             # (v7 -- "what is this journal FOR" is the commonest question a
             # set of books has to answer, and the supporting document and
             # the reasoning both attach WITHOUT mutating the posted entry)
-            assert payload["version"] == 7
+            # + unique generated_from (v8 -- one journal per provenance
+            # marker; tests/test_finance_action_claims.py)
+            assert payload["version"] == 8
             assert payload["views"]["filter_fields"] == ["status", "kind"]
             assert payload["hooks"] == {"before_write": "hook_fin_journals"}
             assert payload["views"]["list_mode"] == "table"

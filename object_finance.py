@@ -321,10 +321,30 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
     }
     if entity_id:
         journal["entity_id"] = entity_id
-    object_records.create_collection_record(
-        "fin_journals", journal, base_dir=base_dir, actor=actor,
-        allow_computed_submission=False,
-    )
+    try:
+        object_records.create_collection_record(
+            "fin_journals", journal, base_dir=base_dir, actor=actor,
+            allow_computed_submission=False,
+        )
+    except object_records.UniqueConstraintError as exc:
+        # fin_journals declares generated_from unique, checked inside the
+        # write lock. The provenance scan above runs before it, so two
+        # callers that overlapped (two clicks on Reverse, a handler and a
+        # replay of the same event) both found nothing and both composed:
+        # four mirrors of one journal posted. The header is written before
+        # any line, so the one that loses here has written nothing; it is
+        # answered exactly as a later call would be.
+        if "generated_from" not in exc.fields:
+            raise
+        holder = {}
+        try:
+            holder = object_records.get_collection_record(
+                "fin_journals", exc.existing_id, base_dir=base_dir)
+        except Exception:
+            pass
+        return {"ok": True, "skipped": f"already composed: {generated_from}",
+                "journal_id": exc.existing_id,
+                "posted": holder.get("status") == "posted"}
     for spec in normalized:
         line = {
             "id": object_ids.new_uuid4(),
