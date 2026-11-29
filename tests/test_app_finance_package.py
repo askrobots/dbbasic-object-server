@@ -153,7 +153,8 @@ def test_schema_json_files_are_valid_and_versioned():
             # marker; tests/test_finance_action_claims.py)
             # + locked_when on posted (v9 -- posted is final for every
             # writer; until then nothing froze a posted journal at all)
-            assert payload["version"] == 9
+            # + the unique message reworded for the person refused (v10)
+            assert payload["version"] == 10
             assert [rule["when"] for rule in payload["locked_when"]] == [{"status": ["posted"]}]
             assert payload["views"]["filter_fields"] == ["status", "kind"]
             assert payload["hooks"] == {"before_write": "hook_fin_journals"}

@@ -1,9 +1,9 @@
 {
   "name": "wallet_entries",
   "title": "Wallet Entries",
-  "version": 3,
+  "version": 4,
   "storage": "append",
-  "description": "Every movement of a wallet's balance, append-only: this ledger IS the balance (wallets.balance_minor is a rollup over it), so an entry is never edited or deleted -- a mistaken charge is corrected by a compensating entry that says so, exactly as refunds correct payments and reversing journals correct postings (docs/logic-decisions.md #3). amount_minor is signed: credits positive, debits negative, in the wallet denomination's smallest unit. generated_from carries provenance for machine-written entries (a Stripe top-up stamps its event, an auto-replenishment stamps its charge), which is what makes redelivery and re-runs safe by construction rather than by a dedup table. The reason a customer can always be shown WHY their balance is what it is: every entry names its kind, its amount, and what caused it. v3 makes two of those guarantees the ledger's rather than its callers': `unique` declares generated_from used once (blank exempt), checked inside the write lock, because every writer that looked for its own marker by reading first -- the auto top-up, the gift-card issuer, checkout, dispute resolution -- let a second overlapping writer through, and the hook's copy of the rule runs before the lock and never runs for a storage-level writer at all; and (wallet_id, spend_seq) is unique: the claim a debit writer puts on the balance it just summed, so two debits that read the same balance cannot both land (a 1000 gift card paid for two 1000 checkouts). Credits, and writers that do not claim, leave spend_seq blank and are exempt.",
+  "description": "Every movement of a wallet's balance, append-only: this ledger IS the balance (wallets.balance_minor is a rollup over it), so an entry is never edited or deleted -- a mistaken charge is corrected by a compensating entry that says so, exactly as refunds correct payments and reversing journals correct postings (docs/logic-decisions.md #3). amount_minor is signed: credits positive, debits negative, in the wallet denomination's smallest unit. generated_from carries provenance for machine-written entries (a Stripe top-up stamps its event, an auto-replenishment stamps its charge), which is what makes redelivery and re-runs safe by construction rather than by a dedup table. The reason a customer can always be shown WHY their balance is what it is: every entry names its kind, its amount, and what caused it. v3 makes two of those guarantees the ledger's rather than its callers': `unique` declares generated_from used once (blank exempt), checked inside the write lock, because every writer that looked for its own marker by reading first -- the auto top-up, the gift-card issuer, checkout, dispute resolution -- let a second overlapping writer through, and the hook's copy of the rule runs before the lock and never runs for a storage-level writer at all; and (wallet_id, spend_seq) is unique: the claim a debit writer puts on the balance it just summed, so two debits that read the same balance cannot both land (a 1000 gift card paid for two 1000 checkouts). Credits, and writers that do not claim, leave spend_seq blank and are exempt. v4 only rewords the posted-once unique message for the person refused.",
   "hooks": {
     "before_write": "hook_wallet_entries"
   },
@@ -12,7 +12,7 @@
       "fields": [
         "generated_from"
       ],
-      "message": "This event has already been posted to the wallet ledger: a provenance marker is used once."
+      "message": "This event has already been posted to the wallet ledger, so it was not posted again."
     },
     {
       "fields": [
