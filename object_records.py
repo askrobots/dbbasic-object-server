@@ -169,11 +169,14 @@ _DEFAULT_RECORDS_CACHE_MAX_ROWS = 500_000
 #     deduplicated folded records, so in practice every live id maps to
 #     exactly one position.
 #   - covered_bytes is the byte offset (from 0) that this entry's fold
-#     already accounts for -- always equal to the file's size at the
-#     stat this entry was built from (signature[1]), for every entry
-#     produced by a full parse or a full rewrite (_cache_entry's
+#     already accounts for, and always a committed row boundary -- equal
+#     to the file's size at the stat this entry was built from
+#     (signature[1]) for every entry produced by a full parse of a file
+#     that ends on a committed row, or by a full rewrite (_cache_entry's
 #     full-parse branch, _refresh_records_cache, _refresh_records_cache_
-#     after_append). It exists so _cache_entry's INCREMENTAL branch
+#     after_append). A full parse of a file with a torn tail stores where
+#     the torn row starts instead (_cache_entry explains why: the size
+#     pointed into the next writer's row once the tail was repaired). It exists so _cache_entry's INCREMENTAL branch
 #     (docs/append-only-storage-design.md Sidecars, bullet 2: "cache
 #     entries remember the byte offset they consumed; when a stat
 #     signature changes by growth alone, parse only the tail delta") can
@@ -183,12 +186,12 @@ _DEFAULT_RECORDS_CACHE_MAX_ROWS = 500_000
 #     field too (harmless: it's just the file's size at cache time,
 #     unused by anything) since a classic rewrite always produces a new
 #     inode, which alone rules out the incremental branch regardless of
-#     covered_bytes. Only an incrementally-built entry can end up with
-#     covered_bytes < signature[1] -- when the tail delta itself ends in
-#     a torn (uncommitted) row, that fragment's bytes are correctly left
-#     out of both `records` and covered_bytes, exactly as a full parse
-#     would also drop them (_drop_torn_tail); a later append still
-#     compares against this same covered_bytes to find its own delta.
+#     covered_bytes. An entry ends up with covered_bytes < signature[1]
+#     exactly when the file ended in a torn (uncommitted) row: that
+#     fragment's bytes are left out of both `records` and covered_bytes,
+#     by the incremental fold (its tail delta ended torn) and by a full
+#     parse alike (_drop_torn_tail); a later append still compares
+#     against this same covered_bytes to find its own delta.
 #
 # ALIASING SAFETY: the `records` list and its dicts stored here are shared,
 # mutable module state. Nothing in this module may mutate them in place.
@@ -2451,7 +2454,8 @@ def _store_records_cache(
     entries are dropped first via OrderedDict.popitem(last=False).
 
     `covered_bytes` is normally just `signature[1]` (every caller except
-    _try_incremental_cache_entry's torn-tail case passes exactly that) --
+    the two torn-tail cases -- _try_incremental_cache_entry's and
+    _cache_entry's full parse of a torn file -- passes exactly that) --
     see the _RECORDS_CACHE block comment above for what it means and the
     one case where it differs.
     """
@@ -2543,11 +2547,25 @@ def _cache_entry(
     if incremental is not None:
         return incremental
 
-    fields, records = _parse_records_file(collection, path)
+    # covered_bytes is where the NEXT incremental fold starts parsing, so it
+    # must be a committed row boundary. The file's size is one only when
+    # the file ends on a committed row. With a torn tail on disk (a writer
+    # died mid-append) the parse drops the fragment, and the size points
+    # past it: the next writer -- usually another process -- truncates the
+    # fragment in place (_repair_torn_tail, same inode) and appends, the
+    # file grows past that size, and a fold starting there began partway
+    # into the new row. Its remainder, read as a row, shifted every column
+    # left: the new record was missing and one named after its value took
+    # its place (tests/test_append_cache_torn_tail.py). So a torn parse
+    # records where the fragment starts, which is exactly where the repair
+    # truncates to (the same quote-aware _committed_prefix_len).
+    torn_covered: list[int] = []
+    fields, records = _parse_records_file(collection, path, torn_covered=torn_covered)
     id_index = _build_id_index(records)
     if signature is not None:
+        covered = torn_covered[0] if torn_covered else signature[1]
         if len(records) <= _records_cache_max_rows():
-            _store_records_cache(cache_key, signature, fields, records, id_index, signature[1])
+            _store_records_cache(cache_key, signature, fields, records, id_index, covered)
         else:
             # Too large to cache: don't pin it, and drop any stale entry
             # left over from before this collection grew past the
@@ -2675,8 +2693,15 @@ def _try_incremental_cache_entry(
     return old_fields, new_records, new_id_index
 
 
-def _parse_records_file(collection: str, path: Path) -> tuple[list[str], list[dict[str, str]]]:
+def _parse_records_file(
+    collection: str, path: Path, *, torn_covered: list[int] | None = None
+) -> tuple[list[str], list[dict[str, str]]]:
     """Parse one records.tsv file into (fields, records).
+
+    ``torn_covered``: when given and the file is append-physical with a
+    torn tail, the byte length of its committed prefix (where the torn
+    row starts) is appended to it. _cache_entry stores that as the entry's
+    covered_bytes; see the comment there for why the file's size is wrong.
 
     Uses csv.reader rather than csv.DictReader: csv.reader is the same
     C-accelerated tokenizer DictReader wraps, but skips DictReader's
@@ -2710,7 +2735,11 @@ def _parse_records_file(collection: str, path: Path) -> tuple[list[str], list[di
     if physical_fields and physical_fields[0] == OP_FIELD:
         with path.open(newline="") as handle:
             text = handle.read()
-        folded_records, physical_row_count = _parse_append_body(collection, text, physical_fields)
+        committed = _drop_torn_tail(text)
+        if torn_covered is not None and len(committed) != len(text):
+            torn_covered.append(len(committed.encode("utf-8")))
+        folded_records, physical_row_count = _parse_append_body(
+            collection, committed, physical_fields, committed=True)
         _maybe_flag_auto_compact(
             path, physical_row_count=physical_row_count, live_row_count=len(folded_records)
         )
@@ -2842,7 +2871,7 @@ def _drop_torn_tail(text: str) -> str:
 
 
 def _parse_append_body(
-    collection: str, text: str, physical_fields: list[str]
+    collection: str, text: str, physical_fields: list[str], *, committed: bool = False
 ) -> tuple[list[dict[str, str]], int]:
     """Parse+fold an append-mode file's body. Returns (folded_records, physical_row_count).
 
@@ -2857,7 +2886,11 @@ def _parse_append_body(
     that in-flight writes are tolerated, not silently-corrupt files.
     """
     field_count = len(physical_fields)
-    reader = csv.reader(io.StringIO(_drop_torn_tail(text)), delimiter="\t")
+    # `committed`: the caller already cut `text` to its committed prefix
+    # (_parse_records_file, which needs that length) -- the quote-aware cut
+    # is a full scan, so it is not paid twice.
+    reader = csv.reader(io.StringIO(text if committed else _drop_torn_tail(text)),
+                        delimiter="\t")
     next(reader, None)  # header, already parsed/validated by the caller
 
     physical_rows: list[dict[str, str]] = []
