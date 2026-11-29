@@ -50,7 +50,20 @@ behind that, the refund's reason and the replacement order's notes both
 carry `disputes/{id}`, and a replay finds its own marker. Two mechanisms
 because the failure they guard against is a customer's money going back
 twice, which is the one mistake nobody forgives and nobody notices for a
-month.
+month. Neither of them holds against two requests that overlap: both find
+the dispute open and no marker, and both refund. So before composing
+anything the action CLAIMS the dispute (disputes.resolution_claim, a
+compare-and-set), and a request that finds a live claim is refused with
+409 `in_progress`; the claim is released whenever the request ends without
+closing the dispute, and one older than ten minutes is taken over.
+
+**A credit has a ceiling.** What the customer paid for the thing argued
+about (the dispute's payment, or the received payments on the order's
+invoice), less refunds against those payments and credits other disputes
+about the same order already issued -- money received, the same unit the
+refund ceiling is measured in. It used to have none: a 36.00 order could be
+resolved with 999,999.00 of spendable credit. An admin may go over it
+deliberately (`over_ceiling: true`), nobody by typo.
 
 The three rules about what a resolution must SAY are hook_disputes', and
 this object holds them by ASKING that hook in process -- twice: once
@@ -63,9 +76,10 @@ rather than recomputed here.
 """
 
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import object_access
+import object_collections
 import object_execution
 import object_ids
 import object_records
@@ -297,8 +311,8 @@ def POST(request):
     # (and compensate) anyone's dispute (bug-reports/2026-11-28-06-14-26).
     # Asked first, before even the already-resolved answer, which carries
     # the resolution; refused reads exactly like missing.
-    if not object_access.Access(request.get("_identity"), base_dir=base).can(
-            "update", "disputes", dispute):
+    access = object_access.Access(request.get("_identity"), base_dir=base)
+    if not access.can("update", "disputes", dispute):
         return {"status": 404, "error": f"No such dispute: {dispute_id}"}
 
     status = _text(dispute.get("status"))
@@ -306,14 +320,9 @@ def POST(request):
         # The single most important behaviour in this object. A retried
         # request, a double-clicked button, a replayed queue entry: none of
         # them may send a customer's money back twice or raise a second
-        # replacement order. Observable state, not a lock
-        # (docs/logic-decisions.md #7).
-        return {"ok": True, "dispute_id": dispute_id,
-                "resolution_kind": _text(dispute.get("resolution_kind")),
-                "resolution_ref": _text(dispute.get("resolution_ref")),
-                "refund_id": "", "order_id": "", "wallet_entry_id": "",
-                "note": "this dispute was already resolved; no second refund, "
-                        "replacement or credit was issued"}
+        # replacement order. Observable state -- and, for two requests that
+        # overlap, the claim below (docs/logic-decisions.md #7).
+        return _already_resolved(dispute_id, dispute)
 
     if status == WITHDRAWN:
         return {"status": 409,
@@ -344,6 +353,166 @@ def POST(request):
         if refusal:
             return refusal
 
+    # THE CLAIM, before anything is composed. Without it two overlapping
+    # resolutions (a double click) both found no refund marker and both
+    # refunded, each inside the payment's ceiling, so the ceiling passed
+    # both. Only the request whose compare-and-set lands composes anything;
+    # it is released whenever this request ends without closing the
+    # dispute, so a refused amount can simply be tried again.
+    claim, answer = _claim_the_dispute(base, dispute)
+    if answer is not None:
+        return answer
+    try:
+        result = _compose_and_close(base, request, access, dispute, kind, note,
+                                    claim)
+    except Exception:
+        _release_the_claim(base, dispute_id, claim)
+        raise
+    if not result.get("ok"):
+        _release_the_claim(base, dispute_id, claim)
+    return result
+
+
+def _already_resolved(dispute_id, dispute):
+    return {"ok": True, "dispute_id": dispute_id,
+            "resolution_kind": _text(dispute.get("resolution_kind")),
+            "resolution_ref": _text(dispute.get("resolution_ref")),
+            "refund_id": "", "order_id": "", "wallet_entry_id": "",
+            "note": "this dispute was already resolved; no second refund, "
+                    "replacement or credit was issued"}
+
+
+CLAIM_TTL = timedelta(minutes=10)
+
+
+def _claim_is_live(claim):
+    """A claim younger than CLAIM_TTL belongs to a request that may still be
+    running. An older one is a request that died; it may be taken over,
+    and the compensation markers then find what it had already written."""
+    try:
+        stamped = datetime.fromisoformat(claim.split(" ", 1)[1])
+    except (IndexError, ValueError):
+        return True                   # unreadable: assume somebody holds it
+    return datetime.now(timezone.utc) - stamped < CLAIM_TTL
+
+
+def _in_progress(dispute_id):
+    return {"status": 409, "code": "in_progress", "dispute_id": dispute_id,
+            "error": (f"Dispute {dispute_id} is being resolved by another "
+                      f"request right now. Reload it in a moment: nothing was "
+                      f"written by this one.")}
+
+
+def _claim_the_dispute(base, dispute):
+    """Returns (claim, None) or ("", answer)."""
+    dispute_id = _text(dispute.get("id"))
+    held = _text(dispute.get("resolution_claim"))
+    if held and _claim_is_live(held):
+        return "", _in_progress(dispute_id)
+    claim = (f"{object_ids.new_uuid4()} "
+             f"{datetime.now(timezone.utc).isoformat(timespec='seconds')}")
+    try:
+        object_records.update_collection_record(
+            "disputes", dispute_id, {"resolution_claim": claim},
+            base_dir=base, actor=ACTOR, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(dispute))
+    except object_records.VersionConflictError:
+        try:
+            fresh = object_records.get_collection_record("disputes", dispute_id,
+                                                         base_dir=base)
+        except Exception:
+            fresh = {}
+        if _text(fresh.get("status")) == RESOLVED:
+            return "", _already_resolved(dispute_id, fresh)
+        return "", _in_progress(dispute_id)
+    return claim, None
+
+
+def _release_the_claim(base, dispute_id, claim):
+    """Clear OUR claim (never somebody else's) when this request ends
+    without closing the dispute."""
+    try:
+        current = object_records.get_collection_record("disputes", dispute_id,
+                                                       base_dir=base)
+        if _text(current.get("resolution_claim")) != claim:
+            return
+        object_records.update_collection_record(
+            "disputes", dispute_id, {"resolution_claim": ""},
+            base_dir=base, actor=ACTOR, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(current))
+    except Exception:
+        pass
+
+
+def _history(base, collection):
+    """Rows of `collection`: [] when it is not installed, Unreadable for any
+    other failure -- a ceiling computed from an unread history is not a
+    ceiling."""
+    try:
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+    except Exception as exc:
+        raise Unreadable(f"{collection}: {str(exc)[:120]}") from exc
+
+
+class Unreadable(Exception):
+    pass
+
+
+def _credit_ceiling(base, dispute, order):
+    """The most store credit this dispute may issue: what the customer
+    actually paid for the thing argued about, minus what has already gone
+    back for it -- refunds against those payments, and credits issued by
+    other disputes about the same order or payment.
+
+    The credit path used to have no ceiling at all (a 36.00 order was
+    "resolved" with 999,999.00 of spendable credit). Measured in money
+    RECEIVED, not in orders.total_cents, on purpose: the money is what a
+    credit compensates, it is what the refund path's ceiling is measured in
+    (hook_refunds), and it needs no decision about what an order's total
+    includes. An order nobody has paid for has a ceiling of zero: it is
+    corrected by amending its invoice, not by handing out credit.
+    """
+    dispute_id = _text(dispute.get("id"))
+    payment_id = _text(dispute.get("payment_id"))
+    invoice_id = _text(order.get("invoice_id"))
+    payments = _history(base, "payments")
+    if payment_id:
+        paid_with = [row for row in payments if _text(row.get("id")) == payment_id]
+    else:
+        paid_with = [row for row in payments
+                     if invoice_id and _text(row.get("invoice_id")) == invoice_id]
+    paid_with = [row for row in paid_with
+                 if _text(row.get("status") or "received") == "received"]
+    payment_ids = {_text(row.get("id")) for row in paid_with}
+    paid = sum(_cents(row.get("amount_cents")) for row in paid_with)
+
+    refunded = sum(_cents(row.get("amount_cents"))
+                   for row in _history(base, "refunds")
+                   if _text(row.get("payment_id")) in payment_ids)
+
+    order_id = _text(dispute.get("order_id"))
+    siblings = {_text(row.get("id")) for row in _history(base, "disputes")
+                if _text(row.get("id")) != dispute_id
+                and ((order_id and _text(row.get("order_id")) == order_id)
+                     or (payment_id and _text(row.get("payment_id")) == payment_id))}
+    markers = {_marker(other) for other in siblings}
+    credited = sum(_cents(row.get("amount_minor"))
+                   for row in _history(base, "wallet_entries")
+                   if _text(row.get("generated_from")) in markers
+                   and _cents(row.get("amount_minor")) > 0)
+    return max(0, paid - refunded - credited), {
+        "paid_cents": paid, "refunded_cents": refunded,
+        "credited_by_other_disputes_cents": credited}
+
+
+def _truthy(value):
+    return _text(value).lower() in ("true", "1", "yes", "on")
+
+
+def _compose_and_close(base, request, access, dispute, kind, note, claim):
+    dispute_id = _text(dispute.get("id"))
     order = _order_of(base, dispute)
     owner = (_text(dispute.get("owner_id"))
              or _text(order.get("owner_id"))
@@ -479,6 +648,26 @@ def POST(request):
                                   "refund it, replace it, or say no_action and "
                                   "why."),
                         "missing_app": "app-billing"}
+            try:
+                ceiling, basis = _credit_ceiling(base, dispute, order)
+            except Unreadable as exc:
+                return {"status": 503,
+                        "error": (f"What was paid and already given back for "
+                                  f"this dispute cannot be read right now "
+                                  f"({exc}), so no credit was issued and the "
+                                  f"dispute is still open.")}
+            if amount > ceiling and not (access.is_admin
+                                         and _truthy(request.get("over_ceiling"))):
+                # An admin may knowingly give more than was paid (goodwill),
+                # but has to say so; nobody does it by typo.
+                return {"status": 409, "code": "credit_over_ceiling",
+                        "ceiling_cents": str(ceiling), **{
+                            key: str(value) for key, value in basis.items()},
+                        "error": (f"A credit of {amount} is more than this "
+                                  f"dispute can give back: {ceiling} (paid "
+                                  f"{basis['paid_cents']}, less refunds and "
+                                  f"other disputes' credits). Nothing was "
+                                  f"issued; the dispute is still open.")}
             wallet, problem = _wallet_for(base, request, dispute, order)
             if wallet is None:
                 return {"status": 409,
@@ -518,12 +707,15 @@ def POST(request):
     }
     if note:
         patch["resolution_note"] = note
+    # Asked of the gate without the claim, which is this action's
+    # bookkeeping and not part of the resolution.
+    gate_patch = dict(patch)
 
     # The gate, asked one final time with the ref now filled in. It cannot
     # refuse a resolution this action just composed, and that is exactly
     # the point: if it ever does, the two have drifted and the dispute
     # stays open rather than closing over a record nobody can find.
-    refusal = _ask_the_gate({**dispute, **patch})
+    refusal = _ask_the_gate({**dispute, **gate_patch})
     if refusal:
         return {**refusal,
                 "resolution_ref": resolution_ref,
@@ -531,8 +723,11 @@ def POST(request):
                         "was NOT closed; it is still open for somebody to "
                         "finish"}
 
+    # Closed and unclaimed in one write: `resolved` is now the guard.
+    patch["resolution_claim"] = ""
     object_records.update_collection_record("disputes", dispute_id, patch,
-                                            base_dir=base, actor=ACTOR)
+                                            base_dir=base, actor=ACTOR,
+                                            preserve_read_only=True)
 
     return {"ok": True, "dispute_id": dispute_id, "resolution_kind": kind,
             "resolution_ref": resolution_ref, "refund_id": refund_id,

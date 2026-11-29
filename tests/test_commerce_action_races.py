@@ -248,3 +248,27 @@ def test_racing_clicks_buy_one_paid_label(tmp_path, monkeypatch, round_):
     assert sum(1 for r in results if r.get("ok")) == 1, results
     assert all(r.get("ok") or r.get("status") == 409 for r in results), results
     assert ttr.read(data_dir)["tracking_number"] == "PAID-1"
+
+
+# --- resolve_dispute ------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["refund", "credit"])
+@pytest.mark.parametrize("round_", range(ROUNDS))
+def test_racing_resolutions_of_one_dispute_compensate_once(
+        tmp_path, monkeypatch, round_, kind):
+    import test_disputes as td
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
+    td.wallet(data_dir)
+    # Between the "already compensated?" look and the write.
+    widen(monkeypatch, "refunds" if kind == "refund" else "wallet_entries", 0.03)
+
+    results = race(4, lambda i: td.resolve(root, dispute_id="dis-1",
+                                           resolution_kind=kind, amount_cents="1200"))
+
+    if kind == "refund":
+        sent = [int(r["amount_cents"]) for r in td.refunds(data_dir)]
+    else:
+        sent = [int(e["amount_minor"]) for e in td.entries(data_dir)]
+    assert sent == [1200], f"{len(sent)} compensations ({sum(sent)}) for one dispute"
+    assert all(r.get("ok") or r.get("code") == "in_progress" for r in results), results
+    assert td.disputes(data_dir)[0]["status"] == "resolved"

@@ -225,3 +225,91 @@ def test_a_carrier_that_says_no_releases_the_claim(tmp_path, monkeypatch):
     assert ttr.read(data_dir)["label_purchase"] == ""
     monkeypatch.delenv("FAKECO_DECLINE")
     assert ttr.buy_label(root, shipment_id="shp-1")["ok"] and purchases() == 1
+
+
+# --- resolve_dispute ------------------------------------------------------------
+
+import test_disputes as td   # noqa: E402
+
+
+def _entries_for(data_dir, dispute_id):
+    return [e for e in td.entries(data_dir)
+            if e.get("generated_from") == f"disputes/{dispute_id}"]
+
+
+def test_a_credit_up_to_what_was_paid_is_issued(tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
+    td.wallet(data_dir)
+    result = td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                        amount_cents="3600")
+    assert result["ok"], result
+    assert [e["amount_minor"] for e in _entries_for(data_dir, "dis-1")] == ["3600"]
+    assert td.disputes(data_dir)[0]["resolution_claim"] == ""
+
+
+def test_the_credit_ceiling_subtracts_refunds_and_other_disputes_credits(
+        tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
+    td.wallet(data_dir)
+    td.dispute(data_dir, "dis-2")
+    assert td.resolve(root, dispute_id="dis-2", resolution_kind="refund",
+                      amount_cents="1000")["ok"]
+    td.dispute(data_dir, "dis-3")
+    assert td.resolve(root, dispute_id="dis-3", resolution_kind="credit",
+                      amount_cents="2000")["ok"]
+
+    refused = td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                         amount_cents="601")
+    assert refused["status"] == 409 and refused["ceiling_cents"] == "600", refused
+    assert _entries_for(data_dir, "dis-1") == []
+    # Refused means unclaimed: the operator can simply ask for less.
+    assert td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                      amount_cents="600")["ok"]
+
+
+def test_an_admin_may_knowingly_credit_more_than_was_paid(tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
+    td.wallet(data_dir)
+    admin = {"user_id": "boss", "roles": ["admin"]}
+    refused = td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                         amount_cents="5000", _identity=admin)
+    assert refused["status"] == 409, "an admin still has to say so"
+    owner_flag = td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                            amount_cents="5000", over_ceiling="true")
+    assert owner_flag["status"] == 409, "the flag is an admin's, not the owner's"
+    granted = td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                         amount_cents="5000", over_ceiling="true", _identity=admin)
+    assert granted["ok"], granted
+
+
+def test_a_credit_on_an_unpaid_order_is_refused(tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
+    td.wallet(data_dir)
+    object_records.update_collection_record(
+        "payments", "pay-1", {"status": "bounced"}, base_dir=data_dir, actor="test")
+    refused = td.resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                         amount_cents="100")
+    assert refused["status"] == 409 and refused["ceiling_cents"] == "0"
+
+
+def test_a_live_claim_refuses_and_a_dead_one_is_taken_over(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
+    now = datetime.now(timezone.utc)
+
+    def hold(when):
+        object_records.update_collection_record(
+            "disputes", "dis-1",
+            {"resolution_claim": f"other {when.isoformat(timespec='seconds')}"},
+            base_dir=data_dir, actor="test", preserve_read_only=True)
+
+    hold(now)
+    busy = td.resolve(root, dispute_id="dis-1", resolution_kind="refund",
+                      amount_cents="1200")
+    assert busy["status"] == 409 and busy["code"] == "in_progress"
+    assert td.refunds(data_dir) == []
+
+    hold(now - timedelta(minutes=30))     # the request that held it died
+    done = td.resolve(root, dispute_id="dis-1", resolution_kind="refund",
+                      amount_cents="1200")
+    assert done["ok"] and len(td.refunds(data_dir)) == 1

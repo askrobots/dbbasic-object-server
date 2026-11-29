@@ -475,11 +475,6 @@ def test_authorize_return_refuses_an_empty_lines_list(tmp_path, monkeypatch):
 import test_disputes as td   # noqa: E402
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: resolve_dispute caps a refund at what the payment can give back "
-    "but puts no ceiling at all on a store-credit amount, so a 36.00 order "
-    "can be 'resolved' with 999,999.00 of spendable credit, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_credit_cannot_exceed_what_the_order_was_worth(tmp_path, monkeypatch):
     data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
     td.wallet(data_dir)
@@ -499,16 +494,17 @@ def test_a_refund_beyond_the_payment_is_refused(tmp_path, monkeypatch):
     assert td.refunds(data_dir) == []
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: resolve_dispute reads the dispute, checks for an existing refund "
-    "marker, then writes the refund with no expected_rev; a second resolve "
-    "that runs between the check and the write refunds the customer twice, "
-    "see config-inventory/hooks-actions.md"))
 def test_two_concurrent_resolutions_of_one_dispute_refund_once(
         tmp_path, monkeypatch):
     """B (a double click) runs wholly between A's marker check and A's refund
     write. Both are inside the payment's ceiling, so the ceiling gate passes
-    both."""
+    both.
+
+    B may answer either way -- ok, or the 409 `in_progress` the fix gives a
+    request that finds another one holding the dispute's claim -- as long as
+    the money goes back once. (This test first demanded B answer ok; that
+    pinned the bug's own behaviour, since B could only answer ok by
+    refunding.)"""
     data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch, cents=3600)
     inner = interleave_once(
         monkeypatch, "refunds", "create_collection_record",
@@ -516,7 +512,8 @@ def test_two_concurrent_resolutions_of_one_dispute_refund_once(
                            amount_cents="1200"))
     first = td.resolve(root, dispute_id="dis-1", resolution_kind="refund",
                        amount_cents="1200")
-    assert first["ok"] is True and inner and inner[0]["ok"] is True
+    assert first["ok"] is True and inner, "interleave did not fire"
+    assert inner[0].get("ok") is True or inner[0].get("code") == "in_progress", inner
     total = sum(int(r["amount_cents"]) for r in td.refunds(data_dir))
     assert len(td.refunds(data_dir)) == 1, (
         f"{len(td.refunds(data_dir))} refunds, {total} cents sent back for "
