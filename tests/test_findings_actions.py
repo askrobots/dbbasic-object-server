@@ -977,11 +977,6 @@ def billable_hour(data_dir, log_id="t1", project="proj-acme"):
     assert ttm.approve(data_dir, log_id)["ok"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: generate_tm_invoice numbers invoices TM-{project[:8]}-{through}, "
-    "so two runs for one project and cut-off date (or two projects sharing an "
-    "8-character prefix) produce distinct invoices with the SAME number, see "
-    "config-inventory/hooks-actions.md"))
 def test_two_tm_invoices_never_share_a_number(tmp_path, monkeypatch):
     data_dir = ttm.setup_env(tmp_path, monkeypatch)
     ttm.rate_card(data_dir, "house", 15000)
@@ -995,13 +990,14 @@ def test_two_tm_invoices_never_share_a_number(tmp_path, monkeypatch):
     assert len(numbers) == 2 and len(set(numbers)) == 2, numbers
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: generate_tm_invoice selects approved entries, creates the "
-    "invoice, and only then stamps the entries billed, with no expected_rev; "
-    "a second run that starts in that window bills the same hours on a second "
-    "invoice, see config-inventory/hooks-actions.md"))
 def test_two_overlapping_runs_do_not_bill_the_same_hours_twice(
         tmp_path, monkeypatch):
+    """Fixed 2026-11-28: entries are claimed with expected_rev after the
+    header is written, so the run that started first and claims second
+    finds the hour taken and invoices nothing. The original precondition
+    (both runs invoiced 1) described the bug; what is pinned now is that the
+    second run did start inside the first one's window, and one invoice
+    carries the hour."""
     data_dir = ttm.setup_env(tmp_path, monkeypatch)
     ttm.rate_card(data_dir, "house", 15000)
     billable_hour(data_dir, "t1")           # 1 hour at 150.00
@@ -1011,8 +1007,9 @@ def test_two_overlapping_runs_do_not_bill_the_same_hours_twice(
         lambda: ttm.generate({"project_id": "proj-acme"}))
     first = ttm.generate({"project_id": "proj-acme"})
 
-    assert first["invoiced"] == 1 and inner and inner[0]["invoiced"] == 1, (
-        "precondition: both runs saw the hour as unbilled")
+    assert inner, "precondition: the second run ran inside the first's window"
+    assert first["invoiced"] + inner[0]["invoiced"] == 1, (first, inner[0])
+    assert len(ttm.invoices(data_dir)) == 1, "the losing run left no empty header"
     billed = sum(int(i["total_cents"]) for i in ttm.invoices(data_dir))
     assert billed == 15000, (
         f"1 approved hour (15000) appears on {len(ttm.invoices(data_dir))} "

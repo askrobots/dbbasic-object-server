@@ -1,7 +1,7 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 6,
+  "version": 7,
   "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md.",
   "fields": [
     {
@@ -306,6 +306,13 @@
       "help": "Provenance of a machine-raised invoice, e.g. subscriptions/{id}:{period_start} from system_billing_runner. It is what makes a re-run of the biller a no-op, so it is read_only: the marker used to live only inside the editable notes field, and an ordinary edit of the note let the same period be billed a second time. Blank on a hand-entered invoice. Written server-side with preserve_read_only, the same posture portal_token documents."
     },
     {
+      "name": "number_key",
+      "type": "text",
+      "read_only": true,
+      "label": "Number Claim",
+      "help": "The number again, on an invoice a generator numbered (action_generate_tm_invoice today). Declared unique, so two generated invoices can never share a number however the runs overlap: the header write IS the claim, inside the write lock, and a taken number moves the generator on to the next suffix. Blank on a hand-numbered invoice, which the constraint therefore does not touch -- typed numbers stay the owner's business (v7, 2026-11-28)."
+    },
+    {
       "name": "owner_id",
       "type": "text",
       "label": "Owner"
@@ -345,6 +352,10 @@
       "due_date"
     ]
   },
+  "unique": [
+    {"fields": ["number_key"],
+     "message": "That invoice number has already been issued."}
+  ],
   "search": {
     "fields": [
       "number",

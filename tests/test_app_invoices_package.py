@@ -125,8 +125,14 @@ def test_schema_json_files_are_valid_and_versioned():
         # capability URL (portal_token, read_only) plus view counters, which
         # tell "viewed three times, still unpaid" apart from "never opened".
         # v6: generated_from (read_only), the biller's provenance stamp, which
-        # used to live in the editable notes field.
-        assert payload["version"] == (6 if name == "invoices" else 1)
+        # used to live in the editable notes field. v7: number_key
+        # (read_only, unique), the claim that keeps two generated invoices
+        # from sharing a number.
+        assert payload["version"] == (7 if name == "invoices" else 1)
+        if name == "invoices":
+            assert payload["unique"] == [
+                {"fields": ["number_key"],
+                 "message": "That invoice number has already been issued."}]
         assert payload["views"]["list_mode"] == "table"
 
 

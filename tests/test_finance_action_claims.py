@@ -321,3 +321,99 @@ def test_a_count_whose_link_fails_still_names_the_count_from_the_journal(
     journal = object_records.get_collection_record(
         "fin_journals", result["journal"]["journal_id"], base_dir=data_dir)
     assert journal["generated_from"] == f"value_account_counts/{row['id']}"
+
+
+# =============================================================================
+# generate_tm_invoice: claimed numbers, claimed hours
+# =============================================================================
+
+import test_tm_billing as ttm   # noqa: E402
+
+
+def approved_hours(data_dir, *ids, project="proj-acme"):
+    for log_id in ids:
+        ttm.log_time(data_dir, log_id, status="submitted", project_id=project)
+        assert ttm.approve(data_dir, log_id)["ok"]
+
+
+def test_racing_invoice_runs_bill_each_hour_once(tmp_path, monkeypatch):
+    """Four runs start together, every one after reading the same three
+    approved hours as unbilled (the barrier sits at the first write). The
+    hours are billed once in total, every invoice that exists has lines and
+    a total, and no two invoices share a number."""
+    data_dir = ttm.setup_env(tmp_path, monkeypatch)
+    ttm.rate_card(data_dir, "house", 15000)
+    approved_hours(data_dir, "t1", "t2", "t3")
+
+    results = race(4, lambda i: ttm.generate({"project_id": "proj-acme",
+                                              "through_date": "2026-06-30"}),
+                   object_records, "create_collection_record")
+
+    invoices = ttm.invoices(data_dir)
+    billed = sum(int(i["total_cents"]) for i in invoices)
+    assert billed == 3 * 15000, (billed, results)
+    assert sum(r["entries_billed"] for r in results if r.get("invoiced")) == 3
+    assert all(int(i["total_cents"]) > 0 for i in invoices), invoices
+    numbers = [i["number"] for i in invoices]
+    assert len(numbers) == len(set(numbers)), numbers
+    per_invoice = {}
+    for log_id in ("t1", "t2", "t3"):
+        row = ttm.entry(data_dir, log_id)
+        assert row["status"] == "billed"
+        per_invoice[row["invoice_id"]] = per_invoice.get(row["invoice_id"], 0) + 1
+    lines = ttm.lines(data_dir)
+    for invoice in invoices:
+        on_it = [l for l in lines if l["invoice_id"] == invoice["id"]]
+        assert sum(int(l["line_total_cents"]) for l in on_it) == int(invoice["total_cents"])
+        assert per_invoice.get(invoice["id"], 0) * 15000 == int(invoice["total_cents"])
+
+
+def test_projects_sharing_a_prefix_get_different_numbers(tmp_path, monkeypatch):
+    data_dir = ttm.setup_env(tmp_path, monkeypatch)
+    ttm.rate_card(data_dir, "house", 15000)
+    object_records.create_collection_record(
+        "projects", {"id": "proj-acme-2", "name": "Acme Two", "owner_id": "boss"},
+        base_dir=data_dir)
+    approved_hours(data_dir, "t1")
+    approved_hours(data_dir, "t2", project="proj-acme-2")
+    ttm.generate({"project_id": "proj-acme", "through_date": "2026-06-30"})
+    ttm.generate({"project_id": "proj-acme-2", "through_date": "2026-06-30"})
+    numbers = sorted(i["number"] for i in ttm.invoices(data_dir))
+    assert numbers == ["TM-proj-acm-2026-06-30", "TM-proj-acm-2026-06-30-2"]
+
+
+def test_a_number_already_typed_on_an_invoice_is_not_reissued(tmp_path, monkeypatch):
+    data_dir = ttm.setup_env(tmp_path, monkeypatch)
+    ttm.rate_card(data_dir, "house", 15000)
+    object_records.create_collection_record(
+        "invoices", {"id": "inv-typed", "number": "TM-proj-acm-2026-06-30",
+                     "customer_name": "x", "status": "draft", "owner_id": "boss"},
+        base_dir=data_dir)
+    approved_hours(data_dir, "t1")
+    result = ttm.generate({"project_id": "proj-acme", "through_date": "2026-06-30"})
+    assert result["number"] == "TM-proj-acm-2026-06-30-2"
+
+
+def test_a_run_that_loses_every_entry_leaves_no_empty_invoice(tmp_path, monkeypatch):
+    """An edit lands between the read and the claim, so the compare fails:
+    nothing is billed, the empty header is deleted (releasing its number),
+    and the next run bills the hour under the first number."""
+    data_dir = ttm.setup_env(tmp_path, monkeypatch)
+    ttm.rate_card(data_dir, "house", 15000)
+    approved_hours(data_dir, "t1")
+    real = object_records.update_collection_record
+
+    def someone_else_first(collection, record_id, patch, **kwargs):
+        if collection == "time_logs" and kwargs.get("expected_rev"):
+            real(collection, record_id, {"notes": "edited meanwhile"},
+                 base_dir=kwargs["base_dir"])
+        return real(collection, record_id, patch, **kwargs)
+
+    monkeypatch.setattr(object_records, "update_collection_record", someone_else_first)
+    result = ttm.generate({"project_id": "proj-acme", "through_date": "2026-06-30"})
+    monkeypatch.setattr(object_records, "update_collection_record", real)
+    assert result["invoiced"] == 0
+    assert ttm.invoices(data_dir) == []
+    assert ttm.entry(data_dir, "t1")["status"] == "approved"
+    again = ttm.generate({"project_id": "proj-acme", "through_date": "2026-06-30"})
+    assert again["invoiced"] == 1 and again["number"] == "TM-proj-acm-2026-06-30"
