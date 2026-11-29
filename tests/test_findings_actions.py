@@ -257,17 +257,16 @@ def execute(root, object_id, payload, method="POST"):
         roots=[root])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: confirm_scan creates the expense before the scan transition, "
-    "which fails for a scan that is not 'extracted' (e.g. still pending, "
-    "amount typed in by hand), so every retry books another expense, "
-    "see config-inventory/hooks-actions.md"))
 def test_retrying_confirm_on_a_scan_that_cannot_transition_books_one_expense(
         tmp_path, monkeypatch):
     """The scan is still `pending` (the reader has not run) and the person
-    types the amount in. The expense is written; the pending -> confirmed
-    transition is illegal. Whatever the response, a retry must not add a
-    second expense for the same scan."""
+    types the amount in. The pending -> confirmed transition is illegal.
+    Whatever the response, a retry must not add a second expense for the
+    same scan. Fixed 2026-11-28: the action refuses before writing (409),
+    so the answer is no expense at all -- the original finding asserted
+    exactly one, which was the best a write-then-fail order could do; the
+    precondition accepted only a raised error, and the refusal is now a
+    409 that names the same illegal move."""
     data_dir, root = intake(tmp_path, monkeypatch)
     make(data_dir, "scans", id="sc1", filename="r.png", status="pending",
          owner_id="dana", source="web", category_hint="receipt")
@@ -281,10 +280,12 @@ def test_retrying_confirm_on_a_scan_that_cannot_transition_books_one_expense(
     n = len(rows(data_dir, "expenses"))
     assert scan["status"] == "pending" and scan["confirmed_record"] == "", (
         "precondition: the scan transition did not happen")
-    assert all((not o.ok) and "cannot move from 'pending' to 'confirmed'"
-               in o.error.message for o in outcomes), (
-        "precondition: every attempt fails on the scan transition")
-    assert n == 1, f"{n} expenses for one scan after 3 attempts"
+    assert all(o.ok and o.result.get("status") == 409
+               and "cannot move from 'pending' to 'confirmed'"
+               in o.result.get("error", "") for o in outcomes), (
+        "precondition: every attempt is refused on the scan transition")
+    assert n <= 1, f"{n} expenses for one scan after 3 attempts"
+    assert n == 0, "the refusal must come before the expense write"
 
 
 # =============================================================================

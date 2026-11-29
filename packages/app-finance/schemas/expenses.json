@@ -1,7 +1,7 @@
 {
   "name": "expenses",
   "title": "Expenses",
-  "version": 1,
+  "version": 2,
   "description": "Money the business spent, and sometimes money a client owes back. An expense is an accounting fact first and a billable item second, which is why it lives with the books rather than with the invoices: an unbillable expense still costs the company and still belongs in the ledger. It walks the same approval ladder as time (draft -> submitted -> approved -> billed) and for the same reason -- somebody other than the spender says yes before it becomes either a journal entry or a line on a client's bill. paid_by is the field most expense systems get wrong by omitting: a card the company holds and a card an employee holds produce DIFFERENT journals (credit the clearing account, or credit a liability owed back to the person), and guessing from the amount is not a strategy. markup_bps is in basis points to match invoice_lines' tax_rate_bps; it is stamped at approval alongside the billable amount, so re-running a bill can never apply this quarter's markup policy to last quarter's approved costs (docs/logic-decisions.md #1). Approved expenses are frozen: a mistaken one is corrected by a compensating entry or a credit, never by editing the record of what was spent (#5, #8).",
   "fields": [
     {"name": "id"},
@@ -43,6 +43,8 @@
      "help": "Stamped when billed. An expense already carrying one is never billed again."},
     {"name": "receipt_ref", "type": "text", "label": "Receipt",
      "help": "Where the evidence lives -- a file id, a scan id, a vendor reference. Becomes a relation to scanned documents when document intake lands; kept as free text until then rather than declaring a relation to a collection that does not exist yet."},
+    {"name": "generated_from", "type": "text", "read_only": true, "label": "Generated From",
+     "help": "Provenance for an expense a machine wrote: scans/{id} when a person confirmed a scanned receipt. Unique, so one scan books one expense however many times confirmation is clicked or retried (v2, 2026-11-28). Blank on an expense typed in by hand; no form or API client can set it."},
     {"name": "approved_by", "type": "text", "label": "Approved By"},
     {"name": "approved_at", "type": "datetime", "label": "Approved"},
     {"name": "notes", "type": "textarea", "label": "Notes"},
@@ -50,6 +52,10 @@
     {"name": "entity_id", "type": "text", "label": "Entity",
      "relation": {"collection": "entities", "display_field": "name"}},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "unique": [
+    {"fields": ["generated_from"],
+     "message": "That scan has already been confirmed into an expense."}
   ],
   "hooks": {"before_write": "hook_expenses"},
   "search": {"fields": ["description", "notes", "receipt_ref"]},

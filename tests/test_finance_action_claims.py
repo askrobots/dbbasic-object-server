@@ -1,0 +1,158 @@
+"""Finance and inventory actions that claim before they write.
+
+Companion to tests/test_findings_actions.py, whose strict-xfail findings
+these fixes turned green. Those reproduce each bug in one deterministic
+interleaving; the tests here pin the fix from the other sides -- a real
+race between threads (AGENTS.md: "verify by reproduction"), a retry after
+a crash at each step, and the refusals a fix adds.
+
+Races are forced, not hoped for: each racing thread waits on a barrier at
+a point AFTER it has read the state it decides on and BEFORE it writes,
+so every thread has made its decision before any of them writes. If the
+code serialised them anyway (a lock taken earlier), the barrier times
+out and the threads proceed one at a time -- the test still passes for
+the right reason, it just stops proving the overlap. Nothing here touches
+the network.
+"""
+
+import pathlib
+import threading
+
+import pytest
+
+import object_execution
+import object_intake
+import object_records
+import python_object_runtime
+
+import test_document_intake as tdi
+import test_period_locking as tpl
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+PACKAGES = REPO_ROOT / "packages"
+RUNTIME = python_object_runtime.PythonObjectRuntime()
+
+
+def execute(root, object_id, payload, method="POST"):
+    return object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            object_id, method=method, payload=payload),
+        roots=[root])
+
+
+def race(n, target, gate_module, gate_name):
+    """Run target(i) in n threads; each blocks inside gate_module.gate_name
+    until all n have reached it. Returns the results in thread order."""
+    barrier = threading.Barrier(n, timeout=5)
+    real = getattr(gate_module, gate_name)
+    passed = threading.local()
+
+    def gated(*args, **kwargs):
+        if not getattr(passed, "done", False):
+            passed.done = True
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        return real(*args, **kwargs)
+
+    results = [None] * n
+    errors = []
+
+    def worker(i):
+        try:
+            results[i] = target(i)
+        except BaseException as exc:            # pragma: no cover - reported
+            errors.append(exc)
+
+    setattr(gate_module, gate_name, gated)
+    try:
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+    finally:
+        setattr(gate_module, gate_name, real)
+    assert not errors, errors
+    return results
+
+
+# =============================================================================
+# confirm_scan: one scan, one expense
+# =============================================================================
+
+def extracted_scan(tmp_path, monkeypatch):
+    data_dir = tdi.setup_env(tmp_path, monkeypatch)
+    scan_id = tdi.ingest()["scan_id"]
+    tdi.run("system_scan_processor")
+    assert tdi.scan(data_dir, scan_id)["status"] == "extracted"
+    return data_dir, scan_id
+
+
+def test_racing_confirmations_of_one_scan_book_one_expense(tmp_path, monkeypatch):
+    """Four clicks land together. Every one of them has read the scan as
+    unconfirmed (the barrier sits after that read) before any writes; the
+    unique key on expenses.generated_from lets exactly one expense in, and
+    every answer names that one."""
+    data_dir, scan_id = extracted_scan(tmp_path, monkeypatch)
+
+    results = race(4, lambda i: tdi.confirm({"scan_id": scan_id}),
+                   object_intake, "normalize_extraction")
+
+    rows = tdi.expenses(data_dir)
+    assert len(rows) == 1, f"{len(rows)} expenses for one scan"
+    assert all(r and r.get("ok") for r in results), results
+    assert {r["expense_id"] for r in results} == {rows[0]["id"]}
+    assert rows[0]["generated_from"] == f"scans/{scan_id}"
+    assert tdi.scan(data_dir, scan_id)["confirmed_record"] == f"expenses/{rows[0]['id']}"
+
+
+def test_a_confirmation_that_failed_after_the_expense_links_it_on_retry(
+        tmp_path, monkeypatch):
+    """The expense was written and the scan stamp then failed (a crash, a
+    full disk). The retry must not book a second expense; it links the
+    first and finishes the job."""
+    data_dir, scan_id = extracted_scan(tmp_path, monkeypatch)
+    real = object_records.update_collection_record
+
+    def failing(collection, *a, **k):
+        if collection == "scans":
+            raise OSError("disk full while stamping the scan")
+        return real(collection, *a, **k)
+
+    monkeypatch.setattr(object_records, "update_collection_record", failing)
+    first = tdi.confirm({"scan_id": scan_id})
+    monkeypatch.setattr(object_records, "update_collection_record", real)
+    assert first["status"] == 409 and "disk full" in first["error"]
+    assert len(tdi.expenses(data_dir)) == 1
+
+    retry = tdi.confirm({"scan_id": scan_id})
+    rows = tdi.expenses(data_dir)
+    assert len(rows) == 1
+    assert retry["ok"] and retry["duplicate"] is True
+    assert retry["expense_id"] == first["expense_id"] == rows[0]["id"]
+    assert tdi.scan(data_dir, scan_id)["status"] == "confirmed"
+
+
+def test_an_unread_scan_is_refused_before_anything_is_written(
+        tmp_path, monkeypatch):
+    data_dir = tdi.setup_env(tmp_path, monkeypatch)
+    scan_id = tdi.ingest()["scan_id"]            # not processed: pending
+    result = tdi.confirm({"scan_id": scan_id, "amount_cents": "899"})
+    assert result["status"] == 409
+    assert "cannot move from 'pending' to 'confirmed'" in result["error"]
+    assert tdi.expenses(data_dir) == []
+
+
+def test_no_client_write_can_set_an_expense_generated_from(tmp_path, monkeypatch):
+    """The key is read_only: an ordinary write cannot plant scans/{id} on a
+    hand-made expense and so block that scan's real confirmation."""
+    data_dir = tdi.setup_env(tmp_path, monkeypatch)
+    with pytest.raises(ValueError):
+        object_records.create_collection_record(
+            "expenses",
+            {"id": "e-squat", "description": "x", "incurred_on": "2026-06-15",
+             "amount_cents": "1", "generated_from": "scans/abc"},
+            base_dir=data_dir)

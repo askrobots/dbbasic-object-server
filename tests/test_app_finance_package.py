@@ -159,8 +159,15 @@ def test_schema_json_files_are_valid_and_versioned():
             if payload["name"] == "fin_journal_lines":
                 assert payload["version"] == 3
                 assert payload["hooks"] == {"before_write": "hook_fin_journal_lines"}
-            elif payload["name"] in ("fin_closed_periods", "expenses"):
-                assert payload["version"] == 1   # new in 0.7.0 / 0.9.0
+            elif payload["name"] == "expenses":
+                # 1 -> 2: generated_from, unique, so one scan books one
+                # expense (confirm_scan retries and double clicks)
+                assert payload["version"] == 2
+                assert payload["unique"] == [
+                    {"fields": ["generated_from"],
+                     "message": "That scan has already been confirmed into an expense."}]
+            elif payload["name"] == "fin_closed_periods":
+                assert payload["version"] == 1   # new in 0.7.0
             else:
                 assert payload["version"] == 2
             assert payload["views"]["list_mode"] == "table"

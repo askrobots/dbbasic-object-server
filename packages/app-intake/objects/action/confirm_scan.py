@@ -22,6 +22,30 @@ Idempotency: one scan, one record, however many times anyone clicks. The
 scan carries confirmed_record once it is done, and that stamp -- not a
 status flag alone -- is what a second call checks.
 
+That stamp is written AFTER the expense, so on its own it only guards a
+call that starts after another one finished. Until 2026-11-28 an attempt
+that wrote the expense and then failed the scan transition (a `pending`
+scan with the amount typed in: pending -> confirmed is not a legal move)
+left the expense behind, and each retry booked another
+(bug-reports/2026-11-28-06-14-33-CST-confirm-scan-retry-duplicate-expenses);
+two overlapping clicks did the same. So the expense now carries the claim
+itself: `generated_from = scans/{id}`, which expenses.json declares
+`unique` (checked inside the write lock, for every writer) and read_only
+(no form or API client can squat a scan's key). The order is:
+
+1. refuse up front when the scan's status cannot move to `confirmed`
+   (the schema's own transitions), so the common failure writes nothing;
+2. create the expense; a UniqueConstraintError means an earlier or
+   concurrent attempt already created it, and THAT expense is the one --
+   it is linked, not duplicated;
+3. stamp the scan. If this fails, the draft expense stays and the answer
+   says so; the next attempt lands on step 2's "already there" and links it.
+
+What was rejected: claiming the scan first (status confirmed with
+expected_rev, then the expense). `confirmed` is terminal, so an expense
+write that then failed would leave a scan that says confirmed pointing at
+nothing, with no legal move back.
+
 The expense it creates then rides every gate that already exists: the
 approval gate (somebody OTHER than the person who spent it), the markup
 stamp, the books composer, the T&M invoice generator. Intake is a new
@@ -36,6 +60,7 @@ import object_access
 import object_ids
 import object_intake
 import object_records
+import object_schemas
 
 ACTOR = "action_confirm_scan"
 
@@ -57,6 +82,36 @@ def _int(value, default=0):
         return int(_text(value) or default)
     except (TypeError, ValueError):
         return default
+
+
+def _status_cannot_confirm(scan, base):
+    """The reason this scan's status may not move to `confirmed`, or ""
+    when it may (or the schema cannot say: the update itself still enforces
+    the transition, and the unique key keeps a failure at one expense)."""
+    current = _text(scan.get("status"))
+    if not current or current == "confirmed":
+        return ""
+    try:
+        schema = object_schemas.get_schema("scans", base_dir=base)
+    except Exception:
+        return ""
+    for field in schema.get("fields") or []:
+        if not isinstance(field, dict) or field.get("name") != "status":
+            continue
+        transitions = field.get("transitions")
+        if not isinstance(transitions, dict):
+            return ""
+        targets = [entry if isinstance(entry, str) else
+                   _text(entry.get("to")) if isinstance(entry, dict) else ""
+                   for entry in transitions.get(current) or []]
+        if "confirmed" in targets:
+            return ""
+        return (f"This scan cannot move from '{current}' to 'confirmed'. "
+                + ("It has not been read yet; run the reader (or wait for it) "
+                   "and confirm it once it is 'extracted'."
+                   if current in ("pending", "processing") else
+                   "Only an 'extracted' scan can be confirmed."))
+    return ""
 
 
 def POST(request):
@@ -136,20 +191,48 @@ def POST(request):
                           "expense with no amount would post nothing and hide "
                           "a real cost.")}
 
+    refusal = _status_cannot_confirm(scan, base)
+    if refusal:
+        return {"status": 409, "error": refusal}
+
+    # The claim: one expense per scan, enforced by expenses.json's unique
+    # key on generated_from inside the write lock.
+    expense["generated_from"] = f"scans/{scan_id}"
+    linked_existing = False
     try:
         object_records.create_collection_record(
-            "expenses", expense, base_dir=base, actor=ACTOR)
+            "expenses", expense, base_dir=base, actor=ACTOR,
+            preserve_read_only=True)
+    except object_records.UniqueConstraintError as exc:
+        # An earlier attempt (or one running right now) created it. That
+        # expense is this scan's record; booking ours too is the bug.
+        expense["id"] = exc.existing_id
+        linked_existing = True
     except Exception as exc:
         return {"status": 400,
                 "error": f"Could not create the expense: {str(exc)[:200]}"}
 
     reference = f"expenses/{expense['id']}"
-    object_records.update_collection_record(
-        "scans", scan_id,
-        {"status": "confirmed", "confirmed_record": reference},
-        base_dir=base, actor=ACTOR)
+    try:
+        object_records.update_collection_record(
+            "scans", scan_id,
+            {"status": "confirmed", "confirmed_record": reference},
+            base_dir=base, actor=ACTOR)
+    except Exception as exc:
+        return {"status": 409,
+                "error": (f"The draft expense {expense['id']} exists, but the "
+                          f"scan could not be marked confirmed: {str(exc)[:200]}. "
+                          "Confirming again links that expense; it does not "
+                          "create another."),
+                "expense_id": expense["id"]}
 
-    return {"ok": True, "scan_id": scan_id, "record": reference,
-            "expense_id": expense["id"], "status_of_expense": "draft",
-            "note": "created as a draft; it still needs submitting and "
-                    "approving by somebody else"}
+    result = {"ok": True, "scan_id": scan_id, "record": reference,
+              "expense_id": expense["id"], "status_of_expense": "draft",
+              "note": "created as a draft; it still needs submitting and "
+                      "approving by somebody else"}
+    if linked_existing:
+        result["duplicate"] = True
+        result["note"] = ("an expense for this scan already existed (an earlier "
+                          "or simultaneous confirmation); it was linked, not "
+                          "created again")
+    return result
