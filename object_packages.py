@@ -591,6 +591,7 @@ def install_package(
         )
 
     installed_seed = []
+    seed_warnings: list[str] = []
     for entry, planned, destination, content in seed_writes:
         # Seed into a collection that already holds records: MERGE by id rather
         # than skip. Add only the seed rows whose id isn't already present;
@@ -600,18 +601,31 @@ def install_package(
         # seed landed and every later one was skipped (needing manual inserts).
         # A fresh collection (no records yet) still takes the whole seed file.
         if planned.get("installed"):
-            added = _merge_seed_rows(
+            added, rejected = _merge_seed_rows(
                 entry["collection"], content, base_dir=base, package_id=package_id
             )
+            reason = (
+                f"merged {added} new row(s); existing preserved"
+                if added else "collection already has these rows; preserved"
+            )
+            if rejected:
+                reason = (
+                    f"merged {added} new row(s); {len(rejected)} seed row(s) refused "
+                    f"by the collection and not merged (see rejected); existing preserved"
+                )
+                seed_warnings.append(
+                    f"Seed {entry['collection']}: {len(rejected)} row(s) refused and not "
+                    f"merged: " + ", ".join(
+                        f"{row['id'] or '?'} ({row['code']})" for row in rejected[:10])
+                    + (" ..." if len(rejected) > 10 else "")
+                )
             installed_seed.append(
                 {
                     **planned,
                     "status": "merged" if added else "skipped",
-                    "reason": (
-                        f"merged {added} new row(s); existing preserved"
-                        if added else "collection already has these rows; preserved"
-                    ),
+                    "reason": reason,
                     "added": added,
+                    "rejected": rejected,
                     "destination": f"collections/{entry['collection']}/records.tsv",
                 }
             )
@@ -703,7 +717,7 @@ def install_package(
         "nav": installed_nav,
         "attention": installed_attention,
         "reconciles": reconciles,
-        "warnings": [],
+        "warnings": seed_warnings,
     }
     if restore_point is not None:
         result["restore_point"] = dict(restore_point)
@@ -2440,21 +2454,42 @@ def _root_for_path(path: Path | None, roots: Iterable[Path]) -> Path | None:
     return None
 
 
+def _seed_refusal(record_id: str, exc: Exception) -> dict[str, str]:
+    """How a merged seed row the collection refused is reported."""
+    if isinstance(exc, object_records.UniqueConstraintError):
+        code = "unique_violation"
+    elif isinstance(exc, object_records.RecordLockedError):
+        code = "record_locked"
+    elif isinstance(exc, ValueError):
+        code = "invalid_record"
+    else:
+        code = type(exc).__name__
+    return {"id": record_id, "code": code, "error": str(exc)[:300]}
+
+
 def _merge_seed_rows(
     collection: str, content: bytes, *, base_dir: Path, package_id: str
-) -> int:
+) -> tuple[int, list[dict[str, str]]]:
     """Add the seed rows whose id isn't already in ``collection``; leave every
-    existing row untouched. Returns how many were added. Seed rows carry
-    explicit ids and created_at, which ``create_collection_record`` honors
-    (require_id + preserve_read_only), so a re-run adds nothing. One bad row is
-    skipped, never fails the install."""
+    existing row untouched. Returns (how many were added, the rows the
+    collection refused). Seed rows carry explicit ids and created_at, which
+    ``create_collection_record`` honors (require_id + preserve_read_only), so
+    a re-run adds nothing.
+
+    One bad row never fails the install, but it is not swallowed either: a
+    row the collection refuses -- a `unique` key live data already holds, a
+    value its schema rejects -- comes back with the refusal, and the install
+    result lists it. It used to be a bare ``except: continue``, so the result
+    said "merged 1 new row(s)" and a default row the package shipped was
+    simply not there, with nothing anywhere saying why."""
     try:
         text = content.decode("utf-8")
     except UnicodeDecodeError:
-        return 0
+        return 0, [{"id": "", "code": "invalid_encoding",
+                    "error": "seed file is not UTF-8; no row of it was merged"}]
     rows = list(csv.DictReader(io.StringIO(text), delimiter="\t"))
     if not rows:
-        return 0
+        return 0, []
     try:
         existing = {
             r.get("id")
@@ -2464,6 +2499,7 @@ def _merge_seed_rows(
             object_collections.InvalidCollectionNameError, OSError, ValueError):
         existing = set()
     added = 0
+    rejected: list[dict[str, str]] = []
     for row in rows:
         record_id = (row.get("id") or "").strip()
         if not record_id or record_id in existing:
@@ -2475,9 +2511,9 @@ def _merge_seed_rows(
             )
             existing.add(record_id)
             added += 1
-        except Exception:  # noqa: BLE001 -- one malformed seed row never fails the install
-            continue
-    return added
+        except Exception as exc:  # noqa: BLE001 -- one bad seed row never fails the install
+            rejected.append(_seed_refusal(record_id, exc))
+    return added, rejected
 
 
 def _write_file_atomic_bytes(path: Path, content: bytes) -> None:

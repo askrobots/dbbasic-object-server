@@ -933,3 +933,73 @@ def test_generate_one_event_rejects_non_event_definition(tmp_path):
     row = object_records.get_collection_record("fin_recurring", "rec1", base_dir=data_dir, roots=[])
     with pytest.raises(object_materialize.DefinitionError, match="not an event-mode definition"):
         object_materialize.generate_one_event(_recurring_definition(), row, base_dir=data_dir, roots=[])
+
+
+def _journals_with_unique(data_dir, fields):
+    write_schema(data_dir, "fin_journals", FIN_JOURNALS_FIELDS)
+    schema_path = data_dir / "schemas" / "fin_journals.json"
+    schema = json.loads(schema_path.read_text())
+    schema["unique"] = [{"fields": fields}]
+    schema_path.write_text(json.dumps(schema))
+
+
+def test_a_period_whose_marker_is_already_held_is_already_generated(tmp_path):
+    """fin_journals declares `unique` on generated_from (one journal per
+    provenance marker). The marker names the definition, the source row
+    and the period, so a header that already carries it IS this period's
+    generation, whatever id it was written under -- the id changes only
+    when somebody edits the definition's idempotency_key. That used to be
+    an error on every pass for ever (only DuplicateRecordIdError was
+    treated as already done), after writing the period's lines under an
+    id no header would ever have. It is skipped now, before any line."""
+    from datetime import datetime, timezone
+    data_dir = tmp_path / "data"
+    _journals_with_unique(data_dir, ["generated_from"])
+    _make_fin_journal_lines(data_dir)
+    template_lines = json.dumps([
+        {"account_id": "acct_cash", "debit_cents": 500, "credit_cents": 0},
+        {"account_id": "acct_rev", "debit_cents": 0, "credit_cents": 500},
+    ])
+    _make_fin_recurring(data_dir, [{
+        "id": "rec1", "name": "Rent", "template_lines": template_lines,
+        "frequency": "monthly", "next_run": "2026-01-01", "auto_post": "false", "is_active": "true",
+    }])
+    now = datetime(2026, 3, 15, tzinfo=timezone.utc)
+
+    first = object_materialize.generate_definition(_recurring_definition(), base_dir=data_dir,
+                                                   roots=[], now=now)
+    assert first["generated"] == 3 and first["errors"] == []
+    lines_before = object_records.read_collection_records("fin_journal_lines", base_dir=data_dir, roots=[])
+
+    rekeyed = _recurring_definition(idempotency_key="v2_{definition_id}_{source_id}_{period_start}")
+    again = object_materialize.generate_definition(rekeyed, base_dir=data_dir, roots=[], now=now)
+    assert again["errors"] == []
+    assert again["generated"] == 0
+    assert again["skipped_already_generated"] == 3
+    assert len(object_records.read_collection_records("fin_journals", base_dir=data_dir, roots=[])) == 3
+    assert object_records.read_collection_records(
+        "fin_journal_lines", base_dir=data_dir, roots=[]) == lines_before
+
+
+def test_a_header_unique_key_other_than_the_marker_is_still_an_error(tmp_path):
+    """Only the provenance marker means "this period is done". Any other
+    unique key the header collides on is a real conflict and is reported."""
+    from datetime import datetime, timezone
+    data_dir = tmp_path / "data"
+    _journals_with_unique(data_dir, ["reference"])
+    _make_fin_journal_lines(data_dir)
+    _make_fin_recurring(data_dir, [{
+        "id": "rec1", "name": "Rent", "template_lines": "[]",
+        "frequency": "monthly", "next_run": "2026-01-01", "auto_post": "false", "is_active": "true",
+    }])
+    object_records.create_collection_record(
+        "fin_journals", {"id": "other", "reference": "FIXED"}, base_dir=data_dir, roots=[])
+    definition = _recurring_definition()
+    mapping = json.loads(definition["mapping"])
+    mapping["reference"] = {"literal": "FIXED"}
+    definition["mapping"] = json.dumps(mapping)
+
+    result = object_materialize.generate_definition(
+        definition, base_dir=data_dir, roots=[], now=datetime(2026, 1, 15, tzinfo=timezone.utc))
+    assert result["generated"] == 0
+    assert len(result["errors"]) == 1

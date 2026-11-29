@@ -69,7 +69,13 @@ section, read literally, implemented literally):**
     2. Write child rows FIRST. Each child's own id is ALSO deterministic
        (``{header_id}_line_{n}``), so a duplicate-id create from a
        resumed partial run is a harmless, caught, skipped no-op
-       (``object_records.DuplicateRecordIdError``), never fatal.
+       (``object_records.DuplicateRecordIdError``), never fatal. Before
+       any child, a header already stamped with this period's
+       generated_from marker (definition, source row, period) means the
+       period is generated, under whatever id: a re-keyed definition skips
+       rather than re-books, and a schema `unique` on the marker
+       (``UniqueConstraintError``) is answered the same way at the
+       header write.
     3. Write the header LAST, at its deterministic id
        (``idempotency_key``). The header's EXISTENCE, not the children's,
        is what "this period is generated" means -- the daemon's due-check
@@ -901,6 +907,15 @@ def _generate_new_record(
         )
     if config.stamp_generated_from:
         header_fields["generated_from"] = _generated_from_value(config, source_row=source_row, period=period)
+        # The marker names (definition, source row, period), so a header
+        # that already carries it IS this generation, under whatever id it
+        # was written (the id moves only when idempotency_key is edited).
+        # Asked before any child is written, so a re-keyed definition does
+        # not leave a period's lines under an id no header will ever have.
+        holder = _marker_holder(config.output_collection, header_fields["generated_from"],
+                                base_dir=base_dir, roots=roots)
+        if holder is not None:
+            return {"status": "skipped_already_generated", "header_id": holder}
 
     child_rows = _build_child_rows(config, source_row=source_row, header_id=header_id, period=period)
 
@@ -932,6 +947,14 @@ def _generate_new_record(
         # now -- the other writer's header is the real one; ours is a
         # no-op, not a failure.
         return {"status": "skipped_already_generated", "header_id": header_id}
+    except object_records.UniqueConstraintError as exc:
+        # The same race, decided by the schema's `unique` on the marker
+        # (fin_journals: one journal per generated_from) inside the write
+        # lock: whoever holds this marker generated this period. Any OTHER
+        # unique key is a real conflict and stays an error for the pass.
+        if config.stamp_generated_from and exc.fields == ["generated_from"]:
+            return {"status": "skipped_already_generated", "header_id": exc.existing_id}
+        raise
 
     return {"status": "generated", "header_id": header_id}
 
@@ -1040,6 +1063,17 @@ def _apply_template_defaults(
         if current not in (None, ""):
             continue
         changes[field_name] = _stringify(value)
+
+
+def _marker_holder(collection: str, marker: str, *, base_dir: Any, roots: Any = None) -> str | None:
+    """The id of the record in ``collection`` already stamped with this
+    generated_from marker, or None. A read that fails raises: an unknown
+    is not "not generated" (the caller records it as this period's error
+    and the next pass asks again)."""
+    for row in object_records.read_collection_records(collection, base_dir=base_dir, roots=roots):
+        if row.get("generated_from") == marker:
+            return row.get("id") or ""
+    return None
 
 
 def _record_exists(collection: str, record_id: str, *, base_dir: Any, roots: Any = None) -> bool:

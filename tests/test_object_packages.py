@@ -752,6 +752,55 @@ def test_install_package_merges_seed_by_id_preserving_existing(tmp_path):
     assert again["seed"][0]["status"] == "skipped" and again["seed"][0]["added"] == 0
 
 
+def test_a_seed_row_the_collection_refuses_is_named_in_the_install_result(tmp_path):
+    """A merged seed row that breaks a schema `unique` constraint (or any
+    other rule the collection enforces) was swallowed by a bare except:
+    the install said "merged 1 new row(s)" and the row that did not land
+    was nowhere. It still does not fail the install -- one bad default row
+    is not worth a half-installed package -- but the result names it, with
+    the refusal, so whoever installed the package can see what is missing."""
+    packages_root = tmp_path / "packages"
+    data_dir = tmp_path / "data"
+    schema = {"name": "contacts", "fields": [{"name": "id"}, {"name": "email"},
+                                             {"name": "age", "type": "integer"}],
+              "unique": [{"fields": ["email"], "message": "That email is taken."}]}
+    manifest_v1 = {"id": "uniq-seed", "name": "Uniq Seed", "version": "0.1.0",
+                   "schemas": [{"collection": "contacts", "path": "schemas/contacts.json"}],
+                   "seed": [{"collection": "contacts", "path": "seed/contacts.tsv"}]}
+    write_package(
+        packages_root, "uniq-seed", manifest_v1,
+        files=(("schemas/contacts.json", json.dumps(schema)),
+               ("seed/contacts.tsv", "id\temail\tage\nc2\tann@example.com\t\n")),
+    )
+    object_packages.install_package("uniq-seed", root=packages_root, base_dir=data_dir)
+    # Live data takes an email; the next version seeds that email again,
+    # and a row whose age is not a number.
+    object_records.create_collection_record(
+        "contacts", {"id": "live", "email": "bob@example.com"}, base_dir=data_dir)
+    update_package(
+        packages_root, "uniq-seed", {**manifest_v1, "version": "0.2.0"},
+        files=(("seed/contacts.tsv",
+                "id\temail\tage\nc2\tann@example.com\t\nc3\tbob@example.com\t\n"
+                "c4\tcy@example.com\tnot-a-number\n"),),
+    )
+
+    result = object_packages.install_package(
+        "uniq-seed", root=packages_root, base_dir=data_dir, allow_replace=True)
+
+    entry = result["seed"][0]
+    assert entry["added"] == 0
+    assert entry["status"] == "skipped"
+    rejected = {row["id"]: row for row in entry["rejected"]}
+    assert set(rejected) == {"c3", "c4"}
+    assert rejected["c3"]["code"] == "unique_violation"
+    assert "That email is taken." in rejected["c3"]["error"]
+    assert "2 seed row(s) refused" in entry["reason"]
+    assert any("c3 (unique_violation)" in warning and "c4 (invalid_record)" in warning
+               for warning in result["warnings"]), result["warnings"]
+    ids = {r["id"] for r in object_records.read_collection_records("contacts", base_dir=data_dir)}
+    assert ids == {"c2", "live"}
+
+
 def test_install_package_validates_schema_before_writing_objects(tmp_path):
     packages_root = tmp_path / "packages"
     data_dir = tmp_path / "data"
