@@ -67,6 +67,15 @@ UNCOSTED_MARKER in its reference, and its id under `uncosted_moves` with a
 cost of goods is booked for it: a visible gap somebody can book by hand
 at the real cost, rather than a wrong number nobody looks at again.
 
+**A ledger that cannot be read is not a ledger that is not installed.**
+An installed stock_moves or shipment_lines that fails to read used to be
+taken for "stock not installed; nothing to move", so the parcel left and
+the shelf never got lighter with nothing saying so. Without the ledger the
+per-line markers cannot be checked, so no move is written (a replay could
+otherwise move the goods twice); the result carries `stock_unreadable`
+and a `warning`, the order keeps the status it had, and the next event for
+the shipment moves the goods once the ledger reads again.
+
 Missing settings do not cost anybody a shipment. If shop.stock_location is
 unconfigured the parcel still ships, the order status still derives, and
 the gap is reported in `warning` -- the same posture the payment-side
@@ -77,6 +86,7 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import object_collections
 import object_ids
 import object_records
 import object_stock
@@ -96,6 +106,11 @@ UNCOSTED_MARKER = "[uncosted: its cost could not be read]"
 
 class CostUnreadable(Exception):
     """The weighted average could not be computed: an unknown, not zero."""
+
+
+class LedgerUnreadable(Exception):
+    """An installed collection the stock move decides from could not be
+    read: an unknown, not "nothing to move"."""
 
 # The box is with a courier or a customer: the goods have left the shelf.
 SHIPPED_ONWARD = {"shipped", "in_transit", "delivered"}
@@ -189,12 +204,19 @@ def _shipment_for(request, base):
         return None
 
 
-def _lines_of(base, shipment_id):
+def _ledger(collection, base):
+    """Every row of `collection`, None only when it is not installed (a
+    fact: there is no such ledger), LedgerUnreadable for anything else."""
     try:
-        rows = object_records.read_collection_records("shipment_lines",
-                                                      base_dir=base)
-    except Exception:
-        return []
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return None
+    except Exception as exc:
+        raise LedgerUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+
+
+def _lines_of(base, shipment_id):
+    rows = _ledger("shipment_lines", base) or []
     return [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
 
 
@@ -337,7 +359,13 @@ def _derive_order_status(base, order):
     if not counted:
         return regress
 
-    shipped_lines = [line for line in _all_shipment_lines(base)
+    try:
+        all_lines = _ledger("shipment_lines", base) or []
+    except LedgerUnreadable:
+        # Lines that cannot be read are not "nothing shipped": deriving from
+        # them would send a shipped order back to the pick queue.
+        return ""
+    shipped_lines = [line for line in all_lines
                      if counted.get(_text(line.get("shipment_id")), "")
                      in SHIPPED_ONWARD]
 
@@ -363,14 +391,6 @@ def _derive_order_status(base, order):
     if all(status == "delivered" for status in counted.values()):
         return "delivered"
     return "shipped"
-
-
-def _all_shipment_lines(base):
-    try:
-        return object_records.read_collection_records("shipment_lines",
-                                                      base_dir=base)
-    except Exception:
-        return []
 
 
 def EVENT(request):
@@ -426,11 +446,21 @@ def EVENT(request):
                 # to see, not a shipment to refuse.
                 result["shipped_on_error"] = str(exc)[:200]
         try:
-            moves = object_records.read_collection_records("stock_moves",
-                                                           base_dir=base)
-        except Exception:
-            moves = None
-        moved, warning, uncosted = _move_stock(base, shipment, order, moves)
+            moves = _ledger("stock_moves", base)
+            moved, warning, uncosted = _move_stock(base, shipment, order, moves)
+        except LedgerUnreadable as exc:
+            # Installed but unreadable is not "stock not installed". The
+            # per-line markers cannot be checked, so a move written now could
+            # take the same goods off the shelf twice; none is written, and
+            # the result says so. The parcel still ships. The next event for
+            # this shipment (any edit to it, or a replay) moves the goods
+            # once the ledger reads again.
+            moved, uncosted = 0, []
+            result["stock_unreadable"] = str(exc)
+            warning = (f"The stock for this shipment did not move: {exc}. "
+                       f"The shipment still stands; once the ledger can be "
+                       f"read, re-save the shipment (or replay its event) "
+                       f"and its lines will move exactly once.")
         result["moved"] = moved
         if uncosted:
             result["uncosted_moves"] = uncosted

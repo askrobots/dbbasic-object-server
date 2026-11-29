@@ -16,6 +16,8 @@ import pathlib
 import shutil
 import sys
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -444,6 +446,53 @@ def test_a_sale_with_no_priced_stock_still_falls_back_to_the_standard_cost(
     [sale] = sales(data_dir)
     assert sale["unit_cost_cents"] == "500"
     assert "uncosted" not in sale["reference"] and "warning" not in result
+
+
+@pytest.mark.parametrize("unreadable", ["stock_moves", "shipment_lines"])
+def test_an_unreadable_stock_ledger_ships_without_a_move_and_says_so(
+        tmp_path, monkeypatch, unreadable):
+    """An installed stock_moves (or shipment_lines) that could not be read
+    was taken for "stock not installed; nothing to move": the parcel left,
+    the shelf never got lighter, and the result said that was expected.
+    Without the ledger the per-line provenance markers cannot be checked,
+    so writing a move could take the same goods off the shelf twice on a
+    replay; the parcel still ships, nothing is moved, and the result says
+    the stock did NOT move and why. The order keeps the status it had
+    rather than being derived from lines that could not be read. Once the
+    ledger reads again, the next event for the shipment moves the goods
+    exactly once."""
+    from test_findings_money_gates import failing_reads
+
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    created = create_shipment(objects_root, order_id="ord-1")
+    with failing_reads(unreadable, "order_fulfillment.py") as fired:
+        result = ship(data_dir, objects_root, created["shipment_id"])
+    assert fired, "the simulated failure never reached the handler"
+    assert result["moved"] == 0
+    assert sales(data_dir) == []
+    assert unreadable in result["stock_unreadable"]
+    assert "not installed" not in result.get("warning", "")
+    assert "did not move" in result["warning"]
+    assert object_records.get_collection_record(
+        "shipments", created["shipment_id"], base_dir=data_dir)["status"] == "shipped"
+    assert order_status(data_dir) != "processing"
+
+    again = fulfil_shipment(objects_root, created["shipment_id"])
+    assert again["moved"] == 1 and "stock_unreadable" not in again
+    assert len(sales(data_dir)) == 1
+    assert fulfil_shipment(objects_root, created["shipment_id"])["moved"] == 0
+    assert order_status(data_dir) == "shipped"
+
+
+def test_no_stock_ledger_installed_still_moves_nothing_quietly(tmp_path, monkeypatch):
+    """Not installed is a fact (a shop of services has no shelf)."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    created = create_shipment(objects_root, order_id="ord-1")
+    shutil.rmtree(data_dir / "collections" / "stock_moves")
+    (data_dir / "schemas" / "stock_moves.json").unlink()
+    result = ship(data_dir, objects_root, created["shipment_id"])
+    assert result["moved"] == 0 and "stock_unreadable" not in result
+    assert result["order_status"] == "shipped"
 
 
 # --- creating the shipment ------------------------------------------------------
