@@ -21,18 +21,28 @@ signed-in user could post a count against anybody's product at anybody's
 location, which wrote a stock move into the owner's derived stock and told
 the caller the owner's on-hand quantity. Refused and missing are one 404.
 
+Two counts against the same shelf post one variance. A double click (or
+two people counting one shelf at once) used to read the same on-hand
+figure and BOTH write the adjustment: a shelf counted at 7 of a booked 10
+ended at 4, with the shrinkage booked twice. The move id is now derived
+from the state the variance was computed from (object_stock.location_state:
+which moves the on-hand figure folded), so the second count against the
+same state collides on the id inside the write lock and is refused (409)
+before anything is written. Once the first move lands the state has
+changed, so a later recount is an ordinary count.
+
 Deliberately per-product v1: count-sheet workflows (a counts collection +
 a runner) arrive when someone actually counts more than a shelf at a time
 (docs/logic-decisions.md #4).
 """
 
 import os
+import uuid
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import object_access
 import object_finance
-import object_ids
 import object_records
 import object_stock
 
@@ -114,7 +124,7 @@ def POST(request):
     if not location:
         return {"status": 404, "error": f"Location not found: {location_id}"}
 
-    on_hand = object_stock.quantity_at_location(product_id, location_id, base_dir=base)
+    on_hand, basis = object_stock.location_state(product_id, location_id, base_dir=base)
     variance = counted - on_hand
     if variance == 0:
         return {"status": 200, "variance": "0",
@@ -122,7 +132,7 @@ def POST(request):
 
     counted_on = str(request.get("counted_on") or "").strip() or date.today().isoformat()
     move = {
-        "id": object_ids.new_uuid4(),
+        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"dbbasic:apply_count:{basis}")),
         "product_id": product_id,
         "from_location_id": location_id if variance < 0 else "",
         "to_location_id": location_id if variance > 0 else "",
@@ -135,7 +145,15 @@ def POST(request):
     }
     if product.get("entity_id"):
         move["entity_id"] = product["entity_id"]
-    object_records.create_collection_record("stock_moves", move, base_dir=base, actor=ACTOR)
+    try:
+        object_records.create_collection_record("stock_moves", move, base_dir=base,
+                                                actor=ACTOR)
+    except object_records.DuplicateRecordIdError:
+        return {"status": 409, "move_id": move["id"],
+                "error": ("Another count of this shelf was just applied against "
+                          "the same stock (the same variance is already being "
+                          "written). Nothing more was written; count again if "
+                          "the shelf still disagrees.")}
 
     direction = "shortage" if variance < 0 else "overage"
     journal = _compose_variance_journal(base, move, direction)

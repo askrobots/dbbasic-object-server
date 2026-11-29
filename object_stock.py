@@ -71,6 +71,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Iterable
 
+import object_collections
 import object_records
 import object_schemas
 
@@ -197,6 +198,33 @@ def quantity_at_location(
     return levels.get((product_id, location_id), Decimal("0"))
 
 
+def location_state(
+    product_id: str,
+    location_id: str,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None = None,
+) -> tuple[Decimal, str]:
+    """(quantity_at_location, basis) from ONE read of the log.
+
+    `basis` fingerprints exactly which moves the quantity was folded from
+    (the sorted ids of every move of this product touching this location).
+    A writer that decides from the quantity -- a count posting the
+    variance -- derives its move id from it, so two decisions taken against
+    the same state produce the same id and the second create is refused
+    inside the write lock (action_apply_count).
+    """
+    import hashlib
+
+    moves = [m for m in _stock_moves(base_dir=base_dir, roots=roots)
+             if m.get("product_id") == product_id and location_id
+             and location_id in (m.get("from_location_id"), m.get("to_location_id"))]
+    quantity = _fold_levels(moves).get((product_id, location_id), Decimal("0"))
+    ids = ",".join(sorted(str(m.get("id") or "") for m in moves))
+    basis = hashlib.sha256(f"{product_id}|{location_id}|{ids}".encode()).hexdigest()
+    return quantity, basis
+
+
 def total_quantity(
     product_id: str,
     *,
@@ -288,9 +316,18 @@ def stock_levels(
 # A depletion at an unknown average (nothing on hand) consumes nothing and
 # says so by leaving the value alone; the caller sees None and must skip
 # rather than guess, which is the whole point of the exercise.
-
-ACQUISITION_REASONS = frozenset({"purchase", "return"})
-
+#
+# What counts as arriving and leaving is decided by WHERE the goods are,
+# the same rule total_quantity uses: a customer, supplier or virtual
+# location is outside the shop. Until 2026-11-28 the fold decided it by
+# which end of a move was BLANK, so a sale into a customer location
+# (shelf -> customer, which is how order_fulfillment writes every sale once
+# shop.customer_location is set) read as a shelf-to-shelf transfer: sold
+# stock never left the average. Buy 10 at 250, sell 10, buy 10 at 350, and
+# it answered 300 for a shelf holding only 350-unit stock, so every later
+# sale was costed with goods already sold. A receipt from a supplier
+# location (supplier -> shelf, receipt_posting's shape) was likewise read
+# as a transfer and never entered the average at all.
 
 def _move_order_key(move: dict) -> tuple:
     """Chronological order, falling back to insertion order.
@@ -306,6 +343,7 @@ def _move_order_key(move: dict) -> tuple:
 def weighted_average_cost_cents(
     moves: Iterable[dict[str, str]],
     product_id: str,
+    virtual_locations: Iterable[str] = (),
 ) -> int | None:
     """The moving weighted-average unit cost of one product, in cents.
 
@@ -313,8 +351,15 @@ def weighted_average_cost_cents(
     carried a cost -- there is no honest average to report, and a caller
     that stamps one anyway has invented a valuation method by accident.
 
+    `virtual_locations`: the ids of customer/supplier/virtual locations
+    (virtual_location_ids). A move from outside (blank or virtual) into a
+    real location is an acquisition; a move from a real location to
+    outside is a depletion; real to real is a transfer and changes
+    nothing. Leave it empty only for moves that name no virtual locations.
+
     Pure: takes rows, returns a number. No I/O, no clock.
     """
+    outside = {str(v) for v in virtual_locations}
     on_hand = Decimal("0")
     value = Decimal("0")
 
@@ -323,16 +368,17 @@ def weighted_average_cost_cents(
         quantity = _decimal(move.get("quantity"))
         if quantity <= 0:
             continue
-        reason = str(move.get("reason") or "").strip()
         cost = _decimal(move.get("unit_cost_cents"))
-        into = str(move.get("to_location_id") or "").strip()
-        out_of = str(move.get("from_location_id") or "").strip()
+        to_location = str(move.get("to_location_id") or "").strip()
+        from_location = str(move.get("from_location_id") or "").strip()
+        # "Real" = a location the shop holds stock in.
+        into = bool(to_location) and to_location not in outside
+        out_of = bool(from_location) and from_location not in outside
 
         # An acquisition is stock arriving from outside with a price on
-        # it. A transfer (both ends set) moves goods between shelves and
+        # it. A transfer (both ends real) moves goods between shelves and
         # must not re-average anything.
-        acquiring = (reason in ACQUISITION_REASONS or (into and not out_of))
-        if acquiring and into and not out_of:
+        if into and not out_of:
             if cost > 0:
                 value += quantity * cost
                 on_hand += quantity
@@ -366,6 +412,24 @@ def average_cost_for_product(
     owner: str | None = None,
     roots: Iterable[Path] | None = None,
 ) -> int | None:
-    """weighted_average_cost_cents against stored moves."""
+    """weighted_average_cost_cents against stored moves.
+
+    The locations are read strictly: one that cannot be read raises rather
+    than reading as "nothing is virtual", which would turn every sale into
+    a transfer again. Not installed is still "nothing is virtual". Both
+    callers (hook_stock_moves, order_fulfillment) catch the raise and fall
+    back to the product's standard cost, as for no average at all.
+    """
+    try:
+        locations = object_records.read_collection_records(
+            LOCATIONS_COLLECTION, base_dir=base_dir, roots=roots)
+    except (object_schemas.SchemaNotFoundError,
+            object_collections.CollectionNotFoundError):
+        locations = []
+    if owner is not None:
+        locations = [loc for loc in locations if loc.get("owner_id") == owner]
+    virtual = {loc["id"] for loc in locations
+               if loc.get("id") and loc.get("location_type") in VIRTUAL_LOCATION_TYPES}
     return weighted_average_cost_cents(
-        _stock_moves(base_dir=base_dir, owner=owner, roots=roots), product_id)
+        _stock_moves(base_dir=base_dir, owner=owner, roots=roots), product_id,
+        virtual)

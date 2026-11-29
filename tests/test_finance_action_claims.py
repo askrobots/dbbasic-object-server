@@ -495,3 +495,33 @@ def test_racing_imports_of_one_file_land_one_import_and_no_doubled_lines(
     assert len(bank_rows(data_dir, "bank_lines")) == 2
     assert sum(r.get("imported", 0) for r in results) == 2
     assert sum(1 for r in results if r.get("already_imported")) == 2
+
+
+# =============================================================================
+# apply_count: one adjustment per stock state
+# =============================================================================
+
+def test_racing_counts_of_one_shelf_adjust_the_stock_once(tmp_path, monkeypatch):
+    """apply_count, the inventory twin: a shelf booked at 10 and counted at
+    7, submitted three times at once. Before the fix it ended at 4 with the
+    shrinkage booked twice; now one adjustment lands and the others are
+    refused against the same stock."""
+    import object_stock
+    import test_inventory_adjustments as tia
+    data_dir = tia.setup_env(tmp_path, monkeypatch)
+    tia.make_product(data_dir, cost="250")
+    tia.make_location(data_dir)
+    tia.make_move(data_dir, "mv-in", reason="purchase", qty="10", to_loc="loc1")
+
+    results = race(3, lambda i: tia.apply_count({"product_id": "prod1",
+                                                 "location_id": "loc1",
+                                                 "counted_qty": "7"}),
+                   object_records, "create_collection_record")
+
+    assert object_stock.quantity_at_location("prod1", "loc1", base_dir=data_dir) == 7
+    assert sorted(r["status"] for r in results) == [200, 409, 409], results
+    journals = object_records.read_collection_records("fin_journals", base_dir=data_dir)
+    assert len(journals) == 1, journals
+    again = tia.apply_count({"product_id": "prod1", "location_id": "loc1",
+                             "counted_qty": "6"})
+    assert again["status"] == 200 and again["variance"] == "-1"

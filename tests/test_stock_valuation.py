@@ -220,3 +220,114 @@ def test_a_loss_still_uses_the_standard_cost_not_the_average(
                 "reason": "breakage", "occurred_at": "2026-02-01",
                 "owner_id": "shop"}
     assert hook(breakage)["record"]["unit_cost_cents"] == "250"
+
+
+# --- arriving and leaving are about WHERE the goods are (2026-11-28) -------------
+#
+# The fold used to decide "acquisition / depletion / transfer" by which end
+# of a move was blank. A sale written the way order_fulfillment writes it
+# (shelf -> the customer location) has both ends, so it read as a transfer
+# and sold stock never left the average; a receipt from a supplier location
+# (receipt_posting's shape) read as a transfer and never entered it.
+
+OUTSIDE = {"loc-customer", "loc-supplier"}
+
+
+def test_a_sale_into_a_customer_location_leaves_the_average():
+    """The reported case. Buy 10 at 250, sell all 10 to the customer
+    location, buy 10 at 350: only 350-unit stock is on the shelf."""
+    moves = [
+        move(10, cost=250, when="2026-01-01"),
+        move(10, reason="sale", out_of="shelf", into="loc-customer",
+             when="2026-01-02"),
+        move(10, cost=350, when="2026-01-03"),
+    ]
+    assert object_stock.weighted_average_cost_cents(moves, "p1", OUTSIDE) == 350
+    # What the old rule answered, and still answers when nobody says the
+    # customer location is outside: the 10 sold units still averaged in.
+    assert object_stock.weighted_average_cost_cents(moves, "p1") == 300
+
+
+def test_a_receipt_from_a_supplier_location_enters_the_average():
+    moves = [move(10, cost=200, out_of="loc-supplier"),
+             move(30, cost=300, out_of="loc-supplier", when="2026-01-02")]
+    assert object_stock.weighted_average_cost_cents(moves, "p1", OUTSIDE) == 275
+
+
+def test_a_return_from_the_customer_comes_back_at_its_cost():
+    moves = [move(10, cost=200, out_of="loc-supplier"),
+             move(10, reason="sale", out_of="shelf", into="loc-customer",
+                  when="2026-01-02"),
+             move(2, cost=200, reason="return", out_of="loc-customer",
+                  when="2026-01-03")]
+    assert object_stock.weighted_average_cost_cents(moves, "p1", OUTSIDE) == 200
+
+
+def test_a_shelf_to_shelf_transfer_still_does_not_re_average():
+    moves = [move(10, cost=200, out_of="loc-supplier"),
+             move(4, reason="transfer", into="back-room", out_of="shelf",
+                  when="2026-01-02"),
+             move(10, cost=500, out_of="loc-supplier", when="2026-01-03")]
+    assert object_stock.weighted_average_cost_cents(moves, "p1", OUTSIDE) == 350
+
+
+def _typed_shop(tmp_path, monkeypatch):
+    data_dir = setup_shop(tmp_path, monkeypatch)
+    object_records.update_collection_record(
+        "locations", "loc-customer", {"location_type": "customer"},
+        base_dir=data_dir)
+    object_records.create_collection_record(
+        "locations", {"id": "loc-supplier", "name": "Supplier",
+                      "location_type": "supplier", "owner_id": "shop"},
+        base_dir=data_dir)
+    return data_dir
+
+
+def _move(data_dir, move_id, quantity, *, cost="", reason="purchase",
+          from_location="loc-supplier", to_location="loc-shelf", when):
+    object_records.create_collection_record(
+        "stock_moves",
+        {"id": move_id, "product_id": "p1", "from_location_id": from_location,
+         "to_location_id": to_location, "quantity": str(quantity),
+         "unit_cost_cents": str(cost), "reason": reason, "occurred_at": when,
+         "owner_id": "shop"},
+        base_dir=data_dir)
+
+
+def test_the_next_sale_is_stamped_with_what_is_actually_on_the_shelf(
+        tmp_path, monkeypatch):
+    """End to end through stored moves and the hook that stamps a sale
+    (order_fulfillment calls the same average_cost_for_product)."""
+    data_dir = _typed_shop(tmp_path, monkeypatch)
+    _move(data_dir, "b1", 10, cost=250, when="2026-01-01")
+    _move(data_dir, "s1", 10, cost=250, reason="sale", from_location="loc-shelf",
+          to_location="loc-customer", when="2026-01-02")
+    _move(data_dir, "b2", 10, cost=350, when="2026-01-03")
+
+    assert object_stock.average_cost_for_product("p1", base_dir=data_dir) == 350
+    assert object_stock.total_quantity("p1", base_dir=data_dir) == 10
+    stamped = hook(sale_record(occurred_at="2026-01-04"))["record"]
+    assert stamped["unit_cost_cents"] == "350"
+
+
+def test_unreadable_locations_fall_back_to_the_standard_cost(tmp_path, monkeypatch):
+    """Reading the locations as "nothing is virtual" would quietly bring
+    the old answer back; the average refuses instead and the stamp falls
+    back to products.cost_cents, as for no average at all."""
+    data_dir = _typed_shop(tmp_path, monkeypatch)
+    _move(data_dir, "b1", 10, cost=400, when="2026-01-01")
+    real = object_records.read_collection_records
+
+    def failing(collection, *a, **k):
+        if collection == "locations":
+            raise OSError("locations unreadable")
+        return real(collection, *a, **k)
+
+    monkeypatch.setattr(object_records, "read_collection_records", failing)
+    try:
+        object_stock.average_cost_for_product("p1", base_dir=data_dir)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("an unreadable locations read must raise")
+    assert hook(sale_record())["record"]["unit_cost_cents"] == "250"
