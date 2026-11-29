@@ -1,8 +1,9 @@
-"""Pre-write hook for fin_journals: balance before posting, and closed
-periods stay closed.
+"""Pre-write hook for fin_journals: balance before posting, closed periods
+stay closed, and provenance markers are the machine's.
 
-Two gates here, both cross-record, both therefore hook territory
-(plan/pre-write-hook-spec.md), and a third rule that is NOT here:
+Two cross-record gates here, both therefore hook territory
+(plan/pre-write-hook-spec.md), a third rule that is NOT here, and a
+fourth gate on who may write the provenance marker:
 
 1. **A journal must balance before it posts.** The aggregate block on the
    journal detail SHOWS debits vs credits, but nothing else stops an
@@ -29,6 +30,24 @@ Two gates here, both cross-record, both therefore hook territory
    hook: this hook never froze a posted journal at all, so its owner
    could re-date one into another month's figures or delete it and leave
    its lines pointing at nothing.
+
+4. **A provenance marker is the machine's.** `generated_from` is how every
+   composer knows it has already booked a fact (object_finance.
+   compose_posted_journal scans for it, and the schema declares it
+   unique), so a journal carrying `payments/<id>` IS that payment's
+   journal as far as the books are concerned. It is not read_only --
+   object_materialize and the composers write it through ordinary
+   storage-level calls -- and nothing stopped a person setting it: anybody
+   who could create a journal could plant `payments/<id>` (or
+   `fin_journals/<id>/reversal`, or a count's marker) on a draft of their
+   own, and that payment, reversal or variance was then never booked,
+   whoever owned it, because the composer answered "already composed".
+   Blanking the marker on a machine-made draft was the opposite hole: the
+   next pass composes the same fact again. Somebody who is not an admin
+   now may not set, change or clear it; a journal they type keeps it
+   blank. The composers write below this hook and are unaffected, and an
+   existing journal keeps editing normally as long as the marker is sent
+   back as it is.
 
 Rejection-only; never transforms. Ordinary edits to a draft journal in an
 open period pass untouched. Machine composers write at the storage level
@@ -71,6 +90,15 @@ _PERIODS_UNREADABLE = {
 }
 
 
+def _is_admin(request):
+    roles = (request.get("subject") or {}).get("roles") or []
+    return "admin" in roles
+
+
+def _marker(row):
+    return str((row or {}).get("generated_from") or "").strip()
+
+
 def BEFORE_WRITE(request):
     action = request.get("action")
     if action not in ("create", "update", "delete"):
@@ -79,6 +107,21 @@ def BEFORE_WRITE(request):
     existing = request.get("existing") or {}
     changes = request.get("changes") or {}
     base = _base_dir()
+
+    # --- gate 4: the provenance marker -------------------------------------
+    # Compared as values, not by presence in `changes`: a form or client
+    # that sends the whole row back unchanged edits nothing.
+    if action in ("create", "update") and not _is_admin(request):
+        before = _marker(existing) if action == "update" else ""
+        after = _marker(record)
+        if after != before:
+            return {
+                "error": ("generated_from is the provenance marker a composer stamps on "
+                          "the journal it books for a payment, a count, a reversal or a "
+                          "schedule; it is not set or changed by hand. A journal you "
+                          "type leaves it blank."),
+                "status": 409,
+            }
 
     # --- gate 2: closed periods ------------------------------------------
     owner = record.get("owner_id") or existing.get("owner_id") or ""
