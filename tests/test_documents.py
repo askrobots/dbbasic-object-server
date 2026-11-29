@@ -779,7 +779,13 @@ def test_the_package_manifest_declares_its_door_routes_and_permissions():
     assert by_object["action_render_pdf"]["principal"] == "registered"
 
     collection_rule = [rule for rule in rules["rules"]
-                       if rule.get("collection") == "sent_documents"][0]
+                       if rule.get("collection") == "sent_documents"
+                       and rule["effect"] == "allow"][0]
     # A document that was sent cannot be made not to have been sent.
     assert "delete" not in collection_rule["actions"]
     assert collection_rule["row_filter"] == {"owner_id": "$user_id"}
+    # Leaving delete out of the grant is not enough on its own: the engine's
+    # owner fallback would still give it to the document's owner.
+    assert [rule["actions"] for rule in rules["rules"]
+            if rule.get("collection") == "sent_documents"
+            and rule["principal"] == "owner_fallback"] == [["delete"]]

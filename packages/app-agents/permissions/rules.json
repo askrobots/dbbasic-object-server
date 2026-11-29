@@ -1,5 +1,6 @@
 {
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "agent_registry", "reason": "an agent's row is changed by an operator and never removed, and an agent that could edit its own row could raise its own spend cap. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

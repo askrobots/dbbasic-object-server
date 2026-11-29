@@ -5,6 +5,7 @@
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_journal_view", "reason": "an earlier version's grant for an object this package no longer ships"}
   ],
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "rates", "reason": "a rate is a historical observation; a restated rate is a new row. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

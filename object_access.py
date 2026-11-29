@@ -41,6 +41,20 @@ deliberate differences, all towards refusing:
   sharee is refused. None of the collections these objects gate use those
   rules today. Resolve them here (not in each object) if one ever does.
 
+And one difference that goes the OTHER way, for ``update`` and ``delete``.
+The record API asks twice: once at the collection level with no record
+(so a missing id cannot be told from a forbidden one), then with the
+record. ``can(action, collection, record)`` asks only the second. Where a
+collection has NO rule for the action, the API's first question is a 403,
+while the engine, shown the record, falls through to the owner fallback
+and says yes to whoever ``owner_id`` / ``user_id`` / ``created_by`` names.
+So "this package grants no update" did not mean ``can("update", ...)`` was
+false for the owner (measured on template_runs, wallet_entries and 27
+others, 2026-11-28). A collection that must be read-only to its owners
+ships an ``owner_fallback`` rule that says so
+(object_permissions._owner_fallback_opt_out, docs/permissions-model.md
+"Ownership"); a gate must not infer it from the absence of a grant.
+
 ``get`` answers None for a missing record and for a refused one alike, so
 an object using it cannot become an existence oracle by accident: a 404
 for "no such scan" and a 403 for "someone else's scan" tells a prober

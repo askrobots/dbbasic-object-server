@@ -1,5 +1,6 @@
 {
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "record_shares", "reason": "grants are written only by the owner-checked /api/share endpoint; a grant names its grantee in user_id, which the fallback read as ownership. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "record_shares",
      "row_filter": {"granted_by": "$user_id"},
      "reason": "a granter can list the grants they made (the Share widget's roster)"},

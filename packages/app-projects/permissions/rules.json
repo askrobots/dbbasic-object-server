@@ -4,6 +4,7 @@
     {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "site_projects", "reason": "an earlier version's grant for an object this package no longer ships"}
   ],
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update"], "collection": "project_access", "reason": "a grant names its grantee in user_id, which the fallback read as ownership: a grantee could raise their own grant from read to write. A grant is changed by its project's owner revoking and re-granting. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

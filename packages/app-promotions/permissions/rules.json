@@ -1,5 +1,7 @@
 {
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "promotion_redemptions", "reason": "these rows are the redemption count that gates every code; only checkout writes one. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "promotions", "reason": "a promotion somebody may have redeemed is stopped with is_active=false, never deleted. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

@@ -38,6 +38,13 @@ _EQUALITY_FILTER_OPERATORS = frozenset({"eq", "in"})
 # owns" without asking the engine about every row (`plan_row_filter`).
 OWNER_KEYS = ("owner_id", "user_id", "created_by")
 
+# The principal of a rule that is not about a subject at all: a deny rule
+# naming it switches the owner fallback off for the rule's actions and
+# resource (see `_owner_fallback_opt_out`). It matches nobody in the deny
+# and allow passes, and it is refused on an allow rule, where it would
+# grant nothing while reading as if it granted something.
+OWNER_FALLBACK = "owner_fallback"
+
 READ = "read"
 CREATE = "create"
 UPDATE = "update"
@@ -334,7 +341,20 @@ def check_permission(
         allow_system_public=not explicit_policy or active_policy.access_mode == "public",
     )
     if fallback.allowed:
-        return fallback
+        opt_out = _owner_fallback_opt_out(
+            active_policy.rules,
+            actor,
+            normalized_action,
+            collection=collection,
+            object_id=object_id,
+            record=record,
+            now=checked_at,
+        )
+        if opt_out is None:
+            return fallback
+        return PermissionDecision.deny(
+            opt_out.reason or "the owner fallback is switched off for this resource"
+        )
 
     return mode_decision
 
@@ -375,6 +395,11 @@ def rule_from_dict(payload: Mapping[str, Any]) -> PermissionRule:
         raise ValueError("Permission rule actions must not be empty")
 
     principal = _required_string(payload, "principal")
+    if principal == OWNER_FALLBACK and effect != "deny":
+        raise ValueError(
+            "Permission rule principal 'owner_fallback' is only valid on a deny rule: "
+            "it switches the owner fallback off and cannot grant anything"
+        )
     row_filter = payload.get("row_filter", {})
     if not isinstance(row_filter, Mapping):
         raise ValueError("Permission rule row_filter must be an object")
@@ -1063,6 +1088,10 @@ def _principal_matches(
         return subject.is_authenticated
     if principal == "owner":
         return _subject_owns(subject, record=record)
+    if principal == OWNER_FALLBACK:
+        # Not a subject: see _owner_fallback_opt_out. Said out loud so the
+        # deny pass visibly skips these rules rather than by falling through.
+        return False
     if principal.startswith("role:"):
         return principal.removeprefix("role:") in roles
     if principal.startswith("user:"):
@@ -1093,6 +1122,89 @@ def _owner_fallback(
         return PermissionDecision.allow("record owner")
 
     return PermissionDecision.deny("not owner")
+
+
+def _owner_fallback_opt_out(
+    rules: Iterable[PermissionRule],
+    subject: PermissionSubject,
+    action: str,
+    *,
+    collection: str | None,
+    object_id: str | None,
+    record: Mapping[str, Any] | None,
+    now: datetime,
+) -> PermissionRule | None:
+    """The rule, if any, that switches the owner fallback off for this check.
+
+    THE PROBLEM. The fallback is the engine's last resort: with no rule
+    matching, whoever a record's owner key names may read, update, delete
+    (OWNER_ACTIONS). So a package that grants only READ on a collection --
+    template_runs: "the absence of update is the enforcement of the state
+    machine"; wallet_entries: "No create/update/delete" -- enforced nothing
+    by that absence. Asked about the owner's own row, the engine said yes.
+    The record API usually never got to ask (its pre-lookup, collection-
+    level question has no record, so no fallback, so a 403); it did as soon
+    as any other allow rule for the action let the subject past that
+    question, and object_access -- which every page, action and hook that
+    reads storage is being moved onto -- always did.
+
+    THE ANSWER is a rule a package ships beside its grants::
+
+        {"effect": "deny", "principal": "owner_fallback",
+         "actions": ["update", "delete"], "collection": "template_runs"}
+
+    It is consulted HERE and nowhere else: after the allow pass has found
+    nothing, and only when the fallback would otherwise have allowed. That
+    placement is the whole design. An explicit grant is found first and
+    still grants, so "owners may edit their own drafts" beside an opt-out
+    keeps working and nobody who relies on a grant can be broken by one;
+    admins were decided before any rule; in-process writers never ask.
+
+    WHAT WAS REJECTED.
+      - Changing the default ("no fallback once a collection has rules").
+        The fallback is documented (docs/permissions-model.md, the decision
+        flowchart and Ownership) and tested as applying after rules
+        (tests/test_object_access.py, test_permission_missing_column.py),
+        and it is today the only thing granting an owner update or delete
+        on the collections tests/test_owner_fallback_opt_out.py lists as
+        UNDECIDED. Changing what every owner may do is the project owner's
+        call to make, not a side effect of fixing template_runs.
+      - An ordinary `deny registered update`. Deny runs first and beats
+        every allow, so it would also silence a role grant an operator adds
+        later, or an owner grant another package version adds -- the
+        opposite of "only what the rules say".
+      - A schema flag. The engine is pure and is handed a policy, not
+        schemas; every caller would have had to learn to fetch one.
+
+    Matching follows `_matching_rule`: time window, action (or `*`),
+    resource (a rule naming neither a collection nor an object covers the
+    whole policy), and a row filter, which limits the opt-out to the rows
+    it names and so never applies to a check that has no record.
+
+    Not covered: `private` access mode, where ownership of a `u_<id>_...`
+    object is the access mode's own decision rather than the fallback.
+    Records are unaffected by that (the mode never sees the record).
+
+    The row-filter planner is deliberately not told. It goes on proposing
+    the owner's rows, which stays a superset; this function, through
+    check_permission, still decides each one.
+    """
+    for rule in rules:
+        if rule.effect != "deny" or rule.principal != OWNER_FALLBACK:
+            continue
+        if not _rule_is_active(rule, now):
+            continue
+        if not _action_matches(rule, action):
+            continue
+        if not _resource_matches(rule, collection=collection, object_id=object_id):
+            continue
+        if rule.row_filter and (
+            record is None
+            or not _record_matches_filter(record, rule.row_filter, subject, collection=collection)
+        ):
+            continue
+        return rule
+    return None
 
 
 def _subject_owns(

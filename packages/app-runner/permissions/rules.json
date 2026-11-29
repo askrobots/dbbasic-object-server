@@ -3,6 +3,7 @@
     {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "template_runs", "reason": "replaced by the owner-filtered read: without a row filter every signed-in user read every other user's runs (bug-reports/2026-11-28-06-14-31)"}
   ],
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "template_runs", "reason": "a run is read-only to the person it belongs to: only the runner and the sweeper move one, in process, and action_resolve_run is the owner's one door. The read rule below has always said that the absence of an update grant enforces this; it did not. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

@@ -127,7 +127,9 @@ Installs are deliberately conservative:
   **When you delete or tighten a shipped rule, add the old rule to
   `retracted` in the same commit** and leave it there: it is how every
   older install finds out. A rule may not be in both lists (the install is
-  refused).
+  refused). `tests/test_package_permission_retraction.py` reads this
+  checkout's git history and fails, printing the entries to paste, when a
+  rule that was once shipped is neither shipped nor retracted.
 
   Either way a live rule is removed only if it is tagged as this package's
   AND identical to the withdrawn one. A rule the operator edited no longer
@@ -137,6 +139,26 @@ Installs are deliberately conservative:
   log). `GET /permissions/unshipped` lists every rule in the policy that no
   installed package ships. See "Package Rules And Upgrades" in
   [`permissions-model.md`](permissions-model.md).
+- **A grant you leave out is not a refusal for the row's owner.** With no
+  rule matching, the engine's owner fallback lets whoever `owner_id`,
+  `user_id` or `created_by` names read, update and delete the row. If the
+  people a collection's rows belong to must not change or remove them
+  (a ledger, a log, a run history, anything whose rule says "no delete"),
+  ship the rule that says so:
+
+  ```json
+  {"effect": "deny", "principal": "owner_fallback",
+   "actions": ["update", "delete"], "collection": "wallet_entries",
+   "reason": "the ledger is the balance: entries are never edited or deleted"}
+  ```
+
+  It switches the fallback off and nothing else: your explicit grants still
+  grant, admins and in-process writers are unaffected. Details and where the
+  fallback reaches: "Ownership" in
+  [`permissions-model.md`](permissions-model.md).
+  `tests/test_owner_fallback_opt_out.py` fails until a new collection whose
+  owners get update or delete from the fallback alone is either opted out,
+  granted explicitly, or listed there as a deliberate decision.
 - `migrations` are accepted in the manifest and reported in dry-runs, but
   install rejects them until explicit run semantics land.
 - `schedules` become `task_<id>` rows in the scheduler trigger's state,

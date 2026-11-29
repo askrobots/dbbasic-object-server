@@ -124,6 +124,19 @@ directly and never runs in production — which is exactly how one shipped.
 Assert the schema declaration, the way `test_disputes`, `test_pickup_slots`
 and `test_inventory_adjustments` already do.
 
+**Leaving an action out of the rules does not refuse it to the row's
+owner.** The permission engine's last step is the owner fallback: with no
+rule matching, whoever `owner_id`, `user_id` or `created_by` names may
+read, update and delete the row. `template_runs` shipped a read-only rule
+whose reason said "the absence of update is the enforcement", and
+`object_access.Access.can("update", ...)` answered yes to the owner all
+the same. The record API usually hides this (it asks a collection-level
+question first, which has no record and so no fallback) until any other
+rule for that action exists. If owners must not change or remove their
+rows, ship `{"effect": "deny", "principal": "owner_fallback", "actions":
+[...], "collection": ...}`; `tests/test_owner_fallback_opt_out.py` fails
+when a collection is left resting on the fallback without a decision.
+
 **Two spellings of the same instant do not compare equal.** ISO-8601
 sorts lexicographically only within ONE format. `+` (0x2B) sorts below `Z`
 (0x5A), so `...T14:00:00+00:00` < `...T14:00:00Z` — the same moment reads

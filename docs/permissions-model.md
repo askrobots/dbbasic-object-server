@@ -62,7 +62,9 @@ flowchart TD
     F -- no --> G{"allow rule matches?"}
     G -- yes --> H["allow with optional row/field filters"]
     G -- no --> I{"owner fallback?"}
-    I -- yes --> Z
+    I -- yes --> J{"switched off by an owner_fallback rule?"}
+    J -- no --> Z
+    J -- yes --> Y
     I -- no --> Y
 ```
 
@@ -474,6 +476,10 @@ Principal strings are portable on purpose:
 - `account:customer-acme`
 - `subscription:pro`
 
+One more principal is not a subject at all: `owner_fallback`, valid only on
+a deny rule, switches the owner fallback off for the rule's actions and
+resource. See [Ownership](#ownership).
+
 Explicit denies are checked before allow rules.
 
 A deny rule with a `row_filter` is about some rows, so it does not match the
@@ -506,6 +512,14 @@ explicitly); an unreadable policy refuses everybody; and project and
 record-share grants are not resolved, so a rule that matches only through
 `$accessible_projects` or `$shared_records` does not match. Field redaction
 is not applied: the object renders the fields it chooses.
+
+One difference goes the other way, and it matters for `update` and
+`delete`: the record API first asks the collection-level question with no
+record, and `can()` with a record does not. So where a collection has no
+rule for the action, the API refuses and `can()` answers with the owner
+fallback: yes, for the row's owner. A collection that must be
+read-only to its owners says so with an `owner_fallback` rule
+([Ownership](#ownership)); do not infer it from the absence of a grant.
 
 ## Package Rules And Upgrades
 
@@ -611,6 +625,74 @@ Records can also carry ownership fields:
 The server can use `owner_id`, `user_id`, or `created_by` as owner fields for the
 basic fallback. Application objects can add richer policy around account,
 department, project, team, or customer ownership.
+
+### The fallback applies after your rules, not instead of them
+
+The owner fallback is the last step of the decision: when no allow rule
+matches, whoever one of those three fields names may still `read`, `update`
+and `delete` the record (and `execute`, `source`, `state`, `logs`, `files`,
+`versions`, `share`). **Leaving an action out of a collection's rules
+therefore does not refuse it to the row's owner.** A collection whose only
+rule is "the owner may read their own rows" is, as far as the engine is
+concerned, also updatable and deletable by that owner.
+
+Where that answer reaches:
+
+- `object_access` (pages, actions, hooks): always. `Access.can("update",
+  collection, record)` is true for the owner.
+- The record API (`PUT` / `DELETE /collections/{c}/records/{id}`): only when
+  the subject first passes the collection-level question the API asks
+  before it looks the record up, which has no record and so no fallback.
+  With no update or delete rule on the collection that question is a 403,
+  which is why a stock install refuses the owner. It stops refusing as
+  soon as ANY allow rule for that action matches the subject at the
+  collection level, row filter or not: a rule "support may update runs
+  that need review" lets a support user update their own settled runs,
+  through the fallback. Do not rely on the first question as access
+  control; it exists so a missing id cannot be told from a forbidden one.
+- "Owner" is whoever those fields name. A grant row that names its grantee
+  in `user_id` makes the grantee its owner.
+
+### Switching the fallback off for a collection
+
+A package (or an operator) that means "only what the rules say" ships a
+rule that says so:
+
+```json
+{
+  "effect": "deny",
+  "principal": "owner_fallback",
+  "actions": ["update", "delete"],
+  "collection": "template_runs",
+  "reason": "a run is read-only to the person it belongs to"
+}
+```
+
+It is consulted in one place: after the allow rules have found nothing, and
+only when the fallback would otherwise have allowed. So:
+
+- an explicit allow rule for the same action still grants. This is the
+  difference from an ordinary `deny`, which is checked first and beats
+  every allow. "Owners may edit their own drafts" beside an opt-out for
+  `update` lets drafts be edited and nothing else;
+- admins are decided before any rule, and in-process writers
+  (`object_records`, the daemon, an action's own writes) never ask;
+- the refusal is a 403 carrying the rule's `reason`;
+- `actions` may be `["*"]`; a rule naming neither a collection nor an
+  object switches the fallback off for the whole policy; a `row_filter`
+  limits it to the rows it names; `valid_from` / `expires_at` work as on
+  any rule;
+- naming an `object_id` covers the `u_<id>_...` convention above, except in
+  `private` access mode, where object ownership is the access mode itself.
+
+`owner_fallback` on an allow rule does not parse: it would grant nothing
+while reading as if it did.
+
+The packages that ship one, and the collections whose packages are silent
+about whether the owner may update or delete, are both listed in
+`tests/test_owner_fallback_opt_out.py` (`OPTED_OUT`, `UNDECIDED`), which
+fails when a new collection or a narrowed grant leaves an owner's update
+or delete resting on the fallback alone.
 
 ## Sharing
 

@@ -3,6 +3,7 @@
     {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "site_return_form", "reason": "superseded: the return form's execute grant is now the public one this package ships"}
   ],
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "return_authorizations", "reason": "a return that was granted cannot be made not to have been granted: no delete. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

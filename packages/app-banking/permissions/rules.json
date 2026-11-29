@@ -3,6 +3,9 @@
     {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "bank_accounts", "row_filter": {"owner_id": "$user_id"}, "reason": "bank_accounts was replaced by value_accounts in 0.4.0; this grant is for a collection the package no longer ships"}
   ],
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "bank_lines", "reason": "imported bank evidence is append-only and is never deleted. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "bank_statement_imports", "reason": "an import run is a historical event, never updated or deleted. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "value_account_counts", "reason": "a count is evidence, never updated or deleted. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",
