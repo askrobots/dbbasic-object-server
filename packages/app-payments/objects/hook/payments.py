@@ -55,9 +55,35 @@ Trusted server-side writers (the Stripe webhook, checkout's gift-card
 payment, resolve_bank_line's bounce) go through object_records and do not
 reach this hook, by design: they record money that has already moved.
 
-Still advisory against a concurrent writer: this hook runs before the
-write lock, so two payments submitted at the same instant each see the
-other missing and can together pass the ceiling.
+**Two payments at once.** A hook runs before the write lock, so by itself
+the ceiling is advisory: two payments of 6000 on a 10000 invoice,
+submitted at the same instant, each read the ledger without the other and
+both passed. What closes that for every writer that comes through this
+hook is `invoice_seq` plus the schema's unique constraint on it per
+invoice, which object_records checks INSIDE the lock:
+
+- On the read that sums what has been received, the hook also takes the
+  highest invoice_seq among that invoice's payments, and stamps the new
+  payment with the next one.
+- If another payment for the invoice landed after that read, it took that
+  number, and this write is refused (409 unique_violation) instead of
+  landing on a balance it never saw. The caller re-reads and tries again.
+- So a payment that lands was checked against exactly the sequenced
+  payments on file when it landed: sequence numbers are handed out in
+  order with no gaps, a number is free only to a writer whose read saw
+  every earlier one, and nothing landed between that read and the write
+  or the number would be gone.
+
+What it does not cover, stated so nobody assumes more: payments written
+below this hook (the Stripe webhook and checkout record money that has
+already moved, with no sequence number, and are not checked against a
+ceiling at all); an admin's edit of an amount, which is re-checked but not
+re-sequenced; an admin deleting or moving a numbered payment, which frees
+its number for a write already in flight to take without having seen
+everything; and the invoice itself changing underneath (a line lowered
+while a payment is in flight), which lives in another collection. The field is server-owned in effect: a
+client's value is always overwritten or blanked on create, and nobody may
+edit it.
 
 Every read fails CLOSED: a collection that cannot be read is a 503, never
 "nothing there".
@@ -68,6 +94,8 @@ import os
 import object_collections
 import object_lines
 import object_records
+
+SEQ = "invoice_seq"
 
 # What the person who recorded a payment may still change. An allow-list,
 # so a field added to the schema later is frozen until somebody decides
@@ -175,26 +203,34 @@ def _refunds_of(payment_id, base):
 
 
 def _over_ceiling(invoice_id, amount, base, *, exclude_id=""):
-    """A refusal when `amount` more on this invoice would pass its ceiling."""
+    """(refusal, None) when `amount` more on this invoice would pass its
+    ceiling; otherwise (None, the next invoice_seq) -- taken from the SAME
+    read of payments the sum was, which is the whole point of it. (None,
+    None) when the invoice does not exist."""
     try:
         invoice = object_records.get_collection_record("invoices", invoice_id, base_dir=base)
     except _MISSING:
-        return None  # relation validation owns a missing invoice
+        return None, None  # relation validation owns a missing invoice
     except Exception:
-        return _unreadable("The invoice")
+        return _unreadable("The invoice"), None
 
     ceiling, refusal = _invoice_ceiling(invoice, base)
     if refusal:
-        return refusal
+        return refusal, None
 
     try:
         payments = object_records.read_collection_records("payments", base_dir=base)
     except Exception:
-        return _unreadable("Payments")
+        return _unreadable("Payments"), None
     received = 0
+    highest = 0
     for row in payments:
         if row.get("invoice_id") != invoice_id or (exclude_id and row.get("id") == exclude_id):
             continue
+        try:
+            highest = max(highest, int(_text(row.get(SEQ)) or 0))
+        except ValueError:
+            pass  # a legacy or hand-edited row with no usable number
         if (row.get("status") or "received") != "received":
             continue
         try:
@@ -204,14 +240,14 @@ def _over_ceiling(invoice_id, amount, base, *, exclude_id=""):
             # widen the headroom: the open direction.
             return {"error": (f"Payment {row.get('id')} on invoice {invoice_id} has an "
                               "unreadable amount; correct it before recording more."),
-                    "status": 409}
+                    "status": 409}, None
 
     try:
         refunds = object_records.read_collection_records("refunds", base_dir=base)
     except object_collections.CollectionNotFoundError:
         refunds = []
     except Exception:
-        return _unreadable("Refunds")
+        return _unreadable("Refunds"), None
     refunded = 0
     for row in refunds:
         if row.get("invoice_id") != invoice_id:
@@ -231,8 +267,21 @@ def _over_ceiling(invoice_id, amount, base, *, exclude_id=""):
                 "customer credit balances.)"
             ),
             "status": 409,
-        }
-    return None
+        }, None
+    return None, highest + 1
+
+
+def _sequenced(record, number):
+    """The answer for a write that passed: the record carrying the sequence
+    number its ceiling check was made at, or carrying none when no check
+    was made. Never the client's own value -- a number nobody handed out
+    would let a later writer take one that looks free and is not."""
+    wanted = str(number) if number else ""
+    if _stored(record.get(SEQ)) == wanted:
+        return None
+    stamped = dict(record)
+    stamped[SEQ] = wanted
+    return {"record": stamped}
 
 
 def _check_create(request):
@@ -245,15 +294,16 @@ def _check_create(request):
     if amount <= 0:
         return {"error": "Payment amount must be a positive number of cents.", "status": 400}
 
-    if (record.get("status") or "received") != "received":
-        return None
     invoice_id = record.get("invoice_id")
-    if not invoice_id:
-        return None  # required + relation validation own this
+    if ((record.get("status") or "received") != "received"
+            or not invoice_id  # required + relation validation own this
+            or _setting("payments.overpayment_policy", "reject") == "allow"):
+        return _sequenced(record, None)  # no ceiling applies: nothing to serialize
 
-    if _setting("payments.overpayment_policy", "reject") == "allow":
-        return None
-    return _over_ceiling(invoice_id, amount, _base_dir())
+    refusal, number = _over_ceiling(invoice_id, amount, _base_dir())
+    if refusal:
+        return refusal
+    return _sequenced(record, number)
 
 
 def _check_update(request):
@@ -269,6 +319,10 @@ def _check_update(request):
                      if name != "id" and _stored(record.get(name)) != _stored(existing.get(name)))
     if not changed:
         return None
+
+    if SEQ in changed and _is_admin(request):
+        return {"error": (f"{SEQ} is the order payments landed on their invoice. The "
+                          "server stamps it; it is not edited."), "status": 409}
 
     if not _is_admin(request):
         frozen = [name for name in changed if name not in _OWNER_EDITABLE]
@@ -302,14 +356,20 @@ def _check_update(request):
                           "invoice it was refunded on. Delete the refunds before moving "
                           "the payment to another invoice."), "status": 409}
 
-    if (record.get("status") or "received") != "received":
-        return None
+    # A payment that stays on its invoice keeps its number. One that moves
+    # takes the next number on the invoice it joins, or none if no ceiling
+    # was checked there -- carrying its old number across could collide
+    # with a payment that never had anything to do with it.
+    moved = "invoice_id" in changed
     invoice_id = record.get("invoice_id")
-    if not invoice_id:
-        return None
-    if _setting("payments.overpayment_policy", "reject") == "allow":
-        return None
-    return _over_ceiling(invoice_id, amount, base, exclude_id=payment_id)
+    if ((record.get("status") or "received") != "received"
+            or not invoice_id
+            or _setting("payments.overpayment_policy", "reject") == "allow"):
+        return _sequenced(record, None) if moved else None
+    refusal, number = _over_ceiling(invoice_id, amount, base, exclude_id=payment_id)
+    if refusal:
+        return refusal
+    return _sequenced(record, number) if moved else None
 
 
 def _check_delete(request):

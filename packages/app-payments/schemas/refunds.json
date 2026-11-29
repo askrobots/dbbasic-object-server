@@ -1,9 +1,9 @@
 {
   "name": "refunds",
   "title": "Refunds",
-  "version": 2,
+  "version": 3,
   "storage": "append",
-  "description": "A refund is a new compensating record pointing at its payment -- never an edit (docs/logic-decisions.md #3). invoice_id is STAMPED by the hook from the payment (stamp doctrine #1) so invoices can roll refunds up directly; the hook also enforces refund <= payment minus prior refunds. v2: the hook gated create only while the owner could PUT and DELETE, so a refund could be raised past its payment, edited negative, re-pointed at another invoice, or deleted and issued again. hook_refunds now refuses an edit of anything but `reason`, and any delete, for anybody who is not an admin (an admin's edit passes the same gate as a create), and amount_cents carries validation.min 1 so no writer can store a refund of zero or less.",
+  "description": "A refund is a new compensating record pointing at its payment -- never an edit (docs/logic-decisions.md #3). invoice_id is STAMPED by the hook from the payment (stamp doctrine #1) so invoices can roll refunds up directly; the hook also enforces refund <= payment minus prior refunds. v2: the hook gated create only while the owner could PUT and DELETE, so a refund could be raised past its payment, edited negative, re-pointed at another invoice, or deleted and issued again. hook_refunds now refuses an edit of anything but `reason`, and any delete, for anybody who is not an admin (an admin's edit passes the same gate as a create), and amount_cents carries validation.min 1 so no writer can store a refund of zero or less. v3 adds payment_seq, unique per payment: the order in which refunds landed on their payment. The refundable amount is checked in a hook, before the write lock, so two refunds submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number.",
   "fields": [
     {"name": "id"},
     {"name": "payment_id", "required": true, "label": "Payment",
@@ -15,10 +15,16 @@
      "help": "A positive whole number of cents. Fixed once recorded: if too little was refunded, record another refund."},
     {"name": "reason", "type": "textarea", "label": "Reason"},
     {"name": "refunded_on", "type": "date", "required": true, "label": "Refunded"},
+    {"name": "payment_seq", "type": "integer", "label": "Sequence on payment",
+     "help": "Stamped by hook_refunds, never typed: 1, 2, 3... in the order refunds landed on this payment. Unique per payment, which is what makes two refunds submitted at the same instant land one at a time."},
     {"name": "owner_id", "type": "text"},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
   ],
   "forms": {"default": {"fields": ["payment_id", "amount_cents", "reason", "refunded_on"]}},
   "views": {"list_mode": "table", "list_fields": ["payment_id", "invoice_id", "amount_cents", "refunded_on"]},
+  "unique": [
+    {"fields": ["payment_seq"], "scope": ["payment_id"],
+     "message": "Another refund of this payment was recorded at the same moment, so this one was not checked against what would be left to refund. Nothing was recorded; look at the payment and refund again if it is still due."}
+  ],
   "hooks": {"before_write": "hook_refunds"}
 }

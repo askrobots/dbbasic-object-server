@@ -150,9 +150,64 @@ too large for the records cache still holds its keys in memory.
 
 **What it does not do.** It compares stored values for equality. It cannot
 express "one *received* payment per order" (a conditional key) or "amounts
-must not exceed a ceiling" (a sum); a sum-shaped rule checked in a hook is
-still open to two overlapping writes. `unique` is not exposed by
-`/api/schema`.
+must not exceed a ceiling" (a sum). `unique` is not exposed by `/api/schema`.
+
+**A ceiling under overlap: number the children.** A sum checked in a hook
+("payments on this invoice must not exceed its total", "refunds must not
+exceed the payment") is open to two overlapping writes: each sums a ledger
+that does not contain the other, both pass, and together they go over.
+`unique` cannot state the sum, but it can make the two writes land one at a
+time, which is all the sum needs:
+
+```json
+"unique": [{"fields": ["payment_seq"], "scope": ["payment_id"]}]
+```
+
+```python
+prior, highest = 0, 0
+for row in object_records.read_collection_records("refunds", base_dir=base):
+    if row.get("payment_id") == payment_id:
+        prior += int(row["amount_cents"])
+        highest = max(highest, int(row.get("payment_seq") or 0))
+if amount > paid - prior:
+    return {"error": "...", "status": 409}
+record["payment_seq"] = str(highest + 1)      # from the SAME read as the sum
+return {"record": record}
+```
+
+The hook stamps the next number after the highest one in the read it summed;
+the constraint, inside the lock, refuses the write if that number has been
+taken since. Numbers are handed out in order with no gaps, so a number is
+free only to a writer whose read saw every earlier one, and a record that
+lands was checked against exactly the numbered records on file when it
+landed. The writer that loses gets the `409 unique_violation` and reads
+again. `payments.invoice_seq` and `refunds.payment_seq` work this way.
+
+What makes it sound, and so what breaks it:
+
+- **The number and the sum come from one read.** Two reads would let a row
+  land between them.
+- **Every writer that should be serialized carries a number.** A row written
+  below the hook has none (blank keys are exempt) and is invisible to the
+  sequence. A storage-level writer joins by asking the hook and writing the
+  record it hands back, and must treat `UniqueConstraintError` as "read
+  again".
+- **Nobody chooses a number.** The hook overwrites or blanks a client's value
+  on create and refuses any edit to it. (It cannot be `read_only`: a hook may
+  not stamp a read-only field.)
+- **Numbers are not freed.** Deleting or re-pointing a numbered record frees
+  its number, and a write already in flight can then take a number that no
+  longer means "you saw everything". Here only an admin can do either.
+- **The ceiling itself does not move.** The sequence orders the children; it
+  says nothing about the parent changing in another collection between the
+  hook and the write.
+
+What would close the rest is a platform mechanism this does not attempt: a
+check run by `object_records` *inside* the lock that can read other
+collections consistently (a declared sum constraint, or a hook stage called
+with the lock held), or one lock a writer can hold across its hook and its
+write for a parent's key. Until one exists, a ceiling whose inputs live in
+two collections is serialized only on the collection it is written to.
 
 ## Locked when settled — declared in the schema, enforced inside the write lock
 
