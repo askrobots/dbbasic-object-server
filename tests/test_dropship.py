@@ -199,7 +199,10 @@ def lines_of(data_dir, order_id):
 
 
 def dropship(objects_root, **payload):
-    request = {"order_id": "ord-1", "vendor_id": "ven-1"}
+    # As the shop that owns the order: the action refuses anybody the
+    # permission engine would not let update it.
+    request = {"order_id": "ord-1", "vendor_id": "ven-1",
+               "_identity": {"user_id": "shop"}}
     request.update(payload)
     return run(objects_root, "action_dropship_order", "POST", request)
 
@@ -595,6 +598,7 @@ def test_receiving_against_a_dropship_po_is_refused(tmp_path, monkeypatch):
 
     result = run(objects_root, "action_receive_goods", "POST",
                  {"order_id": created["purchase_order_id"],
+                  "_identity": {"user_id": "shop"},   # the PO's owner
                   "lines": [{"order_line_id": po_line["id"],
                              "quantity_received": "3"}]})
 

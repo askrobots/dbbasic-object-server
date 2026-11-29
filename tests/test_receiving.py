@@ -141,6 +141,9 @@ def order_status(data_dir, order_id="po-1"):
 
 
 def receive(objects_root, **payload):
+    """As the shop that owns the purchase order: the action refuses anybody
+    the permission engine would not let update it."""
+    payload.setdefault("_identity", {"user_id": "shop"})
     return run(objects_root, "action_receive_goods", "POST", payload)
 
 

@@ -38,6 +38,27 @@ even an instant would make the check-in-in-progress state -- a real state,
 where a pallet is on the floor and half-counted -- unreachable through the
 one path everybody uses.
 
+**Only someone who may update the purchase order may receive against it.**
+Every write below is a trusted server-side write, so this object is the
+only gate in front of them; it used to let any signed-in user book a
+receipt (and, through system_receipt_posting, shelve stock) against
+anybody's purchase order. The permission engine is asked through
+object_access, so the answer is the one the orders API would give, and a
+refused order reads exactly like a missing one.
+
+**`lines` absent means everything; `lines` present must name something.**
+Omitting the key is the one-button default above. An empty list, a
+string, or a single object is a different request -- a client that
+selected nothing, or a payload that got mangled -- and is refused rather
+than read as "receive the whole PO". And the cap is a RUNNING one: each
+accepted entry takes its quantity off what is still outstanding, so the
+same PO line listed twice cannot receive twice what was ordered.
+
+**What has already been received must be readable.** An unreadable
+receipt history is not an empty one: read as empty it says nothing has
+arrived, and the whole order is received (and shelved) a second time. The
+action refuses with 503 instead, as hook_receipt_lines does.
+
 The over-receiving arithmetic here is a deliberate second copy of
 hook_receipt_lines' gate, named in both files: trusted server-side writes
 bypass hooks by design, so the action that writes the lines has to carry
@@ -50,6 +71,8 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import object_access
+import object_collections
 import object_ids
 import object_records
 
@@ -79,22 +102,33 @@ def _number(value):
     return format(value.normalize(), "f")
 
 
+class HistoryUnreadable(Exception):
+    """What has already been received cannot be read, so what is still
+    outstanding is unknown."""
+
+
+def _history(base, collection):
+    """Every row of `collection`; [] only when it is not installed (a fact),
+    HistoryUnreadable for anything else (an unknown)."""
+    try:
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+    except Exception as exc:
+        raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+
+
 def _outstanding_by_line(base, order_lines):
     """How much of each PO line is still owed by the supplier: ordered minus
     everything already received on a receipt that was not cancelled.
+
+    Raises HistoryUnreadable rather than folding an unreadable history to
+    "nothing received yet" (see the module docstring).
     """
-    try:
-        receipts = object_records.read_collection_records("receipts",
-                                                          base_dir=base)
-    except Exception:
-        receipts = []
+    receipts = _history(base, "receipts")
     counted = {row["id"] for row in receipts
                if _text(row.get("status")) not in NOT_RECEIVED_STATUSES}
-    try:
-        lines = object_records.read_collection_records("receipt_lines",
-                                                       base_dir=base)
-    except Exception:
-        lines = []
+    lines = _history(base, "receipt_lines")
 
     received = {}
     for line in lines:
@@ -117,10 +151,14 @@ def POST(request):
     if not order_id:
         return {"status": 400, "error": "order_id is required"}
 
+    # Asked before any other refusal, so the 409s below (which describe
+    # the order) are only shown to somebody allowed to change it.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        order = object_records.get_collection_record("orders", order_id,
-                                                     base_dir=base)
+        order = access.get("orders", order_id, action="update")
     except Exception:
+        order = None
+    if order is None:
         return {"status": 404, "error": f"No such order: {order_id}"}
 
     doc_type = _text(order.get("doc_type")) or "sale"
@@ -156,7 +194,10 @@ def POST(request):
         all_lines = object_records.read_collection_records("order_lines",
                                                            base_dir=base)
     except Exception:
-        all_lines = []
+        return {"status": 503,
+                "error": ("The lines of this purchase order cannot be read "
+                          "right now, so nothing was received. Try again in a "
+                          "moment.")}
     order_lines = [line for line in all_lines
                    if _text(line.get("order_id")) == order_id]
     if not order_lines:
@@ -165,13 +206,39 @@ def POST(request):
                          "nothing anybody could be delivering against it."}
 
     by_id = {line["id"]: line for line in order_lines}
-    outstanding = _outstanding_by_line(base, order_lines)
+    try:
+        outstanding = _outstanding_by_line(base, order_lines)
+    except HistoryUnreadable as exc:
+        return {"status": 503,
+                "error": (f"What has already been received on this purchase "
+                          f"order cannot be read right now ({exc}), so how much "
+                          f"is still outstanding is unknown and nothing was "
+                          f"received. Try again in a moment.")}
 
     requested = request.get("lines")
     blockers = {"unknown_lines": [], "over_receive": [], "bad_quantities": []}
 
-    if isinstance(requested, list) and requested:
+    if requested is None:
+        # The default and the common case: the supplier sent what was
+        # ordered, and everything still outstanding turned up today. Only an
+        # ABSENT `lines` means this (see the module docstring).
+        wanted = [(by_id[line_id], left, Decimal(0), "")
+                  for line_id, left in outstanding.items() if left > 0]
+        wanted.sort(key=lambda entry: _text(entry[0].get("description")))
+    elif not isinstance(requested, list) or not requested:
         wanted = []
+        blockers["bad_quantities"].append(
+            {"order_line_id": "",
+             "reason": ("`lines` must be a non-empty list of "
+                        "{order_line_id, quantity_received}. Leave it out "
+                        "altogether to receive everything outstanding; an "
+                        "empty or malformed value is not read as 'all'.")})
+    else:
+        wanted = []
+        # A RUNNING cap: each accepted entry is taken off what is still
+        # outstanding, so the same line named twice is checked against what
+        # the first entry left rather than against the original snapshot.
+        left_by_line = dict(outstanding)
         for entry in requested:
             if not isinstance(entry, dict):
                 blockers["bad_quantities"].append(
@@ -205,25 +272,22 @@ def POST(request):
                                "give a rejected quantity or a discrepancy "
                                "note"})
                 continue
-            left = outstanding.get(line_id, Decimal(0))
+            left = left_by_line.get(line_id, Decimal(0))
             if received > left:
                 ordered = _quantity(by_id[line_id].get("quantity")) or Decimal(0)
                 blockers["over_receive"].append({
                     "order_line_id": line_id,
                     "description": _text(by_id[line_id].get("description")),
                     "ordered": _number(ordered),
+                    # Received before this request, plus what earlier
+                    # entries of this same request already claimed.
                     "already_received": _number(ordered - left),
                     "asked_for": _number(received),
                     "would_make": _number(ordered - left + received),
                 })
                 continue
+            left_by_line[line_id] = left - received
             wanted.append((by_id[line_id], received, rejected, note))
-    else:
-        # The default and the common case: the supplier sent what was
-        # ordered, and everything still outstanding turned up today.
-        wanted = [(by_id[line_id], left, Decimal(0), "")
-                  for line_id, left in outstanding.items() if left > 0]
-        wanted.sort(key=lambda entry: _text(entry[0].get("description")))
 
     if any(blockers.values()):
         return {"status": 409,
@@ -237,8 +301,7 @@ def POST(request):
                 "note": "nothing outstanding on this purchase order; every "
                         "ordered quantity has already been received"}
 
-    owner = (_text(order.get("owner_id"))
-             or _text((request.get("_identity") or {}).get("user_id")))
+    owner = _text(order.get("owner_id")) or access.user_id
     receipt_id = object_ids.new_uuid4()
     received_on = _text(request.get("received_on")) or date.today().isoformat()
     provenance = f"Generated by {ACTOR} [orders/{order_id}]"

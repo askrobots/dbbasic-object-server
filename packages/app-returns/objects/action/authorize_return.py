@@ -245,6 +245,11 @@ def POST(request):
                        "'something from that order' is not something anybody "
                        "can count a parcel against"})
     else:
+        # A RUNNING cap: each accepted entry is taken off what may still
+        # come back, so one order line named twice is checked against what
+        # the first entry left, not against the original snapshot (two
+        # entries of 3 against 3 shipped used to authorise 6).
+        returnable = dict(returnable)
         for entry in requested:
             if not isinstance(entry, dict):
                 blockers["bad_quantities"].append(
@@ -268,11 +273,14 @@ def POST(request):
                     "order_line_id": line_id,
                     "description": _text(by_id[line_id].get("description")),
                     "shipped": _number(was_shipped),
+                    # Authorised before this request, plus what earlier
+                    # entries of this same request already claimed.
                     "already_authorized": _number(was_shipped - left),
                     "asked_for": _number(quantity),
                     "would_make": _number(was_shipped - left + quantity),
                 })
                 continue
+            returnable[line_id] = left - quantity
             wanted.append((by_id[line_id], quantity))
 
     if any(blockers.values()):

@@ -152,6 +152,9 @@ def poll(objects_root, **payload):
 
 
 def buy_label(objects_root, **payload):
+    """As the shop that owns the shipment: the action refuses anybody the
+    permission engine would not let update it."""
+    payload.setdefault("_identity", {"user_id": "shop"})
     return run(objects_root, "action_buy_label", "POST", payload)
 
 

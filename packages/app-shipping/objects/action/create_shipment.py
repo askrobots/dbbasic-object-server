@@ -34,6 +34,7 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_ids
 import object_records
 import object_stock
@@ -154,10 +155,21 @@ def POST(request):
     if not order_id:
         return {"status": 400, "error": "order_id is required"}
 
+    # Only someone the orders API would let UPDATE this order may pack it.
+    # Every write below is a trusted server-side write, so this object is
+    # the only gate; it used to let any signed-in user raise a shipment of
+    # anybody's order (and, once it reached shipped, move their stock).
+    # Asked first, so the 409s below are only shown to somebody allowed to
+    # see the order; refused reads exactly like missing. "Packing is
+    # warehouse work, not owner-only work" (the execute rule's reason)
+    # still holds: a packer is somebody the policy lets update the
+    # shop's orders, which is a grant in the policy, not an absence of one.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        order = object_records.get_collection_record("orders", order_id,
-                                                     base_dir=base)
+        order = access.get("orders", order_id, action="update")
     except Exception:
+        order = None
+    if order is None:
         return {"status": 404, "error": f"No such order: {order_id}"}
 
     order_status = _text(order.get("status"))
@@ -244,8 +256,7 @@ def POST(request):
                 "note": "nothing left to ship on this order; every ordered "
                         "quantity is already on a shipment"}
 
-    owner = (_text(order.get("owner_id"))
-             or _text((request.get("_identity") or {}).get("user_id")))
+    owner = _text(order.get("owner_id")) or access.user_id
     service = _text(request.get("service")) or "ground"
     if service not in SERVICES:
         return {"status": 400,

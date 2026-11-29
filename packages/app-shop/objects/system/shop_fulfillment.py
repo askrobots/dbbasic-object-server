@@ -206,7 +206,14 @@ def _ship_everything(base, order):
     ladder to be loosened for everybody, which would let a real packing
     bench skip the step that means "somebody actually put this in a box".
     """
-    created, error = _call("action_create_shipment", {"order_id": order["id"]})
+    # action_create_shipment asks the permission engine whether its caller
+    # may update the order, and an in-process call with no identity is
+    # anonymous (object_access). This handler reacts to money that has
+    # already arrived for the shop's own order, so it says so explicitly
+    # rather than getting authority by omission.
+    created, error = _call("action_create_shipment", {
+        "order_id": order["id"],
+        "_identity": {"user_id": ACTOR, "roles": ["admin"]}})
     if error:
         return {"shipped": False, "warning":
                 f"no shipment was created ({error}); the order still stands"}

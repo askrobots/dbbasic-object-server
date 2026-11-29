@@ -17,6 +17,12 @@ in transit is a guess about what is in a box nobody has opened. The
 refusal names the status it found, because the usual cause is somebody
 working ahead of the van rather than somebody doing something wrong.
 
+**The RMA must still be `authorized`.** A declined authorization (the
+return that turned out to be fraudulent before the parcel arrived) is not
+refunded or restocked because the box turned up anyway; nor is one that
+was only ever `requested`. An unreadable RMA collection refuses with 503
+rather than reading as "no RMA", which is a path this action allows.
+
 **Disposal is still a MOVE.** The tempting shortcut -- restocked goods
 compose a move, binned ones compose nothing -- is exactly how shrinkage
 hides: the units left inventory in a way somebody has to be able to
@@ -82,10 +88,13 @@ being sent back twice.
 
 import os
 from datetime import date
-from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 
+import object_access
+import object_collections
 import object_execution
 import object_ids
+import object_lines
 import object_records
 import python_object_runtime
 
@@ -98,6 +107,10 @@ REFUND_MODES = ("full", "partial", "none")
 # (still with the customer or the carrier) or already done.
 READY_STATUS = "received"
 DONE_STATUS = "dispositioned"
+
+# The only RMA state a disposition may act on: a granted offer. `requested`
+# was never granted, and `declined` / `closed` are endings.
+RMA_OPEN_STATUS = "authorized"
 
 
 def _base_dir():
@@ -156,12 +169,25 @@ def _call(object_id, payload, *, method="POST"):
     return outcome.result, ""
 
 
+class Unreadable(Exception):
+    """A record this decision depends on cannot be read."""
+
+
 def _rma_for(base, shipment_id):
+    """The RMA that points at this parcel, or None when there is none.
+
+    An unreadable RMA collection raises rather than reading as "no RMA":
+    no RMA is a path this action supports (an inbound parcel raised by
+    hand), so folding a read error into it would refund a return whose
+    authorization may say `declined`.
+    """
     try:
         rows = object_records.read_collection_records("return_authorizations",
                                                       base_dir=base)
-    except Exception:
+    except object_collections.CollectionNotFoundError:
         return None
+    except Exception as exc:
+        raise Unreadable(f"return_authorizations: {str(exc)[:160]}") from exc
     for row in rows:
         if _text(row.get("shipment_id")) == shipment_id:
             return row
@@ -178,14 +204,19 @@ def _lines_of(base, shipment_id):
 
 
 def _order_line(base, order_line_id):
+    """The sold line a returned line points at; raises Unreadable when it
+    cannot be read, because pricing a refund off an empty line would
+    quietly refund nothing for it."""
     if not order_line_id:
         return {}
     try:
         return object_records.get_collection_record("order_lines",
                                                     order_line_id,
                                                     base_dir=base)
-    except Exception:
+    except object_records.RecordNotFoundError:
         return {}
+    except Exception as exc:
+        raise Unreadable(f"order line {order_line_id}: {str(exc)[:120]}") from exc
 
 
 def _payment_for(base, order):
@@ -219,24 +250,71 @@ def _payment_for(base, order):
 def _refundable_for_lines(base, wanted):
     """What the customer actually paid for the units coming back.
 
-    Line money plus the tax that was charged ON that line, computed the
-    same way order_totals computed it in the first place (floor, integer
-    cents, bps) -- so a full refund gives back exactly what the customer
-    handed over for those goods rather than a number that looks close.
+    Line money plus the tax that was charged ON that line, computed by
+    object_lines.line_amounts -- the one implementation order_totals uses
+    to price a line in the first place -- applied to the returned
+    quantity. So the unit price carries its modifier ("oat milk +60c"),
+    the line discount comes off before tax, and a full refund of a whole
+    line gives back exactly that line's total and tax. This used to be
+    floor(quantity x unit_price) alone: a 20%-discounted mug was refunded
+    at full price and a latte with a modifier was refunded short.
+
+    Quantities are summed PER SHIPMENT LINE before pricing (see
+    _aggregate), so one returned unit named twice is priced once, and a
+    line split between restock and dispose is priced as the one line it
+    is.
+
     Shipping is NOT refunded: the carriage was performed, the box really
     did travel, and a shop that wants to be more generous than that is
     making a commercial decision it should make explicitly with a partial
     refund of its own choosing.
+
+    NOT decided here, and named so nobody mistakes the silence for a
+    rule: what a full refund owes for money that lives on the ORDER rather
+    than its lines -- a promotion code's basket discount (it is an invoice
+    line, not an order_lines field) and tax charged once at order level
+    (app-shop's checkout stamps orders.tax_cents and no per-line rate).
+    Both need an owner decision about tax basis and order-total meaning;
+    until then a full refund of a checkout order is the line money, and a
+    shop refunding a promo-discounted order uses `partial`.
     """
     total = 0
-    for line, quantity, _disposition, _note in wanted:
-        order_line = _order_line(base, _text(line.get("order_line_id")))
-        unit = _cents(order_line.get("unit_price_cents"))
-        money = int((quantity * Decimal(unit)).to_integral_value(
-            rounding=ROUND_FLOOR))
-        rate = _cents(order_line.get("tax_rate_bps"))
-        total += money + (money * rate // 10000)
+    for order_line_id, quantity in _quantity_by_order_line(wanted).items():
+        order_line = _order_line(base, order_line_id)
+        amounts = object_lines.line_amounts({**order_line,
+                                             "quantity": str(quantity)})
+        total += amounts["line_total_cents"] + amounts["line_tax_cents"]
     return total
+
+
+def _merge_entries(wanted):
+    """One entry per (shipment line, disposition), quantities summed and
+    notes joined, in first-seen order.
+
+    So two entries saying "restock 1" of the same line compose ONE move of
+    2, not a second move the idempotency marker would then skip -- and a
+    line genuinely split ("2 back on the shelf, 1 in the bin") keeps one
+    entry per disposition.
+    """
+    merged = {}
+    for line, quantity, disposition, note in wanted:
+        key = (line["id"], disposition)
+        if key in merged:
+            first, total, _same, notes = merged[key]
+            merged[key] = (first, total + quantity, disposition,
+                           "; ".join(n for n in (notes, note) if n))
+        else:
+            merged[key] = (line, quantity, disposition, note)
+    return list(merged.values())
+
+
+def _quantity_by_order_line(wanted):
+    """Returned quantity per sold line, however many entries named it."""
+    totals = {}
+    for line, quantity, _disposition, _note in wanted:
+        key = _text(line.get("order_line_id"))
+        totals[key] = totals.get(key, Decimal(0)) + quantity
+    return totals
 
 
 def POST(request):
@@ -245,11 +323,19 @@ def POST(request):
     if not shipment_id:
         return {"status": 400, "error": "shipment_id is required"}
 
+    # Only someone the shipments API would let UPDATE this inbound parcel
+    # may decide what is in it. Every write below -- the stock moves, the
+    # refund, the closed RMA -- is a trusted server-side write, so this
+    # object is the only gate; it used to let any signed-in user restock,
+    # bin and refund anybody's return. Asked first, before even the
+    # already-dispositioned answer (which names the refund); refused reads
+    # exactly like missing.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        shipment = object_records.get_collection_record("shipments",
-                                                        shipment_id,
-                                                        base_dir=base)
+        shipment = access.get("shipments", shipment_id, action="update")
     except Exception:
+        shipment = None
+    if shipment is None:
         return {"status": 404, "error": f"No such shipment: {shipment_id}"}
 
     if _text(shipment.get("direction")) != "inbound":
@@ -259,7 +345,14 @@ def POST(request):
                           "its way to a customer has nothing to decide about "
                           "yet.")}
 
-    rma = _rma_for(base, shipment_id)
+    try:
+        rma = _rma_for(base, shipment_id)
+    except Unreadable as exc:
+        return {"status": 503,
+                "error": (f"The return authorization for this parcel cannot be "
+                          f"read right now ({exc}), so whether it was declined "
+                          f"is unknown and nothing was dispositioned. Try again "
+                          f"in a moment.")}
     status = _text(shipment.get("status"))
 
     if status == DONE_STATUS:
@@ -273,6 +366,23 @@ def POST(request):
                 "refund_ref": _text((rma or {}).get("refund_ref")),
                 "note": "this return was already dispositioned; nothing moved "
                         "and no second refund was issued"}
+
+    rma_status = _text((rma or {}).get("status"))
+    if rma is not None and rma_status != RMA_OPEN_STATUS:
+        # Checked before a single move or refund is composed. A DECLINED
+        # RMA is the documented ending for a return that turned out to be
+        # fraudulent after the label went out; the parcel arriving anyway
+        # does not un-decline it. This used to restock and refund it, and
+        # only then fail to close the RMA (declined -> closed is not a
+        # legal move) -- an error reported after everything had happened.
+        return {"status": 409,
+                "return_id": _text(rma.get("id")),
+                "status_of_return": rma_status,
+                "error": (f"The return authorization for this parcel is "
+                          f"{rma_status or 'blank'}, not authorized, so no goods "
+                          f"move and no money goes back against it. Receive "
+                          f"the parcel into stock (or send it back) by hand if "
+                          f"it really is ours to keep.")}
 
     if status != READY_STATUS:
         return {"status": 409,
@@ -288,6 +398,11 @@ def POST(request):
                 "bad_quantities": [], "bad_disposition": [], "refund": ""}
 
     wanted = []
+    # What earlier entries of THIS request already claimed of each line.
+    # The cap is a running one: the same shipment line named twice used to
+    # pass the came-back check once per entry, and the full refund was then
+    # priced per entry -- one returned mug refunded twice.
+    claimed = {}
     if not isinstance(requested, list) or not requested:
         blockers["bad_quantities"].append(
             {"shipment_line_id": "",
@@ -320,16 +435,19 @@ def POST(request):
                      "reason": "a disposition must name a positive quantity"})
                 continue
             came_back = _quantity(lines[line_id].get("quantity")) or Decimal(0)
-            if quantity > came_back:
+            already = claimed.get(line_id, Decimal(0))
+            if already + quantity > came_back:
                 blockers["over_disposition"].append({
                     "shipment_line_id": line_id,
                     "description": _text(lines[line_id].get("description")),
                     "came_back": _number(came_back),
-                    "asked_for": _number(quantity),
+                    "asked_for": _number(already + quantity),
                 })
                 continue
+            claimed[line_id] = already + quantity
             wanted.append((lines[line_id], quantity, disposition,
                            _text(entry.get("note"))))
+        wanted = _merge_entries(wanted)
 
     refund_mode = _text(request.get("refund")) or "none"
     if refund_mode not in REFUND_MODES:
@@ -377,11 +495,20 @@ def POST(request):
                 "orders", _text(shipment.get("order_id")), base_dir=base)
         except Exception:
             order = {}
+        unpriceable = ""
         if refund_mode == "full":
-            refund_amount = _refundable_for_lines(base, wanted)
+            try:
+                refund_amount = _refundable_for_lines(base, wanted)
+            except Unreadable as exc:
+                refund_amount, unpriceable = 0, str(exc)
         else:
             refund_amount = _cents(request.get("refund_cents"))
-        if refund_amount <= 0:
+        if unpriceable:
+            blockers["refund"] = (
+                f"What the customer paid for these goods cannot be read right "
+                f"now ({unpriceable}), so no refund was priced and nothing has "
+                f"been dispositioned. Try again in a moment.")
+        elif refund_amount <= 0:
             blockers["refund"] = (
                 "A refund of nothing is not a refund: pass refund_cents for a "
                 "partial, or refund: none if no money is going back (which is "
@@ -441,6 +568,13 @@ def POST(request):
     existing = [_text(move.get("reference")) for move in moves]
     moved = 0
     composed = []
+    # A line split between restock and dispose gets one move per half, so
+    # its marker names the disposition; an unsplit line keeps the marker it
+    # always had, so a replay of a disposition written before this finds
+    # its own moves.
+    dispositions_of = {}
+    for line, _quantity_, disposition, _note in wanted:
+        dispositions_of.setdefault(line["id"], set()).add(disposition)
     for line, quantity, disposition, note in wanted:
         product_id = _text(line.get("product_id"))
         if not product_id or not stock_installed:
@@ -451,6 +585,8 @@ def POST(request):
                              "quantity": _number(quantity), "moved": False})
             continue
         marker = f"returns/{shipment_id}:line/{line['id']}"
+        if len(dispositions_of[line["id"]]) > 1:
+            marker = f"{marker}/{disposition}"
         if any(marker in reference for reference in existing):
             composed.append({"shipment_line_id": line["id"],
                              "disposition": disposition,

@@ -319,10 +319,6 @@ def a_return(tmp_path, monkeypatch, **kwargs):
     return data_dir, root, created
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: disposition_return prices a full refund as floor(qty x "
-    "unit_price) and ignores order_lines.discount_bps, so a 20%-discounted "
-    "line is refunded at full price, see config-inventory/hooks-actions.md"))
 def test_full_refund_of_a_discounted_line_is_what_was_paid(tmp_path, monkeypatch):
     """3 mugs at 1200 with a 20% line discount: the customer paid 2880 (960
     each). Returning one mug must refund 960, not 1200."""
@@ -343,10 +339,6 @@ def test_full_refund_of_a_discounted_line_is_what_was_paid(tmp_path, monkeypatch
         f"refunded {result['refund_cents']} for a unit that cost 960")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: disposition_return ignores order_lines.modifier_cents, so a line "
-    "sold at unit price + modifier is refunded at the bare unit price, see "
-    "config-inventory/hooks-actions.md"))
 def test_full_refund_of_a_line_with_a_modifier_includes_the_modifier(
         tmp_path, monkeypatch):
     """A latte at 1200 with oat milk +60 is sold at 1260. Refunding the
@@ -367,11 +359,6 @@ def test_full_refund_of_a_line_with_a_modifier_includes_the_modifier(
     assert result["refund_cents"] == "1260", result["refund_cents"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: disposition_return accepts the same shipment_line_id twice in "
-    "one request, each entry passes the came-back cap alone, and the full "
-    "refund is priced per entry, so one returned unit is refunded twice, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_duplicated_shipment_line_does_not_double_the_refund(
         tmp_path, monkeypatch):
     """One mug came back (shipment line quantity 1). The request names that
@@ -390,10 +377,6 @@ def test_a_duplicated_shipment_line_does_not_double_the_refund(
         f"stock moves written: {len(tr.moves(data_dir, 'return'))}")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: disposition_return never checks the RMA status, so a return "
-    "that was declined (suspected fraud) after the parcel was authorised is "
-    "still refunded and restocked, see config-inventory/hooks-actions.md"))
 def test_a_declined_rma_is_not_refunded(tmp_path, monkeypatch):
     """authorized -> declined is the documented path for 'the return turns
     out to be fraudulent before the parcel arrives'. The parcel then
@@ -406,6 +389,7 @@ def test_a_declined_rma_is_not_refunded(tmp_path, monkeypatch):
     tr.receive(data_dir, created["shipment_id"])
 
     outcome = execute(root, "action_disposition_return", {
+        "_identity": {"user_id": "shop"},        # the return's owner
         "shipment_id": created["shipment_id"], "refund": "full",
         "lines": [{"shipment_line_id": tr.shipment_lines(
             data_dir, created["shipment_id"])[0]["id"],
@@ -429,11 +413,6 @@ def total_received(data_dir, order_line_id="po-line-1"):
                if r["order_line_id"] == order_line_id)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: receive_goods checks each entry against an undecremented "
-    "snapshot of what is outstanding, so the same order_line_id listed twice "
-    "receives up to twice the ordered quantity, see "
-    "config-inventory/hooks-actions.md"))
 def test_duplicate_order_line_entries_cannot_receive_more_than_ordered(
         tmp_path, monkeypatch):
     """PO line orders 10. Two entries of 8 each pass the 10 cap alone."""
@@ -460,11 +439,6 @@ def test_a_single_over_receive_is_refused(tmp_path, monkeypatch):
     assert total_received(data_dir) == 0
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: receive_goods treats an empty or non-list `lines` as 'receive "
-    "everything outstanding'; an explicit empty selection (or a garbled "
-    "client payload) books the whole purchase order, see "
-    "config-inventory/hooks-actions.md"))
 @pytest.mark.parametrize("lines", [[], "garbage", {"order_line_id": "po-line-1"}])
 def test_an_explicit_but_empty_or_malformed_lines_value_does_not_receive_all(
         tmp_path, monkeypatch, lines):
@@ -485,11 +459,6 @@ def test_omitting_lines_receives_the_whole_order_as_documented(
     assert result["ok"] and total_received(data_dir) == 10
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: authorize_return checks every entry against the same "
-    "un-decremented returnable snapshot, so one order line listed twice "
-    "authorises up to twice what was shipped, see "
-    "config-inventory/hooks-actions.md"))
 def test_duplicate_order_line_entries_cannot_authorise_more_than_shipped(
         tmp_path, monkeypatch):
     """3 mugs shipped. Two entries of 3 each pass the cap of 3 alone."""

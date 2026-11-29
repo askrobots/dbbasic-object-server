@@ -154,6 +154,9 @@ def order_status(data_dir, order_id="ord-1"):
 
 
 def create_shipment(objects_root, **payload):
+    """As the shop that owns the order: the action refuses anybody the
+    permission engine would not let update it."""
+    payload.setdefault("_identity", {"user_id": "shop"})
     return run(objects_root, "action_create_shipment", "POST", payload)
 
 

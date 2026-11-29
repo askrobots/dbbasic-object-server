@@ -476,8 +476,11 @@ def test_a_backordered_line_does_not_go_in_the_box(tmp_path, monkeypatch):
         "orders", placed["order_id"], {"status": "confirmed"},
         base_dir=data_dir, actor="test")
 
+    # An admin packer: the action refuses anybody the permission engine
+    # would not let update the order.
     shipment = run("action_create_shipment",
-                   {"order_id": placed["order_id"], "today": TODAY},
+                   {"order_id": placed["order_id"], "today": TODAY,
+                    "_identity": {"user_id": "warehouse", "roles": ["admin"]}},
                    objects_root)
     packed = [row for row in rows(data_dir, "shipment_lines")
               if row["shipment_id"] == shipment.get("shipment_id")]

@@ -23,7 +23,7 @@
       "principal": "registered",
       "actions": ["execute"],
       "object_id": "action_create_shipment",
-      "reason": "packing is warehouse work, not owner-only work: anybody signed in can raise a shipment, and everything they can put in it is bounded by what the order already committed to"
+      "reason": "anybody signed in may run it; what it then does is decided per order -- the action asks the permission engine whether the caller may update the order it would pack (a packer is somebody the policy lets update the shop's orders), and everything that can go in the box is bounded by what the order already committed to"
     },
     {
       "effect": "allow",
@@ -51,7 +51,7 @@
       "principal": "registered",
       "actions": ["execute"],
       "object_id": "action_buy_label",
-      "reason": "buying postage is bench work, not owner-only work, and it is bounded on every side: it writes nothing but a tracking number and a label file onto one existing shipment, it refuses a parcel whose journey is already over, and with no carrier configured it can only record what an operator typed. The money a real carrier adapter can spend is bounded by that adapter's own credentials, which a signed-in packer does not hold"
+      "reason": "anybody signed in may run it, and it is bounded on every side: it asks the permission engine whether the caller may update the shipment it would label, it writes nothing but a tracking number and a label file onto one existing shipment, it refuses a parcel whose journey is already over, and with no carrier configured it can only record what an operator typed. The money a real carrier adapter can spend is bounded by that adapter's own credentials, which a signed-in packer does not hold"
     },
     {
       "effect": "allow",

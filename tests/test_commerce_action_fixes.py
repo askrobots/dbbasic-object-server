@@ -1,0 +1,174 @@
+"""Pins for the commerce-action fixes of 2026-11-28 that the findings files
+do not already cover: the fail-closed reads added alongside them, and the
+legitimate shapes the new caps must still allow.
+
+The reproductions themselves live in tests/test_findings_actions.py (and
+tests/test_findings_money_gates.py); the races are raced for real, with
+threads, in tests/test_commerce_action_races.py.
+"""
+
+import pytest
+
+import object_records
+import test_receiving as trc
+import test_returns as tr
+
+
+def _break_reads(monkeypatch, *collections):
+    real = object_records.read_collection_records
+
+    def broken(collection, *a, **k):
+        if collection in collections:
+            raise OSError(f"simulated unreadable {collection}")
+        return real(collection, *a, **k)
+
+    monkeypatch.setattr(object_records, "read_collection_records", broken)
+    return real
+
+
+# --- receive_goods --------------------------------------------------------------
+
+@pytest.mark.parametrize("unreadable", ["receipts", "receipt_lines"])
+def test_receive_goods_refuses_when_what_was_received_cannot_be_read(
+        tmp_path, monkeypatch, unreadable):
+    """Read as empty, an unreadable history says nothing has arrived, and the
+    whole PO is received (and shelved) a second time."""
+    data_dir, root = trc.stocked_shop(tmp_path, monkeypatch, quantity="10")
+    first = trc.receive(root, order_id="po-1")
+    assert first["ok"] and first["lines"] == 1
+
+    real = _break_reads(monkeypatch, unreadable)
+    second = trc.receive(root, order_id="po-1")
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+
+    assert second["status"] == 503, second
+    assert len(trc.receipt_lines(data_dir)) == 1
+
+
+def test_two_entries_for_one_po_line_may_still_add_up_to_what_was_ordered(
+        tmp_path, monkeypatch):
+    """The running cap refuses the excess, not the shape: 4 + 6 of 10 is a
+    perfectly good (if oddly typed) delivery."""
+    data_dir, root = trc.stocked_shop(tmp_path, monkeypatch, quantity="10")
+    result = trc.receive(root, order_id="po-1", lines=[
+        {"order_line_id": "po-line-1", "quantity_received": "4"},
+        {"order_line_id": "po-line-1", "quantity_received": "6"}])
+    assert result["ok"], result
+    assert sum(float(r["quantity_received"])
+               for r in trc.receipt_lines(data_dir)) == 10
+
+
+def test_the_over_receive_report_counts_what_earlier_entries_claimed(
+        tmp_path, monkeypatch):
+    data_dir, root = trc.stocked_shop(tmp_path, monkeypatch, quantity="10")
+    result = trc.receive(root, order_id="po-1", lines=[
+        {"order_line_id": "po-line-1", "quantity_received": "8"},
+        {"order_line_id": "po-line-1", "quantity_received": "8"}])
+    assert result["status"] == 409
+    assert result["over_receive"] == [{
+        "order_line_id": "po-line-1", "description": result["over_receive"][0]["description"],
+        "ordered": "10", "already_received": "8", "asked_for": "8",
+        "would_make": "16"}]
+    assert trc.receipt_lines(data_dir) == []
+
+
+# --- authorize_return -----------------------------------------------------------
+
+def test_two_entries_for_one_order_line_may_still_add_up_to_what_shipped(
+        tmp_path, monkeypatch):
+    data_dir, root = tr.shop_with_a_return(tmp_path, monkeypatch)
+    result = tr.authorize(root, order_id="ord-1", reason="damaged", lines=[
+        {"order_line_id": "line-1", "quantity": "1"},
+        {"order_line_id": "line-1", "quantity": "2"}])
+    assert result["ok"], result
+    returned = [r for r in tr.shipment_lines(data_dir)
+                if r["shipment_id"] == result["shipment_id"]]
+    assert sum(float(r["quantity"]) for r in returned) == 3
+
+
+# --- disposition_return ---------------------------------------------------------
+
+def _received(tmp_path, monkeypatch, **kwargs):
+    data_dir, root = tr.shop_with_a_return(tmp_path, monkeypatch, **kwargs)
+    created = tr.authorized_return(root, lines=[
+        {"order_line_id": "line-1", "quantity": "3"}])
+    assert created["ok"], created
+    tr.receive(data_dir, created["shipment_id"])
+    line_id = tr.shipment_lines(data_dir, created["shipment_id"])[0]["id"]
+    return data_dir, root, created, line_id
+
+
+def test_disposition_refuses_when_the_rma_cannot_be_read(tmp_path, monkeypatch):
+    """No RMA is a path this action allows, so an unreadable RMA collection
+    must not be read as one: the RMA may say declined."""
+    data_dir, root, created, line_id = _received(tmp_path, monkeypatch)
+    real = _break_reads(monkeypatch, "return_authorizations")
+    result = tr.disposition(root, shipment_id=created["shipment_id"], refund="full",
+                            lines=[{"shipment_line_id": line_id,
+                                    "disposition": "restock", "quantity": "3"}])
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+    assert result["status"] == 503, result
+    assert tr.refunds(data_dir) == [] and tr.moves(data_dir, "return") == []
+
+
+def test_a_requested_rma_that_was_never_granted_is_not_dispositioned(
+        tmp_path, monkeypatch):
+    data_dir, root, created, line_id = _received(tmp_path, monkeypatch)
+    # authorized -> requested is not a legal move, so replace the row with
+    # the one the return form would have written.
+    rma = object_records.get_collection_record(
+        "return_authorizations", created["return_id"], base_dir=data_dir)
+    object_records.delete_collection_record(
+        "return_authorizations", created["return_id"], base_dir=data_dir)
+    object_records.create_collection_record(
+        "return_authorizations", {**{k: v for k, v in rma.items()
+                                     if k not in ("created_at", "updated_at")},
+                                  "status": "requested"}, base_dir=data_dir)
+    result = tr.disposition(root, shipment_id=created["shipment_id"], refund="full",
+                            lines=[{"shipment_line_id": line_id,
+                                    "disposition": "restock", "quantity": "3"}])
+    assert result["status"] == 409 and result["status_of_return"] == "requested"
+    assert tr.refunds(data_dir) == []
+
+
+def test_one_line_split_between_restock_and_dispose_moves_both_halves(
+        tmp_path, monkeypatch):
+    """Three mugs back: two fine, one broken. Each half is its own move, and
+    the full refund prices the line once, for all three."""
+    data_dir, root, created, line_id = _received(tmp_path, monkeypatch)
+    result = tr.disposition(root, shipment_id=created["shipment_id"], refund="full",
+                            lines=[{"shipment_line_id": line_id,
+                                    "disposition": "restock", "quantity": "2"},
+                                   {"shipment_line_id": line_id,
+                                    "disposition": "dispose", "quantity": "1"}])
+    assert result["ok"], result
+    assert result["moved"] == 2
+    assert result["refund_cents"] == "3600"
+    reasons = sorted(m["reason"] for m in tr.moves(data_dir) if "returns/" in m["reference"])
+    assert reasons == ["return", "waste"]
+
+
+def test_two_entries_naming_the_same_line_and_disposition_are_one_move(
+        tmp_path, monkeypatch):
+    data_dir, root, created, line_id = _received(tmp_path, monkeypatch)
+    entry = {"shipment_line_id": line_id, "disposition": "restock", "quantity": "1"}
+    result = tr.disposition(root, shipment_id=created["shipment_id"], refund="full",
+                            lines=[entry, dict(entry)])
+    assert result["ok"], result
+    restocked = [m for m in tr.moves(data_dir) if "returns/" in m["reference"]]
+    assert len(restocked) == 1 and float(restocked[0]["quantity"]) == 2
+    assert result["refund_cents"] == "2400"
+
+
+def test_a_partial_return_of_a_discounted_line_refunds_the_discounted_units(
+        tmp_path, monkeypatch):
+    """Two of three 20%-off mugs back: 2 x 960, priced by object_lines."""
+    data_dir, root = tr.shop_with_a_return(tmp_path, monkeypatch)
+    object_records.update_collection_record(
+        "order_lines", "line-1", {"discount_bps": "2000", "line_total_cents": "2880"},
+        base_dir=data_dir, actor="test")
+    created = tr.authorized_return(root, lines=[
+        {"order_line_id": "line-1", "quantity": "2"}])
+    tr.receive(data_dir, created["shipment_id"])
+    result = tr.dispositioned(root, data_dir, created, refund="full", quantity="2")
+    assert result["ok"] and result["refund_cents"] == "1920", result

@@ -219,6 +219,9 @@ def authorize(objects_root, **payload):
 
 
 def disposition(objects_root, **payload):
+    """As the shop that owns the return: the action refuses anybody the
+    permission engine would not let update the inbound shipment."""
+    payload.setdefault("_identity", {"user_id": "shop"})
     return run(objects_root, "action_disposition_return", "POST", payload)
 
 

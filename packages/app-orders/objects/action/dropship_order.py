@@ -70,6 +70,7 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_ids
 import object_records
 
@@ -184,13 +185,22 @@ def POST(request):
     if not order_id:
         return {"status": 400, "error": "order_id is required"}
 
+    # Only someone the orders API would let UPDATE this sale order may
+    # commit the shop to buying its goods from a vendor. Every write below
+    # is a trusted server-side write, so this object is the only gate; it
+    # used to let any signed-in user raise a confirmed purchase order (to a
+    # vendor of their choosing) against anybody's sale. Asked first, so the
+    # 409s below are only shown to somebody allowed to see the order;
+    # refused reads exactly like missing.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        order = object_records.get_collection_record("orders", order_id,
-                                                     base_dir=base)
+        order = access.get("orders", order_id, action="update")
     except Exception:
+        order = None
+    if order is None:
         return {"status": 404, "error": f"No such order: {order_id}"}
 
-    blockers = {"wrong_document": "", "order_status": "", "already_linked": "",
+    blockers ={"wrong_document": "", "order_status": "", "already_linked": "",
                 "stock_moved": [], "missing_vendor": "", "no_lines": ""}
 
     if _text(order.get("doc_type")) != "sale":
@@ -253,8 +263,7 @@ def POST(request):
                 **blockers}
 
     # --- the purchase order ------------------------------------------------
-    owner = (_text(order.get("owner_id"))
-             or _text((request.get("_identity") or {}).get("user_id")))
+    owner = _text(order.get("owner_id")) or access.user_id
     when = _text(request.get("today")) or date.today().isoformat()
     purchase_id = object_ids.new_uuid4()
     number = (_text(request.get("number"))

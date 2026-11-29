@@ -45,6 +45,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+import object_access
 import object_connectors
 import object_ids
 import object_packages
@@ -207,10 +208,15 @@ def POST(request):
     if not shipment_id:
         return {"status": 400, "error": "shipment_id is required"}
 
+    # Only someone the shipments API would let UPDATE this parcel may put a
+    # label on it. The stamp below is a trusted server-side write, so this
+    # object is the only gate: it used to let any signed-in user overwrite
+    # the tracking number on anybody's parcel, and -- with a paid carrier
+    # configured -- spend the shop's postage account on it. Refused reads
+    # exactly like missing.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        shipment = object_records.get_collection_record("shipments",
-                                                        shipment_id,
-                                                        base_dir=base)
+        shipment = access.get("shipments", shipment_id, action="update")
     except Exception:
         shipment = None
     if not shipment:
