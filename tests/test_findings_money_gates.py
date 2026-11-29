@@ -474,10 +474,6 @@ def net_received(site, invoice_id="inv1"):
     return received - refunded
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_payments gates create only and the owner may update: raising "
-    "amount_cents 9000 -> 50000 on a 10000 invoice is accepted, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_payment_cannot_be_raised_past_the_invoice_total_after_it_is_recorded(tmp_path, monkeypatch):
     """ann records 9000 against a 10000 invoice. A second payment of 2000 is
     refused by the overpayment gate (409, "remaining balance of 1000") --
@@ -497,9 +493,6 @@ def test_a_payment_cannot_be_raised_past_the_invoice_total_after_it_is_recorded(
         f"10000 invoice (balance_due_cents {invoice['balance_due_cents']})")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_refunds gates create only and the owner may update: a 4000 refund "
-    "can be raised to 25000 on a 10000 payment, see config-inventory/hooks-actions.md"))
 def test_a_refund_cannot_be_raised_past_its_payment_after_it_is_recorded(tmp_path, monkeypatch):
     """Payment 10000, refund 4000. A further refund of 7000 is refused (409,
     "exceeds the refundable 6000") -- the control. ann then PUTs
@@ -520,10 +513,6 @@ def test_a_refund_cannot_be_raised_past_its_payment_after_it_is_recorded(tmp_pat
         f"(invoice amount_paid_cents {site.get('invoices', 'inv1')['amount_paid_cents']})")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: a payment's amount is editable by its owner after refunds exist: 10000 "
-    "paid and refunded in full, then the payment lowered to 100, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_payment_cannot_be_lowered_below_what_was_already_refunded(tmp_path, monkeypatch):
     """The same invariant broken from the other side, so fixing hook_refunds
     alone would not close it. Payment 10000, refunded in full, then the
@@ -544,10 +533,6 @@ def test_a_payment_cannot_be_lowered_below_what_was_already_refunded(tmp_path, m
         f"(invoice balance_due_cents {site.get('invoices', 'inv1')['balance_due_cents']})")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_refunds' positive-amount gate is create only: a 100 refund can be "
-    "edited to -999999, which the invoice rollup reads as 999999 MORE paid, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_refund_cannot_be_edited_to_a_negative_amount(tmp_path, monkeypatch):
     """A refund of -5 is refused on create (400, "must be a positive number
     of cents") -- the control. ann refunds 100 of a 10000 payment, then PUTs
@@ -568,10 +553,6 @@ def test_a_refund_cannot_be_edited_to_a_negative_amount(tmp_path, monkeypatch):
         f"{site.get('invoices', 'inv1')['amount_paid_cents']} on 10000 received")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_refunds stamps invoice_id from the payment on create only: the owner "
-    "can re-point an existing refund at a different invoice, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_refund_cannot_be_repointed_at_another_invoice(tmp_path, monkeypatch):
     """The hook's own words: invoice_id "always comes from the payment,
     never the client ... the pointer can never disagree with the payment it
@@ -598,10 +579,6 @@ def test_a_refund_cannot_be_repointed_at_another_invoice(tmp_path, monkeypatch):
         f"{stored}; inv2 amount_paid_cents {site.get('invoices', 'inv2')['amount_paid_cents']}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete refunds: deleting a "
-    "full refund reopens its headroom, so 20000 is refunded against a 10000 payment "
-    "with 10000 on file, see config-inventory/hooks-actions.md"))
 def test_deleting_a_refund_does_not_reopen_its_headroom(tmp_path, monkeypatch):
     """Payment 10000, refunded in full. One more cent is refused (409) -- the
     control. ann DELETEs the refund, then refunds 10000 again.
@@ -624,10 +601,6 @@ def test_deleting_a_refund_does_not_reopen_its_headroom(tmp_path, monkeypatch):
         f"{[(r['id'], r['amount_cents']) for r in site.rows('refunds')]}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete payments: a "
-    "refunded payment can be deleted, orphaning its refund and leaving the invoice "
-    "paid -4000, see config-inventory/hooks-actions.md"))
 def test_a_refunded_payment_cannot_be_deleted_out_from_under_its_refund(tmp_path, monkeypatch):
     """Payment 10000 with a 4000 refund; ann DELETEs the payment.
 
@@ -1115,10 +1088,6 @@ def test_settled_receipt_and_shipment_lines_cannot_be_deleted_by_their_owner(tmp
 # 5. hook_payments gates on invoices.total_cents, a stamped cache
 # =============================================================================
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_payments caps against invoices.total_cents, a value stamped by a "
-    "best-effort reaction: with the total stale at 10000 over lines worth 4000, a 10000 "
-    "payment is accepted, see config-inventory/hooks-actions.md"))
 def test_an_overpayment_is_refused_when_the_stamped_total_is_stale(tmp_path, monkeypatch):
     """AGENTS.md: a gate must sum the evidence, not read the cache. The
     invoice's one line is 10000 and invoice_totals stamps total_cents 10000.
@@ -1143,10 +1112,6 @@ def test_an_overpayment_is_refused_when_the_stamped_total_is_stale(tmp_path, mon
         f"whose lines total 4000 (stamped total_cents 10000)")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the overpayment cap is a field the invoice owner can type: PUT "
-    "total_cents=999999 on a 4000 invoice, then a 999999 payment is accepted, see "
-    "config-inventory/hooks-actions.md"))
 def test_an_overpayment_is_refused_when_the_owner_types_the_total(tmp_path, monkeypatch):
     """invoices.total_cents is "never typed by hand" by convention only (it
     is left owner-writable so the handler can write it; invoice_totals.py
@@ -1190,10 +1155,6 @@ def test_a_blank_or_unstamped_total_refuses_every_payment(tmp_path, monkeypatch)
     assert site.rows("payments") == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_payments returns None (allow) when invoices.total_cents does not "
-    "parse: with the stored cell reading '40.00', a 999999 payment is accepted, see "
-    "config-inventory/hooks-actions.md"))
 def test_an_overpayment_is_refused_when_the_stamped_total_does_not_parse(tmp_path, monkeypatch):
     """Reachability, stated plainly: schema validation refuses a non-integer
     total_cents on BOTH the HTTP path (400) and object_records (pinned

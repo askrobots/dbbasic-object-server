@@ -1,59 +1,127 @@
-"""Pre-write hook for refunds: the invariant gate and the stamp.
+"""Pre-write hook for refunds: the invariant gate, the stamp, and a refund
+that stays what it was when it was recorded.
 
 Two doctrines in one hook (docs/logic-decisions.md):
 - #3 money moves: a refund is a compensating record; this gate keeps the
-  movement honest — amount <= payment.amount minus prior refunds, and no
+  movement honest -- amount <= payment.amount minus prior refunds, and no
   refunding a bounced payment. Sums refund records directly (authoritative,
   never derived values).
 - #1 stamp point-in-time facts: invoice_id is copied from the payment at
-  write time (a transform), never trusted from the client — so invoices can
+  write time (a transform), never trusted from the client -- so invoices can
   roll refunds up directly and the pointer can never disagree with the
   payment it compensates.
+
+Both used to hold on CREATE only, while the owner could PUT and DELETE. A
+4000 refund was raised to 25000 on a 10000 payment; a 100 refund was
+edited to -999999, which the invoice rollup read as 999999 more paid; a
+refund was re-pointed at an invoice that was never paid; a full refund
+was deleted and issued again, so 20000 went out against 10000 with one
+record on file. A compensating record that can itself be rewritten
+compensates for nothing, so:
+
+- Somebody who is not an admin may change only `reason`. The amount, the
+  payment, the invoice and the date are the record of money that left.
+  The correction for a refund that should not have been made is a new
+  payment; for one that was too small, another refund.
+- Nobody but an admin may delete a refund (deleting one reopens its
+  headroom).
+- An admin may do both, through the same gate as a create: positive
+  amount, within the payment minus the OTHER refunds, not against a
+  bounced payment, and invoice_id is whatever the payment says -- an
+  invoice_id that disagrees with the payment is refused, not corrected
+  silently.
+
+This position is the conservative one, taken because the owner had not
+decided otherwise. Loosening it is one edit to _OWNER_EDITABLE.
+
+action_disposition_return and action_resolve_dispute write refunds at the
+storage level and ask this hook first, by calling it with action "create"
+and writing the record it hands back.
+
+Still advisory against a concurrent writer: this hook runs before the
+write lock, so two refunds submitted at the same instant each see the
+other missing and can together exceed the payment.
+
+Every read fails CLOSED: a collection that cannot be read is a 503, never
+"nothing there".
 """
 
 import os
 
+import object_collections
 import object_records
+
+# What the person who recorded a refund may still change. An allow-list,
+# so a field added to the schema later is frozen until somebody decides
+# otherwise.
+_OWNER_EDITABLE = {"reason"}
+
+_MISSING = (object_records.RecordNotFoundError,
+            object_collections.CollectionNotFoundError,
+            object_records.InvalidRecordIdError)
 
 
 def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def BEFORE_WRITE(request):
-    if request.get("action") != "create":
-        return None
-    record = dict(request.get("record") or {})
+def _stored(value):
+    return "" if value is None else str(value)
 
+
+def _is_admin(request):
+    roles = (request.get("subject") or {}).get("roles") or []
+    return "admin" in roles
+
+
+def _unreadable(what):
+    return {"error": (f"{what} could not be read, so this refund cannot be checked "
+                      "against what has already been refunded. Nothing was changed."),
+            "status": 503}
+
+
+def _gate(record, base, *, exclude_id=""):
+    """The create gate, run over the row as it would be stored. Returns
+    (refusal, None) or (None, the payment's invoice_id)."""
     try:
         amount = int(record.get("amount_cents") or 0)
-    except ValueError:
-        return None
+    except (TypeError, ValueError):
+        return None, None  # schema validation reports the type error properly
     if amount <= 0:
-        return {"error": "Refund amount must be a positive number of cents.", "status": 400}
+        return {"error": "Refund amount must be a positive number of cents.", "status": 400}, None
 
     payment_id = record.get("payment_id")
     if not payment_id:
-        return None  # required + relation validation own this
-    base = _base_dir()
+        return None, None  # required + relation validation own this
     try:
         payment = object_records.get_collection_record("payments", payment_id, base_dir=base)
+    except _MISSING:
+        return None, None  # relation validation owns a missing payment
     except Exception:
-        return None
+        return _unreadable("The payment"), None
     if (payment.get("status") or "received") == "bounced":
-        return {"error": "Cannot refund a bounced payment.", "status": 409}
+        return {"error": "Cannot refund a bounced payment.", "status": 409}, None
 
+    try:
+        refunds = object_records.read_collection_records("refunds", base_dir=base)
+    except Exception:
+        return _unreadable("Refunds"), None
     prior = 0
-    for r in object_records.read_collection_records("refunds", base_dir=base):
-        if r.get("payment_id") == payment_id:
-            try:
-                prior += int(r.get("amount_cents") or 0)
-            except ValueError:
-                continue
+    for row in refunds:
+        if row.get("payment_id") != payment_id or (exclude_id and row.get("id") == exclude_id):
+            continue
+        try:
+            prior += int(row.get("amount_cents") or 0)
+        except (TypeError, ValueError):
+            # Skipping it would under-count what has gone back and widen
+            # the headroom: the open direction.
+            return {"error": (f"Refund {row.get('id')} on payment {payment_id} has an "
+                              "unreadable amount; correct it before refunding more."),
+                    "status": 409}, None
     try:
         paid = int(payment.get("amount_cents") or 0)
-    except ValueError:
-        paid = 0
+    except (TypeError, ValueError):
+        paid = 0  # nothing readable was paid: nothing is refundable
     refundable = paid - prior
     if amount > refundable:
         return {
@@ -63,8 +131,80 @@ def BEFORE_WRITE(request):
                 f"({paid} paid, {prior} already refunded)."
             ),
             "status": 409,
-        }
+        }, None
+    return None, _stored(payment.get("invoice_id"))
 
+
+def _check_create(request):
+    record = dict(request.get("record") or {})
+    refusal, invoice_id = _gate(record, _base_dir())
+    if refusal:
+        return refusal
+    if invoice_id is None:
+        return None
     # Stamp: invoice_id always comes from the payment, never the client.
-    record["invoice_id"] = payment.get("invoice_id", "")
+    record["invoice_id"] = invoice_id
     return {"record": record}
+
+
+def _check_update(request):
+    existing = request.get("existing") or {}
+    record = dict(request.get("record") or {})
+    changes = request.get("changes") or {}
+
+    # A change is a submitted field whose value would differ: a form posts
+    # everything it shows, and sending the amount back unchanged edits
+    # nothing.
+    changed = sorted(name for name in changes
+                     if name != "id" and _stored(record.get(name)) != _stored(existing.get(name)))
+    if not changed:
+        return None
+
+    if not _is_admin(request):
+        frozen = [name for name in changed if name not in _OWNER_EDITABLE]
+        if frozen:
+            return {"error": (
+                f"A recorded refund is not edited ({', '.join(frozen)}): money moves, "
+                "it does not mutate. If too little was refunded, record another refund; "
+                "if this one should not have been made, record the payment again."),
+                "status": 409}
+        return None
+
+    if not {"amount_cents", "payment_id", "invoice_id"} & set(changed):
+        return None
+
+    refusal, invoice_id = _gate(record, _base_dir(), exclude_id=_stored(existing.get("id")))
+    if refusal:
+        return refusal
+    if invoice_id is None:
+        return None
+    if _stored(record.get("invoice_id")) != invoice_id:
+        if "invoice_id" in changed:
+            return {"error": (f"A refund's invoice is its payment's invoice "
+                              f"({invoice_id or 'none'}); it cannot be set to "
+                              f"{_stored(record.get('invoice_id')) or 'blank'}. "
+                              "Re-point the refund at another payment instead."),
+                    "status": 409}
+        # The payment changed: carry its invoice, as a create would.
+        record["invoice_id"] = invoice_id
+        return {"record": record}
+    return None
+
+
+def _check_delete(request):
+    if not _is_admin(request):
+        return {"error": ("A recorded refund is not deleted: money moves, it does not "
+                          "mutate. If it should not have been made, record the payment "
+                          "again."), "status": 409}
+    return None
+
+
+def BEFORE_WRITE(request):
+    action = request.get("action")
+    if action == "create":
+        return _check_create(request)
+    if action == "update":
+        return _check_update(request)
+    if action == "delete":
+        return _check_delete(request)
+    return None

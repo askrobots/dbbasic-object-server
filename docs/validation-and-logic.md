@@ -20,6 +20,7 @@ What is enforced today:
 | Required present | `required: true` | ✅ |
 | Enum membership | `enum: [...]` | ✅ (value must be in the list) |
 | Length bounds | `validation.min_length` / `max_length` | ✅ |
+| Numeric range | `validation.min` / `max` | ✅ (every writer; `payments.amount_cents` and `refunds.amount_cents` declare `min: 1`) |
 | Pattern | `validation.pattern` (regex) | ✅ |
 | Referential integrity | `relation: {collection}` | ✅ (id must exist in the target) |
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
@@ -36,8 +37,11 @@ if the schema says so.
 
 ### Known gaps
 
-- **Numeric range** — we bound string length, not numeric value (a price can go
-  negative). A `min`/`max` value rule is the fix.
+- **Numeric range is declared field by field, and most money fields do not
+  declare it yet.** `validation.min`/`max` is enforced, but a price can still
+  go negative wherever no schema says otherwise. The collections where it
+  mattered first (payments, refunds) declare `min: 1`; the others still rely
+  on their hook, which only the public write surface reaches.
 - **Declarative cross-field rules** — no formula language yet for
   "end_date > start_date" (`visible_when` handles conditional *visibility*,
   not validation). The general mechanism exists, though: a **pre-write hook**
