@@ -30,6 +30,10 @@ Nothing outstanding is deliberately NOT an error. A double-clicked
 and must not produce a second empty receipt: it returns ok with a note
 saying the PO is fully received already. Idempotency by observable state,
 which is the only kind that survives a retry (docs/logic-decisions.md #7).
+That state is read only under a claim on the purchase order
+(orders.action_claim, object_claims): read without one, four overlapping
+clicks all saw the whole PO outstanding and booked it four times. A click
+that finds the order claimed is answered 409 in_progress.
 
 The receipt is raised `open` and then moved to `received` in the same
 pass, rather than created `received` outright: the ladder is what
@@ -72,6 +76,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 import object_access
+import object_claims
 import object_collections
 import object_ids
 import object_records
@@ -161,6 +166,34 @@ def POST(request):
     if order is None:
         return {"status": 404, "error": f"No such order: {order_id}"}
 
+    # THE CLAIM, before anything already received is read. "Nothing
+    # outstanding" was the only guard against a double click, and it is
+    # read before anything is written: four clicks on "Receive everything"
+    # for a PO of 10 all read 10 outstanding and booked 40, which
+    # system_receipt_posting then shelves. Only the request holding
+    # orders.action_claim reads and writes; any other is answered 409
+    # in_progress with nothing written.
+    try:
+        claim, order = object_claims.take("orders", order_id, base_dir=base,
+                                          actor=ACTOR)
+    except object_claims.Busy:
+        return object_claims.busy_answer("purchase order", order_id)
+    except object_records.RecordNotFoundError:
+        return {"status": 404, "error": f"No such order: {order_id}"}
+    except Exception as exc:
+        return {"status": 503,
+                "error": (f"This purchase order cannot be claimed right now "
+                          f"({str(exc)[:120]}), so nothing was received. Try "
+                          f"again in a moment.")}
+    try:
+        return _receive(base, request, access, order, order_id)
+    finally:
+        object_claims.release("orders", order_id, claim, base_dir=base,
+                              actor=ACTOR)
+
+
+def _receive(base, request, access, order, order_id):
+    """Everything after the claim: read what is outstanding, decide, write."""
     doc_type = _text(order.get("doc_type")) or "sale"
     if doc_type != "purchase":
         return {"status": 409,

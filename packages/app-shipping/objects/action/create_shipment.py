@@ -21,6 +21,10 @@ Nothing left to ship is deliberately NOT an error. A double-clicked
 and must not produce a second empty shipment: it returns ok with a note
 saying the order is fully shipped already. Idempotency by observable
 state, which is the only kind that survives a retry (docs/logic-decisions.md #7).
+That state is read only under a claim on the order (orders.action_claim,
+object_claims): read without one, four overlapping clicks all saw the
+order unshipped and raised four shipments. A click that finds the order
+claimed is answered 409 in_progress with nothing written.
 
 The over-shipping arithmetic here is a deliberate second copy of
 hook_shipment_lines' gate, named in both files: trusted server-side
@@ -35,6 +39,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 import object_access
+import object_claims
 import object_ids
 import object_records
 import object_stock
@@ -172,6 +177,34 @@ def POST(request):
     if order is None:
         return {"status": 404, "error": f"No such order: {order_id}"}
 
+    # THE CLAIM, before anything about the order's history is read. "Nothing
+    # left to ship" was the only guard against a double click, and it is
+    # read before anything is written: four clicks that all read the order
+    # as unshipped raised four boxes of the same three mugs (and, once any
+    # reached `shipped`, moved the stock four times). Only the request
+    # holding orders.action_claim reads and writes; any other is answered
+    # 409 in_progress with nothing written.
+    try:
+        claim, order = object_claims.take("orders", order_id, base_dir=base,
+                                          actor=ACTOR)
+    except object_claims.Busy:
+        return object_claims.busy_answer("order", order_id)
+    except object_records.RecordNotFoundError:
+        return {"status": 404, "error": f"No such order: {order_id}"}
+    except Exception as exc:
+        return {"status": 503,
+                "error": (f"This order cannot be claimed right now "
+                          f"({str(exc)[:120]}), so nothing was shipped. Try "
+                          f"again in a moment.")}
+    try:
+        return _compose(base, request, access, order, order_id)
+    finally:
+        object_claims.release("orders", order_id, claim, base_dir=base,
+                              actor=ACTOR)
+
+
+def _compose(base, request, access, order, order_id):
+    """Everything after the claim: read what is owed, decide, write."""
     order_status = _text(order.get("status"))
     if order_status in ("draft", "cancelled"):
         return {"status": 409,

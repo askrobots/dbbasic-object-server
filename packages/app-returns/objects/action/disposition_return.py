@@ -83,7 +83,13 @@ shipment answers ok with a note and does nothing -- no second set of
 moves, no second refund. Belt and braces behind that, each move carries
 `returns/{shipment_id}:line/{line_id}` and a replay finds its own marker.
 Two mechanisms because the failure they guard against is somebody's money
-being sent back twice.
+being sent back twice -- and neither held against a double click: both
+are read before anything is written, so four overlapping clicks all found
+the parcel `received` and no marker, and wrote four restocks and four
+refunds. So the parcel is CLAIMED first (shipments.action_claim, a
+compare-and-set through object_claims) and everything is read and decided
+under the claim; a click that finds it held is answered 409 in_progress
+with nothing written.
 """
 
 import os
@@ -91,6 +97,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 import object_access
+import object_claims
 import object_collections
 import object_execution
 import object_ids
@@ -345,6 +352,41 @@ def POST(request):
                           "its way to a customer has nothing to decide about "
                           "yet.")}
 
+    # THE CLAIM, before the status, the lines or the moves are read. The
+    # already-dispositioned answer below is observable state, and it was
+    # the only guard: four clicks that all read the parcel as `received`
+    # before any of them wrote all restocked it and all refunded it, and
+    # hook_refunds' ceiling passed every one because each read the payment
+    # before the others' refunds existed. Only the request holding the
+    # claim decides; it is cleared by the status write that ends the
+    # disposition, or released if the request ends any other way. A parcel
+    # already dispositioned is answered without claiming anything.
+    claim = ""
+    if _text(shipment.get("status")) != DONE_STATUS:
+        try:
+            claim, shipment = object_claims.take("shipments", shipment_id,
+                                                 base_dir=base, actor=ACTOR)
+        except object_claims.Busy as busy:
+            if _text(busy.row.get("status")) != DONE_STATUS:
+                return object_claims.busy_answer("return", shipment_id)
+            shipment = busy.row
+        except object_records.RecordNotFoundError:
+            return {"status": 404, "error": f"No such shipment: {shipment_id}"}
+        except Exception as exc:
+            return {"status": 503,
+                    "error": (f"This parcel cannot be claimed right now "
+                              f"({str(exc)[:120]}), so nothing was "
+                              f"dispositioned. Try again in a moment.")}
+    try:
+        return _disposition(base, request, shipment, shipment_id)
+    finally:
+        if claim:
+            object_claims.release("shipments", shipment_id, claim,
+                                  base_dir=base, actor=ACTOR)
+
+
+def _disposition(base, request, shipment, shipment_id):
+    """Everything after the claim: read, decide, write."""
     try:
         rma = _rma_for(base, shipment_id)
     except Unreadable as exc:
@@ -632,9 +674,10 @@ def POST(request):
         refund_ref = f"refunds/{refund_id}"
 
     # --- the paperwork, last: statuses follow facts, never lead them -------
+    # The claim is cleared by the same write that closes the parcel.
     object_records.update_collection_record(
-        "shipments", shipment_id, {"status": DONE_STATUS},
-        base_dir=base, actor=ACTOR)
+        "shipments", shipment_id, {"status": DONE_STATUS, "action_claim": ""},
+        base_dir=base, actor=ACTOR, preserve_read_only=True)
 
     return_id = ""
     if rma:

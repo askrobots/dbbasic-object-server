@@ -39,6 +39,12 @@ count even though the goods may not be back yet -- an RMA is a claim on
 those units, and issuing a second RMA for the same mug is how two refunds
 get paid for one sale. An `expired` inbound shipment releases its claim
 again, exactly as a `lost` outbound one releases its hold on the order.
+The cap is read under a claim on the order (orders.action_claim,
+object_claims): read without one, four overlapping authorizations all saw
+the same three returnable and promised twelve back. And it is read
+STRICTLY: an unreadable shipment history refuses with 503 rather than
+reading as "nothing shipped", which refused with a 409 that told the
+operator, wrongly, that the order shipped nothing.
 
 **A known interaction, named rather than discovered later:**
 hook_shipment_lines counts EVERY shipment line against the ordered
@@ -57,6 +63,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import object_access
+import object_claims
+import object_collections
 import object_ids
 import object_records
 
@@ -121,6 +129,22 @@ def _setting(base, key, default=""):
     return default
 
 
+class HistoryUnreadable(Exception):
+    """What shipped, or what is already promised back, cannot be read."""
+
+
+def _history(base, collection):
+    """Every row of `collection`; [] only when it is not installed (a fact),
+    HistoryUnreadable for anything else (an unknown). Read as empty, an
+    unreadable history said the order shipped nothing."""
+    try:
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+    except Exception as exc:
+        raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+
+
 def _returnable_by_line(base, order_id, order_lines):
     """How much of each order line the customer may still send back.
 
@@ -129,11 +153,7 @@ def _returnable_by_line(base, order_id, order_lines):
     folds over shipment_lines, because that is where the quantities are;
     nothing on the order itself is asked what it thinks.
     """
-    try:
-        shipments = object_records.read_collection_records("shipments",
-                                                           base_dir=base)
-    except Exception:
-        shipments = []
+    shipments = _history(base, "shipments")
     outbound = {row["id"] for row in shipments
                 if _text(row.get("order_id")) == order_id
                 and _text(row.get("direction")) != "inbound"
@@ -143,11 +163,7 @@ def _returnable_by_line(base, order_id, order_lines):
                and _text(row.get("direction")) == "inbound"
                and _text(row.get("status")) not in RELEASED_INBOUND_STATUSES}
 
-    try:
-        lines = object_records.read_collection_records("shipment_lines",
-                                                       base_dir=base)
-    except Exception:
-        lines = []
+    lines = _history(base, "shipment_lines")
 
     shipped = {}
     authorized = {}
@@ -202,6 +218,33 @@ def POST(request):
         # The same answer as a missing order, so a guessed id learns nothing.
         return {"status": 404, "error": f"No such order: {order_id}"}
 
+    # THE CLAIM, before what has shipped and what is already promised back
+    # are read. The over-return cap below is read before anything is
+    # written, so four overlapping authorizations of three mugs each, on an
+    # order that shipped three, all passed it and promised twelve back.
+    # Only the request holding orders.action_claim reads and writes; any
+    # other is answered 409 in_progress with nothing written.
+    try:
+        claim, order = object_claims.take("orders", order_id, base_dir=base,
+                                          actor=ACTOR)
+    except object_claims.Busy:
+        return object_claims.busy_answer("order", order_id)
+    except object_records.RecordNotFoundError:
+        return {"status": 404, "error": f"No such order: {order_id}"}
+    except Exception as exc:
+        return {"status": 503,
+                "error": (f"This order cannot be claimed right now "
+                          f"({str(exc)[:120]}), so no return was authorized. "
+                          f"Try again in a moment.")}
+    try:
+        return _authorize(base, request, order, order_id)
+    finally:
+        object_claims.release("orders", order_id, claim, base_dir=base,
+                              actor=ACTOR)
+
+
+def _authorize(base, request, order, order_id):
+    """Everything after the claim: read, decide, write."""
     order_status = _text(order.get("status"))
     if order_status not in RETURNABLE_ORDER_STATUSES:
         return {"status": 409,
@@ -213,15 +256,18 @@ def POST(request):
 
     reason = _text(request.get("reason"))
     try:
-        all_lines = object_records.read_collection_records("order_lines",
-                                                           base_dir=base)
-    except Exception:
-        all_lines = []
-    order_lines = [line for line in all_lines
-                   if _text(line.get("order_id")) == order_id]
+        all_lines = _history(base, "order_lines")
+        order_lines = [line for line in all_lines
+                       if _text(line.get("order_id")) == order_id]
+        returnable, shipped, _claimed = _returnable_by_line(base, order_id,
+                                                            order_lines)
+    except HistoryUnreadable as exc:
+        return {"status": 503,
+                "error": (f"What this order shipped, or what is already "
+                          f"promised back, cannot be read right now ({exc}), "
+                          f"so how much may come back is unknown and no return "
+                          f"was authorized. Try again in a moment.")}
     by_id = {line["id"]: line for line in order_lines}
-    returnable, shipped, _claimed = _returnable_by_line(base, order_id,
-                                                        order_lines)
 
     blockers = {"unknown_lines": [], "over_return": [], "bad_quantities": [],
                 "missing_reason": ""}

@@ -337,6 +337,36 @@ def test_returning_more_than_was_shipped_is_refused_with_the_numbers(
                 if row["direction"] == "inbound"]) == 1
 
 
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("collection", ["shipments", "shipment_lines", "order_lines"])
+def test_an_unreadable_history_refuses_the_return_with_503(
+        tmp_path, monkeypatch, collection):
+    """An unreadable history is an unknown, not "nothing shipped". Read as
+    empty it refused with a 409 telling the person on the phone that this
+    order shipped nothing (or has no such line), which is false, and the
+    next thing they do is raise the return by hand. Found failing open in
+    the 2026-11-28 review; it failed closed, but with the wrong words."""
+    data_dir, objects_root = shop_with_a_return(tmp_path, monkeypatch)
+    real = object_records.read_collection_records
+
+    def failing(name, *a, **k):
+        if name == collection:
+            raise OSError(f"{name} unreadable")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(object_records, "read_collection_records", failing)
+    result = authorized_return(objects_root)
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+
+    assert result["status"] == 503, result
+    assert f"{collection} unreadable" in result["error"]
+    assert rmas(data_dir) == []
+    assert [s for s in shipments(data_dir) if s["direction"] == "inbound"] == []
+    assert authorized_return(objects_root)["ok"]      # readable again: normal
+
+
 def test_returning_against_an_order_that_never_shipped_is_refused(
         tmp_path, monkeypatch):
     """Goods still on our own shelf come off an order by cancelling or

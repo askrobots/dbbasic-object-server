@@ -57,6 +57,10 @@ somebody guessing whether they picked the wrong order or the wrong day.
 already set and refuses with the number of the PO that exists, rather
 than quietly raising a duplicate commitment to buy -- the same class of
 mistake as a double refund, with a supplier on the other end of it.
+linked_order_id is read under a claim on the sale order
+(orders.action_claim, object_claims), because read without one four
+overlapping clicks all found it blank and raised four POs; the link is
+written, and the claim cleared, in one write at the end.
 
 **The vendor's price is asked for, never invented.** Explicit per-line
 prices win, then a flat vendor_price_cents per unit, then the product's
@@ -71,6 +75,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 import object_access
+import object_claims
 import object_ids
 import object_records
 
@@ -200,6 +205,33 @@ def POST(request):
     if order is None:
         return {"status": 404, "error": f"No such order: {order_id}"}
 
+    # THE CLAIM, before linked_order_id and the stock moves are read. The
+    # "already linked" refusal below was read before anything is written,
+    # so four overlapping clicks all found the order unlinked and raised
+    # four confirmed purchase orders to the vendor. Only the request holding
+    # orders.action_claim reads and writes; any other is answered 409
+    # in_progress with nothing written.
+    try:
+        claim, order = object_claims.take("orders", order_id, base_dir=base,
+                                          actor=ACTOR)
+    except object_claims.Busy:
+        return object_claims.busy_answer("order", order_id)
+    except object_records.RecordNotFoundError:
+        return {"status": 404, "error": f"No such order: {order_id}"}
+    except Exception as exc:
+        return {"status": 503,
+                "error": (f"This order cannot be claimed right now "
+                          f"({str(exc)[:120]}), so nothing was drop-shipped. "
+                          f"Try again in a moment.")}
+    try:
+        return _dropship(base, request, access, order, order_id)
+    finally:
+        object_claims.release("orders", order_id, claim, base_dir=base,
+                              actor=ACTOR)
+
+
+def _dropship(base, request, access, order, order_id):
+    """Everything after the claim: read, decide, write."""
     blockers ={"wrong_document": "", "order_status": "", "already_linked": "",
                 "stock_moved": [], "missing_vendor": "", "no_lines": ""}
 
@@ -363,8 +395,8 @@ def POST(request):
     object_records.update_collection_record(
         "orders", order_id,
         {"fulfillment_source": DROPSHIP, "linked_order_id": purchase_id,
-         "vendor_id": vendor_id},
-        base_dir=base, actor=ACTOR)
+         "vendor_id": vendor_id, "action_claim": ""},
+        base_dir=base, actor=ACTOR, preserve_read_only=True)
 
     result = {"ok": True, "order_id": order_id,
               "purchase_order_id": purchase_id, "number": number,

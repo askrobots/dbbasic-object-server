@@ -139,7 +139,10 @@ def test_schema_json_files_are_valid_and_versioned():
     # order and has no SKU, and "oat milk +60c" is that instruction with a
     # price delta, which is why the delta lives on the line rather than in
     # the price book. See tests/test_pickup_service.py.
-    expected_versions = {"orders": 9, "order_lines": 3}
+    # orders v10: action_claim, the compare-and-set claim the shipment,
+    # receipt, drop-ship and return actions hold while they write; see
+    # tests/test_fulfilment_action_races.py.
+    expected_versions = {"orders": 10, "order_lines": 3}
     for name in ("orders", "order_lines"):
         payload = json.loads((APP_ORDERS_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
