@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,17 @@ from object_versions import DEFAULT_DATA_DIR
 PERMISSIONS_DIR = "permissions"
 POLICY_FILE = "policy.json"
 DEFAULT_POLICY = object_permissions.PermissionPolicy(access_mode="role_based")
+
+# Parsed policies: {base_dir as the caller spelled it: (policy file path,
+# stat signature, policy)}. See load_policy for what makes an entry usable.
+_POLICY_CACHE: dict[str, tuple[str, tuple[int, int, int, int, int], object_permissions.PermissionPolicy]] = {}
+_POLICY_CACHE_LOCK = threading.Lock()
+_POLICY_CACHE_MAX_DIRS = 64
+# A policy file changed more recently than this when it was read is not
+# cached: a second write inside the filesystem's timestamp granularity would
+# leave the same stat behind. The margin object_identity's session cache
+# uses, comfortably above coarse (4-10 ms) granularities.
+_POLICY_CACHE_RACY_NS = 50_000_000
 
 
 def policy_path(base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:
@@ -30,17 +44,95 @@ def policy_path(base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:
 
 
 def load_policy(base_dir: Path | str = DEFAULT_DATA_DIR) -> object_permissions.PermissionPolicy:
-    """Load the persisted policy, or return the conservative default."""
-    path = policy_path(base_dir)
-    if not path.exists():
-        return DEFAULT_POLICY
+    """Load the persisted policy, or return the conservative default.
 
+    Parsing the file and rebuilding its rules cost about 1 ms with 246
+    rules, one to three times per request. The parsed policy is now kept
+    and returned for as long as the file still has the stat it was read
+    under; a hit is one lstat.
+
+    Every permission decision is made from what this returns, so the rule
+    is: WHEN IN DOUBT, READ THE FILE. Nothing in this process is told when
+    the policy changes (another worker's API call, the package installer,
+    the daemon and an operator's editor all write it), so each call stats
+    the file and compares (mtime_ns, ctime_ns, size, inode, device):
+
+    - save_policy and the installer replace the file, which is a new inode
+      even inside one timestamp tick and at the same size;
+    - an edit in place moves mtime, and ctime, which cannot be set back the
+      way mtime can (`touch -r`, a restore that preserves times);
+    - the stat is taken BEFORE the read, so a write landing mid-read leaves
+      a signature older than the content and the next call reads again.
+
+    Nothing is kept, and the file is read on every call, when a stat cannot
+    vouch for it: the file changed within _POLICY_CACHE_RACY_NS of being
+    read (a second in-place write in the same tick would be invisible), it
+    is a symlink (its target can change without it), it is missing (the
+    default applies until a file appears), or it does not parse (the error
+    is raised every time, never remembered and never papered over with an
+    older policy).
+
+    The policy returned is shared between callers. It is a frozen dataclass
+    of frozen rules; the mappings inside (roles, user_roles, a rule's
+    row_filter) are plain dicts and must be treated as read-only, as every
+    caller already does.
+    """
     try:
-        payload = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError("Permission policy file contains invalid JSON") from exc
+        key = os.fspath(base_dir)
+    except TypeError:
+        key = None
+    entry = _POLICY_CACHE.get(key) if key is not None else None
+    if entry is not None and _policy_file_signature(entry[0]) == entry[1]:
+        return entry[2]
 
-    return object_permissions.policy_from_dict(payload)
+    path = policy_path(base_dir)
+    signature = _policy_file_signature(str(path))
+    read_at = time.time_ns()
+    try:
+        if not path.exists():
+            policy = None
+        else:
+            try:
+                payload = json.loads(path.read_text())
+            except json.JSONDecodeError as exc:
+                raise ValueError("Permission policy file contains invalid JSON") from exc
+            policy = object_permissions.policy_from_dict(payload)
+    except BaseException:
+        _drop_cached_policy(key)
+        raise
+
+    settled = (
+        policy is not None
+        and key is not None
+        and signature is not None
+        and read_at - max(signature[0], signature[1]) >= _POLICY_CACHE_RACY_NS
+    )
+    if not settled:
+        _drop_cached_policy(key)
+        return DEFAULT_POLICY if policy is None else policy
+    with _POLICY_CACHE_LOCK:
+        if key not in _POLICY_CACHE and len(_POLICY_CACHE) >= _POLICY_CACHE_MAX_DIRS:
+            _POLICY_CACHE.clear()
+        _POLICY_CACHE[key] = (str(path), signature, policy)
+    return policy
+
+
+def _policy_file_signature(path: str) -> tuple[int, int, int, int, int] | None:
+    """(mtime_ns, ctime_ns, size, inode, device) of a regular file, without
+    following a symlink; None for a symlink, a directory or nothing."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if (info.st_mode & 0o170000) != 0o100000:
+        return None
+    return (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, info.st_dev)
+
+
+def _drop_cached_policy(key: str | None) -> None:
+    if key is not None:
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CACHE.pop(key, None)
 
 
 def save_policy(
