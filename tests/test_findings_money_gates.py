@@ -1300,10 +1300,6 @@ def import_csv(content):
     return result.result
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: object_banking.find_import_by_file_hash swallows a read error and answers "
-    "'never imported': re-importing the same file writes a second accepted import row "
-    "instead of answering already_imported, see config-inventory/hooks-actions.md"))
 def test_the_file_hash_gate_refuses_when_its_read_fails(tmp_path, monkeypatch):
     """Importing the same file twice answers already_imported -- the
     control. With the helper's read of bank_statement_imports failing, the
@@ -1331,11 +1327,6 @@ def test_the_file_hash_gate_refuses_when_its_read_fails(tmp_path, monkeypatch):
         f"{sorted({row['file_hash'][:12] for row in imports})}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: object_banking.existing_line_keys swallows a read error, so "
-    "action_import_bank_csv re-imports lines already on file: an overlapping statement "
-    "lands 5 lines (net 280765) where the bank reported 3 (net 133265), see "
-    "config-inventory/hooks-actions.md"))
 def test_an_overlapping_statement_import_refuses_when_the_line_read_fails(tmp_path, monkeypatch):
     """The ordinary reason line-level dedupe exists: July's statement, then
     a later export that repeats July's two lines and adds one. With the
@@ -1353,8 +1344,16 @@ def test_an_overlapping_statement_import_refuses_when_the_line_read_fails(tmp_pa
         again = import_csv(JULY_AND_ONE_MORE)
     must("existing_line_keys" in fired, f"the simulated failure fired in {fired}")
 
+    # Fixed 2026-11-28: the importer reads the line keys strictly before it
+    # writes anything and refuses (409). The assertion used to accept only
+    # the fully-landed outcome (3 lines), which no import can reach with the
+    # ledger unreadable; a refusal that leaves July's two lines alone is the
+    # other correct answer. What must never happen is a line on file twice.
     lines = object_records.read_collection_records("bank_lines", base_dir=data)
     net = sum(int(line["amount_cents"]) for line in lines)
+    if again.get("status") == 409:
+        assert (len(lines), net) == (2, 150000 - 2500), (again, len(lines), net)
+        return
     assert (len(lines), net) == (3, 150000 - 2500 - 14235), (
         f"the import answered {({k: again.get(k) for k in ('status', 'import_status', 'imported', 'duplicates', 'error')})}: "
         f"{len(lines)} lines on file, net {net}")

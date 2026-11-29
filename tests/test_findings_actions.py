@@ -760,11 +760,6 @@ def fail_nth_write(monkeypatch, collection, nth):
                                        "create_collection_record", real)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: import_bank_csv writes the import row (with file_hash) before "
-    "the lines; a crash after line 1 leaves 1 of 3 lines, and re-importing "
-    "the same file is then answered 'already imported' so lines 2 and 3 can "
-    "never be loaded, see config-inventory/hooks-actions.md"))
 def test_a_crashed_csv_import_can_be_retried_to_completion(tmp_path, monkeypatch):
     data_dir = tbi.setup_env(tmp_path, monkeypatch)
     restore = fail_nth_write(monkeypatch, "bank_lines", 2)
@@ -786,10 +781,6 @@ def test_a_crashed_csv_import_can_be_retried_to_completion(tmp_path, monkeypatch
         f"{len(rows(data_dir, 'bank_statement_imports'))}")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: import_ofx writes the import row (with file_hash) before the "
-    "lines, so a crash mid-import makes the same file permanently "
-    "'already imported' with lines missing, see config-inventory/hooks-actions.md"))
 def test_a_crashed_ofx_import_can_be_retried_to_completion(tmp_path, monkeypatch):
     data_dir = tbo.setup_env(tmp_path, monkeypatch)
     restore = fail_nth_write(monkeypatch, "bank_lines", 2)

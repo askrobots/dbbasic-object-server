@@ -8,6 +8,11 @@ The evidence-handling posture (plan/bank-import-reconciliation-spec.md):
 1. **File-level idempotency** -- the same file re-imported is a no-op,
    reported as already_imported with the original import's id. Operators
    re-upload by accident constantly; that must be boring, not destructive.
+   An import that stopped part-way (a crash after the import row, before
+   its last line) is RESUMED by re-importing the file: the missing lines
+   land under the original import, nothing is doubled
+   (object_banking.land_import; until 2026-11-28 the half-loaded file was
+   "already imported" forever).
 2. **Deterministic parsing** -- the profile's column_map decides how to
    read the file. AI helps AUTHOR a profile once; it never re-reads
    statements, because a fraud control cannot be nondeterministic.
@@ -30,7 +35,6 @@ import json
 import os
 
 import object_banking
-import object_ids
 import object_records
 
 ACTOR = "action_import_bank_csv"
@@ -81,11 +85,15 @@ def POST(request):
                 "error": "No column_map: pass profile_id (preferred) or an inline column_map."}
 
     digest = object_banking.file_hash(content)
-    prior = object_banking.find_import_by_file_hash(bank_account_id, digest, base_dir=base)
-    if prior is not None:
-        return {"status": 200, "already_imported": True, "import_id": prior.get("id"),
-                "imported": 0, "duplicates": 0,
-                "note": "This exact file was already imported; nothing changed."}
+    try:
+        prior = object_banking.find_import_by_file_hash(
+            bank_account_id, digest, base_dir=base, strict=True)
+    except Exception as exc:
+        return {"status": 409,
+                "error": ("Could not read this account's existing statements "
+                          f"and lines ({str(exc)[:160]}), so nothing was "
+                          "imported: an unreadable history would let the "
+                          "same lines go on file twice.")}
 
     try:
         parsed = object_banking.parse_statement_csv(content, column_map)
@@ -95,17 +103,55 @@ def POST(request):
         return {"status": 422, "error": "The statement had no data rows."}
     lines = object_banking.assign_line_hashes(parsed)
 
+    try:
+        known = object_banking.existing_line_keys(
+            bank_account_id, base_dir=base, strict=True)
+    except Exception as exc:
+        return {"status": 409,
+                "error": ("Could not read this account's existing statements "
+                          f"and lines ({str(exc)[:160]}), so nothing was "
+                          "imported: an unreadable history would let the "
+                          "same lines go on file twice.")}
+
+    if prior is not None:
+        # Already imported -- but a crash may have stopped it part-way, so
+        # land whatever of this file is not on file yet, under the import
+        # it belongs to. A complete import lands nothing: a no-op.
+        landed = object_banking.land_lines(
+            prior.get("id"), bank_account_id, lines, account=account,
+            user_id=user_id, base_dir=base, actor=ACTOR, known=known)
+        if landed["imported"]:
+            return {"status": 200, "already_imported": True, "resumed": True,
+                    "import_id": prior.get("id"), "imported": landed["imported"],
+                    "duplicates": landed["duplicates"],
+                    "note": (f"This file's import had stopped part-way; the "
+                             f"{landed['imported']} missing line(s) were added "
+                             "to it. Its checks are the ones recorded when it "
+                             "was first imported.")}
+        return {"status": 200, "already_imported": True, "import_id": prior.get("id"),
+                "imported": 0, "duplicates": 0,
+                "note": "This exact file was already imported; nothing changed."}
+
     dates = sorted(l["posted_on"] for l in lines if l.get("posted_on"))
     period_start = str(request.get("period_start") or "").strip() or (dates[0] if dates else "")
     period_end = str(request.get("period_end") or "").strip() or (dates[-1] if dates else "")
 
-    gates = object_banking.run_gates(
-        lines, bank_account_id=bank_account_id,
-        opening_balance_cents=request.get("opening_balance_cents"),
-        closing_balance_cents=request.get("closing_balance_cents"),
-        period_start=period_start, base_dir=base)
+    try:
+        gates = object_banking.run_gates(
+            lines, bank_account_id=bank_account_id,
+            opening_balance_cents=request.get("opening_balance_cents"),
+            closing_balance_cents=request.get("closing_balance_cents"),
+            period_start=period_start, base_dir=base, strict=True)
+    except Exception as exc:
+        return {"status": 409,
+                "error": ("Could not read this account's existing statements "
+                          f"and lines ({str(exc)[:160]}), so nothing was "
+                          "imported: an unreadable history would let the "
+                          "same lines go on file twice.")}
 
-    import_id = object_ids.new_uuid4()
+    # Deterministic, so two overlapping first imports of one file converge
+    # on one import row (object_banking.land_import).
+    import_id = object_banking.import_id_for(bank_account_id, digest)
     import_row = {
         "id": import_id,
         "bank_account_id": bank_account_id,
@@ -126,36 +172,17 @@ def POST(request):
     }
     if account.get("entity_id"):
         import_row["entity_id"] = account["entity_id"]
-    object_records.create_collection_record(
-        "bank_statement_imports", import_row, base_dir=base, actor=ACTOR)
-
-    known_ids, known_hashes = object_banking.existing_line_keys(bank_account_id, base_dir=base)
-    imported = duplicates = 0
-    for line in lines:
-        if (line.get("external_id") and line["external_id"] in known_ids) or \
-                line["line_hash"] in known_hashes:
-            duplicates += 1
-            continue
-        row = {
-            "id": object_ids.new_uuid4(),
-            "import_id": import_id,
-            "bank_account_id": bank_account_id,
-            "posted_on": line["posted_on"],
-            "amount_cents": str(line["amount_cents"]),
-            "description": line["description"],
-            "external_id": line["external_id"],
-            "line_hash": line["line_hash"],
-            "raw": line["raw"],
-            "match_status": "unmatched",
-            "owner_id": user_id,
-        }
-        if account.get("entity_id"):
-            row["entity_id"] = account["entity_id"]
-        object_records.create_collection_record("bank_lines", row, base_dir=base, actor=ACTOR)
-        if line.get("external_id"):
-            known_ids.add(line["external_id"])
-        known_hashes.add(line["line_hash"])
-        imported += 1
+    # The row, then the lines (bank_lines.import_id is a relation to it). A
+    # failure after the row raises; re-importing the file resumes it (above).
+    landed = object_banking.land_import(
+        import_row, lines, account=account, user_id=user_id, base_dir=base,
+        actor=ACTOR, known=known)
+    if landed is None:
+        return {"status": 200, "already_imported": True, "import_id": import_id,
+                "imported": 0, "duplicates": 0,
+                "note": ("This exact file is being imported by another request "
+                         "right now; nothing more changed here.")}
+    imported, duplicates = landed["imported"], landed["duplicates"]
 
     return {
         "status": 200,

@@ -234,10 +234,12 @@ def assign_line_hashes(lines: Iterable[dict]) -> list[dict]:
 # exist, and that is a true answer rather than an unknown one.
 #
 # The default stays lenient for now, and that is a debt, not a judgement
-# that lenient is right: the importer actions call these AFTER writing
-# their import row, where an exception would leave a half-written import.
-# Each caller has to be moved to strict together with what it does about
-# the refusal.
+# that lenient is right. Each caller has to be moved to strict together
+# with what it does about the refusal. Moved (2026-11-28): both statement
+# importers -- every read before their import row refuses with a 409, and
+# the reads after it are recoverable because re-importing the file resumes
+# a half-written import (land_import, below). Still lenient:
+# hook_bank_lines' is_duplicate_line.
 #
 # Each function makes its own object_records.read_collection_records call
 # rather than sharing a wrapper: tests/test_findings_money_gates.py injects
@@ -394,6 +396,114 @@ def run_gates(lines: list[dict], *, bank_account_id: str,
 
 def flags_json(gates: dict) -> str:
     return json.dumps(gates.get("checks", {}), sort_keys=True)
+
+
+# --- landing an import ------------------------------------------------------
+#
+# The import row is what marks a file as imported, and bank_lines.import_id
+# is a relation to it, so the row has to be written before its lines. Until
+# 2026-11-28 that made a crash mid-import permanent: one line on file, the
+# file "already imported", and the missing lines could never load
+# (bug-reports/2026-11-28-06-14-38-CST-bank-import-partial-failure-
+# unrecoverable). Now a re-import of a file that already has an import row
+# RESUMES it: the same landing loop runs again under that row's id, the
+# lines that are on file are skipped by the ordinary line dedup, and only
+# the missing ones are written. Re-importing a complete file is still a
+# no-op (everything is a duplicate). The import row itself -- its gates,
+# its status, its balances -- is never rewritten: it was stated once.
+#
+# The import id is derived from (account, file hash) rather than random,
+# so two overlapping first imports of one file converge on one row: the
+# second create of that id is refused, and answered "already imported"
+# while the first finishes (a retry later resumes it if it did not).
+#
+# Every read is strict (see the note above), and the importers make each
+# one BEFORE the import row is written -- the line keys included, passed in
+# as `known` -- so an unreadable history is a refusal with nothing written.
+# An unreadable bank_lines read as "no lines on file" would put every line
+# on file twice.
+#
+# Not closed here: two retries of the SAME interrupted import racing each
+# other can both write a missing line, because the dedup is a read. A
+# `unique` key on bank_lines (line_hash / external_id within
+# bank_account_id) closes it; a UniqueConstraintError from a line write is
+# already treated as "on file".
+
+def import_id_for(bank_account_id: str, digest: str) -> str:
+    """The deterministic id of the import of this file into this account."""
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL,
+                          f"dbbasic:bank_statement_imports:{bank_account_id}:{digest}"))
+
+
+def land_lines(import_id: str, bank_account_id: str, lines: list[dict], *,
+               account: dict, user_id: str, base_dir: Path | str = DEFAULT_DATA_DIR,
+               actor: str, known: tuple[set, set] | None = None) -> dict:
+    """Write the lines of an import that are not on file yet.
+
+    Idempotent: run it again and it writes only what is still missing.
+    `known` is existing_line_keys(..., strict=True), read by the caller
+    BEFORE anything is written so an unreadable bank_lines is refused with
+    nothing changed; when omitted it is read here (and a failure raises).
+    Returns {"imported", "duplicates"}. A failed write raises, and running
+    it again resumes."""
+    import object_ids
+
+    if known is None:
+        known = existing_line_keys(bank_account_id, base_dir=base_dir, strict=True)
+    known_ids, known_hashes = set(known[0]), set(known[1])
+    imported = duplicates = 0
+    for line in lines:
+        # The bank's own id (OFX FITID) first: it survives the bank
+        # re-wording a memo, which a content hash does not.
+        if (line.get("external_id") and line["external_id"] in known_ids) or \
+                line["line_hash"] in known_hashes:
+            duplicates += 1
+            continue
+        row = {
+            "id": object_ids.new_uuid4(),
+            "import_id": import_id,
+            "bank_account_id": bank_account_id,
+            "posted_on": line["posted_on"],
+            "amount_cents": str(line["amount_cents"]),
+            "description": line["description"],
+            "external_id": line["external_id"],
+            "line_hash": line["line_hash"],
+            "raw": line["raw"],
+            "match_status": "unmatched",
+            "owner_id": user_id,
+        }
+        if account.get("entity_id"):
+            row["entity_id"] = account["entity_id"]
+        try:
+            object_records.create_collection_record(LINES_COLLECTION, row,
+                                                    base_dir=base_dir, actor=actor)
+        except object_records.UniqueConstraintError:
+            duplicates += 1          # landed by a concurrent writer
+            continue
+        if line.get("external_id"):
+            known_ids.add(line["external_id"])
+        known_hashes.add(line["line_hash"])
+        imported += 1
+    return {"imported": imported, "duplicates": duplicates}
+
+
+def land_import(import_row: dict, lines: list[dict], *, account: dict,
+                user_id: str, base_dir: Path | str = DEFAULT_DATA_DIR,
+                actor: str, known: tuple[set, set] | None = None) -> dict | None:
+    """Write a new import's row, then its lines (land_lines).
+
+    Returns land_lines' counts, or None when the row's id already exists:
+    another request is importing this same file right now."""
+    try:
+        object_records.create_collection_record(
+            IMPORTS_COLLECTION, import_row, base_dir=base_dir, actor=actor)
+    except (object_records.DuplicateRecordIdError,
+            object_records.UniqueConstraintError):
+        return None
+    return land_lines(import_row["id"], import_row["bank_account_id"], lines,
+                      account=account, user_id=user_id, base_dir=base_dir,
+                      actor=actor, known=known)
 
 
 # --- matching ---------------------------------------------------------------

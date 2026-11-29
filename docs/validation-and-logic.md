@@ -303,7 +303,10 @@ The contract is deliberately strict:
   `object_banking.existing_line_keys`, `is_duplicate_line`,
   `find_import_by_file_hash`, `previous_import`, `run_gates`, and
   `object_finance.closed_period_for` — and are lenient by default only
-  until each caller is moved over.
+  until each caller is moved over. Moved so far: both bank statement
+  importers (every gate read strict; an import that fails part-way is
+  resumed by re-importing the file) and `action_reverse_journal`'s
+  closed-period check.
 - **After permissions** — a denied subject never reaches the hook.
 - **Opt-in per collection** — collections without `hooks` pay one cached dict
   lookup; the original latency concern that deferred this feature

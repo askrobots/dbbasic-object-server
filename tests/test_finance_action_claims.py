@@ -417,3 +417,81 @@ def test_a_run_that_loses_every_entry_leaves_no_empty_invoice(tmp_path, monkeypa
     assert ttm.entry(data_dir, "t1")["status"] == "approved"
     again = ttm.generate({"project_id": "proj-acme", "through_date": "2026-06-30"})
     assert again["invoiced"] == 1 and again["number"] == "TM-proj-acm-2026-06-30"
+
+
+# =============================================================================
+# bank statement imports: resume, refuse, converge
+# =============================================================================
+
+import test_bank_import as tbi        # noqa: E402
+import test_bank_import_ofx as tbo    # noqa: E402
+
+
+def bank_rows(data_dir, collection):
+    return object_records.read_collection_records(collection, base_dir=data_dir)
+
+
+def test_a_resumed_import_puts_every_line_under_the_original_import(
+        tmp_path, monkeypatch):
+    import test_findings_actions as tfa
+    data_dir = tbi.setup_env(tmp_path, monkeypatch)
+    restore = tfa.fail_nth_write(monkeypatch, "bank_lines", 2)
+    crashed = execute(tbi.BANKING_OBJECTS, "action_import_bank_csv", {
+        "_identity": {"user_id": "dan"}, "bank_account_id": tbi.ACCOUNT,
+        "profile_id": tbi.PROFILE, "content": tbi.STATEMENT,
+        "opening_balance_cents": 0, "closing_balance_cents": 133265})
+    restore()
+    assert not crashed.ok
+    [import_row] = bank_rows(data_dir, "bank_statement_imports")
+
+    retry = tbi.import_statement()
+    assert retry["already_imported"] and retry["resumed"] and retry["imported"] == 2
+    assert retry["import_id"] == import_row["id"]
+    assert {l["import_id"] for l in bank_rows(data_dir, "bank_lines")} == {import_row["id"]}
+    assert len(bank_rows(data_dir, "bank_statement_imports")) == 1
+
+    again = tbi.import_statement()                 # now complete: a no-op
+    assert again["already_imported"] and again["imported"] == 0
+    assert "resumed" not in again
+    assert len(bank_rows(data_dir, "bank_lines")) == 3
+
+
+@pytest.mark.parametrize("collection", ["bank_statement_imports", "bank_lines"])
+def test_an_unreadable_history_refuses_the_import_and_writes_nothing(
+        tmp_path, monkeypatch, collection):
+    """The gate reads are strict now: an unreadable history is a 409, not
+    "never imported" / "no lines on file" (which put lines on file twice)."""
+    data_dir = tbi.setup_env(tmp_path, monkeypatch)
+    real = object_records.read_collection_records
+
+    def failing(name, *a, **k):
+        if name == collection:
+            raise OSError(f"{name} unreadable")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(object_records, "read_collection_records", failing)
+    outcome = execute(tbi.BANKING_OBJECTS, "action_import_bank_csv", {
+        "_identity": {"user_id": "dan"}, "bank_account_id": tbi.ACCOUNT,
+        "profile_id": tbi.PROFILE, "content": tbi.STATEMENT,
+        "opening_balance_cents": 0, "closing_balance_cents": 133265})
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+    assert outcome.ok and outcome.result["status"] == 409, outcome.result
+    assert f"{collection} unreadable" in outcome.result["error"]
+    assert bank_rows(data_dir, "bank_statement_imports") == []
+    assert bank_rows(data_dir, "bank_lines") == []
+    assert tbi.import_statement()["imported"] == 3     # readable again: normal
+
+
+def test_racing_imports_of_one_file_land_one_import_and_no_doubled_lines(
+        tmp_path, monkeypatch):
+    """Three uploads of the same OFX file at once, every one past the
+    "already imported?" read before any writes. The derived import id lets
+    one import row in; the others are told it is already being imported."""
+    data_dir = tbo.setup_env(tmp_path, monkeypatch)
+    results = race(3, lambda i: tbo.run({"bank_account_id": tbo.ACCOUNT,
+                                         "content": tbo.JULY}),
+                   object_records, "create_collection_record")
+    assert len(bank_rows(data_dir, "bank_statement_imports")) == 1
+    assert len(bank_rows(data_dir, "bank_lines")) == 2
+    assert sum(r.get("imported", 0) for r in results) == 2
+    assert sum(1 for r in results if r.get("already_imported")) == 2
