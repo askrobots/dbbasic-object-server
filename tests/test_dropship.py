@@ -374,6 +374,49 @@ def test_drop_shipping_an_order_with_stock_movement_is_refused(
         "orders", "ord-1", base_dir=data_dir)["fulfillment_source"] == "stock"
 
 
+@pytest.mark.parametrize("unreadable", ["shipments", "stock_moves", "order_lines"])
+def test_drop_shipping_refuses_when_the_history_it_decides_from_cannot_be_read(
+        tmp_path, monkeypatch, unreadable):
+    """An unreadable shipments or stock ledger read as "nothing moved", so
+    an order whose goods had already left our shelf was drop-shipped and
+    the same units were bought a second time. A history that cannot be
+    read is an unknown: 503, nothing written, and the claim released so
+    the next try can go ahead. (Unreadable order lines used to be the 409
+    "this order has no lines", which sent somebody looking at the order.)"""
+    from test_findings_money_gates import failing_reads
+
+    data_dir, objects_root = shop_that_can_dropship(tmp_path, monkeypatch)
+    picked_from_stock(data_dir)
+
+    with failing_reads(unreadable, "dropship_order.py") as fired:
+        refused = dropship(objects_root, vendor_price_cents="700")
+    assert fired, "the simulated failure never reached the action"
+    assert refused.get("status") == 503, refused
+    assert unreadable in refused["error"]
+    assert orders_of(data_dir, "purchase") == []
+    sale = object_records.get_collection_record("orders", "ord-1", base_dir=data_dir)
+    assert sale["fulfillment_source"] == "stock"
+    assert sale["action_claim"] == ""
+
+    # Readable again, the same request sees the moves and refuses for them.
+    again = dropship(objects_root, vendor_price_cents="700")
+    assert again["status"] == 409 and len(again["stock_moved"]) == 1
+
+
+def test_an_order_with_no_shipments_collection_installed_has_moved_nothing(
+        tmp_path, monkeypatch):
+    """Not installed is a fact, not an unknown: no shipment exists, so
+    nothing has left the shelf for one."""
+    data_dir, objects_root = shop_that_can_dropship(tmp_path, monkeypatch)
+    shutil.rmtree(data_dir / "collections" / "shipments")
+    shutil.rmtree(data_dir / "collections" / "shipment_lines")
+    for name in ("shipments", "shipment_lines"):
+        (data_dir / "schemas" / f"{name}.json").unlink()
+
+    result = dropship(objects_root, vendor_price_cents="700")
+    assert result.get("ok") is True, result
+
+
 # --- THE composition test: a drop-ship order moves no stock --------------------
 
 def test_a_dropship_order_moves_no_stock_end_to_end(tmp_path, monkeypatch):

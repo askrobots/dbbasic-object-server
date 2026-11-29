@@ -52,6 +52,9 @@ already exists against this order's shipments, the goods left our shelf
 and the sale is ours to fulfill; raising a PO now would buy a second set
 of the same units. The refusal names the moves, because "no" alone leaves
 somebody guessing whether they picked the wrong order or the wrong day.
+A shipments or stock ledger that cannot be read is not "nothing moved":
+it is a 503 with nothing written (a collection that is not installed is
+the fact that nothing moved, and reads as empty).
 
 **Exactly one PO per sale order.** A second call finds linked_order_id
 already set and refuses with the number of the PO that exists, rather
@@ -76,6 +79,7 @@ from decimal import Decimal, InvalidOperation
 
 import object_access
 import object_claims
+import object_collections
 import object_ids
 import object_records
 
@@ -134,6 +138,28 @@ def _rows(collection, base):
         return None
 
 
+class HistoryUnreadable(Exception):
+    """What this order has already been through cannot be read, so whether
+    its goods are still on our shelf is unknown."""
+
+
+def _history(collection, base):
+    """Every row of `collection` for a read the refusal decides from: []
+    only when it is not installed (a fact -- no shipment, no move, no line
+    exists), HistoryUnreadable for anything else (an unknown).
+
+    _rows above answers None for both, which is right for the vendor's
+    printable name and wrong here: read as "nothing moved", an unreadable
+    ledger let an order whose goods had already left be drop-shipped, and
+    the same units were bought a second time."""
+    try:
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+    except Exception as exc:
+        raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+
+
 def _vendor_name(base, vendor_id, given):
     """A printable name for the vendor, asked of the places one might be
     filed and never invented.
@@ -170,14 +196,11 @@ def _moves_against(base, order_id):
     have typed: goods that left the shelf are the fact, and the order's
     status is only ever a read of it.
     """
-    shipments = _rows("shipments", base)
-    moves = _rows("stock_moves", base)
-    if not shipments or moves is None:
-        return [], []
-    ours = [_text(row.get("id")) for row in shipments
+    ours = [_text(row.get("id")) for row in _history("shipments", base)
             if _text(row.get("order_id")) == order_id]
     if not ours:
         return [], []
+    moves = _history("stock_moves", base)
     hits = [row for row in moves
             if any(f"shipments/{shipment_id}:" in _text(row.get("reference"))
                    for shipment_id in ours)]
@@ -225,6 +248,12 @@ def POST(request):
                           f"Try again in a moment.")}
     try:
         return _dropship(base, request, access, order, order_id)
+    except HistoryUnreadable as exc:
+        return {"status": 503,
+                "error": (f"This order's history could not be read ({exc}), "
+                          f"so whether its goods have already left our shelf "
+                          f"is unknown. Nothing was drop-shipped; try again "
+                          f"once it is readable.")}
     finally:
         object_claims.release("orders", order_id, claim, base_dir=base,
                               actor=ACTOR)
@@ -280,7 +309,7 @@ def _dropship(base, request, access, order, order_id):
             "is a commitment to buy from somebody, and 'a vendor' is not "
             "somebody anybody can send an order to.")
 
-    lines = [row for row in _rows("order_lines", base) or []
+    lines = [row for row in _history("order_lines", base)
              if _text(row.get("order_id")) == order_id]
     if not lines:
         blockers["no_lines"] = (
