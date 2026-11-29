@@ -1,14 +1,14 @@
 {
   "name": "fin_journals",
   "title": "Journals",
-  "version": 8,
+  "version": 9,
   "unique": [
     {
       "fields": ["generated_from"],
       "message": "v8: a journal already carries this provenance marker (generated_from, blank exempt), checked inside the write lock -- object_finance.compose_posted_journal answers it as already composed. Its scan-then-write let two overlapping callers post two journals for one fact (four reversal mirrors of one journal)."
     }
   ],
-  "description": "Double-entry transaction headers; the actual debit/credit rows live in fin_journal_lines. Reconciled against a private predecessor-system audit, not part of this repo (its Journal model: '+lines; draft/posted; contact/project/document links; period_locked'). Whether a journal balances (total_debits_cents == total_credits_cents) is a COMPUTED property (see object_finance.journal_totals), never enforced here -- see the status field's help below for why, matching the source's own weak spot exactly (reconciled against a private predecessor-system audit, not part of this repo: 'posting is a bare status flip -- balance NOT enforced at post'). v2 adds generated_from (plan/vocabulary/61-materialize-spec.md, additive): a small optional JSON provenance stamp on a journal materialize generated (definition id, source row id, period), left blank on a hand-created journal.",
+  "description": "Double-entry transaction headers; the actual debit/credit rows live in fin_journal_lines. Reconciled against a private predecessor-system audit, not part of this repo (its Journal model: '+lines; draft/posted; contact/project/document links; period_locked'). Whether a journal balances (total_debits_cents == total_credits_cents) is a COMPUTED property (see object_finance.journal_totals), never enforced here -- see the status field's help below for why, matching the source's own weak spot exactly (reconciled against a private predecessor-system audit, not part of this repo: 'posting is a bare status flip -- balance NOT enforced at post'). v2 adds generated_from (plan/vocabulary/61-materialize-spec.md, additive): a small optional JSON provenance stamp on a journal materialize generated (definition id, source row id, period), left blank on a hand-created journal. v9 makes posted FINAL: locked_when freezes every field of a posted journal and refuses its delete, inside the write lock and for every writer (docs/validation-and-logic.md). Until then nothing froze a posted journal -- its owner could re-date it into another month's figures or delete it and orphan its lines. status is deliberately not in the rule's `except`, so posted is terminal, which is what the transitions map already said. The correction for a posted journal is a reversing journal.",
   "fields": [
     {
       "name": "id"
@@ -159,6 +159,13 @@
       "kind"
     ]
   },
+  "locked_when": [
+    {
+      "when": {"status": ["posted"]},
+      "except": [],
+      "message": "A posted journal is final: it cannot be edited or deleted. Correct it with a reversing journal."
+    }
+  ],
   "hooks": {
     "before_write": "hook_fin_journals"
   },

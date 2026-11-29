@@ -729,9 +729,10 @@ def closed_period_for(date_text, *, base_dir: Path | str = DEFAULT_DATA_DIR,
     lock, the one gate on settled books, opens exactly when it cannot see.
     Under strict a collection that is not installed is still None: books
     that have never had a period closed have no closed periods, and that
-    is a fact rather than an unknown. The default stays lenient until the
-    two hooks that call this (hook_fin_journals, hook_fin_journal_lines)
-    are moved to strict; same note as object_banking's gate reads.
+    is a fact rather than an unknown. Every caller that gates on this
+    asks strictly today (hook_fin_journals, hook_fin_journal_lines,
+    action_reverse_journal); a new caller that GATES on the answer must
+    pass strict=True as well. Same note as object_banking's gate reads.
     """
     date = str(date_text or "").strip()[:10]
     if not date:

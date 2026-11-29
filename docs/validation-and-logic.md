@@ -222,9 +222,12 @@ made.
 
 **What it does not do.** It reads one record. It cannot freeze a journal's
 *lines* because the *journal* is posted — that rule is about another
-collection, and stays in the line's hook (where it is advisory against a
-concurrent post). Retention pruning (`prune_collection_records`) rewrites the
-file and is not subject to it. `locked_when` is not exposed by `/api/schema`,
+collection, and stays in the line's hook (`hook_fin_journal_lines`, where it
+is advisory against a concurrent post, and where it has to ask about the
+journal a line is *leaving* as well as the one it joins: a hook that read
+only the new `journal_id` let a line be moved out of a posted journal).
+Retention pruning (`prune_collection_records`) rewrites the file and is not
+subject to it. `locked_when` is not exposed by `/api/schema`,
 so the generated form does not yet grey out frozen fields; it learns from the
 409.
 

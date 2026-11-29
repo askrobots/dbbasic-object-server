@@ -24,6 +24,15 @@ record of what happened (#5, #8). Note the standing posture: hooks gate
 the PUBLIC write surface, so the invoice generator -- a trusted
 server-side writer going through object_records directly -- stamps
 invoice_id and moves approved to billed without asking permission here.
+
+The freeze is stated twice, on purpose. Here it is a sentence a person can
+act on, for an edit over HTTP. In the schema it is `locked_when` on
+approved/billed with the same three fields in `except`
+(_ALLOWED_AFTER_APPROVAL below; a test holds the two together), checked
+by object_records inside the write lock for every writer -- which is what
+covers the three things this hook cannot: a DELETE (the person who logged
+an approved, rated entry could delete it, and the manager's approval with
+it), an edit that overlaps the approval, and a storage-level writer.
 """
 
 import os
@@ -61,8 +70,9 @@ def BEFORE_WRITE(request):
         # it ran the APPROVAL gate: the owner was refused for "approving
         # their own hours" and anybody else got a rate stamp back. Neither
         # is a decision about a delete, so this hook takes no position on
-        # one yet. Whether approved or billed time may be deleted at all is
-        # its own gate, to be written as one.
+        # one. Whether approved or billed time may be deleted is the
+        # schema's `locked_when` rule (it may not), judged on the stored
+        # row inside the write lock.
         return None
     record = dict(request.get("record") or {})
     existing = request.get("existing") or {}

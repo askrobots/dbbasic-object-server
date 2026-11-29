@@ -1,8 +1,8 @@
 """Pre-write hook for fin_journals: balance before posting, and closed
 periods stay closed.
 
-Two gates, both cross-record, both therefore hook territory
-(plan/pre-write-hook-spec.md):
+Two gates here, both cross-record, both therefore hook territory
+(plan/pre-write-hook-spec.md), and a third rule that is NOT here:
 
 1. **A journal must balance before it posts.** The aggregate block on the
    journal detail SHOWS debits vs credits, but nothing else stops an
@@ -18,11 +18,27 @@ Two gates, both cross-record, both therefore hook territory
    act (delete the period row, attributed in the change log), never a
    side effect of an edit.
 
+   That used to say "edited" and mean it literally: the delete path ran
+   no hook, so a journal dated in a closed year could not be re-described
+   but could be removed. A delete is now refused the same way.
+
+3. **Posted is final** -- but not here. A posted journal cannot be edited
+   or deleted by anybody; that is the schema's `locked_when` rule on
+   `status: posted`, checked by object_records inside the write lock for
+   every writer, the composers included. It replaced nothing in this
+   hook: this hook never froze a posted journal at all, so its owner
+   could re-date one into another month's figures or delete it and leave
+   its lines pointing at nothing.
+
 Rejection-only; never transforms. Ordinary edits to a draft journal in an
 open period pass untouched. Machine composers write at the storage level
 and bypass hooks by design -- the period gate is for human hands; a
 composer landing in a closed period is a case that should surface, not be
 silently swallowed here (tracked in the package description).
+
+The period read is strict: if fin_closed_periods cannot be read the
+answer is a 503, not "nothing is closed". The lock on settled books must
+not open exactly when it cannot see.
 """
 
 import os
@@ -48,8 +64,17 @@ def _period_error(period, date):
     }
 
 
+_PERIODS_UNREADABLE = {
+    "error": ("The closed periods could not be read, so nothing can say whether this "
+              "journal falls inside settled books. Nothing was changed."),
+    "status": 503,
+}
+
+
 def BEFORE_WRITE(request):
     action = request.get("action")
+    if action not in ("create", "update", "delete"):
+        return None
     record = request.get("record") or {}
     existing = request.get("existing") or {}
     changes = request.get("changes") or {}
@@ -60,21 +85,25 @@ def BEFORE_WRITE(request):
     entity = record.get("entity_id") or existing.get("entity_id") or ""
 
     if action == "create":
-        period = object_finance.closed_period_for(
-            record.get("date"), base_dir=base, owner_id=owner, entity_id=entity)
-        if period is not None:
-            return _period_error(period, record.get("date"))
-
-    if action == "update":
+        dates = (record.get("date"),)
+    elif action == "update":
         # Editing anything about a journal dated in a closed period is
         # rewriting settled books; moving a date INTO one is backdating.
-        for date in (existing.get("date"), changes.get("date")):
-            if not date:
-                continue
+        dates = (existing.get("date"), changes.get("date"))
+    else:
+        # Removing a journal dated in a closed period rewrites them more
+        # thoroughly than any edit.
+        dates = (existing.get("date"),)
+    for date in dates:
+        if not date:
+            continue
+        try:
             period = object_finance.closed_period_for(
-                date, base_dir=base, owner_id=owner, entity_id=entity)
-            if period is not None:
-                return _period_error(period, date)
+                date, base_dir=base, owner_id=owner, entity_id=entity, strict=True)
+        except Exception:
+            return dict(_PERIODS_UNREADABLE)
+        if period is not None:
+            return _period_error(period, date)
 
     # --- gate 1: balance before posting -----------------------------------
     if action != "update":

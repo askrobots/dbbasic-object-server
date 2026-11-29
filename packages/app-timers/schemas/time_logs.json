@@ -1,8 +1,15 @@
 {
   "name": "time_logs",
   "title": "Time Logs",
-  "version": 4,
-  "description": "Work time against tasks. A running timer is a row with is_running true and no ended_at. Server-enforced by /timers/start, /timers/stop, /timers/running (62 - Timer, plan/vocabulary/62-timer-spec.md) -- see packages/app-timers/objects/site/timer_actions.py. v4 makes an entry billable: consulting hours are a usage metric with an APPROVAL GATE, and that gate is the only structural difference between time-and-materials billing and metered cloud billing -- both then run the same meter -> rate -> line -> invoice spine. status walks draft -> submitted -> approved -> billed, and the rate is STAMPED at approval from rate_cards (docs/logic-decisions.md #1), so a rate change next quarter can never reprice work somebody already approved. An approved or billed entry is frozen: correcting it is a compensating entry or a credit on the invoice, never an edit to the evidence of what happened (#5, #8).",
+  "version": 5,
+  "description": "Work time against tasks. A running timer is a row with is_running true and no ended_at. Server-enforced by /timers/start, /timers/stop, /timers/running (62 - Timer, plan/vocabulary/62-timer-spec.md) -- see packages/app-timers/objects/site/timer_actions.py. v4 makes an entry billable: consulting hours are a usage metric with an APPROVAL GATE, and that gate is the only structural difference between time-and-materials billing and metered cloud billing -- both then run the same meter -> rate -> line -> invoice spine. status walks draft -> submitted -> approved -> billed, and the rate is STAMPED at approval from rate_cards (docs/logic-decisions.md #1), so a rate change next quarter can never reprice work somebody already approved. An approved or billed entry is frozen: correcting it is a compensating entry or a credit on the invoice, never an edit to the evidence of what happened (#5, #8). v5 moves that freeze into the schema: locked_when on approved/billed lets an update change only status, invoice_id and notes and refuses a delete, inside the write lock and for every writer (docs/validation-and-logic.md). The hook carried the same allow-list but never ran on delete, so the person who logged an approved, rated entry could delete it -- and the manager's approval with it.",
+  "locked_when": [
+    {
+      "when": {"status": ["approved", "billed"]},
+      "except": ["status", "invoice_id", "notes"],
+      "message": "This time entry is approved or billed, and its record of what happened is settled: only status, invoice_id and notes may change, and it cannot be deleted. Correct it with a compensating entry or a credit on the invoice."
+    }
+  ],
   "fields": [
     {
       "name": "id"

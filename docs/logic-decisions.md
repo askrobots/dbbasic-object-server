@@ -62,8 +62,22 @@ Format per decision: **Decision · Rationale · Applies to · Status.**
   credited?" because the question has no record to point at.
 - **Applies to:** payments/refunds, journals (posted = immutable + reversals),
   stock_moves; `storage: append` is the substrate.
-- **Status:** doctrine. Journals + stock_moves live it today; refunds adopt it
-  when payments land.
+- **Status:** doctrine, and since the 2026-11-28 gate review enforced rather
+  than described. Until then every ledger here said "never edited" in its
+  description while its permission rule granted the owner update and delete
+  and its hook gated create only: a payment was raised past its invoice by a
+  PUT, a refund deleted and issued again, a stock move edited negative, a
+  posted journal re-dated. Now: a posted journal is frozen for everyone by
+  schema `locked_when`; payments, refunds and stock_moves are frozen by their
+  hooks for anybody who is not an admin (a payment keeps `status` and
+  `notes`, a refund keeps `reason`, a stock move keeps nothing), deletes
+  included, and an admin's repair passes the same invariants as a create.
+  That admin exception is a **decision awaiting its owner**, taken
+  conservatively: whether recorded money may ever be edited or deleted at
+  all, and by whom, is not settled. The permission rules still grant update
+  and delete: the owner needs update for what stays editable, and a gate in
+  the hook holds on every box whatever its policy says. Withdrawing the
+  grants as well is left for when that decision is made.
 
 ### 4. Extract the primitive after the pattern repeats — never before.
 - **Decision:** New business logic is first written **concretely** in the
@@ -104,8 +118,12 @@ Format per decision: **Decision · Rationale · Applies to · Status.**
   approved row. What the hooks told us: it locks per *record* with an
   allow-list of fields that may still change (so a field added later is
   frozen by default); nobody bypasses it; it leaves the state field to
-  `transitions`. The hooks themselves have **not** been moved onto it yet —
-  no shipped schema declares `locked_when`.
+  `transitions`. Two schemas declare it: `fin_journals` (posted: nothing
+  editable, terminal — no hook ever froze a posted journal, so this is new
+  enforcement, not a move) and `time_logs` (approved/billed, with the hook's
+  own allow-list; the hook keeps its copy for the message a person reads, and
+  a test holds the two together). `expenses` and `scans` still carry the rule
+  in their hooks only, with the same delete and overlap gaps.
 
 ### 6. Gates before the write; reactions after — never crossed.
 - **Decision:** A pre-write hook may reject or stamp but never notify, email,

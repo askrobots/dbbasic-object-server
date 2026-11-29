@@ -151,7 +151,10 @@ def test_schema_json_files_are_valid_and_versioned():
             # the reasoning both attach WITHOUT mutating the posted entry)
             # + unique generated_from (v8 -- one journal per provenance
             # marker; tests/test_finance_action_claims.py)
-            assert payload["version"] == 8
+            # + locked_when on posted (v9 -- posted is final for every
+            # writer; until then nothing froze a posted journal at all)
+            assert payload["version"] == 9
+            assert [rule["when"] for rule in payload["locked_when"]] == [{"status": ["posted"]}]
             assert payload["views"]["filter_fields"] == ["status", "kind"]
             assert payload["hooks"] == {"before_write": "hook_fin_journals"}
             assert payload["views"]["list_mode"] == "table"

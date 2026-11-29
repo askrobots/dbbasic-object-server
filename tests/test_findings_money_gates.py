@@ -714,10 +714,6 @@ def timers_site(tmp_path, monkeypatch):
     return site
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete time_logs: an "
-    "approved entry worth 24000 can be deleted by the person who logged it, see "
-    "config-inventory/hooks-actions.md"))
 def test_an_approved_time_log_cannot_be_deleted_by_its_owner(tmp_path, monkeypatch):
     """Editing the approved entry is refused (409, "its record of what
     happened is settled") -- the control. ann then DELETEs it.
@@ -733,9 +729,6 @@ def test_an_approved_time_log_cannot_be_deleted_by_its_owner(tmp_path, monkeypat
     assert site.exists("time_logs", "t1"), f"DELETE answered {status}: the approved entry is gone"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete time_logs: a BILLED "
-    "entry (24000 already on an invoice) can be deleted, see config-inventory/hooks-actions.md"))
 def test_a_billed_time_log_cannot_be_deleted_by_its_owner(tmp_path, monkeypatch):
     """The entry is moved approved -> billed the way the invoice generator
     does it (a storage-level write). Reopening it is refused by the hook
@@ -785,10 +778,6 @@ def totals(site, journal_id):
             sum(int(line["credit_cents"] or 0) for line in lines))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete fin_journal_lines: "
-    "deleting the credit line of a POSTED journal leaves it 10000 debit / 0 credit, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_line_of_a_posted_journal_cannot_be_deleted(tmp_path, monkeypatch):
     """Seen today: DELETE 200; the posted journal reads debit 10000, credit
     0, still status posted."""
@@ -802,10 +791,6 @@ def test_a_line_of_a_posted_journal_cannot_be_deleted(tmp_path, monkeypatch):
         f"DELETE answered {status}: posted journal j1 is now debit {debit} / credit {credit}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook and the owner may delete fin_journals: a "
-    "POSTED journal can be deleted, leaving its two 10000 lines orphaned in the ledger, "
-    "see config-inventory/hooks-actions.md"))
 def test_a_posted_journal_cannot_be_deleted(tmp_path, monkeypatch):
     """Un-posting is refused by the schema transition (posted has no way
     out) -- the control, and proof the design means posted to be final. ann
@@ -826,9 +811,6 @@ def test_a_posted_journal_cannot_be_deleted(tmp_path, monkeypatch):
         f"{len(site.rows('fin_journal_lines', journal_id='j1'))} lines still reference it")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_fin_journals freezes nothing once posted: the owner can re-date and "
-    "re-describe a POSTED journal in an open period, see config-inventory/hooks-actions.md"))
 def test_a_posted_journal_header_cannot_be_edited(tmp_path, monkeypatch):
     """logic-decisions #3: "journals (posted = immutable + reversals)". ann
     PUTs a new date and description on a posted journal; neither date is in
@@ -853,10 +835,6 @@ def test_a_posted_journal_header_cannot_be_edited(tmp_path, monkeypatch):
 #    and reads only the candidate's journal_id
 # =============================================================================
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_fin_journal_lines checks closed periods only, never posted: editing a "
-    "line of a POSTED journal makes it debit 1 / credit 10000, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_line_of_a_posted_journal_cannot_be_edited(tmp_path, monkeypatch):
     """Balance is checked once, on draft -> posted. Afterwards ann PUTs
     debit_cents=1 on the debit line.
@@ -873,10 +851,6 @@ def test_a_line_of_a_posted_journal_cannot_be_edited(tmp_path, monkeypatch):
         f"PUT answered {status}: posted journal j1 is now debit {debit} / credit {credit}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_fin_journal_lines checks closed periods only, never posted: a new "
-    "line can be added to a POSTED journal, making it debit 10777 / credit 10000, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_line_cannot_be_added_to_a_posted_journal(tmp_path, monkeypatch):
     """Seen today: 201; the posted journal reads debit 10777, credit 10000."""
     site = books_site(tmp_path, monkeypatch)
@@ -906,10 +880,6 @@ def closed_year(site):
         "adding a line to a closed-period journal", status=409)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_fin_journal_lines reads only the candidate journal_id: a line can be "
-    "MOVED out of a posted journal in a closed period into an open one, leaving FY2025 "
-    "at debit 0 / credit 10000, see config-inventory/hooks-actions.md"))
 def test_a_line_cannot_be_moved_out_of_a_closed_period_journal(tmp_path, monkeypatch):
     """Editing the 2025 line's amount is refused, adding a 2025 line is
     refused (both 409) -- the controls, inside closed_year. ann instead PUTs
@@ -929,9 +899,6 @@ def test_a_line_cannot_be_moved_out_of_a_closed_period_journal(tmp_path, monkeyp
         f"credit {credit}; j2026 holds {totals(site, 'j2026')}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook: a line of a posted journal inside a CLOSED "
-    "period can be deleted by its owner, see config-inventory/hooks-actions.md"))
 def test_a_line_of_a_closed_period_journal_cannot_be_deleted(tmp_path, monkeypatch):
     """Seen today: DELETE 200; the filed year's journal reads debit 10000 /
     credit 0."""
@@ -946,10 +913,6 @@ def test_a_line_of_a_closed_period_journal_cannot_be_deleted(tmp_path, monkeypat
         f"credit {credit}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: the delete path runs no hook: a posted journal inside a CLOSED period can "
-    "be deleted by its owner, though hook_fin_journals refuses any edit to it, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_closed_period_journal_cannot_be_deleted(tmp_path, monkeypatch):
     """Editing the journal is refused by the closed-period gate (409) -- the
     control. ann DELETEs it.
