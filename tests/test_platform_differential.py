@@ -28,8 +28,9 @@ and the byte size of the compressed backup a package install takes, whose
 contents hold instants (BACKUP_BYTES). Nothing else is masked, and that list
 was measured, not guessed: it is exactly what differs when the baseline is
 recorded twice (3 kinds of difference in 46 of 2,145 responses). Generated ids ARE
-compared: the driver makes os.urandom deterministic, so both runs mint the
-same ids in the same order.
+compared: the driver makes os.urandom deterministic, one stream per request
+(keyed by its label), so both runs mint the same ids for the same request
+even when an earlier request was answered differently.
 """
 
 from __future__ import annotations

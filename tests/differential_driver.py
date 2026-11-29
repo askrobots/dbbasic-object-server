@@ -35,21 +35,36 @@ CORE = ["app-views", "app-projects", "app-notes", "app-orders", "app-invoices", 
 LATE_PACKAGE = "hello-world"
 
 
+_URANDOM = {"key": b"", "n": 0}
+
+
 def deterministic_urandom() -> None:
-    """Generated ids and tokens come out the same in both runs."""
+    """Generated ids and tokens come out the same in both runs.
+
+    Each request draws from its own stream (reseed_urandom, keyed by the
+    request's label and how many times that label was issued before), so a
+    request that one tree answers differently -- drawing more or fewer bytes,
+    or making the driver issue a follow-up request the other run does not --
+    cannot shift the ids and correlation ids of every request after it. An
+    intended difference then shows up where it is, not everywhere."""
     import random
 
-    state = {"n": 0}
+    state = _URANDOM
 
     def urandom(size: int) -> bytes:
         out = b""
         while len(out) < size:
             state["n"] += 1
-            out += hashlib.sha256(b"differential-%d" % state["n"]).digest()
+            out += hashlib.sha256(b"differential-%s%d" % (state["key"], state["n"])).digest()
         return out[:size]
 
     os.urandom = urandom
     random._urandom = urandom
+
+
+def reseed_urandom(key: str) -> None:
+    _URANDOM["key"] = hashlib.sha256(key.encode()).hexdigest().encode() + b"-"
+    _URANDOM["n"] = 0
 
 
 def configure_env(work: Path, packages: Path) -> None:
@@ -178,6 +193,7 @@ class Session:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.log: list[list] = []
+        self.issued: dict[str, int] = {}
 
     def call(self, label: str, method: str, path: str, *, query: str = "", body=None, user: int | None = 0,
              token: str | None = None, accept: str = "application/json", host: str = "bench.test",
@@ -207,6 +223,8 @@ class Session:
             sent.append(message)
 
         full_label = f"{label} :: {method} {path}{'?' + query if query else ''}"
+        self.issued[full_label] = self.issued.get(full_label, 0) + 1
+        reseed_urandom(f"{full_label}#{self.issued[full_label]}")
         try:
             self.loop.run_until_complete(self.app(scope, receive, send))
         except Exception as exc:  # noqa: BLE001 -- an escaped exception is an outcome to compare, too
@@ -222,6 +240,27 @@ class Session:
         return self.call(label, method, path, user=None, token=ADMIN, **kw)
 
 
+def discard_refused_probe(content: str) -> None:
+    """A probe note whose create was answered as refused must not be there.
+    Trees before the fix for "a write lands but is reported refused when an
+    unrelated schema file does not parse" (bug report 2026-11-29 11:07) wrote
+    it anyway at m06, and the driver, seeing no 201, never deleted it: one
+    step's intended difference became a different notes list in every step
+    after it. Removed through storage, not over HTTP, so neither recording
+    gains a request; when nothing landed (every refusal on a fixed tree)
+    there is nothing to remove."""
+    import object_records
+
+    data = Path(os.environ["DBBASIC_DATA_DIR"])
+    for row in object_records.read_collection_records("notes", base_dir=data):
+        if row.get("content") == content:
+            try:
+                object_records.delete_collection_record("notes", row["id"], base_dir=data,
+                                                        actor="differential")
+            except Exception:  # noqa: BLE001 -- that bug raises again after this delete lands
+                pass
+
+
 def probes(s: Session, tag: str) -> None:
     """The requests whose answers depend on schemas, the policy, object files and records files."""
     c = lambda name, *a, **k: s.call(f"{tag}/{name}", *a, **k)  # noqa: E731
@@ -235,6 +274,8 @@ def probes(s: Session, tag: str) -> None:
         rid = json.loads(data)["record"]["id"]
         c("update", "PUT", f"/collections/notes/records/{rid}", body={"content": f"probe {tag} edited"}, user=1)
         c("delete", "DELETE", f"/collections/notes/records/{rid}", user=1)
+    else:
+        discard_refused_probe(f"probe {tag}")
     c("orderline-create", "POST", "/collections/order_lines/records",
       body={"order_id": "o1_0", "owner_id": "u1", "description": tag, "quantity": 2, "unit_price_cents": 500}, user=1)
     c("order-after", "GET", "/collections/orders/records/o1_0", user=1)
