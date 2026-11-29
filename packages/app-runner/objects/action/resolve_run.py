@@ -38,11 +38,27 @@ truthful than a guess.
 
 Settlement stays idempotent by the same release/charge markers everything
 else uses, so a double-submitted decision writes money once.
+
+## The claim
+
+The markers keep the MONEY to one settlement; they did not keep the run
+to one decision. Two overlapping submits both read needs_review, the
+second found the first one's money already written, skipped its own, and
+still went on to write the run: the same decision twice answered 200
+twice and stamped a second "Resolved by", and a refund overlapping a
+charge died on the transition guard (succeeded -> failed) as an
+unhandled error. So the run is claimed (template_runs.action_claim,
+object_claims) before its status and the ledger are read, the way every
+other action that composes several writes from one row does. A second
+submit meanwhile is answered 409 in_progress with nothing written; one
+after the first has finished finds the run no longer in needs_review.
+The status is written, and the claim cleared, in one write at the end.
 """
 
 import os
 
 import object_access
+import object_claims
 import object_records
 import object_template_runs
 import object_wallet
@@ -106,6 +122,27 @@ def POST(request):
         return {"status": 403,
                 "error": "Only the run's owner or an admin can resolve it."}
 
+    # THE CLAIM, before the status and the ledger are read (module
+    # docstring, "The claim"). Only the request holding it decides.
+    try:
+        claim, run = object_claims.take(RUNS, run_id, base_dir=base, actor=ACTOR)
+    except object_claims.Busy:
+        return object_claims.busy_answer("run", run_id)
+    except object_records.RecordNotFoundError:
+        return {"status": 404, "error": f"There is no run {run_id!r}."}
+    except Exception as exc:
+        return {"status": 503,
+                "error": (f"Run {run_id} cannot be claimed right now "
+                          f"({str(exc)[:120]}), so nothing was decided. Try "
+                          f"again in a moment.")}
+    try:
+        return _resolve(request, base, run, run_id, decision, user_id)
+    finally:
+        object_claims.release(RUNS, run_id, claim, base_dir=base, actor=ACTOR)
+
+
+def _resolve(request, base, run, run_id, decision, user_id):
+    """Everything after the claim: read, decide, write."""
     status = _text(run.get("status"))
     if status != object_template_runs.NEEDS_REVIEW_STATUS:
         return {"status": 409,
@@ -160,8 +197,8 @@ def POST(request):
         RUNS, run_id,
         {"status": "succeeded" if succeeded else "failed",
          "error": (_text(run.get("error")) + "\n\n" + resolution)[:2000],
-         "finished_at": _now()},
-        base_dir=base, actor=user_id)
+         "finished_at": _now(), "action_claim": ""},
+        base_dir=base, actor=user_id, preserve_read_only=True)
 
     return {"status": 200, "ok": True, "run_id": run_id,
             "decision": decision, "settlement": settled,

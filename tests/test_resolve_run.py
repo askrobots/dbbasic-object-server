@@ -12,6 +12,7 @@ is the only hand that moves a run out of needs_review.
 
 import pathlib
 
+import pytest
 from conftest import stage_collection
 
 import object_execution
@@ -123,6 +124,69 @@ def test_a_second_decision_writes_money_once(tmp_path, monkeypatch):
     again = resolve({"run_id": "r1", "decision": "charge"})
     assert again["status"] == 409          # no longer needs_review
     assert kinds(data_dir) == before
+
+
+def overlapping_decisions(monkeypatch, first, second):
+    """Decision A reads the run as needs_review; decision B then runs start
+    to finish, at the moment A is about to read the ledger; then A goes
+    on. Returns (A's answer, B's answer)."""
+    real = object_records.read_collection_records
+    state = {"second": None}
+
+    def read(name, *args, **kwargs):
+        if name == "wallet_entries" and state["second"] is None:
+            state["second"] = "running"
+            state["second"] = resolve(second)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(object_records, "read_collection_records", read)
+    try:
+        return resolve(first), state["second"]
+    finally:
+        monkeypatch.setattr(object_records, "read_collection_records", real)
+
+
+@pytest.mark.parametrize("first_decision,second_decision",
+                         [("charge", "charge"), ("refund", "charge")])
+def test_two_overlapping_decisions_settle_the_run_once_and_its_status_agrees(
+        tmp_path, monkeypatch, first_decision, second_decision):
+    """The markers kept the money to one settlement, but both requests then
+    went on to write the run. The same decision twice answered 200 twice,
+    rewrote finished_at and appended a second "Resolved by" line; a refund
+    overlapping a charge found the charge's money already written, skipped
+    its own, and died on the transition guard (succeeded -> failed) as an
+    unhandled error. The run is claimed before anything is read now, so the
+    second decision is told it is in progress and writes nothing."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    first, second = overlapping_decisions(
+        monkeypatch,
+        {"run_id": "r1", "decision": first_decision},
+        {"run_id": "r1", "decision": second_decision})
+    first, second = first or {"status": "crashed"}, second or {"status": "crashed"}
+
+    answers = sorted([first.get("status"), second.get("status")], key=str)
+    assert answers == [200, 409], (first, second)
+    loser = first if first.get("status") == 409 else second
+    assert loser.get("code") == "in_progress", loser
+
+    run = object_records.get_collection_record("template_runs", "r1",
+                                               base_dir=data_dir)
+    charged = "debit" in kinds(data_dir)
+    assert run["status"] == ("succeeded" if charged else "failed"), (run["status"], kinds(data_dir))
+    assert run["error"].count("Resolved by") == 1
+    assert run["action_claim"] == ""
+
+
+def test_a_decision_on_a_run_somebody_is_deciding_writes_nothing(tmp_path, monkeypatch):
+    """A live claim means another request is settling this run right now."""
+    import object_claims
+    data_dir = setup_env(tmp_path, monkeypatch)
+    object_claims.take("template_runs", "r1", base_dir=data_dir, actor="test")
+    result = resolve({"run_id": "r1", "decision": "charge"})
+    assert result["status"] == 409 and result["code"] == "in_progress"
+    assert kinds(data_dir) == ["hold"]
+    run = object_records.get_collection_record("template_runs", "r1", base_dir=data_dir)
+    assert run["status"] == "needs_review"
 
 
 def test_only_a_needs_review_run_can_be_resolved(tmp_path, monkeypatch):
