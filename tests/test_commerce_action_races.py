@@ -223,3 +223,28 @@ def test_racing_deliveries_of_one_payment_open_one_gift_card(tmp_path, monkeypat
     assert len(cards) == 1 and credit == 5000, (
         f"{len(cards)} gift cards and {credit} of credit for one 5000 sale")
     assert sum(r.result.get("issued", 0) for r in results) == 1
+
+
+# --- buy_label with a PAID carrier (stub connector, no network) -----------------
+
+@pytest.mark.parametrize("round_", range(ROUNDS))
+def test_racing_clicks_buy_one_paid_label(tmp_path, monkeypatch, round_):
+    import test_tracking as ttr
+    data_dir, root, purchases = tfa.paid_carrier_shop(tmp_path, monkeypatch)
+    # Between reading the shipment (no label yet) and calling the carrier.
+    real_get = object_records.get_collection_record
+
+    def slow_get(collection, *a, **k):
+        row = real_get(collection, *a, **k)
+        if collection == "shipments":
+            time.sleep(0.05)
+        return row
+
+    monkeypatch.setattr(object_records, "get_collection_record", slow_get)
+
+    results = race(4, lambda i: ttr.buy_label(root, shipment_id="shp-1"))
+
+    assert purchases() == 1, f"{purchases()} paid labels bought for one shipment"
+    assert sum(1 for r in results if r.get("ok")) == 1, results
+    assert all(r.get("ok") or r.get("status") == 409 for r in results), results
+    assert ttr.read(data_dir)["tracking_number"] == "PAID-1"

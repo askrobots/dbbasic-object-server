@@ -878,11 +878,6 @@ def test_a_paid_label_is_bought_and_recorded_once(tmp_path, monkeypatch):
     assert ttr.read(data_dir)["tracking_number"] == "PAID-1"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: buy_label has no guard against a shipment that already holds a "
-    "label from a paid carrier, so a double click buys (and is billed for) a "
-    "second label; the re-buy is deliberate only for the manual carrier, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_double_click_does_not_buy_a_second_paid_label(tmp_path, monkeypatch):
     data_dir, root, purchases = paid_carrier_shop(tmp_path, monkeypatch)
     ttr.buy_label(root, shipment_id="shp-1")
@@ -892,11 +887,6 @@ def test_a_double_click_does_not_buy_a_second_paid_label(tmp_path, monkeypatch):
         f"{ttr.read(data_dir)['tracking_number']!r}")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: when the paid buy() raises after the carrier accepted the order, "
-    "buy_label returns a bare 502 with nothing recorded and no warning that "
-    "the purchase may have completed, so the next click buys again, see "
-    "config-inventory/hooks-actions.md"))
 def test_a_failure_after_a_paid_call_is_not_presented_as_a_clean_retry(
         tmp_path, monkeypatch):
     data_dir, root, purchases = paid_carrier_shop(tmp_path, monkeypatch)

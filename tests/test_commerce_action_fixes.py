@@ -10,8 +10,10 @@ threads, in tests/test_commerce_action_races.py.
 import pytest
 
 import object_records
+import test_findings_actions as tfa
 import test_receiving as trc
 import test_returns as tr
+import test_tracking as ttr
 
 
 def _break_reads(monkeypatch, *collections):
@@ -172,3 +174,54 @@ def test_a_partial_return_of_a_discounted_line_refunds_the_discounted_units(
     tr.receive(data_dir, created["shipment_id"])
     result = tr.dispositioned(root, data_dir, created, refund="full", quantity="2")
     assert result["ok"] and result["refund_cents"] == "1920", result
+
+
+# --- buy_label with a PAID carrier (the stub from test_findings_actions) --------
+
+def test_after_an_unknown_outcome_the_next_click_is_refused_until_replace(
+        tmp_path, monkeypatch):
+    data_dir, root, purchases = tfa.paid_carrier_shop(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKECO_RAISE_AFTER_PURCHASE", "1")
+    first = ttr.buy_label(root, shipment_id="shp-1")
+    assert first["status"] == 502 and first["outcome"] == "unknown"
+    assert ttr.read(data_dir)["label_purchase"].startswith("unknown ")
+
+    monkeypatch.delenv("FAKECO_RAISE_AFTER_PURCHASE")
+    again = ttr.buy_label(root, shipment_id="shp-1")
+    assert again["status"] == 409 and "check with the carrier" in again["error"].lower()
+    assert purchases() == 1
+
+    # Somebody checked with the carrier and decided to buy again.
+    replaced = ttr.buy_label(root, shipment_id="shp-1", replace=True)
+    assert replaced["ok"] and purchases() == 2
+    assert ttr.read(data_dir)["label_purchase"] == ""
+    assert ttr.read(data_dir)["tracking_number"] == "PAID-2"
+
+
+def test_replace_buys_a_second_paid_label_on_purpose(tmp_path, monkeypatch):
+    data_dir, root, purchases = tfa.paid_carrier_shop(tmp_path, monkeypatch)
+    assert ttr.buy_label(root, shipment_id="shp-1")["ok"]
+    refused = ttr.buy_label(root, shipment_id="shp-1")
+    assert refused["status"] == 409 and refused["tracking_number"] == "PAID-1"
+    assert ttr.buy_label(root, shipment_id="shp-1", replace="true")["ok"]
+    assert purchases() == 2 and ttr.read(data_dir)["tracking_number"] == "PAID-2"
+
+
+def test_a_carrier_that_says_no_releases_the_claim(tmp_path, monkeypatch):
+    """ok=false is the connector's own word that nothing was bought, so the
+    next click may try again without `replace`."""
+    data_dir, root, purchases = tfa.paid_carrier_shop(tmp_path, monkeypatch)
+    real = ttr.read(data_dir)
+    assert real["label_purchase"] == ""
+    connector = tmp_path / "carrier-packages" / "app-fakeco" / "connectors" / "fakeco.py"
+    connector.write_text(connector.read_text().replace(
+        "    n = _spend()\n",
+        "    if os.environ.get('FAKECO_DECLINE'):\n"
+        "        return {'ok': False, 'error': 'address not served'}\n"
+        "    n = _spend()\n"))
+    monkeypatch.setenv("FAKECO_DECLINE", "1")
+    declined = ttr.buy_label(root, shipment_id="shp-1")
+    assert declined["status"] == 502 and purchases() == 0
+    assert ttr.read(data_dir)["label_purchase"] == ""
+    monkeypatch.delenv("FAKECO_DECLINE")
+    assert ttr.buy_label(root, shipment_id="shp-1")["ok"] and purchases() == 1

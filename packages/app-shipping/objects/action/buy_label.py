@@ -33,6 +33,17 @@ shipment. A re-bought label gets a NEW file id rather than overwriting the
 old bytes -- the first label was really printed and may really be on a box,
 and evidence is not edited to agree with the current plan.
 
+A PAID LABEL IS BOUGHT ONCE. With any carrier but `manual`, a shipment that
+already has a label is refused unless the request says `replace: true`,
+and the purchase is CLAIMED on the shipment (shipments.label_purchase, a
+compare-and-set) before the carrier is called, so two clicks that both read
+a label-less shipment cannot both buy. A connector that raises (or answers
+nonsense) after a paid call may already have been charged, so that outcome
+is recorded as `unknown` on the shipment and answered with a 502 that says
+to check with the carrier; the next click is refused until somebody passes
+`replace`. Nothing retries a paid call on its own (AGENTS.md). A connector
+that answers ok=false or skip said no, so its claim is simply released.
+
 A failure to store the FILE does not lose the TRACKING NUMBER. The number is
 the thing a customer will be given and the thing the poll needs; the PDF is
 a convenience the operator can re-upload. Refusing the whole action because
@@ -202,6 +213,99 @@ def _store_label(base, shipment, outcome):
     return file_id, f"/api/files/{file_id}", ""
 
 
+MANUAL_PROVIDER = "manual"
+PURCHASE_PENDING = "pending"
+PURCHASE_UNKNOWN = "unknown"
+
+
+def _truthy(value):
+    return _text(value).lower() in ("true", "1", "yes", "on")
+
+
+def _claim_tail(claim):
+    """`<attempt id> <started at>` of a `pending ...` claim."""
+    return claim.split(" ", 1)[1] if " " in claim else claim
+
+
+def _claim_the_purchase(base, shipment, provider, *, replace):
+    """Before a PAID carrier is called: refuse a shipment that already has a
+    label, or whose last purchase is pending or of unknown outcome, unless
+    the caller says `replace`; then claim the purchase on the shipment as a
+    compare-and-set. Returns (claim, None) or ("", refusal).
+
+    buy_label used to have no guard at all, so a double click bought (and
+    the shop was billed for) a second label. A guard on the stored label
+    alone is not enough: two clicks that read the shipment before either
+    label lands both pass it. So the claim -- shipments.label_purchase set
+    to `pending <attempt> <time>` with expected_rev -- is what lets exactly
+    one of them call the carrier. The manual carrier buys nothing, and its
+    re-buy is deliberate (an operator retyping a number), so it is never
+    guarded.
+    """
+    shipment_id = _text(shipment.get("id"))
+    state = _text(shipment.get("label_purchase"))
+    has_label = bool(_text(shipment.get("tracking_number"))
+                     or _text(shipment.get("label_file_id")))
+    if not replace:
+        if state.startswith(PURCHASE_PENDING):
+            return "", {"status": 409, "provider": provider,
+                        "label_purchase": state,
+                        "error": ("A label purchase for this shipment is "
+                                  "already in progress (or was interrupted). "
+                                  "Check with the carrier whether it went "
+                                  "through; pass replace=true to buy another "
+                                  "anyway.")}
+        if state.startswith(PURCHASE_UNKNOWN):
+            return "", {"status": 409, "provider": provider,
+                        "label_purchase": state,
+                        "error": (f"The last label purchase for this shipment "
+                                  f"ended with an unknown outcome and may have "
+                                  f"been charged. Check with the carrier "
+                                  f"({provider}) first; pass replace=true to buy "
+                                  f"another anyway.")}
+        if has_label:
+            return "", {"status": 409, "provider": provider,
+                        "tracking_number": _text(shipment.get("tracking_number")),
+                        "label_file_id": _text(shipment.get("label_file_id")),
+                        "error": ("This shipment already has a label from a paid "
+                                  "carrier, so another would be a second "
+                                  "purchase. Pass replace=true if the first one "
+                                  "really has to be replaced (and void it with "
+                                  "the carrier).")}
+    claim = (f"{PURCHASE_PENDING} {object_ids.new_uuid4()} "
+             f"{datetime.now(timezone.utc).isoformat(timespec='seconds')}")
+    try:
+        object_records.update_collection_record(
+            "shipments", shipment_id, {"label_purchase": claim},
+            base_dir=base, actor=ACTOR, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(shipment))
+    except object_records.VersionConflictError:
+        return "", {"status": 409, "provider": provider,
+                    "error": ("This shipment changed while the label was being "
+                              "bought -- most likely another click is buying "
+                              "it right now. Reload it before buying again.")}
+    return claim, None
+
+
+def _settle_the_claim(base, shipment_id, claim, value):
+    """Replace our own claim with `value` ("" releases it). Only if the
+    shipment still carries OUR claim; anything else is somebody else's
+    attempt and is left alone."""
+    if not claim:
+        return
+    try:
+        current = object_records.get_collection_record("shipments", shipment_id,
+                                                       base_dir=base)
+        if _text(current.get("label_purchase")) != claim:
+            return
+        object_records.update_collection_record(
+            "shipments", shipment_id, {"label_purchase": value},
+            base_dir=base, actor=ACTOR, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(current))
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
 def POST(request):
     base = _base_dir()
     shipment_id = _text(request.get("shipment_id"))
@@ -252,6 +356,15 @@ def POST(request):
                          "type the tracking number onto the shipment and print "
                          "the packing slip")}
 
+    paid = provider != MANUAL_PROVIDER
+    claim = ""
+    if paid:
+        claim, refusal = _claim_the_purchase(base, shipment, provider,
+                                             replace=_truthy(request.get("replace")))
+        if refusal:
+            return refusal
+
+    unknown = ""
     try:
         outcome = buy(shipment, base_dir=base,
                       tracking_number=_text(request.get("tracking_number")),
@@ -259,15 +372,33 @@ def POST(request):
                       label_content_type=_text(request.get("label_content_type")),
                       label_filename=_text(request.get("label_filename")))
         if not isinstance(outcome, dict):
-            outcome = {"ok": False,
-                       "error": (f"the carrier connector returned "
-                                 f"{type(outcome).__name__}, expected a dict")}
+            unknown = (f"the carrier connector returned "
+                       f"{type(outcome).__name__}, expected a dict")
     except Exception as exc:                          # noqa: BLE001
-        outcome = {"ok": False,
-                   "error": f"the carrier connector raised: {str(exc)[:200]}"}
+        unknown = f"the carrier connector raised: {str(exc)[:200]}"
+
+    if unknown:
+        if paid:
+            # The paid call may have gone through before the failure: an
+            # exception after the carrier accepted the order looks exactly
+            # like one before it. So the attempt is RECORDED on the
+            # shipment and the next click is refused until somebody has
+            # checked with the carrier (AGENTS.md: never auto-retry a paid,
+            # non-idempotent call -- a retry is a person's decision).
+            _settle_the_claim(base, shipment_id, claim,
+                              f"{PURCHASE_UNKNOWN} {_claim_tail(claim)}")
+            return {"status": 502, "provider": provider,
+                    "outcome": "unknown",
+                    "error": (f"{unknown}. The label purchase may have gone "
+                              f"through and been charged: check with the "
+                              f"carrier ({provider}) before buying again. Do "
+                              f"not retry blindly -- this shipment now refuses "
+                              f"another purchase until you pass replace=true.")}
+        outcome = {"ok": False, "error": unknown}
 
     if outcome.get("skip"):
         # The connector declined rather than failed -- the host is not ready.
+        _settle_the_claim(base, shipment_id, claim, "")
         return {"status": 409, "provider": provider,
                 "error": _text(outcome.get("reason")) or
                          "the carrier connector declined to sell a label."}
@@ -276,7 +407,9 @@ def POST(request):
         # tracking number, an address the carrier will not accept), which is
         # the caller's to fix -- 400. Anything else is the provider having a
         # bad minute, which is 502 and worth retrying, the same split
-        # action_stripe_checkout makes.
+        # action_stripe_checkout makes. Either way the CONNECTOR said no, so
+        # nothing was bought and the claim is released.
+        _settle_the_claim(base, shipment_id, claim, "")
         return {"status": 400 if outcome.get("permanent") else 502,
                 "provider": provider,
                 "error": _text(outcome.get("error")) or
@@ -293,9 +426,14 @@ def POST(request):
     carrier = _text(outcome.get("carrier")) or _text(request.get("carrier"))
     if carrier:
         update["carrier"] = carrier
+    if claim:
+        # Bought: the label on the shipment is now what refuses a second
+        # purchase, so the claim is cleared with the same write.
+        update["label_purchase"] = ""
     if update:
         object_records.update_collection_record(
-            "shipments", shipment_id, update, base_dir=base, actor=ACTOR)
+            "shipments", shipment_id, update, base_dir=base, actor=ACTOR,
+            preserve_read_only=True)
 
     return {
         "ok": True,
