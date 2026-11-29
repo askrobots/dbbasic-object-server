@@ -1,9 +1,9 @@
 {
   "name": "payments",
   "title": "Payments",
-  "version": 3,
+  "version": 4,
   "storage": "append",
-  "description": "Money received against an invoice. Append-only (money moves, never mutates -- docs/logic-decisions.md #3): a bounced check is a status transition on the same movement, a correction is a refund record, never an edit to the amount. Rollups on invoices exclude bounced payments. v2: that paragraph was a description and not yet a fact -- the hook gated create only while the owner could PUT the amount and DELETE the row. hook_payments now refuses both for anybody who is not an admin (status and notes stay editable; an admin's edit passes the same ceiling), and amount_cents carries validation.min 1 so no writer, hooked or not, can store a payment of zero or less. v3 adds invoice_seq, unique per invoice: the order in which payments checked against the overpayment ceiling landed on their invoice. The ceiling is checked in a hook, before the write lock, so two payments submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number. Blank on payments no ceiling was checked for (the Stripe webhook, checkout, the allow policy), which are exempt.",
+  "description": "Money received against an invoice. Append-only (money moves, never mutates -- docs/logic-decisions.md #3): a bounced check is a status transition on the same movement, a correction is a refund record, never an edit to the amount. Rollups on invoices exclude bounced payments. v2: that paragraph was a description and not yet a fact -- the hook gated create only while the owner could PUT the amount and DELETE the row. hook_payments now refuses both for anybody who is not an admin (status and notes stay editable; an admin's edit passes the same ceiling), and amount_cents carries validation.min 1 so no writer, hooked or not, can store a payment of zero or less. v3 adds invoice_seq, unique per invoice: the order in which payments checked against the overpayment ceiling landed on their invoice. The ceiling is checked in a hook, before the write lock, so two payments submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number. Blank on payments no ceiling was checked for (the Stripe webhook, checkout, the allow policy), which are exempt. v4 retires it: the ceiling is a locked check (locked_checks.overpayment -> hook_payments.LOCKED_CHECK) that object_records calls inside the write lock for EVERY writer -- the webhook, checkout and an admin's edit included -- holding the ledger lock that writes to refunds, invoices, invoice_lines and app_settings also take, so neither another payment nor the invoice it measures can move under it. The unique constraint is gone; invoice_seq stays as a column (no data dropped), no longer stamped, and blanked when a client sends one.",
   "fields": [
     {"name": "id"},
     {"name": "invoice_id", "required": true, "label": "Invoice",
@@ -23,7 +23,7 @@
     {"name": "refunded_cents", "type": "computed", "label": "Refunded (cents)",
      "rollup": {"collection": "refunds", "fk_field": "payment_id", "op": "sum", "field": "amount_cents"}},
     {"name": "invoice_seq", "type": "integer", "label": "Sequence on invoice",
-     "help": "Stamped by hook_payments, never typed: 1, 2, 3... in the order payments landed on this invoice. Unique per invoice, which is what makes two payments submitted at the same instant land one at a time."},
+     "help": "Retired in v4: payments recorded under v3 carry the order they landed on their invoice; newer ones are blank. Nothing reads it, and nobody edits it."},
     {"name": "owner_id", "type": "text"},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
   ],
@@ -33,9 +33,13 @@
             "filter_fields": ["status", "method"],
             "related": [{"collection": "refunds", "fk_field": "payment_id"}]},
   "search": {"fields": ["reference", "notes"]},
-  "unique": [
-    {"fields": ["invoice_seq"], "scope": ["invoice_id"],
-     "message": "Another payment was recorded against this invoice at the same moment, so this one was not checked against the balance it would land on. Nothing was recorded; look at the invoice and record it again if it is still owed."}
+  "locked_checks": [
+    {"name": "overpayment",
+     "object": "hook_payments",
+     "function": "LOCKED_CHECK",
+     "reads": ["invoices", "invoice_lines", "refunds", "app_settings"],
+     "lock": "ledger",
+     "on": {"create": true, "update": ["amount_cents", "invoice_id", "status"], "delete": true}}
   ],
   "hooks": {"before_write": "hook_payments"}
 }

@@ -525,7 +525,10 @@ def two_customers(tmp_path, monkeypatch):
         object_records.create_collection_record(
             "invoices", {"id": f"inv-{tag}", "number": f"INV-{tag}",
                          "customer_name": who.split("@")[0],
-                         "customer_email": who, "status": "sent"},
+                         "customer_email": who, "status": "sent",
+                         # what the payment below pays: every writer's payment
+                         # is checked against its invoice (the ledger check)
+                         "total_cents": "1000"},
             base_dir=data_dir, actor="test")
         object_records.create_collection_record(
             "payments", {"id": f"pay-{tag}", "invoice_id": f"inv-{tag}",

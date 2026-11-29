@@ -152,60 +152,18 @@ too large for the records cache still holds its keys in memory.
 express "one *received* payment per order" (a conditional key) or "amounts
 must not exceed a ceiling" (a sum). `unique` is not exposed by `/api/schema`.
 
-**A ceiling under overlap: number the children.** A sum checked in a hook
-("payments on this invoice must not exceed its total", "refunds must not
-exceed the payment") is open to two overlapping writes: each sums a ledger
-that does not contain the other, both pass, and together they go over.
-`unique` cannot state the sum, but it can make the two writes land one at a
-time, which is all the sum needs:
-
-```json
-"unique": [{"fields": ["payment_seq"], "scope": ["payment_id"]}]
-```
-
-```python
-prior, highest = 0, 0
-for row in object_records.read_collection_records("refunds", base_dir=base):
-    if row.get("payment_id") == payment_id:
-        prior += int(row["amount_cents"])
-        highest = max(highest, int(row.get("payment_seq") or 0))
-if amount > paid - prior:
-    return {"error": "...", "status": 409}
-record["payment_seq"] = str(highest + 1)      # from the SAME read as the sum
-return {"record": record}
-```
-
-The hook stamps the next number after the highest one in the read it summed;
-the constraint, inside the lock, refuses the write if that number has been
-taken since. Numbers are handed out in order with no gaps, so a number is
-free only to a writer whose read saw every earlier one, and a record that
-lands was checked against exactly the numbered records on file when it
-landed. The writer that loses gets the `409 unique_violation` and reads
-again. `payments.invoice_seq` and `refunds.payment_seq` work this way.
-
-What makes it sound, and so what breaks it:
-
-- **The number and the sum come from one read.** Two reads would let a row
-  land between them.
-- **Every writer that should be serialized carries a number.** A row written
-  below the hook has none (blank keys are exempt) and is invisible to the
-  sequence. A storage-level writer joins by asking the hook and writing the
-  record it hands back, and must treat `UniqueConstraintError` as "read
-  again".
-- **Nobody chooses a number.** The hook overwrites or blanks a client's value
-  on create and refuses any edit to it. (It cannot be `read_only`: a hook may
-  not stamp a read-only field.)
-- **Numbers are not freed.** Deleting or re-pointing a numbered record frees
-  its number, and a write already in flight can then take a number that no
-  longer means "you saw everything". Here only an admin can do either.
-- **The ceiling itself does not move.** The sequence orders the children; it
-  says nothing about the parent changing in another collection between the
-  hook and the write.
-
-What closes the rest is a schema `locked_checks` entry (a
-[locked check](#locked-checks--a-decision-across-collections-made-inside-the-write-lock)):
-a read-only check `object_records` calls inside the write lock, for every
-writer, with the collections it reads held still by a named lock.
+**A ceiling is not a `unique` key.** "Payments must not exceed the
+invoice", "refunds must not exceed the payment" are sums over rows that
+several writers add to, with inputs in other collections. `payments.v3` and
+`refunds.v3` approximated it with a per-parent sequence number declared
+`unique` (each hooked writer stamped the next number from the read it
+summed), which serialized writers that came through the hook and nobody
+else: a webhook's payment carried no number, an admin's edit kept its old
+one, and an invoice line cut in the meantime was not seen. Declare a
+ceiling as a [locked check](#locked-checks--a-decision-across-collections-made-inside-the-write-lock)
+instead; it holds for every writer and for inputs in other collections.
+The v3 columns `invoice_seq` / `payment_seq` remain as data, unconstrained
+and no longer stamped.
 
 ## Locked when settled — declared in the schema, enforced inside the write lock
 
@@ -455,9 +413,13 @@ each write to the collection). Most of a payment write at 100,000 rows is
 not the check: it is the `invoices` rollup refresh, which reads every
 payment, and was there before.
 
-Tests: `tests/test_locked_checks.py` (the mechanism, on a toy package:
-every writer, every failure mode, the lock order, six processes writing
-every covered collection in random order).
+**Shipped:** `payments.overpayment` (`hook_payments.LOCKED_CHECK`) and
+`refunds.refundable` (`hook_refunds.LOCKED_CHECK`), both on the `ledger`
+lock. Tests: `tests/test_locked_checks.py` (the mechanism, on a toy
+package: every writer, every failure mode, the lock order, six processes
+writing every covered collection in random order),
+`tests/test_money_gates_locked_ceilings.py` and
+`tests/test_money_gates_ceiling_races.py` (the money).
 
 ## Pre-write hooks — code inside the write path
 

@@ -49,6 +49,18 @@ way the first version could be wrong about it:
   invoice books the wrong money. A session whose currency differs from the
   invoice's is acknowledged, recorded nowhere, and says so in the response
   (needs_attention) -- real money arrived and a person must reconcile it.
+
+And one is checked by the record layer itself, as for every other writer:
+the payment may not take its invoice past what it is worth at the moment
+it lands (payments.json `locked_checks`; two checkout sessions paid for one
+balance, or an invoice lowered after its session was made). A refusal is
+answered 409 with needs_attention and is NOT acknowledged: real money
+arrived, so Stripe keeps redelivering (and shows the endpoint failing)
+until a person refunds the excess or makes room on the invoice, and the
+redelivery is then recorded normally. Whether such money should instead
+be booked as a customer credit is the owner's decision (the
+payments.overpayment_policy=allow setting already does that, for every
+writer). A check that could not decide is 503: redeliver.
 """
 
 import json
@@ -65,6 +77,11 @@ HANDLED_EVENTS = {"checkout.session.completed",
                   "checkout.session.async_payment_succeeded"}
 
 _UNREADABLE = object()
+
+# The ledger's locked check (payments.json `locked_checks`) refuses a payment
+# that would take its invoice past what it is worth, for this writer as for
+# every other. getattr: a platform without locked checks raises nothing here.
+_CHECK_REFUSED = getattr(object_records, "CheckRefusedError", ())
 
 
 def _base_dir():
@@ -197,6 +214,24 @@ def POST(request):
                 "owner_id": invoice.get("owner_id", ""),
             },
             base_dir=base, actor=ACTOR)
+    except _CHECK_REFUSED as exc:
+        if getattr(exc, "code", "") != "check_refused":
+            # The ledger check could not decide (a read failed, its lock was
+            # busy): 503, redeliver, exactly like a failed write.
+            return {"status": 503, "error": "Could not check the payment against the "
+                                            "invoice; redeliver"}
+        # Over the invoice's ceiling as it stands when the payment would
+        # land (two checkouts paid for one balance, or the invoice was
+        # lowered after the session was made). Real money arrived, so this
+        # is NOT acknowledged: Stripe keeps redelivering and shows the
+        # endpoint failing, and a redelivery after a person makes room
+        # (a bounce, a raised invoice, payments.overpayment_policy=allow)
+        # is recorded normally -- the dedup above makes that safe.
+        return {"status": 409, "error": "Payment not recorded: over the invoice's balance",
+                "needs_attention": (f"Stripe session {session_id} paid {amount_total} for "
+                                    f"invoice {invoice_id}, more than is left to pay on it "
+                                    f"({str(exc)[:160]}); refund the excess in Stripe or "
+                                    "make room on the invoice, then let Stripe redeliver")}
     except Exception as exc:
         # A 5xx makes Stripe redeliver -- which is exactly right for a
         # transient write failure, and safe because of the dedup above.

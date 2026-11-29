@@ -67,9 +67,13 @@ def _add_payments_substrate(data_dir, paid_cents=None):
     import pathlib, shutil
     packages = pathlib.Path(__file__).resolve().parents[1] / "packages"
     schema_dir = data_dir / "schemas"
+    from conftest import _stage_locked_check_objects
     for name in ("payments", "refunds"):
         shutil.copy(packages / "app-payments" / "schemas" / f"{name}.json",
                     schema_dir / f"{name}.json")
+        # The schemas declare locked checks (the ledger ceilings); a write
+        # to a collection whose check object is missing is refused.
+        _stage_locked_check_objects(data_dir, "app-payments", name)
     for coll, hdr in (
         ("payments", "id\tinvoice_id\tamount_cents\tmethod\treceived_on\treference\tnotes\tstatus\trefunded_cents\towner_id\tcreated_at\n"),
         ("refunds", "id\tpayment_id\tinvoice_id\tamount_cents\treason\trefunded_on\towner_id\tcreated_at\n"),
@@ -154,7 +158,7 @@ def test_multi_line_invoice_totals_match_hand_computed_cents(tmp_path):
     """
     data_dir, object_root, runtime = _install(tmp_path)
     _make_invoice(data_dir)
-    _add_payments_substrate(data_dir, paid_cents=2000)
+    _add_payments_substrate(data_dir)
     _make_line(data_dir, id="il_1", description="Consulting hours",
                quantity="3", unit_price_cents="1999", tax_rate_bps="825")
     _make_line(data_dir, id="il_2", description="Software license",
@@ -162,6 +166,14 @@ def test_multi_line_invoice_totals_match_hand_computed_cents(tmp_path):
 
     _fire(runtime, object_root, "il_1", "created")
     _fire(runtime, object_root, "il_2", "created")
+    # Paid once the invoice says what it is worth: every writer's payment is
+    # checked against its invoice (the ledger's locked check), and an
+    # invoice with no lines and no total is worth nothing yet.
+    object_records.create_collection_record(
+        "payments",
+        {"id": "pay_1", "invoice_id": "inv_1", "amount_cents": "2000",
+         "method": "transfer", "received_on": "2026-07-24", "owner_id": "u1"},
+        base_dir=data_dir)
 
     invoice = object_records.get_collection_record("invoices", "inv_1", base_dir=data_dir)
     assert invoice["subtotal_cents"] == "10997"

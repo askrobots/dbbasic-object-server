@@ -335,6 +335,12 @@ def test_full_refund_of_a_line_with_a_modifier_includes_the_modifier(
         "order_lines", "line-1",
         {"modifier_cents": "60", "line_total_cents": "3780"},
         base_dir=data_dir, actor="test")
+    # The invoice says the sale is now 3780 before the payment does: a
+    # payment is checked against its invoice by every writer (the ledger's
+    # locked check), this storage-level one included.
+    object_records.update_collection_record(
+        "invoices", "inv-1", {"total_cents": "3780"},
+        base_dir=data_dir, actor="test")
     object_records.update_collection_record(
         "payments", "pay-1", {"amount_cents": "3780"},
         base_dir=data_dir, actor="test")

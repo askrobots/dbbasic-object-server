@@ -12,9 +12,15 @@ if str(ROOT) not in sys.path:
 PACKAGES = ROOT / "packages"
 
 
+_CURRENT = {"monkeypatch": None}
+
+
 @pytest.fixture(autouse=True)
 def isolated_default_data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "data"))
+    _CURRENT["monkeypatch"] = monkeypatch
+    yield
+    _CURRENT["monkeypatch"] = None
 
 
 # --- shared TSV fixture staging ---------------------------------------------
@@ -66,7 +72,46 @@ def stage_collection(data_dir, package_id, collection, *, rows="", seed=False):
             (PACKAGES / package_id / "seed" / f"{collection}.tsv").read_text())
     else:
         records_path.write_text(schema_header(package_id, collection) + rows)
+    _stage_locked_check_objects(data_dir, package_id, collection)
     return records_path
+
+
+def _stage_locked_check_objects(data_dir, package_id, collection):
+    """A schema that declares `locked_checks` names objects the record layer
+    calls on every write, and refuses the write when they are missing (a
+    gate that is not there is not "no gate"). Staging the schema without
+    them would stage a deployment that cannot write the collection at all,
+    so they are staged too: into an override root beside the data dir
+    (DBBASIC_OVERRIDES_DIR, searched before any object root), so they are
+    found whatever object root the test points at afterwards. The copies
+    are the package's own files, byte for byte, so a test that also
+    installs the package resolves the same code either way."""
+    import os
+
+    schema = json.loads((PACKAGES / package_id / "schemas" / f"{collection}.json").read_text())
+    wanted = {check["object"] for check in schema.get("locked_checks") or []}
+    if not wanted:
+        return
+    manifest = json.loads((PACKAGES / package_id / "dbbasic-package.json").read_text())
+    sources = {entry["id"]: PACKAGES / package_id / entry["path"]
+               for entry in manifest.get("objects", [])}
+    configured = os.environ.get("DBBASIC_OVERRIDES_DIR")
+    if configured:
+        root = Path(configured)
+        try:
+            root.resolve().relative_to(ROOT)
+            return  # an override root inside this repository is never written
+        except ValueError:
+            pass
+    else:
+        root = Path(data_dir).parent / "staged-check-objects"
+        _CURRENT["monkeypatch"].setenv("DBBASIC_OVERRIDES_DIR", str(root))
+    for object_id in sorted(wanted):
+        relative = Path(*Path(sources[object_id].relative_to(PACKAGES / package_id)).parts[1:])
+        destination = root / relative
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(sources[object_id].read_text())
 
 
 # The e2e browser lane needs playwright, which the per-commit Tests

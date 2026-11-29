@@ -72,10 +72,13 @@ Format per decision: **Decision · Rationale · Applies to · Status.**
   hooks for anybody who is not an admin (a payment keeps `status` and
   `notes`, a refund keeps `reason`, a stock move keeps nothing), deletes
   included, and an admin's repair passes the same invariants as a create.
-  Two payments or two refunds submitted at once no longer pass a ceiling
-  together: each carries a per-parent sequence number that is `unique`
-  inside the write lock ([`validation-and-logic.md`](validation-and-logic.md),
-  "number the children").
+  The ceilings hold for every writer, whoever it is and whatever moves
+  underneath: they are schema `locked_checks` that `object_records` runs
+  inside the write lock, holding the `ledger` lock every write to payments,
+  refunds, invoices, invoice lines and settings takes
+  ([`validation-and-logic.md`](validation-and-logic.md), "Locked checks").
+  (v3's per-parent sequence numbers covered hooked writers only and are
+  retired.)
   That admin exception is a **decision awaiting its owner**, taken
   conservatively: whether recorded money may ever be edited or deleted at
   all, and by whom, is not settled. The permission rules still grant update
