@@ -27,6 +27,15 @@ what was already signed for; otherwise the delivery note in the supplier's
 file and the row in the database stop agreeing, and only one of them can
 be shown to a judge.
 
+That rule is about the receipt the line is ON as much as the receipt it
+is going to. This hook used to read only the receipt_id the line would
+have after the write, so a line was moved out of a received receipt by
+PUTting receipt_id to an open one -- the new parent was open, the hook
+passed -- and was then freely editable there: nine received units left
+the record of a signed-for delivery. An update is now checked against
+BOTH parents, and a delete (which no rule grants a signed-in user today,
+but an admin has) against the one the line is on.
+
 **Quantities must not be negative.** A negative receipt line would be a
 correction pretending to be a fact (docs/logic-decisions.md #3); the
 correction for over-counting a pallet is an adjustment move, which says
@@ -52,7 +61,12 @@ the sales side; this is the mirror of it.
 import os
 from decimal import Decimal, InvalidOperation
 
+import object_collections
 import object_records
+
+_MISSING = (object_records.RecordNotFoundError,
+            object_collections.CollectionNotFoundError,
+            object_records.InvalidRecordIdError)
 
 # A receipt abandoned before anything was counted describes no goods, so
 # its lines consume none of what was ordered.
@@ -88,12 +102,43 @@ def _number(value):
     return format(value.normalize(), "f")
 
 
+def _settled(receipt_id, base):
+    """A refusal when this receipt has been signed for, so its lines are
+    history. None for a receipt that does not exist: relation validation
+    owns that on create/update, and a line with no receipt records no
+    delivery. A receipt that exists and cannot be READ is a refusal --
+    "could not tell" is not "still open"."""
+    if not receipt_id:
+        return None
+    try:
+        receipt = object_records.get_collection_record(
+            "receipts", receipt_id, base_dir=base)
+    except _MISSING:
+        return None
+    except Exception:
+        return {"error": (f"Receipt {receipt_id} could not be read, so nothing "
+                          f"can say whether it has been signed for. Nothing "
+                          f"was changed."), "status": 503}
+    receipt_status = _text(receipt.get("status"))
+    if receipt_status in SETTLED_STATUSES:
+        return {"error": (f"Receipt {receipt_id} is already {receipt_status}. "
+                          f"A delivery is settled once it has been signed for "
+                          f"-- a carton found afterwards is a NEW receipt "
+                          f"against the same purchase order, not a change to "
+                          f"what the driver already handed over."),
+                "status": 409}
+    return None
+
+
 def BEFORE_WRITE(request):
     action = _text(request.get("action"))
+    existing = request.get("existing") or {}
+    base = _base_dir()
+    if action == "delete":
+        return _settled(_text(existing.get("receipt_id")), base)
     if action not in ("create", "update"):
         return None
     record = request.get("record") or {}
-    base = _base_dir()
 
     received = _quantity(record.get("quantity_received"))
     rejected = _quantity(record.get("quantity_rejected"))
@@ -118,19 +163,15 @@ def BEFORE_WRITE(request):
                 "status": 400}
 
     receipt_id = _text(record.get("receipt_id"))
-    try:
-        receipt = object_records.get_collection_record(
-            "receipts", receipt_id, base_dir=base)
-    except Exception:
-        return None                 # relation validation owns a missing receipt
-    receipt_status = _text(receipt.get("status"))
-    if receipt_status in SETTLED_STATUSES:
-        return {"error": (f"Receipt {receipt_id} is already {receipt_status}. "
-                          f"A delivery is settled once it has been signed for "
-                          f"-- a carton found afterwards is a NEW receipt "
-                          f"against the same purchase order, not a change to "
-                          f"what the driver already handed over."),
-                "status": 409}
+    parents = [receipt_id]
+    if action == "update":
+        # The receipt the line is leaving first: moving a line out of a
+        # settled receipt is the edit this gate exists to refuse.
+        parents.insert(0, _text(existing.get("receipt_id")))
+    for parent in dict.fromkeys(parents):
+        refusal = _settled(parent, base)
+        if refusal:
+            return refusal
 
     order_line_id = _text(record.get("order_line_id"))
     try:

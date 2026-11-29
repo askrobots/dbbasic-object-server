@@ -956,10 +956,6 @@ def received_delivery(site):
                     "editing a line of a received receipt", status=409)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_receipt_lines reads only the new parent: a line can be moved out of a "
-    "RECEIVED receipt into an open one, after which it is freely editable (10 -> 1), see "
-    "config-inventory/hooks-actions.md"))
 def test_a_line_cannot_be_moved_out_of_a_received_receipt(tmp_path, monkeypatch):
     """Editing the settled line in place is refused (409, "already
     received") -- the control. ann PUTs receipt_id=rc2 (an open receipt),
@@ -996,10 +992,6 @@ def shipped_parcel(site):
                     "editing a line of a shipped shipment", status=409)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: hook_shipment_lines reads only the new parent: a line can be moved out of "
-    "a SHIPPED shipment into an open one, after which it is freely editable (3 -> 1), see "
-    "config-inventory/hooks-actions.md"))
 def test_a_line_cannot_be_moved_out_of_a_shipped_shipment(tmp_path, monkeypatch):
     """The mirror image. Editing the shipped line in place is refused (409,
     "already shipped") -- the control. ann PUTs shipment_id=sh2, then edits
