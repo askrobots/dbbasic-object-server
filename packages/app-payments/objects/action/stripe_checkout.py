@@ -20,9 +20,12 @@ button: the portal only shows Pay when this can succeed, and a link that
 lies is worse than no link.
 """
 
+import hashlib
 import hmac
+import json
 import os
 
+import object_collections
 import object_records
 import object_stripe
 
@@ -68,19 +71,47 @@ def _open_balance_cents(base, invoice):
     total = cents(invoice.get("total_cents"))
     received = refunded = 0
     invoice_id = invoice.get("id")
-    try:
-        for p in object_records.read_collection_records("payments", base_dir=base):
-            if p.get("invoice_id") == invoice_id and (p.get("status") or "received") == "received":
-                received += cents(p.get("amount_cents"))
-    except Exception:
-        pass
-    try:
-        for r in object_records.read_collection_records("refunds", base_dir=base):
-            if r.get("invoice_id") == invoice_id:
-                refunded += cents(r.get("amount_cents"))
-    except Exception:
-        pass
+    for p in _history(base, "payments"):
+        if p.get("invoice_id") == invoice_id and (p.get("status") or "received") == "received":
+            received += cents(p.get("amount_cents"))
+    for r in _history(base, "refunds"):
+        if r.get("invoice_id") == invoice_id:
+            refunded += cents(r.get("amount_cents"))
     return total - (received - refunded)
+
+
+class Unreadable(Exception):
+    """The money already received cannot be read."""
+
+
+def _history(base, collection):
+    """Rows of `collection`; [] only when it is not installed (no payments
+    can exist), Unreadable for anything else. A read error used to fold to
+    "nothing received", so an invoice paid in full with its payments
+    unreadable was offered a checkout for the whole total again."""
+    try:
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+    except Exception as exc:
+        raise Unreadable(f"{collection}: {str(exc)[:120]}") from exc
+
+
+def _idempotency_key(invoice, balance, params):
+    """One key per (invoice, open balance, exact request).
+
+    It used to be absent, so object_stripe stamped a fresh uuid on every
+    call and two clicks on Pay minted two Checkout Sessions for one bill --
+    two live ways to pay it twice. Derived from what is being paid for, two
+    clicks send the same key and Stripe answers the second with the first
+    session. The balance is in it so a part-payment gets a fresh session
+    for what is left; a digest of the rest of the request is in it because
+    Stripe refuses a reused key whose parameters differ (an invoice renamed
+    between clicks), and a refusal there would cost the payer the button.
+    """
+    digest = hashlib.sha256(
+        json.dumps(params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return f"stripe_checkout/{invoice.get('id')}/{balance}/{digest}"
 
 
 def POST(request):
@@ -104,7 +135,17 @@ def POST(request):
     if (invoice.get("status") or "") == "void":
         return {"status": 409, "error": "This invoice was cancelled."}
 
-    balance = _open_balance_cents(base, invoice)
+    try:
+        balance = _open_balance_cents(base, invoice)
+    except Unreadable:
+        # Refused before Stripe is touched: the payer may already have paid,
+        # and a checkout for an amount nobody could compute is an invitation
+        # to pay twice. The detail is the operator's, not the payer's.
+        return {"status": 503,
+                "error": ("The payments on this invoice cannot be checked right "
+                          "now, so no card payment was started. Try again "
+                          "shortly, or pay by the instructions on the invoice "
+                          "page.")}
     if balance <= 0:
         return {"status": 409, "error": "This invoice is already paid in full."}
 
@@ -116,16 +157,18 @@ def POST(request):
                           "your customer somewhere you do not control.")}
     portal_url = f"{base_url}/pay/{token}"
 
+    params = {
+        "amount_cents": balance,
+        "currency": str(invoice.get("currency") or "usd").lower()[:3] or "usd",
+        "description": f"Invoice {invoice.get('number') or invoice.get('id')}",
+        "success_url": portal_url + "?paid=1",
+        "cancel_url": portal_url,
+        "metadata": {"invoice_id": str(invoice.get("id"))},
+    }
     try:
         session = object_stripe.create_checkout_session(
-            config,
-            amount_cents=balance,
-            currency=str(invoice.get("currency") or "usd").lower()[:3] or "usd",
-            description=f"Invoice {invoice.get('number') or invoice.get('id')}",
-            success_url=portal_url + "?paid=1",
-            cancel_url=portal_url,
-            metadata={"invoice_id": str(invoice.get("id"))},
-        )
+            config, **params,
+            idempotency_key=_idempotency_key(invoice, balance, params))
     except object_stripe.StripeError as exc:
         # exc messages are operator-safe by object_stripe's contract, but
         # the PAYER gets a generic line: Stripe's error taxonomy is not

@@ -949,11 +949,6 @@ def stripe_shop(tmp_path, monkeypatch, *, paid_cents=0):
     return data_dir
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: stripe_checkout swallows an exception reading payments and "
-    "treats it as 'nothing received', so for an invoice already paid in full "
-    "it mints a Checkout Session for the whole total, inviting a double "
-    "payment, see config-inventory/hooks-actions.md"))
 def test_unreadable_payments_do_not_become_an_open_balance(tmp_path, monkeypatch):
     stripe_shop(tmp_path, monkeypatch, paid_cents=250000)   # paid in full
     ok, _ = stripe_checkout_call(monkeypatch)
@@ -967,11 +962,6 @@ def test_unreadable_payments_do_not_become_an_open_balance(tmp_path, monkeypatch
         f"amount_cents={result.get('amount_cents')} stripe calls={len(calls)}")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: stripe_checkout passes no idempotency key, so object_stripe "
-    "stamps a fresh random uuid on every call and two clicks mint two "
-    "Checkout Sessions for one invoice instead of one, see "
-    "config-inventory/hooks-actions.md"))
 def test_two_clicks_on_pay_use_the_same_idempotency_key(tmp_path, monkeypatch):
     stripe_shop(tmp_path, monkeypatch)
     first, calls1 = stripe_checkout_call(monkeypatch)

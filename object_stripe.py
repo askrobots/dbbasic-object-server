@@ -901,6 +901,7 @@ def _checked_metadata(metadata: Any) -> dict:
 def create_checkout_session(config: StripeConfig, *, amount_cents: int, currency: str,
                             description: str, success_url: str, cancel_url: str,
                             metadata: dict,
+                            idempotency_key: str | None = None,
                             transport: Callable[..., tuple[int, bytes]] | None = None) -> dict:
     """A one-off ``mode=payment`` Checkout Session for a single amount.
 
@@ -919,6 +920,11 @@ def create_checkout_session(config: StripeConfig, *, amount_cents: int, currency
 
     Every argument is validated before the transport is touched, so a bad
     amount or currency costs nothing and cannot half-create anything.
+
+    ``idempotency_key`` is passed through to api_request. Without one each
+    call gets a fresh uuid, which only protects a retry inside Stripe; a
+    caller that may be clicked twice derives one from what is being paid
+    for, so both clicks get the same session (action_stripe_checkout).
     """
     amount = _checked_amount(amount_cents)
     code = _checked_currency(currency)
@@ -951,4 +957,5 @@ def create_checkout_session(config: StripeConfig, *, amount_cents: int, currency
         params["metadata"] = tags
         params["payment_intent_data"] = {"metadata": tags}
 
-    return api_request(config, "POST", "/v1/checkout/sessions", params, transport=transport)
+    return api_request(config, "POST", "/v1/checkout/sessions", params,
+                       idempotency_key=idempotency_key, transport=transport)

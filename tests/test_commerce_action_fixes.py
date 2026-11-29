@@ -227,6 +227,29 @@ def test_a_carrier_that_says_no_releases_the_claim(tmp_path, monkeypatch):
     assert ttr.buy_label(root, shipment_id="shp-1")["ok"] and purchases() == 1
 
 
+# --- stripe_checkout (transport stubbed by the findings helper) -----------------
+
+def test_unreadable_refunds_do_not_become_an_open_balance_either(tmp_path, monkeypatch):
+    tfa.stripe_shop(tmp_path, monkeypatch)
+    real = _break_reads(monkeypatch, "refunds")
+    result, calls = tfa.stripe_checkout_call(monkeypatch)
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+    assert result["status"] == 503 and calls == []
+
+
+def test_a_part_payment_gets_a_fresh_session_for_what_is_left(tmp_path, monkeypatch):
+    data_dir = tfa.stripe_shop(tmp_path, monkeypatch)
+    first, calls1 = tfa.stripe_checkout_call(monkeypatch)
+    object_records.create_collection_record(
+        "payments", {"id": "p-part", "invoice_id": "inv-1", "amount_cents": "1000",
+                     "method": "card", "received_on": "2026-07-10",
+                     "status": "received", "owner_id": "dan"}, base_dir=data_dir)
+    second, calls2 = tfa.stripe_checkout_call(monkeypatch)
+    assert first["amount_cents"] == 250000 and second["amount_cents"] == 249000
+    assert (calls1[0]["headers"]["Idempotency-Key"]
+            != calls2[0]["headers"]["Idempotency-Key"])
+
+
 # --- resolve_dispute ------------------------------------------------------------
 
 import test_disputes as td   # noqa: E402

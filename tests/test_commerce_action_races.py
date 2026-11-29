@@ -272,3 +272,33 @@ def test_racing_resolutions_of_one_dispute_compensate_once(
     assert sent == [1200], f"{len(sent)} compensations ({sum(sent)}) for one dispute"
     assert all(r.get("ok") or r.get("code") == "in_progress" for r in results), results
     assert td.disputes(data_dir)[0]["status"] == "resolved"
+
+
+# --- stripe_checkout (transport stubbed; the fixture refuses sockets) -----------
+
+@pytest.mark.parametrize("round_", range(ROUNDS))
+def test_racing_clicks_on_pay_send_one_idempotency_key(tmp_path, monkeypatch, round_):
+    import json as _json
+    tfa.stripe_shop(tmp_path, monkeypatch)
+    keys = []
+    lock = threading.Lock()
+
+    def fake_transport(url, data, headers, method):
+        assert url.startswith("https://api.stripe.com/"), url
+        with lock:
+            keys.append(dict(headers).get("Idempotency-Key"))
+        time.sleep(0.02)
+        return 200, _json.dumps({"id": "cs_1",
+                                 "url": "https://checkout.stripe.com/pay/x"}).encode()
+
+    monkeypatch.setattr(
+        object_stripe, "create_checkout_session",
+        lambda config, **kw: tfa._REAL_CREATE_SESSION(config, transport=fake_transport, **kw))
+    results = race(3, lambda i: object_execution.execute_object(
+        tfa.RUNTIME, object_execution.ObjectExecutionRequest(
+            "action_stripe_checkout", method="POST",
+            payload={"token": "tok-abcdefghijklmnop"}),
+        roots=[tfa.tsw.PAYMENTS_OBJECTS]).result)
+
+    assert all(r["status"] == 200 for r in results), results
+    assert len(keys) == 3 and len(set(keys)) == 1 and keys[0], keys
