@@ -1,12 +1,29 @@
 {
   "name": "wallet_entries",
   "title": "Wallet Entries",
-  "version": 2,
+  "version": 3,
   "storage": "append",
-  "description": "Every movement of a wallet's balance, append-only: this ledger IS the balance (wallets.balance_minor is a rollup over it), so an entry is never edited or deleted -- a mistaken charge is corrected by a compensating entry that says so, exactly as refunds correct payments and reversing journals correct postings (docs/logic-decisions.md #3). amount_minor is signed: credits positive, debits negative, in the wallet denomination's smallest unit. generated_from carries provenance for machine-written entries (a Stripe top-up stamps its event, an auto-replenishment stamps its charge), which is what makes redelivery and re-runs safe by construction rather than by a dedup table. The reason a customer can always be shown WHY their balance is what it is: every entry names its kind, its amount, and what caused it.",
+  "description": "Every movement of a wallet's balance, append-only: this ledger IS the balance (wallets.balance_minor is a rollup over it), so an entry is never edited or deleted -- a mistaken charge is corrected by a compensating entry that says so, exactly as refunds correct payments and reversing journals correct postings (docs/logic-decisions.md #3). amount_minor is signed: credits positive, debits negative, in the wallet denomination's smallest unit. generated_from carries provenance for machine-written entries (a Stripe top-up stamps its event, an auto-replenishment stamps its charge), which is what makes redelivery and re-runs safe by construction rather than by a dedup table. The reason a customer can always be shown WHY their balance is what it is: every entry names its kind, its amount, and what caused it. v3 makes two of those guarantees the ledger's rather than its callers': `unique` declares generated_from used once (blank exempt), checked inside the write lock, because every writer that looked for its own marker by reading first -- the auto top-up, the gift-card issuer, checkout, dispute resolution -- let a second overlapping writer through, and the hook's copy of the rule runs before the lock and never runs for a storage-level writer at all; and (wallet_id, spend_seq) is unique: the claim a debit writer puts on the balance it just summed, so two debits that read the same balance cannot both land (a 1000 gift card paid for two 1000 checkouts). Credits, and writers that do not claim, leave spend_seq blank and are exempt.",
   "hooks": {
     "before_write": "hook_wallet_entries"
   },
+  "unique": [
+    {
+      "fields": [
+        "generated_from"
+      ],
+      "message": "This event has already been posted to the wallet ledger: a provenance marker is used once."
+    },
+    {
+      "fields": [
+        "spend_seq"
+      ],
+      "scope": [
+        "wallet_id"
+      ],
+      "message": "Another debit claimed this wallet's balance first; read the balance again."
+    }
+  ],
   "fields": [
     {
       "name": "id"
@@ -62,6 +79,13 @@
       "type": "text",
       "label": "Generated From",
       "help": "Provenance for machine-written entries (stripe_evt/..., auto_topup/...). Its presence is what makes a replay a no-op instead of a second charge."
+    },
+    {
+      "name": "spend_seq",
+      "type": "integer",
+      "label": "Spend Sequence",
+      "read_only": true,
+      "help": "Set by a debit writer that claims the balance it summed (checkout's gift-card spend): one more than the highest number on this wallet's entries. Unique per wallet, so of two debits that read the same balance only one lands and the other re-reads. Blank on credits and on writers that do not claim."
     },
     {
       "name": "owner_id",

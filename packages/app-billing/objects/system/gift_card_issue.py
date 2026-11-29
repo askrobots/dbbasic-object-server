@@ -51,6 +51,15 @@ shop giving away money. Every credit stamps generated_from with
 `gift_card/{order_line_id}`, and this handler looks for that marker
 before it writes anything. At-least-once delivery therefore credits
 exactly once, with no dedup table.
+
+Looking first is only the fast path. Two deliveries of one payment (this
+handles both payments.record.created and .updated) can overlap: both look,
+both find nothing, and each used to open its own card and credit it -- 10000
+of spendable credit for one 5000 sale. The look-then-write is now backed by
+two schema `unique` keys checked inside the write lock: the wallet carries
+the marker as its own generated_from, so the second delivery's wallet is
+refused and it adopts the first one's; and the ledger refuses a second
+entry with the same marker, so the card is credited once.
 """
 
 import os
@@ -232,33 +241,51 @@ def EVENT(request):
         taken.add(code)
         wallet_id = object_ids.new_uuid4()
         try:
-            object_records.create_collection_record(
-                "wallets",
-                {"id": wallet_id,
-                 # The SHOP owns the container; the CODE is what spends it.
-                 # A guest who was given this card has no account here, and
-                 # owning it to somebody's email would make the present
-                 # unusable by the person it was for.
-                 "owner_id": _text(order.get("owner_id")),
-                 "kind": "gift_card",
-                 "code": code,
-                 "is_active": "true"},
-                base_dir=base, actor=ACTOR)
-            object_records.create_collection_record(
-                "wallet_entries",
-                {"id": object_ids.new_uuid4(),
-                 "wallet_id": wallet_id,
-                 # Positive: money arriving. Credits are never gated by
-                 # hook_wallet_entries, which is why this write needs no
-                 # permission from it.
-                 "amount_minor": str(amount),
-                 "kind": "topup",
-                 "description": f"Gift card {code} purchased on order "
-                                f"{_text(order.get('number')) or order['id']}",
-                 "reference": f"orders/{order['id']}",
-                 "generated_from": provenance,
-                 "owner_id": _text(order.get("owner_id"))},
-                base_dir=base, actor=ACTOR)
+            try:
+                object_records.create_collection_record(
+                    "wallets",
+                    {"id": wallet_id,
+                     # The SHOP owns the container; the CODE is what spends
+                     # it. A guest who was given this card has no account
+                     # here, and owning it to somebody's email would make
+                     # the present unusable by the person it was for.
+                     "owner_id": _text(order.get("owner_id")),
+                     "kind": "gift_card",
+                     "code": code,
+                     # The claim: wallets declares generated_from unique, so
+                     # of two overlapping deliveries only one opens a card.
+                     "generated_from": provenance,
+                     "is_active": "true"},
+                    base_dir=base, actor=ACTOR, preserve_read_only=True)
+            except object_records.UniqueConstraintError as exc:
+                if "generated_from" not in exc.fields:
+                    raise
+                # Another delivery opened this line's card between our read
+                # and our write. Credit THAT wallet if its credit has not
+                # landed yet (the entry's own marker decides), never a
+                # second one.
+                wallet_id = exc.existing_id
+                existing = object_records.get_collection_record(
+                    "wallets", wallet_id, base_dir=base)
+                code = _text(existing.get("code"))
+            try:
+                object_records.create_collection_record(
+                    "wallet_entries",
+                    {"id": object_ids.new_uuid4(),
+                     "wallet_id": wallet_id,
+                     # Positive: money arriving, so no balance gate applies;
+                     # the marker below is unique in wallet_entries, checked
+                     # inside the write lock.
+                     "amount_minor": str(amount),
+                     "kind": "topup",
+                     "description": f"Gift card {code} purchased on order "
+                                    f"{_text(order.get('number')) or order['id']}",
+                     "reference": f"orders/{order['id']}",
+                     "generated_from": provenance,
+                     "owner_id": _text(order.get("owner_id"))},
+                    base_dir=base, actor=ACTOR)
+            except object_records.UniqueConstraintError:
+                continue             # the overlapping delivery credited it
         except Exception as exc:
             warnings.append(f"gift card for order line {_text(line.get('id'))} "
                             f"could not be issued: {str(exc)[:120]}")

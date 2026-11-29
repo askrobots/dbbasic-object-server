@@ -725,35 +725,79 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
     the checkout says what happened.
     """
     wallet_id = _text(wallet.get("id"))
-    entry = {
-        "id": object_ids.new_uuid4(),
-        "wallet_id": wallet_id,
-        # Negative: money leaving. The sign convention is the ledger's.
-        "amount_minor": str(-int(amount_cents)),
-        "kind": "debit",
-        "description": f"Spent at checkout on order {order_id[:8].upper()}",
-        "reference": f"orders/{order_id}",
-        # Provenance, so a replayed checkout finds its own marker instead
-        # of charging the card twice (docs/logic-decisions.md #7).
-        "generated_from": f"checkout/{order_id}",
-        "owner_id": _text(wallet.get("owner_id")) or owner_id,
-    }
+    wanted = int(amount_cents)
+    for _attempt in range(SPEND_ATTEMPTS):
+        # Re-read the card every attempt: the balance the gate offered was
+        # read before the order was written, and another checkout may have
+        # spent the card since.
+        try:
+            rows = [row for row in object_records.read_collection_records(
+                        "wallet_entries", base_dir=base)
+                    if _text(row.get("wallet_id")) == wallet_id]
+        except Exception as exc:
+            return 0, (f"the gift card's balance cannot be read right now "
+                       f"({str(exc)[:100]}), so it was not charged")
+        balance = sum(_int(row.get("amount_minor")) for row in rows)
+        amount = min(wanted, balance)
+        if amount <= 0:
+            return 0, (f"the gift card {_text(wallet.get('code'))} has nothing "
+                       f"left on it (it was spent by another checkout a moment "
+                       f"ago), so it was not charged")
+        entry = {
+            "id": object_ids.new_uuid4(),
+            "wallet_id": wallet_id,
+            # Negative: money leaving. The sign convention is the ledger's.
+            "amount_minor": str(-amount),
+            "kind": "debit",
+            "description": f"Spent at checkout on order {order_id[:8].upper()}",
+            "reference": f"orders/{order_id}",
+            # Provenance, so a replayed checkout finds its own marker instead
+            # of charging the card twice (docs/logic-decisions.md #7) -- and
+            # wallet_entries declares it unique, so the ledger enforces it.
+            "generated_from": f"checkout/{order_id}",
+            # THE CLAIM ON THE BALANCE. The next number in this wallet's
+            # spend sequence, from the rows just summed; wallet_entries
+            # declares (wallet_id, spend_seq) unique, checked inside the
+            # write lock. Two checkouts that summed the same rows propose
+            # the same number and only one lands; the other re-reads (the
+            # loop) and sees the first one's debit. That is what makes "the
+            # card can afford this" hold under a race, which the gate below
+            # cannot: it runs before the lock, so two debits both passed it
+            # and a 1000 card paid for two 1000 orders.
+            "spend_seq": str(1 + max((_int(row.get("spend_seq")) for row in rows),
+                                     default=0)),
+            "owner_id": _text(wallet.get("owner_id")) or owner_id,
+        }
 
-    verdict, error = _call("hook_wallet_entries",
-                           {"action": "create", "collection": "wallet_entries",
-                            "record": entry},
-                           method="BEFORE_WRITE")
-    if error:
-        return 0, (f"the wallet gate could not be consulted ({error}), so the "
-                   f"gift card was not charged")
-    if isinstance(verdict, dict) and verdict.get("error"):
-        return 0, _text(verdict.get("error"))
+        verdict, error = _call("hook_wallet_entries",
+                               {"action": "create", "collection": "wallet_entries",
+                                "record": entry},
+                               method="BEFORE_WRITE")
+        if error:
+            return 0, (f"the wallet gate could not be consulted ({error}), so the "
+                       f"gift card was not charged")
+        if isinstance(verdict, dict) and verdict.get("error"):
+            return 0, _text(verdict.get("error"))
 
-    try:
-        object_records.create_collection_record(
-            "wallet_entries", entry, base_dir=base, actor=ACTOR)
-    except Exception as exc:
-        return 0, f"the gift card could not be charged: {str(exc)[:120]}"
+        try:
+            # preserve_read_only: spend_seq is read_only so no API client can
+            # write one; this trusted writer is the one that claims.
+            object_records.create_collection_record(
+                "wallet_entries", entry, base_dir=base, actor=ACTOR,
+                preserve_read_only=True)
+        except object_records.UniqueConstraintError as exc:
+            if "spend_seq" in exc.fields:
+                continue                 # another spend landed first: re-read
+            # The marker: this order has already charged the card.
+            return 0, ("this order has already charged the gift card; it was "
+                       "not charged again")
+        except Exception as exc:
+            return 0, f"the gift card could not be charged: {str(exc)[:120]}"
+        break
+    else:
+        return 0, ("the gift card is being spent by other checkouts right now, "
+                   "so it was not charged; the whole bill is still owed")
+    amount_cents = amount
 
     try:
         object_records.create_collection_record(
@@ -790,6 +834,8 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
                                  "could not be recorded"),
                  "reference": f"orders/{order_id}",
                  "generated_from": f"checkout_reversal/{order_id}",
+                 # A credit gives back; it claims nothing, so it takes no
+                 # spend_seq (blank is exempt from the constraint).
                  "owner_id": _text(wallet.get("owner_id")) or owner_id},
                 base_dir=base, actor=ACTOR)
         except Exception:
@@ -801,7 +847,13 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
                    f"({str(exc)[:120]}); the gift card was charged and the "
                    f"charge has been reversed")
 
+    if amount < wanted:
+        return amount, (f"only {amount} was left on the gift card when it was "
+                        f"charged, so {wanted - amount} more is owed")
     return int(amount_cents), ""
+
+
+SPEND_ATTEMPTS = 20
 
 
 def _record_backorders(base, lines, order_id, line_ids, email, today, cart):
@@ -914,6 +966,136 @@ def _slot_refusal(pickup):
     return payload
 
 
+def _already_checked_out(base, cart):
+    """The answer for a cart that already became (or is becoming) an order.
+
+    One cart, one order, however many times a browser retries -- and the
+    same pay link back each time, because a shopper who double-clicked
+    still needs the door, not a second bill. A cart claimed by a submit
+    that is still writing its order gets the same answer, without the
+    links if they do not exist yet.
+    """
+    order_id = _claim_of(cart)
+    duplicate = {"ok": True, "duplicate": True, "order_id": order_id,
+                 "note": "this basket has already been checked out"}
+    if _text(cart.get("status")) == "open":
+        duplicate["note"] = ("this basket is being checked out by another "
+                             "request; its order is " + order_id)
+    pay_path = _pay_path_for_order(base, order_id)
+    if pay_path:
+        duplicate["pay_path"] = pay_path
+    track_path = _track_path_for_order(base, order_id)
+    if track_path:
+        duplicate["track_path"] = track_path
+    return duplicate
+
+
+def _claim_of(cart):
+    """The order a cart became, or the one a submit is writing for it."""
+    return (_text(cart.get("checked_out_order_id"))
+            or _text(cart.get("checkout_claim")))
+
+
+def _claim_the_cart(base, cart, order_id):
+    """Claim the cart for this order BEFORE the order exists, as a
+    compare-and-set. Returns (claimed_cart, None) or (None, answer).
+
+    The stamp used to be the last write, after the order, its lines, the
+    redemption and the invoice, and it carried no expected_rev -- so a
+    second submit that read the cart while the first was still writing saw
+    an open basket and raised a second order and a second invoice (a
+    double-click inside that window billed the customer twice). Now the
+    first thing written is the claim, and only the submit whose claim lands
+    writes anything; the loser is answered with the winner's order.
+
+    The claim is its own field, carts.checkout_claim, because
+    checked_out_order_id is a relation and cannot name an order that has
+    not been written yet; and the status does not move here because
+    checked_out is terminal, while a claim has to be releasable if the
+    order then cannot be written (_release_the_cart). The status and
+    checked_out_order_id are stamped at the end, as before.
+    """
+    try:
+        fresh = object_records.get_collection_record("carts", cart["id"],
+                                                     base_dir=base)
+    except Exception as exc:
+        return None, {"status": 503,
+                      "error": f"The basket cannot be read right now ({str(exc)[:120]}); "
+                               f"nothing was ordered. Try again in a moment."}
+    if _claim_of(fresh) or _text(fresh.get("status")) != "open":
+        return None, _already_checked_out(base, fresh)
+    try:
+        # preserve_read_only: checkout_claim is read_only so no API client
+        # can claim (or unclaim) a basket; this is the writer that does.
+        claimed = object_records.update_collection_record(
+            "carts", cart["id"], {"checkout_claim": order_id},
+            base_dir=base, actor=ACTOR, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(fresh))
+    except object_records.VersionConflictError:
+        try:
+            fresh = object_records.get_collection_record("carts", cart["id"],
+                                                         base_dir=base)
+        except Exception:
+            fresh = {}
+        if _claim_of(fresh):
+            return None, _already_checked_out(base, fresh)
+        return None, {"status": 409,
+                      "error": "The basket changed while it was being checked "
+                               "out. Check it and submit again."}
+    return claimed, None
+
+
+def _release_the_cart(base, claimed, order_id):
+    """Take a claim back when its order could not be written, so the
+    shopper can submit again rather than holding a basket that points at
+    an order that does not exist. Only our own claim, and only if nobody
+    has changed the cart since; anything else is left for a human."""
+    try:
+        current = object_records.get_collection_record("carts", claimed["id"],
+                                                       base_dir=base)
+        if (_text(current.get("checkout_claim")) != order_id
+                or _text(current.get("checked_out_order_id"))):
+            return
+        object_records.update_collection_record(
+            "carts", claimed["id"], {"checkout_claim": ""},
+            base_dir=base, actor=ACTOR, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(current))
+    except Exception:
+        pass
+
+
+def _count_the_slot(base, slot_id):
+    """orders_taken + 1, as a compare-and-set. Returns "" or an error.
+
+    It used to read, add one and write with no expected_rev, so two orders
+    booking one window at the same moment both wrote the same number and
+    the slot showed one order where it held two -- the count exists so a
+    shop can SEE an oversell, and a lost update hides exactly that. Now a
+    write that finds the row changed since it read it reads again and adds
+    one to what is there. Still deliberately NOT clamped to capacity (see
+    the module docstring): the count says what happened.
+    """
+    for _ in range(SLOT_COUNT_ATTEMPTS):
+        try:
+            current = object_records.get_collection_record(
+                "pickup_slots", slot_id, base_dir=base)
+            object_records.update_collection_record(
+                "pickup_slots", slot_id,
+                {"orders_taken": str(_int(current.get("orders_taken"), 0) + 1)},
+                base_dir=base, actor=ACTOR,
+                expected_rev=object_records.compute_record_rev(current))
+            return ""
+        except object_records.VersionConflictError:
+            continue
+        except Exception as exc:
+            return f"the collection slot's count could not be updated: {str(exc)[:120]}"
+    return ("the collection slot's count could not be updated: it kept "
+            "changing under this write")
+
+
+SLOT_COUNT_ATTEMPTS = 20
+
+
 def POST(request):
     base = _base_dir()
     token = _text(request.get("session_token"))
@@ -925,26 +1107,18 @@ def POST(request):
     except Exception:
         return {"ok": True, "skipped": "shop not installed (carts absent)"}
 
+    # An open cart that carries a checkout_claim has been CLAIMED by a
+    # submit that is writing its order right now (see _claim_the_cart): it
+    # is answered as settled, never checked out again.
     cart = next((c for c in carts if _text(c.get("session_token")) == token
-                 and _text(c.get("status")) == "open"), None)
+                 and _text(c.get("status")) == "open"
+                 and not _claim_of(c)), None)
     if cart is None:
         settled = next((c for c in carts
                         if _text(c.get("session_token")) == token
-                        and _text(c.get("checked_out_order_id"))), None)
+                        and _claim_of(c)), None)
         if settled:
-            # One cart, one order, however many times a browser retries --
-            # and the same pay link back each time, because a shopper who
-            # double-clicked still needs the door, not a second bill.
-            order_id = _text(settled["checked_out_order_id"])
-            duplicate = {"ok": True, "duplicate": True, "order_id": order_id,
-                         "note": "this basket has already been checked out"}
-            pay_path = _pay_path_for_order(base, order_id)
-            if pay_path:
-                duplicate["pay_path"] = pay_path
-            track_path = _track_path_for_order(base, order_id)
-            if track_path:
-                duplicate["track_path"] = track_path
-            return duplicate
+            return _already_checked_out(base, settled)
         return {"status": 404, "error": "No open basket for this session."}
 
     try:
@@ -1094,6 +1268,13 @@ def POST(request):
                 "error": "An email address is needed to send the receipt to."}
 
     order_id = object_ids.new_uuid4()
+    # The claim comes first and every write below is behind it: only the
+    # submit whose compare-and-set lands raises an order (see
+    # _claim_the_cart). Below every refusal and the preview, so a refused or
+    # previewed basket is never claimed.
+    claimed, answer = _claim_the_cart(base, cart, order_id)
+    if answer is not None:
+        return answer
     # The order's own capability token, minted HERE and not left to
     # system_order_portal_link, for exactly the reason the invoice's token
     # below is minted here: that handler is a reaction -- post-commit and
@@ -1186,9 +1367,16 @@ def POST(request):
     # server-side writer passes preserve_read_only, which is exactly the
     # narrow escape hatch that flag exists for -- the same call the
     # invoice create below already makes.
-    object_records.create_collection_record(
-        "orders", order_row, base_dir=base, actor=ACTOR,
-        preserve_read_only=True)
+    try:
+        object_records.create_collection_record(
+            "orders", order_row, base_dir=base, actor=ACTOR,
+            preserve_read_only=True)
+    except Exception:
+        # No order exists, so the claim must not stand: a basket pointing
+        # at an order that was never written would answer every retry with
+        # "already checked out" and sell nothing.
+        _release_the_cart(base, claimed, order_id)
+        raise
 
     # The per-line instruction and its delta, carried straight through --
     # see the module docstring. Same schema-aware posture as everything
@@ -1272,8 +1460,9 @@ def POST(request):
             redemption_id = ""
             redemption_error = str(exc)[:200]
 
-    # Stamp the cart BEFORE anything else can retry: the stamp is what
-    # makes a second click a no-op rather than a second order.
+    # The cart was CLAIMED for this order before anything was written (see
+    # _claim_the_cart); this stamp finishes the job -- the terminal status
+    # and what the shopper typed.
     stamp = {"status": "checked_out", "checked_out_order_id": order_id,
              "customer_email": email,
              "customer_name": _text(request.get("customer_name"))}
@@ -1284,26 +1473,18 @@ def POST(request):
     object_records.update_collection_record(
         "carts", cart["id"], stamp, base_dir=base, actor=ACTOR)
 
-    # The window's own count, incremented once the order exists. Read,
-    # add one, write -- with no lock, because there is none to take here,
-    # and this is the exact point at which two shoppers racing for the
-    # last place both win: each read 3 of 4 and each writes 4, or worse,
-    # each writes 5. That is the documented, accepted race (see the module
-    # docstring), and the write is deliberately NOT clamped to capacity:
-    # clamping would make an oversell invisible, and the whole reason this
-    # number is stored on the row is so a shop can SEE that it happened
-    # and ring somebody. Wrapped, because a slot that cannot be counted
-    # must never cost a shopper the order they have already placed.
-    if slot is not None:
-        try:
-            current = object_records.get_collection_record(
-                "pickup_slots", slot["id"], base_dir=base)
-            object_records.update_collection_record(
-                "pickup_slots", slot["id"],
-                {"orders_taken": str(_int(current.get("orders_taken"), 0) + 1)},
-                base_dir=base, actor=ACTOR)
-        except Exception:
-            pass
+    # The window's own count, incremented once the order exists. Two
+    # shoppers racing for the last place can still both WIN -- the gate
+    # above is a read, and that is the documented, accepted race (see the
+    # module docstring) -- but neither increment is lost any more: the
+    # write is a compare-and-set that re-reads on conflict, so two orders
+    # leave the count two higher (_count_the_slot). Deliberately NOT
+    # clamped to capacity: clamping would make an oversell invisible, and
+    # the whole reason this number is stored on the row is so a shop can
+    # SEE that it happened and ring somebody. A slot that cannot be counted
+    # never costs a shopper the order they have already placed; it is
+    # reported in the response instead of swallowed.
+    slot_error = _count_the_slot(base, slot["id"]) if slot is not None else ""
 
     # From here on the sale is already made. Everything below is wrapped so
     # that an invoicing problem costs the shopper a pay link, not the order
@@ -1466,6 +1647,12 @@ def POST(request):
         # in the totals rather than only in a warning nobody parses.
         summary = {**summary, "credit_applied_cents": 0,
                    "amount_due_cents": summary["total_cents"]}
+    elif card["wallet"] and card_applied != summary["credit_applied_cents"]:
+        # The card paid PART: another checkout spent some of it between the
+        # gate's read and this debit. What it did pay is tender; the rest
+        # is owed, and the totals say so.
+        summary = {**summary, "credit_applied_cents": card_applied,
+                   "amount_due_cents": summary["total_cents"] - card_applied}
 
     # total_cents is the GRAND total: what the payer owes, including
     # postage and tax. A response whose "total" was the goods subtotal
@@ -1516,6 +1703,8 @@ def POST(request):
         if slot is not None:
             result["pickup_slot_id"] = slot["id"]
             result["promised_at"] = _text(slot.get("starts_at"))
+            if slot_error:
+                result["pickup_slot_error"] = slot_error
     if tracks:
         # The customer's own door, alongside the pay link and for the same
         # reason: this shop sells to guests, so the response and the

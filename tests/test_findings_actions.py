@@ -131,11 +131,6 @@ def checkout(root, token, **payload):
     return run(root, "action_checkout", {"session_token": token, **payload})
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: checkout stamps the cart checked_out only AFTER the order, lines "
-    "and invoice exist and without expected_rev, so a second submit that read "
-    "the cart while it was still open creates a second order and invoice, "
-    "see config-inventory/hooks-actions.md"))
 def test_two_submits_of_one_cart_create_exactly_one_order(tmp_path, monkeypatch):
     """A double click: submit B reads the cart between submit A's read and
     A's stamp. Both see an open cart. B is run inside A's cart-stamp write."""
@@ -168,10 +163,6 @@ def test_a_sequential_resubmit_of_one_cart_is_a_no_op(tmp_path, monkeypatch):
     assert len(rows(data_dir, "orders")) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: checkout reads pickup_slots.orders_taken, adds one and writes "
-    "it with no expected_rev, so two orders booking one window leave "
-    "orders_taken=1, see config-inventory/hooks-actions.md"))
 def test_pickup_counter_loses_an_update_when_two_orders_book_one_slot(
         tmp_path, monkeypatch):
     """Two different shoppers book the same pickup window. The second order
@@ -232,11 +223,6 @@ def test_a_gift_card_cannot_be_spent_twice_by_sequential_checkouts(
     assert balance(data_dir) == 0
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "FINDING: checkout offers the card from a balance it read earlier and the "
-    "wallet hook runs before the write lock, so two checkouts racing on one "
-    "card both pass and the balance goes negative (the hook documents this "
-    "'known race'), see config-inventory/hooks-actions.md"))
 def test_a_gift_card_cannot_be_spent_twice_by_racing_checkouts(
         tmp_path, monkeypatch):
     """Checkout B runs wholly between A's gate and A's debit write."""

@@ -16,7 +16,12 @@ written carefully rather than quickly:
 2. **Idempotency by provenance.** Each charge stamps
    generated_from = "auto_topup/{wallet}/{period}", and a wallet that
    already has an entry for this period+attempt is skipped. A daemon that
-   runs twice, or restarts mid-pass, must not charge twice.
+   runs twice, or restarts mid-pass, must not charge twice. The marker is
+   Stripe's idempotency key, so the CARD is charged once even by two
+   overlapping passes; the CREDIT is protected by wallet_entries declaring
+   generated_from unique, so the second pass's entry is refused inside the
+   write lock and the pass reports "already credited" (the read-first check
+   alone let both passes credit one charge).
 3. **Failure is reported, never retried blindly.** A declined card -- and
    especially one needing authentication (SCA), which off-session charges
    cannot satisfy -- disables nothing and loops nothing: it records the
@@ -53,10 +58,16 @@ def _truthy(value):
 
 
 def _entries(base):
+    """The ledger, or None when it cannot be read.
+
+    It used to fold a read error to "no entries", which reads as a zero
+    balance, nothing topped up this month and no marker: every wallet
+    would be charged, uncapped by what was already charged this month.
+    """
     try:
         return object_records.read_collection_records("wallet_entries", base_dir=base)
     except Exception:
-        return []
+        return None
 
 
 def POST(request):
@@ -72,6 +83,12 @@ def POST(request):
         return {"ok": True, "skipped": "billing not installed (wallets absent)"}
 
     entries = _entries(base)
+    if entries is None:
+        # A definite non-answer: charge nobody. The next pass tries again.
+        return {"ok": False, "charged": 0, "period": period,
+                "error": ("the wallet ledger is unreadable, so balances, this "
+                          "month's top-ups and the replay markers are all "
+                          "unknown; nothing was charged")}
     by_wallet = {}
     for row in entries:
         by_wallet.setdefault(row.get("wallet_id"), []).append(row)
@@ -164,18 +181,28 @@ def POST(request):
                             "next": "ask the customer to top up interactively"})
             continue
 
-        object_records.create_collection_record(
-            "wallet_entries",
-            {
-                "wallet_id": wallet_id,
-                "amount_minor": str(amount),
-                "kind": "auto_topup",
-                "description": f"Automatic top-up ({period})",
-                "reference": str(intent.get("id") or ""),
-                "generated_from": attempt_marker,
-                "owner_id": wallet.get("owner_id", ""),
-            },
-            base_dir=base, actor=ACTOR)
+        try:
+            object_records.create_collection_record(
+                "wallet_entries",
+                {
+                    "wallet_id": wallet_id,
+                    "amount_minor": str(amount),
+                    "kind": "auto_topup",
+                    "description": f"Automatic top-up ({period})",
+                    "reference": str(intent.get("id") or ""),
+                    "generated_from": attempt_marker,
+                    "owner_id": wallet.get("owner_id", ""),
+                },
+                base_dir=base, actor=ACTOR)
+        except object_records.UniqueConstraintError:
+            # An overlapping pass credited this exact top-up while this one
+            # waited on Stripe. Stripe saw one idempotency key and charged
+            # once, and the ledger's unique marker (checked inside the
+            # write lock) has just refused the second credit: already done.
+            skipped += 1
+            results.append({"wallet": wallet_id, "skipped": "already credited",
+                            "intent": intent.get("id")})
+            continue
         charged += 1
         results.append({"wallet": wallet_id, "charged_minor": amount,
                         "intent": intent.get("id"), "balance_was_minor": balance})

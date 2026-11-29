@@ -297,10 +297,6 @@ def ledger(data, **where):
             if all(row.get(k) == v for k, v in where.items())]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: system_wallet_replenish writes wallet_entries at storage level, so "
-    "hook_wallet_entries' used-once marker rule never sees it: two overlapping passes "
-    "credit 1000 for one 500 card charge, see config-inventory/hooks-actions.md"))
 def test_two_overlapping_auto_topups_credit_the_wallet_once(tmp_path, monkeypatch):
     """The exact scenario hook_wallet_entries' docstring gives as the reason
     for its Rule 2 ("two overlapping passes both find no marker and both
@@ -352,10 +348,6 @@ def test_two_overlapping_auto_topups_credit_the_wallet_once(tmp_path, monkeypatc
         f"across {len(markers)} entries with markers {markers}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "FINDING: system_gift_card_issue writes its credit at storage level with a "
-    "read-then-write marker check and no hook: two overlapping payment events issue two "
-    "5000 cards for one 5000 sale, see config-inventory/hooks-actions.md"))
 def test_two_overlapping_payment_events_issue_one_gift_card(tmp_path, monkeypatch):
     """gift_card_issue says "credits are never gated by hook_wallet_entries".
     That stopped being true when the marker rule arrived, and the handler
