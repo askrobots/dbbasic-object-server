@@ -14,6 +14,7 @@ noun now.
 
 import pathlib
 import shutil
+import sys
 
 from conftest import stage_collection
 
@@ -360,6 +361,89 @@ def test_a_missing_stock_location_still_lets_the_parcel_go(tmp_path, monkeypatch
     assert result["moved"] == 0
     assert "shop.stock_location" in result["warning"]
     assert result["order_status"] == "shipped"   # the box still went out
+
+
+def test_a_sale_whose_average_cost_cannot_be_read_ships_uncosted_and_says_so(
+        tmp_path, monkeypatch):
+    """The goods were bought at 800; the product's typed-in standard cost is
+    500. With the locations unreadable the average cannot be computed, and
+    the handler stamped the sale at 500 -- a planning figure written down
+    as the cost of goods for good, with nothing to show it was a guess
+    (hook_stock_moves refuses exactly this; a reaction cannot refuse a
+    parcel that has left). Now the parcel still ships and the move is still
+    written, but with no cost, a marker in its reference, and a warning in
+    the handler's result: an honest gap somebody can find and book, rather
+    than a wrong number nobody will look at again."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    object_records.update_collection_record(
+        "products", "p1", {"cost_cents": "500"}, base_dir=data_dir, actor="test")
+    object_records.create_collection_record(
+        "stock_moves",
+        {"id": "bought", "product_id": "p1", "to_location_id": "loc-shelf",
+         "quantity": "5", "unit_cost_cents": "800", "reason": "purchase",
+         "occurred_at": "2026-06-02", "owner_id": "shop"},
+        base_dir=data_dir)
+    created = create_shipment(objects_root, order_id="ord-1")
+
+    real = object_records.read_collection_records
+
+    def failing(collection, *args, **kwargs):
+        if collection == "locations" and sys._getframe(1).f_code.co_filename.endswith(
+                "object_stock.py"):
+            raise OSError("simulated: locations unreadable")
+        return real(collection, *args, **kwargs)
+
+    monkeypatch.setattr(object_records, "read_collection_records", failing)
+    result = ship(data_dir, objects_root, created["shipment_id"])
+    monkeypatch.setattr(object_records, "read_collection_records", real)
+
+    assert result["moved"] == 1
+    assert result["order_status"] == "shipped"        # the box still went out
+    [sale] = sales(data_dir)
+    assert sale["unit_cost_cents"] == ""               # not the standard 500
+    assert "[uncosted: its cost could not be read]" in sale["reference"]
+    assert f"shipments/{created['shipment_id']}:line/" in sale["reference"]
+    assert "could not be costed" in result["warning"]
+    assert sale["id"] in result["uncosted_moves"]
+
+
+def test_a_sale_whose_product_cannot_be_read_is_marked_uncosted_too(tmp_path, monkeypatch):
+    """No priced stock sends the cost to the product's standard cost; a
+    product that cannot be READ is the same unknown as an unreadable
+    average, and used to leave the move silently costless."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    created = create_shipment(objects_root, order_id="ord-1")
+    real = object_records.get_collection_record
+
+    def failing(collection, *args, **kwargs):
+        if collection == "products" and sys._getframe(1).f_code.co_filename.endswith(
+                "order_fulfillment.py"):
+            raise OSError("simulated: products unreadable")
+        return real(collection, *args, **kwargs)
+
+    monkeypatch.setattr(object_records, "get_collection_record", failing)
+    result = ship(data_dir, objects_root, created["shipment_id"])
+    monkeypatch.setattr(object_records, "get_collection_record", real)
+
+    [sale] = sales(data_dir)
+    assert sale["unit_cost_cents"] == ""
+    assert "[uncosted:" in sale["reference"]
+    assert result["uncosted_moves"] == [sale["id"]]
+    assert result["order_status"] == "shipped"
+
+
+def test_a_sale_with_no_priced_stock_still_falls_back_to_the_standard_cost(
+        tmp_path, monkeypatch):
+    """No priced acquisitions is a known answer, not an unknown: the
+    standard cost is the honest fallback there, as hook_stock_moves has it."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    object_records.update_collection_record(
+        "products", "p1", {"cost_cents": "500"}, base_dir=data_dir, actor="test")
+    created = create_shipment(objects_root, order_id="ord-1")
+    result = ship(data_dir, objects_root, created["shipment_id"])
+    [sale] = sales(data_dir)
+    assert sale["unit_cost_cents"] == "500"
+    assert "uncosted" not in sale["reference"] and "warning" not in result
 
 
 # --- creating the shipment ------------------------------------------------------

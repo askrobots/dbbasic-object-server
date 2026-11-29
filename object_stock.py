@@ -421,8 +421,10 @@ def average_cost_for_product(
     gate and REFUSES the sale (falling back there wrote the typed-in
     standard cost down as that sale's cost for good, which is the fail-open
     this read was made strict to prevent); order_fulfillment is a reaction
-    to a parcel that has already shipped, cannot refuse, and still falls
-    back to the product's standard cost.
+    to a parcel that has already shipped and cannot refuse, so it writes
+    the sale move with no cost and a marker saying why, rather than the
+    standard cost (system_order_fulfillment, "An average that cannot be
+    READ is not no average").
     """
     try:
         locations = object_records.read_collection_records(

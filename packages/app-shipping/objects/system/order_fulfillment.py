@@ -49,10 +49,23 @@ HTTP -- never sees it (doctrine #9: a storage-level writer performs its
 own reactions). Each sale move is therefore stamped here with the same
 valuation the hook uses: the moving weighted average of what is on the
 shelf (object_stock.average_cost_for_product), read BEFORE the move joins
-the log, falling back to the product's standard cost_cents. Without it the
-move landed costless, system_stock_books skipped it as "no stamped cost",
-and cost of goods never booked on a real sale -- every sale read as pure
-margin and the inventory asset never came down.
+the log, falling back to the product's standard cost_cents when no priced
+stock was ever bought (a known answer). Without it the move landed
+costless, system_stock_books skipped it as "no stamped cost", and cost of
+goods never booked on a real sale -- every sale read as pure margin and
+the inventory asset never came down.
+
+**An average that cannot be READ is not "no average".** This handler used
+to fall back to the standard cost then too, which wrote a planning figure
+somebody typed (500) down as the cost of goods bought at 800, for good --
+the stamp is a point-in-time fact, nothing ever re-costs it, and nothing
+said it was a guess. hook_stock_moves refuses that sale outright; a
+reaction cannot refuse a parcel that has already left, so the move is
+still written (the shelf really is lighter) but with NO cost, the marker
+UNCOSTED_MARKER in its reference, and its id under `uncosted_moves` with a
+`warning` in this handler's result (which the execution log keeps). No
+cost of goods is booked for it: a visible gap somebody can book by hand
+at the real cost, rather than a wrong number nobody looks at again.
 
 Missing settings do not cost anybody a shipment. If shop.stock_location is
 unconfigured the parcel still ships, the order status still derives, and
@@ -75,6 +88,14 @@ HANDLES = [
 ]
 
 ACTOR = "system_order_fulfillment"
+
+# Appended to a sale move's reference when the average cost could not be
+# read, so the gap is on the move itself (module docstring).
+UNCOSTED_MARKER = "[uncosted: its cost could not be read]"
+
+
+class CostUnreadable(Exception):
+    """The weighted average could not be computed: an unknown, not zero."""
 
 # The box is with a courier or a customer: the goods have left the shelf.
 SHIPPED_ONWARD = {"shipped", "in_transit", "delivered"}
@@ -181,30 +202,38 @@ def _sale_unit_cost(base, product_id):
     """What one unit leaving the shelf is carried at, as hook_stock_moves
     stamps it for an HTTP-written sale: the weighted average on hand, else
     the product's standard cost, else "" (stock_books then skips it with a
-    reason rather than this handler inventing a valuation)."""
+    reason rather than this handler inventing a valuation).
+
+    Raises CostUnreadable when the average could not be read: the hook
+    refuses there, and falling back to the standard cost would stamp a
+    guess as the fact (module docstring)."""
     try:
         average = object_stock.average_cost_for_product(product_id, base_dir=base)
-    except Exception:
-        average = None
+    except Exception as exc:
+        raise CostUnreadable(str(exc)[:160]) from exc
     if average:
         return str(average)
     try:
         product = object_records.get_collection_record("products", product_id,
                                                        base_dir=base)
-    except Exception:
-        return ""
+    except (object_records.RecordNotFoundError,
+            object_records.InvalidRecordIdError):
+        return ""                  # no such product: nothing to cost it at
+    except Exception as exc:
+        raise CostUnreadable(str(exc)[:160]) from exc
     return _text(product.get("cost_cents"))
 
 
 def _move_stock(base, shipment, order, moves):
     """One sale move per line, idempotent per line by provenance marker.
 
-    Returns (moved, skipped_reason). `moves` is the already-read stock_moves
-    log, or None when the collection does not exist at all (a shop selling
-    services and downloads has nothing to move and is not broken).
+    Returns (moved, skipped_reason, uncosted_move_ids). `moves` is the
+    already-read stock_moves log, or None when the collection does not
+    exist at all (a shop selling services and downloads has nothing to
+    move and is not broken).
     """
     if moves is None:
-        return 0, "stock not installed; nothing to move"
+        return 0, "stock not installed; nothing to move", []
 
     # Drop-shipped goods never sat on our shelf. The vendor posted them
     # straight to the customer, and the parcel is recorded here so the
@@ -218,7 +247,7 @@ def _move_stock(base, shipment, order, moves):
     # by splitting it into two orders, which is what the linked-order
     # model already does.
     if _text(order.get("fulfillment_source")) == "dropship":
-        return 0, "drop-shipped: the goods never touched our shelf"
+        return 0, "drop-shipped: the goods never touched our shelf", []
 
     from_location = _setting(base, "shop.stock_location")
     to_location = _setting(base, "shop.customer_location")
@@ -226,6 +255,7 @@ def _move_stock(base, shipment, order, moves):
 
     moved = 0
     warning = ""
+    uncosted = []
     today = _text(shipment.get("shipped_on")) or date.today().isoformat()
     for line in _lines_of(base, shipment["id"]):
         product_id = _text(line.get("product_id"))
@@ -250,14 +280,26 @@ def _move_stock(base, shipment, order, moves):
             "owner_id": _text(shipment.get("owner_id")),
             "entity_id": _text(shipment.get("entity_id")),
         }
-        unit_cost = _sale_unit_cost(base, product_id)
+        try:
+            unit_cost = _sale_unit_cost(base, product_id)
+        except CostUnreadable:
+            unit_cost = ""
+            move["reference"] = f"{move['reference']} {UNCOSTED_MARKER}"
+            uncosted.append(move["id"])
         if unit_cost:
             move["unit_cost_cents"] = unit_cost
         object_records.create_collection_record(
             "stock_moves", move, base_dir=base, actor=ACTOR)
         existing.append(marker)
         moved += 1
-    return moved, warning
+    if uncosted and not warning:
+        warning = (f"{len(uncosted)} sale move(s) could not be costed: the "
+                   f"weighted average (or the product) could not be read, so "
+                   f"they were "
+                   f"written without a cost and no cost of goods was booked "
+                   f"for them. Book it by hand at the real cost; the moves "
+                   f"carry {UNCOSTED_MARKER} in their reference.")
+    return moved, warning, uncosted
 
 
 def _derive_order_status(base, order):
@@ -388,8 +430,10 @@ def EVENT(request):
                                                            base_dir=base)
         except Exception:
             moves = None
-        moved, warning = _move_stock(base, shipment, order, moves)
+        moved, warning, uncosted = _move_stock(base, shipment, order, moves)
         result["moved"] = moved
+        if uncosted:
+            result["uncosted_moves"] = uncosted
         if warning:
             # The parcel stands and the gap is visible, which is the right
             # way round: a missing setting must not cost a customer their
