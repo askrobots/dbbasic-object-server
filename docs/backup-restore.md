@@ -88,6 +88,15 @@ Set `DBBASIC_BACKUPS_DIR` to move those archives to a mounted backup volume or
 another operator-managed path. Runtime backup archives do not include
 `data/backups/`, so restore points do not recursively back up other archives.
 
+Every install writes a full archive by default, which on a large data
+directory adds up quickly when reinstalling many packages. To share one
+archive, create it once with `POST /admin/backups` and name it in each
+install body: `{"allow_replace": true, "restore_point": "<backup id>"}`. No
+new archive is written, and the install's change-log entry records the named
+one, so `POST /packages/{id}/restore` still works. An unknown or malformed id
+is refused (409 / 400) before anything changes. See "Upgrade" in
+[`single-vm-deployment.md`](single-vm-deployment.md) for the batch recipe.
+
 Package restore uses the recorded restore point from a package install change,
 not an arbitrary package path. That package-scoped HTTP route
 (`POST /packages/{id}/restore`, gated by `DBBASIC_ENABLE_PACKAGE_RESTORE`)

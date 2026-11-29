@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -5474,6 +5475,7 @@ async def _handle_package_install(
     try:
         payload = _parse_json_body(body)
         allow_replace = _optional_payload_bool(payload, "allow_replace") is True
+        reused_restore_point = _reused_restore_point(payload)
         plan = object_packages.dry_run_package(
             package_id,
             root=_root_for_package(package_id),
@@ -5492,6 +5494,9 @@ async def _handle_package_install(
 
         def create_restore_point(_: Mapping[str, Any]) -> dict[str, Any]:
             nonlocal restore_point
+            if reused_restore_point is not None:
+                restore_point = dict(reused_restore_point)
+                return restore_point
             summary = object_backup.create_runtime_restore_point(
                 f"package-{package_id}",
                 data_dir=_data_dir(),
@@ -5516,6 +5521,9 @@ async def _handle_package_install(
             details=_package_change_details(install_result, restore_point=restore_point),
             base_dir=_data_dir(),
         )
+    except _RestorePointUnavailableError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=409)
+        return
     except object_packages.InvalidPackageIdError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
@@ -5758,6 +5766,52 @@ async def _handle_package_changes(
         return
 
     await _send_json(send, {"status": "ok", **changes})
+
+
+class _RestorePointUnavailableError(Exception):
+    """A named restore point does not exist or is not a readable backup."""
+
+
+def _reused_restore_point(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Resolve the optional install ``restore_point`` (an existing backup id).
+
+    Returns the restore-point record in the same shape a fresh archive
+    produces, or None when the field is absent. Malformed ids raise
+    ValueError (400); a missing or unreadable archive raises
+    _RestorePointUnavailableError (409). Nothing is written either way.
+    """
+    if "restore_point" not in payload:
+        return None
+    backup_id = payload["restore_point"]
+    if not isinstance(backup_id, str) or not object_backup_index.validate_backup_id(backup_id):
+        raise ValueError(
+            "Request JSON field 'restore_point' must be a backup id from GET /admin/backups"
+        )
+    path = object_backup_index.backup_path(backup_id, data_dir=_data_dir())
+    if not path.is_file():
+        raise _RestorePointUnavailableError(f"Backup not found: {backup_id}")
+    manifest: Any = None
+    try:
+        # The manifest is the first archive member, so this reads only its head.
+        with tarfile.open(path, "r:*") as archive:
+            first = archive.next()
+            if first is not None and first.name == object_backup.MANIFEST_NAME:
+                handle = archive.extractfile(first)
+                if handle is not None:
+                    manifest = json.loads(handle.read().decode("utf-8"))
+    except (tarfile.TarError, OSError, ValueError):
+        manifest = None
+    if not isinstance(manifest, dict):
+        raise _RestorePointUnavailableError(f"Backup is not a readable runtime backup: {backup_id}")
+    warnings = manifest.get("warnings")
+    return {
+        "path": str(path),
+        "format_version": manifest.get("format_version"),
+        "created_at": manifest.get("created_at"),
+        "files": manifest.get("files"),
+        "bytes": manifest.get("bytes"),
+        "warnings": list(warnings) if isinstance(warnings, list) else [],
+    }
 
 
 def _backup_summary_payload(summary: object_backup.BackupSummary) -> dict[str, Any]:

@@ -2860,7 +2860,23 @@ The first install implementation is deliberately narrow:
   nothing returns `[]`
 - package migrations are rejected until run semantics are explicit
 - a runtime restore point is created before any live object, schema, or seed
-  file is changed
+  file is changed, unless the body names an existing backup (below)
+
+Optional body field `restore_point` (string) names an existing archive in the
+backups directory, by the `id` that `GET /admin/backups` lists. When given, no
+new archive is written: the install result's `restore_point` and the package
+change log record that archive (same `path`, `format_version`, `created_at`,
+`files`, `bytes`, `warnings` shape, read from the archive's manifest), so
+`POST /packages/{id}/restore` works against it. When absent, behaviour is
+unchanged. Errors, all before anything is written (no change-log entry
+either): `400` when the value is not a string or not a plain backup id
+(`*.tar.gz` with no `/`, `\` or `..`); `409` when no such archive exists or it
+is not a readable runtime backup. The route stays admin-gated.
+
+```http
+POST /packages/{package_id}/install
+{"allow_replace": true, "restore_point": "20261128T101500Z-manual.tar.gz"}
+```
 
 Response:
 

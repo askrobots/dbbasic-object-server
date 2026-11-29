@@ -639,6 +639,20 @@ curl -s -X POST https://dbbasic.example.com/packages/app-shell/install \
   -d '{"allow_replace": true}'
 ```
 
+To reinstall many packages (e.g. every one after an upgrade), take one
+backup and have each install reuse it instead of writing a full archive per
+package (about 237 MB each on a 3.3 GB data directory):
+
+```bash
+BACKUP=$(curl -s -X POST https://dbbasic.example.com/admin/backups \
+  -H "Authorization: Token $DBBASIC_ADMIN_TOKEN" | python3 -c 'import json,sys; print(json.load(sys.stdin)["backup"]["id"])')
+for pkg in $(ls packages); do
+  curl -s -X POST "https://dbbasic.example.com/packages/$pkg/install" \
+    -H "Authorization: Token $DBBASIC_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+    -d "{\"allow_replace\": true, \"restore_point\": \"$BACKUP\"}"
+done
+```
+
 (swap `app-shell` for whichever package changed; `DBBASIC_ENABLE_PACKAGE_INSTALLS`
 must be `true`). Check the response's `install.objects[].status` — `"updated"`
 means a real change landed, `"unchanged"` means nothing to sync. Read

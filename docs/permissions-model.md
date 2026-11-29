@@ -605,7 +605,9 @@ package that is not installed or whose files are not on this box). The
 report is read-only.
 
 **Upgrading a box that predates this:** reinstall each installed package
-(`POST /packages/{id}/install` with `{"allow_replace": true}`), read
+(`POST /packages/{id}/install` with `{"allow_replace": true}`; take one
+`POST /admin/backups` first and add `"restore_point": "<backup id>"` to each
+install so the run does not write a full archive per package), read
 `permission_retractions` in each response, then read
 `GET /permissions/unshipped` once and decide about whatever is left.
 

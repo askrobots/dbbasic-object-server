@@ -54,7 +54,9 @@ On upgrade, per object/schema, three-way compare `old_baseline` vs `live` vs
 `allow_replace` means "fast-forward the pristine ones." Discarding a
 customization requires a separate explicit force. The existing version stores
 (`object_versions`, `object_schema_versions`) are the undo; the install
-restore point is the rollback. A "reconcile inbox" (Scroll screen + CLI list)
+restore point is the rollback (when reinstalling many packages, name one
+shared backup with `"restore_point"` rather than writing an archive each; see
+`single-vm-deployment.md`). A "reconcile inbox" (Scroll screen + CLI list)
 holds parked conflicts — upgrades never block on them.
 
 **Permission rules** follow the same comparison with one difference in
