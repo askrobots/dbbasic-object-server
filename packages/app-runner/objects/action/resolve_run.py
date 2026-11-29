@@ -59,6 +59,7 @@ import os
 
 import object_access
 import object_claims
+import object_collections
 import object_records
 import object_template_runs
 import object_wallet
@@ -107,8 +108,17 @@ def POST(request):
 
     try:
         run = object_records.get_collection_record(RUNS, run_id, base_dir=base)
-    except Exception:
+    except (object_records.RecordNotFoundError,
+            object_records.InvalidRecordIdError,
+            object_collections.CollectionNotFoundError):
         return {"status": 404, "error": f"There is no run {run_id!r}."}
+    except Exception as exc:
+        # Unreadable is not missing: "there is no run" told somebody whose
+        # money a parked run holds that it did not exist.
+        return {"status": 503,
+                "error": (f"Run {run_id} could not be read right now "
+                          f"({str(exc)[:120]}), so nothing was decided. Try "
+                          f"again in a moment.")}
     if run is None:
         return {"status": 404, "error": f"There is no run {run_id!r}."}
 

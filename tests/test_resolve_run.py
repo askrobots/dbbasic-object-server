@@ -232,6 +232,28 @@ def test_an_unknown_run_is_a_404(tmp_path, monkeypatch):
     assert resolve({"run_id": "nope", "decision": "charge"})["status"] == 404
 
 
+def test_a_run_that_cannot_be_read_is_a_503_not_a_404(tmp_path, monkeypatch):
+    """Any error reading the run answered "There is no run": somebody
+    holding a parked run's money was told it did not exist. Unreadable is
+    an unknown -- 503, nothing written, and the same request goes through
+    once the run reads again."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    real = object_records.get_collection_record
+
+    def failing(collection, *args, **kwargs):
+        if collection == "template_runs":
+            raise OSError("simulated: template_runs unreadable")
+        return real(collection, *args, **kwargs)
+
+    monkeypatch.setattr(object_records, "get_collection_record", failing)
+    refused = resolve({"run_id": "r1", "decision": "charge"})
+    monkeypatch.setattr(object_records, "get_collection_record", real)
+    assert refused["status"] == 503, refused
+    assert "There is no run" not in refused["error"]
+    assert kinds(data_dir) == ["hold"]
+    assert resolve({"run_id": "r1", "decision": "charge"})["ok"]
+
+
 def test_resolving_never_contacts_a_provider(tmp_path, monkeypatch):
     """The standing refusal survives: a resolution verb settles MONEY
     against a fate somebody established by other means. It is not a
