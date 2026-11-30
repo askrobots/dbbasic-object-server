@@ -6,6 +6,24 @@ a deploy pipeline. It is written for humans and AI tools that generate
 packages. The runtime contract details live in `runtime-contract.md#packages`;
 this page is the authoring workflow.
 
+## Find Your Task
+
+| I want to... | Go to |
+|---|---|
+| check a change as different people, with permissions enforced | [Try Your Change](#try-your-change) (`scripts/try_package.py`) |
+| see which rows and labels a page would list for someone | [Try Your Change](#try-your-change), `--rows` |
+| let a role read every row while only owners write | [Recipes](#a-role-reads-every-row-while-only-owners-write) |
+| count "my queue" on the menu or home page | [Recipes](#a-count-over-rows-i-own-or-am-assigned), [Attention](#attention-attention) |
+| freeze fields once a record is settled | [Recipes](#freeze-some-fields-once-a-record-is-settled) |
+| add a field and show it in a list | [Recipes](#add-a-field-and-show-it-in-a-list-page) |
+| make a value unique, required only in some state, or bounded | [Add a field](#add-a-field-and-show-it-in-a-list-page) links each rule |
+| refuse a write on the date, on another field, or on another collection | [What can't be declared](#what-cant-be-declared) |
+| change a page or route I already shipped | [Changing a seeded row in a new version](#changing-a-seeded-row-in-a-new-version) |
+| decide what to bump in `version` | [Which version to bump](#which-version-to-bump) |
+| know why an integer comes back as `"4"` | [What a record looks like on the wire](#what-a-record-looks-like-on-the-wire) |
+| my test failed after I added a field, a dependency or a version | [A failing pin on a pure addition is a test bug](#what-a-schemas-version-does) |
+| install, dry-run, restore | [What install does](#what-install-actually-does-today), [Authoring workflow](#authoring-workflow) |
+
 ## What A Package Is
 
 A package is a directory under `packages/` (or `DBBASIC_PACKAGES_DIR`) with a
@@ -102,12 +120,13 @@ Installs are deliberately conservative:
 - `seed` TSV is **merged by `id`**: a collection with no records takes the
   whole file; a collection that already holds records gets only the seed rows
   whose `id` it does not have (reported `status: "merged"`, or `"skipped"`
-  when nothing was new). A row that is already there is never touched, so a
-  reinstall never overwrites live data and never blocks the install, and
-  **changing a seeded row in a new package version does not change the row on
-  a box that already has it** (this is why editing a shipped view or route
-  record needs a new `id`, or an edit through the API, to take effect on
-  an upgrade). A row the collection refuses (a `unique` key live data already
+  when nothing was new). A row that is already there is never overwritten
+  with something an operator changed, so a reinstall never destroys live
+  data and never blocks the install. A column the package itself changed in
+  the new version, and nobody has edited since the install wrote it, is
+  refreshed; an edited one is kept and reported (`replaced` / `kept` on the
+  seed entry): see [Changing a seeded row in a new
+  version](#changing-a-seeded-row-in-a-new-version). A row the collection refuses (a `unique` key live data already
   holds, a value its schema rejects) is listed under `rejected` in the result
   and the rest still merge. This is what makes an in-place upgrade safe:
   reinstall with `allow_replace` to ship new object code, a migrated schema,
@@ -407,6 +426,14 @@ usually is), declare the count instead of writing a provider — see
 - `nav_id` is optional: the `nav_entries` row this count decorates, so the
   app list itself reads "Invoices — 5 overdue" with no second surface to
   maintain. Omit it when the package ships no door at all (app-intake).
+  **Two queues may name one door, and its badge is their sum**: a person with
+  one deal they own and one assigned to them, as two sources on `nav_id:
+  "deals"`, sees `2` on the Deals entry (the entry's `severity` is the
+  loudest of the two and its `detail` joins theirs). Before 2026-11 the
+  louder queue won and the other was silently dropped. Each queue still has
+  its own row, with its own count, in `attention`. Because they are added, a
+  row that matches both queues is counted twice on the badge: make the
+  queues disjoint, or put the union in one provider.
 - `group` is free text, default `Apps`, and uses the same house groups as
   `nav`.
 - `severity` is `normal` | `warning` | `urgent`, default `normal`, and is
@@ -744,13 +771,45 @@ change.** Assert the fields, the rules and the views the test is about, or
 `schema["version"] >= N` when the history is the point. Two package tests
 (`tests/test_app_contacts_package.py`, `tests/test_app_tasks_package.py`)
 pinned the exact number, so every schema edit meant editing a test for no
-reason; they now say `>=`. A few older package tests still pin their own
-schema's number; if one fails only on the number after you bumped it, the test
-is what is wrong.
+reason; every `tests/test_app_*_package.py` now says `>=`. If a test of
+yours fails only on the number after you bumped it, the test is what is wrong.
 
-The `version` in `dbbasic-package.json` is a different thing: the package's
-release, recorded in its install baseline and in the install changelog. Bump
-that on any content change.
+**A failing pin on a pure addition is a test bug.** Adding a field to a
+form, a column to `list_fields`, a value to an enum, a dependency, a second
+permission file, a schema or a seed to a package, or bumping a version, must
+not turn a test red. The `tests/test_app_*_package.py` files used to say
+`forms.default.fields == [...]`, `dependencies == [{"id": "app-projects"}]`
+and `package["version"] == "0.6.0"`, so each of those additions broke a test
+that only meant to say "these are still here". They now assert what matters:
+`tests/package_pins.py` has `assert_includes_in_order(actual, expected)` (every
+expected member present, in the order named, extras allowed) and
+`version_at_least`, and sets are compared with `>=`. If your addition fails an
+exact-equality pin on a list, a set of collections or a version, relax the
+pin the same way; do not add your value to the expected list. **Keep exact
+equality for what must not change**: a permission rule, a `transitions`
+target set, a hidden field, a money amount. Those are behaviour and
+security, and an addition that touches them should fail until a person
+decides it is intended.
+
+### Which version to bump
+
+The `version` in `dbbasic-package.json` is a different thing from a schema's:
+the package's release, recorded in its install baseline and in the install
+changelog. Bump it on any content change. Neither number is compared by the
+installer (content hashes decide what changes), so these are conventions the
+next reader relies on:
+
+| You changed | Package `version` | Schema `version` |
+|---|---|---|
+| a field added to `deals.json` (the recipe above) | `0.1.0` to `0.2.0` | `1` to `2` |
+| only an object's code, a seeded row or a rule's `reason` | `0.2.0` to `0.2.1` | unchanged |
+| only a permission rule or a view's blocks | `0.2.1` to `0.3.0` if behaviour changed for someone, else `0.2.2` | unchanged |
+| a field renamed or removed, a rule tightened over rows that already exist | `0.3.0` to `0.4.0` (or `1.0.0` once you have promised stability), and say in `description` what an operator must do | `2` to `3` |
+
+Patch for a fix nobody has to react to, minor for something added or changed
+that people can see, and the description for anything an operator must act on.
+Then reinstall with `allow_replace` (an install of a package that already has
+objects or schemas on disk is refused without it).
 
 ## Try Your Change
 
@@ -775,7 +834,12 @@ python scripts/try_package.py deals \
 
 - A package name that lists `dependencies` found beside it installs those
   first (`app-nav`, `app-views`, ...). Other packages directories:
-  `--packages-dir`.
+  `--packages-dir`. To see what your change did, run the same calls against the
+  unchanged package: `git worktree add ../before HEAD` gives you the old
+  tree, `--packages-dir ../before/packages` runs the old version while the
+  plain command runs your edited one, and a diff of the two outputs (add
+  `--brief`) is the behaviour change. The packages beside the one you name
+  (its dependencies) come from the same directory.
 - `--user NAME[:ROLE,ROLE]` makes a user. A role is just a name; a rule's
   `"principal": "role:auditor"` matches users whose roles include `auditor`.
   Roles live on the user record (`data/identity/users.tsv`): set them when the
@@ -789,6 +853,31 @@ python scripts/try_package.py deals \
 - A call is `USER METHOD PATH [JSON]`; USER is a `--user` name, `admin` (the
   admin token) or `anon` (no credentials). Each answer prints as its status and
   JSON. `$last_id` in a path is the id of the record the previous call returned.
+- **`--brief`** prints one line per call instead of the JSON:
+  `ann POST /collections/deals/records -> 400  Record field 'title' is required`,
+  the status, then the error (and its `code`, when it has one). Use it for a
+  run of many calls; leave it off to read one full answer.
+- **`--rows 'USER ROUTE'`** shows what a seeded page's list blocks would put on
+  screen for that person: for each `list` block, the rows the person may read
+  and the title and subtitle each row would carry (`title_field`,
+  `subtitle_field`, `subtitle_label`, else the first non-empty of `title`,
+  `name`, `label`, `subject`, `body`, `text`, `content`, `message`,
+  `description`, `email`, then the id). Pages are drawn in the browser by
+  JavaScript, which this does not run, so the script computes the labels with a
+  Python copy of the list renderer's rules (a test fails if the two default
+  orders drift apart). It checks the data and the labels, not the layout: a
+  `table` collection prints its `list_fields` columns instead (a table ignores
+  `title_field` and `subtitle_field`), board, tree and calendar modes are not
+  previewed, and the search box is not reproduced. For anything visual, open
+  the page in a browser. Example:
+  `--rows 'ann /notes'` after `--call 'ann POST /collections/notes/records {"content": "hi", "owner_id": "ann"}'`.
+- **Pages need `DBBASIC_ENABLE_SITE_ROUTES=true`.** A seeded view is served
+  through a `site_routes` row, and routes are off by default, so without the
+  variable `ann GET /notes` is `404 Not found`. Run
+  `DBBASIC_ENABLE_SITE_ROUTES=true python scripts/try_package.py ...` (and
+  start a real server with it set) to get the page. What comes back is the page
+  shell, not the rows, which the browser fetches afterwards; `--rows` does not
+  need the variable, because it reads the `views` records directly.
 - **A create must send `owner_id`** (or whichever field the collection's rule
   filters on), set to the caller's own id. The record API does not fill it in
   for you, and a create is judged against the rule's `row_filter` like any other
@@ -817,6 +906,41 @@ with Sandbox(["deals"]) as box:
 Putting your package under `packages/` also lets the DRON test check it
 (`python -m pytest tests/test_dron_schema.py -k deals`), which is how a
 misspelt key is found, since the loader drops what it does not know.
+
+## What A Record Looks Like On The Wire
+
+Records are stored in TSV files, so **every value a record API returns is a
+string**. This is the storage representation, not a bug in one endpoint, and it is
+what every record surface returns today:
+
+```text
+POST {"title": "x", "amount_cents": 500, "is_public": true}
+ -> {"record": {"title": "x", "amount_cents": "500", "is_public": "true", ...}}
+```
+
+- **Integers and numbers** come back as `"500"`, `"5.5"`; **booleans** as
+  exactly `"true"` or `"false"`. A field never written is absent from a
+  single record and an empty string `""` in a list: treat both as empty.
+  Dates and datetimes are ISO strings.
+- **What you may send** is looser than what you get back: a JSON number
+  or a numeric string for an `integer` field (`500` or `"500"`; `"5.5"` is
+  refused `400 ... must be an integer`), and for a `boolean` a JSON boolean or
+  `"true"`, `"yes"` or `1`, which are all stored as `"true"`.
+- **Filters and the counts that use them** compare the stored text:
+  `?amount_cents=500` and `{"status": "open"}` match exactly. Ordered
+  filters (`?amount_cents.gte=100`) parse the cell by the field's type. Never
+  compare `"10"` and `"9"` as strings in a client; convert first.
+- **Clients convert using the schema.** `GET /api/schema/<collection>` lists
+  every field with its `type` (`integer`, `number`, `boolean`, `date`,
+  `datetime`, `enum`, `text`, ...). A generic client reads it once and
+  converts: `parseInt` for `integer` (money is integer cents; do not use
+  floats), `value === "true"` for `boolean`, `new Date` for dates. The shipped
+  list and form pages read the same endpoint for their cell formatting.
+- Responses carry a few real numbers beside the records (`total`, `count`,
+  `limit`, `offset`); those are JSON numbers.
+
+`tests/test_package_recipes.py` checks each claim above against the `deals`
+package and `app-notes`.
 
 ## Recipes
 
@@ -966,6 +1090,18 @@ A deal that is both owned and assigned to the same person counts in both
 queues: they are two numbers, not a union. If you need the union as one number,
 that is a provider object (`COUNT`), below.
 
+To put the number on the app list too, give the package a door and name it from
+both entries (`"nav_id": "deals"` in each of the two `attention` entries above):
+
+<!-- recipe: deals-nav -->
+```json
+{"nav": [{"id": "deals", "label": "Deals", "path": "/deals", "group": "Work"}]}
+```
+
+`GET /objects/action_nav_entries` then returns the Deals entry with `count` `2`
+for `ann` and `3` for `bob` (2 assigned + 1 owned): **the badge is the sum of
+every queue that names the door**, while `attention` keeps the two rows apart.
+
 ### Freeze some fields once a record is settled
 
 `locked_when` freezes a record while its **stored** state matches `when`. Two
@@ -1017,7 +1153,13 @@ next two:
 
 1. `fields`: `{"name": "priority", "type": "enum", "enum": ["low", "normal",
    "high"], "default": "normal", "label": "Priority"}`. The record API accepts,
-   validates and returns it from here.
+   validates and returns it from here. Rules a field can carry, each in
+   [`validation-and-logic.md`](validation-and-logic.md): `required`, `enum`,
+   `validation.min_length` / `max_length` / `pattern`, `validation.min` /
+   `max` and `exclusive_min` / `exclusive_max` ([strict bounds](validation-and-logic.md#strict-bounds-and-conditional-required-fields)),
+   `validation.required_when` (non-blank only while the record is in a given
+   state, same section), and a root-level `unique` key
+   ([uniqueness](validation-and-logic.md#uniqueness--declared-in-the-schema-enforced-inside-the-write-lock)).
 2. `forms.default.fields`: add `"priority"`. When a schema lists form fields,
    a field not listed is not on the form.
 3. `views.list_fields`: add `"priority"`. This is what the **table** list
@@ -1041,6 +1183,114 @@ priority reads `normal`; **a deal written before the change has no value** (a
 `default` fills new writes, not old rows), so `?priority=normal` does not list
 it. Backfill old rows with an update if the page should show a value for them.
 A value outside the enum is refused `400 Record field 'priority' must be one of: low, normal, high`.
+
+**Required fields must be in every create.** A field with `"required": true`
+makes a create without it a `400`, and the generated form is not the only
+caller: your `try_package.py --call` is too. On a real package:
+
+```sh
+python scripts/try_package.py app-contacts --user ann --brief \
+  --call 'ann POST /collections/contacts/records {"last_name": "Lee", "owner_id": "ann"}' \
+  --call 'ann POST /collections/contacts/records {"first_name": "Ada", "owner_id": "ann"}'
+# ann POST /collections/contacts/records -> 400  Record field 'first_name' is required
+# ann POST /collections/contacts/records -> 201
+```
+
+A field you make `required` later therefore breaks every caller that does not
+send it yet; add it as optional, backfill, then require it.
+
+**What happens to rows that are already there when you add a rule.** None
+is rewritten, and none is removed:
+
+- `unique`: existing duplicates stay and stay editable; no further holder of
+  the key is admitted. `object_records.find_unique_violations(collection,
+  base_dir=...)` lists them; run it before you ship the declaration and merge
+  or delete what it reports.
+- `required_when`, `min` / `max`: a row that already breaks the rule stays on
+  file but is **refused on its next write**, whatever that write changes,
+  until it conforms ([validation-and-logic.md](validation-and-logic.md#strict-bounds-and-conditional-required-fields)).
+- `locked_when`: it looks at the stored state, so a row already in a matching
+  state is frozen from the moment the rule lands.
+
+## What Can't Be Declared
+
+Schemas, permission rules, `where` filters and seeded views say a great deal
+without code. They do not say these, and a package that needs one is not
+doing something wrong: it needs the tool in the right-hand column.
+
+| You want | Why a declaration cannot say it | Use |
+|---|---|---|
+| "close date must not be in the past", "after its date", "older than X" as a rule on a write | no schema rule, `required_when`, `locked_when` or permission filter reads the clock | a **locked check** that reads the record and the clock (below) |
+| the same, as a **count** ("invoices over a week old") | | an `attention` declaration with `{"op": "older_than_days", "value": 7}` (counts only; [Declared counts](#declared-counts-collection--where)) |
+| a status that changes **by itself** when time passes (`open` to `overdue`) | nothing runs on a record because time passed | a scheduled object in the daemon (time-driven state belongs to the daemon, [`logic-decisions.md`](logic-decisions.md)); a check only decides at write time |
+| `OR` / `NOT` in a `where` or a `row_filter` | entries are ANDed. There is no OR and no NOT, by decision; do not ask a package to work around it | two entries (two queues, two rules: rules already add up), `ne` conditions for "not one of these", or a provider object |
+| comparing two fields (`end_on > start_on`, `taken <= capacity`) | a bound is a constant | a locked check on the record's own fields |
+| "forbidden when" (a lost deal must have **no** reason code) | `required_when` asks for non-blank, never blank | a locked check |
+| a rule that needs rows of **other** collections (a sum against a ceiling) | | a locked check with `reads` ([Locked checks](validation-and-logic.md#locked-checks--a-decision-across-collections-made-inside-the-write-lock)) |
+| a rule about **who** may do it, that no row filter can state | | a pre-write hook, which gets the caller; a check never does |
+
+### A check that reads the record and the clock
+
+A locked check is a function the schema names and the platform calls inside
+the write lock, for every writer (HTTP, MCP, handlers, the daemon, imports),
+and a refusal writes nothing. This one refuses a deal whose `close_on` is in
+the past. Add to `dbbasic-package.json`, and to `deals.json`:
+
+<!-- recipe: deals-close-date -->
+```json
+{
+  "manifest": {"objects": [{"id": "hook_deals", "path": "objects/hook/deals.py"}]},
+  "schema": {
+    "fields": [{"name": "close_on", "type": "date", "label": "Close on"}],
+    "locked_checks": [
+      {"name": "close_date", "object": "hook_deals", "function": "LOCKED_CHECK",
+       "on": {"create": true, "update": ["close_on"], "delete": false}}
+    ]
+  }
+}
+```
+
+and `packages/deals/objects/hook/deals.py`:
+
+<!-- recipe: deals-close-check -->
+```python
+from datetime import date
+
+
+def LOCKED_CHECK(request):
+    close_on = (request.get("record") or {}).get("close_on", "")
+    if close_on and close_on < date.today().isoformat():
+        return {"error": "A deal cannot close in the past.", "status": 409}
+    return None
+```
+
+What to know, each verified in `object_records` and by
+`tests/test_package_recipes.py`:
+
+- **A check may read the current time.** It is ordinary Python, loaded
+  without a sandbox; the only things it may not do are write or run another
+  object. Dates are `YYYY-MM-DD` strings, which sort in date order, and the
+  `record` it receives holds strings (see [the wire](#what-a-record-looks-like-on-the-wire)).
+- **`record` is the row as it will be stored** (on an update, the stored row
+  with the changes applied); `existing` is the row on file, read under the
+  lock (`None` on a create). Return `None` to allow, or `{"error": "...",
+  "status": 409}` (any 4xx) to refuse. The refusal reaches the client as `409
+  {"code": "check_refused", "check": "close_date", "error": "A deal cannot
+  close in the past."}`.
+- **It decides at write time only**, and only for writes `on` selects. Here
+  `update: ["close_on"]` means a deal whose date has since passed can still
+  have its title changed, and is judged again the moment its date is touched.
+  A rule that must hold as time passes is not a write rule.
+- **The object does not have to live in the same package** as the schema: it
+  is looked up by id among the installed objects. Shipping it beside the schema
+  is the convention, and a check in another package needs that package in
+  `dependencies`. Install does **not** check that the object exists; a check
+  whose object is missing refuses every write it selects with `503
+  check_unavailable`, which is why the recipe is tried before it is shipped.
+- A check with `reads` (other collections) also takes a lock that every write
+  to those collections takes; a check of the record's own fields needs none
+  and costs one `flock` round trip. Details, failure modes and cost:
+  [Locked checks](validation-and-logic.md#locked-checks--a-decision-across-collections-made-inside-the-write-lock).
 
 ## Seeded Views And Site Routes
 
@@ -1091,10 +1341,51 @@ and it is not installed for you), and run the server with
 `DBBASIC_ENABLE_SITE_ROUTES=true` (routes are off by default; see
 [`site-routing.md`](site-routing.md)). Each view's `route` and its
 `site_routes` row must say the same pattern: the renderer finds the view by
-matching the request against the views' `route` columns. Two reminders from the
-install section: seed rows are merged by `id`, so changing a row of a shipped
-view on a box that has it needs a new id; and the TSV cannot hold a tab or a
+matching the request against the views' `route` columns. Two reminders: a
+changed row of a shipped view reaches boxes that already have it by the rule
+in the next section (keep the `id`), and the TSV cannot hold a tab or a
 newline inside `blocks`, so keep each block list on one line.
+
+### Changing a seeded row in a new version
+
+Keep the row's `id`, put the new value in the seed file, bump the package
+`version` and reinstall as for any upgrade (`allow_replace`). Do **not** add a
+second row for the same route: two views answering one `route` collide, and
+the renderer takes the first it finds. The install decides **column by column**, so a
+box's own edits are never lost:
+
+- At every install it records, for each seeded row and column, a hash of what
+  the package shipped and of what the row held right after it was written
+  (`data/package_baselines/<package>.json`, key `seed_rows`; hashes, never
+  the values). `id`, `created_at` and `updated_at` are not tracked.
+- A column the new version changed, whose live value is still what the last
+  install wrote, is **replaced**. The seed entry of the install result lists
+  those ids under `replaced`, and its `status` is `merged`.
+- A column the new version changed, whose live value is something else (an
+  operator edited it through the API or a form), is **kept**. It is listed
+  under `kept` (`id`, `columns`, `reason: "edited"`) and as a warning in the
+  result, and the install goes on. The same column the package did *not*
+  change is never touched, edited or not, and says nothing.
+- A box installed before rows were tracked has no baseline, and an edit looks
+  exactly like an old default. A row there that already equals the new value
+  is adopted silently; one that differs is **kept** with `reason: "no
+  baseline"`. Once it matches (edit it by hand, e.g. `PUT
+  /collections/views/records/view_notes` with the new `blocks`, or delete it
+  and reinstall so the shipped row comes back) later versions flow.
+- A row the collection refuses to update is kept with the refusal's code, and
+  never fails the install.
+
+Example: `view_notes` ships `[{"kind": "list", "collection": "notes"}]`. Version
+0.2.0 adds `"subtitle_field": "owner_id"` to its `blocks`. A box that never
+touched the row gets the new `blocks` on reinstall; a box whose operator
+retitled the page keeps that title and still gets the new `blocks`; a box
+whose operator rewrote `blocks` keeps theirs and the install says so. A page
+and its route are two seed rows (`views` and `site_routes`): if you change a
+`route`, change both, and each is decided on its own. A row removed from the
+seed file stays on boxes that have it, and a row an operator deleted is
+added back by the next install, as before. `tests/test_seed_row_upgrade.py`
+runs every case above. Check what your own change does with `--rows` (see
+[Try Your Change](#try-your-change)) on a box built from the old version.
 
 **Blocks.** `kind` is one of `list`, `form`, `detail`, `related`, `thread`,
 `count`, `aggregate`, `markdown`, `reader`, `object`. An unknown kind or key is

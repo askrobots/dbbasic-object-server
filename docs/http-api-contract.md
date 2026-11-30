@@ -2175,6 +2175,12 @@ gated for now. Missing collections return `404`; unsafe collection names return
 
 ## Collection Records
 
+**Every field value in a record is a string**, whatever its schema `type`: an
+`integer` written as `500` is returned as `"500"` and a `boolean` as `"true"` or
+`"false"` (storage is TSV). Clients convert with the field `type` from
+`GET /api/schema/{collection}`; see [What a record looks like on the
+wire](package-authoring.md#what-a-record-looks-like-on-the-wire).
+
 List records:
 
 ```http

@@ -86,7 +86,8 @@ read-only field.
 **What they do not do.** They cannot say "forbidden when" (a loss move must have
 *no* destination) or compare two fields (`taken <= capacity`), and `required_when`
 asks for non-blank, not for a particular value. Those stay in a hook or a
-[locked check](#locked-checks--a-decision-across-collections-made-inside-the-write-lock).
+[locked check](#locked-checks--a-decision-across-collections-made-inside-the-write-lock). The whole list of what a declaration cannot say, and the tool for each, is
+[What can't be declared](package-authoring.md#what-cant-be-declared).
 
 ### Known gaps
 

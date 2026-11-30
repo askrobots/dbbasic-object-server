@@ -182,3 +182,54 @@ def test_a_bad_call_is_a_usage_error_not_a_traceback(packages, capsys, argv, mes
     code = try_package.main(argv[:1] + ["--packages-dir", str(packages)] + argv[1:])
     assert code == 2
     assert message in capsys.readouterr().err
+
+
+def test_brief_prints_one_line_per_call_with_the_error_and_its_code(packages, capsys):
+    code = try_package.main([
+        "widgets", "--packages-dir", str(packages), "--brief", "--user", "ann",
+        "--call", 'ann POST /collections/widgets/records {"owner_id": "ann"}',
+        "--call", "anon GET /collections/widgets/records",
+    ])
+    lines = [line for line in capsys.readouterr().out.splitlines()
+             if line.startswith(("ann ", "anon "))]
+    assert code == 0
+    assert lines[0] == "ann POST /collections/widgets/records -> 400  Record field 'title' is required"
+    assert lines[1].startswith("anon GET /collections/widgets/records -> 403  forbidden ")
+
+
+def test_the_default_row_title_order_is_the_one_the_browser_uses():
+    """`--rows` is a Python mirror of the list renderer's `cardTitle`. If the
+    JavaScript's default order changes and the mirror does not, `--rows`
+    tells a developer their rows are labelled one way while the page labels
+    them another, which is worse than not having `--rows`."""
+    import re
+    from pathlib import Path
+    source = (Path(__file__).resolve().parents[1]
+              / "packages" / "app-theme" / "objects" / "site" / "list.py").read_text()
+    chain = re.search(r"const auto = (r\.\w+(?:\s*\|\|\s*r\.\w+)+);", source).group(1)
+    assert tuple(re.findall(r"r\.(\w+)", chain)) == try_package.AUTO_TITLE_FIELDS
+
+
+def test_row_labels_follow_the_blocks_title_and_subtitle_fields():
+    record = {"id": "n1", "content": "hello", "owner_id": "ann", "title": ""}
+    assert try_package.row_title({}, record) == "hello"          # '' is skipped, as in JS ||
+    assert try_package.row_title({"title_field": "owner_id"}, record) == "ann"
+    assert try_package.row_title({"title_field": "missing"}, record) == "(none)"
+    assert try_package.row_title({}, {}) == "(untitled)"
+    assert try_package.row_subtitle({}, record) == ""
+    assert try_package.row_subtitle({"subtitle_field": "owner_id"}, record) == "ann"
+    assert try_package.row_subtitle(
+        {"subtitle_field": "owner_id", "subtitle_label": "By"}, record) == "By: ann"
+
+
+def test_rows_shows_what_each_person_would_see_in_a_seeded_list(capsys):
+    code = try_package.main([
+        "app-views", "app-notes", "--user", "ann", "--user", "bob", "--brief",
+        "--call", 'ann POST /collections/notes/records {"content": "first note", "owner_id": "ann"}',
+        "--rows", "ann /notes", "--rows", "bob /notes", "--rows", "ann /nowhere",
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "list notes as ann: 1 row(s)" in out and "    first note" in out
+    assert "list notes as bob: 0 row(s)" in out
+    assert "no view has the route /nowhere" in out

@@ -24,6 +24,24 @@ running, no network), against a throwaway data directory, with the same
 settings a production box has. Nothing outside the scratch directory is
 written, and the process environment is put back afterwards.
 
+`--brief` prints one line per call (`USER METHOD PATH -> STATUS`, plus the
+error and its code when the answer has one) instead of the whole JSON: use it
+when you are checking twenty calls, and drop it to read one answer in full.
+
+`--rows 'USER ROUTE'` shows what a seeded page's list blocks would put on
+screen for that person: the row title and subtitle each list block labels its
+rows with. The page itself is drawn in the browser by JavaScript, which this
+script does not run (and must not: no JS engine), so rows are computed here
+by a Python mirror of the rules in packages/app-theme/objects/site/list.py
+(`title_field` / `subtitle_field` / `subtitle_label`, else the first of the
+default title fields). tests/test_try_package.py pins the mirror's default
+field order against that file. It is a check on the data and the labels, not
+a screenshot: layout, filters typed into the search box and a table mode's
+cell formatting are not reproduced (a table-mode collection prints its
+`list_fields` columns instead). Routes with a `{capture}` are matched by
+pattern. Pages are served only with DBBASIC_ENABLE_SITE_ROUTES=true on a real
+server; this does not need it, because it reads the `views` records directly.
+
 What it does NOT do: run the daemon, so no schedules, no attention rollup and
 no event handlers fire (they are off on a stock install too; see AGENTS.md);
 and it does not start a server. `--data-dir DIR` keeps the data where you can
@@ -47,6 +65,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -251,6 +270,109 @@ async def _asgi(
     )
 
 
+# The label a list row gets when its block names no `title_field`: the first of
+# these that is non-empty, then the id. A mirror of `cardTitle` in
+# packages/app-theme/objects/site/list.py (a test compares the two).
+AUTO_TITLE_FIELDS = ("title", "name", "label", "subject", "body", "text",
+                     "content", "message", "description", "email", "id")
+DEFAULT_ROW_CAP = 50
+
+
+def row_title(block: dict[str, Any], record: dict[str, Any]) -> str:
+    field = block.get("title_field")
+    if field:
+        value = record.get(field)
+        return "(none)" if value in (None, "") else str(value)
+    for name in AUTO_TITLE_FIELDS:
+        if record.get(name):
+            return str(record[name])
+    return "(untitled)"
+
+
+def row_subtitle(block: dict[str, Any], record: dict[str, Any]) -> str:
+    field = block.get("subtitle_field")
+    if not field:
+        return ""
+    value = record.get(field)
+    if value is None:
+        return ""
+    label = f"{block['subtitle_label']}: " if block.get("subtitle_label") else ""
+    return f"{label}{value}"
+
+
+def _route_matches(route: str, path: str) -> bool:
+    pattern = "^" + re.sub(r"\\\{\w+(?::\w+)?\\\}", "[^/]+", re.escape(route)) + "$"
+    return re.match(pattern, path) is not None
+
+
+def view_rows(box: "Sandbox", user: str, route: str) -> list[str]:
+    """Lines describing what each `list` block of the page at `route` would
+    draw for `user` (see the docstring at the top of this file)."""
+    _, views = box.call("admin", "GET", "/collections/views/records?limit=500")
+    records = views.get("records", []) if isinstance(views, dict) else []
+    matches = [v for v in records if v.get("route") and _route_matches(v["route"], route)]
+    if not matches:
+        return [f"no view has the route {route} (is app-views installed, and the view seeded?)"]
+    view = sorted(matches, key=lambda v: ("{" in v["route"], v["route"]))[0]
+    try:
+        blocks = json.loads(view.get("blocks") or "[]")
+    except ValueError as exc:
+        return [f"view {view.get('id')}: its blocks are not valid JSON: {exc}"]
+    lines = [f"view {view.get('id')} ({view['route']}): {view.get('title', '')}"]
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("kind") != "list":
+            lines.append(f"  [{block.get('kind') if isinstance(block, dict) else '?'} block: not previewed]")
+            continue
+        collection = block.get("collection", "")
+        query = "limit=500" + "".join(
+            f"&{k}={v}" for k, v in (block.get("where") or {}).items())
+        status, body = box.call(user, "GET", f"/collections/{collection}/records?{query}")
+        if status != 200 or not isinstance(body, dict):
+            lines.append(f"  [list {collection}: {user} gets {status}; the page would say \"Not available\"]")
+            continue
+        rows = list(body.get("records", []))
+        _, schema = box.call(user, "GET", f"/api/schema/{collection}")
+        schema_body = schema.get("schema") if isinstance(schema, dict) else None
+        schema_body = schema_body if isinstance(schema_body, dict) else {}
+        views_cfg = schema_body.get("views") or {}
+        mode = views_cfg.get("list_mode", "")
+        sort_field = block.get("sort_by") or "created_at"
+        reverse = not (block.get("sort_by") and block.get("sort_dir") == "asc") and block.get("sort") not in ("oldest", "asc")
+        rows.sort(key=lambda r: str(r.get(sort_field) or ""), reverse=reverse)
+        cap = block.get("row_limit") if block.get("row_limit") is not None else DEFAULT_ROW_CAP
+        lines.append(f"  list {collection} as {user}: {len(rows)} row(s), mode {mode or 'cards'}")
+        if mode in ("board", "tree", "calendar"):
+            lines.append(f"    (the {mode} mode draws these rows another way; not previewed)")
+            continue
+        if mode == "table":
+            columns = views_cfg.get("list_fields") or [f["name"] for f in schema_body.get("fields", [])]
+            lines.append("    columns: " + " | ".join(columns) + "  (a table ignores title_field/subtitle_field)")
+            for record in rows[:cap]:
+                lines.append("    " + " | ".join(str(record.get(c, "")) for c in columns))
+        else:
+            for record in rows[:cap]:
+                subtitle = row_subtitle(block, record)
+                lines.append(f"    {row_title(block, record)}" + (f"  /  {subtitle}" if subtitle else ""))
+        if len(rows) > cap:
+            lines.append(f"    ... {len(rows) - cap} more behind 'Show all'")
+    return lines
+
+
+def brief_line(user: str, method: str, path: str, status: int, payload: Any) -> str:
+    """`USER METHOD PATH -> STATUS`, plus the error and its code when there is one."""
+    line = f"{user} {method.upper()} {path} -> {status}"
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            code, message = error.get("code"), error.get("message")
+        else:
+            code, message = payload.get("code"), error
+        detail = " ".join(str(part) for part in (code, message) if part)
+        if detail:
+            line += f"  {detail}"
+    return line
+
+
 def parse_call(text: str) -> tuple[str, str, str, Any]:
     """`USER METHOD PATH [JSON]` -> (user, method, path, body or None)."""
     parts = text.strip().split(None, 3)
@@ -285,6 +407,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="where the packages are (default: packages/ in this repository)")
     parser.add_argument("--data-dir", type=Path, default=None,
                         help="keep the data here instead of in a temporary directory")
+    parser.add_argument("--brief", action="store_true",
+                        help="one line per call: 'USER METHOD PATH -> STATUS' and the error, if any")
+    parser.add_argument("--rows", action="append", default=[], metavar="'USER ROUTE'",
+                        help="print the row titles/subtitles the page at ROUTE would list for USER (repeatable)")
     parser.add_argument("--no-enforce", action="store_true",
                         help="leave permission enforcement off (only the admin token gets in)")
     args = parser.parse_args(argv)
@@ -306,11 +432,20 @@ def main(argv: list[str] | None = None) -> int:
                 status, payload = box.call(user, method, path, body)
                 if isinstance(payload, dict) and isinstance(payload.get("record"), dict):
                     last_id = str(payload["record"].get("id") or last_id)
-                print(f"\n{user} {method.upper()} {path}" + (f" {json.dumps(body)}" if body is not None else ""))
-                print(f"-> {status}")
-                print(payload if isinstance(payload, str) else json.dumps(payload, indent=2, sort_keys=True))
+                if args.brief:
+                    print(brief_line(user, method, path, status, payload))
+                else:
+                    print(f"\n{user} {method.upper()} {path}" + (f" {json.dumps(body)}" if body is not None else ""))
+                    print(f"-> {status}")
+                    print(payload if isinstance(payload, str) else json.dumps(payload, indent=2, sort_keys=True))
                 if status >= 500:
                     exit_code = 1
+            for text in args.rows:
+                parts = text.split()
+                if len(parts) != 2:
+                    raise SandboxError(f"--rows is 'USER ROUTE', got {text!r}")
+                print()
+                print("\n".join(view_rows(box, parts[0], parts[1])))
             return exit_code
     except (SandboxError, object_packages.PackageInstallError) as exc:
         print(f"error: {exc}", file=sys.stderr)

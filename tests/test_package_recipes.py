@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DOC = (ROOT / "docs" / "package-authoring.md").read_text(encoding="utf-8")
 BLOCK = re.compile(r"<!-- recipe: ([a-z-]+) -->\n```json\n(.*?)\n```", re.DOTALL)
 RECIPES = {name: json.loads(body) for name, body in BLOCK.findall(DOC)}
+PYTHON_BLOCK = re.compile(r"<!-- recipe: ([a-z-]+) -->\n```python\n(.*?)\n```", re.DOTALL)
+PYTHON_RECIPES = dict(PYTHON_BLOCK.findall(DOC))
 
 RECORDS = "/collections/deals/records"
 
@@ -31,10 +33,12 @@ def test_every_recipe_block_the_page_promises_is_there():
     assert set(RECIPES) == {
         "deals-manifest", "deals-schema", "deals-rules", "deals-auditor-rule",
         "deals-attention", "deals-assignee-rule", "deals-locked-when",
+        "deals-nav", "deals-close-date",
     }
+    assert set(PYTHON_RECIPES) == {"deals-close-check"}
 
 
-def build(tmp_path, *, auditor=False, attention=False, locked=False):
+def build(tmp_path, *, auditor=False, attention=False, locked=False, nav=False, close_check=False):
     """The deals package as the page assembles it, with the chosen recipes applied."""
     root = tmp_path / "packages"
     shutil.copytree(ROOT / "packages" / "app-nav", root / "app-nav")
@@ -51,6 +55,17 @@ def build(tmp_path, *, auditor=False, attention=False, locked=False):
         rules["rules"].append(RECIPES["deals-assignee-rule"])
     if locked:
         schema.update(RECIPES["deals-locked-when"])
+    if nav:
+        manifest.update(RECIPES["deals-nav"])
+        for entry in manifest["attention"]:
+            entry["nav_id"] = "deals"           # the page says: add this to both entries
+    if close_check:
+        recipe = RECIPES["deals-close-date"]
+        manifest.update(recipe["manifest"])
+        schema["fields"].extend(recipe["schema"]["fields"])
+        schema["locked_checks"] = recipe["schema"]["locked_checks"]
+        (package / "objects" / "hook").mkdir(parents=True)
+        (package / "objects" / "hook" / "deals.py").write_text(PYTHON_RECIPES["deals-close-check"] + "\n")
     (package / "dbbasic-package.json").write_text(json.dumps(manifest))
     (package / "schemas" / "deals.json").write_text(json.dumps(schema))
     (package / "permissions" / "rules.json").write_text(json.dumps(rules))
@@ -268,3 +283,68 @@ def test_the_seeded_view_and_route_examples_install_and_serve(tmp_path, monkeypa
         status, body = box.call("ann", "GET", "/deals/some-deal-id")
         assert status == 200 and "const VIEW_ID = 'view_deals_detail';" in body
         assert "RECORD_ID = 'some-deal-id'" in body
+
+
+def test_recipe_b_two_queues_on_one_nav_entry_are_summed_into_its_badge(tmp_path):
+    """The page says a door's badge is the total of every queue naming it."""
+    with Sandbox(["deals"], packages_dir=build(tmp_path, attention=True, nav=True)) as box:
+        box.add_user("ann")
+        box.add_user("bob")
+        create(box, "ann", "Ann one", assigned_to="bob")
+        create(box, "ann", "Ann two", assigned_to="bob")
+        create(box, "bob", "Bob one")
+        for who, expected in (("ann", 2), ("bob", 3)):
+            status, body = box.call(who, "GET", "/objects/action_nav_entries")
+            door = {entry["id"]: entry for entry in body["entries"]}["deals"]
+            assert (status, door["count"]) == (200, expected), who
+
+
+def test_recipe_e_a_check_can_read_the_record_and_the_clock(tmp_path):
+    from datetime import date, timedelta
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    with Sandbox(["deals"], packages_dir=build(tmp_path, close_check=True)) as box:
+        box.add_user("ann")
+        status, body = box.call("ann", "POST", RECORDS,
+                                {"title": "late", "owner_id": "ann", "close_on": yesterday})
+        assert (status, body["code"], body["check"]) == (409, "check_refused", "close_date")
+        assert body["error"] == "A deal cannot close in the past."
+        deal = create(box, "ann", "ok", close_on=tomorrow)
+        assert box.call("ann", "PUT", f"{RECORDS}/{deal}", {"title": "renamed"})[0] == 200
+        status, body = box.call("ann", "PUT", f"{RECORDS}/{deal}", {"close_on": yesterday})
+        assert (status, body["code"]) == (409, "check_refused")
+        assert box.call("ann", "PUT", f"{RECORDS}/{deal}", {"close_on": tomorrow})[0] == 200
+        assert box.call("ann", "POST", RECORDS, {"title": "none", "owner_id": "ann"})[0] == 201
+
+
+def test_a_required_field_must_be_in_every_create_payload_of_a_real_package():
+    """The page tells a newcomer to send `first_name` when creating a contact."""
+    with Sandbox(["app-contacts"]) as box:
+        box.add_user("ann")
+        path = "/collections/contacts/records"
+        status, body = box.call("ann", "POST", path, {"last_name": "Lee", "owner_id": "ann"})
+        assert (status, body["error"]) == (400, "Record field 'first_name' is required")
+        assert box.call("ann", "POST", path, {"first_name": "Ada", "owner_id": "ann"})[0] == 201
+
+
+def test_integers_and_booleans_come_back_as_strings_and_the_schema_says_which(tmp_path):
+    """The page says what a client should expect on the wire; this is the claim."""
+    with Sandbox(["deals"], packages_dir=build(tmp_path)) as box:
+        box.add_user("ann")
+        deal = create(box, "ann", "x", amount_cents=500)           # a JSON number goes in
+        record = box.call("ann", "GET", f"{RECORDS}/{deal}")[1]["record"]
+        assert record["amount_cents"] == "500"                     # a string comes out
+        assert box.call("ann", "GET", RECORDS + "?amount_cents=500")[1]["total"] == 1
+        assert box.call("ann", "POST", RECORDS, {"title": "x", "owner_id": "ann",
+                                                 "amount_cents": "5.5"})[0] == 400
+        types = {f["name"]: f["type"] for f in box.call("ann", "GET", "/api/schema/deals")[1]["schema"]["fields"]}
+        assert types["amount_cents"] == "integer"
+    with Sandbox(["app-views", "app-notes"]) as box:
+        box.add_user("ann")
+        for sent in (True, "true", "yes", 1):
+            status, body = box.call("ann", "POST", "/collections/notes/records",
+                                    {"content": "n", "owner_id": "ann", "is_public": sent})
+            assert body["record"]["is_public"] == "true", sent
+        status, body = box.call("ann", "POST", "/collections/notes/records",
+                                {"content": "n", "owner_id": "ann", "is_public": False})
+        assert body["record"]["is_public"] == "false"
