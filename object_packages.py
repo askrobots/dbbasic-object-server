@@ -795,8 +795,44 @@ def install_package(
         # no longer does (see _permission_retractions).
         permissions=[_rule_baseline_payload(rule) for rule in shipped_rules],
         seed_rows=new_seed_baseline,
+        # What this version declared, so installing app-nav later can
+        # register it (see _register_installed_declarations).
+        nav=package["nav"],
+        attention=package["attention"],
         base_dir=base,
     )
+
+    # Install order must not decide whether a package's doors and queues
+    # exist. A package installed before app-nav had its `nav` and
+    # `attention` reported as `skipped` -- with no warning, and an install
+    # that otherwise succeeded -- and nothing ever wrote them afterwards:
+    # three separate simulated-organisation runs installed their own package
+    # first and got an app with no menu entry and no attention count until
+    # somebody reinstalled it. So: an install that provides the registry
+    # (ships the nav_entries or attention_sources schema, i.e. app-nav)
+    # registers what every already-installed package declared, and an
+    # install whose own entries had to be skipped says so in `warnings`.
+    provides = {entry["collection"] for entry in package["schemas"]}
+    registered_for_others, declaration_warnings = _register_installed_declarations(
+        package_id,
+        nav=NAV_COLLECTION in provides,
+        attention=ATTENTION_COLLECTION in provides,
+        root=root,
+        base_dir=base,
+        roots=roots,
+    )
+    seed_warnings.extend(declaration_warnings)
+    skipped_nav = [item for item in installed_nav if item.get("status") == "skipped"]
+    skipped_attention = [item for item in installed_attention if item.get("status") == "skipped"]
+    if skipped_nav or skipped_attention:
+        seed_warnings.append(
+            f"{package_id} declares {len(skipped_nav)} nav entr"
+            f"{'y' if len(skipped_nav) == 1 else 'ies'} and {len(skipped_attention)} "
+            f"attention source{'' if len(skipped_attention) == 1 else 's'} that were NOT "
+            f"registered: app-nav is not installed here ({NAV_COLLECTION} / "
+            f"{ATTENTION_COLLECTION} missing). Installing app-nav registers them; until "
+            f"then this app has no menu entry and no attention count."
+        )
 
     result = {
         "package": plan["package"],
@@ -817,6 +853,10 @@ def install_package(
         "schedules": installed_schedules,
         "nav": installed_nav,
         "attention": installed_attention,
+        # Nav entries and attention sources of packages installed BEFORE
+        # this one, registered now because this install provided the
+        # registry. Each item names the package it belongs to.
+        "registered_for_others": registered_for_others,
         "reconciles": reconciles,
         "warnings": seed_warnings,
     }
@@ -1878,6 +1918,93 @@ def _apply_attention(
         applied.append({**plan, "status": status,
                         "destination": f"collections/{ATTENTION_COLLECTION}/{entry['id']}"})
     return applied
+
+
+def _installed_declarations(
+    package_id: str,
+    baseline: Mapping[str, Any],
+    *,
+    root: Path | str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """(nav, attention) an installed package declared, or None if unknown.
+
+    From its baseline when the install recorded them. A baseline stamped
+    before they were recorded falls back to the manifest under `root`, but
+    only when that manifest is the version installed: a newer manifest on
+    disk would register doors and queues for code this box does not run.
+    """
+    nav, attention = baseline.get("nav"), baseline.get("attention")
+    if isinstance(nav, list) and isinstance(attention, list):
+        return ([dict(e) for e in nav if isinstance(e, Mapping)],
+                [dict(e) for e in attention if isinstance(e, Mapping)])
+    try:
+        package = _load_package(package_id, _package_dir(package_id, root))
+    except (InvalidPackageIdError, InvalidPackageManifestError, PackageNotFoundError,
+            OSError, ValueError):
+        return None
+    if str(package.get("version")) != str(baseline.get("version")):
+        return None
+    return package["nav"], package["attention"]
+
+
+def _register_installed_declarations(
+    installing: str,
+    *,
+    nav: bool,
+    attention: bool,
+    root: Path | str,
+    base_dir: Path,
+    roots: Iterable[Path] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Register the nav entries (when `nav`) and attention sources (when
+    `attention`) of every installed package other than `installing` that are
+    not registered yet. Returns (what was registered, warnings).
+
+    Only MISSING rows are written: a row that exists -- this package's,
+    another package's, or one an operator has hidden or muted -- is left
+    exactly as it is, so this cannot undo a choice or settle a collision.
+    The rows are written as their own package's (`package` column), the same
+    rows that package's install would have written had app-nav been there.
+    Runs only when this install provides the registry, so an operator who
+    deleted a row sees it come back only when app-nav itself is installed
+    again (`operator_hidden` is the way to keep a door off the menu).
+
+    A package whose declarations cannot be known (a baseline from before
+    they were recorded, and no manifest of the installed version under
+    `root`) is named in a warning rather than skipped in silence.
+    """
+    if not nav and not attention:
+        return [], []
+    registered: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    baselines = object_package_baselines.list_baselines(base_dir=base_dir)
+    for other_id, baseline in sorted(baselines.items()):
+        if other_id == installing or not validate_package_id(other_id):
+            continue
+        declared = _installed_declarations(other_id, baseline, root=root)
+        if declared is None:
+            warnings.append(
+                f"{other_id}: what it declares for nav and attention is not recorded "
+                f"and its installed version's manifest is not under {root}, so its "
+                f"doors and queues (if any) were not registered; reinstall it to "
+                f"register them"
+            )
+            continue
+        other_nav, other_attention = declared
+        if nav and other_nav:
+            live = _load_nav_entries(base_dir, roots=roots)
+            missing = [entry for entry in other_nav if live is not None and entry["id"] not in live]
+            for item in _apply_nav(missing, [{"id": entry["id"]} for entry in missing],
+                                   package_id=other_id, base_dir=base_dir, roots=roots):
+                registered.append({"package": other_id, "kind": "nav", **item})
+        if attention and other_attention:
+            live = _load_attention_sources(base_dir, roots=roots)
+            missing = [entry for entry in other_attention
+                       if live is not None and entry["id"] not in live]
+            for item in _apply_attention(missing, [{"id": entry["id"]} for entry in missing],
+                                         package_id=other_id, base_dir=base_dir, roots=roots):
+                registered.append({"package": other_id, "kind": "attention", **item})
+    return registered, warnings
 
 
 def iter_connectors(*, root: Path | str = PACKAGES_DIR) -> list[dict[str, str]]:

@@ -72,6 +72,8 @@ def record_baseline(
     schema_bodies: Mapping[str, Any] | None = None,
     permissions: Iterable[Mapping[str, Any]] | None = None,
     seed_rows: Mapping[str, Any] | None = None,
+    nav: Iterable[Mapping[str, Any]] | None = None,
+    attention: Iterable[Mapping[str, Any]] | None = None,
     installed_at: str | None = None,
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> dict[str, Any]:
@@ -101,6 +103,13 @@ def record_baseline(
     (keep it), without ever storing the values themselves. Absent for a
     baseline stamped before rows were tracked; such a row can only be
     adopted, never replaced (object_packages._reconcile_seed_rows).
+
+    `nav` and `attention` are the normalized `nav` / `attention` entries the
+    installed version declared. They are what lets a LATER install of app-nav
+    register the doors and queues of packages installed before it
+    (object_packages._register_installed_declarations), from what was really
+    installed rather than whatever version of the manifest is on disk now.
+    Written only when passed; absent on a baseline stamped before they were.
     """
     baseline = {
         "package": package_id,
@@ -117,6 +126,10 @@ def record_baseline(
             collection: {rid: dict(entry) for rid, entry in rows.items()}
             for collection, rows in seed_rows.items()
         }
+    if nav is not None:
+        baseline["nav"] = [dict(entry) for entry in nav]
+    if attention is not None:
+        baseline["attention"] = [dict(entry) for entry in attention]
     _write_baseline(baseline, baseline_path(package_id, base_dir=base_dir))
     return baseline
 

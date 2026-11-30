@@ -622,7 +622,10 @@ def test_contacts_and_tasks_seed_views_and_site_routes(tmp_path):
         result = object_packages.install_package(
             pkg_id, root=PACKAGES_ROOT, base_dir=base_dir, object_roots=[object_root],
         )
-        assert result["warnings"] == []
+        # app-nav is not installed here, so the only warning allowed is the
+        # one saying the package's nav entries were not registered
+        # (tests/test_install_order_nav.py).
+        assert [text for text in result["warnings"] if "were NOT registered" not in text] == []
         assert (base_dir / "collections" / "views" / "records.tsv").is_file()
         assert (base_dir / "collections" / "site_routes" / "records.tsv").is_file()
 

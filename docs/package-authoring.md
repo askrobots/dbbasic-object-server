@@ -333,24 +333,32 @@ Two things are refused, and one deliberately is not:
   actually answers.
 
 If the `nav_entries` collection does not exist yet (app-nav is not
-installed), nav entries are reported as `skipped` with a reason and the
-install proceeds. A package must never fail because the navigation app is
-absent. The corollary is an ordering note for a fresh box: **install
-`app-nav` first**, or reinstall afterwards, since entries declared before
-the registry exists are skipped rather than queued.
+installed), nav entries (and `attention` sources) are reported as `skipped`
+with a reason and the install proceeds, with a line in the result's
+`warnings` saying they were NOT registered. A package must never fail because
+the navigation app is absent, and **install order does not matter**: the
+install records what the package declared (in its baseline), and installing
+`app-nav` registers the nav entries and attention sources of every package
+already installed, listed in its result as `registered_for_others`. Only
+missing rows are written, as their own package's; an existing row (an
+operator's `operator_hidden` or `operator_muted`, another package's id) is
+left as it is. A box installed before declarations were recorded falls back
+to the package's manifest, only when that is the installed version, and
+otherwise names the package in `warnings` (reinstall it).
+`tests/test_install_order_nav.py` checks both orders.
 
 ### Depend on app-nav
 
 **The rule: a package that declares `nav` or `attention` lists `"app-nav"` in
 `dependencies`.** The installer does not resolve dependencies (it records
 them), but `scripts/try_package.py` installs a package's dependencies first, so
-the declaration is what makes `app-nav` land first and the entries land at
-all, instead of being skipped; it also tells a reader what the package needs. `scripts/new_package.py`
+the declaration makes `app-nav` land first and the entries land with the
+package itself; it also tells a reader what the package needs. `scripts/new_package.py`
 writes it. It is a "should", not a "must": nothing refuses a manifest without
-it, because install must never fail on the navigation app's absence. Most
-of the packages shipped before this rule was written do not declare it and
-rely on the box installing `app-nav` first (a gap the next version bump of
-each is the time to close, not a reason to copy it).
+it, because install must never fail on the navigation app's absence, and an
+app-nav installed later registers the entries anyway (above). Most of the
+packages shipped before this rule was written do not declare it (a gap the
+next version bump of each is the time to close, not a reason to copy it).
 
 ### The opt-out
 
