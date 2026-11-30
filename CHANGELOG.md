@@ -177,6 +177,16 @@ Everything after the `2026.11v3` tag.
   a replay; it is kept exactly as it arrived and answered with a signed
   receipt, and sending it again stores nothing twice. A partner that is down
   is retried with growing gaps; a refusal is shown, not retried. `39dc9ca`
+- **A partner's documents now become the right records on arrival.** A
+  customer's purchase order becomes a draft sale order; a confirmation is
+  checked against the order it answers and differences are shown, not
+  applied; a supplier's invoice or credit note becomes a bill waiting for
+  approval in the new Bills app, and nothing ever pays it but a person; a
+  customer's remittance waits until somebody sees the money in the bank and
+  confirms it, which records the payment; a goods receipt lands against its
+  order. A document that cannot be placed waits with the reason. What a
+  partner can cause is a short list in a rules file: create those records,
+  nothing else. `2764a6a`
 
 ### Getting your data out
 
