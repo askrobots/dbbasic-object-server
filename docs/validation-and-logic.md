@@ -679,7 +679,12 @@ CSV, backups — and **realtime falls out free**: edit a journal line and the
 journal's totals update live in every open browser. `rollup.op` is
 `sum | count | min | max | avg`, with an optional equality `where`. The
 formula language is a tiny safe expression grammar (fields, strings, numbers,
-`+ - * /`, parens — never Python eval). A broken formula stores an empty value
+`+ - * /`, parens, `round(x[, places])` and `floor(x)` — never Python
+eval). Numbers are exact: whole numbers are integers of any size, fractions
+are Decimal, never float. A formula over whole numbers only fills an integer
+field, so a division in it is rounded half-up once at the end
+(`1234 * 825 / 10000` is 102); one with a fractional operand keeps its
+fraction. Rollups sum the same way. A broken formula stores an empty value
 and never fails the write — derived values are non-authoritative, the opposite
 posture of hooks. Definition changes are backfilled explicitly with
 `object_records.recompute_computed_fields(collection)` (install step, admin

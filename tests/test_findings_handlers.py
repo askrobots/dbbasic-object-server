@@ -1376,8 +1376,6 @@ def test_m6_a_session_in_another_currency_is_not_recorded_as_invoice_cents(env):
 # Formulas and rollups parse money as float (P1)
 # ===========================================================================
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING P1: formula operands are floats and `/` is true division, so an integer-cents formula stores a fractional value (1234 * 825 / 10000 is stored as '101.805'), see config-inventory/handlers.md")
 def test_p1_an_integer_cents_formula_stores_a_whole_number_of_cents():
     """No shipped schema divides today, which is the only reason this has
     not been seen: the formula language has no way to write the floor/round
@@ -1390,8 +1388,6 @@ def test_p1_an_integer_cents_formula_stores_a_whole_number_of_cents():
            f"1234 * 825 / 10000 stored as a whole number of cents (got {stored!r})")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING P1: the shipped invoices formula balance_due_cents = total_cents - amount_paid_cents is evaluated in float, so a total of 2**53 + 1 is restated as 2**53 the moment the invoice is written, see config-inventory/handlers.md")
 def test_p1_a_shipped_formula_keeps_every_digit_of_a_large_integer(env):
     """Out of reach for USD cents; in reach for any denomination with a
     large scale, and "Python ints are unbounded" is the stated reason for
@@ -1405,8 +1401,6 @@ def test_p1_a_shipped_formula_keeps_every_digit_of_a_large_integer(env):
            "balance_due_cents of an unpaid invoice whose total is 2**53 + 1")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING P1: rollup operands are parsed through float, so wallets.balance_minor loses the low digits of any amount above 2**53 (1 ETH + 1 wei reads as exactly 1 ETH), see config-inventory/handlers.md")
 def test_p1_a_wallet_balance_rollup_is_exact_above_two_to_the_53(env):
     """ETH is a seeded denomination with scale 18, so one whole unit
     (10**18) is already past 2**53. The balance is derived, never stored

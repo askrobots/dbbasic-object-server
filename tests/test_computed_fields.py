@@ -236,3 +236,32 @@ def test_backfill_helper_recomputes_existing_rows(tmp_path):
     assert rows["c2"]["full_name"] == "Alan Turing"
     # second run is a no-op
     assert object_records.recompute_computed_fields("contacts", base_dir=data_dir) == 0
+
+
+def test_formula_numbers_are_exact_and_an_integer_division_rounds_half_up():
+    """Decision 3 (2026-11-30): integers stay integers of any size, a
+    division into an integer formula rounds half-up once at the end, and
+    round()/floor() say a rounding out loud. A float anywhere in here would
+    store '101.805' in a cents field or lose the low digits of 2**53 + 1."""
+    ev = object_computed.evaluate_formula
+    assert ev("a * b / 10000", {"a": "1234", "b": "825"}) == "102"
+    assert ev("a / 2", {"a": "5"}) == "3"
+    assert ev("a / 3 * 3", {"a": "1"}) == "1"
+    assert ev("floor(a * b / 10000)", {"a": "1234", "b": "825"}) == "101"
+    assert ev("round(a / 4)", {"a": "2"}) == "1"
+    assert ev("round(a, 2)", {"a": "1.005"}) == "1.01"
+    assert ev("a * 1.5", {"a": "3"}) == "4.5"
+    assert ev("a - b", {"a": str(2 ** 53 + 1), "b": "0"}) == str(2 ** 53 + 1)
+    assert ev("a + b", {"a": "0.1", "b": "0.2"}) == "0.3"
+    with pytest.raises(object_computed.FormulaError):
+        ev("round(a, b)", {"a": "1", "b": "-1"})
+    with pytest.raises(object_computed.FormulaError):
+        ev("floor(a)", {"a": "x"})
+
+
+def test_rollup_sums_exactly_above_two_to_the_53():
+    rollup = {"collection": "c", "fk_field": "p", "op": "sum", "field": "v"}
+    assert object_computed.compute_rollup(
+        rollup, [{"v": str(10 ** 18 + 1)}, {"v": "1"}]) == str(10 ** 18 + 2)
+    rollup["op"] = "avg"
+    assert object_computed.compute_rollup(rollup, [{"v": "1"}, {"v": "2"}]) == "1.5"

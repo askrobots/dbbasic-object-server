@@ -23,8 +23,33 @@ recursive-descent interpreter in this module — never Python eval. Grammar:
     term   := factor (("*" | "/") factor)*
     factor := NUMBER | STRING | IDENT | "(" expr ")" | "-" factor
 
+    call   := IDENT "(" expr ("," expr)* ")"      -- round(x[, places]), floor(x)
+
 `+` is numeric addition when both operands parse as numbers, else string
-concatenation. Failure posture: a broken formula (unknown token, division by
+concatenation.
+
+## Numbers are exact (decision 3, 2026-11-30)
+
+Operands used to be parsed through float, so `total_cents -
+amount_paid_cents` restated a total of 2**53 + 1 as 2**53 and `amount_cents
+* rate_bps / 10000` stored "101.805" in a cents field. Both are money
+errors (doctrine #10: no float touches money). Now:
+
+- An operand that is a whole number is a Python int, and +, -, * on ints
+  stay ints: exact at any size (an ETH balance in wei is 10**18 and up).
+- A fractional operand ("1.5") is a Decimal, never a float.
+- `/` divides in Decimal (the only place a fraction can appear from
+  integers). A formula whose operands are ALL whole numbers is an integer
+  formula -- it fills an integer field such as a *_cents one -- so its
+  result is rounded half-up to a whole number once, at the end, not at
+  each division. 1234 * 825 / 10000 = 101.805 is stored as 102.
+- A formula with any fractional operand keeps its fraction (a measure, a
+  rate), printed without float noise.
+- round(x) rounds half-up to a whole number, round(x, n) to n places, and
+  floor(x) rounds down, for a formula that wants its rounding said out
+  loud (a floor where the shop wants to give the customer the half cent).
+
+Failure posture: a broken formula (unknown token, division by
 zero, non-numeric arithmetic) yields an EMPTY value and never fails the
 caller's write — derived values are non-authoritative, the opposite of
 pre-write hooks (a broken gate must fail closed; a broken caption must not
@@ -33,6 +58,8 @@ block a save).
 
 from __future__ import annotations
 
+import re
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Iterable, Mapping
 
 ROLLUP_OPS = ("sum", "count", "min", "max", "avg")
@@ -46,7 +73,7 @@ class FormulaError(ValueError):
 # Tokenizer
 # ---------------------------------------------------------------------------
 
-_OPS = set("+-*/()")
+_OPS = set("+-*/(),")
 
 
 def _tokenize(text: str) -> list[tuple[str, str]]:
@@ -93,17 +120,40 @@ def _tokenize(text: str) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
+_FUNCTIONS = ("round", "floor")
+
+
 def _to_number(value: Any):
-    if isinstance(value, (int, float)):
+    """int for a whole number, Decimal for a fraction, None for text.
+
+    Never float: a float operand (a caller passing one in) is read through
+    its repr so 0.1 is 0.1, and a non-finite value is not a number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
         return value
-    text = str(value).strip()
-    if not text:
+    if isinstance(value, Decimal):
+        number = value
+    elif isinstance(value, float):
+        number = Decimal(repr(value))
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if _INT_RE.match(text):
+            return int(text)
+        try:
+            number = Decimal(text)
+        except (InvalidOperation, ValueError):
+            return None
+    if not number.is_finite():
         return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return int(number) if number.is_integer() else number
+    if number == number.to_integral_value():
+        return int(number)
+    return number
+
+
+_INT_RE = re.compile(r"^[+-]?\d+$")
 
 
 class _Evaluator:
@@ -111,6 +161,10 @@ class _Evaluator:
         self.tokens = tokens
         self.pos = 0
         self.record = record
+        # Did any operand carry a fraction? Decides whether the result is
+        # an integer formula (rounded half-up at the end) or a decimal one.
+        self.fractional = False
+        self.explicit = False
 
     def _peek(self):
         return self.tokens[self.pos] if self.pos < len(self.tokens) else (None, None)
@@ -119,6 +173,15 @@ class _Evaluator:
         token = self._peek()
         self.pos += 1
         return token
+
+    def _operand(self, value):
+        """A leaf of the expression (a literal or a field): notes whether it
+        carries a fraction. Intermediate results never count, or (a / b) * c
+        would turn an integer formula into a decimal one."""
+        number = _to_number(value)
+        if isinstance(number, Decimal):
+            self.fractional = True
+        return number
 
     def expr(self):
         value = self.term()
@@ -146,11 +209,15 @@ class _Evaluator:
     def factor(self):
         kind, text = self._next()
         if kind == "num":
-            return _to_number(text)
+            return self._operand(text)
         if kind == "str":
             return text
         if kind == "ident":
-            return self.record.get(text, "")
+            if self._peek() == ("op", "(") and text in _FUNCTIONS:
+                return self._call(text)
+            value = self.record.get(text, "")
+            self._operand(value)
+            return value
         if (kind, text) == ("op", "("):
             value = self.expr()
             if self._next() != ("op", ")"):
@@ -163,8 +230,34 @@ class _Evaluator:
             return -inner
         raise FormulaError(f"Unexpected token: {text!r}")
 
-    @staticmethod
-    def _arith(left, right, op):
+    def _call(self, name):
+        self._next()  # "("
+        args = [self.expr()]
+        while self._peek() == ("op", ","):
+            self._next()
+            args.append(self.expr())
+        if self._next() != ("op", ")"):
+            raise FormulaError("Missing closing parenthesis")
+        number = _to_number(args[0])
+        if number is None:
+            raise FormulaError(f"Non-numeric argument to {name}()")
+        if name == "floor":
+            if len(args) != 1:
+                raise FormulaError("floor() takes one argument")
+            return int(Decimal(number).to_integral_value(rounding=ROUND_FLOOR))
+        if len(args) > 2:
+            raise FormulaError("round() takes one or two arguments")
+        places = _to_number(args[1]) if len(args) == 2 else 0
+        if not isinstance(places, int) or places < 0:
+            raise FormulaError("round()'s places is a whole number, 0 or more")
+        if places == 0:
+            return int(Decimal(number).to_integral_value(rounding=ROUND_HALF_UP))
+        # An explicit number of places is a decimal result by request.
+        self.explicit = True
+        return _to_number(Decimal(number).quantize(Decimal(1).scaleb(-places),
+                                                   rounding=ROUND_HALF_UP))
+
+    def _arith(self, left, right, op):
         left_n, right_n = _to_number(left), _to_number(right)
         if left_n is None or right_n is None:
             raise FormulaError(f"Non-numeric operand for {op!r}")
@@ -174,26 +267,39 @@ class _Evaluator:
             return left_n * right_n
         if right_n == 0:
             raise FormulaError("Division by zero")
-        return left_n / right_n
+        with localcontext() as ctx:
+            ctx.prec = _PRECISION
+            return _to_number(Decimal(left_n) / Decimal(right_n))
+
+
+# Enough digits for any integer a ledger holds (an 18-decimal coin's
+# balance has ~30) with room for the fraction a division produces.
+_PRECISION = 60
 
 
 def _result_to_string(value: Any) -> str:
-    number = _to_number(value) if not isinstance(value, str) else None
     if isinstance(value, str):
         return value
+    number = _to_number(value)
     if number is None:
         return str(value)
     if isinstance(number, int):
         return str(number)
-    return str(int(number)) if float(number).is_integer() else str(number)
+    return format(number.normalize(), "f")
 
 
 def evaluate_formula(formula: str, record: Mapping[str, Any]) -> str:
-    """Evaluate one formula against a record; raises FormulaError on problems."""
+    """Evaluate one formula against a record; raises FormulaError on problems.
+
+    A formula over whole numbers only is an integer formula and its result
+    is rounded half-up once (see the module docstring)."""
     evaluator = _Evaluator(_tokenize(formula), record)
     value = evaluator.expr()
     if evaluator.pos != len(evaluator.tokens):
         raise FormulaError("Trailing tokens in formula")
+    if (isinstance(value, Decimal) and not evaluator.fractional
+            and not evaluator.explicit):
+        value = int(value.to_integral_value(rounding=ROUND_HALF_UP))
     return _result_to_string(value)
 
 
@@ -263,4 +369,6 @@ def compute_rollup(rollup: Mapping[str, Any], children: list[Mapping[str, Any]])
         return _result_to_string(min(values))
     if op == "max":
         return _result_to_string(max(values))
-    return _result_to_string(sum(values) / len(values))
+    with localcontext() as ctx:
+        ctx.prec = _PRECISION
+        return _result_to_string(Decimal(sum(values)) / Decimal(len(values)))
