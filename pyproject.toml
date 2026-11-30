@@ -61,6 +61,14 @@ server = [
 scheduler = [
     "croniter>=2.0",
 ]
+# Box-to-box exchange (docs/box-to-box-exchange.md) signs and verifies
+# business documents with Ed25519, which the standard library does not
+# have. Imported only by object_exchange, and only inside the functions
+# that sign or verify; without it the exchange refuses with a message
+# naming this extra, and nothing else on the box changes.
+exchange = [
+    "cryptography>=42",
+]
 
 [project.urls]
 Homepage = "https://dbbasic.com"
@@ -99,6 +107,7 @@ py-modules = [
     "object_daemon_control",
     "object_daemon_status",
     "object_events",
+    "object_exchange",
     "object_execution",
     "object_field_permissions",
     "object_files",
