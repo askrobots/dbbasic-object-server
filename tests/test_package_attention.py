@@ -322,7 +322,19 @@ def test_every_shipped_declaration_names_a_provider_its_package_ships():
     package's install; this catches it at review time instead."""
     for package_id, manifest in _manifests().items():
         shipped = {entry["id"] for entry in manifest.get("objects", [])}
+        schemas = {entry["collection"] for entry in manifest.get("schemas", [])}
+        dependency_schemas = {
+            schema["collection"]
+            for dependency in manifest.get("dependencies", [])
+            for schema in _manifests()[dependency].get("schemas", [])}
         for entry in manifest.get("attention") or []:
+            if "collection" in entry:
+                # A declared count: the collection is this package's or a
+                # dependency's, so it exists by the time the entry installs.
+                assert entry["collection"] in schemas | dependency_schemas, (
+                    f"{package_id} counts {entry['collection']} but neither it "
+                    "nor a dependency ships it")
+                continue
             assert entry["object_id"] in shipped, (
                 f"{package_id} counts {entry['object_id']} but does not ship it")
             assert entry["object_id"].endswith("_attention"), entry["object_id"]
@@ -335,6 +347,8 @@ def test_every_shipped_provider_exposes_count_and_nothing_else():
     for package_id, manifest in _manifests().items():
         paths = {entry["id"]: entry["path"] for entry in manifest.get("objects", [])}
         for entry in manifest.get("attention") or []:
+            if "object_id" not in entry:
+                continue
             source = (PACKAGES / package_id / paths[entry["object_id"]]).read_text()
             assert "def COUNT(request):" in source, package_id
             assert "def POST(request):" not in source, package_id

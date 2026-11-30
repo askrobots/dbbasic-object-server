@@ -350,4 +350,17 @@ def test_every_shipped_declaration_parses_and_counts_on_an_empty_box(tmp_path):
             declaration = object_attention.declaration_from_source(entry)
             assert object_attention.count(declaration, access, base_dir=tmp_path) == {
                 "count": 0, "detail": ""}
-    assert found >= 0
+    assert found >= 4
+
+
+def shipped_count(package_id, attention_id, base_dir, identity=ADMIN):
+    """What a shipped declaration counts on `base_dir` for `identity` (an
+    admin by default, i.e. the whole queue) -- the helper the package tests
+    use where they used to call the provider object's COUNT."""
+    root = object_packages.Path(object_packages.__file__).parent / "packages"
+    manifest = json.loads((root / package_id / "dbbasic-package.json").read_text())
+    [entry] = [entry for entry in object_packages._normalize_attention(
+        manifest["attention"], package_id=package_id) if entry["id"] == attention_id]
+    access = object_access.Access(identity, base_dir=base_dir)
+    return object_attention.count(object_attention.declaration_from_source(entry),
+                                  access, base_dir=base_dir)

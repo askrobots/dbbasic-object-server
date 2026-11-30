@@ -36,7 +36,8 @@ def test_manifest_drops_the_bespoke_view_object_and_seeds_the_detail_view():
         "site_stock",
         "hook_stock_moves", "system_stock_books", "action_apply_count",
         "system_reorder_check", "system_reorder_attention",
-        "system_backorder_attention",
+        # 0.10.0: backorders_waiting is a declared count (collection +
+        # where), so its provider object is gone.
     }
     # The detail view + its route are seeded (into app-views'/site-routing's
     # own shared collections), alongside the existing products/locations/

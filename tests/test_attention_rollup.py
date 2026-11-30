@@ -257,6 +257,8 @@ def _shipped_providers():
         manifest = json.loads(manifest_path.read_text())
         paths = {entry["id"]: entry["path"] for entry in manifest.get("objects", [])}
         for entry in manifest.get("attention") or []:
+            if "object_id" not in entry:
+                continue  # a declared count; test_attention_declared covers those
             yield (manifest["id"], entry["object_id"],
                    manifest_path.parent / paths[entry["object_id"]])
 

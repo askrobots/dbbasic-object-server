@@ -32,6 +32,7 @@ import shutil
 
 import pytest
 from conftest import stage_collection
+from test_attention_declared import shipped_count
 
 import object_cart
 import object_execution
@@ -278,8 +279,7 @@ def test_the_backorder_count_is_the_open_ones_and_names_the_longest_wait(tmp_pat
              "quantity": "1", "status": status, "requested_on": day,
              "owner_id": "shop"}, base_dir=data_dir)
 
-    counted = run("system_backorder_attention", {}, objects_root,
-                  method="COUNT")
+    counted = shipped_count("app-catalog", "backorders_waiting", data_dir)
     assert counted["count"] == 2
     assert "oldest waiting" in counted["detail"]
 
@@ -423,8 +423,8 @@ def test_the_pass_costs_nothing_on_a_box_with_no_catalogue(tmp_path, monkeypatch
     assert reorder(objects_root)["suggested"] == 0
     assert run("system_reorder_attention", {}, objects_root,
                method="COUNT") == {"count": 0}
-    assert run("system_backorder_attention", {}, objects_root,
-               method="COUNT") == {"count": 0}
+    assert shipped_count("app-catalog", "backorders_waiting", data_dir) == {
+        "count": 0, "detail": ""}
 
 
 # --- the halves that are NOT done, held as specifications ---------------------

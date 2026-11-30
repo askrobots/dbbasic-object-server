@@ -65,7 +65,7 @@ def test_get_package_normalizes_app_catalog_manifest():
         "action_apply_count",
         "system_reorder_check",
         "system_reorder_attention",
-        "system_backorder_attention",
+        # 0.10.0: backorders waiting is declared (collection + where), not code.
     }
     assert package["permissions"] == [{"path": "permissions/rules.json"}]
     assert {entry["collection"] for entry in package["seed"]} == {

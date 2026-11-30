@@ -28,6 +28,7 @@ import pathlib
 import shutil
 
 from conftest import stage_collection
+from test_attention_declared import shipped_count
 
 import object_execution
 import object_packages
@@ -574,13 +575,12 @@ def test_open_disputes_surface_as_attention_and_investigating_ones_do_not(
         "disputes", "dis-3", {"status": "investigating"},
         base_dir=data_dir, actor="test")
 
-    counted = run(objects_root, "system_dispute_attention", "COUNT", {})
+    counted = shipped_count("app-disputes", "disputes_open", data_dir)
     assert counted["count"] == 2
 
     resolve(objects_root, dispute_id="dis-1", resolution_kind="no_action",
             note="Delivered and signed for.")
-    assert run(objects_root, "system_dispute_attention", "COUNT",
-               {})["count"] == 1
+    assert shipped_count("app-disputes", "disputes_open", data_dir)["count"] == 1
 
 
 def test_the_count_has_no_opinion_on_a_server_with_no_disputes_collection(
@@ -590,11 +590,9 @@ def test_the_count_has_no_opinion_on_a_server_with_no_disputes_collection(
     the rollup."""
     data_dir = tmp_path / "data"
     stage_collection(data_dir, "app-orders", "orders")
-    objects_root = tmp_path / "objects"
-    shutil.copytree(DISPUTES_OBJECTS, objects_root, dirs_exist_ok=True)
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
-    assert run(objects_root, "system_dispute_attention", "COUNT",
-               {}) == {"count": 0}
+    assert shipped_count("app-disputes", "disputes_open", data_dir) == {
+        "count": 0, "detail": ""}
 
 
 def _seed_rows(name):
@@ -604,9 +602,10 @@ def _seed_rows(name):
 
 def test_the_bench_lists_the_collection_the_count_actually_reads():
     """A badge that disagrees with the page it opens is worse than no
-    badge. The provider counts disputes, so the index is over disputes."""
-    provider = (DISPUTES_OBJECTS / "system" / "dispute_attention.py").read_text()
-    assert 'object_records.read_collection_records("disputes"' in provider
+    badge. The declared count is over disputes, so the index is over disputes."""
+    manifest = json.loads((APP_DISPUTES_DIR / "dbbasic-package.json").read_text())
+    [entry] = [e for e in manifest["attention"] if e["id"] == "disputes_open"]
+    assert entry["collection"] == "disputes"
 
     view = next(row for row in _seed_rows("views")
                 if row["id"] == "view_disputes_bench")
