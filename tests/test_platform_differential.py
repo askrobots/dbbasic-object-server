@@ -161,7 +161,17 @@ def _comparable(entry: list, tree: Path) -> tuple:
 # parents raised it. It is now answered as written, and the order's rollup is
 # refreshed by the write instead of staying stale until m07's line. The probe
 # note that is now created also gets its update and delete (INTENDED_EXTRA).
+#
+# m31b (a second user files a note under the first user's project before it
+# is shared with them): notes.project_id now declares relation.requires read
+# (docs/permissions-model.md, "Pointing at a record you may not act on"), so
+# u2 may not file a note under a project u2 cannot see. It is answered
+# exactly like a missing project, and so it is absent from u2's list after
+# the share; the note filed AFTER the share still lands.
 _M06 = "m06 schema file broken/"
+_M31B = "m31b other user "
+_M31B_PROJECT = "6cd67bd8-0bc8-4a13-ac29-893061a5361b"
+_M31B_NOTE = "e60e1fe2-e969-44b1-b504-929e5a718bb2"
 _SCHEMA_ERROR = '{"status": "error", "error": "Schema file contains invalid JSON: scratch_things"}'
 INTENDED: dict[str, tuple[int, int, str, str]] = {
     _M06 + "create :: POST /collections/notes/records": (
@@ -176,6 +186,13 @@ INTENDED: dict[str, tuple[int, int, str, str]] = {
         '"unit_price_cents": "500", "line_note": "", "modifier_cents": "0", "backordered": "false", '
         '"discount_bps": "", "line_discount_cents": "", "line_total_cents": "0", "tax_rate_bps": "", '
         '"line_tax_cents": "0", "owner_id": "u1", "created_at": "<instant>"}}'),
+    _M31B + "note in the new project :: POST /collections/notes/records": (
+        201, 400,
+        '{"status": "ok", "collection": "notes", "record": {"id": "' + _M31B_NOTE + '", '
+        '"content": "not mine", "project_id": "' + _M31B_PROJECT + '", "is_public": "false", '
+        '"owner_id": "u2", "created_at": "<instant>", "zz": "", "diff_flag": "", "diff_flug": ""}}',
+        '{"status": "error", "error": "Record field \'project_id\' references a missing record: '
+        'projects/' + _M31B_PROJECT + '"}'),
 }
 # Same status; the body differs only by these replacements (old -> new).
 INTENDED_EDITS: dict[str, list[tuple[str, str]]] = {
@@ -183,6 +200,13 @@ INTENDED_EDITS: dict[str, list[tuple[str, str]]] = {
         ('"subtotal_cents": "10000"', '"subtotal_cents": "11000"'),
         ('"total_cents": "10000"', '"total_cents": "11000"'),
     ],  # its _rev moves too; the row holds an instant, so the rev is masked
+    _M31B + "list after the share :: GET /collections/notes/records?limit=500": [
+        ('{"id": "' + _M31B_NOTE + '", "content": "not mine", "project_id": "' + _M31B_PROJECT + '", '
+         '"is_public": "false", "owner_id": "u2", "created_at": "<instant>", "zz": "", '
+         '"diff_flag": "", "diff_flug": ""}, ', ''),
+        ('"count": 36, "total": 36', '"count": 35, "total": 35'),
+        (', "' + _M31B_NOTE + '": "<rev of a row holding an instant>"', ''),
+    ],
 }
 # Requests only this tree's session issues (the driver follows a 201 probe
 # create with an update and a delete), and the status each must have.

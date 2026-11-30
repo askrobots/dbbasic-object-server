@@ -228,16 +228,24 @@ def _invoice_for(base, order):
     Same posture as the shipments read: app-invoices is another package,
     and an order with no findable invoice is an order with no pay link,
     not an error page.
+
+    "The order's own" invoice is one its owner owns. orders.invoice_id is
+    free text the order's owner may set, so an order pointed at somebody
+    else's invoice put THAT invoice's pay link -- its portal capability,
+    with the customer's name and address behind it -- on this page.
     """
     invoice_id = _text(order.get("invoice_id"))
     if not invoice_id:
         return None
     try:
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
-        return object_records.get_collection_record("invoices", invoice_id,
-                                                    base_dir=base)
+        invoice = object_records.get_collection_record("invoices", invoice_id,
+                                                       base_dir=base)
     except Exception:
         return None
+    if _text(invoice.get("owner_id")) != _text(order.get("owner_id")):
+        return None
+    return invoice
 
 
 def _setting(base, key, default=""):

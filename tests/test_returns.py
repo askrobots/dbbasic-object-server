@@ -943,3 +943,78 @@ def test_the_count_opens_the_bench_and_stays_visible_to_whoever_clears_it():
 
     assert source["path"] == "/returns"
     assert source["nav_id"] == ""
+
+
+# --- whose money: the parcel is the caller's, the order may not be ---------------
+#
+# action_disposition_return asked only whether the caller may update the
+# PARCEL. An inbound shipment is its writer's own row, and its order_id, its
+# lines' product_id and the order's invoice_id were whatever the writer typed.
+# So mallory raised a parcel of her own naming the shop's order, dispositioned
+# it, and the refund came off the shop's payment while stock moved on the
+# shop's product.
+
+def _mallorys_parcel(data_dir, order_id="ord-1", product_id="p1"):
+    object_records.create_collection_record(
+        "shipments",
+        {"id": "ship-m", "order_id": order_id, "direction": "inbound",
+         "status": "authorized", "owner_id": "mallory"},
+        base_dir=data_dir)
+    object_records.create_collection_record(
+        "shipment_lines",
+        {"id": "ship-m-line", "shipment_id": "ship-m", "order_line_id": "line-1",
+         "product_id": product_id, "description": "Enamel Mug", "quantity": "1",
+         "owner_id": "mallory"},
+        base_dir=data_dir)
+    receive(data_dir, "ship-m")
+
+
+def _dispose_as_mallory(objects_root, **payload):
+    return disposition(objects_root, shipment_id="ship-m", _identity={"user_id": "mallory"},
+                       lines=[{"shipment_line_id": "ship-m-line", "disposition": "dispose",
+                               "quantity": "1"}], **payload)
+
+
+def test_a_parcel_naming_somebody_elses_order_refunds_nothing_and_moves_nothing(
+        tmp_path, monkeypatch):
+    data_dir, objects_root = shop_with_a_return(tmp_path, monkeypatch)
+    _mallorys_parcel(data_dir)
+    before = len(moves(data_dir))
+    refused = _dispose_as_mallory(objects_root, refund="partial", refund_cents="900")
+    assert refused["status"] == 409
+    assert any("product p1" in item["reason"] for item in refused["bad_quantities"])
+    assert refunds(data_dir) == []
+    assert len(moves(data_dir)) == before
+
+
+def test_a_parcel_naming_somebody_elses_order_finds_no_payment_to_refund(
+        tmp_path, monkeypatch):
+    """With goods of her own in the box, so only the order and its money are
+    in question."""
+    data_dir, objects_root = shop_with_a_return(tmp_path, monkeypatch)
+    object_records.create_collection_record(
+        "products", {"id": "p-m", "name": "Her mug", "sku": "PM", "product_type": "physical",
+                     "price_cents": "1200", "currency": "USD", "is_active": "true",
+                     "owner_id": "mallory"}, base_dir=data_dir)
+    _mallorys_parcel(data_dir, product_id="p-m")
+    refused = _dispose_as_mallory(objects_root, refund="partial", refund_cents="900")
+    assert refused["status"] == 409
+    assert "No payment" in refused["refund"]
+    assert refunds(data_dir) == []
+
+
+def test_a_parcel_on_an_order_whose_invoice_is_somebody_elses_refunds_nothing(
+        tmp_path, monkeypatch):
+    """orders.invoice_id is not a relation: mallory's own order can name the
+    shop's invoice, and the refund path joins payments on it."""
+    data_dir, objects_root = shop_with_a_return(tmp_path, monkeypatch)
+    order(data_dir, "ord-m", owner="mallory", number="SO-M", invoice_id="inv-1")
+    object_records.create_collection_record(
+        "products", {"id": "p-m", "name": "Her mug", "sku": "PM", "product_type": "physical",
+                     "price_cents": "1200", "currency": "USD", "is_active": "true",
+                     "owner_id": "mallory"}, base_dir=data_dir)
+    _mallorys_parcel(data_dir, order_id="ord-m", product_id="p-m")
+    refused = _dispose_as_mallory(objects_root, refund="partial", refund_cents="900")
+    assert refused["status"] == 409
+    assert "No payment" in refused["refund"]
+    assert refunds(data_dir) == []

@@ -176,14 +176,33 @@ def _int(value):
 
 
 def _order_for_invoice(base, invoice_id):
+    """The order this invoice settles: one that names it AND belongs to whoever
+    owns the invoice.
+
+    orders.invoice_id is a free-text field any order's owner may set, and
+    this took the first order naming the invoice. An order of somebody
+    else's, pointed at the shop's invoice, was "the order" when the shop's
+    customer paid, and was the one confirmed and shipped. Checkout writes
+    the order and its invoice under one owner, so an order owned by anybody
+    else is no part of this sale. When there is no invoice to own it
+    (none on file, or none installed) the first order naming the id is
+    still taken, as before: there is no sale of anybody else's to take.
+    When the invoice cannot be READ the same is done, and
+    _invoice_is_settled then holds the goods and says why."""
     if not invoice_id:
         return None
     try:
         orders = object_records.read_collection_records("orders", base_dir=base)
     except Exception:
         return None
+    try:
+        owner = _text(object_records.get_collection_record(
+            "invoices", invoice_id, base_dir=base).get("owner_id"))
+    except Exception:
+        owner = None
     for order in orders:
-        if _text(order.get("invoice_id")) == invoice_id:
+        if (_text(order.get("invoice_id")) == invoice_id
+                and (owner is None or _text(order.get("owner_id")) == owner)):
             return order
     return None
 

@@ -398,15 +398,28 @@ def POST(request):
                               f"({str(exc)[:120]}), so nothing was "
                               f"dispositioned. Try again in a moment.")}
     try:
-        return _disposition(base, request, shipment, shipment_id)
+        return _disposition(base, request, shipment, shipment_id, access)
     finally:
         if claim:
             object_claims.release("shipments", shipment_id, claim,
                                   base_dir=base, actor=ACTOR)
 
 
-def _disposition(base, request, shipment, shipment_id):
-    """Everything after the claim: read, decide, write."""
+def _disposition(base, request, shipment, shipment_id, access):
+    """Everything after the claim: read, decide, write.
+
+    Being let update the parcel is not being let act on what it points
+    at. A shipment's order_id, its lines' product_id and the order's
+    invoice_id were whatever the parcel's writer typed: a registered user
+    raised an inbound parcel of her own naming somebody else's order (or
+    an order of her own whose invoice_id named somebody else's invoice),
+    dispositioned it, and a refund came off that customer's payment and
+    stock moved on that shop's products. Every write here is a trusted
+    server-side write, so the order, the payment and each product are
+    asked of `access` for update, and one the caller may not update reads
+    exactly like none. (shipments.json and shipment_lines.json now require
+    update on those pointers over the API, which does not reach rows
+    written before it, or an order's invoice_id.)"""
     try:
         rma = _rma_for(base, shipment_id)
     except Unreadable as exc:
@@ -540,6 +553,17 @@ def _disposition(base, request, shipment, shipment_id):
                    or _setting(base, "shop.stock_location"))
     movable = [entry for entry in wanted
                if _text(entry[0].get("product_id"))]
+    if stock_installed:
+        for product_id in sorted({_text(entry[0].get("product_id")) for entry in movable}):
+            try:
+                product = access.get("products", product_id, action="update")
+            except Exception:
+                product = None
+            if product is None:
+                blockers["bad_quantities"].append(
+                    {"shipment_line_id": "",
+                     "reason": (f"product {product_id} is not one you may move stock "
+                                f"for, so nothing was restocked or written off")})
     if stock_installed and movable and not from_location:
         blockers["bad_quantities"].append(
             {"shipment_line_id": "",
@@ -568,6 +592,8 @@ def _disposition(base, request, shipment, shipment_id):
                 "orders", _text(shipment.get("order_id")), base_dir=base)
         except Exception:
             order = {}
+        if order and not access.can("update", "orders", order):
+            order = {}  # refused reads exactly like no order: nothing to refund
         unpriceable = ""
         if refund_mode == "full":
             try:
@@ -591,6 +617,8 @@ def _disposition(base, request, shipment, shipment_id):
                 payment = _payment_for(base, order)
             except Unreadable as exc:
                 return _unreadable(exc)
+            if payment is not None and not access.can("update", "payments", payment):
+                payment = None
             if payment is None:
                 blockers["refund"] = (
                     "No payment on this order to refund against. Money can "

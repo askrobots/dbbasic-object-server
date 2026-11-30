@@ -163,10 +163,31 @@ def _invoice_is_settled(base, invoice_id):
 
 
 def _order_for_invoice(base, invoice_id):
+    """The order this invoice settles: one that names it AND belongs to whoever
+    owns the invoice.
+
+    orders.invoice_id is a free-text field any order's owner may set, and
+    this took the first order naming the invoice. An order of somebody
+    else's, pointed at the shop's invoice, was "the order" when the shop's
+    customer paid: its lines were read as what had been bought, and a gift
+    card for its own line opened in its owner's name. Checkout writes the
+    order and its invoice under one owner, so an order owned by anybody
+    else is no part of this sale. (Making invoice_id a validated relation
+    was weighed and not done: every field is re-validated on every write,
+    so an order whose invoice was deleted could no longer change status.)
+    An invoice that cannot be read answers None: nothing is issued on a
+    guess."""
     if not invoice_id:
         return None
+    try:
+        invoice = object_records.get_collection_record("invoices", invoice_id,
+                                                        base_dir=base)
+    except Exception:
+        return None
+    owner = _text(invoice.get("owner_id"))
     for order in _rows("orders", base) or []:
-        if _text(order.get("invoice_id")) == invoice_id:
+        if (_text(order.get("invoice_id")) == invoice_id
+                and _text(order.get("owner_id")) == owner):
             return order
     return None
 

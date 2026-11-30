@@ -666,3 +666,79 @@ def test_the_review_freeze_is_named_as_a_decision_rather_than_forgotten():
         (APP_DISPUTES_DIR / "schemas" / "disputes.json").read_text())
     assert "review" in schema["description"].lower()
     assert "no reviews system exists" in schema["description"]
+
+
+# --- whose money: the dispute is the resolver's, the payment may not be ----------
+#
+# action_resolve_dispute asked only whether the caller may update the DISPUTE.
+# A dispute is its writer's own row, and its payment_id and order_id (and the
+# order's invoice_id, which is no validated pointer at all) were whatever the
+# writer typed. So mallory raised a dispute of her own about the shop's payment
+# and resolved it: the refund came off the shop's payment, or the credit --
+# measured against what the shop was paid -- landed in her own wallet.
+
+def _mallorys_dispute(data_dir, **fields):
+    record = {"order_id": "", "customer_email": "mallory", "opened_by": "mallory",
+              "owner_id": "mallory", "kind": "payment", "summary": "Charged twice"}
+    record.update(fields)
+    return dispute(data_dir, "dis-m", **record)
+
+
+def test_a_dispute_naming_somebody_elses_payment_refunds_nothing(tmp_path, monkeypatch):
+    data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch)
+    _mallorys_dispute(data_dir, payment_id="pay-1")
+    refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="refund",
+                      amount_cents="1200", _identity={"user_id": "mallory"})
+    assert refused["status"] == 409
+    assert "No payment to refund against" in refused["error"]
+    assert refunds(data_dir) == []
+    assert object_records.get_collection_record(
+        "disputes", "dis-m", base_dir=data_dir)["status"] == "open"
+
+
+def test_a_dispute_about_an_order_whose_invoice_is_somebody_elses_refunds_nothing(
+        tmp_path, monkeypatch):
+    """orders.invoice_id is not a relation: mallory's own order can name the
+    shop's invoice, and the refund path joins payments on it."""
+    data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch)
+    order(data_dir, "ord-m", owner="mallory", number="SO-M", invoice_id="inv-1")
+    _mallorys_dispute(data_dir, order_id="ord-m", kind="delivery")
+    refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="refund",
+                      amount_cents="1200", _identity={"user_id": "mallory"})
+    assert refused["status"] == 409
+    assert refunds(data_dir) == []
+
+
+def test_credit_is_not_measured_in_somebody_elses_money(tmp_path, monkeypatch):
+    """The worst of the three: nothing came off the shop's payment, so the
+    refund ceiling never saw it, and the credit was spendable in her wallet."""
+    data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch)
+    wallet(data_dir, "wal-m", owner="mallory")
+    _mallorys_dispute(data_dir, payment_id="pay-1")
+    refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="credit",
+                      amount_cents="3600", _identity={"user_id": "mallory"})
+    assert refused["status"] == 409 and refused["code"] == "credit_over_ceiling"
+    assert refused["ceiling_cents"] == "0"
+    assert entries(data_dir) == []
+
+
+def test_a_replacement_of_somebody_elses_order_is_not_raised(tmp_path, monkeypatch):
+    """A replacement copies the order's customer, address and lines into a new
+    confirmed order: mallory got the shop's customer's name and address, and
+    the shop's goods to ship at no charge."""
+    data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch)
+    _mallorys_dispute(data_dir, order_id="ord-1", kind="delivery")
+    refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="replacement",
+                      _identity={"user_id": "mallory"})
+    assert refused["status"] == 409
+    assert [row["id"] for row in orders(data_dir)] == ["ord-1"]
+
+
+def test_the_shop_still_compensates_its_own_payment(tmp_path, monkeypatch):
+    """The check is the payments API's own answer, so the owner of the payment
+    (and an admin) is unaffected."""
+    data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch, payment_id="pay-1")
+    result = resolve(objects_root, dispute_id="dis-1", resolution_kind="refund",
+                     amount_cents="1200")
+    assert result["ok"] is True
+    assert [row["payment_id"] for row in refunds(data_dir)] == ["pay-1"]

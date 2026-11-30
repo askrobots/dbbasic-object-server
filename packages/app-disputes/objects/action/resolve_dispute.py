@@ -475,7 +475,7 @@ class Unreadable(Exception):
     pass
 
 
-def _credit_ceiling(base, dispute, order):
+def _credit_ceiling(base, dispute, order, access):
     """The most store credit this dispute may issue: what the customer
     actually paid for the thing argued about, minus what has already gone
     back for it -- refunds against those payments, and credits issued by
@@ -488,6 +488,10 @@ def _credit_ceiling(base, dispute, order):
     (hook_refunds), and it needs no decision about what an order's total
     includes. An order nobody has paid for has a ceiling of zero: it is
     corrected by amending its invoice, not by handing out credit.
+
+    Only payments the resolver may act on count (_may_compensate): a
+    ceiling measured in somebody else's money let a dispute about their
+    payment credit the resolver's own wallet.
     """
     dispute_id = _text(dispute.get("id"))
     payment_id = _text(dispute.get("payment_id"))
@@ -499,7 +503,8 @@ def _credit_ceiling(base, dispute, order):
         paid_with = [row for row in payments
                      if invoice_id and _text(row.get("invoice_id")) == invoice_id]
     paid_with = [row for row in paid_with
-                 if _text(row.get("status") or "received") == "received"]
+                 if _text(row.get("status") or "received") == "received"
+                 and _may_compensate(access, "payments", row)]
     payment_ids = {_text(row.get("id")) for row in paid_with}
     paid = sum(_cents(row.get("amount_cents")) for row in paid_with)
 
@@ -526,9 +531,31 @@ def _truthy(value):
     return _text(value).lower() in ("true", "1", "yes", "on")
 
 
+def _may_compensate(access, collection, row):
+    """Whether the resolver may act on the order or payment this dispute's
+    compensation comes out of: the question the orders or payments API
+    would answer for an update of that row.
+
+    Being allowed to update the DISPUTE is not that. A dispute is the
+    resolver's own row, and the order, the payment and (through the
+    order's invoice_id, which is not a validated pointer at all) the
+    invoice it names were whatever its writer typed. A registered user
+    raised a dispute of her own naming somebody else's payment and
+    resolved it: a refund came off that payment, or store credit up to
+    what it paid landed in her own wallet. Asked here because every write
+    below is a trusted server-side write; disputes.json requires update
+    on order_id, shipment_id and payment_id over the API, which does not
+    reach rows written before it, or an order's invoice_id."""
+    return bool(row) and access.can("update", collection, row)
+
+
 def _compose_and_close(base, request, access, dispute, kind, note, claim):
     dispute_id = _text(dispute.get("id"))
     order = _order_of(base, dispute)
+    if order and not _may_compensate(access, "orders", order):
+        # Refused reads exactly like no order: a replacement then has
+        # nothing to copy and a credit nothing to measure against.
+        order = {}
     owner = (_text(dispute.get("owner_id"))
              or _text(order.get("owner_id"))
              or _text((request.get("_identity") or {}).get("user_id")))
@@ -558,6 +585,8 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   "amount_cents, or resolve this as no_action "
                                   "with a reason if no money is going back.")}
             payment = _payment_for(base, dispute, order)
+            if payment is not None and not _may_compensate(access, "payments", payment):
+                payment = None  # refused reads exactly like none to refund
             if payment is None:
                 return {"status": 409,
                         "error": ("No payment to refund against. Money can "
@@ -669,7 +698,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   "why."),
                         "missing_app": "app-billing"}
             try:
-                ceiling, basis = _credit_ceiling(base, dispute, order)
+                ceiling, basis = _credit_ceiling(base, dispute, order, access)
             except Unreadable as exc:
                 return {"status": 503,
                         "error": (f"What was paid and already given back for "
