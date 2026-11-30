@@ -62,6 +62,7 @@ import os
 import secrets
 from datetime import datetime, timezone
 
+import object_access
 import object_documents
 import object_email
 import object_money
@@ -225,19 +226,20 @@ def POST(request):
                           f"but source names {collection}")}
 
     base = _base_dir()
+    # Sending mails a copy of the record (and its lines) to an address the
+    # caller chooses, so the caller must be someone the permission engine
+    # lets READ it: the same answer the collection API gives, an admin
+    # included, a role the policy grants included. The hand-written test
+    # that stood here ("has an owner who is not me, and I am not an admin")
+    # let anybody send any record that had no owner. A refused record reads
+    # exactly like a missing one, so a guessed id learns nothing.
+    access = object_access.Access(identity, base_dir=base)
     try:
-        record = object_records.get_collection_record(collection, record_id,
-                                                      base_dir=base)
+        record = access.get(collection, record_id)
     except Exception:
         record = None
     if not record:
         return {"status": 404, "error": f"No such record: {source}"}
-
-    if _text(record.get("owner_id")) and _text(record.get("owner_id")) != user_id:
-        is_admin = "admin" in (identity.get("roles") or [])
-        if not is_admin:
-            return {"status": 403,
-                    "error": "Only the owner (or an admin) may send this document."}
 
     settings = _settings(base)
     origin = _text(settings.get("portal.base_url")).rstrip("/")

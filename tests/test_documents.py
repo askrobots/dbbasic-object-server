@@ -536,9 +536,32 @@ def test_sending_requires_sign_in_and_refuses_somebody_elses_record(
     make_order(data_dir)
 
     assert send(objects_root, user_id=None)["status"] == 403
-    assert send(objects_root, user_id="mallory")["status"] == 403
-    assert send(objects_root, user_id="ops")["status"] == 403
+    # Refused reads exactly like missing, so a guessed id learns nothing.
+    missing = send(objects_root, source="orders/no-such", user_id="mallory")
+    assert missing["status"] == 404
+    for stranger in ("mallory", "ops"):
+        refused = send(objects_root, user_id=stranger)
+        assert refused["status"] == 404
+        assert refused["error"].replace("orders/ord-1", "orders/no-such") == missing["error"]
     assert sent_rows(data_dir) == []
+    assert outbox(data_dir) == []
+
+
+def test_sending_a_record_nobody_owns_is_for_an_admin_only(tmp_path, monkeypatch):
+    """The check used to be "has an owner who is not me", so a record with
+    NO owner could be mailed, with its lines, by any signed-in account. The
+    collection API shows it to nobody but an admin, and so does this."""
+    data_dir, objects_root = setup_env(tmp_path, monkeypatch)
+    make_order(data_dir)
+    object_records.update_collection_record(
+        "orders", "ord-1", {"owner_id": ""}, base_dir=data_dir, actor="test")
+
+    assert send(objects_root, user_id="mallory")["status"] == 404
+    assert sent_rows(data_dir) == []
+    admin = run(objects_root, "action_send_document", "POST",
+                {"kind": "order", "source": "orders/ord-1", "to": "grace@acme.test",
+                 "_identity": {"user_id": "ops", "roles": ["admin"]}})
+    assert admin.get("status") == "ok", admin
 
 
 # --- delivery 2: PDF as a capability, absent by default -------------------------
@@ -766,7 +789,7 @@ def test_the_operators_own_printable_is_told_quietly_and_off_the_paper(
 def test_the_package_manifest_declares_its_door_routes_and_permissions():
     manifest = json.loads(
         (PACKAGES / "app-documents" / "dbbasic-package.json").read_text())
-    assert manifest["version"] == "0.1.1"   # 0.1.1: render_pdf asks object_access
+    assert manifest["version"] == "0.1.2"   # 0.1.2: send_document asks object_access too
     assert [entry["id"] for entry in manifest["nav"]] == ["documents"]
     assert manifest["nav"][0]["group"] == "Work"
 
