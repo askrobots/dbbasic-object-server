@@ -279,6 +279,23 @@ Everything after the `2026.11v3` tag.
 
 ### Building on the platform
 
+- **The server said it ran on Python 3.10 and 3.11, and its tests did not.**
+  One test message used f-string syntax only 3.12 accepts, which stopped five
+  test files loading there; a benchmark script had the same problem, and two
+  timestamp readers (the activity feed's ordering and a deployment check)
+  misread times written with a trailing "Z" on 3.10. All fixed. `7ddc0f3`
+- **A test now catches code that needs a newer Python than the one promised.**
+  It reads every Python file in the repository for syntax and standard-library
+  names newer than 3.10, so the break above fails on the machine that makes
+  it rather than a day later in CI. `afeafce`
+- **The permission audit log could drop a decision on a busy box.** When the
+  log was split into a new file, a server worker that had paused at just the
+  wrong moment could write its entry into the old file as it was being
+  compressed away, and the entry was gone. The worker now notices and writes
+  to the current file instead. `46d2395`
+- **The document-exchange tests failed wherever the exchange extra was not
+  installed.** CI now installs it, and without it those tests are skipped
+  with a note saying what to install, instead of failing. `9dcc30e`
 - **Turning reactions on after money had arrived silently skipped everything
   before.** Paid invoices stayed "sent" and paying subscribers went past due.
   The first pass now says what it stepped over, the operator can choose a
