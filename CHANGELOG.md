@@ -296,6 +296,13 @@ Everything after the `2026.11v3` tag.
   shows up on the home page as something to look at. A manager can also
   refuse a document after it arrived, with a reason, and the sender is told
   the same way. `de95084`
+- **Getting a box ready to trade needed someone who knew its insides.** One
+  check now lists what the box needs, each with how to fix it in plain
+  words: its trading name, where its signing key is and whether someone has
+  said where it is backed up, whether the background worker that delivers
+  documents is running, whether totals are kept up to date automatically,
+  who can send and who can confirm payments, partners waiting, and missing
+  apps. `a8cbf37`
 
 ### Getting your data out
 
