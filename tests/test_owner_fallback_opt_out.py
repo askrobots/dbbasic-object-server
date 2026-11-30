@@ -252,7 +252,7 @@ OPTED_OUT = {
     "pickup_slots": ("app-pickup", {"update", "delete"}),
     "project_access": ("app-projects", {"update"}),
     "promotion_redemptions": ("app-promotions", {"update", "delete"}),
-    "promotions": ("app-promotions", {"delete"}),
+    "promotions": ("app-promotions", {"update", "delete"}),
     "rates": ("app-finance", {"update", "delete"}),
     "receipt_lines": ("app-receiving", {"delete"}),
     "receipts": ("app-receiving", {"delete"}),

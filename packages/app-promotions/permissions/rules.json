@@ -1,27 +1,96 @@
 {
   "rules": [
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "promotion_redemptions", "reason": "these rows are the redemption count that gates every code; only checkout writes one. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "promotions", "reason": "a promotion somebody may have redeemed is stopped with is_active=false, never deleted. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "update",
+        "delete"
+      ],
+      "collection": "promotion_redemptions",
+      "reason": "these rows are the redemption count that gates every code; only checkout writes one. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "update",
+        "delete"
+      ],
+      "collection": "promotions",
+      "reason": "a promotion somebody may have redeemed is stopped with is_active=false, never deleted; and it is edited by the shop's managers, not by whoever the row names as owner -- a manager who created a code and has since lost the role must not keep editing it through the fallback. No rule grants a registered user either; this switches the engine's owner fallback off for both. The manager grant still grants update; admins and in-process writers are unaffected"
+    },
     {
       "effect": "allow",
-      "principal": "registered",
-      "actions": ["create", "read", "update"],
+      "principal": "role:manager",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
       "collection": "promotions",
-      "reason": "a discount code is shop-wide furniture rather than one person's paperwork -- whoever is running the campaign writes it and whoever is on shift has to be able to read it back when a customer rings about it. No DELETE: a promotion somebody has already redeemed cannot be made not to have existed, and its redemption rows point at it; the way to stop a code is is_active=false, which leaves every past receipt readable"
+      "reason": "a discount code is shop configuration that gives money away, so it is written by whoever runs the shop (role:manager, as for pickup slots, invoices and refunds) and read back by them when a customer rings about it. Customers get no grant at all: a code is looked up server side by action_checkout and the public action_check_promotion, which answer only what the shop would print on the offer, so there is nothing a customer needs to list -- and listing is how an unpublished code leaks. No DELETE: a promotion somebody has already redeemed cannot be made not to have existed; the way to stop a code is is_active=false"
     },
     {
       "effect": "allow",
       "principal": "registered",
-      "actions": ["read"],
+      "actions": [
+        "read"
+      ],
       "collection": "promotion_redemptions",
-      "reason": "READ ONLY, deliberately, and for everyone rather than nobody. These rows are the redemption count that gates every code, so a person answering 'why was my code refused?' needs to see them -- and nothing but action_checkout may write one, because a redemption typed by hand is a use of a code that never happened against an order that never got the discount. The collection is append-storage besides, so there is no update or delete to grant"
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "the redeeming customer reads their own uses of a code (action_checkout writes the row under the basket's owner), which answers 'why was my code refused?' for them. READ ONLY and only their own: these rows carry the customer's email and order, and nothing but action_checkout may write one"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "read"
+      ],
+      "collection": "promotion_redemptions",
+      "reason": "the shop's managers read every redemption: they are the count that gates every code and the answer when a customer asks why theirs was refused. Read only -- the collection is append storage written by action_checkout alone"
     },
     {
       "effect": "allow",
       "principal": "public",
-      "actions": ["execute"],
+      "actions": [
+        "execute"
+      ],
       "object_id": "action_check_promotion",
       "reason": "PUBLIC on the check action only, never on the collection: this shop's default sale is a guest checkout, so the person typing a code has no account and this is the read their basket page needs. What it hands back is bounded to what a shop would print on the offer itself -- whether the code works on this basket, what it takes off, and every reason it does not -- with no owner, no notes, no list of codes to enumerate and no way to redeem anything. The same split app-pickup uses for action_pickup_slots and app-invoices for site_invoice_portal"
+    }
+  ],
+  "retracted": [
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "promotions",
+      "reason": "withdrawn in app-promotions 0.2.0: on a shop every customer is a registered user, and this let any of them POST a 100%-off code, raise a live code's value, or list every code including the unpublished ones. Codes are written by role:manager; customers never list them (checkout and action_check_promotion look a code up server side)"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "read"
+      ],
+      "collection": "promotion_redemptions",
+      "reason": "withdrawn in app-promotions 0.2.0: it let any signed-in user list every redemption -- other customers' emails and order ids. Replaced by an owner-filtered read for the redeeming customer and a read for role:manager"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "promotions",
+      "reason": "replaced in app-promotions 0.2.0 by the same opt-out covering update as well"
     }
   ]
 }

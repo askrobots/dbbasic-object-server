@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+import object_ids
+import object_records
 from scripts.try_package import Sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -230,3 +232,78 @@ def test_the_withdrawn_subscription_grant_is_retracted():
     assert {"effect": "allow", "principal": "registered",
             "actions": ["create", "read", "update", "delete"], "collection": "subscriptions",
             "row_filter": {"owner_id": "$user_id"}} in _retracted("app-billing")
+
+
+# -- 4. app-promotions: codes are the shop's ----------------------------------
+
+@pytest.fixture()
+def promo_shop():
+    with Sandbox(["app-promotions"]) as box:
+        box.add_user("cust")
+        box.add_user("other")
+        box.add_user("maria", roles=["manager"])
+        status, body = box.call("admin", "POST", "/collections/promotions/records",
+                                {"code": "TEN", "kind": "percent", "value": "10",
+                                 "owner_id": "shop"})
+        assert status == 201, body
+        box.promotion = body["record"]["id"]
+        status, body = box.call("admin", "POST", "/collections/orders/records",
+                                {"number": "SO-1", "customer_name": "Other",
+                                 "owner_id": "other"})
+        assert status == 201, body
+        # Written the way action_checkout writes it: in process, under the
+        # basket's owner.
+        for owner, email in (("other", "other@example.com"), ("cust", "cust@example.com")):
+            object_records.create_collection_record(
+                "promotion_redemptions",
+                {"id": object_ids.new_uuid4(), "promotion_id": box.promotion,
+                 "code_used": "TEN", "kind": "percent", "value": "10",
+                 "order_id": body["record"]["id"], "customer_email": email,
+                 "discount_cents": "100", "owner_id": owner},
+                base_dir=box.data_dir)
+        yield box
+
+
+def test_a_customer_cannot_create_or_raise_a_discount_code(promo_shop):
+    """Any signed-in customer POSTed a 100%-off code (201) or raised a live
+    code's value (200)."""
+    box = promo_shop
+    status, body = box.call("cust", "POST", "/collections/promotions/records",
+                            {"code": "FREE", "kind": "percent", "value": "100"})
+    assert status == 403, body
+    status, body = box.call("cust", "PUT", f"/collections/promotions/records/{box.promotion}",
+                            {"value": "100"})
+    assert status in (403, 404), body
+    assert box.call("admin", "GET",
+                    f"/collections/promotions/records/{box.promotion}")[1]["record"]["value"] == "10"
+
+
+def test_a_customer_lists_no_codes_and_only_their_own_redemptions(promo_shop):
+    """Every redemption (other customers' emails and orders) and every code,
+    unpublished ones included, were readable by any signed-in user."""
+    box = promo_shop
+    status, body = box.call("cust", "GET", "/collections/promotions/records")
+    assert status == 403 or body.get("records") == [], body
+    status, body = box.call("cust", "GET", "/collections/promotion_redemptions/records")
+    assert status == 200, body
+    assert [row["customer_email"] for row in body["records"]] == ["cust@example.com"]
+
+
+def test_a_manager_runs_the_codes_and_reads_every_redemption(promo_shop):
+    box = promo_shop
+    status, body = box.call("maria", "POST", "/collections/promotions/records",
+                            {"code": "SPRING", "kind": "percent", "value": "15"})
+    assert status == 201, body
+    status, body = box.call("maria", "PUT", f"/collections/promotions/records/{box.promotion}",
+                            {"is_active": "false"})
+    assert status == 200, body
+    status, body = box.call("maria", "GET", "/collections/promotion_redemptions/records")
+    assert status == 200 and len(body["records"]) == 2, body
+
+
+def test_the_withdrawn_promotion_grants_are_retracted():
+    retracted = _retracted("app-promotions")
+    assert {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update"],
+            "collection": "promotions"} in retracted
+    assert {"effect": "allow", "principal": "registered", "actions": ["read"],
+            "collection": "promotion_redemptions"} in retracted
