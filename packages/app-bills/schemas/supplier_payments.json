@@ -1,0 +1,43 @@
+{
+  "name": "supplier_payments",
+  "title": "Supplier Payments",
+  "version": 1,
+  "description": "Money the business paid a supplier: one transfer, on one date, with one reference, spread over one or more bills by its lines (supplier_payment_lines: how much of this payment went to which bill, which may be less than the bill's total). What a bill still owes is DERIVED from these lines and from credit notes applied to it (supplier_bills.outstanding_cents), never typed: a part payment is a payment of part, not a bill marked paid. Sending a payment to the supplier's box (app-exchange, action_exchange_send collection=supplier_payments) makes the signed remittance, which says exactly what was paid on each bill; the supplier records exactly that, once a person there has seen it in the bank. From that moment the payment is a fact both companies hold: the exchange stamps remitted=true and the row, and every line of it, is frozen (locked_when), and no line can be added to it (the rules let its owner update it only while it is not remitted, and a line needs update on its payment). A mistake is corrected by a new payment or a credit note, never by editing what the supplier was told. amount_cents is the sum of the lines (a rollup).",
+  "fields": [
+    {"name": "id"},
+    {"name": "supplier_name", "type": "text", "required": true, "label": "Supplier",
+     "validation": {"min_length": 1, "max_length": 200}},
+    {"name": "supplier_domain", "type": "text", "label": "Supplier's Box",
+     "validation": {"max_length": 253}},
+    {"name": "currency", "type": "text", "required": true, "default": "USD", "label": "Currency",
+     "validation": {"pattern": "^[A-Z]{3}$"}},
+    {"name": "paid_on", "type": "date", "required": true, "label": "Paid On"},
+    {"name": "payment_reference", "type": "text", "label": "Payment Reference",
+     "help": "What the bank transfer carried, ideally a structured reference (ISO 11649 RF...), so the supplier can match it on its statement.",
+     "validation": {"max_length": 120}},
+    {"name": "method", "type": "enum", "default": "transfer", "enum": ["transfer", "card", "cash", "check", "other"],
+     "label": "Method"},
+    {"name": "amount_cents", "type": "computed", "label": "Amount",
+     "rollup": {"collection": "supplier_payment_lines", "fk_field": "payment_id", "op": "sum",
+                "field": "amount_cents"}},
+    {"name": "remitted", "type": "boolean", "default": "false",
+     "permissions": {"edit": ["role:admin"], "default": "read"}, "label": "Supplier Told",
+     "help": "Stamped by the exchange when the remittance is made. From then on the payment is frozen."},
+    {"name": "remittance_document_id", "type": "text", "read_only": true, "label": "Remittance Document"},
+    {"name": "exchange_status", "type": "text", "read_only": true, "label": "Exchange",
+     "help": "What the supplier's box said about the remittance, when it refused it."},
+    {"name": "notes", "type": "textarea", "label": "Notes"},
+    {"name": "owner_id", "type": "text"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "locked_when": [
+    {"when": {"remitted": "true"}, "except": ["notes"],
+     "message": "The supplier has been told about this payment; it is a fact both companies hold. Correct it with a new payment or a credit note."}
+  ],
+  "forms": {"default": {"fields": ["supplier_name", "supplier_domain", "currency", "paid_on",
+                                   "payment_reference", "method", "notes"]}},
+  "views": {"list_mode": "table",
+            "list_fields": ["paid_on", "supplier_name", "amount_cents", "payment_reference", "remitted"],
+            "filter_fields": ["remitted"]},
+  "search": {"fields": ["supplier_name", "payment_reference"]}
+}

@@ -54,6 +54,7 @@ def setup_env(tmp_path, monkeypatch, *, settings=(), with_invoice_lines=False):
 
     stage_collection(data_dir, "app-payments", "payments")
     stage_collection(data_dir, "app-payments", "refunds")
+    stage_collection(data_dir, "app-invoices", "invoice_credits")
     stage_collection(data_dir, "app-email", "email_outbox")
     if with_invoice_lines:
         stage_collection(data_dir, "app-invoices", "invoice_lines")

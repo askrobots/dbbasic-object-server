@@ -1,0 +1,26 @@
+{
+  "name": "supplier_payment_lines",
+  "title": "Supplier Payment Lines",
+  "version": 1,
+  "description": "How much of one supplier payment went to one bill. Any amount above zero: 60% of a bill is a line of 60% of it, and one payment that settles three bills is three lines. A bill's paid_cents is the sum of its lines (a rollup on supplier_bills), so what a bill still owes is derived and can never drift from the payments that make it up. A line needs update on its payment (relation requires), which the payment's owner has only until the supplier is told; once the payment is remitted the exchange stamps the line remitted too and locked_when freezes it.",
+  "fields": [
+    {"name": "id"},
+    {"name": "payment_id", "type": "relation", "required": true, "label": "Payment",
+     "relation": {"collection": "supplier_payments", "display_field": "payment_reference",
+                  "requires": "update"}},
+    {"name": "bill_id", "type": "relation", "required": true, "label": "Bill",
+     "relation": {"collection": "supplier_bills", "display_field": "number", "requires": "update"}},
+    {"name": "amount_cents", "type": "integer", "required": true, "label": "Amount Paid",
+     "validation": {"min": 1}},
+    {"name": "remitted", "type": "boolean", "default": "false",
+     "permissions": {"edit": ["role:admin"], "default": "read"},
+     "label": "Supplier Told"},
+    {"name": "owner_id", "type": "text"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "locked_when": [
+    {"when": {"remitted": "true"}, "except": [],
+     "message": "The supplier has been told this was paid on this bill."}
+  ],
+  "views": {"list_mode": "table", "list_fields": ["bill_id", "amount_cents", "remitted"]}
+}

@@ -1,8 +1,8 @@
 {
   "name": "supplier_bills",
   "title": "Supplier Bills",
-  "version": 1,
-  "description": "What the business owes its suppliers: an invoice or a credit note FROM a supplier, the payable side that app-invoices (what customers owe us) does not cover. Typed in by hand, or made by the exchange from a partner's signed invoice or credit note (source = exchange, exchange_document_id names it). A bill starts `received` and waits for a person: approved, then paid by somebody who paid it, or disputed or void. Nothing on this server pays a bill or moves it to paid on its own (docs/box-to-box-exchange.md, 'Invoices are never paid automatically'). A bill that came through the exchange is the supplier's document: its number, supplier, currency, dates and amounts are frozen from creation (locked_when on source=exchange), so a disagreement is a dispute or a credit note, never an edit (docs/logic-decisions.md #8, independent evidence is never edited). An approved or paid bill is frozen except its status, payment fields and notes. Amounts are integer minor units of `currency` (subtotal = lines; charge = carriage and other document-level charges; tax; total = what is payable).",
+  "version": 2,
+  "description": "What the business owes its suppliers: an invoice or a credit note FROM a supplier, the payable side that app-invoices (what customers owe us) does not cover. Typed in by hand, or made by the exchange from a partner's signed invoice or credit note (source = exchange, exchange_document_id names it). A bill starts `received` and waits for a person: approved, then paid by somebody who paid it, or disputed or void. Nothing on this server pays a bill or moves it to paid on its own (docs/box-to-box-exchange.md, 'Invoices are never paid automatically'). A bill that came through the exchange is the supplier's document: its number, supplier, currency, dates and amounts are frozen from creation (locked_when on source=exchange), so a disagreement is a dispute or a credit note, never an edit (docs/logic-decisions.md #8, independent evidence is never edited). An approved or paid bill is frozen except its status, payment fields and notes. Amounts are integer minor units of `currency` (subtotal = lines; charge = carriage and other document-level charges; tax; total = what is payable). v2: what a bill still owes is derived, never typed: paid_cents is the sum of the supplier_payment_lines that pay it (any amount: 60% of a bill is a line of 60%), credited_cents the supplier credit notes applied to it (supplier_bill_credits), and outstanding_cents is total less both. A credit note's own outstanding is its total less what of it has been applied (credit_applied_cents, which includes a credit standing on account), so a credit note never reads as money we owe; credit_unapplied_cents is what of it waits on account. The status stays a person's: approved, then paid when they say so.",
   "fields": [
     {"name": "id"},
     {"name": "doc_type", "type": "enum", "default": "invoice", "enum": ["invoice", "credit_note"],
@@ -21,6 +21,20 @@
     {"name": "charge_cents", "type": "integer", "default": "0", "label": "Charges"},
     {"name": "tax_cents", "type": "integer", "default": "0", "label": "Tax"},
     {"name": "total_cents", "type": "integer", "default": "0", "label": "Total"},
+    {"name": "paid_cents", "type": "computed", "label": "Paid",
+     "rollup": {"collection": "supplier_payment_lines", "fk_field": "bill_id", "op": "sum",
+                "field": "amount_cents"}},
+    {"name": "credited_cents", "type": "computed", "label": "Credited",
+     "rollup": {"collection": "supplier_bill_credits", "fk_field": "bill_id", "op": "sum",
+                "field": "amount_cents"}},
+    {"name": "credit_applied_cents", "type": "computed", "label": "Credit Applied",
+     "rollup": {"collection": "supplier_bill_credits", "fk_field": "credit_bill_id", "op": "sum",
+                "field": "amount_cents"}},
+    {"name": "credit_unapplied_cents", "type": "computed", "label": "Credit On Account",
+     "rollup": {"collection": "supplier_bill_credits", "fk_field": "credit_bill_id", "op": "sum",
+                "field": "amount_cents", "where": {"bill_id": ""}}},
+    {"name": "outstanding_cents", "type": "computed", "label": "Outstanding",
+     "formula": "total_cents - paid_cents - credited_cents - credit_applied_cents"},
     {"name": "status", "type": "enum", "default": "received", "label": "Status",
      "enum": ["received", "approved", "paid", "disputed", "void"],
      "transitions": {
@@ -46,6 +60,8 @@
      "label": "Source"},
     {"name": "exchange_document_id", "type": "text", "label": "Exchange Document",
      "validation": {"max_length": 128}},
+    {"name": "exchange_status", "type": "text", "read_only": true, "label": "Exchange",
+     "help": "What the supplier's box said back about this bill, when it said something (a refusal)."},
     {"name": "notes", "type": "textarea", "label": "Notes"},
     {"name": "owner_id", "type": "text"},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
@@ -66,7 +82,7 @@
                                    "due_date", "subtotal_cents", "charge_cents", "tax_cents",
                                    "total_cents", "status", "paid_on", "payment_reference", "notes"]}},
   "views": {"list_mode": "table",
-            "list_fields": ["supplier_name", "number", "status", "total_cents", "due_date"],
+            "list_fields": ["supplier_name", "number", "status", "total_cents", "outstanding_cents", "due_date"],
             "filter_fields": ["status", "doc_type", "source"]},
   "search": {"fields": ["supplier_name", "number"]}
 }

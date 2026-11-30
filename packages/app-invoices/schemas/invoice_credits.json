@@ -1,0 +1,27 @@
+{
+  "name": "invoice_credits",
+  "title": "Invoice Credits",
+  "version": 1,
+  "description": "A credit note applied: credit_note_id is the credit note (an invoices row of doc_type credit_note), invoice_id the invoice it reduces, or blank while the credit stands on the customer's account. One row is the whole act, and it moves two derived numbers at once: the invoice's credited_cents (so its balance_due_cents falls by the credit) and the credit note's own credit_applied_cents (so a credit note never reads as a balance the customer owes us -- the two-company simulation found exactly that). Neither number is stored by hand: both are rollups over these rows (logic-decisions: money never mutates, it moves). Credits are not payments: amount_paid_cents and the payments-driven invoice status do not move, so how an invoice's status reads after a credit is unchanged (whether a fully credited invoice should read paid is an owner decision, like a fully refunded one). Sending a credit note to a partner's box (app-exchange) applies it as its document says, so the partner's books and ours reduce the same invoice by the same amount; a row made that way (source exchange) is frozen. Staff's, like invoice money.",
+  "fields": [
+    {"name": "id"},
+    {"name": "credit_note_id", "type": "relation", "required": true, "label": "Credit Note",
+     "relation": {"collection": "invoices", "display_field": "number", "requires": "update"}},
+    {"name": "invoice_id", "type": "relation", "label": "Invoice Credited",
+     "help": "Blank: the credit stands on the customer's account until it is applied.",
+     "relation": {"collection": "invoices", "display_field": "number", "requires": "update"}},
+    {"name": "amount_cents", "type": "integer", "required": true, "label": "Amount",
+     "validation": {"min": 1}},
+    {"name": "applied_on", "type": "date", "label": "Applied On"},
+    {"name": "source", "type": "enum", "default": "manual", "enum": ["manual", "exchange"],
+     "label": "Source"},
+    {"name": "owner_id", "type": "text"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "locked_when": [
+    {"when": {"source": "exchange"}, "except": [],
+     "message": "This credit was applied as the signed credit note sent to the customer's box says."}
+  ],
+  "views": {"list_mode": "table",
+            "list_fields": ["credit_note_id", "invoice_id", "amount_cents", "applied_on"]}
+}

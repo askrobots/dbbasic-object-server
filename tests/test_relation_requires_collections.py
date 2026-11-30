@@ -48,6 +48,7 @@ OVERRIDES = {
     "invoices": {"total_cents": "1000000", "status": "sent"},
     "orders": {"status": "confirmed"},
     "payments": {"amount_cents": "100"},
+    "supplier_payments": {"currency": "EUR"},
     "disputes": {"status": "open"},
     "return_authorizations": {"status": "requested"},
     "time_logs": {"status": "draft"},

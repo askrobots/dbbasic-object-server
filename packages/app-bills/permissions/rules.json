@@ -5,6 +5,21 @@
      "reason": "people keep the bills their suppliers send them in their own books, as with invoices; an approved, paid or exchanged bill cannot be deleted or rewritten (locked_when)"},
     {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
      "collection": "supplier_bill_lines", "row_filter": {"owner_id": "$user_id"},
-     "reason": "the lines of a person's own supplier bills; bill_id requires update on the bill, and exchanged lines are frozen"}
+     "reason": "the lines of a person's own supplier bills; bill_id requires update on the bill, and exchanged lines are frozen"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read"],
+     "collection": "supplier_payments", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people record what they paid their suppliers in their own books"},
+    {"effect": "allow", "principal": "registered", "actions": ["update", "delete"],
+     "collection": "supplier_payments", "row_filter": {"owner_id": "$user_id", "remitted": "false"},
+     "reason": "a payment is its owner's to correct until the supplier is told (remitted); after that it is a fact both companies hold, and because a line needs update on its payment, no line can be added to it either"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"],
+     "collection": "supplier_payments",
+     "reason": "without this the owner fallback would hand the owner of a remitted payment the update the rule above withholds, and with it new lines on a payment the supplier has already been told about"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "supplier_payment_lines", "row_filter": {"owner_id": "$user_id"},
+     "reason": "how much of a person's own payment went to which of their bills; payment_id requires update on the payment, so a remitted payment takes no new line, and a remitted line is frozen (locked_when)"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "supplier_bill_credits", "row_filter": {"owner_id": "$user_id"},
+     "reason": "a person applies a supplier's credit note to one of their bills; one made from the supplier's signed credit note is frozen but for which bill an on-account credit goes to (locked_when)"}
   ]
 }

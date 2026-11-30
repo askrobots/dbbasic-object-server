@@ -248,6 +248,11 @@ OPTED_OUT = {
     "loss_events": ("app-assets", {"delete"}),
     "invoice_lines": ("app-invoices", {"delete"}),
     "invoices": ("app-invoices", {"delete"}),
+    # Applying a credit moves money on an invoice: staff's, not its owner's.
+    "invoice_credits": ("app-invoices", {"update", "delete"}),
+    # A payment the supplier has been told about (remitted) is a fact both
+    # companies hold; the grant to its owner is filtered on remitted=false.
+    "supplier_payments": ("app-bills", {"update", "delete"}),
     # A received document and a sent one (with the partner's receipt) are
     # evidence: their owner reads them; only the exchange writes them.
     "exchange_inbox": ("app-exchange", {"update", "delete"}),

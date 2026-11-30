@@ -58,6 +58,16 @@ def sent_and_delivered(sender, collection, record_id, **extra):
     return body["document_id"]
 
 
+def paid_and_remitted(buyer, seller, bill, reference=""):
+    """A payment of the whole bill, recorded and sent as a remittance."""
+    payment = create(buyer, "supplier_payments", {
+        "supplier_name": bill["supplier_name"], "supplier_domain": seller.domain,
+        "currency": bill["currency"], "paid_on": "2026-12-20", "payment_reference": reference})
+    create(buyer, "supplier_payment_lines", {"payment_id": payment["id"], "bill_id": bill["id"],
+                                             "amount_cents": bill["total_cents"]})
+    return sent_and_delivered(buyer, "supplier_payments", payment["id"])
+
+
 def purchase_order(buyer, seller):
     order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-1042",
                                      "customer_name": "Supplier Ltd", "currency": "EUR",
@@ -127,9 +137,9 @@ def test_the_purchase_cycle_crosses_with_nothing_retyped(trade):
 
     # 4. A person approves and pays; the shop tells the supplier.
     put(buyer, "supplier_bills", bill["id"], {"status": "approved"})
+    rem_doc = paid_and_remitted(buyer, seller, bill, reference="RF18539007547034")
     put(buyer, "supplier_bills", bill["id"], {"status": "paid", "paid_on": "2026-12-20",
                                               "payment_reference": "RF18539007547034"})
-    rem_doc = sent_and_delivered(buyer, "supplier_bills", bill["id"])
 
     # 5. At the supplier the remittance is pending until the bank shows it.
     remittance = only(seller.records("exchange_inbox"), document_id=rem_doc)
@@ -219,8 +229,7 @@ def test_the_customer_who_owns_an_invoice_cannot_confirm_a_remittance_for_it(tra
     inv_doc = sent_and_delivered(seller, "invoices", invoice["id"])
     bill_id = only(buyer.records("exchange_inbox"), document_id=inv_doc)["mapped_record_id"]
     put(buyer, "supplier_bills", bill_id, {"status": "approved"})
-    put(buyer, "supplier_bills", bill_id, {"status": "paid", "paid_on": "2026-12-20"})
-    rem_doc = sent_and_delivered(buyer, "supplier_bills", bill_id)
+    rem_doc = paid_and_remitted(buyer, seller, get(buyer, "supplier_bills", bill_id))
     remittance = only(seller.records("exchange_inbox"), document_id=rem_doc)
     status, body = seller.call("clerk", "POST", "/objects/action_exchange_confirm_remittance",
                                {"inbox_id": remittance["id"]})
@@ -341,20 +350,23 @@ def test_a_document_nothing_can_map_waits_and_maps_once_the_package_arrives():
 
 def test_the_partner_principal_can_create_what_documents_become_and_nothing_else(trade):
     """What a partner can cause on our box is declared in app-exchange's
-    rules: create orders and their lines, supplier bills and their lines.
+    rules: create orders and their lines, supplier bills and their lines,
+    and the application of a credit note it sent (supplier_bill_credits).
     Not read anything, not touch invoices or payments, not update."""
     network, buyer, seller = trade
     with seller.active():
         access = object_access.Access({"user_id": "exchange-partner:shop.example",
                                        "roles": ["exchange_partner"]}, base_dir=seller.data_dir)
         row = {"id": "x", "owner_id": "owner"}
-        for collection in ("orders", "order_lines", "supplier_bills", "supplier_bill_lines"):
+        for collection in ("orders", "order_lines", "supplier_bills", "supplier_bill_lines",
+                           "supplier_bill_credits"):
             assert access.can("create", collection, row), collection
             assert not access.can("read", collection, row), collection
             assert not access.can("update", collection, row), collection
             assert not access.can("delete", collection, row), collection
         for collection in ("invoices", "payments", "trading_partners", "exchange_inbox",
-                           "fin_journals", "contacts"):
+                           "fin_journals", "contacts", "supplier_payments",
+                           "supplier_payment_lines", "invoice_credits"):
             assert not access.can("create", collection, row), collection
 
 
@@ -363,4 +375,5 @@ def test_rules_declare_exactly_the_partner_principal_grants():
     partner = sorted((r["collection"], tuple(r["actions"])) for r in rules
                      if r["principal"] == "role:exchange_partner")
     assert partner == [("order_lines", ("create",)), ("orders", ("create",)),
+                       ("supplier_bill_credits", ("create",)),
                        ("supplier_bill_lines", ("create",)), ("supplier_bills", ("create",))]

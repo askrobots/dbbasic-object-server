@@ -24,7 +24,8 @@ RUNTIME = python_object_runtime.PythonObjectRuntime()
 def setup_env(tmp_path, monkeypatch, *, settings=()):
     data_dir = tmp_path / "data"
     for pkg, name in (("app-invoices", "invoices"), ("app-payments", "payments"),
-                      ("app-payments", "refunds"), ("app-email", "email_outbox")):
+                      ("app-payments", "refunds"), ("app-email", "email_outbox"),
+                      ("app-invoices", "invoice_credits")):
         stage_collection(data_dir, pkg, name)
 
     rows = ""

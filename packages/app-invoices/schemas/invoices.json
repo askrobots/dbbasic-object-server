@@ -1,8 +1,8 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 9,
-  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice.",
+  "version": 10,
+  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice. v10: credit notes net. credits_invoice_id says which invoice a credit note credits; an applied credit is a row in invoice_credits, and two rollups read those rows: credited_cents (credits applied TO this invoice) and credit_applied_cents (how much of THIS credit note has been applied, to an invoice or on account). balance_due_cents is total less paid less both, so an invoice owes less once credited and an applied credit note owes nothing -- it used to read its own total as a balance due. amount_paid_cents and the status rules that follow it are untouched: a credit is not a payment.",
   "fields": [
     {
       "name": "id"
@@ -18,6 +18,23 @@
         "quote"
       ],
       "help": "invoice/credit_note/quote share this schema. Real predecessor numbers each type separately (INV-####/CN-####/QT-####); auto-numbering is deferred here (see the number field) but the type is captured now so nothing is lost. Staff-only (v9): turning an invoice into a quote takes it out of aging and dunning.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
+    },
+    {
+      "name": "credits_invoice_id",
+      "label": "Credits Invoice",
+      "relation": {
+        "collection": "invoices",
+        "display_field": "number",
+        "requires": "read"
+      },
+      "help": "On a credit note: the invoice it credits. Sending the credit note to a partner's box applies it to that invoice (invoice_credits); blank means it stands on the customer's account.",
       "permissions": {
         "edit": [
           "role:manager",
@@ -230,10 +247,32 @@
       "formula": "payments_received_cents - refunded_cents"
     },
     {
+      "name": "credited_cents",
+      "type": "computed",
+      "label": "Credited (cents)",
+      "rollup": {
+        "collection": "invoice_credits",
+        "fk_field": "invoice_id",
+        "op": "sum",
+        "field": "amount_cents"
+      }
+    },
+    {
+      "name": "credit_applied_cents",
+      "type": "computed",
+      "label": "Credit Applied (cents)",
+      "rollup": {
+        "collection": "invoice_credits",
+        "fk_field": "credit_note_id",
+        "op": "sum",
+        "field": "amount_cents"
+      }
+    },
+    {
       "name": "balance_due_cents",
       "type": "computed",
       "label": "Balance due (cents)",
-      "formula": "total_cents - amount_paid_cents"
+      "formula": "total_cents - amount_paid_cents - credited_cents - credit_applied_cents"
     },
     {
       "name": "dunning_level",
@@ -372,6 +411,7 @@
     "default": {
       "fields": [
         "doc_type",
+        "credits_invoice_id",
         "number",
         "customer_id",
         "customer_name",

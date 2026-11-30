@@ -1,0 +1,28 @@
+{
+  "name": "supplier_bill_credits",
+  "title": "Supplier Bill Credits",
+  "version": 1,
+  "description": "A supplier's credit note applied: credit_bill_id is the credit note (a supplier_bills row of doc_type credit_note), bill_id the bill it reduces, or blank while the credit stands on account, waiting to be applied. Every credit note that arrives through the exchange gets one row, made with it: applied to the bill its document says it credits, or on account when it names none we hold. That one row is what makes both numbers right at once: the credited bill's credited_cents rises (so what it still owes falls), and the credit note's own credit_applied_cents equals its total, so the credit note never reads as money WE owe (the two-company simulation found the supplier showing a credit note as a positive balance due). A row made from the supplier's document (source exchange) is frozen once it names a bill (on_account false); an on-account row may be pointed at a bill by a person. A credit note typed in by hand is applied by adding a row for it.",
+  "fields": [
+    {"name": "id"},
+    {"name": "credit_bill_id", "type": "relation", "required": true, "label": "Credit Note",
+     "relation": {"collection": "supplier_bills", "display_field": "number", "requires": "update"}},
+    {"name": "bill_id", "type": "relation", "label": "Bill Credited",
+     "help": "Blank: the credit stands on account until a person applies it to a bill.",
+     "relation": {"collection": "supplier_bills", "display_field": "number", "requires": "update"}},
+    {"name": "amount_cents", "type": "integer", "required": true, "label": "Amount",
+     "validation": {"min": 1}},
+    {"name": "on_account", "type": "boolean", "default": "false", "label": "On Account"},
+    {"name": "source", "type": "enum", "default": "manual", "enum": ["manual", "exchange"],
+     "label": "Source"},
+    {"name": "owner_id", "type": "text"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "locked_when": [
+    {"when": {"source": "exchange", "on_account": "false"}, "except": [],
+     "message": "The supplier's signed credit note says which bill it credits."},
+    {"when": {"source": "exchange"}, "fields": ["credit_bill_id", "amount_cents", "source", "on_account"],
+     "message": "The amount and the credit note are the supplier's; only which bill it is applied to is ours."}
+  ],
+  "views": {"list_mode": "table", "list_fields": ["credit_bill_id", "bill_id", "amount_cents", "on_account"]}
+}

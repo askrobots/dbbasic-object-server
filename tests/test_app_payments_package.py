@@ -41,6 +41,9 @@ def setup_env(tmp_path, monkeypatch, *, overpayment_policy=None):
 
     stage_collection(data_dir, "app-payments", "payments")
     stage_collection(data_dir, "app-payments", "refunds")
+    # Credit notes applied to an invoice: balance_due_cents subtracts them
+    # (app-invoices 0.17.0), so its rollup source must exist.
+    stage_collection(data_dir, "app-invoices", "invoice_credits")
 
     settings_rows = ""
     if overpayment_policy:

@@ -947,6 +947,11 @@ def _map_order_confirmation(base, inbox_row, envelope, partner):
 
 def _map_bill(base, inbox_row, envelope, partner, doc_type):
     _require_installed(base, "supplier_bills", "supplier_bill_lines")
+    if doc_type == "credit_note":
+        # A credit note is applied with the row it arrives with (below);
+        # without the collection that holds that row it would read as one
+        # more bill to pay, so it waits until app-bills has it.
+        _require_installed(base, "supplier_bill_credits")
     body = envelope["body"]
     access = _partner_access(base, partner)
     owner = _text(partner.get("local_owner_id"))
@@ -956,12 +961,21 @@ def _map_bill(base, inbox_row, envelope, partner, doc_type):
         sent = _outbox_source(base, po_doc, _text(partner["domain"]))
         po_id = _text(sent.get("source_record_id")) if sent else ""
     credited = ""
-    if doc_type == "credit_note":
-        invoice_doc = _ref(envelope, "invoice")
-        if invoice_doc:
-            earlier = _inbox_row(base, _text(partner["domain"]), invoice_doc)
-            if earlier and _text(earlier.get("mapped_collection")) == "supplier_bills":
-                credited = _text(earlier.get("mapped_record_id"))
+    problems = []
+    invoice_doc = _ref(envelope, "invoice") if doc_type == "credit_note" else ""
+    if invoice_doc:
+        earlier = _inbox_row(base, _text(partner["domain"]), invoice_doc)
+        if earlier and _text(earlier.get("mapped_collection")) == "supplier_bills":
+            credited = _text(earlier.get("mapped_record_id"))
+        credited_bill = _get("supplier_bills", credited, base) if credited else None
+        if not credited_bill or _text(credited_bill.get("doc_type")) != "invoice":
+            credited = ""
+            problems.append("it credits an invoice this box holds no bill for, so the credit "
+                            "stands on account until a person applies it")
+        elif _text(credited_bill.get("currency")) != body["currency"]:
+            credited = ""
+            problems.append(f"it is in {body['currency']} and the bill it credits is in "
+                            f"{credited_bill.get('currency')}, so the credit stands on account")
     totals = body["totals"]
     bill = {"id": object_ids.new_uuid4(), "doc_type": doc_type,
             "number": _text(body["number"])[:100],
@@ -986,7 +1000,24 @@ def _map_bill(base, inbox_row, envelope, partner, doc_type):
             "line_total_cents": str(line["line_extension_minor"]),
             "tax_rate_bps": str(int(line.get("tax_rate_bps") or 0)),
             "source": "exchange", "owner_id": owner})
-    problems = []
+    applied = ""
+    if doc_type == "credit_note":
+        # The credit is applied as the document says, in the same act that
+        # records it: the bill it credits owes that much less, and the
+        # credit note itself never reads as money we owe (its
+        # credit_applied_cents equals its total). On account when it names
+        # no bill we hold.
+        _create_as_partner(base, access, "supplier_bill_credits", {
+            "id": object_ids.new_uuid4(), "credit_bill_id": bill["id"], "bill_id": credited,
+            "amount_cents": str(totals["payable_minor"]),
+            "on_account": "false" if credited else "true",
+            "source": "exchange", "owner_id": owner})
+        if credited:
+            after = _get("supplier_bills", credited, base) or {}
+            applied = (f" Applied to bill {after.get('number')}, which now has "
+                       f"{after.get('outstanding_cents')} outstanding.")
+        else:
+            applied = " The credit stands on account until it is applied to a bill."
     if _lines_total(body["lines"]) != totals["line_extension_minor"]:
         problems.append(f"its lines add up to {_lines_total(body['lines'])}, its total says "
                         f"{totals['line_extension_minor']}")
@@ -1000,7 +1031,11 @@ def _map_bill(base, inbox_row, envelope, partner, doc_type):
     word = "credit note" if doc_type == "credit_note" else "bill"
     if problems:
         return (NEEDS_ATTENTION, f"Supplier {word} recorded as received, but " + "; ".join(problems)
-                + ". It was not changed: it is the supplier's document.", "supplier_bills", bill["id"])
+                + ". It was not changed: it is the supplier's document." + applied,
+                "supplier_bills", bill["id"])
+    if doc_type == "credit_note":
+        return (MAPPED, f"Supplier credit note {body['number']} from {partner['domain']}."
+                + applied, "supplier_bills", bill["id"])
     return (MAPPED, f"Supplier {word} {body['number']} from {partner['domain']}, waiting for a "
                     f"person to approve it. Nothing pays it automatically.", "supplier_bills",
             bill["id"])
@@ -1041,7 +1076,12 @@ def _map_remittance(base, inbox_row, envelope, partner):
     _require_installed(base, "invoices", "payments")
     settled = _settled_invoices(base, envelope, partner)
     body = envelope["body"]
-    numbers = ", ".join(f"{inv.get('number')} ({amount})" for inv, amount in settled)
+    numbers = ", ".join(
+        f"{inv.get('number')} ({amount}"
+        + (f", a part payment: {inv.get('balance_due_cents')} outstanding, "
+           f"{_int_text(inv.get('balance_due_cents')) - amount} left after it"
+           if amount < _int_text(inv.get("balance_due_cents")) else "") + ")"
+        for inv, amount in settled)
     return (AWAITING_CONFIRMATION,
             f"{partner['domain']} says it paid {body['paid_minor']} {body['currency']} on "
             f"{body['paid_on']} (reference {body.get('payment_reference') or 'none'}) for "
@@ -1112,9 +1152,19 @@ def confirm_remittance(base: str, inbox_id: str, identity_: Mapping[str, Any] | 
         settled = _settled_invoices(base, envelope, partner)
     except _Unmappable as exc:
         raise Refusal(409, "unmappable", str(exc)) from exc
-    for invoice, _ in settled:
+    for invoice, amount in settled:
         if access.get("invoices", invoice["id"], action="update") is None:
             raise Refusal(404, "no_invoice", "No such invoice.")
+        # What the invoice still owes after payments AND credits applied to
+        # it (balance_due_cents): the payments hook's own ceiling knows
+        # payments and refunds but not credit notes, so a remittance for the
+        # full invoice after a credit would pass it and leave the customer
+        # in credit by the amount we already credited.
+        if amount > _int_text(invoice.get("balance_due_cents")):
+            raise Refusal(409, "more_than_owed",
+                          f"The remittance pays {amount} on invoice {invoice.get('number')}, which "
+                          f"has {invoice.get('balance_due_cents')} outstanding after payments and "
+                          f"credits. Ask the customer; nothing was recorded.")
     reference = f"exchange {envelope['id']}"[:120]
     existing = {(_text(p.get("invoice_id")), _text(p.get("reference")))
                 for p in _rows("payments", base)}
@@ -1330,27 +1380,27 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
         if origin and _text(origin.get("document_type")) == "purchase_order":
             partner = _text(origin["sender"])
             refs.append({"id": _text(origin["document_id"]), "type": "purchase_order"})
-        credits = _text(requested.get("credits_invoice_id"))
+        credits = _text(requested.get("credits_invoice_id")) or _text(record.get("credits_invoice_id"))
         if doc_type == "credit_note" and credits:
             sent = _sent_for_record(base, "invoices", credits, "invoice")
             if not sent:
                 raise Refusal(409, "not_sent", "The invoice this credits was never sent.")
+            credited = _get("invoices", credits, base) or {}
+            if _text(credited.get("currency")) != body["currency"]:
+                raise Refusal(409, "currency_mismatch",
+                              f"The credit note is in {body['currency']}; the invoice it credits "
+                              f"is in {credited.get('currency')}.")
             partner = partner or _text(sent["partner_domain"])
             refs.append({"id": _text(sent["document_id"]), "type": "invoice"})
         return doc_type, partner, body, refs
     if collection == "supplier_bills":
-        if _text(record.get("status")) != "paid":
-            raise Refusal(409, "not_paid", "A remittance is sent for a bill a person marked paid.")
-        if _text(record.get("source")) != "exchange" or not _text(record.get("exchange_document_id")):
-            raise Refusal(409, "not_exchanged", "This bill did not arrive through the exchange.")
-        total = int(_text(record.get("total_cents")) or 0)
-        body = {"currency": _text(record.get("currency")), "paid_minor": total,
-                "paid_on": _text(record.get("paid_on")) or _now().date().isoformat(),
-                "payment_reference": _text(record.get("payment_reference")),
-                "settles": [{"document_id": _text(record["exchange_document_id"]),
-                             "number": _text(record.get("number")), "amount_minor": total}]}
-        refs.append({"id": _text(record["exchange_document_id"]), "type": "invoice"})
-        return "remittance", _text(record.get("supplier_domain")), body, refs
+        raise Refusal(409, "send_the_payment",
+                      "A remittance says how much was paid on each bill, so it is sent from the "
+                      "payment, not the bill: record what you paid in supplier_payments (one line "
+                      "per bill in supplier_payment_lines, any amount up to what the bill still "
+                      "owes) and send that (collection: supplier_payments).")
+    if collection == "supplier_payments":
+        return _compose_remittance(base, record)
     if collection == "receipts":
         if _text(record.get("status")) != "received":
             raise Refusal(409, "not_received", "A goods receipt is sent once it is received.")
@@ -1368,6 +1418,99 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
             refs.append({"id": _text(sent["document_id"]), "type": "purchase_order"})
         return "receipt", partner, body, refs
     raise Refusal(400, "not_sendable", f"Nothing is sent from {collection} records.")
+
+
+def _compose_remittance(base: str, payment: Mapping[str, Any]
+                        ) -> tuple[str, str, dict[str, Any], list[dict[str, str]]]:
+    """A remittance from one supplier payment: exactly what was paid on each
+    bill, which may be less than the bill (60% of it) and may span several
+    bills of one supplier. Refused, naming the fix, when a line could not
+    honestly be told to the supplier: a bill that did not come through the
+    exchange (the supplier's box would not know it), bills of two suppliers
+    or currencies in one payment, a bill nobody approved, or a payment that
+    takes a bill past what it owes after credits."""
+    lines = _record_lines(base, "supplier_payment_lines", "payment_id", _text(payment["id"]))
+    if not lines:
+        raise Refusal(409, "no_lines", "This payment has no lines: add one per bill it pays.")
+    currency = _text(payment.get("currency"))
+    per_bill: dict[str, int] = {}
+    bills: dict[str, dict[str, Any]] = {}
+    for line in lines:
+        bill = _get("supplier_bills", _text(line.get("bill_id")), base)
+        if not bill:
+            raise Refusal(409, "no_bill", f"Payment line {line['id']} names no bill on this box.")
+        if _text(bill.get("source")) != "exchange" or not _text(bill.get("exchange_document_id")):
+            raise Refusal(409, "not_exchanged",
+                          f"Bill {bill.get('number')} did not arrive through the exchange, so the "
+                          f"supplier's box would not know what it pays.")
+        if _text(bill.get("doc_type")) != "invoice":
+            raise Refusal(409, "not_an_invoice",
+                          f"{bill.get('number')} is a credit note; it is applied, not paid.")
+        if _text(bill.get("status")) not in ("approved", "paid"):
+            raise Refusal(409, "not_approved",
+                          f"Bill {bill.get('number')} is {bill.get('status')}: a bill is paid once "
+                          f"a person approved it.")
+        if _text(bill.get("currency")) != currency:
+            raise Refusal(409, "currency_mismatch",
+                          f"The payment is in {currency}; bill {bill.get('number')} is in "
+                          f"{bill.get('currency')}.")
+        bills[bill["id"]] = bill
+        per_bill[bill["id"]] = per_bill.get(bill["id"], 0) + _int_text(line.get("amount_cents"))
+    domains = {_text(b.get("supplier_domain")) for b in bills.values()}
+    if len(domains) != 1:
+        raise Refusal(409, "several_suppliers",
+                      "One remittance goes to one supplier; this payment pays bills of "
+                      + ", ".join(sorted(domains)) + ".")
+    for bill_id, bill in bills.items():
+        if _int_text(bill.get("outstanding_cents")) < 0:
+            raise Refusal(409, "overpaid",
+                          f"Bill {bill.get('number')} would be paid past what it owes: "
+                          f"{bill.get('total_cents')} billed, {bill.get('credited_cents') or 0} "
+                          f"credited, {bill.get('paid_cents')} paid. Correct the payment line.")
+    settles = [{"document_id": _text(bills[b]["exchange_document_id"]),
+                "number": _text(bills[b].get("number")), "amount_minor": amount}
+               for b, amount in sorted(per_bill.items(), key=lambda kv: _text(bills[kv[0]].get("number")))]
+    body = {"currency": currency, "paid_minor": sum(per_bill.values()),
+            "paid_on": _text(payment.get("paid_on")) or _now().date().isoformat(),
+            "payment_reference": _text(payment.get("payment_reference")),
+            "settles": settles}
+    refs = [{"id": item["document_id"], "type": "invoice"} for item in settles]
+    return "remittance", domains.pop(), body, refs
+
+
+def _after_send(base: str, collection: str, record: Mapping[str, Any], doc_type: str,
+                document_id: str, body: Mapping[str, Any], refs: list[Mapping[str, str]],
+                credited_invoice_id: str) -> None:
+    """What sending a document makes true in our own books, written by this
+    writer in the same act (logic-decisions #9), after the signed document
+    exists and never before:
+
+    - a remittance freezes the payment it was made from, and its lines: the
+      supplier has been told, so it is a fact both companies hold;
+    - a credit note is applied as it says -- to the invoice it credits, or on
+      the customer's account -- so the customer's box and ours reduce the
+      same invoice by the same amount, and the credit note itself never
+      reads as a balance due."""
+    if collection == "supplier_payments":
+        object_records.update_collection_record(
+            "supplier_payments", record["id"],
+            {"remitted": "true", "remittance_document_id": document_id},
+            base_dir=base, actor=ACTOR, preserve_read_only=True)
+        for line in _record_lines(base, "supplier_payment_lines", "payment_id", _text(record["id"])):
+            object_records.update_collection_record(
+                "supplier_payment_lines", line["id"], {"remitted": "true"},
+                base_dir=base, actor=ACTOR, preserve_read_only=True)
+    elif doc_type == "credit_note" and _installed("invoice_credits", base):
+        if any(_text(r.get("credit_note_id")) == _text(record["id"])
+               for r in _rows("invoice_credits", base)):
+            return
+        object_records.create_collection_record("invoice_credits", {
+            "id": object_ids.new_uuid4(), "credit_note_id": _text(record["id"]),
+            "invoice_id": credited_invoice_id,
+            "amount_cents": str(body["totals"]["payable_minor"]),
+            "applied_on": _text(body.get("issue_date")) or _now().date().isoformat(),
+            "source": "exchange", "owner_id": _text(record.get("owner_id"))},
+            base_dir=base, actor=ACTOR)
 
 
 def send(base: str, identity_: Mapping[str, Any] | None, *, collection: str, record_id: str,
@@ -1417,6 +1560,12 @@ def send(base: str, identity_: Mapping[str, Any] | None, *, collection: str, rec
         object_records.create_collection_record("exchange_outbox", row, base_dir=base, actor=ACTOR)
     except object_records.UniqueConstraintError as exc:
         raise Refusal(409, "already_sent", "This record was already sent.") from exc
+    credited = ""
+    if doc_type == "credit_note" and any(ref.get("type") == "invoice" for ref in refs):
+        # _compose found it sent (it is the invoice the document refers to).
+        credited = (_text((requested or {}).get("credits_invoice_id"))
+                    or _text(record.get("credits_invoice_id")))
+    _after_send(base, collection, record, doc_type, document_id, body, refs, credited)
     return {"ok": True, "document_id": document_id, "document_type": doc_type,
             "outbox_id": row["id"], "partner": domain, "status": "queued"}
 

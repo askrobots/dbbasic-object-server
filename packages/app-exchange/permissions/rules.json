@@ -26,6 +26,8 @@
      "reason": "a partner's invoice or credit note becomes a supplier bill in `received`, waiting for a person; nothing pays it"},
     {"effect": "allow", "principal": "role:exchange_partner", "actions": ["create"], "collection": "supplier_bill_lines",
      "reason": "the lines of that supplier bill, as the supplier wrote them"},
+    {"effect": "allow", "principal": "role:exchange_partner", "actions": ["create"], "collection": "supplier_bill_credits",
+     "reason": "a partner's credit note is applied as its signed document says (to the bill it credits, or on account) in the same act that records it, so it never reads as money we owe"},
     {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "trading_partners",
      "reason": "the owner sees who the business trades with; nobody edits a partner through the record API (the exchange writes it)"},
     {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "exchange_identity",

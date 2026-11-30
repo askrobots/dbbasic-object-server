@@ -146,3 +146,197 @@ def test_unit_words_map_to_rec20_codes():
         ["KGM", "KGM", "KGM", "XBG", "EA", "LTR", "HUR", "H87", "XBX", None]
     assert ex.unit_code_for("bunch") is None
     assert all(ex.valid_unit_code(code) for code in ex.UNIT_NAMES)
+
+
+# --- 1 and 2. part payments and credit notes that net -----------------------------------
+
+def invoice_for(seller, buyer, number, lines, *, doc_type="invoice", **extra):
+    """An invoice (or credit note) the seller raises, its totals never
+    stamped by hand: the totals handlers are off on these boxes, and sending
+    stamps what they would have."""
+    invoice = create(seller, "invoices", {"doc_type": doc_type, "number": number,
+                                          "customer_name": "Brewly", "currency": "EUR",
+                                          "issue_date": "2026-12-03", "due_date": "2027-01-02",
+                                          **extra})
+    for description, quantity, unit, price in lines:
+        create(seller, "invoice_lines", {"invoice_id": invoice["id"], "description": description,
+                                         "quantity": quantity, "unit_code": unit,
+                                         "unit_price_cents": price})
+    return invoice
+
+
+def bill_for(buyer, document_id):
+    row = only(buyer.records("exchange_inbox"), document_id=document_id)
+    assert row["mapping_status"] == "mapped", row["mapping_reason"]
+    return get(buyer, "supplier_bills", row["mapped_record_id"])
+
+
+def pay(buyer, seller, paid_on, reference, amounts):
+    """The buyer records one payment over several bills and tells the seller."""
+    payment = create(buyer, "supplier_payments", {"supplier_name": "BeanCo",
+                                                  "supplier_domain": seller.domain,
+                                                  "currency": "EUR", "paid_on": paid_on,
+                                                  "payment_reference": reference})
+    for bill_id, amount in amounts:
+        create(buyer, "supplier_payment_lines", {"payment_id": payment["id"], "bill_id": bill_id,
+                                                 "amount_cents": amount})
+    doc = sent_and_delivered(buyer, "supplier_payments", payment["id"])
+    return payment, doc
+
+
+def awaiting(seller, document_id):
+    row = only(seller.records("exchange_inbox"), document_id=document_id)
+    assert row["mapping_status"] == "awaiting_confirmation", row["mapping_reason"]
+    return row
+
+
+def confirm(seller, document_id, user="owner"):
+    row = awaiting(seller, document_id)
+    return row, seller.call(user, "POST", "/objects/action_exchange_confirm_remittance",
+                            {"inbox_id": row["id"], "received_on": "2026-12-21"})
+
+
+def test_a_sixty_percent_payment_and_a_credit_note_leave_both_books_owing_the_same(trade):
+    """The simulation's numbers: BeanCo invoices 374.00, Brewly pays 60%
+    (224.40), BeanCo credits 18.50 for a damaged bag. Phase 0 could express
+    neither the part payment (a remittance always paid the whole bill) nor
+    the credit (it reduced nobody's balance, and BeanCo showed it as 18.50
+    DUE). Both boxes must now say 131.10 is outstanding, exactly."""
+    network, buyer, seller = trade
+    invoice = invoice_for(seller, buyer, "INV-100", [("Yirgacheffe beans", "10", "KGM", 3740)])
+    inv_doc = sent_and_delivered(seller, "invoices", invoice["id"], partner=buyer.domain)
+    assert get(seller, "invoices", invoice["id"])["total_cents"] == "37400", "stamped on send"
+    bill = bill_for(buyer, inv_doc)
+    assert (bill["total_cents"], bill["outstanding_cents"]) == ("37400", "37400")
+    put(buyer, "supplier_bills", bill["id"], {"status": "approved"})
+
+    # 60% is paid and the remittance says exactly that.
+    payment, rem_doc = pay(buyer, seller, "2026-12-20", "RF18539007547034", [(bill["id"], 22440)])
+    bill = get(buyer, "supplier_bills", bill["id"])
+    assert (bill["paid_cents"], bill["outstanding_cents"]) == ("22440", "14960")
+    import json
+    [sent] = [r for r in buyer.records("exchange_outbox") if r["document_id"] == rem_doc]
+    body = json.loads(sent["envelope"])["envelope"]["body"]
+    assert body["paid_minor"] == 22440 and body["settles"] == [
+        {"document_id": inv_doc, "number": "INV-100", "amount_minor": 22440}]
+
+    # The supplier was told: the payment is now a fact, frozen, and cannot grow.
+    assert get(buyer, "supplier_payments", payment["id"])["remitted"] == "true"
+    put(buyer, "supplier_payments", payment["id"], {"paid_on": "2026-12-19"}, expect=403)
+    put(buyer, "supplier_payments", payment["id"], {"paid_on": "2026-12-19"}, user="admin",
+        expect=409)
+    create(buyer, "supplier_payment_lines", {"payment_id": payment["id"], "bill_id": bill["id"],
+                                             "amount_cents": 1}, expect=403)
+
+    # At the seller it is a part payment, recorded at exactly that amount
+    # once a person has seen it in the bank.
+    row = awaiting(seller, rem_doc)
+    assert "part payment" in row["mapping_reason"] and "14960 left" in row["mapping_reason"]
+    assert seller.records("payments") == [], "a remittance is a claim until the bank shows it"
+    row, (status, answer) = confirm(seller, rem_doc)
+    assert status == 200, answer
+    [payment_row] = seller.records("payments")
+    assert payment_row["amount_cents"] == "22440"
+    assert get(seller, "invoices", invoice["id"])["balance_due_cents"] == "14960"
+
+    # A damaged bag: the seller credits 18.50 against that invoice.
+    credit = invoice_for(seller, buyer, "CN-7", [("Damaged bag", "1", "XBG", 1850)],
+                         doc_type="credit_note", credits_invoice_id=invoice["id"])
+    cn_doc = sent_and_delivered(seller, "invoices", credit["id"])
+    seller_invoice = get(seller, "invoices", invoice["id"])
+    seller_credit = get(seller, "invoices", credit["id"])
+    assert seller_invoice["credited_cents"] == "1850"
+    assert seller_credit["balance_due_cents"] == "0", "a credit note is not money the customer owes"
+    assert seller_invoice["amount_paid_cents"] == "22440", "a credit is not a payment"
+    [applied] = seller.records("invoice_credits")
+    assert (applied["credit_note_id"], applied["invoice_id"], applied["amount_cents"],
+            applied["source"]) == (credit["id"], invoice["id"], "1850", "exchange")
+
+    credit_bill = bill_for(buyer, cn_doc)
+    assert (credit_bill["doc_type"], credit_bill["outstanding_cents"]) == ("credit_note", "0")
+    bill = get(buyer, "supplier_bills", bill["id"])
+    assert bill["credited_cents"] == "1850"
+
+    # Both books agree, to the cent.
+    assert seller_invoice["balance_due_cents"] == bill["outstanding_cents"] == "13110"
+    receivable = sum(int(i["balance_due_cents"]) for i in seller.records("invoices"))
+    payable = sum(int(b["outstanding_cents"]) for b in buyer.records("supplier_bills"))
+    assert receivable == payable == 13110
+
+
+def test_one_payment_settles_several_bills_and_nothing_pays_more_than_is_owed(trade):
+    network, buyer, seller = trade
+    first = invoice_for(seller, buyer, "INV-1", [("Beans", "10", "KGM", 2000)])
+    second = invoice_for(seller, buyer, "INV-2", [("Bags", "100", "XBG", 30)])
+    bills = []
+    for invoice in (first, second):
+        doc = sent_and_delivered(seller, "invoices", invoice["id"], partner=buyer.domain)
+        bill = bill_for(buyer, doc)
+        put(buyer, "supplier_bills", bill["id"], {"status": "approved"})
+        bills.append(bill)
+
+    # Paying more than a bill owes is refused before anything is sent.
+    over = create(buyer, "supplier_payments", {"supplier_name": "BeanCo",
+                                               "supplier_domain": seller.domain,
+                                               "currency": "EUR", "paid_on": "2026-12-20"})
+    create(buyer, "supplier_payment_lines", {"payment_id": over["id"], "bill_id": bills[1]["id"],
+                                             "amount_cents": 3001})
+    status, body = buyer.send("supplier_payments", over["id"])
+    assert status == 409 and body["code"] == "overpaid", body
+    status, body = buyer.call("owner", "DELETE", "/collections/supplier_payments/records/"
+                                                 + over["id"])
+    for line in lines_of(buyer, "supplier_payment_lines", "payment_id", over["id"]):
+        buyer.call("owner", "DELETE", f"/collections/supplier_payment_lines/records/{line['id']}")
+
+    # A bill is still paid from the payment, not marked paid and sent.
+    status, body = buyer.send("supplier_bills", bills[0]["id"])
+    assert status == 409 and body["code"] == "send_the_payment", body
+
+    _, doc = pay(buyer, seller, "2026-12-20", "RF71", [(bills[0]["id"], 20000),
+                                                        (bills[1]["id"], 1000)])
+    row, (status, answer) = confirm(seller, doc)
+    assert status == 200, answer
+    paid = sorted((p["invoice_id"], p["amount_cents"]) for p in seller.records("payments"))
+    assert paid == sorted([(first["id"], "20000"), (second["id"], "1000")])
+    assert get(seller, "invoices", first["id"])["balance_due_cents"] == "0"
+    assert get(seller, "invoices", second["id"])["balance_due_cents"] == "2000"
+    assert get(buyer, "supplier_bills", bills[1]["id"])["outstanding_cents"] == "2000"
+
+
+def test_a_remittance_for_more_than_an_invoice_owes_after_credits_is_not_recorded(trade):
+    """The payments hook's ceiling knows payments and refunds, not credit
+    notes. A remittance (from another engine, or a buyer whose box missed the
+    credit) for the full invoice after a credit would pass it; confirming
+    refuses it, naming what is owed, and records nothing."""
+    from test_exchange_protocol import post, wire_from
+    network, buyer, seller = trade
+    invoice = invoice_for(seller, buyer, "INV-5", [("Beans", "1", "KGM", 10000)])
+    inv_doc = sent_and_delivered(seller, "invoices", invoice["id"], partner=buyer.domain)
+    credit = invoice_for(seller, buyer, "CN-5", [("Short weight", "1", "C62", 500)],
+                         doc_type="credit_note", credits_invoice_id=invoice["id"])
+    sent_and_delivered(seller, "invoices", credit["id"])
+    assert get(seller, "invoices", invoice["id"])["balance_due_cents"] == "9500"
+    envelope = ex.new_envelope(doc_id="doc-rem-full", doc_type="remittance", sender=buyer.domain,
+                               recipient=seller.domain, refs=[{"id": inv_doc, "type": "invoice"}],
+                               body={"currency": "EUR", "paid_minor": 10000,
+                                     "paid_on": "2026-12-20",
+                                     "settles": [{"document_id": inv_doc, "amount_minor": 10000}]})
+    status, answer = post(network, seller, wire_from(buyer, envelope))
+    assert status == 200, answer
+    row, (status, answer) = confirm(seller, "doc-rem-full")
+    assert status == 409 and answer["code"] == "more_than_owed", answer
+    assert "9500" in answer["error"] and seller.records("payments") == []
+
+
+def test_a_credit_note_for_an_invoice_we_hold_no_bill_for_stands_on_account(trade):
+    network, buyer, seller = trade
+    credit = invoice_for(seller, buyer, "CN-9", [("Goodwill", "1", "C62", 700)],
+                         doc_type="credit_note")
+    doc = sent_and_delivered(seller, "invoices", credit["id"], partner=buyer.domain)
+    credit_bill = bill_for(buyer, doc)
+    assert (credit_bill["outstanding_cents"], credit_bill["credit_unapplied_cents"]) == ("0", "700")
+    assert "on account" in only(buyer.records("exchange_inbox"),
+                                document_id=doc)["mapping_reason"]
+    assert get(seller, "invoices", credit["id"])["balance_due_cents"] == "0"
+    [applied] = seller.records("invoice_credits")
+    assert applied["invoice_id"] == "" and applied["amount_cents"] == "700"
