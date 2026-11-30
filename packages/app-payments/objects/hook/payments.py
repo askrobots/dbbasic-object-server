@@ -5,8 +5,9 @@ stays what it was when it was recorded.
 received payments minus refunds plus this payment must stay <= the
 invoice's ceiling. Configurable via app_settings key
 `payments.overpayment_policy` ("reject", the default, or "allow" for shops
-that keep customer credit balances). amount_cents must be positive (the
-schema's `validation.min` says the same thing to every other writer).
+that keep customer credit balances). That is decided in LOCKED_CHECK below
+and nowhere else: this hook no longer answers it early. amount_cents being
+positive is the schema's `validation.min` for every writer.
 
 **What the ceiling is, and why it is not just invoices.total_cents.** That
 field is a cache: the invoice_totals handler stamps it from the lines, it
@@ -40,13 +41,15 @@ refunded payment was deleted from under its refund. docs/logic-decisions.md
   amount, the invoice it is against, the date, method and reference are
   the record of what happened. A correction is a refund, or a bounce and
   a new payment.
-- Nobody but an admin may delete a payment.
+- Nobody but an admin may delete a payment. That is the permission rules
+  now (no delete grant, and the owner fallback denied), not code here.
 - An admin may do both, because somebody has to be able to repair a
   mistyped ledger -- but through the same invariants: the amount stays
   positive, never drops below what has been refunded against it, never
   takes its invoice past the ceiling; a payment with refunds cannot be
   re-pointed or deleted (delete the refunds first -- deliberately two
-  acts).
+  acts). Those invariants are LOCKED_CHECK's, for an admin's edit exactly
+  as for anyone's.
 
 This position is the conservative one, taken because the owner had not
 decided otherwise. Loosening it is one edit to _OWNER_EDITABLE.
@@ -75,8 +78,8 @@ same invariants BEFORE_WRITE does, minus the ones about who is asking:
 - an amount lowered may not go below what has been refunded against it;
 - a payment with refunds is not moved to another invoice, or deleted.
 
-A refusal is 409 `check_refused` with the same sentence BEFORE_WRITE would
-have given. `invoice_seq` (v3's per-invoice sequence, which serialized
+A refusal is 409 `check_refused`; BEFORE_WRITE used to give the same
+sentence a little earlier as a 409 `hook_rejected`, and no longer does. `invoice_seq` (v3's per-invoice sequence, which serialized
 hooked writers only) is no longer stamped or constrained; the column stays
 so no data is dropped, and a client value is blanked on create.
 
@@ -207,8 +210,6 @@ def _refunds_of(payment_id, base, *, indexed=False):
     return count, total, None
 
 
-
-
 def _over_ceiling(invoice_id, amount, base, *, exclude_id="", missing_is_refusal=False,
                   indexed=False):
     """A refusal when `amount` more on this invoice would pass its ceiling,
@@ -293,22 +294,7 @@ def _ceiling_applies(record):
 
 
 def _check_create(request):
-    record = request.get("record") or {}
-
-    try:
-        amount = int(record.get("amount_cents") or 0)
-    except (TypeError, ValueError):
-        return None  # schema validation reports the type error properly
-    if amount <= 0:
-        return {"error": "Payment amount must be a positive number of cents.", "status": 400}
-
-    if not _ceiling_applies(record):  # required + relation validation own a blank invoice
-        return _unnumbered(record)
-
-    refusal = _over_ceiling(record.get("invoice_id"), amount, _base_dir())
-    if refusal:
-        return refusal
-    return _unnumbered(record)
+    return _unnumbered(request.get("record") or {})
 
 
 def _changed(record, existing, names):
@@ -320,7 +306,6 @@ def _check_update(request):
     existing = request.get("existing") or {}
     record = request.get("record") or {}
     changes = request.get("changes") or {}
-    payment_id = _text(existing.get("id") or record.get("id"))
 
     # A change is a submitted field whose value would differ: a form posts
     # everything it shows, and sending the amount back unchanged edits
@@ -341,43 +326,7 @@ def _check_update(request):
                 "it does not mutate. Record a refund for what should not have been "
                 "received, or mark this payment bounced and record the right one."),
                 "status": 409}
-        return None  # status is governed by the schema's transitions
-
-    if not {"amount_cents", "invoice_id", "status"} & set(changed):
-        return None
-
-    base = _base_dir()
-    try:
-        amount = int(record.get("amount_cents") or 0)
-    except (TypeError, ValueError):
-        return None  # schema validation reports the type error properly
-    if amount <= 0:
-        return {"error": "Payment amount must be a positive number of cents.", "status": 400}
-
-    refunds, refunded, refusal = _refunds_of(payment_id, base)
-    if refusal:
-        return refusal
-    if amount < refunded:
-        return {"error": (f"Payment {payment_id} has {refunded} cents refunded against it "
-                          f"and cannot be lowered to {amount}."), "status": 409}
-    if "invoice_id" in changed and refunds:
-        return {"error": (f"Payment {payment_id} has refunds, and each is stamped with the "
-                          "invoice it was refunded on. Delete the refunds before moving "
-                          "the payment to another invoice."), "status": 409}
-
-    if not _ceiling_applies(record):
-        return None
-    return _over_ceiling(record.get("invoice_id"), amount, base, exclude_id=payment_id)
-
-
-def _check_delete(request):
-    existing = request.get("existing") or {}
-    payment_id = _text(existing.get("id"))
-    if not _is_admin(request):
-        return {"error": ("A recorded payment is not deleted: money moves, it does not "
-                          "mutate. Record a refund, or mark the payment bounced."),
-                "status": 409}
-    return _refunds_block_delete(payment_id, _base_dir())
+    return None  # status is governed by the schema's transitions
 
 
 def _refunds_block_delete(payment_id, base, *, indexed=False):
@@ -397,8 +346,6 @@ def BEFORE_WRITE(request):
         return _check_create(request)
     if action == "update":
         return _check_update(request)
-    if action == "delete":
-        return _check_delete(request)
     return None
 
 

@@ -109,7 +109,7 @@ def test_overpayment_rejected_by_default_allowed_by_setting(tmp_path, monkeypatc
     pay({"id": "p1", "invoice_id": "inv1", "amount_cents": "9000"})
     status, _, payload = pay({"id": "p2", "invoice_id": "inv1", "amount_cents": "2000"})
     assert status == 409
-    assert payload["code"] == "hook_rejected"
+    assert payload["code"] == "check_refused"
     assert "remaining balance of 1000" in payload["error"]
     assert invoice(data_dir)["payments_received_cents"] == "9000"
 
@@ -128,11 +128,13 @@ def test_overpayment_allowed_when_policy_says_allow(tmp_path, monkeypatch):
 
 def test_nonpositive_amounts_rejected(tmp_path, monkeypatch):
     setup_env(tmp_path, monkeypatch)
+    # validation.min on amount_cents, for every writer (the hooks no longer
+    # carry a copy of it)
     status, _, payload = pay({"id": "p1", "invoice_id": "inv1", "amount_cents": "0"})
-    assert status == 400 and payload["code"] == "hook_rejected"
+    assert status == 400 and "below min" in payload["error"]
     pay({"id": "p2", "invoice_id": "inv1", "amount_cents": "1000"})
     status, _, payload = refund({"id": "r1", "payment_id": "p2", "amount_cents": "-5"})
-    assert status == 400 and payload["code"] == "hook_rejected"
+    assert status == 400 and "below min" in payload["error"]
 
 
 def test_refund_invariant_and_stamp(tmp_path, monkeypatch):

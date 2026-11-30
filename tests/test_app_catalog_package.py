@@ -498,21 +498,24 @@ def test_others_cannot_touch_someone_elses_location():
         assert decision.allowed is False
 
 
-def test_owner_can_crud_own_stock_move():
+def test_owner_can_create_and_read_but_never_edit_or_delete_own_stock_move():
+    """Stock levels ARE the moves, so a person's correction is a new
+    compensating move. The rules say so (no update or delete grant, and the
+    owner fallback denied); hook_stock_moves no longer carries that refusal."""
     policy = _app_catalog_policy()
     subject = object_permissions.PermissionSubject(user_id="7")
     record = {"owner_id": "7", "product_id": "p1", "quantity": "10", "reason": "purchase"}
 
-    for action in (
-        object_permissions.CREATE,
-        object_permissions.READ,
-        object_permissions.UPDATE,
-        object_permissions.DELETE,
-    ):
+    for action in (object_permissions.CREATE, object_permissions.READ):
         decision = object_permissions.check_permission(
             subject, action, policy=policy, collection="stock_moves", record=record
         )
         assert decision.allowed is True
+    for action in (object_permissions.UPDATE, object_permissions.DELETE):
+        decision = object_permissions.check_permission(
+            subject, action, policy=policy, collection="stock_moves", record=record
+        )
+        assert decision.allowed is False
 
 
 def test_others_cannot_touch_someone_elses_stock_move():

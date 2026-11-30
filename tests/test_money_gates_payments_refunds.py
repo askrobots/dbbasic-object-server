@@ -22,6 +22,8 @@ Driven like the findings file: the real ASGI app, real packages, permission
 enforcement on, a signed-in non-admin (`ann`); `admin` is the admin token.
 """
 
+import sys
+
 import pytest
 
 import object_handlers
@@ -35,6 +37,22 @@ def hook_refused(result, status=409):
     got, body = result
     assert got == status and body.get("code") == "hook_rejected", (got, body)
     return body["error"]
+
+
+def check_refused(result, status=409):
+    """The ceiling and the ledger invariants are a `locked_checks` entry now,
+    decided inside the write lock: 409 check_refused with the sentence the
+    hook used to give a moment earlier as 409 hook_rejected."""
+    got, body = result
+    assert got == status and body.get("code") == "check_refused", (got, body)
+    return body["error"]
+
+
+def forbidden(result):
+    """Deleting recorded money is a permission rule now (no delete grant and
+    the owner fallback denied), not a hook refusal."""
+    got, body = result
+    assert got == 403 and body.get("code") == "forbidden", (got, body)
 
 
 def refused_as_unreadable(result):
@@ -105,9 +123,8 @@ def test_the_owner_cannot_delete_a_payment_even_one_with_no_refunds(tmp_path, mo
     site = payments_site(tmp_path, monkeypatch)
     ok(pay(site, "p1", 4000), "payment")
 
-    error = hook_refused(site.delete("payments", "p1", "ann"))
+    forbidden(site.delete("payments", "p1", "ann"))
 
-    assert "not deleted" in error
     assert site.exists("payments", "p1")
     assert site.get("invoices", "inv1")["payments_received_cents"] == "4000"
 
@@ -121,7 +138,7 @@ def test_the_freeze_holds_when_overpayment_is_allowed(tmp_path, monkeypatch):
     ok(pay(site, "p1", 15000), "overpayment under the allow policy")
 
     hook_refused(site.put("payments", "p1", "ann", {"amount_cents": "20000"}))
-    hook_refused(site.delete("payments", "p1", "ann"))
+    forbidden(site.delete("payments", "p1", "ann"))
     assert site.get("payments", "p1")["amount_cents"] == "15000"
 
 
@@ -139,9 +156,10 @@ def test_an_admin_can_correct_a_payment_amount_within_the_same_ceiling(tmp_path,
     ok(site.put("payments", "p1", "admin", {"amount_cents": "9000"}), "raise to the ceiling")
     assert site.get("invoices", "inv1")["balance_due_cents"] == "0"
 
-    error = hook_refused(site.put("payments", "p1", "admin", {"amount_cents": "9001"}))
+    error = check_refused(site.put("payments", "p1", "admin", {"amount_cents": "9001"}))
     assert "remaining balance of 9000" in error
-    hook_refused(site.put("payments", "p1", "admin", {"amount_cents": "0"}), status=400)
+    got, body = site.put("payments", "p1", "admin", {"amount_cents": "0"})
+    assert got == 400 and "below min" in body["error"], (got, body)
     assert site.get("payments", "p1")["amount_cents"] == "9000"
 
 
@@ -168,11 +186,11 @@ def test_an_admin_cannot_lower_a_payment_below_its_refunds_or_move_it_from_under
     ok(pay(site, "p1", 10000), "payment")
     ok(refund(site, "r1", "p1", 4000), "refund")
 
-    error = hook_refused(site.put("payments", "p1", "admin", {"amount_cents": "3999"}))
+    error = check_refused(site.put("payments", "p1", "admin", {"amount_cents": "3999"}))
     assert "4000 cents refunded" in error
     ok(site.put("payments", "p1", "admin", {"amount_cents": "4000"}), "down to what was refunded")
 
-    error = hook_refused(site.put("payments", "p1", "admin", {"invoice_id": "inv2"}))
+    error = check_refused(site.put("payments", "p1", "admin", {"invoice_id": "inv2"}))
     assert "has refunds" in error
     assert site.get("payments", "p1")["invoice_id"] == "inv1"
 
@@ -184,7 +202,7 @@ def test_an_admin_deletes_a_refunded_payment_only_after_its_refunds(tmp_path, mo
     ok(pay(site, "p1", 10000), "payment")
     ok(refund(site, "r1", "p1", 4000), "refund")
 
-    error = hook_refused(site.delete("payments", "p1", "admin"))
+    error = check_refused(site.delete("payments", "p1", "admin"))
     assert "delete the refunds first" in error and site.exists("payments", "p1")
 
     ok(site.delete("refunds", "r1", "admin"), "admin deletes the refund")
@@ -253,7 +271,7 @@ def test_an_invoice_taxed_on_the_document_can_be_paid_in_full(tmp_path, monkeypa
                               "quantity": "1", "unit_price_cents": price, "owner_id": "ann"},
             base_dir=site.data, actor="action_checkout")
 
-    hook_refused(pay(site, "p0", 2117, invoice_id="inv2"))
+    check_refused(pay(site, "p0", 2117, invoice_id="inv2"))
     ok(pay(site, "p1", 2116, invoice_id="inv2"), "the quoted total")
 
 
@@ -274,7 +292,7 @@ def test_the_ceiling_takes_no_side_between_line_tax_and_document_tax(tmp_path, m
                               "owner_id": "ann"},
             base_dir=site.data, actor="action_checkout")
 
-    hook_refused(pay(site, "p0", 2301, invoice_id="inv2"))
+    check_refused(pay(site, "p0", 2301, invoice_id="inv2"))
     ok(pay(site, "p1", 2300, invoice_id="inv2"), "the quoted total")
 
 
@@ -287,7 +305,7 @@ def test_an_invoice_with_no_lines_is_capped_by_its_stamped_total(tmp_path, monke
                      "total_cents": "5000", "owner_id": "ann"},
         base_dir=site.data, actor="billing_runner")
 
-    hook_refused(pay(site, "p0", 5001, invoice_id="inv2"))
+    check_refused(pay(site, "p0", 5001, invoice_id="inv2"))
     ok(pay(site, "p1", 5000, invoice_id="inv2"), "the stamped total")
 
 
@@ -300,7 +318,7 @@ def test_a_stamped_total_lower_than_the_lines_still_bounds_the_payment(tmp_path,
     monkeypatch.delenv(object_handlers.HANDLERS_ENABLED_ENV)
     ok(site.put("invoices", "inv1", "ann", {"total_cents": "6000"}), "stale-low total")
 
-    error = hook_refused(pay(site, "p0", 6001))
+    error = check_refused(pay(site, "p0", 6001))
     assert "remaining balance of 6000" in error
     ok(pay(site, "p1", 6000), "up to the stamped total")
 
@@ -308,15 +326,31 @@ def test_a_stamped_total_lower_than_the_lines_still_bounds_the_payment(tmp_path,
 @pytest.mark.parametrize("collection", ["invoice_lines", "payments", "refunds"])
 def test_the_overpayment_gate_refuses_when_one_of_its_reads_fails(tmp_path, monkeypatch, collection):
     """Each read the ceiling depends on: unreadable is a 503 and nothing is
-    recorded, never 'no lines', 'nothing received' or 'nothing refunded'."""
+    recorded, never 'no lines', 'nothing received' or 'nothing refunded'.
+    The ceiling is decided in LOCKED_CHECK (inside the write lock), so that
+    is where the simulated failure must land; the answer is the platform's
+    503 check_unavailable."""
     site = payments_site(tmp_path, monkeypatch)
     ok(pay(site, "p1", 4000), "payment")
 
-    with failing_reads(collection, "hook/payments.py") as fired:
-        result = pay(site, "p2", 1000)
-    must(fired, f"the simulated failure of {collection} never fired in the hook")
+    real = object_records.read_collection_records_where
+    fired = []
 
-    refused_as_unreadable(result)
+    def read(name, *args, **kwargs):
+        frame = sys._getframe(1)
+        if name == collection and frame.f_code.co_filename.endswith("hook/payments.py"):
+            fired.append(frame.f_code.co_name)
+            raise OSError(f"simulated: {collection} is unreadable")
+        return real(name, *args, **kwargs)
+
+    object_records.read_collection_records_where = read
+    try:
+        got, body = pay(site, "p2", 1000)
+    finally:
+        object_records.read_collection_records_where = real
+    must(fired, f"the simulated failure of {collection} never fired in the check")
+
+    assert got == 503 and body.get("code") == "check_unavailable", (got, body)
     assert not site.exists("payments", "p2")
 
 
@@ -346,9 +380,9 @@ def test_the_owner_cannot_delete_a_refund(tmp_path, monkeypatch):
     ok(pay(site, "p1", 10000), "payment")
     ok(refund(site, "r1", "p1", 4000), "refund")
 
-    error = hook_refused(site.delete("refunds", "r1", "ann"))
+    forbidden(site.delete("refunds", "r1", "ann"))
 
-    assert "not deleted" in error and site.exists("refunds", "r1")
+    assert site.exists("refunds", "r1")
     assert site.get("invoices", "inv1")["refunded_cents"] == "4000"
 
 
@@ -363,7 +397,8 @@ def test_an_admin_can_correct_a_refund_within_the_payment(tmp_path, monkeypatch)
     ok(site.put("refunds", "r1", "admin", {"amount_cents": "9000"}), "raise to the headroom")
     error = hook_refused(site.put("refunds", "r1", "admin", {"amount_cents": "9001"}))
     assert "exceeds the refundable 9000" in error
-    hook_refused(site.put("refunds", "r1", "admin", {"amount_cents": "-1"}), status=400)
+    got, body = site.put("refunds", "r1", "admin", {"amount_cents": "-1"})
+    assert got == 400 and "below min" in body["error"], (got, body)
     ok(site.put("refunds", "r1", "admin", {"amount_cents": "2000"}), "lower")
 
     assert site.get("refunds", "r1")["amount_cents"] == "2000"

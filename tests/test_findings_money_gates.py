@@ -501,7 +501,8 @@ def test_a_payment_cannot_be_raised_past_the_invoice_total_after_it_is_recorded(
     balance_due_cents -40000."""
     site = payments_site(tmp_path, monkeypatch)
     ok(pay(site, "p1", 9000), "first payment")
-    refused_by_hook(pay(site, "p2", 2000), "overpayment on create", status=409)
+    refused_by_hook(pay(site, "p2", 2000), "overpayment on create", status=409,
+                    code="check_refused")
 
     status, _ = site.put("payments", "p1", "ann", {"amount_cents": "50000"})
 
@@ -560,7 +561,8 @@ def test_a_refund_cannot_be_edited_to_a_negative_amount(tmp_path, monkeypatch):
     amount_paid_cents 1009999 on 10000 actually received."""
     site = payments_site(tmp_path, monkeypatch)
     ok(pay(site, "p1", 10000), "payment")
-    refused_by_hook(refund(site, "r0", "p1", -5), "negative refund on create", status=400)
+    refused_by_hook(refund(site, "r0", "p1", -5), "negative refund on create", status=400,
+                    code=None)
     ok(refund(site, "r1", "p1", 100), "refund")
 
     status, _ = site.put("refunds", "r1", "ann", {"amount_cents": "-999999"})
@@ -1085,7 +1087,8 @@ def test_an_overpayment_is_refused_when_the_owner_types_the_total(tmp_path, monk
     site = payments_site(tmp_path, monkeypatch)
     ok(site.put("invoice_lines", "l1", "ann", {"unit_price_cents": "4000"}), "price the line")
     must(site.get("invoices", "inv1")["total_cents"] == "4000", "total not restamped to 4000")
-    refused_by_hook(pay(site, "p0", 4001), "one cent over the real total", status=409)
+    refused_by_hook(pay(site, "p0", 4001), "one cent over the real total", status=409,
+                    code="check_refused")
 
     typed, _ = site.put("invoices", "inv1", "ann", {"total_cents": "999999"})
     status, _ = pay(site, "p1", 999999)

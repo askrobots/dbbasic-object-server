@@ -97,14 +97,14 @@ def test_two_overlapping_payments_cannot_together_pass_the_ceiling(tmp_path, mon
 
 def test_the_refused_payment_is_refused_the_same_way_when_it_is_tried_again(
         tmp_path, monkeypatch):
-    """Tried again, A gets the hook's early answer -- the same sentence --
-    and what is actually still owed fits."""
+    """Tried again, A gets the same sentence from the lock (the hook no
+    longer answers early) and what is actually still owed fits."""
     site = payments_site(tmp_path, monkeypatch)
     overlap_two_creates(monkeypatch, "payments",
                         lambda: pay(site, "p1", 6000), lambda: pay(site, "p2", 6000))
 
     status, body = pay(site, "p1", 6000)
-    assert status == 409 and body["code"] == "hook_rejected", body
+    assert status == 409 and body["code"] == "check_refused", body
     assert "remaining balance of 4000" in body["error"]
     ok(pay(site, "p3", 4000), "what is actually still owed")
 

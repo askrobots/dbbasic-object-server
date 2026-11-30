@@ -1,5 +1,5 @@
 {
-  "rules": [
+  "retracted": [
     {
       "effect": "allow",
       "principal": "registered",
@@ -29,6 +29,36 @@
         "owner_id": "$user_id"
       },
       "reason": "signed-in users manage refunds they recorded"
+    }
+  ],
+  "rules": [
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "payments",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "signed-in users record and read the payments they recorded and may correct only what the hook allows. No delete: recorded money does not mutate, so removing a payment is an admin's repair, not an owner's edit"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "refunds",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "signed-in users record and read the refunds they recorded and may correct only what the hook allows. No delete: recorded money does not mutate, so removing a refund is an admin's repair, not an owner's edit"
     },
     {
       "effect": "allow",
@@ -56,6 +86,24 @@
       ],
       "object_id": "action_stripe_checkout",
       "reason": "the payer has no account here; possession of the unguessable portal token IS the authorization, same as viewing the invoice, and the amount is computed server-side from the open balance"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "payments",
+      "reason": "a recorded payment is never deleted by the person who recorded it: money moves, it does not mutate. Record a refund, or mark it bounced. No rule grants delete; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for this action only: admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "refunds",
+      "reason": "a recorded refund is never deleted by the person who recorded it: deleting one reopens its headroom. No rule grants delete; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for this action only: admins and in-process writers are unaffected"
     }
   ]
 }

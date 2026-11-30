@@ -17,19 +17,17 @@ Three jobs (the first two from plan/inventory-adjustments-spec.md):
   a sale with no priced acquisitions behind it, falls back to
   products.cost_cents.
 
-- THE LEDGER IS APPEND-ONLY. Stock levels ARE the moves (AGENTS.md): there
-  is no other number, so editing or deleting a move rewrites what is on the
-  shelf with nothing to show for it. This docstring used to say "updates
-  never carry business meaning here" and the hook returned None for them,
-  while the permission rule let the owner PUT and DELETE: a purchase of 10
-  was edited to -1000, a waste move was given a destination and became a
-  receipt, and a deleted purchase took on-hand from 10 to 0. Now somebody
-  who is not an admin can change nothing about a move and cannot delete
-  one -- the correction is a new compensating move, which is what the
-  quantity gate's own refusal has always said. An admin can do both (a
-  mistyped ledger has to be repairable by somebody), but an admin's edit
-  still passes the shape gates above. The cost stamp is create-only: an
-  edit never re-prices a move.
+- THE LEDGER IS APPEND-ONLY, and that is a permission rule, not code here.
+  Stock levels ARE the moves (AGENTS.md): there is no other number, so
+  editing or deleting a move rewrites what is on the shelf with nothing to
+  show for it. This hook used to refuse a non-admin's edit or delete; the
+  rules now grant registered users create and read of the moves they
+  recorded and nothing else, and deny the owner fallback for update and
+  delete (permissions/rules.json). A person's correction is a new
+  compensating move. An admin can still edit or delete (a mistyped ledger
+  has to be repairable by somebody), but an admin's edit still passes the
+  shape gates above. The cost stamp is create-only: an edit never
+  re-prices a move.
 
 Trusted server-side writers (receipt posting, order fulfilment, counts,
 returns, drop-ship) go through object_records and do not reach this hook.
@@ -61,19 +59,8 @@ def _stored(value):
     return "" if value is None else str(value)
 
 
-def _is_admin(request):
-    roles = (request.get("subject") or {}).get("roles") or []
-    return "admin" in roles
-
-
 def BEFORE_WRITE(request):
     action = request.get("action")
-    if action == "delete":
-        if not _is_admin(request):
-            return {"error": "A stock move is not deleted: stock levels are the "
-                             "moves. Correct it with a new compensating move.",
-                    "status": 409}
-        return None
     if action not in ("create", "update"):
         return None
     record = request.get("record") or {}
@@ -87,11 +74,6 @@ def BEFORE_WRITE(request):
                          if name != "id" and _stored(record.get(name)) != _stored(existing.get(name)))
         if not changed:
             return None
-        if not _is_admin(request):
-            return {"error": f"A stock move is not edited ({', '.join(changed)}): "
-                             "stock levels are the moves. Correct it with a new "
-                             "compensating move.",
-                    "status": 409}
 
     try:
         quantity = Decimal(str(record.get("quantity") or "0"))

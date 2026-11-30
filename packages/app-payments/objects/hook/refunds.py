@@ -24,7 +24,8 @@ compensates for nothing, so:
   The correction for a refund that should not have been made is a new
   payment; for one that was too small, another refund.
 - Nobody but an admin may delete a refund (deleting one reopens its
-  headroom).
+  headroom). That is the permission rules now (no delete grant, the owner
+  fallback denied), not code here.
 - An admin may do both, through the same gate as a create: positive
   amount, within the payment minus the OTHER refunds, not against a
   bounced payment, and invoice_id is whatever the payment says -- an
@@ -57,7 +58,7 @@ against the ledger as it is when the refund lands:
 
 A refusal is 409 `check_refused` with the same sentence the gate gives.
 Deleting a refund is not checked: it only gives headroom back (only an
-admin may, by BEFORE_WRITE). `payment_seq` (v3's per-payment sequence,
+admin may, by the permission rules). `payment_seq` (v3's per-payment sequence,
 which serialized hooked writers only) is no longer stamped or constrained;
 the column stays so no data is dropped, and a client value is blanked.
 
@@ -126,9 +127,7 @@ def _gate(record, base, *, exclude_id="", missing_is_refusal=False, indexed=Fals
         amount = 0 if missing_is_refusal else None
         if amount is None:
             return None, None  # schema validation reports the type error properly
-    if amount <= 0:
-        return ({"error": "Refund amount must be a positive number of cents.", "status": 400},
-                None)
+    # A positive amount is the schema's validation.min, for every writer.
 
     payment_id = record.get("payment_id")
     if not payment_id:
@@ -247,22 +246,12 @@ def _check_update(request):
     return {"record": record}
 
 
-def _check_delete(request):
-    if not _is_admin(request):
-        return {"error": ("A recorded refund is not deleted: money moves, it does not "
-                          "mutate. If it should not have been made, record the payment "
-                          "again."), "status": 409}
-    return None
-
-
 def BEFORE_WRITE(request):
     action = request.get("action")
     if action == "create":
         return _check_create(request)
     if action == "update":
         return _check_update(request)
-    if action == "delete":
-        return _check_delete(request)
     return None
 
 

@@ -1,5 +1,6 @@
 {
   "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "stock_moves", "row_filter": {"owner_id": "$user_id"}, "reason": "signed-in users manage the stock moves they recorded. stock_moves is append-mode and immutable in spirit (see schemas/stock_moves.json) but this platform has no separate create-only permission action -- update/delete stay owner-scoped rather than granted to everyone, the same posture app-thread's append-mode thread_comments takes"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_products", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_locations", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_product_view", "reason": "an earlier version's grant for an object this package no longer ships"}
@@ -26,11 +27,12 @@
     {
       "effect": "allow",
       "principal": "registered",
-      "actions": ["create", "read", "update", "delete"],
+      "actions": ["create", "read"],
       "collection": "stock_moves",
       "row_filter": {"owner_id": "$user_id"},
-      "reason": "signed-in users manage the stock moves they recorded. stock_moves is append-mode and immutable in spirit (see schemas/stock_moves.json) but this platform has no separate create-only permission action -- update/delete stay owner-scoped rather than granted to everyone, the same posture app-thread's append-mode thread_comments takes"
+      "reason": "signed-in users record stock moves and read the ones they recorded. Never update or delete: stock levels ARE the moves, so editing or deleting one rewrites what is on the shelf with nothing to show for it, and the correction is a new compensating move. hook_stock_moves used to refuse a non-admin's edit or delete; this rule and the owner-fallback deny below are that refusal"
     },
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "stock_moves", "reason": "the stock ledger is append-only: stock levels are the moves. No rule grants update or delete; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",

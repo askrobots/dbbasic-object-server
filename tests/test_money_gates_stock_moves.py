@@ -30,6 +30,14 @@ def hook_refused(result, status=409):
     return body["error"]
 
 
+def forbidden(result):
+    """The ledger is append-only for the person who recorded a move: the
+    rules grant create and read only and deny the owner fallback for update
+    and delete. That is a permission refusal now, not a hook one."""
+    got, body = result
+    assert got == 403 and body.get("code") == "forbidden", (got, body)
+
+
 @pytest.mark.parametrize("change", [
     {"quantity": "9"},
     {"quantity": "11"},
@@ -49,21 +57,19 @@ def test_the_owner_cannot_edit_any_field_of_a_stock_move(tmp_path, monkeypatch, 
             reason="purchase"), "purchase")
     before = site.get("stock_moves", "m1")
 
-    error = hook_refused(site.put("stock_moves", "m1", "ann", change))
+    forbidden(site.put("stock_moves", "m1", "ann", change))
 
-    assert "compensating move" in error and next(iter(change)) in error
     assert site.get("stock_moves", "m1") == before
     assert on_hand(site) == 10
 
 
-def test_sending_a_move_back_unchanged_is_not_an_edit(tmp_path, monkeypatch):
+def test_the_owner_cannot_delete_a_move(tmp_path, monkeypatch):
     site = stock_site(tmp_path, monkeypatch)
     ok(move(site, "m1", to_location_id="shelf", quantity="10", reason="purchase"), "purchase")
-    stored = site.get("stock_moves", "m1")
 
-    ok(site.put("stock_moves", "m1", "ann", {"quantity": stored["quantity"],
-                                             "reason": stored["reason"]}), "no-op form post")
-    assert site.get("stock_moves", "m1") == stored
+    forbidden(site.delete("stock_moves", "m1", "ann"))
+
+    assert site.exists("stock_moves", "m1") and on_hand(site) == 10
 
 
 def test_the_correction_for_a_wrong_move_is_a_compensating_move(tmp_path, monkeypatch):
@@ -71,7 +77,7 @@ def test_the_correction_for_a_wrong_move_is_a_compensating_move(tmp_path, monkey
     only eight arrived, so two go back out as an adjustment."""
     site = stock_site(tmp_path, monkeypatch)
     ok(move(site, "m1", to_location_id="shelf", quantity="10", reason="purchase"), "purchase")
-    hook_refused(site.put("stock_moves", "m1", "ann", {"quantity": "8"}))
+    forbidden(site.put("stock_moves", "m1", "ann", {"quantity": "8"}))
 
     ok(move(site, "m2", from_location_id="shelf", quantity="2", reason="adjustment"), "correction")
 
