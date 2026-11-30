@@ -499,7 +499,7 @@ def test_the_packing_slip_prints_both_and_still_shows_no_prices(
         base_dir=data_dir)
 
     body = run(objects_root, "site_packing_slip", "GET",
-               {"shipment_id": "shp-1"})["body"]
+               {"shipment_id": "shp-1", "_identity": {"user_id": "shop"}})["body"]
     assert "Special instructions" in body and NOTE in body
     assert "Gift message" in body and GIFT in body
     assert "$" not in body

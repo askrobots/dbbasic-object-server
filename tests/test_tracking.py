@@ -234,7 +234,8 @@ def test_an_unconfigured_carrier_leaves_the_manual_path_fully_working(
     assert row["tracking_checked_at"] == ""
     assert row["status"] == "shipped"
 
-    slip = run(objects_root, "site_packing_slip", "GET", {"shipment_id": "shp-1"})
+    slip = run(objects_root, "site_packing_slip", "GET",
+               {"shipment_id": "shp-1", "_identity": {"user_id": "shop"}})
     assert "1Z-TYPED-BY-HAND" in slip["body"]
 
 

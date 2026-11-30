@@ -58,6 +58,7 @@ to send a parcel.
 import html
 import os
 
+import object_access
 import object_documents
 import object_records
 
@@ -127,18 +128,20 @@ def GET(request):
     if not shipment_id:
         return _not_found()
 
+    # The page reads storage directly, so it is the only gate in front of a
+    # shipment's recipient, address and its order's notes: it asks the
+    # permission engine what the shipments and orders APIs would answer. A
+    # refused shipment reads exactly like a missing one.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     try:
-        shipment = object_records.get_collection_record("shipments",
-                                                        shipment_id,
-                                                        base_dir=base)
+        shipment = access.get("shipments", shipment_id)
     except Exception:
         return _not_found()
     if not shipment:
         return _not_found()
 
     try:
-        order = object_records.get_collection_record(
-            "orders", _text(shipment.get("order_id")), base_dir=base)
+        order = access.get("orders", _text(shipment.get("order_id")))
     except Exception:
         order = {}
     order = order or {}

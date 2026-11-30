@@ -588,9 +588,11 @@ def test_every_blocker_is_reported_at_once(tmp_path, monkeypatch):
 
 # --- the paperwork --------------------------------------------------------------
 
-def slip(objects_root, shipment_id):
-    return run(objects_root, "site_packing_slip", "GET",
-               {"shipment_id": shipment_id})
+def slip(objects_root, shipment_id, user_id="shop"):
+    payload = {"shipment_id": shipment_id}
+    if user_id:
+        payload["_identity"] = {"user_id": user_id}
+    return run(objects_root, "site_packing_slip", "GET", payload)
 
 
 def test_the_packing_slip_says_what_is_in_the_box_and_never_what_it_cost(
@@ -632,6 +634,34 @@ def test_the_slip_prints_the_note_and_the_gift_message_when_they_exist(
     assert "Leave with the neighbour" in body
     assert "Happy birthday, Ada" in body
     assert "$" not in body
+
+
+def test_the_packing_slip_is_for_someone_who_may_read_the_shipment(
+        tmp_path, monkeypatch):
+    """The slip reads storage directly: it is the only gate in front of a
+    shipment's recipient, address and its order's notes. The owner and an
+    admin get it; another signed-in user and an anonymous call get the SAME
+    page as a mistyped id, so a guessed id learns nothing."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    created = create_shipment(objects_root, order_id="ord-1")
+    shipment_id = created["shipment_id"]
+    object_records.update_collection_record(
+        "orders", "ord-1", {"customer_note": "Leave with the neighbour"},
+        base_dir=data_dir, actor="test")
+    missing = slip(objects_root, "no-such-shipment", user_id="mallory")
+
+    assert "Ada Lovelace" in slip(objects_root, shipment_id)["body"]
+    admin = run(objects_root, "site_packing_slip", "GET",
+                {"shipment_id": shipment_id,
+                 "_identity": {"user_id": "ops", "roles": ["admin"]}})
+    assert "Ada Lovelace" in admin["body"]
+
+    for refused in (slip(objects_root, shipment_id, user_id="mallory"),
+                    slip(objects_root, shipment_id, user_id="")):
+        assert refused["status"] == 404
+        assert "Ada Lovelace" not in refused["body"]
+        assert "neighbour" not in refused["body"]
+        assert refused["body"] == missing["body"]
 
 
 def test_an_unknown_shipment_is_a_friendly_404_not_a_traceback(

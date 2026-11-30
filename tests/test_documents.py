@@ -606,7 +606,7 @@ def test_no_surface_offers_a_pdf_button_when_it_would_409(
     pages = {
         "sent document": open_link(objects_root, token)["body"],
         "packing slip": run(objects_root, "site_packing_slip", "GET",
-                            {"shipment_id": "ship-1"})["body"],
+                            {"shipment_id": "ship-1", "_identity": {"user_id": OWNER}})["body"],
         "invoice portal": run(objects_root, "site_invoice_portal", "GET",
                               {"token": "invoice-token-1"})["body"],
     }
@@ -663,7 +663,7 @@ def test_the_packing_slip_still_shows_no_prices_after_migrating(
     shipment(data_dir)
 
     body = run(objects_root, "site_packing_slip", "GET",
-               {"shipment_id": "ship-1"})["body"]
+               {"shipment_id": "ship-1", "_identity": {"user_id": OWNER}})["body"]
 
     for forbidden in ("$", "36.00", "12.00", "3600", "1200", "USD",
                       "Unit price", "unit_price", "_cents", "Total"):
@@ -755,7 +755,7 @@ def test_the_operators_own_printable_is_told_quietly_and_off_the_paper(
     shipment(data_dir)
 
     body = run(objects_root, "site_packing_slip", "GET",
-               {"shipment_id": "ship-1"})["body"]
+               {"shipment_id": "ship-1", "_identity": {"user_id": OWNER}})["body"]
     assert "business.name" in body
     assert 'class="doc-setup noprint"' in body
     assert "$" not in body
