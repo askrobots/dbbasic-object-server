@@ -327,9 +327,27 @@ def _app_finance_policy():
     return object_permissions.policy_from_dict({"access_mode": "role_based", "rules": payload["rules"]})
 
 
-def test_owner_can_crud_own_records_in_every_collection():
+def test_the_bookkeeper_and_the_owner_keep_the_books_and_a_customer_does_not():
+    """Decision 5 (owner, 2026-11-30): the chart of accounts and the
+    journals are the business's books, kept by role:finance (the bookkeeper)
+    and role:owner. They used to be every signed-in user's own rows -- a
+    customer could keep a chart, post journals, and read the journals the
+    books composed for their own payments."""
     policy = _app_finance_policy()
-    subject = object_permissions.PermissionSubject(user_id="7")
+    customer = object_permissions.PermissionSubject(user_id="7")
+    for collection in ("fin_accounts", "fin_journals", "fin_journal_lines", "fin_recurring",
+                       "fin_closed_periods"):
+        for action in (object_permissions.CREATE, object_permissions.READ):
+            decision = object_permissions.check_permission(
+                customer, action, policy=policy, collection=collection,
+                record={"owner_id": "7"} if action != object_permissions.CREATE else None)
+            assert decision.allowed is False, f"{collection}/{action} for a customer"
+    for role in ("finance", "owner"):
+        subject = object_permissions.PermissionSubject(user_id="7", roles=(role,))
+        _keeper_can_crud(policy, subject)
+
+
+def _keeper_can_crud(policy, subject):
     records = {
         "fin_accounts": {"owner_id": "7", "name": "Cash", "account_type": "asset"},
         "fin_journals": {"owner_id": "7", "date": "2026-07-01", "status": "draft"},
@@ -344,7 +362,7 @@ def test_owner_can_crud_own_records_in_every_collection():
             decision = object_permissions.check_permission(
                 subject, action, policy=policy, collection=collection, record=record,
             )
-            assert decision.allowed is True, f"{collection}/{action} should be allowed for the owner"
+            assert decision.allowed is True, f"{collection}/{action} should be allowed for {subject.roles}"
 
 
 def test_others_cannot_touch_someone_elses_records():

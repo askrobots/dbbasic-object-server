@@ -150,3 +150,20 @@ def test_starter_policy_decisions(tmp_path):
     assert not object_permissions.check_permission(
         registered, "delete", policy=policy, collection="contacts"
     ).allowed
+
+
+def test_the_starter_policy_lists_the_role_presets_and_grants_them_nothing():
+    """Decision 5 (owner, 2026-11-30): registered is a customer, manager is
+    staff, cashier and bookkeeper (finance) are optional narrower staff
+    roles, and owner sits above. The presets are labels: what a role may do
+    is the packages' rules, so listing one grants nothing (fail closed)."""
+    payload = object_permission_store.starter_policy_payload()
+    assert set(payload["roles"]) == {"owner", "manager", "cashier", "finance"}
+    assert payload["roles"]["finance"]["label"] == "Bookkeeper"
+    assert {r for r, meta in payload["roles"].items() if meta["optional"]} == {"cashier", "finance"}
+    policy = permissions.policy_from_dict(payload)
+    for role in payload["roles"]:
+        subject = permissions.PermissionSubject(user_id="9", roles=(role,))
+        for collection in ("fin_journals", "invoices", "contacts"):
+            assert not permissions.check_permission(
+                subject, "read", policy=policy, collection=collection).allowed, (role, collection)

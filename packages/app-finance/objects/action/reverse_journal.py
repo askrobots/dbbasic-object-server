@@ -69,9 +69,12 @@ def POST(request):
     except Exception:
         return {"status": 404, "error": f"Journal not found: {journal_id}"}
 
-    is_admin = "admin" in roles
-    if not is_admin and (not user_id or journal.get("owner_id") != user_id):
-        return {"status": 403, "error": "Only the journal's owner (or an admin) may reverse it."}
+    # The books are kept by the bookkeeper and the owner (decision 5,
+    # 2026-11-30): either may reverse any posted journal, as may an admin.
+    keeper = {str(r).split(":", 1)[-1] for r in roles} & {"admin", "finance", "owner"}
+    if not keeper and (not user_id or journal.get("owner_id") != user_id):
+        return {"status": 403, "error": ("Only the bookkeeper, the owner or an admin "
+                                          "may reverse a journal.")}
     if journal.get("status") != "posted":
         return {"status": 409, "error": "Only a posted journal can be reversed; edit the draft instead."}
 

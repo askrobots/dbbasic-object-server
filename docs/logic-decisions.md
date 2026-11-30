@@ -302,6 +302,18 @@ code names the decision.
   (deferral), invoice_lines.service_start/service_end,
   action_subscription_credit_unused.
 
+### 15. Roles: registered is a customer, manager is staff, the books are finance's
+
+- **Decision:** `registered` (signed in, no role) is a customer;
+  `role:manager` is staff. `role:cashier` and `role:finance` (the
+  bookkeeper) are optional narrower presets; `role:owner` sits above all.
+  The chart of accounts and the journals move off `registered` to
+  role:finance and role:owner.
+- **Applies to:** `object_permission_store.ROLE_PRESETS` (labels only; a
+  preset grants nothing by being listed), app-finance's rules (the books'
+  registered grants retracted, owner fallback off), the trial balance,
+  statements and journal reversal (the whole books for a keeper).
+
 ### Open: not settled by these decisions
 
 Written down rather than invented; each refuses (fails closed) today.

@@ -88,6 +88,17 @@ def _esc(value) -> str:
     )
 
 
+_KEEPERS = ("admin", "finance", "owner")
+
+
+def _books_owner(identity, user_id):
+    """Whose journals the report folds: the whole business's for the
+    people who keep its books (role:finance, role:owner, admins -- decision
+    5, 2026-11-30), the signed-in user's own otherwise."""
+    roles = {str(r).split(":", 1)[-1] for r in (identity.get("roles") or [])}
+    return None if roles & set(_KEEPERS) else user_id
+
+
 def GET(request):
     identity = request.get("_identity", {})
     user_id = identity.get("user_id")
@@ -98,7 +109,8 @@ def GET(request):
     else:
         import object_finance
 
-        rows = object_finance.trial_balance(base_dir=_data_dir(), owner=user_id)
+        rows = object_finance.trial_balance(base_dir=_data_dir(),
+                                            owner=_books_owner(identity, user_id))
         total_debits_cents = sum(row["debit_total_cents"] for row in rows)
         total_credits_cents = sum(row["credit_total_cents"] for row in rows)
 

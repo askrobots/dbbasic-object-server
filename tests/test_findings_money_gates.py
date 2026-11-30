@@ -774,8 +774,11 @@ def test_a_billed_time_log_cannot_be_deleted_by_its_owner(tmp_path, monkeypatch)
 
 
 def books_site(tmp_path, monkeypatch, *, extra=()):
+    # ann keeps the books: the chart and the journals are role:finance's
+    # and role:owner's since decision 5 (2026-11-30), not every user's.
     site = build_site(tmp_path, monkeypatch,
-                      ["app-views", "app-settings", "app-entities", "app-finance", *extra])
+                      ["app-views", "app-settings", "app-entities", "app-finance", *extra],
+                      roles={"ann": ["finance"]})
     for account, kind in (("cash", "asset"), ("revenue", "income")):
         ok(site.post("fin_accounts", "ann", {"id": account, "name": account, "account_type": kind}),
            account)

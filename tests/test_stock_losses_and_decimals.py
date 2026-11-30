@@ -56,7 +56,7 @@ class Shop:
 @pytest.fixture
 def shop():
     with Sandbox(["app-catalog", "app-finance", "app-settings"]) as box:
-        box.add_user("dan")
+        box.add_user("dan", roles=["owner"])     # the owner keeps the books (decision 5)
         yield Shop(box)
 
 

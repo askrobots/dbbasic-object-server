@@ -137,7 +137,7 @@ class Books:
 @pytest.fixture
 def books():
     with Sandbox(["app-assets"]) as box:
-        box.add_user("dan")
+        box.add_user("dan", roles=["owner"])     # the owner keeps the books (decision 5)
         box.add_user("mgr", roles=["manager"])
         box.add_user("eve")
         yield Books(box)

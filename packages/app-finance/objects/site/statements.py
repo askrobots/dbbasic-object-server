@@ -213,6 +213,17 @@ def _filters_html(start: str, end: str, as_of: str) -> str:
 </form>"""
 
 
+_KEEPERS = ("admin", "finance", "owner")
+
+
+def _books_owner(identity, user_id):
+    """Whose journals the report folds: the whole business's for the
+    people who keep its books (role:finance, role:owner, admins -- decision
+    5, 2026-11-30), the signed-in user's own otherwise."""
+    roles = {str(r).split(":", 1)[-1] for r in (identity.get("roles") or [])}
+    return None if roles & set(_KEEPERS) else user_id
+
+
 def GET(request):
     identity = request.get("_identity") or {}
     user_id = identity.get("user_id")
@@ -230,8 +241,9 @@ def GET(request):
     as_of = str(request.get("as_of") or "").strip()
     base = _base_dir()
 
-    pl = object_finance.profit_and_loss(base_dir=base, owner=user_id, start=start, end=end)
-    bs = object_finance.balance_sheet(base_dir=base, owner=user_id, as_of=as_of)
+    owner = _books_owner(identity, user_id)
+    pl = object_finance.profit_and_loss(base_dir=base, owner=owner, start=start, end=end)
+    bs = object_finance.balance_sheet(base_dir=base, owner=owner, as_of=as_of)
 
     body = (
         '<div class="breadcrumb"><a href="/">Home</a> / Statements</div>'

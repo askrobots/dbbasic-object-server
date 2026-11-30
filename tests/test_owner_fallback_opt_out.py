@@ -254,6 +254,14 @@ OPTED_OUT = {
     "mileage_logs": ("app-finance", {"delete"}),
     "mileage_rates": ("app-finance", {"update", "delete"}),
     "vehicles": ("app-finance", {"delete"}),
+    # The books are the business's, kept by role:finance and role:owner
+    # (decision 5, 2026-11-30); a composed journal's row owner is often the
+    # customer whose payment it books.
+    "fin_accounts": ("app-finance", {"read", "update", "delete"}),
+    "fin_journals": ("app-finance", {"read", "update", "delete"}),
+    "fin_journal_lines": ("app-finance", {"read", "update", "delete"}),
+    "fin_recurring": ("app-finance", {"read", "update", "delete"}),
+    "fin_closed_periods": ("app-finance", {"read", "update", "delete"}),
     "loss_events": ("app-assets", {"delete"}),
     "invoice_lines": ("app-invoices", {"delete"}),
     "invoices": ("app-invoices", {"delete"}),

@@ -160,6 +160,27 @@ def replace_policy(
     return policy
 
 
+#: The staff roles a business assigns (decision 5, owner, 2026-11-30): keep
+#: `registered` = customer and role:manager = staff; cashier and bookkeeper
+#: are optional narrower staff roles, and owner sits above them all. Labels
+#: and a sentence each -- what a role may do is the packages' rules, so a
+#: preset grants nothing by being listed (permissions fail closed).
+ROLE_PRESETS: dict[str, dict[str, Any]] = {
+    "owner": {"label": "Owner", "optional": False,
+              "description": "Runs the business: everything a manager does, plus the books "
+                             "(chart of accounts, journals, closing periods) and settings."},
+    "manager": {"label": "Manager", "optional": False,
+                "description": "Staff. Reads every sale, records payments and refunds, approves "
+                               "corrections and expenses. Not the books."},
+    "cashier": {"label": "Cashier", "optional": True,
+                "description": "Till work only: rings up, takes payment, voids an unpaid item, "
+                               "corrects a paid one up to the shop's limit."},
+    "finance": {"label": "Bookkeeper", "optional": True,
+                "description": "Keeps the books: chart of accounts, journals, reconciliation, "
+                               "closing periods, finance policy. Not the till."},
+}
+
+
 def starter_policy_payload() -> dict[str, Any]:
     """Return the documented starter policy for a fresh deployment.
 
@@ -183,6 +204,11 @@ def starter_policy_payload() -> dict[str, Any]:
     """
     return {
         "access_mode": "role_based",
+        # The role presets (decision 5, owner, 2026-11-30). Labels only: a
+        # role grants what the installed packages' rules give it, nothing
+        # more. `registered` (any signed-in account, no role) is a customer;
+        # the rest are staff, and only manager is needed to run a shop.
+        "roles": dict(ROLE_PRESETS),
         "rules": [
             {
                 "effect": "allow",

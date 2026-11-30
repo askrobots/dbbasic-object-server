@@ -1,10 +1,21 @@
 {
   "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "fin_accounts", "row_filter": {"owner_id": "$user_id"}, "reason": "retracted 2026-11-30 (decision 5): the books moved off `registered` to role:finance and role:owner. Was: signed-in users manage the chart of accounts they created"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "fin_journals", "row_filter": {"owner_id": "$user_id"}, "reason": "retracted 2026-11-30 (decision 5): the books moved off `registered` to role:finance and role:owner. Was: signed-in users manage journals they created, including the draft->posted transition guarded on the schema"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "fin_journal_lines", "row_filter": {"owner_id": "$user_id"}, "reason": "retracted 2026-11-30 (decision 5): the books moved off `registered` to role:finance and role:owner. Was: signed-in users manage line items on journals they created"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "fin_recurring", "row_filter": {"owner_id": "$user_id"}, "reason": "retracted 2026-11-30 (decision 5): the books moved off `registered` to role:finance and role:owner. Was: signed-in users manage recurring journal templates they created"},
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_reverse_journal", "reason": "retracted 2026-11-30 (decision 5): the books moved off `registered` to role:finance and role:owner. Was: reversing a posted journal is the doctrine-correct correction; the object itself enforces owner-or-admin on the target journal"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "fin_closed_periods", "row_filter": {"owner_id": "$user_id"}, "reason": "retracted 2026-11-30 (decision 5): the books moved off `registered` to role:finance and role:owner. Was: closing a period is creating a row; reopening -- rare and legitimate -- is deleting it, and both are attributed in the change log so 'who reopened March?' has an answer"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_accounts", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_journals", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_journal_view", "reason": "an earlier version's grant for an object this package no longer ships"}
   ],
   "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["read", "update", "delete"], "collection": "fin_accounts", "reason": "the books are the business's, not their row owner's (decision 5, 2026-11-30): the composers stamp a journal with the owner of the payment or invoice it books -- often the customer -- and the engine's owner fallback would let that customer read, edit or delete it. Only role:finance, role:owner and admins keep the books"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["read", "update", "delete"], "collection": "fin_journals", "reason": "the books are the business's, not their row owner's (decision 5, 2026-11-30): the composers stamp a journal with the owner of the payment or invoice it books -- often the customer -- and the engine's owner fallback would let that customer read, edit or delete it. Only role:finance, role:owner and admins keep the books"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["read", "update", "delete"], "collection": "fin_journal_lines", "reason": "the books are the business's, not their row owner's (decision 5, 2026-11-30): the composers stamp a journal with the owner of the payment or invoice it books -- often the customer -- and the engine's owner fallback would let that customer read, edit or delete it. Only role:finance, role:owner and admins keep the books"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["read", "update", "delete"], "collection": "fin_recurring", "reason": "the books are the business's, not their row owner's (decision 5, 2026-11-30): the composers stamp a journal with the owner of the payment or invoice it books -- often the customer -- and the engine's owner fallback would let that customer read, edit or delete it. Only role:finance, role:owner and admins keep the books"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["read", "update", "delete"], "collection": "fin_closed_periods", "reason": "the books are the business's, not their row owner's (decision 5, 2026-11-30): the composers stamp a journal with the owner of the payment or invoice it books -- often the customer -- and the engine's owner fallback would let that customer read, edit or delete it. Only role:finance, role:owner and admins keep the books"},
     {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "rates", "reason": "a rate is a historical observation; a restated rate is a new row. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
@@ -51,66 +62,18 @@
       "collection": "rates",
       "reason": "rates are shared observations: any signed-in user may read them (an amount cannot be valued without one) and may record one they fetched. No update or delete -- a restated rate is a new row with a later fetched_at, never an edit to what was recorded at the time"
     },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "create",
-        "read",
-        "update",
-        "delete"
-      ],
-      "collection": "fin_accounts",
-      "row_filter": {
-        "owner_id": "$user_id"
-      },
-      "reason": "signed-in users manage the chart of accounts they created"
-    },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "create",
-        "read",
-        "update",
-        "delete"
-      ],
-      "collection": "fin_journals",
-      "row_filter": {
-        "owner_id": "$user_id"
-      },
-      "reason": "signed-in users manage journals they created, including the draft->posted transition guarded on the schema"
-    },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "create",
-        "read",
-        "update",
-        "delete"
-      ],
-      "collection": "fin_journal_lines",
-      "row_filter": {
-        "owner_id": "$user_id"
-      },
-      "reason": "signed-in users manage line items on journals they created"
-    },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "create",
-        "read",
-        "update",
-        "delete"
-      ],
-      "collection": "fin_recurring",
-      "row_filter": {
-        "owner_id": "$user_id"
-      },
-      "reason": "signed-in users manage recurring journal templates they created"
-    },
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update", "delete"], "collection": "fin_accounts", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update", "delete"], "collection": "fin_journals", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update", "delete"], "collection": "fin_journal_lines", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update", "delete"], "collection": "fin_recurring", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update", "delete"], "collection": "fin_closed_periods", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["execute"], "object_id": "action_reverse_journal", "reason": "reversing a posted journal is the doctrine-correct correction, and the bookkeeper's and owner's to make (decision 5)"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["create", "read", "update", "delete"], "collection": "fin_accounts", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["create", "read", "update", "delete"], "collection": "fin_journals", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["create", "read", "update", "delete"], "collection": "fin_journal_lines", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["create", "read", "update", "delete"], "collection": "fin_recurring", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["create", "read", "update", "delete"], "collection": "fin_closed_periods", "reason": "the chart of accounts and the journals are the business's books, kept by its bookkeeper (role:finance) and its owner (role:owner); decision 5, 2026-11-30. They were every signed-in user's own rows, so a customer could keep a chart and post journals, and read the journals the books composed for their own payments"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["execute"], "object_id": "action_reverse_journal", "reason": "reversing a posted journal is the doctrine-correct correction, and the bookkeeper's and owner's to make (decision 5)"},
     {
       "effect": "allow",
       "principal": "public",
@@ -131,36 +94,12 @@
     },
     {
       "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "execute"
-      ],
-      "object_id": "action_reverse_journal",
-      "reason": "reversing a posted journal is the doctrine-correct correction; the object itself enforces owner-or-admin on the target journal"
-    },
-    {
-      "effect": "allow",
       "principal": "public",
       "actions": [
         "execute"
       ],
       "object_id": "site_statements",
       "reason": "the statements page is public execute like every other finance page object; it shows a sign-in prompt to visitors and scopes both statements to the signed-in owner (see objects/site/statements.py)"
-    },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "create",
-        "read",
-        "update",
-        "delete"
-      ],
-      "collection": "fin_closed_periods",
-      "row_filter": {
-        "owner_id": "$user_id"
-      },
-      "reason": "closing a period is creating a row; reopening -- rare and legitimate -- is deleting it, and both are attributed in the change log so 'who reopened March?' has an answer"
     },
     {
       "effect": "allow",
