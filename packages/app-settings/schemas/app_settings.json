@@ -1,8 +1,8 @@
 {
   "name": "app_settings",
   "title": "App Settings",
-  "version": 2,
-  "description": "Server-wide, admin-managed configuration for app packages: one key/value per row, keys namespaced by app (payments.overpayment_policy). The settings sibling of user_prefs (per-user) and feature_flags (on/off switches); operator/infra config stays in env. Hooks and the daemon read these with code-side defaults, so an absent row always means the documented default. v2 declares key unique, enforced inside the write lock (docs/validation-and-logic.md). Readers take the first row that matches a key, so a second row is not an override, it is silently ignored; the hook refuses one but runs before the lock, and two overlapping creates of one key both landed.",
+  "version": 3,
+  "description": "Server-wide, admin-managed configuration for app packages: one key/value per row, keys namespaced by app (payments.overpayment_policy). The settings sibling of user_prefs (per-user) and feature_flags (on/off switches); operator/infra config stays in env. Hooks and the daemon read these with code-side defaults, so an absent row always means the documented default. The key is declared unique, enforced inside the write lock for every writer (docs/validation-and-logic.md). Readers take the first row that matches a key, so a second row is not an override, it is silently ignored. v3 removed the pre-write hook that also refused one: it ran before the lock, so two overlapping creates of one key both landed, and the declaration is the guard.",
   "fields": [
     {
       "name": "id"
@@ -46,10 +46,7 @@
   "unique": [
     {
       "fields": ["key"],
-      "message": "This setting key is already configured. A key is configured once: readers take the first row that matches, so a second row would be silently ignored. Edit the existing record instead."
+      "message": "This setting key is already configured. A key is configured once: readers take the first row that matches, so a second row would be silently ignored. Filter the settings list by this key to find the record that holds it, and edit that record instead."
     }
-  ],
-  "hooks": {
-    "before_write": "hook_app_settings"
-  }
+  ]
 }

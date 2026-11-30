@@ -9,6 +9,8 @@ not check.
 import json
 import pathlib
 
+import pytest
+
 from conftest import stage_collection
 
 import object_billing
@@ -132,10 +134,10 @@ def test_margin_is_a_fold_over_stored_facts():
 def test_a_retried_request_is_not_billed_twice(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     meter(data_dir, "req-abc", 1000)
-    repeat = hook({"event_id": "req-abc", "metric": "ai.tokens",
-                   "quantity": "1000", "owner_id": "dan"})
-    assert repeat["status"] == 409
-    assert "already recorded" in repeat["error"]
+    # The schema's `unique` (event_id per owner), inside the write lock; the
+    # hook that looked it up first is gone.
+    with pytest.raises(object_records.UniqueConstraintError, match="already recorded"):
+        meter(data_dir, "req-abc", 1000, eid="ue-retry")
 
 
 def test_negative_usage_is_refused(tmp_path, monkeypatch):

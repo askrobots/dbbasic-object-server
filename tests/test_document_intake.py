@@ -11,6 +11,8 @@ import base64
 import json
 import pathlib
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -84,18 +86,6 @@ def expenses(data_dir):
     return object_records.read_collection_records("expenses", base_dir=data_dir)
 
 
-def hook(record, *, existing=None, changes=None, action="create"):
-    return object_execution.execute_object(
-        RUNTIME,
-        object_execution.ObjectExecutionRequest(
-            "hook_scans", method="BEFORE_WRITE",
-            payload={"action": action, "collection": "scans", "record": record,
-                     "existing": existing,
-                     "changes": changes if changes is not None else dict(record),
-                     "subject": {"user_id": "dana", "roles": []}}),
-        roots=[INTAKE_OBJECTS]).result
-
-
 # --- reading, with no model and no key -------------------------------------
 
 def test_the_total_is_chosen_by_its_label_not_its_size():
@@ -167,12 +157,17 @@ def test_the_same_receipt_photographed_twice_is_one_scan(tmp_path, monkeypatch):
     assert len(object_records.read_collection_records("scans", base_dir=data_dir)) == 1
 
 
-def test_the_hook_refuses_a_duplicate_written_any_other_way(tmp_path, monkeypatch):
+def test_the_schema_refuses_a_duplicate_written_any_other_way(tmp_path, monkeypatch):
+    """No hook any more: `unique` on content_sha256 per owner refuses it
+    inside the write lock, for every writer."""
     data_dir = setup_env(tmp_path, monkeypatch)
     result = ingest()
     digest = scan(data_dir, result["scan_id"])["content_sha256"]
-    verdict = hook({"content_sha256": digest, "owner_id": "dana"})
-    assert verdict["status"] == 409 and "two expenses" in verdict["error"]
+    with pytest.raises(object_records.UniqueConstraintError) as refused:
+        object_records.create_collection_record(
+            "scans", {"id": "again", "content_sha256": digest, "owner_id": "dana"},
+            base_dir=data_dir)
+    assert "two expenses" in str(refused.value)
 
 
 def test_two_businesses_may_receive_the_same_document(tmp_path, monkeypatch):
@@ -332,10 +327,15 @@ def test_confirmed_evidence_is_closed(tmp_path, monkeypatch):
     run("system_scan_processor")
     confirm({"scan_id": scan_id})
 
-    existing = scan(data_dir, scan_id)
-    verdict = hook({"ocr_text": "something else"}, existing=existing,
-                   changes={"ocr_text": "something else"}, action="update")
-    assert verdict["status"] == 409 and "not the evidence" in verdict["error"]
+    # `locked_when` on status=confirmed, not a hook: every writer, and delete.
+    with pytest.raises(object_records.RecordLockedError) as refused:
+        object_records.update_collection_record(
+            "scans", scan_id, {"ocr_text": "something else"}, base_dir=data_dir)
+    assert "not the evidence" in str(refused.value)
+    with pytest.raises(object_records.RecordLockedError):
+        object_records.delete_collection_record("scans", scan_id, base_dir=data_dir)
+    object_records.update_collection_record(
+        "scans", scan_id, {"notes": "still fine"}, base_dir=data_dir)
 
 
 def test_confirming_a_scan_that_does_not_exist_says_so(tmp_path, monkeypatch):

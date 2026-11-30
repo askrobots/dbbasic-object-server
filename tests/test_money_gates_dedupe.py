@@ -89,7 +89,7 @@ def test_one_event_key_is_one_event_per_owner_not_across_owners(tmp_path, monkey
     ok(usage(site, "bob", "u2", "evt-1"), "bob's event with the same key")
     status, body = usage(site, "ann", "u3", "evt-1")
 
-    assert status == 409 and body["code"] == "hook_rejected", body
+    assert status == 409 and body["code"] == "unique_violation", body
     assert sorted(row["id"] for row in site.rows("usage_events", event_id="evt-1")) == ["u1", "u2"]
 
 
@@ -378,7 +378,7 @@ def test_a_setting_is_still_edited_in_place_and_may_be_renamed_to_a_free_key(tmp
     ok(site.put("app_settings", "s2", "admin", {"key": "payments.some_other_policy"}), "rename")
     status, body = site.put("app_settings", "s2", "admin", {"key": SETTING["key"]})
 
-    assert status == 409 and body["code"] == "hook_rejected", body
+    assert status == 409 and body["code"] == "unique_violation", body
     assert site.get("app_settings", "s1")["value"] == "1400"
     assert site.get("app_settings", "s2")["key"] == "payments.some_other_policy"
 
@@ -421,8 +421,11 @@ def test_duplicate_keys_already_on_a_box_are_reported_not_broken(tmp_path, monke
     found = object_records.find_unique_violations("app_settings", base_dir=site.data)
     assert [sorted(entry["ids"]) for entry in found] == [["new", "old"]]
 
-    status, body = site.put("app_settings", "new", "admin", {"value": "1500"})
-    assert status == 409 and "record old" in body["error"], body
+    # `unique` judges only a key an update CHANGES: editing the value of
+    # either duplicate is allowed (the hook used to refuse it, as a side
+    # effect of looking the key up), renaming one onto the key is not.
+    ok(site.put("app_settings", "new", "admin", {"value": "1450"}), "edit a duplicate")
+    ok(site.put("app_settings", "new", "admin", {"value": "1400"}), "and back")
 
     ok(site.delete("app_settings", "old", "admin"), "delete the stale one")
     assert object_records.find_unique_violations("app_settings", base_dir=site.data) == []

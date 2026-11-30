@@ -1,11 +1,10 @@
 {
   "name": "wallets",
   "title": "Wallets",
-  "version": 3,
-  "hooks": {"before_write": "hook_wallets"},
+  "version": 4,
   "unique": [
     {"fields": ["code"], "ignore_case": true,
-     "message": "That gift-card code is already in use."},
+     "message": "Another wallet already carries that gift-card code. A gift card is spent by whoever holds its code, so two cards with one code is one customer spending another's money -- issue a different code."},
     {"fields": ["generated_from"],
      "message": "A wallet has already been opened for this event."}
   ],

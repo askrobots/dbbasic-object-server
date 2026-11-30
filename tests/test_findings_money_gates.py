@@ -92,11 +92,14 @@ def ok(result, what):
     return body.get("record", body)
 
 
-def refused_by_hook(result, what, *, status):
-    """A control: the gate under test really does refuse this, here."""
+def refused_by_hook(result, what, *, status, code="hook_rejected"):
+    """A control: the gate under test really does refuse this, here. `code`
+    names who refuses: the hook by default, or the declaration that replaced
+    the hook (unique_violation, record_locked, check_refused) -- None for the
+    plain validation answer, which carries no code."""
     got, body = result
-    must(got == status and body.get("code") == "hook_rejected",
-         f"{what}: expected the hook to refuse with {status}, got {got} {body}")
+    must(got == status and body.get("code") == code,
+         f"{what}: expected a {code} refusal with {status}, got {got} {body}")
     return body
 
 
@@ -261,9 +264,24 @@ GATED = [
     ("app-receiving", "receipt_lines", "hook_receipt_lines"),
     ("app-shipping", "shipment_lines", "hook_shipment_lines"),
     ("app-banking", "bank_lines", "hook_bank_lines"),
-    ("app-intake", "scans", "hook_scans"),
-    ("app-settings", "app_settings", "hook_app_settings"),
 ]
+
+# Gates that became declarations. Their hook is gone, so the claim "it is
+# wired" is now "it is declared": a schema key object_records checks inside
+# the write lock for every writer.
+DECLARED = [
+    ("app-intake", "scans", "unique"),
+    ("app-intake", "scans", "locked_when"),
+    ("app-settings", "app_settings", "unique"),
+    ("app-billing", "wallets", "unique"),
+]
+
+
+@pytest.mark.parametrize("package,collection,key", DECLARED)
+def test_the_gate_that_became_a_declaration_is_declared(package, collection, key):
+    schema = json.loads((PACKAGES / package / "schemas" / f"{collection}.json").read_text())
+    assert schema.get(key), f"{collection} no longer declares {key}"
+    assert "hooks" not in schema, f"{collection} still names a hook"
 
 
 @pytest.mark.parametrize("package,collection,hook", GATED)
@@ -429,7 +447,7 @@ def test_a_signed_in_user_cannot_write_the_wallet_ledger_and_the_marker_gate_hol
               "generated_from": "auto_topup/w1/2026-07/500", "owner_id": "ann"}
     ok(site.post("wallet_entries", "admin", {"id": "e1", **credit}), "first credit")
     status, body = site.post("wallet_entries", "admin", {"id": "e2", **credit})
-    assert status == 409 and body.get("code") == "hook_rejected", (status, body)
+    assert status == 409 and body.get("code") == "unique_violation", (status, body)
     assert "already been posted" in body["error"]
 
     status, body = site.post("wallet_entries", "admin", {
@@ -1289,11 +1307,14 @@ def test_the_settings_key_gate_refuses_when_its_read_fails(tmp_path, monkeypatch
     must(status == 403, f"a signed-in user reached app_settings: {status} {body}")
     ok(site.post("app_settings", "admin", {"id": "s1", **SETTING, "value": "1300"}), "first row")
     refused_by_hook(site.post("app_settings", "admin", {"id": "s2", **SETTING, "value": "1400"}),
-                    "duplicate key with a readable collection", status=409)
+                    "duplicate key with a readable collection", status=409,
+                    code="unique_violation")
 
-    with failing_reads("app_settings", "hook/app_settings.py") as fired:
+    # The hook that read the collection first is gone: `unique` is checked
+    # inside the write lock and needs no look-before-write read to fail.
+    with failing_reads("app_settings", "hook/app_settings.py"):
         status, _ = site.post("app_settings", "admin", {"id": "s3", **SETTING, "value": "1400"})
-    must(fired == ["BEFORE_WRITE"], f"the simulated failure fired in {fired}")
+    must(status == 409, f"the duplicate was answered {status}")
 
     rows = [row for row in object_records.read_collection_records("app_settings", base_dir=site.data)
             if row["key"] == SETTING["key"]]
@@ -1352,7 +1373,8 @@ def test_two_overlapping_retries_of_one_usage_event_are_recorded_once(tmp_path, 
     usage = lambda record_id, event: site.post("usage_events", "ann", {
         "id": record_id, "event_id": event, "metric": "api_calls", "quantity": "10"})
     ok(usage("u0", "evt-0"), "control event")
-    refused_by_hook(usage("u0b", "evt-0"), "serial retry", status=409)
+    refused_by_hook(usage("u0b", "evt-0"), "serial retry", status=409,
+                    code="unique_violation")
 
     first, second = overlap_two_creates(monkeypatch, "usage_events",
                                         lambda: usage("u1", "evt-1"), lambda: usage("u2", "evt-1"))
@@ -1373,7 +1395,8 @@ def test_two_overlapping_uploads_of_one_receipt_are_one_scan(tmp_path, monkeypat
     scan = lambda record_id, digest: site.post("scans", "ann", {
         "id": record_id, "filename": f"{record_id}.jpg", "content_sha256": digest})
     ok(scan("s0", "aaaa"), "control scan")
-    refused_by_hook(scan("s0b", "aaaa"), "serial duplicate", status=409)
+    refused_by_hook(scan("s0b", "aaaa"), "serial duplicate", status=409,
+                    code="unique_violation")
 
     first, second = overlap_two_creates(monkeypatch, "scans",
                                         lambda: scan("s1", "bbbb"), lambda: scan("s2", "bbbb"))

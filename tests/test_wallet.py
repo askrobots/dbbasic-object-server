@@ -12,6 +12,8 @@ something a human notices instead.
 import json
 import pathlib
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -257,31 +259,35 @@ def test_billing_not_installed_is_a_graceful_skip(tmp_path, monkeypatch):
 # credited twice for one card charge and the shop ate the difference.
 
 def test_a_marker_cannot_be_posted_to_the_ledger_twice(tmp_path, monkeypatch):
+    """No hook any more: wallet_entries declares `generated_from` unique, so
+    the ledger refuses a marker used before inside the write lock, for every
+    writer."""
     data_dir = setup_env(tmp_path, monkeypatch)
     make_wallet(data_dir)
     entry(data_dir, "w1", 500, kind="auto_topup",
           generated_from="auto_topup/w1/2026-07/500")
 
-    refused = hook({"wallet_id": "w1", "amount_minor": "500",
-                    "kind": "auto_topup",
-                    "generated_from": "auto_topup/w1/2026-07/500"})
-    assert refused["status"] == 409
-    assert "already been posted" in refused["error"]
-    assert "auto_topup/w1/2026-07/500" in refused["error"]
+    with pytest.raises(object_records.UniqueConstraintError) as refused:
+        entry(data_dir, "w1", 500, kind="auto_topup",
+              generated_from="auto_topup/w1/2026-07/500", eid="again")
+    assert "already been posted" in str(refused.value)
+    assert refused.value.fields == ["generated_from"]
 
 
 def test_the_duplicate_check_covers_credits_which_is_the_case_it_exists_for(tmp_path, monkeypatch):
-    data_dir = setup_env(tmp_path, monkeypatch)
     """A duplicated credit is money leaving the business exactly as a
-    duplicated debit is money leaving a customer, so the marker check runs
-    BEFORE the 'money arriving is never gated' shortcut."""
+    duplicated debit is money leaving a customer; the unique key does not
+    care which direction the entry moves."""
+    data_dir = setup_env(tmp_path, monkeypatch)
     make_wallet(data_dir)
     entry(data_dir, "w1", 2000, kind="topup", generated_from="checkout/o-1")
 
-    # A credit -- the path that used to return before reading anything.
-    refused = hook({"wallet_id": "w1", "amount_minor": "2000",
-                    "kind": "topup", "generated_from": "checkout/o-1"})
-    assert refused["status"] == 409
+    with pytest.raises(object_records.UniqueConstraintError):
+        entry(data_dir, "w1", 2000, kind="topup", generated_from="checkout/o-1",
+              eid="again-credit")
+    with pytest.raises(object_records.UniqueConstraintError):
+        entry(data_dir, "w1", -2000, kind="debit", generated_from="checkout/o-1",
+              eid="again-debit")
 
 
 def test_a_blank_marker_is_never_a_collision(tmp_path, monkeypatch):
@@ -313,17 +319,20 @@ def test_a_different_marker_from_the_same_source_still_posts(tmp_path, monkeypat
                  "generated_from": "template_run/r1/charge"}) is None
 
 
-def test_an_unreadable_ledger_now_refuses_credits_too(tmp_path, monkeypatch):
+def test_an_unreadable_ledger_still_refuses_a_debit_and_a_credit_asks_it_nothing(
+        tmp_path, monkeypatch):
+    """A debit against an unknown balance is refused (the hook still sums the
+    ledger). A credit needs no balance, and the marker it carries is checked
+    by the unique key inside the write lock -- which cannot pass what it
+    cannot read -- so the hook no longer reads anything for it."""
     data_dir = setup_env(tmp_path, monkeypatch)
-    """It already failed closed for debits (unknown balance). It must fail
-    closed for credits as well now, because an unreadable ledger also
-    means unknown markers, and posting into that is how a duplicate
-    becomes permanent."""
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir / "gone"))
-    refused = hook({"wallet_id": "w1", "amount_minor": "500",
-                    "kind": "topup", "generated_from": "auto_topup/w1/x"})
+    refused = hook({"wallet_id": "w1", "amount_minor": "-500",
+                    "kind": "debit", "generated_from": "x/1"})
     assert refused["status"] == 409
     assert "unreadable" in refused["error"]
+    assert hook({"wallet_id": "w1", "amount_minor": "500",
+                 "kind": "topup", "generated_from": "auto_topup/w1/x"}) is None
 
 
 def test_two_overlapping_topups_credit_the_wallet_once(tmp_path, monkeypatch):
@@ -337,11 +346,13 @@ def test_two_overlapping_topups_credit_the_wallet_once(tmp_path, monkeypatch):
               "generated_from": marker, "owner_id": "dan"}
 
     landed = 0
-    for _ in range(2):
-        if hook(dict(credit)) is None:
+    for n in range(2):
+        try:
             object_records.create_collection_record(
-                "wallet_entries", dict(credit), base_dir=data_dir)
+                "wallet_entries", {"id": f"c{n}", **credit}, base_dir=data_dir)
             landed += 1
+        except object_records.UniqueConstraintError:
+            pass
 
     assert landed == 1
     total = sum(int(r["amount_minor"]) for r in

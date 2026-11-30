@@ -79,8 +79,11 @@ def POST(request):
         return {"status": 400, "error": f"category_hint must be one of {', '.join(HINTS)}"}
 
     base = _base_dir()
-    # The hook is the authority on duplicates, but checking here too means
-    # the bytes of a re-snapped receipt are never written a second time.
+    # The schema's unique key on content_sha256 (per owner) is the authority
+    # on duplicates, inside the write lock. This read stays for what that
+    # refusal cannot do: answer "already received" with the earlier scan's id
+    # as a success, and keep the bytes of a re-snapped receipt from being
+    # written a second time before the create is refused.
     try:
         for row in object_records.read_collection_records("scans", base_dir=base):
             if (row.get("content_sha256") == digest

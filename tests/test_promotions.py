@@ -713,19 +713,19 @@ def test_two_cards_cannot_share_a_code(tmp_path, monkeypatch):
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
     wallet(data_dir, wallet_id="gc1", code="GC-SAME")
 
-    refusal = run("hook_wallets",
-                  {"action": "create", "collection": "wallets",
-                   "record": {"id": "gc2", "code": "gc-same",
-                              "kind": "gift_card", "owner_id": "shop"}},
-                  objects_root, method="BEFORE_WRITE")
-    assert refusal["status"] == 409
-    assert "already carries the code GC-SAME" in refusal["error"]
+    # The schema's `unique` on code (without case, blank exempt) refuses it
+    # inside the write lock, for every writer; there is no hook any more.
+    with pytest.raises(object_records.UniqueConstraintError) as refusal:
+        object_records.create_collection_record(
+            "wallets", {"id": "gc2", "code": "gc-same", "kind": "gift_card",
+                        "owner_id": "shop"}, base_dir=data_dir)
+    assert "carries that gift-card code" in str(refusal.value)
 
     # A wallet with no code collides with nothing, and there are many.
-    assert run("hook_wallets",
-               {"action": "create", "collection": "wallets",
-                "record": {"id": "w9", "owner_id": "dan"}},
-               objects_root, method="BEFORE_WRITE") is None
+    object_records.create_collection_record(
+        "wallets", {"id": "w8", "owner_id": "dan"}, base_dir=data_dir)
+    object_records.create_collection_record(
+        "wallets", {"id": "w9", "owner_id": "dan"}, base_dir=data_dir)
 
 
 # --- the public quote ---------------------------------------------------------
