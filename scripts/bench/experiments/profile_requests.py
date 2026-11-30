@@ -1031,7 +1031,9 @@ def report_compare(outs: list[dict], w=sys.stdout):
             vals = [m["calls"].get(l, 0.0) for m in ms]
             if any(vals):
                 parts.append(f"{nm} {'/'.join(f'{v:.0f}' for v in vals)}")
-        parts.append(f"opens R {'/'.join(f'{m['opens_r']:.0f}' for m in ms)} W {'/'.join(f'{m['opens_w']:.0f}' for m in ms)}")
+        opens_r = "/".join(f"{m['opens_r']:.0f}" for m in ms)
+        opens_w = "/".join(f"{m['opens_w']:.0f}" for m in ms)
+        parts.append(f"opens R {opens_r} W {opens_w}")
         P(f"  {name:<24} " + "; ".join(parts))
     P("\nKNOWN ITEMS as % of request (inclusive, bare wrapper-run wall).  columns: " + " / ".join(f"{s}u" for s in sizes))
     P(f"  {'request':<24}" + "".join(f"{nm.split(')')[0] + ')':>9}" for nm, _ in KNOWN))

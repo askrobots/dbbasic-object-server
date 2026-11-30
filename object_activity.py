@@ -146,7 +146,9 @@ def _derive_title(change: dict[str, Any]) -> str:
 
 def _sort_key(timestamp: Any) -> datetime:
     try:
-        return datetime.fromisoformat(str(timestamp))
+        # fromisoformat accepts a trailing "Z" only from Python 3.11; on 3.10
+        # a Z stamp would raise and sort oldest. Spell it the way 3.10 reads.
+        return datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
     except ValueError:
         # Malformed timestamp: sort it oldest rather than crash the whole
         # feed over one bad entry.
