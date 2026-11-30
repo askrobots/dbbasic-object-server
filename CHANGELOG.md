@@ -41,6 +41,112 @@ Everything after the `2026.11v3` tag.
   "Proven" and "What is left"). `1991977` `134c9b3` `3f6f39b` `d1c260b`
   `25a1528` `46c04f7`
 
+### Counter service: corrections, voids and waste
+
+Found by a simulated counter café ("Corner Cup", played by Haiku agents as
+the owner, cashiers, a shift lead and customers). This work was built
+alongside the box-to-box exchange and joined to it: a correction made at
+the counter keeps the two companies' books agreeing.
+
+- **Cashiers and managers could not see the shop's own orders.** A guest
+  sale is filed under the shop's account, and every grant was "your own
+  rows", so a cashier listing orders, refunds or complaints saw nothing and
+  the staff all used the owner's login, which made every act look like the
+  owner's. Cashier, shift lead, manager and owner roles now see the shop's
+  orders, invoices, payments, refunds and complaints, and the credits
+  applied to invoices; a customer still sees only their own. `769ea60`
+- **A paid order could be rewritten after the money was taken.** Staff
+  changed a paid soup into a salad by editing the order and, separately,
+  the invoice, with no reason and no approval; the two documents then
+  disagreed and the "paid" invoice showed money still owing. Removing an
+  item from an unpaid order left the invoice still billing it. Now, once a
+  bill has been paid nothing on it is edited or deleted by anyone,
+  including the unit an item was sold in (ten kilograms cannot become ten
+  bags): corrections are new records (a refund, a credit note, goodwill or
+  a remake) that point at the item they correct. Once a bill has been
+  issued and not paid, an item is taken off only by voiding it with a
+  reason, which takes it off the order and the invoice together. `93e56d4`
+- **Taking an item off an unpaid order left the customer billed for it.**
+  A cashier can now void an item before payment, choosing a reason
+  (wrong item made by staff, customer ordered the wrong thing, quality,
+  and others the shop adds itself). The item comes off the order and the
+  invoice at the same moment, both totals go down by exactly that item,
+  and the record keeps who voided it, when and why. Where the tax or a
+  discount was worked out over the whole bill, the void is refused rather
+  than guessing how much of it belonged to the item, because that is a
+  decision the owner has not made yet. An invoice already sent to another
+  company's box is not changed this way either, since their books already
+  hold it: the item is credited with a credit note instead. `f9129c0`
+- **Refunds did not say what they were for, and nobody approved them.** A
+  refund carried only a line of free text, so nobody could answer "which
+  item was refunded, how many, why, and who agreed?". A correction after
+  payment now names the item and how many, carries a reason code, and is
+  either money back (a refund) or a credit note that names the invoice and
+  the item it credits. A cashier can correct up to a limit the shop sets;
+  above it a shift lead or manager gives a one-time approval that the
+  correction records. The same item can never be given back more times
+  than it was sold, by refund and credit note together, even when two
+  people try at once. Cashiers can also record the money they take at the
+  counter themselves instead of using the owner's login. `32797ba`
+- **A credit note given at the counter and one sent to another company
+  were two different things.** There is now one kind of credit note. One
+  given at the counter lowers what the credited invoice still owes the
+  moment it is issued, and owes nothing itself, exactly as one sent
+  through the exchange does. Sent to the customer's own box afterwards, it
+  goes with its lines, says which line of the invoice it credits, and is
+  not counted twice. In the supplier-and-café test (374.00 invoiced, 60%
+  paid, 18.50 credited at the counter) both companies' books say 131.10
+  is still owed. `32797ba`
+- **Food sold over the counter never came off the shelf.** Stock only went
+  down when a shipment was sent, so a café selling soup all day still
+  showed every bowl in stock. Now handing an order over (served at the
+  counter, or collected at pickup) takes what was sold off the shelf at
+  that moment, at its cost, and then marks the order collected. Goods
+  already taken off by another route are not taken off twice, and an
+  online order's reservation turns into the sale rather than being counted
+  as well. If the shop has not said which shelf goods leave from, the
+  hand-over says so instead of silently doing nothing. `0c953d3`
+- **"We charged you correctly but here is something anyway" could only be
+  recorded as a mistake.** The only tools were a refund or an edit of the
+  sale, both of which say the price was wrong. Goodwill is now its own
+  record: what was given and what it was worth, why, which manager
+  approved it, and the words the customer was told. The sale stays as
+  charged. If the goodwill is money back, the refund points at it and can
+  never exceed what the manager approved. `ed88dc9`
+- **A remade dish was recorded by editing the paid order.** Now a remake
+  keeps the original sale as it was, adds the new dish to the kitchen
+  ticket at no charge (in the same unit as the original), records the
+  ruined one as waste, and links all three, so stock goes down by exactly
+  the two dishes the kitchen used. `ed88dc9`
+- **Recording waste with no chart of accounts left an empty journal and
+  said nothing.** The café had filled in which accounts waste should go to
+  but had never set up the accounts themselves, so every waste entry left
+  a blank draft in the books. Now nothing is written to the books until
+  every account exists, and the answer names the accounts that are
+  missing. Where the books are installed but no account has been chosen
+  for waste or refunds, the system now says which setting to fill in
+  instead of quietly skipping. `72c247a`
+- **There was nowhere to write down what was thrown away.** A kitchen can
+  now log waste two ways: by count for whole items (three stale
+  croissants), which also takes them off the shelf, or by weight per bin
+  (a bin of peelings), turned into an estimated cost using a price per
+  kilo the shop sets. Each entry says why, who recorded it, where it went
+  (bin, compost, animal feed, donation, rendering, digester) and who took
+  it. Where a destination needs a licence, the licence number and expiry
+  are kept and the entry warns when none is recorded or it has expired;
+  the system never claims to know what is legal where you are. Without a
+  price per kilo the estimate is left blank rather than shown as zero.
+  `22649f8`
+- **Only the system administrator could see who changed a sale, and never
+  why.** Shift leads, managers and the owner can now read the history of
+  the shop's orders, invoices, payments, refunds, complaints and
+  corrections, for the records they are allowed to see. Each change can
+  carry a reason, and the counter's own actions always record one ("void,
+  customer ordered the wrong thing: changed their mind"). Managers also
+  get each customer's complaints month by month (complaints, refunds,
+  goodwill and remakes, and what they cost), to decide on goodwill or
+  spot a pattern. `c10030c`
+
 ### Who can see and change what
 
 - **A new install let any signed-in user run any action and read any
@@ -331,6 +437,11 @@ Everything after the `2026.11v3` tag.
 
 ### Building on the platform
 
+- **The behaviour check compared against an old version that could not load
+  today's apps.** The check that replays a long session against an earlier
+  version of the server now gives that version any helper module it did
+  not have yet, so the comparison is about behaviour again rather than a
+  missing file. `06d1933`
 - **The server said it ran on Python 3.10 and 3.11, and its tests did not.**
   One test message used f-string syntax only 3.12 accepts, which stopped five
   test files loading there; a benchmark script had the same problem, and two
