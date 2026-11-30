@@ -241,6 +241,9 @@ OPTED_OUT = {
     "conversions": ("app-analytics", {"update", "delete"}),
     "disputes": ("app-disputes", {"delete"}),
     "expense_categories": ("app-finance", {"update", "delete"}),
+    "mileage_logs": ("app-finance", {"delete"}),
+    "mileage_rates": ("app-finance", {"update", "delete"}),
+    "vehicles": ("app-finance", {"delete"}),
     "page_views": ("app-analytics", {"update", "delete"}),
     "pickup_slots": ("app-pickup", {"update", "delete"}),
     "project_access": ("app-projects", {"update"}),
@@ -326,12 +329,20 @@ def test_the_shipped_opt_outs_are_exactly_the_audited_list():
 def test_no_shipped_opt_out_shadows_a_grant_the_same_package_makes():
     """An opt-out beside a grant for the same action would read as if the
     grant were withdrawn. It would not be (the grant wins), which is exactly
-    why it must not be there to mislead."""
+    why it must not be there to mislead.
+
+    A grant with a row filter is the exception, and the reason the opt-out
+    exists (test_an_explicit_grant_still_grants_what_the_opt_out_withholds):
+    mileage_logs lets a driver delete their own DRAFT trips, and without the
+    opt-out the fallback handed them every other trip of theirs too, the
+    filter decorative. Beside a filtered grant the opt-out withdraws exactly
+    the rows the filter leaves out, which is what it reads as."""
     rules, _schemas = _shipped()
     for collection, (package, actions) in OPTED_OUT.items():
         for other_package, rule in rules:
             if (rule.get("collection") == collection and rule["effect"] == "allow"
-                    and rule["principal"] in ("registered", "owner", "public")):
+                    and rule["principal"] in ("registered", "owner", "public")
+                    and not rule.get("row_filter", {}).keys() - {"owner_id", "user_id", "created_by"}):
                 assert not actions & set(rule["actions"]), (collection, other_package, rule)
 
 

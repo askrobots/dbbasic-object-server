@@ -195,6 +195,18 @@
     {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "expense_categories",
      "reason": "a category is house policy, not its creator's row: somebody who has left role:finance must not keep editing it through the owner fallback, and nobody deletes a category approved expenses point at (deactivate it; admins may still delete)"},
     {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_expense_report",
-     "reason": "the report folds only the expenses the caller may read (object_access.Access.visible): a claimant sees their own, manager and finance the company's"}
+     "reason": "the report folds only the expenses the caller may read (object_access.Access.visible): a claimant sees their own, manager and finance the company's"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update"], "collection": "vehicles", "row_filter": {"owner_id": "$user_id"}, "reason": "people record the vehicles they drive on business"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "vehicles", "reason": "trips point at the vehicle; deactivate it instead (admins may still delete)"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["read"], "collection": "vehicles", "reason": "the approver of a trip has to see whose vehicle it was in, which decides whether it is reimbursed"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["read"], "collection": "vehicles", "reason": "finance reconciles reimbursements and the personal use of business vehicles"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update"], "collection": "mileage_logs", "row_filter": {"owner_id": "$user_id"}, "reason": "drivers log and submit their own trips; the hook refuses approving your own"},
+    {"effect": "allow", "principal": "registered", "actions": ["delete"], "collection": "mileage_logs", "row_filter": {"owner_id": "$user_id", "status": "draft"}, "reason": "a draft trip is a note to self and may be thrown away; a submitted one is a claim"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "mileage_logs", "reason": "only drafts are deleted by their driver (the rule above); without this the owner fallback let a driver delete a submitted or rejected claim"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["read", "update"], "collection": "mileage_logs", "reason": "approving a trip means acting on somebody else's log; the hook still refuses self-approval"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["read"], "collection": "mileage_logs", "reason": "finance reconciles mileage reimbursements against the log"},
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "mileage_rates", "reason": "a driver should be able to see the rate their trip will be paid at"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update"], "collection": "mileage_rates", "reason": "the reimbursement rate is finance's policy, kept as data with its source"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "mileage_rates", "reason": "a rate is house policy, not its creator's row: somebody who has left role:finance must not keep changing it, and nobody deletes a year approved trips were priced from (admins may)"}
   ]
 }

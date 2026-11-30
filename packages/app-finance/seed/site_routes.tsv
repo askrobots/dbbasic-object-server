@@ -6,3 +6,6 @@ route_fin_accounts_index	/accounts	site_view_render	20
 route_expenses_index	/expenses	site_view_render	20
 route_fin_journals_index	/journals	site_view_render	20
 route_expense_categories_index	/expense-categories	site_view_render	20
+route_vehicles_index	/vehicles	site_view_render	20
+route_mileage_logs_index	/mileage	site_view_render	20
+route_mileage_rates_index	/mileage-rates	site_view_render	20

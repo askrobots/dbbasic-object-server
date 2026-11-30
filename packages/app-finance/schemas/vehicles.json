@@ -1,0 +1,26 @@
+{
+  "name": "vehicles",
+  "title": "Vehicles",
+  "version": 1,
+  "description": "A vehicle somebody drives on business, and whose it is. The difference decides what a mileage log means: miles driven on business in a PERSONAL vehicle are reimbursed per mile at the year's rate (mileage_rates), because the driver paid for the fuel, the wear and the insurance; miles in a BUSINESS vehicle are not reimbursed at all (the business already pays its costs), and the log is the evidence of business use -- and of the personal use that may be a fringe benefit (fringe_benefits). Deactivate a vehicle rather than delete it; its logs point at it.",
+  "fields": [
+    {"name": "id"},
+    {"name": "name", "type": "text", "required": true, "label": "Name",
+     "validation": {"max_length": 120},
+     "help": "What people call it: \"Ann's Civic\", \"the van\"."},
+    {"name": "ownership", "type": "enum", "required": true, "default": "personal", "label": "Whose vehicle",
+     "enum": ["personal", "business"],
+     "help": "personal: the driver's own; approved business miles are reimbursed at the year's rate. business: the company's; logs record its business use and nothing is reimbursed."},
+    {"name": "registration", "type": "text", "label": "Plate or registration",
+     "validation": {"max_length": 40}},
+    {"name": "active", "type": "boolean", "default": "true", "label": "Active"},
+    {"name": "notes", "type": "textarea", "label": "Notes"},
+    {"name": "owner_id", "type": "text", "label": "Driver"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "search": {"fields": ["name", "registration", "notes"]},
+  "forms": {"default": {"fields": ["name", "ownership", "registration", "active", "notes"]}},
+  "views": {"list_mode": "table",
+            "list_fields": ["name", "ownership", "registration", "active", "owner_id"],
+            "filter_fields": ["ownership", "active"]}
+}
