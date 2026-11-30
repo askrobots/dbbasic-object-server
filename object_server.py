@@ -764,6 +764,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                                   body, query, headers)
             return
 
+        if path == http_api_contract.EXCHANGE_PROFILE_PATH:
+            await _handle_exchange_profile(send, method, headers)
+            return
+
         if path == http_api_contract.SEARCH_PATH:
             await _handle_search(send, method, query, headers)
             return
@@ -2307,6 +2311,27 @@ async def _handle_webhook(
         headers,
         permission_action=object_permissions.EXECUTE,
     )
+
+
+async def _handle_exchange_profile(send, method: str, headers: dict[str, str]) -> None:
+    """GET /.well-known/dbbasic -> the box's public exchange profile.
+
+    Box-to-box exchange (docs/box-to-box-exchange.md) identifies a company by
+    its domain and publishes the keys partners pin at this well-known path.
+    The core only routes it: the profile belongs to the app-exchange package
+    (site_exchange_profile), and a box without that package answers 404, as
+    a box without a webhook object does at /webhooks/{name}. The object
+    still needs its public-execute rule, like any other.
+    """
+    if method not in {"GET", "HEAD"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    object_id = http_api_contract.EXCHANGE_PROFILE_OBJECT_ID
+    if resolve_object_id(object_id, get_object_roots()) is None:
+        await _send_json(send, {"status": "error", "error": "Not found"}, status=404)
+        return
+    await _execute_object_method(
+        send, object_id, "GET", {}, headers, permission_action=object_permissions.EXECUTE)
 
 
 async def _handle_mcp(

@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "webhook_exchange",
+     "reason": "the exchange endpoint: another company's server delivers here with no session; authenticity is the document's signature against keys pinned for a connected partner (object_exchange_box.inbound), checked before anything is stored"},
+    {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_exchange_profile",
+     "reason": "the public profile at /.well-known/dbbasic: domain, company, endpoint and PUBLIC keys, which partners must be able to fetch before they trust us; it carries no secret"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["execute"], "object_id": "action_exchange_admin",
+     "reason": "the business's owner manages trading partners and keys (admins always may); the object checks the role again because every write it makes is a trusted storage-level write"},
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_exchange_send",
+     "reason": "sending an order, confirmation, invoice, remittance or receipt to a connected partner; the object asks object_access for update on the record being sent, so a person sends only what they could change"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "trading_partners",
+     "reason": "the owner sees who the business trades with; nobody edits a partner through the record API (the exchange writes it)"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "exchange_identity",
+     "reason": "the owner sees the box's exchange identity; it is set by action_exchange_admin"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "exchange_keys",
+     "reason": "public keys only (the private halves are never records); rotation is action_exchange_admin"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "exchange_inbox",
+     "reason": "the owner reads every document received and what became of it; the rows are frozen evidence"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["read"], "collection": "exchange_outbox",
+     "reason": "the owner reads every document sent and its receipt"},
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "exchange_outbox",
+     "row_filter": {"owner_id": "$user_id"},
+     "reason": "a person sees whether what they sent was delivered"},
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "exchange_inbox",
+     "row_filter": {"owner_id": "$user_id"},
+     "reason": "the person whose books a partner's documents land in reads them"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "exchange_inbox",
+     "reason": "a received document is evidence, kept as it arrived (locked_when freezes it for every writer as well); its owner reads it and never edits or removes it"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "exchange_outbox",
+     "reason": "a signed document and the partner's receipt are evidence; only the exchange updates its delivery state"}
+  ]
+}

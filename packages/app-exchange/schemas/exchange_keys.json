@@ -1,0 +1,28 @@
+{
+  "name": "exchange_keys",
+  "title": "Exchange Keys",
+  "version": 1,
+  "description": "The PUBLIC halves of this box's Ed25519 signing keys, as listed in its profile. The private halves are files under the data directory's exchange/private/ (0600, never a record, never in a backup, never served or logged; object_exchange). One key is active and signs; a rotated key is retired, keeps its row so documents and receipts it signed still verify, and its private half is deleted. A new key carries a vouch: the previous key's signature over it, which is how a partner that pinned the old key learns to trust the new one. key_id is derived from the public key, so a row cannot claim another key's id; key_id, public_key and the vouch are frozen from creation.",
+  "fields": [
+    {"name": "id"},
+    {"name": "key_id", "type": "text", "required": true, "label": "Key Id"},
+    {"name": "public_key", "type": "text", "required": true, "label": "Public Key",
+     "help": "Raw 32-byte Ed25519 public key, base64url without padding."},
+    {"name": "status", "type": "enum", "default": "active", "enum": ["active", "retired"],
+     "label": "Status",
+     "transitions": {"active": [{"to": "retired"}], "retired": []}},
+    {"name": "created_at", "type": "text", "label": "Created"},
+    {"name": "retired_at", "type": "text", "label": "Retired"},
+    {"name": "vouched_by", "type": "text", "label": "Vouched By"},
+    {"name": "vouch_signature", "type": "textarea", "label": "Vouch Signature"}
+  ],
+  "unique": [{"fields": ["key_id"], "message": "That key is already listed."}],
+  "locked_when": [
+    {"when": {"status": ["active", "retired"]},
+     "fields": ["key_id", "public_key", "created_at", "vouched_by", "vouch_signature"],
+     "message": "A key's public half is a published fact; rotate instead of editing it."},
+    {"when": {"status": "retired"}, "except": [],
+     "message": "A retired key stays listed so what it signed still verifies."}
+  ],
+  "views": {"list_mode": "table", "list_fields": ["key_id", "status", "created_at", "retired_at"]}
+}

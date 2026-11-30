@@ -59,6 +59,10 @@ ADMIN_RECONCILES_PATH = "/admin/reconciles"
 ADMIN_RECONCILE_PATH = "/admin/reconciles/{id}"
 ADMIN_RECONCILE_RESOLVE_PATH = "/admin/reconciles/{id}/resolve"
 WEBHOOKS_PATH = "/webhooks"
+# The box's public exchange profile (docs/box-to-box-exchange.md), served by
+# the app-exchange package's site_exchange_profile object when installed.
+EXCHANGE_PROFILE_PATH = "/.well-known/dbbasic"
+EXCHANGE_PROFILE_OBJECT_ID = "site_exchange_profile"
 DAEMON_STATUS_PATH = "/daemon/status"
 DAEMON_SCHEDULER_TASKS_PATH = "/daemon/scheduler/tasks"
 DAEMON_SCHEDULER_TASK_PATH = "/daemon/scheduler/tasks/{task_id}"

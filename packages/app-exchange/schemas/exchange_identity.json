@@ -1,0 +1,22 @@
+{
+  "name": "exchange_identity",
+  "title": "Exchange Identity",
+  "version": 1,
+  "description": "Who this box is to other boxes: one row, id `self`, written by action_exchange_admin (op=setup) and read by the profile at /.well-known/dbbasic. The domain is the company's identity and partners pin it, so once set it cannot be changed (a new domain is a new identity). profile_version rises whenever the profile changes (a key rotation, a new name). Admin only: no rule grants it to anyone else.",
+  "fields": [
+    {"name": "id"},
+    {"name": "domain", "type": "text", "required": true, "label": "Domain",
+     "validation": {"max_length": 253}},
+    {"name": "company_name", "type": "text", "required": true, "label": "Company Name",
+     "validation": {"max_length": 200}},
+    {"name": "document_types", "type": "text", "label": "Document Types",
+     "help": "Comma-separated: the document types this box accepts from anybody."},
+    {"name": "profile_version", "type": "integer", "default": "1", "label": "Profile Version"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"},
+    {"name": "updated_at", "type": "text", "label": "Updated"}
+  ],
+  "locked_when": [
+    {"when": {"id": "self"}, "fields": ["domain"],
+     "message": "The exchange domain is this box's identity; partners pinned it."}
+  ]
+}

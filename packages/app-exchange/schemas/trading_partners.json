@@ -1,0 +1,33 @@
+{
+  "name": "trading_partners",
+  "title": "Trading Partners",
+  "version": 1,
+  "description": "The boxes this box exchanges documents with: explicit, mutual and revocable (docs/box-to-box-exchange.md). A row is `requested` when we asked and they have not accepted, `pending` when they asked and our operator has not accepted (the attention queue partners_to_accept), `connected` when both sides agreed, `disconnected` when either side here ended it -- every later document from them is refused, because every inbound check re-reads this row. pinned_keys is the only thing a signature is checked against: the keys their domain published when the relationship was made, plus keys a pinned key later vouched for. receive_types and send_types say which document types may cross in each direction. local_owner_id is whose books a received document lands in. Written by the exchange (actions and the inbound endpoint), never by the record API: only an admin or the owner role reads it, and nobody edits it by hand.",
+  "fields": [
+    {"name": "id"},
+    {"name": "domain", "type": "text", "required": true, "label": "Domain",
+     "validation": {"max_length": 253}},
+    {"name": "company_name", "type": "text", "label": "Company",
+     "validation": {"max_length": 200}},
+    {"name": "status", "type": "enum", "required": true, "label": "Status",
+     "enum": ["requested", "pending", "connected", "disconnected"]},
+    {"name": "initiated_by", "type": "enum", "enum": ["us", "them"], "label": "Asked By"},
+    {"name": "exchange_endpoint", "type": "text", "label": "Endpoint"},
+    {"name": "pinned_keys", "type": "textarea", "label": "Pinned Keys"},
+    {"name": "request_key_id", "type": "text", "label": "Request Signed With"},
+    {"name": "profile", "type": "textarea", "label": "Profile"},
+    {"name": "receive_types", "type": "text", "label": "Accept From Them"},
+    {"name": "send_types", "type": "text", "label": "Send To Them"},
+    {"name": "local_owner_id", "type": "text", "label": "Books Of"},
+    {"name": "requested_at", "type": "text", "label": "Requested"},
+    {"name": "connected_at", "type": "text", "label": "Connected"},
+    {"name": "disconnected_at", "type": "text", "label": "Disconnected"},
+    {"name": "last_error", "type": "text", "label": "Last Error"},
+    {"name": "notes", "type": "textarea", "label": "Notes"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "unique": [{"fields": ["domain"], "message": "That domain is already a trading partner."}],
+  "views": {"list_mode": "table", "list_fields": ["domain", "company_name", "status", "connected_at"],
+            "filter_fields": ["status"]},
+  "search": {"fields": ["domain", "company_name"]}
+}

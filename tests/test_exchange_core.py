@@ -66,7 +66,8 @@ def test_signature_verifies_and_any_change_breaks_it(tmp_path):
     assert not ex.verify(public, ex.canonical({"x": 2}), sig)
     other_id, other_public = ex.generate_key(tmp_path)
     assert not ex.verify(other_public, message, sig), "a signature names its key"
-    assert not ex.verify(public, message, {**sig, "value": sig["value"][:-2] + "AA"})
+    flipped = ("B" if sig["value"][0] == "A" else "A") + sig["value"][1:]
+    assert not ex.verify(public, message, {**sig, "value": flipped})
     assert not ex.verify(public, message, {**sig, "alg": "rsa"})
     assert not ex.verify(public, message, "garbage")
 

@@ -1,0 +1,49 @@
+{
+  "id": "app-exchange",
+  "name": "Exchange",
+  "version": "0.1.0",
+  "description": "Box-to-box exchange of signed business documents, phase 0 (docs/box-to-box-exchange.md). A box is its domain: it publishes a signed profile at /.well-known/dbbasic (site_exchange_profile: company name, endpoint, Ed25519 public keys active and retired, accepted document types) and receives at POST /webhooks/exchange (webhook_exchange, the core raw-body route, so what is kept is the bytes that arrived). Trading partners are explicit and mutual: one owner asks, the other's owner accepts after checking that the request was signed with the key the requester's domain publishes, both pin each other's keys, either can disconnect and the next document is refused. A delivered document is checked in order (connected partner, pinned keys, both signatures, delivery stamp inside the clock window, addressed to us, well formed, a type this partner may send, a new (sender, id)), stored verbatim and frozen in exchange_inbox, and answered with a signed receipt; a resend stores nothing and gets the first receipt back. Sending (action_exchange_send) writes a signed envelope into exchange_outbox; the daemon's pass (system_exchange_deliver, every three minutes) delivers it with retries and backoff and keeps the partner's receipt once it verifies. The private key is a 0600 file outside every backup; cryptography is the optional `exchange` extra and without it everything here refuses, naming it. Operator actions (setup, key rotation, connect, accept, disconnect, document types per direction, requeue) are action_exchange_admin, for admins and the owner role. Email fallback is not built (phase 3).",
+  "compatibility": {"dbbasic_object_server": ">=0.1.0"},
+  "dependencies": ["app-views", "app-nav"],
+  "objects": [
+    {"id": "site_exchange_profile", "path": "objects/site/exchange_profile.py"},
+    {"id": "webhook_exchange", "path": "objects/webhook/exchange.py"},
+    {"id": "action_exchange_admin", "path": "objects/action/exchange_admin.py"},
+    {"id": "action_exchange_send", "path": "objects/action/exchange_send.py"},
+    {"id": "system_exchange_deliver", "path": "objects/system/exchange_deliver.py"}
+  ],
+  "schemas": [
+    {"collection": "exchange_identity", "path": "schemas/exchange_identity.json"},
+    {"collection": "exchange_keys", "path": "schemas/exchange_keys.json"},
+    {"collection": "trading_partners", "path": "schemas/trading_partners.json"},
+    {"collection": "exchange_inbox", "path": "schemas/exchange_inbox.json"},
+    {"collection": "exchange_outbox", "path": "schemas/exchange_outbox.json"}
+  ],
+  "permissions": [{"path": "permissions/rules.json"}],
+  "seed": [
+    {"collection": "views", "path": "seed/views.tsv"},
+    {"collection": "site_routes", "path": "seed/site_routes.tsv"}
+  ],
+  "migrations": [],
+  "schedules": [
+    {"id": "exchange_deliver", "object_id": "system_exchange_deliver", "schedule": "*/3 * * * *",
+     "description": "Deliver every queued exchange document whose next attempt has come, with a freshly signed delivery stamp; keep the partner's receipt once it verifies, stop on a refusal, back off (1 minute doubling to 6 hours, 12 attempts) when the partner does not answer. Safe to retry: the receiver stores a document once by its id."}
+  ],
+  "nav": [
+    {"id": "exchange", "label": "Exchange", "path": "/exchange",
+     "blurb": "Documents sent to and received from trading partners' boxes",
+     "surface": "member", "group": "Commerce", "order": 290}
+  ],
+  "attention": [
+    {"id": "partners_to_accept", "collection": "trading_partners", "where": {"status": "pending"},
+     "label": "Partners asking to connect", "path": "/exchange", "nav_id": "exchange",
+     "group": "Commerce", "severity": "normal"},
+    {"id": "exchange_needs_attention", "collection": "exchange_inbox",
+     "where": {"mapping_status": "needs_attention"},
+     "label": "Received documents to look at", "path": "/exchange", "nav_id": "exchange",
+     "group": "Commerce", "severity": "normal"},
+    {"id": "exchange_undelivered", "collection": "exchange_outbox", "where": {"status": "dead"},
+     "label": "Documents not delivered", "path": "/exchange", "nav_id": "exchange",
+     "group": "Commerce", "severity": "normal"}
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "name": "exchange_outbox",
+  "title": "Exchange Outbox",
+  "version": 1,
+  "description": "Every document this box made to send, from the business record it was made from (source_collection / source_record_id): the signed envelope is written once, here, when the document is made (action_exchange_send) and frozen; the daemon's pass (system_exchange_deliver, every three minutes) delivers each queued row with a freshly signed delivery stamp, retries a partner that does not answer with exponential backoff (1 minute doubling to 6 hours, 12 attempts), stops on a refusal, and keeps the partner's signed receipt once it verifies against the keys pinned for that partner. Retrying is safe because the receiver stores a document once by its id, and it is not a paid call. One document per record and type (unique): a correction is a new document, such as a credit note, never a second copy. A delivery that stopped (`dead`) is the attention queue exchange_undelivered; action_exchange_admin op=requeue sends it again. Retention: one row per document sent, kept as the evidence of what was sent.",
+  "fields": [
+    {"name": "id"},
+    {"name": "document_id", "type": "text", "required": true, "label": "Document Id"},
+    {"name": "document_type", "type": "text", "required": true, "label": "Type"},
+    {"name": "partner_domain", "type": "text", "required": true, "label": "To"},
+    {"name": "source_collection", "type": "text", "required": true, "label": "From A"},
+    {"name": "source_record_id", "type": "text", "required": true, "label": "Record"},
+    {"name": "envelope", "type": "textarea", "required": true, "label": "Signed Envelope"},
+    {"name": "envelope_sha256", "type": "text", "required": true, "label": "Envelope SHA-256"},
+    {"name": "status", "type": "enum", "default": "queued", "label": "Status",
+     "enum": ["queued", "delivered", "dead"]},
+    {"name": "attempts", "type": "integer", "default": "0", "label": "Attempts"},
+    {"name": "next_attempt_at", "type": "text", "label": "Next Attempt"},
+    {"name": "last_status_code", "type": "text", "label": "Last Answer"},
+    {"name": "last_error", "type": "text", "label": "Last Error"},
+    {"name": "receipt", "type": "textarea", "label": "Their Receipt"},
+    {"name": "receipt_verified", "type": "boolean", "default": "false", "label": "Receipt Verified"},
+    {"name": "delivered_at", "type": "text", "label": "Delivered"},
+    {"name": "owner_id", "type": "text", "label": "Sent By"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"},
+    {"name": "updated_at", "type": "text", "label": "Updated"}
+  ],
+  "unique": [
+    {"fields": ["document_id"], "message": "A document with that id was already sent."},
+    {"fields": ["source_collection", "source_record_id", "document_type"],
+     "message": "That record was already sent as this document type."}
+  ],
+  "locked_when": [
+    {"when": {"status": ["queued", "delivered", "dead"]},
+     "fields": ["document_id", "document_type", "partner_domain", "source_collection",
+                "source_record_id", "envelope", "envelope_sha256"],
+     "message": "A signed document is not edited; a correction is a new document."},
+    {"when": {"status": "delivered"}, "except": [],
+     "message": "A delivered document and its receipt are evidence."}
+  ],
+  "views": {"list_mode": "table",
+            "list_fields": ["created_at", "partner_domain", "document_type", "status", "last_error"],
+            "filter_fields": ["status", "document_type"]},
+  "search": {"fields": ["partner_domain", "document_id"]}
+}

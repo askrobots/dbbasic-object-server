@@ -248,6 +248,10 @@ OPTED_OUT = {
     "loss_events": ("app-assets", {"delete"}),
     "invoice_lines": ("app-invoices", {"delete"}),
     "invoices": ("app-invoices", {"delete"}),
+    # A received document and a sent one (with the partner's receipt) are
+    # evidence: their owner reads them; only the exchange writes them.
+    "exchange_inbox": ("app-exchange", {"update", "delete"}),
+    "exchange_outbox": ("app-exchange", {"update", "delete"}),
     "page_views": ("app-analytics", {"update", "delete"}),
     "pickup_slots": ("app-pickup", {"update", "delete"}),
     "project_access": ("app-projects", {"update"}),

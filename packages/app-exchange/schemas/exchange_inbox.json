@@ -1,0 +1,41 @@
+{
+  "name": "exchange_inbox",
+  "title": "Exchange Inbox",
+  "version": 1,
+  "description": "Every business document a partner delivered and this box accepted, kept verbatim: raw_body is the exact request body (envelope, its detached signature, the signed delivery stamp), and receipt is the signed receipt this box answered with. Written only by the inbound endpoint, after every check passed (object_exchange_box). Frozen from creation (`integrity` is set to verified on create and locked_when freezes everything but the mapping fields), so what arrived cannot be edited afterwards by anyone, admins included, and cannot be deleted. unique (sender, document_id) is what makes delivery idempotent: a resend stores nothing and gets the first receipt back. mapping_status says what became of it: mapped (a record was made or matched; mapped_collection/mapped_record_id), needs_attention (it could not be, and mapping_reason says why: the attention queue exchange_needs_attention), awaiting_confirmation (a remittance waiting for a person to check the bank). Retention: business documents are evidence and are kept; only connected partners can write here, each document is capped at 512 KiB, and requests are rate limited before they reach it.",
+  "fields": [
+    {"name": "id"},
+    {"name": "sender", "type": "text", "required": true, "label": "From"},
+    {"name": "recipient", "type": "text", "required": true, "label": "To"},
+    {"name": "partner_id", "type": "text", "label": "Partner"},
+    {"name": "document_id", "type": "text", "required": true, "label": "Document Id"},
+    {"name": "document_type", "type": "text", "required": true, "label": "Type"},
+    {"name": "envelope_sha256", "type": "text", "required": true, "label": "Envelope SHA-256"},
+    {"name": "key_id", "type": "text", "label": "Signed With"},
+    {"name": "raw_body", "type": "textarea", "required": true, "label": "As Received"},
+    {"name": "received_at", "type": "text", "label": "Received"},
+    {"name": "receipt", "type": "textarea", "label": "Our Receipt"},
+    {"name": "integrity", "type": "enum", "enum": ["verified"], "required": true,
+     "label": "Integrity"},
+    {"name": "mapping_status", "type": "enum", "default": "pending", "label": "Mapping",
+     "enum": ["pending", "mapped", "needs_attention", "awaiting_confirmation"]},
+    {"name": "mapping_reason", "type": "textarea", "label": "What Happened"},
+    {"name": "mapped_collection", "type": "text", "label": "Became A"},
+    {"name": "mapped_record_id", "type": "text", "label": "Record"},
+    {"name": "owner_id", "type": "text", "label": "Books Of"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"},
+    {"name": "updated_at", "type": "text", "label": "Updated"}
+  ],
+  "unique": [{"fields": ["document_id"], "scope": ["sender"],
+              "message": "That document was already received from this sender."}],
+  "locked_when": [
+    {"when": {"integrity": "verified"},
+     "except": ["mapping_status", "mapping_reason", "mapped_collection", "mapped_record_id",
+                "updated_at"],
+     "message": "A received document is evidence: it is kept exactly as it arrived."}
+  ],
+  "views": {"list_mode": "table",
+            "list_fields": ["received_at", "sender", "document_type", "mapping_status", "mapping_reason"],
+            "filter_fields": ["mapping_status", "document_type"]},
+  "search": {"fields": ["sender", "document_id", "mapping_reason"]}
+}
