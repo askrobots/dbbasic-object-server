@@ -26,7 +26,9 @@ skip with a reason in the result; billing works without books.
 
 Idempotency by provenance: every composed journal stamps generated_from
 ("payments/{id}", "refunds/{id}", "payments/{id}:bounced",
-"invoices/{id}:issued"); an existing stamp means a replayed event composes
+"invoices/{id}:issued", "invoices/{id}:credited" for a credit note, which
+reverses revenue and tax at its own stamped rate and cancels receivable);
+an existing stamp means a replayed event composes
 nothing. Entries are balanced BY CONSTRUCTION (one amount, two lines) and
 this composer re-verifies before posting -- note: direct object_records
 writes bypass the HTTP-only balance hook, so the composer carries its own
@@ -265,17 +267,44 @@ def EVENT(request):
 
         if collection == "invoices":
             if basis != "accrual":
+                # Cash basis: revenue and tax move with the money. A credit
+                # note moves no money; the refund that pays one out is
+                # booked (at the credit note's rate) when it is recorded.
                 return {"ok": True, "skipped": "cash basis: no issue entry"}
             invoice = _get(base, "invoices", record_id)
-            if invoice is None or invoice.get("status") != "sent":
+            doc_type = (invoice or {}).get("doc_type") or "invoice"
+            if invoice is None or invoice.get("status") in ("", "draft", "void") or \
+                    doc_type not in ("invoice", "credit_note"):
+                return {"ok": True, "skipped": "not an issued invoice or credit note"}
+            if doc_type == "invoice" and invoice.get("status") != "sent":
                 return {"ok": True, "skipped": "not an issued invoice"}
             if not receivable or not revenue:
                 return {"ok": True, "skipped": "accounts unconfigured"}
             tax = int(invoice.get("tax_cents") or 0)
-            refusal = _needs_tax_account(f"Invoice {invoice.get('number') or record_id}",
+            label = ("Credit note" if doc_type == "credit_note" else "Invoice")
+            refusal = _needs_tax_account(f"{label} {invoice.get('number') or record_id}",
                                          tax, tax_account)
             if refusal:
                 return refusal
+            if doc_type == "credit_note":
+                # A credit note reverses revenue and tax at the ORIGINAL
+                # rate -- the tax stamped on it, never recalculated -- and
+                # cancels that much receivable (decision 1: a debt is
+                # cancelled only by a credit note). It was never journaled,
+                # so an accrual book kept the credited sale as revenue and
+                # the customer's balance as owed.
+                return _compose(
+                    base, generated_from=f"invoices/{record_id}:credited",
+                    date=invoice.get("issue_date"),
+                    description=(f"Credit note {invoice.get('number') or record_id}"
+                                 + (f" against {invoice.get('credits_invoice_id')}"
+                                    if invoice.get("credits_invoice_id") else "")),
+                    debit_account=revenue, credit_account=receivable,
+                    amount_cents=int(invoice.get("total_cents") or 0),
+                    owner_id=invoice.get("owner_id"),
+                    entity_id=invoice.get("entity_id", ""),
+                    tax_cents=tax, tax_account=tax_account, tax_side="debit",
+                )
             return _compose(
                 base, generated_from=f"invoices/{record_id}:issued",
                 date=invoice.get("issue_date"),

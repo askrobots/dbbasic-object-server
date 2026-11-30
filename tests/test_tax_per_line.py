@@ -122,7 +122,50 @@ def test_a_taxed_sale_with_no_tax_account_is_not_booked_as_revenue(env):
     assert result["needs_settings"] == ["payments.journal.tax_account"]
 
 
-@pytest.mark.parametrize("amount,share", [(1100, 100), (550, 50), (1, 0), (11, 1)])
+def _credit_note(env, amount=550, tax=50):
+    status, body = env.http("POST", "/collections/invoices/records", {
+        "id": "cn1", "doc_type": "credit_note", "number": "CN-1", "customer_name": "Ada",
+        "status": "sent", "issue_date": "2026-11-05", "credits_invoice_id": "inv1",
+        "subtotal_cents": str(amount - tax), "tax_cents": str(tax),
+        "total_cents": str(amount), "owner_id": "dan"})
+    assert status == 201, body
+
+
+def test_an_accrual_credit_note_reverses_revenue_and_tax_at_its_own_rate(env):
+    """Credit notes were never journaled: on accrual the credited sale
+    stayed in revenue, its tax stayed owed to the state and the customer's
+    balance stayed receivable. The credit note reverses all three by what
+    it states (the original rate, never recalculated), and the refund that
+    pays it out moves receivable to cash."""
+    _books(env, "accrual")
+    env.setting("payments.journal.tax_account", "acct-tax")
+    _taxed_invoice(env)
+    _pay(env, "p1", 1100)
+    _credit_note(env)
+    assert _balances(env) == {"acct-cash": -1100, "acct-ar": 550, "acct-rev": 500,
+                              "acct-tax": 50}
+    status, body = env.http("POST", "/collections/refunds/records", {
+        "payment_id": "p1", "amount_cents": "550", "refunded_on": "2026-11-05",
+        "credit_note_id": "cn1", "owner_id": "dan"})
+    assert status == 201, body
+    assert _balances(env) == {"acct-cash": -550, "acct-rev": 500, "acct-tax": 50}
+
+
+def test_a_cash_basis_refund_of_a_credit_note_takes_back_its_own_tax(env):
+    _books(env, "cash")
+    env.setting("payments.journal.tax_account", "acct-tax")
+    _taxed_invoice(env)
+    _pay(env, "p1", 1100)
+    _credit_note(env, amount=330, tax=30)
+    assert _balances(env) == {"acct-cash": -1100, "acct-rev": 1000, "acct-tax": 100}
+    status, body = env.http("POST", "/collections/refunds/records", {
+        "payment_id": "p1", "amount_cents": "330", "refunded_on": "2026-11-05",
+        "credit_note_id": "cn1", "owner_id": "dan"})
+    assert status == 201, body
+    assert _balances(env) == {"acct-cash": -770, "acct-rev": 700, "acct-tax": 70}
+
+
+@pytest.mark.parametrize("amount,share",[(1100, 100), (550, 50), (1, 0), (11, 1)])
 def test_a_receipts_tax_share_is_pro_rata_half_up(amount, share):
     import importlib.util
     from pathlib import Path
