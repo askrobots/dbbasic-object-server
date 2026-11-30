@@ -54,6 +54,11 @@ OVERRIDES = {
     # Long closed, so the journals the other probes write are in an open period.
     "fin_closed_periods": {"start_date": "2001-01-01", "end_date": "2001-01-31"},
     "receipt_lines": {"quantity_received": "1"},
+    # Work and disposals are recorded against an asset in service (hook_assets).
+    "fixed_assets": {"status": "in_service", "placed_in_service_on": "2026-01-15",
+                     "book_life_months": "60"},
+    # A sale names its evidence (required_when); the probe date is in the past.
+    "asset_disposals": {"evidence_refs": "probe bill of sale"},
 }
 
 
@@ -130,12 +135,19 @@ def _value(field):
     return f"probe {object_ids.new_uuid4()[:8]}"
 
 
+# Collections whose `unique` key is their parent pointer (an asset is
+# disposed of once; one tax figure per asset and year).
+ONE_PER_PARENT = {"asset_disposals", "asset_tax_entries"}
+
+
 def make(box, owner, collection, cache, **given):
     """A valid row of `collection` owned by `owner`, written in-process (a
     trusted writer: no hook, every schema rule and locked check). Parents
     its required pointers need are made the same way, for the same owner."""
     _package, schema = SCHEMAS[collection]
     record = {"id": object_ids.new_uuid4()}
+    # One row per parent (unique): each made row gets parents of its own.
+    parents = {} if collection in ONE_PER_PARENT else cache
     for field in schema.get("fields", []):
         name = field["name"]
         if name in given or name == "id" or field.get("type") == "computed" or field.get("read_only"):
@@ -146,7 +158,7 @@ def make(box, owner, collection, cache, **given):
         target = _target(field)
         if target:
             if field.get("required"):
-                record[name] = parent(box, owner, target, cache)
+                record[name] = parent(box, owner, target, parents)
             continue
         if field.get("required"):
             record[name] = _value(field)

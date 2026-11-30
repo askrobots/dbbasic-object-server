@@ -245,6 +245,7 @@ OPTED_OUT = {
     "mileage_logs": ("app-finance", {"delete"}),
     "mileage_rates": ("app-finance", {"update", "delete"}),
     "vehicles": ("app-finance", {"delete"}),
+    "loss_events": ("app-assets", {"delete"}),
     "page_views": ("app-analytics", {"update", "delete"}),
     "pickup_slots": ("app-pickup", {"update", "delete"}),
     "project_access": ("app-projects", {"update"}),

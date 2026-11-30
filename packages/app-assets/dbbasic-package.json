@@ -1,0 +1,46 @@
+{
+  "id": "app-assets",
+  "name": "Fixed Assets And Losses",
+  "version": "0.1.0",
+  "description": "A fixed-asset register (fixed_assets: cost basis, placed-in-service date, location and custodian, book method/life/salvage and separate tax method/life/salvage, methods as data), improvements and repairs with the decision and its reason recorded on the row (asset_work), disposals by sale, scrap, theft or casualty with the gain or loss computed against net book value and stamped (asset_disposals), tax figures typed in from the accountant (asset_tax_entries, never booked), and one record for any loss of stock or equipment, approved by somebody other than its reporter (loss_events). The books follow the register through object_finance.compose_posted_journal: capitalization, improvements and repairs, monthly book depreciation (full-month convention, never below salvage, stopping at end of life or disposal) and disposals, each journal with a generated_from marker so a replay posts nothing twice and a date in a closed period books on the first open day, flagged. It runs daily (system_asset_books), on demand (action_asset_books), and as a reaction where the change dispatcher is on. Accounts come from the asset (or the disposal, the work, the loss) and else from app_settings keys assets.journal.* and losses.journal.*; an unconfigured account waits with a reason and books nothing. MACRS, Section 179, bonus depreciation and tax conventions are not computed: ask your accountant. See docs/assets-and-losses.md.",
+  "compatibility": {"dbbasic_object_server": ">=0.1.0"},
+  "dependencies": ["app-finance", "app-catalog", "app-settings", "app-nav", "app-views"],
+  "objects": [
+    {"id": "check_assets", "path": "objects/check/assets.py"},
+    {"id": "hook_loss_events", "path": "objects/hook/loss_events.py"},
+    {"id": "system_asset_books", "path": "objects/system/asset_books.py"},
+    {"id": "action_asset_books", "path": "objects/action/asset_books.py"},
+    {"id": "site_asset_schedule", "path": "objects/site/asset_schedule.py"}
+  ],
+  "schemas": [
+    {"collection": "fixed_assets", "path": "schemas/fixed_assets.json"},
+    {"collection": "asset_work", "path": "schemas/asset_work.json"},
+    {"collection": "asset_disposals", "path": "schemas/asset_disposals.json"},
+    {"collection": "asset_tax_entries", "path": "schemas/asset_tax_entries.json"},
+    {"collection": "loss_events", "path": "schemas/loss_events.json"}
+  ],
+  "permissions": [{"path": "permissions/rules.json"}],
+  "seed": [
+    {"collection": "views", "path": "seed/views.tsv"},
+    {"collection": "site_routes", "path": "seed/site_routes.tsv"}
+  ],
+  "migrations": [],
+  "schedules": [
+    {"id": "asset_books_daily", "object_id": "system_asset_books", "schedule": "35 6 * * *",
+     "description": "Book what the fixed-asset register and approved losses say: capitalizations, improvements and repairs, each ended month's depreciation, disposals, write-offs and insurance recoveries. Daily, so a month is booked on the first pass after it ends even if the box was down on the 1st; idempotent by generated_from marker, so most days it writes nothing. After the recurring-journal pass (6:25)."}
+  ],
+  "nav": [
+    {"id": "fixed_assets", "label": "Fixed Assets", "path": "/assets",
+     "blurb": "What the business owns, what it cost, and its depreciation schedule",
+     "surface": "member", "group": "Money", "order": 360},
+    {"id": "losses", "label": "Losses", "path": "/losses",
+     "blurb": "Theft, damage, spoilage and shrinkage, with evidence, insurance and approval",
+     "surface": "member", "group": "Money", "order": 365}
+  ],
+  "attention": [
+    {"id": "losses_to_approve", "collection": "loss_events", "where": {"status": "reported"},
+     "detail": {"op": "sum", "field": "estimated_amount_cents", "format": "cents", "text": "{value} estimated"},
+     "label": "Losses to approve", "path": "/losses", "nav_id": "losses", "group": "Money",
+     "severity": "normal"}
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "rules": [
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "fixed_assets", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people keep the register of the assets in their own books, as with the rest of finance; an asset in service or disposed cannot be deleted (locked_when), a draft can"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "asset_work", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people record improvements and repairs to their own assets; a booked one is frozen (locked_when), and asset_id requires update on the asset"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "asset_disposals", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people record how their own assets left the business; a booked disposal is frozen (locked_when), and asset_id requires update on the asset"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "asset_tax_entries", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people type in the tax figures their accountant gave them for their own assets; nothing books them"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update"],
+     "collection": "loss_events", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people report losses in their own books and follow the insurance claim; approval is somebody else's (hook_loss_events), and there is no delete: a mistaken report is rejected, not removed"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["read", "update"],
+     "collection": "loss_events",
+     "reason": "approving a loss means acting on somebody else's report, which the owner-filtered rule deliberately cannot do; the hook and the locked check still refuse the reporter's own approval"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "loss_events",
+     "reason": "a loss report is evidence: a mistaken one is rejected, never deleted. No rule grants delete; the engine's owner fallback did, to whoever owner_id names. This switches the fallback off for delete only"},
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_asset_books",
+     "reason": "booking the register now, or reading one asset's schedule; the object asks object_access for update (POST) or read (GET) on each record it touches"},
+    {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_asset_schedule",
+     "reason": "the asset page shows a sign-in prompt to visitors; for a signed-in viewer it gates the asset through object_access before reading anything"}
+  ]
+}

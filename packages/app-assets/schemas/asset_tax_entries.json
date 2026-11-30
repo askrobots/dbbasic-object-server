@@ -1,0 +1,22 @@
+{
+  "name": "asset_tax_entries",
+  "title": "Asset Tax Entries",
+  "version": 1,
+  "description": "Tax depreciation for one asset and one tax year, typed in from the accountant's figures, for an asset whose tax_method is operator_entered. These are never booked: the books carry book depreciation, and the tax return carries what the accountant computed (MACRS, Section 179, bonus depreciation -- none of which this system computes). Kept here so the tax column of the schedule says where each number came from. Not tax advice.",
+  "fields": [
+    {"name": "id"},
+    {"name": "asset_id", "type": "relation", "required": true, "label": "Asset",
+     "relation": {"collection": "fixed_assets", "display_field": "name", "requires": "update"}},
+    {"name": "tax_year", "type": "integer", "required": true, "label": "Tax Year", "validation": {"min": 1900, "max": 2200}},
+    {"name": "amount_cents", "type": "integer", "required": true, "label": "Tax Depreciation (cents)", "validation": {"min": 0}},
+    {"name": "basis_note", "type": "text", "required": true, "label": "Where It Came From", "validation": {"min_length": 3, "max_length": 300},
+     "help": "e.g. 'MACRS 5-year, half-year convention, per the accountant's letter of 2027-02-10'."},
+    {"name": "owner_id", "type": "text", "label": "Owner"},
+    {"name": "entity_id", "type": "text", "label": "Entity",
+     "relation": {"collection": "entities", "display_field": "name", "requires": "update"}},
+    {"name": "created_at", "type": "datetime", "label": "Created", "read_only": true}
+  ],
+  "unique": [{"fields": ["asset_id", "tax_year"], "message": "This asset already has a tax figure for that year. Edit that row."}],
+  "forms": {"default": {"fields": ["asset_id", "tax_year", "amount_cents", "basis_note"]}},
+  "views": {"list_mode": "table", "list_fields": ["asset_id", "tax_year", "amount_cents", "basis_note"]}
+}

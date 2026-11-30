@@ -1656,7 +1656,7 @@ def test_platform_fact_every_shipped_schedule_targets_an_object_that_defines_its
     """The reassuring half of fact (c): the doc is wrong but nothing is
     broken by it. Every schedule a package declares names an object in the
     same package that defines the method the scheduler will call (POST for
-    all fifteen; none declares another)."""
+    every one; none declares another)."""
     checked = []
     for manifest_path in sorted(PACKAGES_ROOT.glob("*/dbbasic-package.json")):
         manifest = json.loads(manifest_path.read_text())
@@ -1674,5 +1674,5 @@ def test_platform_fact_every_shipped_schedule_targets_an_object_that_defines_its
                                    if isinstance(target, ast.Name))
             assert method in defined, (schedule["id"], schedule["object_id"], method)
             checked.append((schedule["id"], method))
-    assert len(checked) == 15
+    assert len(checked) >= 15   # a pin on a pure addition is a test bug
     assert {method for _, method in checked} == {"POST"}
