@@ -657,8 +657,8 @@ def _render(token, cart, products, notice, fresh, preview=None):
 <h2 style="font-size:1rem">Your basket</h2>
 {_cart_table(cart, token, preview)}
 {_checkout_form(token) if (cart.get('lines') or []) else ''}
-<p class="hint">Prices are confirmed when you order. Nothing is reserved until
-payment arrives.</p>"""
+<p class="hint">Prices are confirmed when you order. Your order holds its items
+for you from the moment you place it.</p>"""
     return _response("Shop", body, token, fresh)
 
 

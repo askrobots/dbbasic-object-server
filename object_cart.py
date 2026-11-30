@@ -556,8 +556,17 @@ def availability(items: list[dict], on_hand: dict[str, Any],
     digital download or a made-to-order item has no stock level, and
     treating "no level recorded" as "none available" would refuse to sell
     the very things that are always available.
+
+    `on_hand` is what may be PROMISED -- action_checkout passes the level
+    less what live online orders hold (object_reservations) -- and it is
+    spent line by line: two lines of one product (a burger with onions and
+    one without) share one shelf, and each used to be checked against all
+    of it. `short_by` is never more than the line asked for, however far
+    below zero the shelf already is: it is what the shop would owe on THIS
+    line, which is what a backorder records.
     """
     short = []
+    left: dict[str, Decimal] = {}
     for item in items:
         product_id = _text(item.get("product_id"))
         if tracked is not None and product_id not in tracked:
@@ -565,14 +574,16 @@ def availability(items: list[dict], on_hand: dict[str, Any],
         if product_id not in on_hand:
             continue
         wanted = _num(item.get("quantity"))
-        have = _num(on_hand.get(product_id))
+        have = left.get(product_id, _num(on_hand.get(product_id)))
+        left[product_id] = have - wanted
         if wanted > have:
+            have = have if have > 0 else Decimal(0)
             short.append({
                 "cart_item_id": _text(item.get("id")),
                 "product_id": product_id,
                 "description": _text(item.get("description")),
                 "wanted": str(wanted),
-                "available": str(have if have > 0 else 0),
+                "available": str(have),
                 "short_by": str(wanted - have),
             })
     return short

@@ -21,6 +21,18 @@ import python_object_runtime
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 
 
+@pytest.fixture(autouse=True)
+def _objects_dir_is_restored():
+    """_install points DBBASIC_OBJECTS_DIR at this test's object root; put
+    back whatever was there before, after the test."""
+    saved = os.environ.get("DBBASIC_OBJECTS_DIR")
+    yield
+    if saved is None:
+        os.environ.pop("DBBASIC_OBJECTS_DIR", None)
+    else:
+        os.environ["DBBASIC_OBJECTS_DIR"] = saved
+
+
 def _install(tmp_path):
     """Install app-orders into an isolated data dir/object root and return
     (data_dir, object_root, runtime).
@@ -33,6 +45,10 @@ def _install(tmp_path):
     # them in sync so order_totals.py's own env-based _data_dir()
     # resolves to the same directory this test writes into.
     os.environ["DBBASIC_DATA_DIR"] = str(data_dir)
+    # order_lines declares a locked check (stock_hold) whose object lives
+    # in this package: a write to a line must be able to find it, and a
+    # declared check that is not installed refuses the write (fails closed).
+    os.environ["DBBASIC_OBJECTS_DIR"] = str(object_root)
 
     object_packages.install_package(
         "app-orders", root=PACKAGES_ROOT, base_dir=data_dir, object_roots=[object_root]

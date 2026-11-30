@@ -1,7 +1,8 @@
 """action_checkout -- a basket becomes an order AND the bill for it.
 
 POST {session_token, customer_email, customer_name?, confirm_prices?,
-      preview?, customer_note?, gift_message?}
+      preview?, customer_note?, gift_message?, fulfillment_method?,
+      pickup_slot_id?, pay_at_pickup?, promo_code?, gift_card_code?}
 
 This is where browsing turns into a commitment, so it is where every
 check happens at once:
@@ -21,17 +22,29 @@ behalf is a bait-and-switch; honouring a three-week-old basket forever is
 an open-ended liability. `confirm_prices: true` is the shopper saying yes
 to the current prices, having seen them.
 
-**Stock is checked here and moved nowhere.** The order is created as a
+**Stock is HELD here and moved nowhere.** The order is created as a
 draft; stock moves and the order confirms when money actually arrives
 (system_shop_fulfillment). Decrementing on checkout would make every
-abandoned payment a phantom sale.
+abandoned payment a phantom sale -- but checking against on hand alone,
+which is what this did until 2026-11-30, made every unpaid order
+invisible to the next one: a simulated race sold one unit to two orders
+and three to ten, and sequential checkouts did the same. The owner's
+decision: "if i order online and drive to the damn store i expect it to
+still be there when i arrive". So the order RESERVES (orders.reserves_stock):
+the gate judges a basket by what is AVAILABLE -- on hand less what live
+online orders hold (object_reservations) -- and the order's lines are the
+hold. A hold becomes the stock move when the goods leave, ends when the
+order is cancelled, and an unpaid one lapses (object_pickup.hold_lapsed):
+after pickup.hold_minutes for a shopper paying online, at the end of the
+window plus pickup.grace_minutes for one paying at pickup.
 
-The oversell race is real and is not pretended away: two shoppers can
-both pass this gate for the last unit. That is accepted deliberately at
-this scale -- it surfaces at the stock move, which is visible and
-refundable -- rather than paid for with a reservation ledger nobody has
-needed yet. The same honest posture as hook_wallet_entries' documented
-check-then-append race.
+The race is CLOSED for stock, not pretended away. The gate is a read and
+two shoppers can both pass it for the last unit; what stops the second is
+the locked check on order_lines (app-orders system_stock_hold), which
+object_records runs under the "stock" lock for every writer, so the
+second line sees the first. When it refuses, this object deletes the
+half-written order, releases the cart and answers 409 with what is left
+-- before any invoice, redemption, card debit or slot count exists.
 
 **The invoice is raised here too, already issued.** An order with no
 invoice gives the buyer nothing to pay: the money is owed and there is no
@@ -179,12 +192,15 @@ window by object_pickup's live count: the counter less the bookings whose
 order is cancelled, or is still an unpaid draft raised more than
 `pickup.hold_minutes` ago (default 30; 0 = holds never lapse). The counter
 itself is not written; see object_pickup for why this is a derived count
-and not a daemon sweeper, and what it costs.
+and not a daemon sweeper, and what it costs. `pay_at_pickup: true` (a
+pickup order, in a shop that sets pickup.pay_at_pickup) is the exception:
+that shopper is not meant to have paid, so their place and their goods
+are held until the window ends plus pickup.grace_minutes.
 
 **The race is real and is not pretended away.** Two shoppers can both
-pass this gate for the last place in a 6pm window, exactly as two can
-both pass the stock gate for the last unit, and for the same reason: the
-check is a read, nothing is reserved, and there is no lock. It is
+pass this gate for the last place in a 6pm window (the stock gate used
+to share this race; the locked check above closed it for goods, not for
+places): the check is a read and there is no lock. It is
 accepted deliberately at this scale rather than paid for with a
 reservation ledger nobody has needed yet -- the same honest posture
 hook_wallet_entries documents for its own check-then-append. Two things
@@ -276,6 +292,7 @@ import object_ids
 import object_pickup
 import object_promotions
 import object_records
+import object_reservations
 import object_schemas
 import object_stock
 import object_wallet
@@ -442,8 +459,13 @@ def _products(base, product_ids):
 
 
 def _on_hand(base, products):
-    """Levels for the products this basket touches, and which of them the
-    shop actually tracks.
+    """What this basket may be PROMISED, for the products it touches, and
+    which of them the shop actually tracks.
+
+    Available, not on hand: the level less what live online orders are
+    holding (object_reservations). On hand alone is how one unit was sold
+    to two orders and three to ten -- stock moves only when money arrives,
+    so every unpaid order was invisible to the next one.
 
     A service or a digital download has no stock level, and treating "no
     level recorded" as "none available" would refuse to sell the things
@@ -453,7 +475,7 @@ def _on_hand(base, products):
     # asset. Only the first and last are things that sit on a shelf and
     # can run out; a download or an hour of work never does.
     tracked = {pid for pid, row in products.items()
-               if _text(row.get("product_type")) in ("physical", "asset", "")}
+               if object_reservations.tracked(row)}
     levels = {}
     for product_id in tracked:
         try:
@@ -465,6 +487,12 @@ def _on_hand(base, products):
             # Skipping it here is what availability() reads as "not
             # tracked", so a basket of five sold against two on the shelf.
             raise StockUnreadable(str(exc)[:160]) from exc
+    if levels:
+        try:
+            held = object_reservations.read_holds(base)
+        except object_reservations.HoldsUnreadable as exc:
+            raise StockUnreadable(str(exc)[:160]) from exc
+        levels = {pid: level - held.get(pid, 0) for pid, level in levels.items()}
     return levels, tracked
 
 
@@ -504,7 +532,7 @@ def _moment(value):
     return moment
 
 
-def _lapsed_holds(base, now):
+def _lapsed_holds(base, now, slots=()):
     """{slot_id: bookings whose hold has lapsed} -- object_pickup decides;
     this only reads. Fails closed: orders, invoices or payments that cannot
     be read lapse nothing, so the window looks as full as its counter says.
@@ -525,8 +553,10 @@ def _lapsed_holds(base, now):
     if orders is None or invoices is None:
         return {}
     minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
+    grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
     return object_pickup.lapsed_holds(
-        orders, now=now, minutes=minutes,
+        orders, now=now, minutes=minutes, grace=grace,
+        slot_ends=object_pickup.ends_by_slot(slots),
         paid_invoice_ids=object_pickup.paid_invoice_ids(invoices, payments))
 
 
@@ -583,7 +613,23 @@ def _pickup_gate(base, request):
     refusal by accident.
     """
     method = _text(request.get("fulfillment_method")).lower()
-    empty = {"method": "", "slot": None, "problems": [], "next_free": None}
+    empty = {"method": "", "slot": None, "problems": [], "next_free": None,
+             "pay_at_pickup": False}
+    if _truthy(request.get("pay_at_pickup")):
+        # Paying at the counter is a promise to turn up at a time, so it
+        # only exists for an order that has one -- and only in a shop that
+        # offers it, because such an order holds its goods until its
+        # window closes (object_pickup.hold_lapsed) rather than for the
+        # half hour an unpaid online order gets.
+        if method != "pickup":
+            return {**empty, "method": method,
+                    "problems": ["Paying at collection is only for collection "
+                                 "orders (fulfillment_method pickup)."]}
+        if not _truthy(_setting(base, "pickup.pay_at_pickup", "")):
+            return {**empty, "method": method,
+                    "problems": ["This shop takes payment online for collection "
+                                 "orders (pickup.pay_at_pickup is off)."]}
+        empty = {**empty, "pay_at_pickup": True}
     if not method or method == "shipping":
         return empty
 
@@ -620,7 +666,7 @@ def _pickup_gate(base, request):
                 "problems": ["This shop is not taking collection orders "
                              "(no pickup slots are configured)."]}
     # Judged by the live count: a booking whose hold lapsed holds no place.
-    slots = object_pickup.with_live_count(slots, _lapsed_holds(base, now))
+    slots = object_pickup.with_live_count(slots, _lapsed_holds(base, now, slots))
 
     if not slot_id:
         free = _next_free_slot(slots, earliest=earliest, location="")
@@ -664,7 +710,7 @@ def _pickup_gate(base, request):
                                exclude_id=slot_id)
         problems[-1] += _and_the_next_one(free)
     return {"method": method, "slot": slot, "problems": problems,
-            "next_free": free}
+            "next_free": free, "pay_at_pickup": empty["pay_at_pickup"]}
 
 
 # --- the money gates ---------------------------------------------------------
@@ -1186,6 +1232,70 @@ def _release_the_cart(base, claimed, order_id):
         pass
 
 
+def _undo_the_order(base, claimed, order_id, line_ids):
+    """Take back an order whose hold was refused, before anything else was
+    written for it.
+
+    Deleted rather than cancelled: nobody was told it exists, it has no
+    invoice and no pay link, and a cancelled order would sit in the back
+    office as a sale that never happened. The cart's claim is released so
+    the shopper can change the basket and submit again. Best-effort, and
+    each step on its own: a line that will not delete must not keep the
+    cart claimed for good.
+    """
+    for line_id in line_ids:
+        try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+            object_records.delete_collection_record(
+                "order_lines", line_id, base_dir=base, actor=ACTOR)
+        except Exception:
+            pass
+    try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+        object_records.delete_collection_record("orders", order_id,
+                                                base_dir=base, actor=ACTOR)
+    except Exception:
+        pass
+    _release_the_cart(base, claimed, order_id)
+
+
+def _lost_the_race(base, items, products, exc):
+    """The answer when the locked check refused a line: the same 409 the
+    gate gives, read again now that the other order's lines are on file,
+    so the shopper is told what is left rather than that something went
+    wrong."""
+    status = getattr(exc, "status", 409)
+    if status == 503 or not isinstance(exc, object_records.CheckRefusedError):
+        return {"status": 503,
+                "error": (f"This order could not be placed right now ({str(exc)[:160]}). "
+                          f"Nothing was ordered; try again in a moment.")}
+    try:
+        levels, tracked = _on_hand(base, products)
+        unavailable = object_cart.checkout_blockers(
+            items, products, levels, tracked=tracked)["unavailable"]
+    except Exception:
+        unavailable = []
+    return {"status": 409,
+            "error": "Some items cannot be ordered right now.",
+            "unavailable": unavailable, "inactive": [],
+            "reserve_error": str(exc)[:300]}
+
+
+def _held_until(base, pickup, slot):
+    """When an unpaid hold on this order lapses (object_pickup.hold_lapsed),
+    as the shop's wall clock, or "" when it does not."""
+    if pickup.get("pay_at_pickup") and slot is not None:
+        ends = _moment(slot.get("ends_at")) or _moment(slot.get("starts_at"))
+        if ends is None:
+            return ""
+        grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
+        return (ends + timedelta(minutes=grace)).isoformat(timespec="minutes")
+    minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
+    if minutes <= 0:
+        return ""
+    return (datetime.now() + timedelta(minutes=minutes)).isoformat(timespec="minutes")
+
+
 def _count_the_slot(base, slot_id):
     """orders_taken + 1, as a compare-and-set. Returns "" or an error.
 
@@ -1516,6 +1626,16 @@ def POST(request):
         order_row["notes"] = (f"{order_row['notes']} "
                               f"[pickup_slots/{slot['id']}]")
 
+    # THE ORDER RESERVES. Every online order holds what it ordered from
+    # this moment (object_reservations): its lines are the hold, and the
+    # locked check on order_lines refuses a line the shelf cannot cover.
+    # Same schema-aware posture as above -- an app-orders without the
+    # column reserves nothing, exactly as before.
+    if _has_field(base, "orders", "reserves_stock"):
+        order_row["reserves_stock"] = "true"
+    if pickup["pay_at_pickup"] and _has_field(base, "orders", "pay_at_pickup"):
+        order_row["pay_at_pickup"] = "true"
+
     # portal_token is schema read_only so no client can choose its own; a
     # server-side writer passes preserve_read_only, which is exactly the
     # narrow escape hatch that flag exists for -- the same call the
@@ -1624,9 +1744,19 @@ def POST(request):
             order_line["modifier_cents"] = str(line.get("modifier_cents") or 0)
         if marks_backorders and line["cart_item_id"] in backordered_items:
             order_line["backordered"] = "true"
-        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-        object_records.create_collection_record(
-            "order_lines", order_line, base_dir=base, actor=ACTOR)
+        try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+            object_records.create_collection_record(
+                "order_lines", order_line, base_dir=base, actor=ACTOR)
+        except Exception as exc:
+            # The hold was refused inside the lock (or the line could not
+            # be written at all): another checkout took the goods between
+            # the gate's read and this write. Nothing below has happened
+            # yet -- no invoice, no redemption, no card, no slot -- so the
+            # order is taken back whole and the shopper is told, exactly
+            # as if the gate had seen it.
+            _undo_the_order(base, claimed, order_id, list(line_ids.values()))
+            return _lost_the_race(base, items, products, exc)
         line_ids[line["cart_item_id"]] = order_line["id"]
 
     # The backorders themselves, once the order exists to point at. Written
@@ -1887,6 +2017,14 @@ def POST(request):
             result["promised_at"] = _text(slot.get("starts_at"))
             if slot_error:
                 result["pickup_slot_error"] = slot_error
+        if order_row.get("reserves_stock"):
+            held_until = _held_until(base, pickup, slot)
+            if held_until:
+                # Until when the goods are kept for this shopper if nothing
+                # is paid -- what somebody about to drive to the shop needs
+                # to know. Absent when the hold does not lapse, and on a
+                # shipping order, whose response is exactly what it was.
+                result["held_until"] = held_until
     if tracks:
         # The customer's own door, alongside the pay link and for the same
         # reason: this shop sells to guests, so the response and the

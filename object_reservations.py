@@ -1,0 +1,232 @@
+"""Available to promise: on hand less what live online orders are holding.
+
+**The owner's decision (2026-11-30).** "If I order online and drive to the
+damn store I expect it to still be there when I arrive, otherwise the
+inventory should have a flag to not allow pick reservations, because
+sometimes you'd have a special only upon entry and they have a line inside
+the store or outside, or even had people a number ticket so they don't have
+line jumpers." So an online order RESERVES: from checkout, what it ordered
+is held against the shelf, and the next shopper is promised only what is
+left. The flag half -- goods that are never held for anybody online -- is
+a separate change.
+
+**What was wrong.** action_checkout's stock gate summed stock_moves and
+subtracted nothing, and stock moves only when money arrives
+(system_shop_fulfillment -> a shipment -> system_order_fulfillment). So
+every unpaid order was invisible to the next one: a simulated race sold one
+unit to two orders and three units to ten -- and not only under a race;
+sequential checkouts did it too, since none of them moved anything.
+
+**There is no reservation ledger, and there must not be one.** The holds
+ARE the order lines. An order that reserves (orders.reserves_stock, stamped
+by checkout) holds each line's quantity less what has already moved for it:
+
+    held(line) = quantity - moved(line)            while the order is live
+
+`moved(line)` is read off the sale moves themselves --
+system_order_fulfillment stamps each one `shipments/{id}:line/{shipment
+line id}`, and the shipment line names its order line -- so the instant
+the goods leave the shelf the hold becomes the move, and nothing is counted
+twice or not at all. Not "the order says shipped": the status is derived
+AFTER the move is written, and a hold released on the status would spend
+the gap between the two double-counted, or a move that failed to write
+would release a hold the shelf never paid.
+
+A live order is a sale (not dropship: those goods never touch our shelf)
+whose status is one of RESERVING_STATUSES and whose hold has not lapsed.
+Lapse is object_pickup.hold_lapsed, the same function that decides whether
+the order still holds a pickup place, so a window and a shelf cannot
+disagree about whether somebody is coming:
+
+- cancelled releases at once;
+- an unpaid draft paying online lapses after pickup.hold_minutes (default
+  30; 0 = never) -- the shopper abandoned the pay link;
+- an unpaid draft paying AT PICKUP holds until its window ends plus
+  pickup.grace_minutes (default 30) -- it is not supposed to have paid yet;
+- a paid or confirmed order holds until its goods move;
+- shipped, delivered, collected and the rest hold nothing.
+
+**Derived, not swept**, for object_pickup's reasons (docs/logic-decisions.md
+#2 vs #1): a lapsed hold changes no record's meaning -- the order is still a
+draft with a live pay link -- so there is no transition to store, only a
+count; and a sweeper would make releasing stock depend on a daemon with
+croniter installed, which a stock install does not have. The cost, stated:
+a shopper who pays after their hold lapsed and after somebody else took the
+goods drives the level one under. That is a visible, refundable oversell on
+one row, where before it was every order.
+
+**Back-office orders do not reserve.** Only orders checkout stamps with
+reserves_stock count and are gated. An order an operator types is the
+operator's own judgement about their own shelf, it was never gated, and
+counting every confirmed back-office order (some shops never ship them
+through this box) would show "sold out" online for goods on the shelf.
+
+The atomic half -- check-and-hold under concurrency -- is the locked check
+on order_lines (app-orders system_stock_hold.LOCKED_CHECK, lock "stock"):
+every write to any collection this fold reads takes that lock, so the
+check's read and the line's write are one step for every writer.
+
+Pure functions first (no I/O, no clock); `read_holds` at the bottom is the
+one fold over stored rows that the checkout gate, the locked check and the
+storefront all call, so they cannot disagree about what is available -- the
+same placement object_stock makes for the level itself.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Iterable
+
+import object_pickup
+
+# An order in one of these, unless its hold lapsed, still owes the shelf
+# whatever has not moved for it yet. The rest (shipped, delivered,
+# collected, received, cancelled) hold nothing: their goods have left, or
+# never will.
+RESERVING_STATUSES = frozenset({"draft", "confirmed", "processing", "partial",
+                                "preparing", "ready"})
+
+# The product types that sit on a shelf and can run out -- the rule
+# action_checkout, site_shop and object_stock's callers already share.
+STOCKED_TYPES = ("physical", "asset", "")
+
+# system_order_fulfillment's per-line provenance marker on a sale move.
+_MOVE_MARKER = re.compile(r"shipments/[^:\s]+:line/([^\s\]]+)")
+
+_TRUE = ("true", "1", "yes", "on")
+
+
+def _text(value: Any) -> str:
+    return str(value if value is not None else "").strip()
+
+
+def _qty(value: Any) -> Decimal:
+    try:
+        return Decimal(_text(value) or "0")
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+
+
+def reserves(order: dict) -> bool:
+    """Does this order hold stock at all (whatever its status)?"""
+    return (_text(order.get("reserves_stock")).lower() in _TRUE
+            and _text(order.get("doc_type") or "sale") == "sale"
+            and _text(order.get("fulfillment_source")) != "dropship")
+
+
+def tracked(product: dict | None) -> bool:
+    """Is this a thing on a shelf that can run out?"""
+    return product is not None and _text(product.get("product_type")) in STOCKED_TYPES
+
+
+def moved_by_line(moves: Iterable[dict], shipment_lines: Iterable[dict]) -> dict[str, Decimal]:
+    """{order_line_id: quantity whose sale move has been written}."""
+    moved_lines = set()
+    for move in moves:
+        for match in _MOVE_MARKER.finditer(_text(move.get("reference"))):
+            moved_lines.add(match.group(1))
+    out: dict[str, Decimal] = {}
+    for line in shipment_lines:
+        if _text(line.get("id")) in moved_lines and _text(line.get("order_line_id")):
+            key = _text(line.get("order_line_id"))
+            out[key] = out.get(key, Decimal("0")) + _qty(line.get("quantity"))
+    return out
+
+
+def live(order: dict, *, paid_invoice_ids: set[str] | None, now: datetime,
+         minutes: int, grace: int, slot_ends: dict[str, Any] | None) -> bool:
+    """Does this order hold its goods right now?"""
+    if not reserves(order):
+        return False
+    if _text(order.get("status") or "draft").lower() not in RESERVING_STATUSES:
+        return False
+    return not object_pickup.hold_lapsed(
+        order, paid_invoice_ids=paid_invoice_ids, now=now, minutes=minutes,
+        grace=grace, slot_ends=slot_ends)
+
+
+def held_by_product(orders: Iterable[dict], order_lines: Iterable[dict], *,
+                    moved: dict[str, Decimal], paid_invoice_ids: set[str] | None,
+                    now: datetime, minutes: int, grace: int,
+                    slot_ends: dict[str, Any] | None = None,
+                    exclude_line_ids: Iterable[str] = ()) -> dict[str, Decimal]:
+    """{product_id: quantity live orders are holding}. Never negative per
+    line: a line that moved more than it ordered holds nothing, it does not
+    give stock back."""
+    holding = {_text(order.get("id")) for order in orders
+               if live(order, paid_invoice_ids=paid_invoice_ids, now=now,
+                       minutes=minutes, grace=grace, slot_ends=slot_ends)}
+    skip = {_text(line_id) for line_id in exclude_line_ids}
+    held: dict[str, Decimal] = {}
+    for line in order_lines:
+        line_id = _text(line.get("id"))
+        product_id = _text(line.get("product_id"))
+        if (not product_id or line_id in skip
+                or _text(line.get("order_id")) not in holding):
+            continue
+        rest = _qty(line.get("quantity")) - moved.get(line_id, Decimal("0"))
+        if rest > 0:
+            held[product_id] = held.get(product_id, Decimal("0")) + rest
+    return held
+
+
+# --- the one fold over stored rows ---------------------------------------------
+
+
+class HoldsUnreadable(Exception):
+    """Orders or their lines could not be read: what is held is unknown,
+    which is not "nothing is held"."""
+
+
+def _rows(collection: str, base_dir: Path | str, *, required: bool):
+    import object_collections
+    import object_records
+    try:
+        return object_records.read_collection_records(collection, base_dir=base_dir)
+    except (object_collections.CollectionNotFoundError, LookupError):
+        return []                      # not installed: a fact, not a failure
+    except Exception as exc:
+        if required:
+            raise HoldsUnreadable(f"{collection}: {str(exc)[:120]}") from exc
+        return None
+
+
+def settings(base_dir: Path | str) -> tuple[int, int]:
+    """(pickup.hold_minutes, pickup.grace_minutes) as minutes."""
+    rows = _rows("app_settings", base_dir, required=False) or []
+    values = {_text(row.get("key")): _text(row.get("value")) for row in rows}
+    return (object_pickup.hold_minutes(values.get("pickup.hold_minutes", "")),
+            object_pickup.grace_minutes(values.get("pickup.grace_minutes", "")))
+
+
+def read_holds(base_dir: Path | str, *, now: datetime | None = None,
+               exclude_line_ids: Iterable[str] = ()) -> dict[str, Decimal]:
+    """{product_id: held} from the stored rows.
+
+    Raises HoldsUnreadable when orders, lines or the stock log cannot be
+    read (a gate must refuse, a page must say nothing). Payments or
+    invoices that cannot be read lapse nothing (object_pickup's fail-closed
+    rule: a shelf that looks emptier than it is costs a sale, one that
+    looks fuller costs the customer who drove there).
+    """
+    now = now or datetime.now().astimezone()
+    orders = _rows("orders", base_dir, required=True)
+    lines = _rows("order_lines", base_dir, required=True)
+    if not orders or not lines:
+        return {}
+    moves = _rows("stock_moves", base_dir, required=True)
+    shipment_lines = _rows("shipment_lines", base_dir, required=True)
+    invoices = _rows("invoices", base_dir, required=False)
+    payments = _rows("payments", base_dir, required=False)
+    paid = (None if invoices is None or payments is None
+            else object_pickup.paid_invoice_ids(invoices, payments))
+    slots = _rows("pickup_slots", base_dir, required=False) or []
+    minutes, grace = settings(base_dir)
+    return held_by_product(
+        orders, lines, moved=moved_by_line(moves, shipment_lines),
+        paid_invoice_ids=paid, now=now, minutes=minutes, grace=grace,
+        slot_ends=object_pickup.ends_by_slot(slots),
+        exclude_line_ids=exclude_line_ids)

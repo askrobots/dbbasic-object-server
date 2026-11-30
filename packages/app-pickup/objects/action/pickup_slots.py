@@ -151,7 +151,7 @@ def is_bookable(slot, *, now, earliest):
     return _int(slot.get("orders_taken"), 0) < _int(slot.get("capacity"), 0)
 
 
-def _lapsed_holds(base, now):
+def _lapsed_holds(base, now, slots=()):
     """{slot_id: bookings whose hold has lapsed} -- object_pickup decides;
     this only reads. Fails closed: orders, invoices or payments that cannot
     be read lapse nothing, so the window looks as full as its counter says.
@@ -172,8 +172,10 @@ def _lapsed_holds(base, now):
     if orders is None or invoices is None:
         return {}
     minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
+    grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
     return object_pickup.lapsed_holds(
-        orders, now=now, minutes=minutes,
+        orders, now=now, minutes=minutes, grace=grace,
+        slot_ends=object_pickup.ends_by_slot(slots),
         paid_invoice_ids=object_pickup.paid_invoice_ids(invoices, payments))
 
 
@@ -215,7 +217,7 @@ def _bookable(request):
 
     # The live count, the same one action_checkout's gate judges by:
     # a booking whose hold has lapsed (object_pickup) holds no place.
-    rows = object_pickup.with_live_count(rows, _lapsed_holds(base, now))
+    rows = object_pickup.with_live_count(rows, _lapsed_holds(base, now, rows))
     slots = [row for row in rows
              if is_bookable(row, now=now, earliest=earliest)
              and (not location or _text(row.get("location_id")) == location)]

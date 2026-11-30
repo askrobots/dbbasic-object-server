@@ -46,7 +46,14 @@ Format per decision: **Decision · Rationale · Applies to · Status.**
 - **Applies to:** aging/overdue states, expiries, escalation steps, SLA
   timers.
 - **Status:** doctrine; aging/dunning are the next adopters (need the
-  payments collection first).
+  payments collection first). **Not an expiry: a lapsed hold.** An unpaid
+  checkout's claim on a pickup place (object_pickup) and on stock
+  (object_reservations, 2026-11-30) lapses by time and is DERIVED, not
+  swept: nothing about the order changes meaning when its hold lapses (it
+  is still a draft with a live pay link), so there is no state to store,
+  only a count (#1); and a release that depended on the scheduler would
+  never happen on a stock install. Both ask one function,
+  `object_pickup.hold_lapsed`, so a window and a shelf cannot disagree.
 
 ### 3. Money never mutates; it moves.
 - **Decision:** Corrections to money (and inventory) are **new, append-only
