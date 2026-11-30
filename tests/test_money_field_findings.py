@@ -168,3 +168,65 @@ def test_the_withdrawn_refund_grant_is_retracted():
     assert {"effect": "allow", "principal": "registered",
             "actions": ["create", "read", "update"], "collection": "refunds",
             "row_filter": {"owner_id": "$user_id"}} in retracted
+
+
+# -- 3. app-billing: the subscriber may cancel, not reprice -------------------
+
+@pytest.fixture()
+def subscriber():
+    with Sandbox(["app-billing"]) as box:
+        box.add_user("sub")
+        box.add_user("maria", roles=["manager"])
+        plans = {}
+        for code, base in (("pro", "5000"), ("free", "0")):
+            status, body = box.call("admin", "POST", "/collections/billing_plans/records",
+                                    {"name": code, "code": code, "period": "month",
+                                     "base_minor": base})
+            assert status == 201, body
+            plans[code] = body["record"]["id"]
+        status, body = box.call("admin", "POST", "/collections/subscriptions/records",
+                                {"plan_id": plans["pro"], "status": "past_due",
+                                 "customer_name": "Sub", "current_period_start": "2026-11-01",
+                                 "current_period_end": "2026-12-01", "owner_id": "sub"})
+        assert status == 201, body
+        box.plans, box.subscription = plans, body["record"]["id"]
+        yield box
+
+
+def test_a_subscriber_cannot_restore_service_reprice_or_extend_their_own_subscription(subscriber):
+    """Every one of these answered 200: past_due -> active without paying, a
+    price cut to the free plan, and years of service before the biller next
+    closes a period."""
+    box = subscriber
+    path = f"/collections/subscriptions/records/{box.subscription}"
+    for change in ({"status": "active"}, {"plan_id": box.plans["free"]},
+                   {"current_period_end": "2036-01-01"}, {"trial_ends_on": "2036-01-01"},
+                   {"billing_mode": "wallet"}, {"current_period_start": "2030-01-01"}):
+        status, body = box.call("sub", "PUT", path, change)
+        assert status == 403, (change, body)
+    status, _ = box.call("sub", "DELETE", path)
+    assert status == 403
+    status, body = box.call("sub", "POST", "/collections/subscriptions/records",
+                            {"plan_id": box.plans["pro"], "customer_name": "Sub"})
+    assert status == 403, body
+    record = box.call("admin", "GET", path)[1]["record"]
+    assert (record["status"], record["plan_id"], record["current_period_end"]) == (
+        "past_due", box.plans["pro"], "2026-12-01")
+
+
+def test_a_subscriber_may_still_cancel_and_staff_restore_service(subscriber):
+    box = subscriber
+    path = f"/collections/subscriptions/records/{box.subscription}"
+    status, body = box.call("sub", "PUT", path, {"cancel_at_period_end": "true",
+                                                 "notes": "moving abroad"})
+    assert status == 200 and body["record"]["cancel_at_period_end"] == "true", body
+    status, body = box.call("sub", "GET", path)
+    assert status == 200
+    status, body = box.call("maria", "PUT", path, {"status": "active"})
+    assert status == 200 and body["record"]["status"] == "active", body
+
+
+def test_the_withdrawn_subscription_grant_is_retracted():
+    assert {"effect": "allow", "principal": "registered",
+            "actions": ["create", "read", "update", "delete"], "collection": "subscriptions",
+            "row_filter": {"owner_id": "$user_id"}} in _retracted("app-billing")

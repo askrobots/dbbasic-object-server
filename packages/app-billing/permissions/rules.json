@@ -1,9 +1,53 @@
 {
   "rules": [
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "wallet_entries", "reason": "the ledger is the balance: an entry is never edited or deleted, a mistake is a compensating entry. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "wallets", "reason": "a wallet is not its owner's to delete: its entries are the balance, and the update grant below is the whole of what an owner may write. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "usage_events", "reason": "a measurement of something that happened is never updated or deleted; a correction is a credit. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "usage_summaries", "reason": "the buckets a bill is computed from are written by the rollup pass alone. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "subscriptions",
+      "reason": "an agreement the biller has walked is canceled (cancel_at_period_end, or staff moving it to canceled), never deleted, and the person the row names as owner is the subscriber. No rule grants delete; this switches the engine's owner fallback off for it. Admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "update",
+        "delete"
+      ],
+      "collection": "wallet_entries",
+      "reason": "the ledger is the balance: an entry is never edited or deleted, a mistake is a compensating entry. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "wallets",
+      "reason": "a wallet is not its owner's to delete: its entries are the balance, and the update grant below is the whole of what an owner may write. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "update",
+        "delete"
+      ],
+      "collection": "usage_events",
+      "reason": "a measurement of something that happened is never updated or deleted; a correction is a credit. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "update",
+        "delete"
+      ],
+      "collection": "usage_summaries",
+      "reason": "the buckets a bill is computed from are written by the rollup pass alone. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"
+    },
     {
       "effect": "allow",
       "principal": "registered",
@@ -64,16 +108,25 @@
       "effect": "allow",
       "principal": "registered",
       "actions": [
-        "create",
         "read",
-        "update",
-        "delete"
+        "update"
       ],
       "collection": "subscriptions",
       "row_filter": {
         "owner_id": "$user_id"
       },
-      "reason": "a subscription is owned by the account that sells it; the status ladder is additionally constrained by declared transitions, so even its owner cannot skip from active straight to suspended without the daemon's reasons"
+      "reason": "a subscriber reads their agreement and may ask to end it (cancel_at_period_end) or correct their billing name, email and notes -- the schema's field permissions make everything else (plan, mode, status, the period and trial dates, wallet, entity) staff's and the biller's. No create (a subscription a customer writes for themselves is service nobody sold them; signing up is staff's or a checkout's) and no delete (cancel_at_period_end is how an agreement ends)"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "subscriptions",
+      "reason": "staff sign customers up, move them between plans and restore service once an invoice is paid; the same role that issues and corrects invoices (app-invoices) and refunds (app-payments). No delete: an agreement is canceled, never erased"
     },
     {
       "effect": "allow",
@@ -99,6 +152,23 @@
         "owner_id": "$user_id"
       },
       "reason": "the buckets a bill is computed from are readable by the person being billed; they are written by the rollup pass alone"
+    }
+  ],
+  "retracted": [
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "create",
+        "read",
+        "update",
+        "delete"
+      ],
+      "collection": "subscriptions",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "withdrawn in app-billing 0.10.0: the subscriber owns the row, and full update plus delete let them climb past_due/suspended -> active, swap to a cheaper plan, push the period end years out, or delete the agreement the biller walks. Replaced by read and a field-limited update; staff (role:manager) create and manage subscriptions"
     }
   ]
 }

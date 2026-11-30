@@ -263,6 +263,7 @@ OPTED_OUT = {
     "sent_documents": ("app-documents", {"delete"}),
     "shipment_lines": ("app-shipping", {"delete"}),
     "shipments": ("app-shipping", {"delete"}),
+    "subscriptions": ("app-billing", {"delete"}),
     "template_runs": ("app-runner", {"update", "delete"}),
     "usage_events": ("app-billing", {"update", "delete"}),
     "usage_summaries": ("app-billing", {"update", "delete"}),
