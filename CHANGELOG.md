@@ -134,6 +134,42 @@ Everything after the `2026.11v3` tag.
   fact is booked on the first open day, keeps its real date, and raises an
   attention count for review; hand reversals still refuse a closed date. `71626fc`
 
+### Expenses, mileage and benefits
+
+- **An expense could be approved without what an audit asks for.** Expense
+  categories now say whether a purpose, the attendees and a receipt are needed
+  and how much is deductible; they are stamped onto the expense and enforced
+  for every writer, and a report folds deductible and non-deductible totals.
+  `1db3971` What an audit asks of an expense, and a year of it worked by hand.
+  `db566af`
+- **Mileage was claimed as a typed amount.** A mileage log with vehicles and a
+  rate per year: readings that go backwards or overlap are refused, and
+  approving a trip in a personal vehicle creates the expense at the year's
+  rate. `77f1d8a`
+- **Fringe benefits lived in a spreadsheet.** A register finance keeps and
+  exports to the payroll provider; nothing computes withholding. `ee99b84`
+
+### Assets and losses
+
+- **Equipment and losses had no register.** app-assets keeps fixed assets,
+  improvements and repairs, monthly depreciation, disposals with the gain or
+  loss, and one record for any loss, approved by somebody other than its
+  reporter; every journal it books is replay-safe. `dab9e65` Documented with
+  recipes and what is left to the accountant. `8e7d9a1`
+- **Evaporation and shrinkage had no reason to be recorded under.** Stock
+  moves gain both, and a count says when a shortage is above what is normal
+  for the product. `e850291`
+
+### Exchanging documents with other companies
+
+- **Signing a business document needed a library the server does not ship.**
+  Box-to-box exchange signs with Ed25519 through the optional `exchange` extra
+  (`pip install 'dbbasic-object-server[exchange]'`); the base install still
+  has no dependencies, and without the extra the exchange refuses and says
+  what to install. The canonical bytes a signature covers are fixed and
+  written down, the private key file is readable by the server alone, and no
+  backup contains it. `a8667f5`
+
 ### Getting your data out
 
 - **A subject access export left out a package's own personal data.** A
