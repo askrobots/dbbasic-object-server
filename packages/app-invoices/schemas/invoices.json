@@ -1,8 +1,8 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 12,
-  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice. v10: credit notes net. credits_invoice_id says which invoice a credit note credits; an applied credit is a row in invoice_credits, and two rollups read those rows: credited_cents (credits applied TO this invoice) and credit_applied_cents (how much of THIS credit note has been applied, to an invoice or on account). balance_due_cents is total less paid less both, so an invoice owes less once credited and an applied credit note owes nothing -- it used to read its own total as a balance due. amount_paid_cents and the status rules that follow it are untouched: a credit is not a payment. v11: exchange_status, stamped by app-exchange when the customer's box refuses the invoice or credit note (\"Refused by <partner>: <reason>\"); the invoice is otherwise unchanged -- whether a refused invoice is void is a person's decision. v12: a credit note also says why and who agreed -- reason_code (a correction_reasons code, app-counter) and approved_by -- and its lines cite what they correct (invoice_lines.order_line_id, and credits_line_id for the credited invoice's line), so a correction after payment is a new document pointing at the old one instead of an edit to it. One credit-note model, however it is issued: it is applied by an invoice_credits row, so the credited invoice's balance_due_cents falls by the credit and the credit note's own balance is 0. app-counter's action_counter_correct applies it in the act that issues it (source counter); one a person makes is applied when it is sent through the exchange (source exchange), or by hand; sending a counter credit note does not apply it twice.",
+  "version": 13,
+  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice. v10: credit notes net. credits_invoice_id says which invoice a credit note credits; an applied credit is a row in invoice_credits, and two rollups read those rows: credited_cents (credits applied TO this invoice) and credit_applied_cents (how much of THIS credit note has been applied, to an invoice or on account). balance_due_cents is total less paid less both, so an invoice owes less once credited and an applied credit note owes nothing -- it used to read its own total as a balance due. amount_paid_cents and the status rules that follow it are untouched: a credit is not a payment. v11: exchange_status, stamped by app-exchange when the customer's box refuses the invoice or credit note (\"Refused by <partner>: <reason>\"); the invoice is otherwise unchanged -- whether a refused invoice is void is a person's decision. v12: a credit note also says why and who agreed -- reason_code (a correction_reasons code, app-counter) and approved_by -- and its lines cite what they correct (invoice_lines.order_line_id, and credits_line_id for the credited invoice's line), so a correction after payment is a new document pointing at the old one instead of an edit to it. One credit-note model, however it is issued: it is applied by an invoice_credits row, so the credited invoice's balance_due_cents falls by the credit and the credit note's own balance is 0. app-counter's action_counter_correct applies it in the act that issues it (source counter); one a person makes is applied when it is sent through the exchange (source exchange), or by hand; sending a counter credit note does not apply it twice. v13: status follows the money. An issued invoice's total never changes; a debt is cancelled only by a credit note, and the status is read off received, refunded and credited every time one moves (object_corrections.money_status): three new states, credit_owed (balance below zero, the shop owes the customer), refunded (credited away and the money given back: refunding a sale is a credit note plus a refund) and credited (credited away, nothing paid), and paid is no longer terminal -- a bounced or deleted payment, or a refund with no credit note, reopens the invoice and the aging pass duns it again.",
   "fields": [
     {
       "name": "id"
@@ -112,6 +112,9 @@
         "paid",
         "partial",
         "overdue",
+        "credit_owed",
+        "refunded",
+        "credited",
         "void"
       ],
       "transitions": {
@@ -120,26 +123,66 @@
           "void"
         ],
         "sent": [
-          "paid",
           "partial",
           "overdue",
+          "paid",
+          "credit_owed",
+          "refunded",
+          "credited",
           "void"
         ],
         "partial": [
+          "sent",
+          "overdue",
           "paid",
-          "void",
-          "overdue"
+          "credit_owed",
+          "refunded",
+          "credited",
+          "void"
         ],
         "overdue": [
-          "paid",
+          "sent",
           "partial",
+          "paid",
+          "credit_owed",
+          "refunded",
+          "credited",
           "void"
         ],
         "paid": [
-          "partial"
+          "sent",
+          "partial",
+          "overdue",
+          "credit_owed",
+          "refunded",
+          "credited"
+        ],
+        "credit_owed": [
+          "sent",
+          "partial",
+          "overdue",
+          "paid",
+          "refunded",
+          "credited"
+        ],
+        "refunded": [
+          "sent",
+          "partial",
+          "overdue",
+          "paid",
+          "credit_owed",
+          "credited"
+        ],
+        "credited": [
+          "sent",
+          "partial",
+          "overdue",
+          "paid",
+          "credit_owed",
+          "refunded"
         ]
       },
-      "help": "paid and void are terminal. Moved by staff (role:manager, role:admin) and by the platform's reactions (app-payments' invoice status handler, the aging pass) -- never by the invoice's owner, who on a machine-raised invoice is the customer being billed: v8 let that owner PUT status=paid, which stopped dunning with the balance unchanged and is what app-shop's fulfillment trusts before shipping. The field permission is the gate; the map below only says which moves exist.",
+      "help": "Status follows the money (v13, the owner's decision of 2026-11-30): once issued, an invoice's total never changes, and system_invoice_status reads its status off what was received, refunded and credited (object_corrections.money_status) -- paid, partial, sent (overdue is the aging pass's), credit_owed (the shop owes the customer), refunded (credited away and the money given back) or credited (credited away, nothing paid). Any money state may follow any other, because money can move back: a bounced or deleted payment, or a refund with no credit note, reopens a paid invoice and dunning resumes. void stays terminal and is reached only from an unpaid state. Moved by staff (role:manager, role:admin) and by the platform's reactions (app-payments' invoice status handler, the aging pass) -- never by the invoice's owner, who on a machine-raised invoice is the customer being billed: v8 let that owner PUT status=paid, which stopped dunning with the balance unchanged and is what app-shop's fulfillment trusts before shipping. The field permission is the gate; the map below only says which moves exist.",
       "permissions": {
         "edit": [
           "role:manager",

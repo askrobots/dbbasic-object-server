@@ -58,7 +58,10 @@ def test_the_ceilings_are_locked_checks_and_the_sequences_are_retired():
     (overpayment,) = payments["locked_checks"]
     assert (overpayment["object"], overpayment["function"], overpayment["lock"]) == (
         "hook_payments", "LOCKED_CHECK", "ledger")
-    assert sorted(overpayment["reads"]) == ["app_settings", "invoice_lines", "invoices", "refunds"]
+    # invoice_credits since payments v7: a credit note cancels debt, so the
+    # ceiling subtracts it, under the same lock.
+    assert sorted(overpayment["reads"]) == ["app_settings", "invoice_credits", "invoice_lines",
+                                            "invoices", "refunds"]
     (refundable,) = refunds["locked_checks"]
     assert (refundable["object"], refundable["function"], refundable["lock"]) == (
         "hook_refunds", "LOCKED_CHECK", "ledger")

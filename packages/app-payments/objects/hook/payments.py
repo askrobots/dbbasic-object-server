@@ -3,7 +3,8 @@ stays what it was when it was recorded.
 
 **The ceiling.** A payment may not take an invoice past what it is worth:
 received payments minus refunds plus this payment must stay <= the
-invoice's ceiling. Configurable via app_settings key
+invoice's ceiling less the credit notes applied to it (invoice_credits: a
+credit note cancels debt, so a credited bill owes less). Configurable via app_settings key
 `payments.overpayment_policy` ("reject", the default, or "allow" for shops
 that keep customer credit balances). That is decided in LOCKED_CHECK below
 and nowhere else: this hook no longer answers it early. amount_cents being
@@ -262,7 +263,27 @@ def _over_ceiling(invoice_id, amount, base, *, exclude_id="", missing_is_refusal
         except ValueError:
             continue  # ignoring a refund only narrows the headroom
 
-    remaining = ceiling - (received - refunded)
+    # Credit notes applied to this invoice cancel that much of the debt
+    # (status follows the money, 2026-11-30): a 950 bill credited 650 owes
+    # 300, and a payment of 950 against it is an overpayment. Summed from
+    # the invoice_credits rows -- the evidence -- not the credited_cents
+    # rollup that caches them.
+    try:
+        credits = _rows("invoice_credits", "invoice_id", invoice_id, base, indexed=indexed)
+    except object_collections.CollectionNotFoundError:
+        credits = []
+    except Exception:
+        return _unreadable("Credits applied to the invoice")
+    credited = 0
+    for row in credits:
+        try:
+            credited += _cents(row.get("amount_cents"))
+        except ValueError:
+            return {"error": (f"Credit {row.get('id')} on invoice {invoice_id} has an "
+                              "unreadable amount; correct it before recording more."),
+                    "status": 409}
+
+    remaining = ceiling - credited - (received - refunded)
     if amount > remaining:
         return {
             "error": (

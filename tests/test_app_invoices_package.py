@@ -215,14 +215,17 @@ def test_invoices_status_transitions_match_the_brief():
 
     transitions = status_field["transitions"]
     assert set(transitions["draft"]) == {"sent", "void"}
-    assert set(transitions["sent"]) == {"paid", "partial", "overdue", "void"}
-    # + overdue (v3): a partially-paid invoice can age past due (slice 2)
-    assert set(transitions["partial"]) == {"paid", "void", "overdue"}
-    # v3: overdue is no longer terminal (clears to paid/partial, voidable),
-    # and a refund can reopen a paid invoice -- the lifecycle arcs the
-    # aging/status machines revealed.
-    assert set(transitions["overdue"]) == {"paid", "partial", "void"}
-    assert transitions["paid"] == ["partial"]
+    # v13 (decision 1, 2026-11-30): status follows the money, and money can
+    # move back -- a bounced, deleted or refunded payment reopens a paid
+    # invoice, a credit note settles one -- so any money state may follow
+    # any other. void stays reachable only from an unpaid state, and is
+    # terminal.
+    money = {"sent", "partial", "overdue", "paid", "credit_owed", "refunded", "credited"}
+    assert money <= set(status_field["enum"])
+    for state in money:
+        unpaid = state in ("sent", "partial", "overdue")
+        assert set(transitions[state]) == (money - {state}) | ({"void"} if unpaid else set()), state
+    assert "void" not in transitions
     assert status_field["permissions"] == {"edit": ["role:manager", "role:admin"],
                                            "default": "read"}
 
@@ -389,7 +392,10 @@ def test_the_overdue_count_names_every_unsettled_status():
     [status] = [f for f in schema["fields"] if f["name"] == "status"]
     [doc_type] = [f for f in schema["fields"] if f["name"] == "doc_type"]
     assert entry["where"]["status"]["op"] == "in"
-    assert owed | {"paid", "void", "draft"} == set(status["enum"]) | {""}
+    # Settled: nothing is owed to the shop. credit_owed is the shop owing
+    # the customer, which is not late payment either.
+    settled = {"paid", "void", "draft", "refunded", "credited", "credit_owed"}
+    assert owed | settled == set(status["enum"]) | {""}
     assert not owed & {"paid", "void", "draft"}
     # Blank means invoice, as it did in the provider; the default is invoice.
     assert entry["where"]["doc_type"] == {"op": "in", "value": ["invoice", ""]}

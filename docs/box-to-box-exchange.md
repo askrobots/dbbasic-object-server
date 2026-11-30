@@ -306,15 +306,14 @@ the bank match was a person's confirmation.
 ## What is left
 
 - **From the simulation, still open:**
-  - whether an invoice fully credited (or fully refunded) should read
-    `paid`: an owner decision (strict-xfail M3/M4 in
-    tests/test_findings_handlers.py). Credits do not touch payments or the
-    payment-driven status; the daily aging pass, which reads
-    `balance_due_cents`, now stops dunning an invoice credits have cleared
-    and moves an overdue one to partial;
-  - the payments hook's overpayment ceiling knows refunds, not credit notes;
-    the exchange's confirm checks the balance after credits, a payment typed
-    by hand does not;
+  - *settled (the owner's decision of 2026-11-30):* an issued invoice's
+    total never changes and its status follows the money
+    (`object_corrections.money_status`): fully credited reads `credited`,
+    credited and paid back reads `refunded`, a credit on a paid bill reads
+    `credit_owed`, and a refund with no credit note reopens the invoice.
+    The payments hook's overpayment ceiling now subtracts the credit notes
+    applied to the invoice, so a payment typed by hand meets the same
+    balance the exchange's confirm checks;
   - a credit note made by hand and never sent has no `invoice_credits` row
     and still reads its total as a balance due until someone applies it (the
     formula language cannot branch on `doc_type`, so the application row is

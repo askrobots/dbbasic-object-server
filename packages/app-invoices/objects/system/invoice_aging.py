@@ -15,14 +15,16 @@ Per pass:
   Each bump is an ordinary record update, so notify_rules (owner in_app) and
   realtime fire like any other change -- escalation steps ARE state changes
   (docs/business-logic-patterns.md, dunning walkthrough).
-- overdue invoices whose balance cleared some other way fall back to
-  paid/partial (belt to system_invoice_status's suspenders).
+- overdue invoices whose balance cleared some other way take the status their
+  money says (object_corrections.money_status: paid, credited, refunded,
+  credit_owed) -- belt to system_invoice_status's suspenders.
 """
 
 import os
 import secrets
 from datetime import date, timedelta
 
+import object_corrections
 import object_ids
 import object_records
 
@@ -168,7 +170,15 @@ def POST(request):
 
         elif status == "overdue":
             if total > 0 and balance <= 0:
-                new_status = "paid" if paid >= total else "partial"
+                # Status follows the money (object_corrections.money_status,
+                # the owner's decision of 2026-11-30): a balance cleared by
+                # a credit note reads credited/refunded, an overpaid one
+                # credit_owed -- not "paid" for money that never came.
+                new_status = object_corrections.money_status(
+                    status, total=total, received=inv.get("payments_received_cents"),
+                    refunded=inv.get("refunded_cents"), credited=inv.get("credited_cents"))
+                if new_status == status:
+                    continue
                 object_records.update_collection_record(
                     "invoices", inv["id"], {"status": new_status},
                     base_dir=base, actor=ACTOR)

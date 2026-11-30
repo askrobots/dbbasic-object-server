@@ -32,9 +32,11 @@ The verdict is a locked check on order_lines and on invoice_lines (lock
 instant as an edit cannot slip between the read and the write. Pure
 functions here, no I/O; the two package objects read the rows and ask.
 
-Owner decisions this deliberately does NOT make (tests/test_findings_handlers
-holds them as strict xfails): how an invoice's status reads after a refund,
-and how tax is restated when a line changes. A void restates totals only by
+How an invoice's status reads after a refund or a credit is the owner's
+decision of 2026-11-30, written down in money_status below: an issued
+invoice's total never changes, a debt is cancelled only by a credit note,
+and the status follows the money. Still open here: how tax is restated
+when a line changes. A void restates totals only by
 the amounts stamped on the voided line itself, and refuses where the tax was
 computed over the whole document (see void_refusal).
 """
@@ -206,6 +208,64 @@ def line_refusal(*, kind: str, action: str, existing: Mapping[str, Any] | None,
                 f"which keeps the order and its invoice in step. Changed: "
                 f"{', '.join(touched)}.")
     return None
+
+
+# --- status follows the money (decision 1, owner, 2026-11-30) ----------------------
+#
+# An issued invoice's total never changes. What it still owes moves only by
+# money (payments, refunds, bounces) and by credit notes, and its status is
+# read off those facts every time one of them moves:
+#
+#   owed     = total - credited          (a credit note cancels debt)
+#   net_paid = received - refunded       (a refund gives money back; it
+#                                         cancels no debt on its own)
+#   balance  = owed - net_paid           (invoices.balance_due_cents)
+#
+# "Refund this sale" is therefore a credit note AND a refund: the credit
+# cancels what was owed, the refund returns the money, and the invoice reads
+# `refunded` with nothing due. A refund with no credit note leaves the debt
+# standing (a payment returned in error), so the invoice reopens -- as does a
+# bounced or deleted payment -- and the aging pass duns it again.
+#
+# The states this decides, and nothing else (draft and void are a person's):
+#   paid         balance 0, something was paid
+#   partial      something paid, something still owed
+#   sent         nothing paid, something owed (aging turns it overdue)
+#   overdue      kept while anything is still owed and it was overdue
+#   credit_owed  balance below 0: the shop owes the customer (a credit
+#                note on a paid bill before the money goes back, or an
+#                overpayment)
+#   refunded     the debt was credited away and the money given back
+#   credited     the debt was credited away and nothing was ever paid
+
+MONEY_STATES = frozenset({"sent", "partial", "overdue", "paid", "credit_owed",
+                          "refunded", "credited"})
+
+
+def money_status(current: Any, *, total: Any, received: Any, refunded: Any,
+                 credited: Any) -> str:
+    """The status an issued invoice reads from its money, or `current`
+    unchanged for a status that is not the money's to move (draft, void, a
+    quote, a credit note's own row)."""
+    current = text(current).lower()
+    if current not in MONEY_STATES:
+        return current
+    total, received = cents(total), cents(received)
+    refunded, credited = cents(refunded), cents(credited)
+    owed = total - credited
+    net_paid = received - refunded
+    balance = owed - net_paid
+    if balance < 0:
+        return "credit_owed"
+    if credited > 0 and owed <= 0:
+        return "refunded" if received > 0 else "credited"
+    if balance == 0:
+        if net_paid > 0:
+            return "paid"
+        return "credited" if credited > 0 else current
+    if net_paid > 0:
+        return "overdue" if current == "overdue" else "partial"
+    return "overdue" if current == "overdue" else "sent"
 
 
 # --- reason codes ---------------------------------------------------------------

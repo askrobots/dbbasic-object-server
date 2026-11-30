@@ -570,8 +570,6 @@ def _paid_state(env, invoice_id):
             int(invoice["balance_due_cents"] or 0))
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M3: invoice_status computes paid -> sent for a fully refunded invoice, the invoices ladder refuses it (paid allows only partial) and the error is swallowed, so the invoice stays paid with 20.00 owing, see config-inventory/handlers.md")
 def test_m3_a_fully_refunded_invoice_does_not_stay_paid(env):
     """Pay 2000, refund 2000, both over HTTP with handlers on. The derived
     fields are right (paid 0, balance 2000) and the status is not: every
@@ -590,8 +588,6 @@ def test_m3_a_fully_refunded_invoice_does_not_stay_paid(env):
                    "after a full refund still has status 'paid'")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M3: a bounced payment leaves its invoice paid, because the paid -> sent move invoice_status computes is refused by the ladder and swallowed, see config-inventory/handlers.md")
 def test_m3_a_bounced_payment_does_not_leave_the_invoice_paid(env):
     """A cheque is recorded, the invoice flips to paid, the cheque bounces
     (payments.status received -> bounced, written at storage level the way
@@ -619,8 +615,6 @@ def test_m3_a_bounced_payment_does_not_leave_the_invoice_paid(env):
                    "balance_due_cents 2000) still has status 'paid'")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M3: invoice_status computes partial -> sent when a part payment is refunded in full, the ladder refuses it (partial allows paid/void/overdue) and the error is swallowed, so the invoice stays partial with nothing paid, see config-inventory/handlers.md")
 def test_m3_a_part_payment_refunded_in_full_does_not_leave_the_invoice_partial(env):
     env.install("app-settings", "app-invoices", "app-payments")
     env.enable_handlers()
@@ -636,8 +630,6 @@ def test_m3_a_part_payment_refunded_in_full_does_not_leave_the_invoice_partial(e
                    "payment was refunded still has status 'partial'")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M4: invoice_status now follows a deleted payment (before-image) and computes paid -> sent, but the invoices ladder refuses paid -> sent -- the same open owner decision as M3 (refunded-or-bounced-invoice-stays-paid) -- and invoice_aging never visits paid invoices, so the invoice stays paid with the whole balance owing, see config-inventory/handlers.md")
 def test_m4_deleting_a_payment_un_pays_the_invoice_at_the_latest_by_the_aging_pass(env):
     """Payments are owner-deletable (app-payments/permissions/rules.json).
     The delete goes through the ASGI app with handlers on, and then the
