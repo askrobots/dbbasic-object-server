@@ -35,6 +35,7 @@ from conftest import stage_collection
 import object_analytics
 import object_execution
 import object_records
+import object_schemas
 import python_object_runtime
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -512,7 +513,8 @@ def two_customers(tmp_path, monkeypatch):
                                    ("app-shop", "carts"),
                                    ("app-disputes", "disputes"),
                                    ("app-contacts", "contacts"),
-                                   ("app-analytics", "conversions")):
+                                   ("app-analytics", "conversions"),
+                                   ("app-analytics", "page_views")):
         stage_collection(data_dir, package_id, collection)
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
 
@@ -613,48 +615,171 @@ def test_the_export_says_what_it_cannot_search_rather_than_omitting_it(
     assert "page_views" in collections
 
 
-def _shipped_email_fields():
-    """(collection, field) for every field a shipped schema uses to hold an
-    email address: named *email*, typed email, or one of the recipient
-    names the mail-sending collections use."""
-    found = set()
+def _shipped_schemas():
+    """{collection: schema} for every shipped schema, as the installer
+    stores it (normalized), so a key the loader drops counts as absent."""
+    schemas = {}
     for path in sorted(PACKAGES.glob("*/schemas/*.json")):
-        schema = json.loads(path.read_text())
-        for field in schema.get("fields", []):
-            name = str(field.get("name") or "")
-            if ("email" in name or field.get("type") == "email"
-                    or name in ("sent_to", "to")):
-                found.add((schema["name"], name))
-    return found
+        payload = json.loads(path.read_text())
+        name = payload.get("name") or path.stem
+        schemas[name] = object_schemas.normalize_schema(name, payload)
+    return schemas
+
+
+EXPORT_MODULE = "app-privacy/objects/action/export_subject_data.py"
 
 
 def test_every_shipped_email_field_is_exported_or_declared():
     """The export's completeness, checked against the schemas instead of
     against memory. Four customer_email collections (and three more keyed
-    by a recipient address) were once in neither list, so the export read
-    as "that is everything" when it was not. A new package with an email
-    field fails here until the export searches it or says why it cannot."""
-    module = _module("app-privacy/objects/action/export_subject_data.py")
-    searched = set(module.EMAIL_KEYED)
-    declared = {entry["collection"] for entry in module.NOT_SEARCHABLE}
-    fields = _shipped_email_fields()
-    assert ("orders", "customer_email") in fields      # the walk sees something
-    silent = sorted(pair for pair in fields
-                    if pair not in searched and pair[0] not in declared)
-    assert silent == [], f"email-keyed and neither exported nor declared: {silent}"
+    by a recipient address) were once in neither list, and a clinic's
+    patients were never in it at all, so the export read as "that is
+    everything" when it was not. A package with an email-like field fails
+    here until its schema says what the field is ("subject": "email") or
+    why the collection cannot be searched ("subject_exempt")."""
+    module = _module(EXPORT_MODULE)
+    schemas = _shipped_schemas()
+    email_keyed, _linked, _exempt, undeclared = module.declarations(schemas)
+    assert "customer_email" in email_keyed["orders"]      # the walk sees something
+    assert undeclared == [], "email-like and undeclared: " + ", ".join(
+        f"{entry['collection']}.{field}" for entry in undeclared for field in entry["fields"])
+
+
+def test_the_declarations_cover_at_least_what_the_old_hard_coded_list_did():
+    """The export used to fold twelve hard-coded (collection, field) pairs
+    and two links. Moving them into the schemas must lose none."""
+    module = _module(EXPORT_MODULE)
+    email_keyed, linked, exempt, _ = module.declarations(_shipped_schemas())
+    before = {
+        ("orders", "customer_email"), ("invoices", "customer_email"),
+        ("carts", "customer_email"), ("disputes", "customer_email"),
+        ("contacts", "email"), ("backorders", "customer_email"),
+        ("promotion_redemptions", "customer_email"),
+        ("return_authorizations", "customer_email"),
+        ("subscriptions", "customer_email"), ("sent_documents", "sent_to"),
+        ("email_outbox", "to"), ("profile_comments", "author_email"),
+    }
+    now = {(collection, field) for collection, fields in email_keyed.items() for field in fields}
+    assert before <= now, sorted(before - now)
+    assert {("payments", "invoice_id", "invoices"),
+            ("shipments", "order_id", "orders")} <= set(linked)
+    assert {"page_views", "conversions", "mail_accounts"} <= {e["collection"] for e in exempt}
+
+
+def test_a_pending_declaration_is_removed_once_its_schema_carries_it():
+    """PENDING_DECLARATIONS stands in for a key a shipped schema does not
+    carry yet (carts: app-shop was being changed at the same time). Once
+    the schema declares it, the entry is dead weight that would hide a
+    later removal from the schema, so this fails until it is deleted."""
+    module = _module(EXPORT_MODULE)
+    schemas = _shipped_schemas()
+    for collection, field_name, _kind in module.PENDING_DECLARATIONS:
+        field = next(f for f in schemas[collection]["fields"] if f["name"] == field_name)
+        assert "subject" not in field, (
+            f"{collection}.{field_name} now declares subject; remove it from "
+            "PENDING_DECLARATIONS")
+
+
+def test_every_subject_relation_points_at_a_collection_that_is_searched():
+    """A relation is only a way in from a record already proven to be the
+    subject's; one aimed at a collection nothing declares would never
+    select anything, and would read as coverage that is not there."""
+    module = _module(EXPORT_MODULE)
+    email_keyed, linked, _, _ = module.declarations(_shipped_schemas())
+    reachable = set(email_keyed) | {collection for collection, _, _ in linked}
+    assert [(c, f, t) for c, f, t in linked if t not in reachable] == []
+
+
+@pytest.mark.parametrize("field, message", [
+    ({"name": "email", "subject": "emial"}, "'subject' must be one of"),
+    ({"name": "patient_id", "subject": "relation"}, "needs a relation"),
+])
+def test_a_misspelt_subject_declaration_fails_at_load(field, message):
+    """Strict, because a typo here would quietly leave a person's records
+    out of their subject access request."""
+    with pytest.raises(ValueError, match=message):
+        object_schemas.normalize_schema("patients", {"fields": [{"name": "id"}, field]})
+    with pytest.raises(ValueError, match="subject_exempt"):
+        object_schemas.normalize_schema("patients", {"fields": [], "subject_exempt": " "})
 
 
 def test_an_absent_collection_is_not_an_empty_one(tmp_path, monkeypatch):
-    """"This server does not record shipments" and "you have no
-    shipments" are different answers to a subject request, and only one
-    of them is about them."""
+    """"This server could not look" and "you have none" are different
+    answers to a subject request, and only one of them is about them. A
+    collection a declaration points at that this box does not have is
+    listed in `unavailable`, never shown as an empty list."""
     data_dir = tmp_path / "data"
-    stage_collection(data_dir, "app-orders", "orders")
+    stage_collection(data_dir, "app-payments", "payments")   # points at invoices
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
     result = export({**ADMIN, "email": ANNA})
-    assert "shipments" in result["unavailable"]
-    assert "shipments" not in result["collections"]
-    assert result["counts"]["orders"] == 0
+    assert "invoices" in result["unavailable"]
+    assert "invoices" not in result["collections"]
+    assert result["counts"]["payments"] == 0
+
+
+# -- a package's own collections: a clinic ------------------------------------
+
+CLINIC = {
+    "patients": [{"name": "id"}, {"name": "name"},
+                 {"name": "email", "subject": "email"}],
+    "appointments": [{"name": "id"}, {"name": "at"},
+                     {"name": "patient_id", "subject": "relation",
+                      "relation": {"collection": "patients"}}],
+    "treatment_notes": [{"name": "id"}, {"name": "note"},
+                        {"name": "appointment_id", "subject": "relation",
+                         "relation": {"collection": "appointments"}}],
+    # A newsletter list nobody declared anything about.
+    "newsletter": [{"name": "id"}, {"name": "subscriber_email"}],
+}
+
+
+@pytest.fixture()
+def clinic(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    (data_dir / "schemas").mkdir(parents=True)
+    for name, fields in CLINIC.items():
+        (data_dir / "schemas" / f"{name}.json").write_text(
+            json.dumps({"name": name, "fields": fields}))
+        collection = data_dir / "collections" / name
+        collection.mkdir(parents=True)
+        (collection / "records.tsv").write_text(
+            "\t".join(field["name"] for field in fields) + "\n")
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+    for who, tag in ((ANNA, "a"), (BEN, "b")):
+        for collection, row in (
+                ("patients", {"id": f"pat-{tag}", "name": tag, "email": who}),
+                ("appointments", {"id": f"apt-{tag}", "at": "2026-12-01", "patient_id": f"pat-{tag}"}),
+                ("treatment_notes", {"id": f"note-{tag}", "note": "seen",
+                                     "appointment_id": f"apt-{tag}"}),
+                ("newsletter", {"id": f"nl-{tag}", "subscriber_email": who})):
+            object_records.create_collection_record(collection, row, base_dir=data_dir, actor="test")
+    return data_dir
+
+
+def test_a_packages_own_collections_are_exported_through_its_declarations(clinic):
+    """The reported gap: a clinic's patients (keyed by email), and the
+    appointments and treatment notes keyed to a patient by id, were
+    silently missing from a subject access request because they were not
+    in a list inside app-privacy. Declared in their own schemas, they are
+    followed however deep the chain goes -- and still nothing of Ben's."""
+    result = export({**ADMIN, "email": ANNA})
+    ids = {name: {row["id"] for row in rows} for name, rows in result["collections"].items()}
+    assert ids["patients"] == {"pat-a"}
+    assert ids["appointments"] == {"apt-a"}
+    assert ids["treatment_notes"] == {"note-a"}
+    assert BEN not in json.dumps(result)
+    assert {"patients", "appointments", "treatment_notes"} <= set(result["searched"])
+
+
+def test_an_undeclared_email_field_is_named_not_silently_skipped(clinic):
+    """Fail visibly: a collection holding an email-like field that declares
+    nothing is listed in not_searchable with what to do about it, because
+    leaving it out reads as "we hold nothing else"."""
+    result = export({**ADMIN, "email": ANNA})
+    entry = next(e for e in result["not_searchable"] if e["collection"] == "newsletter")
+    assert entry["undeclared"] is True
+    assert entry["fields"] == ["subscriber_email"]
+    assert "newsletter" not in result["collections"]
 
 
 def test_the_export_refuses_anybody_who_is_not_an_operator(two_customers):

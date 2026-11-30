@@ -33,6 +33,7 @@
     },
     {
       "name": "sent_to",
+      "subject": "email",
       "type": "text",
       "required": true,
       "label": "Sent To",

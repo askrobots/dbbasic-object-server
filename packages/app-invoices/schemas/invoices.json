@@ -28,6 +28,7 @@
     },
     {
       "name": "customer_id",
+      "subject": "relation",
       "label": "Customer (contact)",
       "relation": {
         "collection": "contacts",
@@ -47,6 +48,7 @@
     },
     {
       "name": "customer_email",
+      "subject": "email",
       "type": "text",
       "label": "Customer Email",
       "validation": {

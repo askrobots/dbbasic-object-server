@@ -65,6 +65,11 @@
         "$ref": "#/$defs/lockedCheck"
       }
     },
+    "subject_exempt": {
+      "description": "A sentence saying why this collection cannot be searched for a person in a subject access request (rows keyed by an anonymous token, or the operator's own mailboxes and their secrets). The privacy export returns the sentence under not_searchable instead of leaving the collection out in silence. Use it instead of a field-level subject when no field identifies a data subject. Example: \"Traffic rows are keyed by network address and an anonymous visitor token, never joined to an account.\"",
+      "type": "string",
+      "minLength": 1
+    },
     "hooks": {
       "description": "Wires code into the write path. DRON records that a hook exists; what it does is not part of DRON.",
       "type": "object",
@@ -312,6 +317,13 @@
                 }
               }
             }
+          ]
+        },
+        "subject": {
+          "description": "What this field says about the person a subject access request is for (the admin-only privacy export, action_export_subject_data). email: the field holds the person's email address, so a row holding theirs is theirs. relation: the field is a relation to a record already proven to be theirs, so the row is theirs too (followed to any depth: treatment notes -> appointments -> patients). Only declared relations are followed, and only from the person's own rows, never toward a shared record. Every field whose name contains email (or is to / sent_to) needs this, or the collection needs subject_exempt; otherwise the export names the collection as undeclared and does not search it. Says what is personal; says nothing about erasure or retention. Example: \"email\".",
+          "enum": [
+            "email",
+            "relation"
           ]
         },
         "validation": {

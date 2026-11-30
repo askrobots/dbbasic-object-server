@@ -1,26 +1,52 @@
 """action_export_subject_data -- everything this server holds against one
 email address, folded into one JSON document.
 
-POST {email} -> {ok, email, collections: {...}, counts: {...},
+POST {email} -> {ok, email, collections: {...}, counts: {...}, searched: [...],
                  unavailable: [...], not_searchable: [...]}
 
 The access/portability half of a subject request, and the half this system
 can do honestly. Almost everything a customer gives this server is keyed
-by `customer_email` -- orders, invoices, carts, disputes -- and the rest
-hangs off those by id: payments belong to an invoice, shipments to an
-order. So the export is a fold, not a search, and it can be complete in a
-way a keyword search over a database never is.
+by an email address -- orders, invoices, disputes, a clinic's patients --
+and the rest hangs off those by id: payments belong to an invoice,
+shipments to an order, appointments to a patient. So the export is a fold,
+not a search, and it can be complete in a way a keyword search over a
+database never is.
+
+## What it folds: the schemas say, not this file
+
+Each installed collection's schema declares its part (docs/package-
+authoring.md, "Personal data: the subject export"):
+
+- a field with `"subject": "email"` holds the data subject's email address:
+  a row whose value is the subject's address is theirs;
+- a field with `"subject": "relation"` is a relation to a record already
+  proven to be the subject's: a row pointing at one of those is theirs too
+  (followed to a fixpoint, so treatment notes -> appointments -> patients
+  works however deep);
+- a root `"subject_exempt": "<why>"` says the collection cannot be searched
+  for a person, and why; the reason is returned in `not_searchable`.
+
+It used to be a hard-coded list of twelve (collection, field) pairs here.
+A package nobody had added to it -- a clinic's `patients`, keyed by email,
+and its appointments and treatment notes, keyed to a patient by id -- was
+silently missing from the answer, and a missing collection reads as "we
+hold nothing else" (bug-reports/2026-11-30-03-21-08). Now the package that owns the
+data says what in it is personal, and an installed collection with an
+email-like field that declares nothing is named in `not_searchable` as
+undeclared rather than skipped in silence. tests/test_privacy.py fails when
+a shipped schema has an email-like field and no declaration.
 
 ## The property it is judged on: nothing keyed to anybody else
 
 An export that leaks a second customer's order into the first customer's
 subject request is not a partial success, it is a data breach performed by
-the compliance feature. So the joins run only in the safe direction: the
-subject's invoice ids select payments, the subject's order ids select
-shipments, and a payment whose invoice is not the subject's is never
-looked at again. tests/test_privacy.py stages two customers and asserts
-one export contains nothing of the other's -- that is the test that
-matters here, and it is worth more than every other assertion in the file.
+the compliance feature. So relations run only in the safe direction: the
+subject's own rows' ids select the rows that point at them, and a row whose
+parent is not the subject's is never looked at again. A relation is
+followed only where its schema declares `"subject": "relation"`: a pointer
+to a shared record (a product, a price list) is never a way in.
+tests/test_privacy.py stages two customers and asserts one export contains
+nothing of the other's -- that is the test that matters here.
 
 ## Admin-executed, always
 
@@ -38,9 +64,9 @@ are talking to.
 by an opaque visitor token with no link to a person. They cannot be
 searched for a subject in either direction, and guessing -- "these hits
 came from an address that once loaded her invoice" -- would invent a link
-this system spent real effort not creating. They are reported in
-`not_searchable` with that reason rather than silently omitted, because a
-silent omission reads as "we hold nothing".
+this system spent real effort not creating. Their schemas say so
+(`subject_exempt`) and the reason is returned rather than the collection
+silently omitted, because a silent omission reads as "we hold nothing".
 
 Conversions ARE returned where they are genuinely identifiable: a row
 whose `user_id` is this subject's account, or whose provenance names one
@@ -56,10 +82,12 @@ resolution the plan argues for is redaction-with-a-tombstone -- the LEDGER
 keeps the fact, the CONTACT record loses the identifier, and the tombstone
 records that a redaction happened so a later reader knows the gap is
 deliberate rather than corruption. That needs a doctrine decision about
-which fields are contact and which are evidence, per collection, before
-any code is written. A `delete_subject_data` written before that decision
-would make the choice silently, one collection at a time, in the one place
-it can never be undone.
+which fields are contact and which are evidence, per collection, and how
+long each is retained, before any code is written. It is an open decision
+for the owner. A `delete_subject_data` written before that decision would
+make the choice silently, one collection at a time, in the one place it
+can never be undone. The `subject` declarations say what is personal; they
+deliberately say nothing about what may be erased.
 """
 
 import json
@@ -67,70 +95,30 @@ import os
 
 import object_identity
 import object_records
+import object_schemas
 
 ACTOR = "action_export_subject_data"
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
 
-# Collections that carry the subject's email directly, and the field that
-# carries it. This is the whole primary index: everything else is reached
-# through an id on one of these.
-#
-# It has to be EVERY such field a package ships, because an export that
-# leaves a collection out without saying so reads as "we hold nothing
-# else". It was five, and backorders, promotion_redemptions,
-# return_authorizations and subscriptions (customer_email), sent_documents
-# (sent_to), email_outbox (to) and profile_comments (author_email) were
-# neither returned nor named (bug-reports/2026-11-28-06-14-53).
-# tests/test_privacy.py walks every shipped schema and fails when a field
-# holding an email address is in neither this list nor NOT_SEARCHABLE.
-EMAIL_KEYED = (
-    ("orders", "customer_email"),
-    ("invoices", "customer_email"),
-    ("carts", "customer_email"),
-    ("disputes", "customer_email"),
-    ("contacts", "email"),
-    ("backorders", "customer_email"),
-    ("promotion_redemptions", "customer_email"),
-    ("return_authorizations", "customer_email"),
-    ("subscriptions", "customer_email"),
-    ("sent_documents", "sent_to"),
-    ("email_outbox", "to"),
-    ("profile_comments", "author_email"),
-)
+SUBJECT_EMAIL = "email"
+SUBJECT_RELATION = "relation"
 
-# Collections reached only through a record already proven to be the
-# subject's. (collection, field, which primary collection's ids fill it)
-LINKED = (
-    ("payments", "invoice_id", "invoices"),
-    ("shipments", "order_id", "orders"),
+# A field that looks like it holds an email address: named *email*, typed
+# email, or one of the recipient names the mail-sending collections use.
+# Used only to NAME a collection that declares nothing; it never decides
+# what is searched.
+EMAIL_LIKE_NAMES = ("sent_to", "to")
+
+# Declarations a shipped schema is owed but does not carry yet, because its
+# package is being changed elsewhere at the same time. Applied only while
+# the installed schema says nothing about that field, and
+# tests/test_privacy.py fails as soon as the shipped schema declares it, so
+# an entry cannot outlive its reason. (collection, field, kind)
+PENDING_DECLARATIONS = (
+    ("carts", "customer_email", SUBJECT_EMAIL),
 )
 
 CONVERSIONS = "conversions"
-
-NOT_SEARCHABLE = (
-    {
-        "collection": "page_views",
-        "reason": "Traffic rows are keyed by network address and by an opaque "
-                  "visitor token that is never joined to an account, so they "
-                  "cannot be matched to a person in either direction. They are "
-                  "deleted on the retention period stated at /privacy.",
-    },
-    {
-        "collection": "conversions",
-        "reason": "Conversion rows recorded by a back-office transition carry "
-                  "no identity at all. Rows that DO name this subject -- by "
-                  "account id, or by naming one of their own orders or "
-                  "invoices -- are included in the export above.",
-    },
-    {
-        "collection": "mail_accounts",
-        "reason": "The server's own connected mailboxes (email_address) and "
-                  "their credentials, which belong to the operator rather than "
-                  "to a customer. Not exported by this action, because the "
-                  "row carries secrets; if the subject is the owner of one of "
-                  "these mailboxes, the operator answers for it by hand.",
-    },
-)
 
 
 def _base_dir():
@@ -138,11 +126,11 @@ def _base_dir():
 
 
 def _rows(collection, base):
-    """A collection's rows, or None when this box does not have it.
+    """A collection's rows, or None when they cannot be read.
 
     None and [] are different answers and the export reports them
-    differently: "this server does not record shipments" is not "this
-    person has no shipments"."""
+    differently: "this server could not look" is not "this person has
+    none"."""
     try:
         # access: admin-only object (execute grant role:admin)
         return object_records.read_collection_records(collection, base_dir=base)
@@ -152,6 +140,83 @@ def _rows(collection, base):
 
 def _matches(row, field, email):
     return str(row.get(field) or "").strip().lower() == email
+
+
+def email_like(field):
+    name = str(field.get("name") or "")
+    return ("email" in name or str(field.get("type") or "") == "email"
+            or name in EMAIL_LIKE_NAMES)
+
+
+def relation_target(field):
+    relation = field.get("relation")
+    if isinstance(relation, str):
+        return relation.strip()
+    if isinstance(relation, dict):
+        return str(relation.get("collection") or "").strip()
+    return ""
+
+
+def declarations(schemas):
+    """What the export folds, read from `schemas` ({name: schema}).
+
+    Returns (email_keyed, linked, exempt, undeclared):
+    `email_keyed` {collection: [field, ...]}; `linked` [(collection, field,
+    target collection)]; `exempt` [{collection, reason}] from
+    `subject_exempt`; `undeclared` [{collection, fields, undeclared, reason}]
+    for a collection with an email-like field that declares nothing. Pure,
+    so a test can hand it the shipped schemas."""
+    pending = {}
+    for collection, field_name, kind in PENDING_DECLARATIONS:
+        pending.setdefault(collection, {})[field_name] = kind
+    email_keyed, linked, exempt, undeclared = {}, [], [], []
+    for name in sorted(schemas):
+        schema = schemas[name] or {}
+        silent = []
+        for field in schema.get("fields") or []:
+            if not isinstance(field, dict):
+                continue
+            field_name = str(field.get("name") or "")
+            kind = field.get("subject") or pending.get(name, {}).get(field_name)
+            if kind == SUBJECT_EMAIL:
+                email_keyed.setdefault(name, []).append(field_name)
+            elif kind == SUBJECT_RELATION and relation_target(field):
+                linked.append((name, field_name, relation_target(field)))
+            elif email_like(field):
+                silent.append(field_name)
+        reason = schema.get("subject_exempt")
+        if isinstance(reason, str) and reason.strip():
+            exempt.append({"collection": name, "reason": reason.strip()})
+        elif silent:
+            undeclared.append({
+                "collection": name,
+                "fields": silent,
+                "undeclared": True,
+                "reason": (
+                    "Holds an email-like field (" + ", ".join(silent) + ") but its "
+                    "schema declares no \"subject\" key, so whether its rows are a "
+                    "person's is not stated and it was NOT searched. Check it by "
+                    "hand, and have its package mark the field \"subject\": "
+                    "\"email\" (or the schema \"subject_exempt\" with the reason)."),
+            })
+    return email_keyed, linked, exempt, undeclared
+
+
+def _installed_schemas(base):
+    """({name: schema} for every collection installed here, [names whose
+    schema could not be read]), or (None, None) when the installed
+    collections cannot even be listed."""
+    try:
+        names = [summary["name"] for summary in object_schemas.list_schemas(base_dir=base)]
+    except Exception:
+        return None, None
+    schemas, unreadable = {}, []
+    for name in names:
+        try:
+            schemas[name] = object_schemas.get_schema(name, base_dir=base)
+        except Exception:
+            unreadable.append(name)
+    return schemas, unreadable
 
 
 def _subject_user_id(base, email):
@@ -218,43 +283,75 @@ def POST(request):
         return {"status": 400, "error": "email is required"}
 
     base = _base_dir()
+    schemas, unreadable = _installed_schemas(base)
+    if schemas is None:
+        # Not knowing what is installed is not "nothing is installed".
+        return {"status": 503,
+                "error": "The installed collections could not be listed, so what "
+                         "this server holds about anyone cannot be stated. Nothing "
+                         "was exported."}
+    email_keyed, linked, exempt, undeclared = declarations(schemas)
+
+    unavailable = set(unreadable)
+    rows_by = {}
+
+    def rows_of(collection):
+        if collection not in rows_by:
+            rows_by[collection] = _rows(collection, base) if collection in schemas else None
+            if rows_by[collection] is None:
+                unavailable.add(collection)
+        return rows_by[collection]
+
+    # Ids proven to belong to this subject, per collection. A row reached by
+    # a relation is selected from these and never from the email again, so
+    # it can only be reached through a record already established as theirs.
+    owned = {}
+    for collection, fields in email_keyed.items():
+        rows = rows_of(collection)
+        if rows is not None:
+            owned[collection] = {str(row.get("id") or "") for row in rows
+                                 if any(_matches(row, field, email) for field in fields)}
+    for collection, _field, target in linked:
+        if rows_of(collection) is not None:
+            owned.setdefault(collection, set())
+        if target not in schemas:
+            unavailable.add(target)
+
+    # Follow relations to a fixpoint: appointments from patients, then the
+    # treatment notes of those appointments. A pass only ever adds ids and
+    # there are finitely many rows, so it ends.
+    grew = True
+    while grew:
+        grew = False
+        for collection, field, target in linked:
+            rows = rows_by.get(collection)
+            parents = owned.get(target, set()) - {""}
+            if rows is None or not parents:
+                continue
+            mine = owned[collection]
+            for row in rows:
+                row_id = str(row.get("id") or "")
+                if (row_id and row_id not in mine
+                        and str(row.get(field) or "").strip() in parents):
+                    mine.add(row_id)
+                    grew = True
+
     collections = {}
     counts = {}
-    unavailable = []
-
-    for collection, field in EMAIL_KEYED:
-        rows = _rows(collection, base)
-        if rows is None:
-            unavailable.append(collection)
-            continue
-        matched = [row for row in rows if _matches(row, field, email)]
+    for collection in sorted(owned):
+        ids = owned[collection] - {""}
+        matched = [row for row in rows_by[collection] if str(row.get("id") or "") in ids]
         collections[collection] = matched
         counts[collection] = len(matched)
 
-    # Ids proven to belong to this subject. Everything below selects from
-    # these and never from the email again, so a linked row can only be
-    # reached through a record already established as theirs.
-    owned = {name: {str(row.get("id") or "") for row in collections.get(name, [])}
-             for name in ("orders", "invoices")}
-
-    for collection, field, via in LINKED:
-        rows = _rows(collection, base)
-        if rows is None:
-            unavailable.append(collection)
-            continue
-        ids = {value for value in owned.get(via, set()) if value}
-        matched = [row for row in rows
-                   if str(row.get(field) or "").strip() in ids]
-        collections[collection] = matched
-        counts[collection] = len(matched)
-
-    conversions = _identifiable_conversions(
-        base, email, owned.get("orders", set()), owned.get("invoices", set()))
-    if conversions is None:
-        unavailable.append(CONVERSIONS)
-    else:
-        collections[CONVERSIONS] = conversions
-        counts[CONVERSIONS] = len(conversions)
+    if CONVERSIONS in schemas:
+        conversions = _identifiable_conversions(
+            base, email, owned.get("orders", set()), owned.get("invoices", set()))
+        if conversions is None:
+            unavailable.add(CONVERSIONS)
+        else:
+            collections[CONVERSIONS] = conversions
+            counts[CONVERSIONS] = len(conversions)
 
     return {
         "status": 200,
@@ -263,12 +360,18 @@ def POST(request):
         "collections": collections,
         "counts": counts,
         "total": sum(counts.values()),
-        # Which collections this box does not have at all, kept apart from
-        # the ones it has and found nothing in: "we do not ship things" and
-        # "you have no shipments" are different answers to a subject
-        # request and only one of them is about them.
-        "unavailable": sorted(set(unavailable)),
-        "not_searchable": [dict(entry) for entry in NOT_SEARCHABLE],
+        # Every installed collection a declaration made this export look in.
+        "searched": sorted(collections),
+        # Collections it could NOT look in: one a declaration here points at
+        # that this box does not have, or one whose schema or rows could not
+        # be read. Kept apart from the ones it read and found nothing in:
+        # "we could not look" and "you have none" are different answers to
+        # a subject request and only one of them is about them.
+        "unavailable": sorted(unavailable),
+        # Installed collections this export cannot search for a person, each
+        # with the reason: declared by its schema (`subject_exempt`), or
+        # holding an email-like field and declaring nothing (`undeclared`).
+        "not_searchable": exempt + undeclared,
         # Erasure is deliberately not offered here. See the docstring.
         "erasure": "Not available through this action. Business records have "
                    "a statutory retention period and the redaction design "

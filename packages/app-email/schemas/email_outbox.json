@@ -6,7 +6,7 @@
   "storage": "append",
   "fields": [
     { "name": "id" },
-    { "name": "to", "type": "text", "required": true, "label": "To" },
+    { "name": "to", "subject": "email", "type": "text", "required": true, "label": "To" },
     { "name": "from_addr", "type": "text", "label": "From" },
     { "name": "reply_to", "type": "text", "label": "Reply-To" },
     { "name": "subject", "type": "text", "required": true, "label": "Subject" },

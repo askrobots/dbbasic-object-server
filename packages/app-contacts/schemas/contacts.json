@@ -33,6 +33,7 @@
     },
     {
       "name": "email",
+      "subject": "email",
       "type": "text",
       "label": "Email",
       "validation": {

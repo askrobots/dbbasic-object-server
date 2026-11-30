@@ -16,6 +16,8 @@ this page is the authoring workflow.
 | check a change as different people, with permissions enforced | [Try Your Change](#try-your-change) (`scripts/try_package.py`) |
 | see which rows and labels a page would list for someone | [Try Your Change](#try-your-change), `--rows` |
 | let a role read every row while only owners write | [Recipes](#a-role-reads-every-row-while-only-owners-write) |
+| let staff enter records owned by members, donors or patients | [permissions-model.md](permissions-model.md#who-owns-a-record-you-create) (`"on_behalf": true`) |
+| make a person's records show up in a subject access export | [Personal data](#personal-data-the-subject-export) (`"subject"`) |
 | count "my queue" on the menu or home page | [Recipes](#a-count-over-rows-i-own-or-am-assigned), [Attention](#attention-attention) |
 | freeze fields once a record is settled | [Recipes](#freeze-some-fields-once-a-record-is-settled) |
 | add a field and show it in a list | [Recipes](#add-a-field-and-show-it-in-a-list-page) |
@@ -681,6 +683,62 @@ blocking that would be a false blocker.
 If the `attention_sources` collection does not exist (app-nav is not
 installed) the entries are reported as `skipped` with a reason and the
 install proceeds, exactly as `nav` entries are.
+
+## Personal data: the subject export
+
+`action_export_subject_data` (app-privacy, admin-only) answers a subject
+access request: everything the server holds about one email address, in one
+document. It does not have its own list of collections. Each schema declares
+what in it is personal, and the export folds every installed collection by
+those declarations (three schema files, shown together):
+
+```text
+{"name": "patients", "fields": [
+  {"name": "id"},
+  {"name": "email", "subject": "email"}]}
+
+{"name": "appointments", "fields": [
+  {"name": "id"},
+  {"name": "patient_id", "subject": "relation", "relation": {"collection": "patients"}}]}
+
+{"name": "treatment_notes", "fields": [
+  {"name": "id"},
+  {"name": "appointment_id", "subject": "relation", "relation": {"collection": "appointments"}}]}
+```
+
+- `"subject": "email"` — this field holds the person's email address. A row
+  whose value is their address (case and surrounding spaces ignored) is
+  theirs.
+- `"subject": "relation"` — this relation points at a record already proven
+  to be theirs, so the row is theirs too. Relations are followed to any depth
+  (notes → appointments → patients), and only in that direction: from the
+  person's own rows to rows that point at them. A relation to a shared record
+  (a product, a fund) is not declared and is never a way in.
+- `"subject_exempt": "<why>"` at the schema root — no field identifies a
+  person (rows keyed by an anonymous visitor token, the operator's own
+  mailboxes). The sentence is returned under `not_searchable`.
+
+The loader refuses any other `subject` value, and a `relation` declaration
+without a relation, because a typo there would leave a person's records out of
+their own request. A collection with an email-like field (a name containing
+`email`, or `to` / `sent_to`) that declares nothing is still named in the
+export's `not_searchable`, with `"undeclared": true` and the fields, and is
+not searched. `tests/test_privacy.py` fails when a shipped schema has such a
+field and no declaration. The export also lists what it `searched`, and under
+`unavailable` any collection a declaration points at that the box doesn't have,
+or that could not be read.
+
+A box upgraded from before these keys existed keeps its installed schemas until
+the upgrade reinstalls the packages. Until then the export names those
+collections as undeclared rather than guessing.
+
+The declarations say what is personal. They say nothing about what may be
+**erased** or how long it is **kept**. The export offers no erasure: orders,
+invoices and payments are business records with statutory retention, and
+deleting a row an invoice references breaks the ledger rather than
+anonymising anyone. Which fields are contact details (redactable) and which are
+evidence (kept), and for how long, is an open decision for the owner, to be
+made per collection before any erasure code is written.
 
 ## Editor Help: The DRON Schemas
 

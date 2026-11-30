@@ -1,5 +1,6 @@
 {
   "name": "conversions",
+  "subject_exempt": "Conversion rows recorded by a back-office transition carry no identity at all. Rows that DO name the subject -- by account id, or by naming one of their own orders or invoices -- are included in the export.",
   "title": "Conversions",
   "version": 1,
   "description": "Goal/conversion events (q9 analytics parity): an app records one row when something worth counting happens (signup, purchase, form submit) -- event_type + optional session/user + a JSON metadata blob. append storage, admin-read; a rollup can group_by event_type for a funnel. Recorded server-side by whatever app owns the goal (generic create), never a public write. See app-analytics.",

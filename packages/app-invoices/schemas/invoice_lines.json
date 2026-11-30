@@ -9,6 +9,7 @@
     },
     {
       "name": "invoice_id",
+      "subject": "relation",
       "type": "relation",
       "required": true,
       "relation": {

@@ -1,5 +1,6 @@
 {
   "name": "page_views",
+  "subject_exempt": "Traffic rows are keyed by network address and by an opaque visitor token that is never joined to an account, so they cannot be matched to a person in either direction. They are deleted on the retention period stated at /privacy.",
   "title": "Page Views",
   "version": 2,
   "description": "First-party traffic log (object_analytics). One row per non-asset HTTP request: path/method/status/ip/user_agent/referrer/session/is_owner. append storage -- write-hot and log-shaped; the platform's heaviest write path, and the source for analytics rollups. Bounded by the daemon's retention pass (process_analytics_retention), NOT id-fold compaction (a pure event log has nothing to fold). Admin-read only. See plan/2026-07-21-... parity assessment. Records the Host header, because a single process routinely serves more than one site and merging their traffic makes every per-site question unanswerable.",

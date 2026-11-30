@@ -20,6 +20,7 @@
     },
     {
       "name": "order_id",
+      "subject": "relation",
       "type": "relation",
       "relation": {
         "collection": "orders",
@@ -56,6 +57,7 @@
     },
     {
       "name": "customer_email",
+      "subject": "email",
       "type": "text",
       "label": "Customer",
       "validation": {

@@ -462,6 +462,15 @@ def _normalize_schema(
         locked_checks = _normalize_locked_checks(payload["locked_checks"], schema=schema)
         if locked_checks:
             normalized["locked_checks"] = locked_checks
+    if "subject_exempt" in payload:
+        # Why this collection cannot be searched for a person (a privacy
+        # export returns the sentence). Must say something: an empty reason
+        # is an omission dressed as a declaration.
+        reason = payload["subject_exempt"]
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(
+                f"Schema subject_exempt must be a sentence saying why: {schema}")
+        normalized["subject_exempt"] = reason.strip()
     metadata_keys = (
         "description",
         "permissions",
@@ -938,8 +947,37 @@ def _normalize_field(payload: Any, *, schema: str) -> dict[str, Any]:
                 f"Schema field {schema}.{name}: relation 'requires' must be one of "
                 f"{', '.join(sorted(RELATION_REQUIRES))}"
             )
+    if "subject" in payload:
+        field["subject"] = _normalize_subject(payload["subject"], field=field, schema=schema)
 
     return field
+
+
+# What a field says about the data subject a privacy export looks for
+# (packages/app-privacy action_export_subject_data; docs/package-authoring.md,
+# "Personal data: the subject export"): "email" -- this field holds the
+# person's email address; "relation" -- this relation points at a record
+# already proven to be theirs, so the row is theirs too.
+SUBJECT_KINDS = frozenset({"email", "relation"})
+
+
+def _normalize_subject(value: Any, *, field: dict[str, Any], schema: str) -> str:
+    """Validate a field's ``subject`` declaration.
+
+    Strict, like `relation.requires`: this decides what a subject access
+    request returns, so a typo must fail at load rather than quietly leave a
+    person's records out of the answer. ``relation`` needs a relation to
+    follow (a bare string or ``{"collection": ...}``)."""
+    where = f"Schema field {schema}.{field['name']}"
+    if value not in SUBJECT_KINDS:
+        raise ValueError(f"{where}: 'subject' must be one of {', '.join(sorted(SUBJECT_KINDS))}")
+    if value == "relation":
+        relation = field.get("relation")
+        target = relation if isinstance(relation, str) else (
+            relation.get("collection") if isinstance(relation, dict) else None)
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError(f"{where}: 'subject': 'relation' needs a relation to a collection")
+    return value
 
 
 # The actions a relation may require of its writer on the target record.

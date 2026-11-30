@@ -22,6 +22,7 @@
     },
     {
       "name": "author_email",
+      "subject": "email",
       "type": "text",
       "label": "Email",
       "validation": {"max_length": 254},

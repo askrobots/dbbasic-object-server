@@ -17,7 +17,7 @@
      "help": "Which line of that order is short. This is the join that lets fulfilment leave a backordered line in the warehouse while the rest of the order goes out today -- and it is a plain text id rather than a relation because app-catalog does not depend on app-orders, and a shop that sells no backorders should not have to install one to describe its shelves."},
     {"name": "quantity", "type": "number", "default": "0", "label": "Short By",
      "help": "How many were missing, not how many were ordered. The rest of the line is ordinary stock and ships today."},
-    {"name": "customer_email", "type": "text", "label": "Customer",
+    {"name": "customer_email", "subject": "email", "type": "text", "label": "Customer",
      "help": "Who to tell. On a notify row it is the only thing here worth anything -- a record of interest with no way to reach the interested party is a record of nothing."},
     {"name": "status", "type": "enum", "default": "open", "label": "Status",
      "enum": ["open", "filled", "cancelled"],

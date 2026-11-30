@@ -22,7 +22,7 @@
     {"name": "order_id", "label": "Order",
      "relation": {"collection": "orders", "display_field": "number"},
      "help": "The sale it came off. This is the join that makes a redemption auditable: what was bought, for how much, and what the code took off it."},
-    {"name": "customer_email", "type": "text", "label": "Customer",
+    {"name": "customer_email", "subject": "email", "type": "text", "label": "Customer",
      "help": "Who used it, which is what a per-customer limit counts. Matched case-insensitively, because the same address with a capital letter is the same person."},
     {"name": "discount_cents", "type": "integer", "default": "0",
      "label": "Discount",

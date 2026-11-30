@@ -9,6 +9,7 @@
     },
     {
       "name": "contact_id",
+      "subject": "relation",
       "required": true,
       "label": "Contact",
       "relation": {
