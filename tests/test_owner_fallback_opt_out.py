@@ -240,6 +240,9 @@ OPTED_OUT = {
     "bank_statement_imports": ("app-banking", {"update", "delete"}),
     "conversions": ("app-analytics", {"update", "delete"}),
     "disputes": ("app-disputes", {"delete"}),
+    # Reason codes are cited by voids and corrections; whoever seeded one
+    # must not rename or delete it out from under them (retire: active false).
+    "correction_reasons": ("app-counter", {"update", "delete"}),
     "expense_categories": ("app-finance", {"update", "delete"}),
     "fringe_benefits": ("app-finance", {"read", "update", "delete"}),
     "mileage_logs": ("app-finance", {"delete"}),

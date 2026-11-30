@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "correction_reasons", "reason": "reason codes are cited by voids, refunds, goodwill, remakes and waste records; a code deleted or renamed by whoever seeded it would leave those records citing nothing. Retire a code by marking it inactive (a manager's update grant below). This switches the owner fallback off; admins and in-process writers are unaffected"},
+    {"effect": "allow", "principal": "role:cashier", "actions": ["read"], "collection": "correction_reasons", "reason": "a cashier picks a reason code when voiding or refunding"},
+    {"effect": "allow", "principal": "role:shift_lead", "actions": ["read"], "collection": "correction_reasons", "reason": "a shift lead picks and approves reason codes"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["create", "read", "update"], "collection": "correction_reasons", "reason": "the codes are data a shop extends: a manager adds a code or retires one (active false), never deletes one a record cites"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["create", "read", "update"], "collection": "correction_reasons", "reason": "the owner extends the shop's reason codes, as a manager does"},
+    {"effect": "allow", "principal": "role:cashier", "actions": ["execute"], "object_id": "action_counter_void", "reason": "taking an item off an UNPAID sale is till work: a cashier voids with a reason code, and the void changes the order and its invoice together. After payment the action refuses and a correction (with its approvals) is the only route"},
+    {"effect": "allow", "principal": "role:shift_lead", "actions": ["execute"], "object_id": "action_counter_void", "reason": "a shift lead does the till work a cashier does"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["execute"], "object_id": "action_counter_void", "reason": "a manager does the till work a cashier does"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["execute"], "object_id": "action_counter_void", "reason": "the owner does the till work a cashier does"}
+  ]
+}

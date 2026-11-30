@@ -1,0 +1,200 @@
+"""action_counter_void -- take an item off an unpaid sale, with a reason,
+from the order and its invoice together.
+
+POST {"order_line_id": "...", "reason_code": "customer_error", "note": "..."}
+
+**What was wrong (Corner Cup, a Haiku simulation of a counter cafe).** A
+cashier removing an item deleted the order line; the invoice kept billing
+it, because nothing linked the two documents and nothing asked why. After
+payment the same staff edited lines in place on each document separately.
+
+**What a void is.** The order line and every invoice line billing it
+(invoice_lines.order_line_id) go to quantity zero with voided_at,
+void_reason_code and voided_by stamped; the rows stay, so the receipt
+history still shows what was rung up and why it came off. Each document's
+totals are restated by exactly what the voided line stamped
+(object_corrections.void_restatement), never by re-folding the document.
+The locked check settled_line on both line collections accepts exactly this
+shape while nothing has been paid, and nothing once money has arrived: a
+paid sale is corrected by action_counter_correct, citing the line.
+
+**Who.** A cashier may void an unpaid line (execute grant: cashier, shift
+lead, manager, owner). The caller must be able to read the order through
+the permission engine; the writes are this object's, made in process, and
+attributed to the caller (actor "action_counter_void:<user>").
+
+**What it refuses, and why it does not guess.** A reason code that
+correction_reasons does not list for voids (data, so a shop adds its own); a
+line already voided; a paid bill; an issued bill with no invoice line linked
+to this order line (raised before checkout stamped the link -- voiding one
+document alone is the bug this exists to stop); and the two owner decisions
+object_corrections names: tax computed over the whole document, and a
+basket discount. Each refusal writes nothing.
+
+**Order of writes.** Every check runs first. The invoice lines are voided
+before the order line (the bill is what a customer pays from), each write a
+compare-and-set on the row as read; if a later write fails the answer says
+exactly which documents were changed, rather than claiming success.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+
+import object_access
+import object_collections
+import object_corrections
+import object_records
+import object_schemas
+
+ACTOR = "action_counter_void"
+
+
+def _base_dir():
+    return os.environ.get("DBBASIC_DATA_DIR", "data")
+
+
+def _fields(base, collection):
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base)
+    except Exception:
+        return set()
+    return {f.get("name") for f in schema.get("fields") or []}
+
+
+def _rows(base, collection):
+    try:
+        # access: every caller reaches this only after access.get on the order above; rows are filtered to that order
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+
+
+def POST(request):
+    text = object_corrections.text
+    base = _base_dir()
+    access = object_access.Access(request.get("_identity"), base_dir=base)
+    if not access.signed_in:
+        return {"status": 401, "error": "Sign in to void an item."}
+    line_id = text(request.get("order_line_id"))
+    if not line_id:
+        return {"status": 400, "error": "order_line_id is required."}
+    line = access.get("order_lines", line_id)
+    if line is None:
+        return {"status": 404, "error": f"No order line {line_id}."}
+    order = access.get("orders", text(line.get("order_id")))
+    if order is None:
+        return {"status": 404, "error": f"No order for line {line_id}."}
+    if text(line.get("voided_at")):
+        return {"status": 409, "error": "That item was already voided.",
+                "voided_at": line.get("voided_at"),
+                "void_reason_code": line.get("void_reason_code")}
+
+    # access: reason codes are shop configuration every staff role reads
+    reasons = object_records.read_collection_records("correction_reasons", base_dir=base)
+    reason, why = object_corrections.find_reason(reasons, request.get("reason_code"), "void")
+    if reason is None:
+        return {"status": 422, "error": why}
+
+    invoices = [inv for inv in object_corrections.bills_for_order(order, _rows(base, "invoices"))
+                if access.can("read", "invoices", inv)]
+    payments = _rows(base, "payments")
+    received = object_corrections.received_cents([i.get("id") for i in invoices], payments)
+    if received > 0:
+        return {"status": 409,
+                "error": ("This sale has been paid, so an item is not voided. Correct it with "
+                          "a line refund or credit note citing the item "
+                          "(action_counter_correct)."),
+                "received_cents": received}
+    issued = [inv for inv in invoices if object_corrections.issued(inv)]
+    # An invoice already sent to a trading partner's box (app-exchange) is in
+    # their books as it was signed; restating ours alone would make the two
+    # sets of books disagree. The exchange corrects a sent document with a
+    # new one -- a credit note citing the line -- never a second copy.
+    sent = sorted({text(row.get("partner_domain")) for row in _rows(base, "exchange_outbox")
+                   if text(row.get("source_collection")) == "invoices"
+                   and text(row.get("source_record_id")) in {text(i.get("id")) for i in issued}
+                   and text(row.get("document_type")) == "invoice"})
+    if sent:
+        return {"status": 409,
+                "error": (f"This invoice was sent to {', '.join(sent)} through the exchange, so "
+                          f"voiding a line here would leave their books billing it. Nothing was "
+                          f"voided; issue a credit note citing the item instead."),
+                "sent_to": sent}
+    all_invoice_lines = _rows(base, "invoice_lines")
+    billing = [row for row in all_invoice_lines
+               if text(row.get("order_line_id")) == line_id
+               and text(row.get("invoice_id")) in {text(i.get("id")) for i in issued}
+               and access.can("read", "invoice_lines", row)]
+    billed_invoices = {text(row.get("invoice_id")) for row in billing}
+    unlinked = [text(inv.get("id")) for inv in issued if text(inv.get("id")) not in billed_invoices]
+    if unlinked:
+        return {"status": 409,
+                "error": ("This order's invoice has no line linked to this item (it was raised "
+                          "before invoice lines named the order line they bill), so voiding the "
+                          "order alone would leave the invoice billing it. Nothing was voided; "
+                          "void the invoice and raise a new one."),
+                "invoice_ids": unlinked}
+
+    # The restatements, decided before anything is written.
+    order_lines = [row for row in _rows(base, "order_lines")
+                   if text(row.get("order_id")) == text(order.get("id"))]
+    try:
+        order_changes = object_corrections.void_restatement(
+            order, line, [row for row in order_lines if text(row.get("id")) != line_id])
+        invoice_changes = {}
+        for row in billing:
+            invoice = next(i for i in issued if text(i.get("id")) == text(row.get("invoice_id")))
+            siblings = [r for r in all_invoice_lines
+                        if text(r.get("invoice_id")) == text(invoice.get("id"))
+                        and text(r.get("id")) != text(row.get("id"))]
+            invoice_changes[text(invoice.get("id"))] = object_corrections.void_restatement(
+                invoice, row, siblings)
+    except object_corrections.VoidRefused as exc:
+        return {"status": 409, "error": str(exc)}
+
+    who = access.user_id
+    when = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    actor = f"{ACTOR}:{who}"
+    reason_code = text(reason.get("code"))
+    note = text(request.get("note"))[:300]
+    done = []
+    try:
+        for row in billing:
+            # access: system write after access check above (the caller read this invoice line)
+            object_records.update_collection_record(
+                "invoice_lines", row["id"],
+                object_corrections.voided(row, when=when, reason_code=reason_code, by=who,
+                                          fields=_fields(base, "invoice_lines")),
+                base_dir=base, actor=actor, preserve_read_only=True,
+                expected_rev=object_records.compute_record_rev(row))
+            done.append(f"invoice_lines/{row['id']}")
+        for invoice_id, changes in invoice_changes.items():
+            # access: system write after access check above (the caller read this invoice)
+            object_records.update_collection_record(
+                "invoices", invoice_id, changes, base_dir=base, actor=actor)
+            done.append(f"invoices/{invoice_id}")
+        # access: system write after access check above (access.get on the order line)
+        object_records.update_collection_record(
+            "order_lines", line_id,
+            object_corrections.voided(line, when=when, reason_code=reason_code, by=who,
+                                      fields=_fields(base, "order_lines")),
+            base_dir=base, actor=actor, preserve_read_only=True,
+            expected_rev=object_records.compute_record_rev(line))
+        done.append(f"order_lines/{line_id}")
+        # access: system write after access check above (access.get on the order)
+        object_records.update_collection_record(
+            "orders", order["id"], order_changes, base_dir=base, actor=actor)
+        done.append(f"orders/{order['id']}")
+    except Exception as exc:  # noqa: BLE001 -- say exactly what landed
+        status = getattr(exc, "status", None) or 409
+        return {"status": status if isinstance(status, int) and 400 <= status < 600 else 409,
+                "error": (f"The void stopped part way: {str(exc)[:200]}. "
+                          + (f"Already changed: {', '.join(done)}." if done
+                             else "Nothing was changed.")),
+                "changed": done}
+    return {"status": 200, "ok": True, "order_line_id": line_id,
+            "reason_code": reason_code, "note": note, "voided_by": who, "voided_at": when,
+            "invoice_line_ids": [row["id"] for row in billing],
+            "order_totals": order_changes, "invoice_totals": invoice_changes}

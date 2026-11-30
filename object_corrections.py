@@ -206,3 +206,95 @@ def line_refusal(*, kind: str, action: str, existing: Mapping[str, Any] | None,
                 f"which keeps the order and its invoice in step. Changed: "
                 f"{', '.join(touched)}.")
     return None
+
+
+# --- reason codes ---------------------------------------------------------------
+
+ACTS = ("void", "refund", "credit_note", "goodwill", "remake", "waste")
+TRUE = ("true", "1", "yes", "on")
+
+
+def truthy(value: Any) -> bool:
+    return text(value).lower() in TRUE
+
+
+def find_reason(reasons: Iterable[Mapping[str, Any]], code: str, act: str) -> tuple[dict | None, str]:
+    """(the correction_reasons row, "") or (None, why). The codes are data
+    (app-counter's correction_reasons), so the refusal lists what may be
+    cited instead of a schema enum doing it."""
+    code = text(code)
+    usable = []
+    found = None
+    for row in reasons:
+        acts = {a.strip() for a in text(row.get("applies_to")).split(",") if a.strip()}
+        if not truthy(row.get("active") or "true") or act not in acts:
+            continue
+        usable.append(text(row.get("code")))
+        if text(row.get("code")) == code:
+            found = dict(row)
+    if found is not None:
+        return found, ""
+    listed = ", ".join(sorted(usable)) or "none are configured"
+    if not code:
+        return None, f"A reason code is required for a {act.replace('_', ' ')}: {listed}."
+    return None, (f"'{code}' is not a reason a {act.replace('_', ' ')} may cite. "
+                  f"Use one of: {listed} (a manager adds codes in correction_reasons).")
+
+
+# --- a void restates a document by exactly the voided line ---------------------
+
+
+class VoidRefused(Exception):
+    """The void cannot be applied without deciding something that is the
+    owner's to decide (tax basis, a discount's basis)."""
+
+
+def void_restatement(document: Mapping[str, Any], line: Mapping[str, Any],
+                     siblings: Iterable[Mapping[str, Any]] = ()) -> dict[str, str]:
+    """The total fields a document takes when `line` is voided, by subtracting
+    exactly what the line itself stamped -- never by re-folding the document,
+    because a fold must not replace a value it cannot reproduce (AGENTS.md).
+
+    Refuses (VoidRefused) where the answer depends on an open owner decision:
+    - the document carries tax that no line states (checkout computes tax
+      once over the whole sale): how much of it belonged to this line is the
+      tax-basis-and-rounding decision tests/test_findings_handlers holds as
+      strict xfails (M1, M18);
+    - the document carries a discount line (a promotion, applied to the
+      basket and rounded once): whether it shrinks with the basket is the
+      same kind of decision.
+    `siblings` are the document's other lines (a discount line is negative).
+    """
+    states_rate = cents(line.get("tax_rate_bps")) > 0
+    line_total = cents(line.get("line_total_cents"))
+    line_tax = cents(line.get("line_tax_cents")) if states_rate else 0
+    if not states_rate and cents(document.get("tax_cents")) != 0:
+        raise VoidRefused(
+            "This sale's tax was worked out over the whole bill, not per line, so how "
+            "much of it this item carried is not recorded. Restating the tax when a line "
+            "is removed is a decision the shop owner has not made yet (tax basis and "
+            "rounding); nothing was voided. Refund the line after payment instead, or "
+            "ask the owner to decide.")
+    if any(cents(row.get("unit_price_cents")) < 0 or cents(row.get("line_total_cents")) < 0
+           for row in siblings):
+        raise VoidRefused(
+            "This bill carries a discount worked out over the whole basket, and whether "
+            "it shrinks when an item is removed is a decision the shop owner has not made "
+            "yet; nothing was voided.")
+    return {
+        "subtotal_cents": str(cents(document.get("subtotal_cents")) - line_total),
+        "tax_cents": str(cents(document.get("tax_cents")) - line_tax),
+        "total_cents": str(cents(document.get("total_cents")) - line_total - line_tax),
+    }
+
+
+def voided(line: Mapping[str, Any], *, when: str, reason_code: str, by: str,
+           fields: Iterable[str]) -> dict[str, str]:
+    """The changes that void a line: quantity and amounts to zero, the
+    reason, the time and the person. Only fields the schema declares."""
+    have = set(fields)
+    out = {"quantity": "0", "voided_at": when, "void_reason_code": reason_code, "voided_by": by}
+    for field in ("line_total_cents", "line_tax_cents", "line_discount_cents"):
+        if field in have and text(line.get(field)) not in ("",):
+            out[field] = "0"
+    return {k: v for k, v in out.items() if k in have}

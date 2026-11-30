@@ -1,0 +1,7 @@
+id	code	label	applies_to	charge_was_correct	needs_manager	customer_wording	active	owner_id	created_at
+reason-wrong-item-by-staff	wrong_item_by_staff	Wrong item made or rung up by staff	void,refund,credit_note,remake,waste	false	false	Sorry, that was our mistake.	true
+reason-customer-error	customer_error	Customer ordered the wrong thing	void,refund,credit_note,remake,waste	true	false	No problem, we have changed it for you.	true
+reason-quality	quality	Not up to standard	void,refund,credit_note,goodwill,remake,waste	false	false	Sorry it was not right. We have made it good.	true
+reason-partly-eaten	partly_eaten	Partly eaten and returned	refund,credit_note,goodwill,waste	true	true	We are sorry you did not enjoy it.	true
+reason-goodwill	goodwill	Goodwill: charged correctly, given anyway	refund,credit_note,goodwill	true	true	This one is on us.	true
+reason-remake	remake	Remade for the customer	remake,waste	true	false	We have made you a fresh one.	true

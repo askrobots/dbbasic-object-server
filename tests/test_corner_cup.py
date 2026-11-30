@@ -22,7 +22,7 @@ from scripts.try_package import Sandbox
 ROOT = Path(__file__).resolve().parents[1]
 
 PACKAGES = ["app-shop", "app-pickup", "app-payments", "app-settings",
-            "app-disputes", "app-kitchen"]
+            "app-disputes", "app-kitchen", "app-counter"]
 
 
 def _put(box, collection, **row):
@@ -250,3 +250,99 @@ def test_the_line_freeze_checks_are_declared_on_both_line_schemas():
         checks = {c["object"]: c for c in schema["locked_checks"]}
         assert checks[obj]["lock"] == "ledger"
         assert checks[obj]["on"]["delete"] is True
+
+
+# --- 3. a void takes an item off the order and its invoice together ------------------
+
+
+def _void(box, line_id, reason="customer_error", user="cara", **extra):
+    return box.call(user, "POST", "/objects/action_counter_void",
+                    {"order_line_id": line_id, "reason_code": reason, **extra})
+
+
+def _line_of(box, sale, product_id):
+    return next(row for row in _lines(box, "order_lines", "order_id", sale["order_id"])
+                if row["product_id"] == product_id)
+
+
+def test_a_cashier_voids_an_unpaid_item_from_the_order_and_its_invoice_together(cafe):
+    """Corner Cup deleted the tea from an unpaid order and the invoice kept
+    billing it. A void zeroes both lines, records why and who, and restates
+    both totals by exactly that line."""
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    tea = _line_of(cafe, sale, "tea")
+    status, body = _void(cafe, tea["id"], note="changed their mind")
+    assert status == 200, body
+    order_line = _get(cafe, "order_lines", tea["id"])
+    invoice_line = next(row for row in _lines(cafe, "invoice_lines", "invoice_id", sale["invoice_id"])
+                        if row["order_line_id"] == tea["id"])
+    for row in (order_line, invoice_line):
+        assert row["quantity"] == "0" and row["line_total_cents"] == "0"
+        assert row["void_reason_code"] == "customer_error"
+        assert row["voided_by"] == "cara" and row["voided_at"]
+    order = _get(cafe, "orders", sale["order_id"])
+    invoice = _get(cafe, "invoices", sale["invoice_id"])
+    assert order["total_cents"] == invoice["total_cents"] == "650"
+    assert invoice["balance_due_cents"] == "650"
+    # Both rows are still there: the history shows what was rung up.
+    assert len(_lines(cafe, "order_lines", "order_id", sale["order_id"])) == 2
+    status, body = _void(cafe, tea["id"])
+    assert status == 409 and "already voided" in body["error"]
+
+
+def test_a_void_needs_a_reason_code_the_shop_lists(cafe):
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    tea = _line_of(cafe, sale, "tea")
+    for reason in ("", "because", "goodwill"):     # goodwill is not a void reason
+        status, body = _void(cafe, tea["id"], reason=reason)
+        assert status == 422, (reason, body)
+        assert "customer_error" in body["error"]
+    # Codes are data: a manager adds one and it can be cited.
+    status, body = cafe.call("mo", "POST", "/collections/correction_reasons/records",
+                             {"code": "spilled", "label": "Spilled at the counter",
+                              "applies_to": "void,waste"})
+    assert status == 201, body
+    status, body = _void(cafe, tea["id"], reason="spilled")
+    assert status == 200, body
+    status, body = cafe.call("cara", "POST", "/collections/correction_reasons/records",
+                             {"code": "whim", "label": "Whim", "applies_to": "void"})
+    assert status == 403, body
+
+
+def test_a_paid_item_is_not_voided(cafe):
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    _pay(cafe, sale["invoice_id"])
+    status, body = _void(cafe, _line_of(cafe, sale, "tea")["id"])
+    assert status == 409 and "action_counter_correct" in body["error"]
+
+
+def test_the_void_fields_cannot_be_typed_over_the_api(cafe):
+    """read_only: a PUT cannot fake a void (and skip the invoice)."""
+    cafe.add_user("shop", roles=["manager"])
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    tea = _line_of(cafe, sale, "tea")
+    status, body = cafe.call("shop", "PUT", f"/collections/order_lines/records/{tea['id']}",
+                             {"quantity": "0", "line_total_cents": "0",
+                              "voided_at": "2026-11-30T10:00:00Z",
+                              "void_reason_code": "customer_error"})
+    assert status in (400, 403, 409), body
+    assert _get(cafe, "order_lines", tea["id"])["quantity"] == "1"
+
+
+def test_a_void_refuses_where_the_tax_was_worked_out_over_the_whole_bill(cafe):
+    """Restating document-level tax for one line is the owner's open
+    tax-basis decision: the void refuses and changes nothing."""
+    _setting(cafe, "shop.tax_rate_bps", "1000")
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    tea = _line_of(cafe, sale, "tea")
+    before = _get(cafe, "invoices", sale["invoice_id"])
+    status, body = _void(cafe, tea["id"])
+    assert status == 409 and "tax" in body["error"], body
+    assert _get(cafe, "invoices", sale["invoice_id"]) == before
+    assert _get(cafe, "order_lines", tea["id"])["quantity"] == "1"
+
+
+def test_a_customer_cannot_void(cafe):
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    status, body = _void(cafe, _line_of(cafe, sale, "tea")["id"], user="cust")
+    assert status == 403, body

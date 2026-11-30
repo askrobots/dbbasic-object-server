@@ -1,0 +1,39 @@
+{
+  "id": "app-counter",
+  "name": "Counter",
+  "version": "0.1.0",
+  "description": "Counter service after the sale: voids, corrections, goodwill, remakes and waste, for a cafe or any shop that hands things over the counter. Built from what a Haiku simulation of a counter cafe (Corner Cup) found: paid lines edited in place on the order and the invoice separately, voids that left the invoice billing the item, refunds with no line and no reason code, and staff who all used the owner's login. The doctrine it applies: an issued or paid document is not edited in place, corrections are new records citing the line they correct (docs/logic-decisions.md #3), and a void is the one change an unpaid line takes, on both documents at once. 0.1.0: correction_reasons (the reason codes, as data a manager extends) and action_counter_void (a cashier takes an item off an unpaid sale with a reason; the order line and the invoice line billing it go to zero together and both documents' totals are restated by exactly that line).",
+  "compatibility": {
+    "dbbasic_object_server": ">=0.1.0"
+  },
+  "dependencies": [
+    "app-orders",
+    "app-invoices",
+    "app-payments",
+    "app-settings"
+  ],
+  "objects": [
+    {
+      "id": "action_counter_void",
+      "path": "objects/action/counter_void.py"
+    }
+  ],
+  "schemas": [
+    {
+      "collection": "correction_reasons",
+      "path": "schemas/correction_reasons.json"
+    }
+  ],
+  "permissions": [
+    {
+      "path": "permissions/rules.json"
+    }
+  ],
+  "seed": [
+    {
+      "collection": "correction_reasons",
+      "path": "seed/correction_reasons.tsv"
+    }
+  ],
+  "migrations": []
+}
