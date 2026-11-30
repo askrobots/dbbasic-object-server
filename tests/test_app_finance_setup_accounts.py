@@ -61,7 +61,9 @@ def _accounts_for(data_dir, entity_id):
 def test_each_mode_seeds_its_chart_owned_and_scoped(tmp_path, monkeypatch):
     data_dir = _install(tmp_path)
     mod = _load_object(data_dir, monkeypatch)
-    for mode, count in (("simple", 2), ("standard", 15), ("double_entry", 29)):
+    # double_entry: 29, plus Barter Clearing and the two contra-COGS accounts
+    # (decision 6, 2026-11-30).
+    for mode, count in (("simple", 2), ("standard", 15), ("double_entry", 32)):
         eid = _entity(data_dir, "7", mode)
         status, body = _post(mod, "7", eid)
         assert status == 200 and body["mode"] == mode and body["created"] == count

@@ -44,12 +44,19 @@ _DOUBLE_ENTRY = [
     ("asset", "Cash", "1010"), ("asset", "Checking Account", "1020"),
     ("asset", "Savings Account", "1030"), ("asset", "Accounts Receivable", "1100"),
     ("asset", "Inventory", "1200"), ("asset", "Equipment", "1500"),
-    ("asset", "Prepaid Expenses", "1510"), ("liability", "Accounts Payable", "2100"),
+    ("asset", "Prepaid Expenses", "1510"), ("asset", "Barter Clearing", "1290"),
+    ("liability", "Accounts Payable", "2100"),
     ("liability", "Credit Card", "2200"), ("liability", "Sales Tax Payable", "2300"),
     ("liability", "Loans Payable", "2400"), ("equity", "Owner's Equity", "3100"),
     ("equity", "Retained Earnings", "3200"), ("equity", "Owner's Draw", "3300"),
     ("income", "Sales Revenue", "4100"), ("income", "Service Revenue", "4200"),
     ("income", "Other Income", "4900"), ("expense", "Cost of Goods Sold", "5000"),
+    # Contra-COGS (decision 6, 2026-11-30): scrap proceeds and supplier
+    # rebates bring the cost of what was sold down; expense-type accounts
+    # that carry a credit balance, so the income statement nets them against
+    # cost of goods instead of calling them income.
+    ("expense", "Scrap Sales (contra-COGS)", "5010"),
+    ("expense", "Vendor Rebates (contra-COGS)", "5020"),
     ("expense", "Rent", "5100"), ("expense", "Utilities", "5200"),
     ("expense", "Software & Subscriptions", "5300"), ("expense", "Marketing", "5400"),
     ("expense", "Travel", "5500"), ("expense", "Meals & Entertainment", "5600"),

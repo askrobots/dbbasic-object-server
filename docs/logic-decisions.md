@@ -314,6 +314,17 @@ code names the decision.
   registered grants retracted, owner fallback off), the trial balance,
   statements and journal reversal (the whole books for a keeper).
 
+### 16. Scrap and rebates are contra-COGS; a barter is a sale and a purchase
+
+- **Decision:** Scrap proceeds and vendor rebates reduce cost of goods sold
+  (expense-type accounts with a credit balance), never income. A barter is
+  a sale and a purchase, each at fair value, taxable, booked through a
+  clearing account; what is left in clearing is what the two sides still
+  owe each other.
+- **Applies to:** action_record_contra_cogs, action_record_barter (keepers
+  only), the double-entry chart (Barter Clearing 1290, Scrap Sales 5010,
+  Vendor Rebates 5020).
+
 ### Open: not settled by these decisions
 
 Written down rather than invented; each refuses (fails closed) today.
@@ -345,6 +356,10 @@ Written down rather than invented; each refuses (fails closed) today.
   books carry the credit against revenue while the deferral is released in
   full. Whether the credit should reverse Deferred Revenue first is not
   decided.
+- **Input tax on what a barter brings in.** The sale side charges tax at
+  fair value; the purchase side is booked at fair value with no input tax,
+  because whether the shop may reclaim tax on what it received depends on
+  its jurisdiction and registration.
 
 ---
 
