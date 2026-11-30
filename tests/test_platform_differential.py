@@ -94,6 +94,16 @@ def _extract_baseline(ref: str, dest: Path) -> None:
     dest.mkdir(parents=True)
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
         tar.extractall(dest, filter="data")
+    # Both runs install TODAY's packages, and a package may import a root
+    # module the baseline commit did not have yet (object_corrections, which
+    # app-orders' and app-invoices' line checks import). Without it the
+    # baseline answers every such write 503 "check could not be loaded" and
+    # the whole session diverges from there. A module the baseline lacks
+    # cannot be the code under comparison, so it is supplied as it is today;
+    # every module the baseline DID have is still the baseline's own.
+    for module in sorted(ROOT.glob("*.py")):
+        if not (dest / module.name).exists():
+            (dest / module.name).write_bytes(module.read_bytes())
 
 
 def _record(tree: Path, work: Path, out: Path) -> list[list]:
