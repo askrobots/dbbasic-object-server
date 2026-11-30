@@ -303,6 +303,9 @@ Everything after the `2026.11v3` tag.
   documents is running, whether totals are kept up to date automatically,
   who can send and who can confirm payments, partners waiting, and missing
   apps. `a8cbf37`
+- **How to do all of the above, written down**, with what is still not
+  built and which decisions are still the owner's (whether a fully credited
+  invoice reads "paid", among them). `b70ce06`
 
 ### Getting your data out
 
