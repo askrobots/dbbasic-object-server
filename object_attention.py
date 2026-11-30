@@ -32,6 +32,17 @@ threshold may name an app_settings key with a default
 the stuck-parcel provider read its threshold that way, and a number of
 days read by key is configuration, not an expression.
 
+What the second round (invoices, parcels, mailboxes) did NOT need, and so
+did not get: a case-insensitive operator (the write path stores a boolean
+as exactly `true`/`false`, so `"ok": "false"` is exact), a `not_in` (a
+list of `ne`, or -- where the condition must also serve the index -- the
+enum's complement written out as an `in`, pinned by a test against the
+schema), and a "before today" (`older_than_days` 1 on a date). What it
+refused: a field that falls back to another field, a distinct count over
+such a fallback, arithmetic between fields, minutes against a naive local
+clock. Those stay code (docs/package-authoring.md lists the five
+providers and why), and their numbers are gated, below.
+
 **Counted for the viewer, through the permission engine.** The old
 providers ran in the daemon with no identity and their numbers were shown
 to every signed-in user: "Expenses to approve: 3, 1,240.00 awaiting

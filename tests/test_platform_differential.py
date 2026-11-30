@@ -57,8 +57,12 @@ BASELINE_ENV = "DBBASIC_DIFFERENTIAL_BASELINE"
 # re-read everything; it passed against that baseline up to ba041f3. From
 # 504814f, package manifests may declare attention counts (collection + where),
 # which c145348's package loader refuses, so the session cannot install there.
-# 504814f is the first tree that loads today's packages.
-DEFAULT_BASELINE = "504814f"
+# 504814f is the first tree that loads today's packages. From the commit after
+# 143d5c1, app-shipping reads its stuck-parcel threshold from a setting
+# (older_than_days {"setting", "default"}) and app-mail-sync's detail is a
+# fixed sentence, both of which 504814f's loader refuses; 143d5c1 added them,
+# and against 504814f it differed in none of its 2,290 responses.
+DEFAULT_BASELINE = "143d5c1"
 
 # An instant: ISO-8601 with or without fraction and zone, or the compact
 # form backup file names use (20261129T040600910545Z). Each thing masked is a

@@ -438,6 +438,16 @@ row"}`). `format` (sums only): `integer` (default), `cents` (`1,234.56`),
 `dollars` (`$1234.56`), `hours` (seconds as hours, one decimal). Integer
 arithmetic throughout.
 
+**Booleans need no case-insensitive operator.** The write path stores a
+`boolean` field as exactly `true` or `false` (or blank), so "enabled,
+where blank means enabled" is `{"op": "in", "value": ["true", ""]}` and
+"failed" is `"ok": "false"`. **"Not one of these" over an `enum`** that
+must also serve as the index is the complement written out — `"status":
+{"op": "in", "value": ["sent", "partial", "overdue", ""]}` — with a test
+that the list plus the excluded values is the enum plus blank, so a value
+added to the enum later fails a test instead of silently dropping out of
+the count (`tests/test_app_invoices_package.py`).
+
 **Counted for the viewer, through the permission engine.** A declared
 count is the number of matching rows *the person looking* may read
 (`object_access.Access.visible`, the same per-row question the record API
@@ -465,7 +475,16 @@ fields (how far below its reorder point the worst shelf is), one field
 standing in for another (a run's `started_at`, else its `created_at`), or
 a comparison the row-filter language does not have (a naive local
 datetime against the wall clock, in minutes). Those are loops, functions
-and expressions, and configuration never gets them.
+and expressions, and configuration never gets them. The five providers
+that remain, and why:
+
+| Provider | Why it is code |
+|---|---|
+| `orders_to_pick` | ordered minus shipped, across orders, order lines, shipments and shipment lines |
+| `pos_short_received` | the detail folds receipts and receipt lines against order lines |
+| `products_to_reorder` | the detail is `reorder_point - on_hand` |
+| `pickup_orders_overdue` | "not ready" has no index-able equality (it is the whole order history), `promised_at` is local wall-clock time, and the detail is in minutes |
+| `scheduler_failures` | `started_at` falling back to `created_at`, distinct tasks by `task_id` falling back to `object_id`; scheduler runs are admin-read only, so gating it loses nobody |
 
 ### Who sees a provider's number
 

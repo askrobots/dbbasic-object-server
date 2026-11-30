@@ -25,6 +25,7 @@ import shutil
 from datetime import date, timedelta
 
 from conftest import stage_collection
+from test_attention_declared import shipped_count
 
 import object_connectors
 import object_execution
@@ -158,8 +159,9 @@ def buy_label(objects_root, **payload):
     return run(objects_root, "action_buy_label", "POST", payload)
 
 
-def attention(objects_root):
-    return run(objects_root, "system_shipment_attention", "COUNT", {})
+def attention(data_dir):
+    """The declared stuck-parcel count, as an admin (the whole queue) sees it."""
+    return shipped_count("app-shipping", "shipments_stuck_in_transit", data_dir)
 
 
 def fulfil(objects_root, shipment_id):
@@ -579,7 +581,7 @@ def test_the_stuck_count_keys_on_in_transit_and_on_age(tmp_path, monkeypatch):
     shipment(data_dir, "inbound", direction="inbound", status="in_transit",
              shipped_on=days_ago(30))
 
-    result = attention(objects_root)
+    result = attention(data_dir)
     assert result["count"] == 1
     assert result["detail"] == "oldest 24 days out"
 
@@ -587,20 +589,26 @@ def test_the_stuck_count_keys_on_in_transit_and_on_age(tmp_path, monkeypatch):
 def test_the_stuck_threshold_is_a_setting(tmp_path, monkeypatch):
     data_dir, objects_root = shop(tmp_path, monkeypatch, stuck_days="3")
     shipment(data_dir, "four-days", status="in_transit", shipped_on=days_ago(4))
-    assert attention(objects_root)["count"] == 1
+    assert attention(data_dir)["count"] == 1
 
     data_dir, objects_root = shop(tmp_path / "b", monkeypatch, stuck_days="30")
     shipment(data_dir, "four-days", status="in_transit", shipped_on=days_ago(4))
-    assert attention(objects_root)["count"] == 0
+    assert attention(data_dir)["count"] == 0
 
 
-def test_the_count_is_zero_where_shipping_is_not_installed(tmp_path, monkeypatch):
-    """The pass runs every few minutes on every box; an app nobody installed
-    must not log an error each time."""
-    monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "empty"))
-    objects_root = tmp_path / "objects"
-    shutil.copytree(SHIPPING / "objects", objects_root, dirs_exist_ok=True)
-    assert attention(objects_root) == {"count": 0}
+def test_a_setting_that_is_not_a_whole_number_of_days_reads_as_the_default(
+        tmp_path, monkeypatch):
+    """A typo in the setting must not light every parcel up, or none."""
+    data_dir, objects_root = shop(tmp_path, monkeypatch, stuck_days="soon")
+    shipment(data_dir, "nine-days", status="in_transit", shipped_on=days_ago(9))
+    shipment(data_dir, "ten-days", status="in_transit", shipped_on=days_ago(10))
+    assert attention(data_dir) == {"count": 1, "detail": "oldest 10 days out"}
+
+
+def test_the_count_is_zero_where_shipping_is_not_installed(tmp_path):
+    """The home page reads it on every box; an app nobody installed must
+    count nothing rather than raise."""
+    assert attention(tmp_path / "empty") == {"count": 0, "detail": ""}
 
 
 # --- what the manifest declares ----------------------------------------------------------
@@ -614,7 +622,9 @@ def test_the_poll_is_declared_hourly_and_the_count_opens_a_real_index():
     assert "hourly" in schedule["description"].lower()
 
     source = package["attention"][0]
-    assert source["object_id"] == "system_shipment_attention"
+    assert source["collection"] == "shipments" and not source["object_id"]
+    assert json.loads(source["where"])["shipped_on"]["value"] == {
+        "setting": "carrier.stuck_days", "default": 10}
     assert source["severity"] == "warning"
     assert source["path"] == "/shipments"                # no query string
     assert source["nav_id"] == "shipments"

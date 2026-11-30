@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 
+import object_mail
 import object_packages
 import object_permissions
 import object_schemas
@@ -37,8 +38,8 @@ def _policy():
 def test_the_manifest_normalizes_and_depends_on_app_messaging():
     package = object_packages.get_package("app-mail-sync", root=PACKAGES_ROOT)
     assert {s["collection"] for s in package["schemas"]} == set(COLLECTIONS)
-    assert {o["id"] for o in package["objects"]} == {"system_mail_sync", "system_mail_sync_attention",
-                                                    "site_mail_accounts"}
+    # 0.1.0 shipped system_mail_sync_attention; 0.2.0 declares that count.
+    assert {o["id"] for o in package["objects"]} == {"system_mail_sync", "site_mail_accounts"}
     assert package["dependencies"] == [{"id": "app-messaging", "version": None}]
 
 
@@ -50,9 +51,18 @@ def test_the_sync_is_a_declared_schedule_so_a_rebuilt_box_keeps_it():
 
 def test_failing_accounts_are_a_declared_attention_queue():
     attention = _manifest()["attention"]
-    assert [(a["id"], a["object_id"], a["path"], a["severity"]) for a in attention] == [
-        ("mail_accounts_failing", "system_mail_sync_attention", "/mail/accounts",
-         "warning")]
+    assert [(a["id"], a["collection"], a["path"], a["severity"]) for a in attention] == [
+        ("mail_accounts_failing", "mail_accounts", "/mail/accounts", "warning")]
+    assert "object_id" not in attention[0]
+
+
+def test_the_declared_threshold_is_object_mail_attention_after():
+    """The manifest cannot import a constant, so it states the number; this
+    is what keeps the two from drifting apart."""
+    [entry] = _manifest()["attention"]
+    assert entry["where"]["sync_attempts"] == {"op": "gte", "value": object_mail.ATTENTION_AFTER}
+    assert entry["detail"]["text"] == (
+        f"failed {object_mail.ATTENTION_AFTER} or more syncs in a row")
 
 
 def test_install_registers_schemas_objects_and_the_schedule(tmp_path):

@@ -8,12 +8,15 @@ they may not see:
 - the label, link, door, group and severity of every migrated queue are
   the ones the old manifest declared;
 - for every viewer, the declared count and detail equal what the DELETED
-  provider (loaded from 3e3240c, the commit before the migration) answers
-  when it is shown only the rows that viewer may read. For an admin that
-  is the provider's answer over everything, i.e. exactly the old number;
+  provider (loaded from the commit before its migration: 3e3240c for the
+  first eight, b014147 for invoices, parcels and mailboxes) answers when
+  it is shown only the rows that viewer may read. For an admin that is the
+  provider's answer over everything, i.e. exactly the old number;
 - the one intended difference, stated rather than hidden: the old number
   was computed with no viewer and shown to every signed-in user, so a
   member with no grant used to see the whole queue and now sees nothing.
+  The providers that stay code keep their one number, now shown only to a
+  viewer who may read every row it was folded from (the last test).
 
 The data is the real packages' schemas and permission rules (installed,
 not copied), with rows for an admin, a manager, two members and a
@@ -38,18 +41,24 @@ import object_records
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES_ROOT = ROOT / "packages"
-BEFORE = "3e3240c"
+# The commit before each migration: the first eight queues were declared
+# after 3e3240c, the next three (which needed a threshold read from a
+# setting and a fixed-sentence detail) after b014147.
+FIRST, SECOND = "3e3240c", "b014147"
 
-# attention id -> (package, deleted provider path)
+# attention id -> (package, deleted provider path, the commit it is read from)
 MIGRATED = {
-    "expenses_to_approve": ("app-finance", "objects/system/expense_attention.py"),
-    "time_to_approve": ("app-timers", "objects/system/time_attention.py"),
-    "backorders_waiting": ("app-catalog", "objects/system/backorder_attention.py"),
-    "disputes_open": ("app-disputes", "objects/system/dispute_attention.py"),
-    "scans_to_confirm": ("app-intake", "objects/system/scan_attention.py"),
-    "returns_to_disposition": ("app-returns", "objects/system/return_attention.py"),
-    "runs_needing_review": ("app-runner", "objects/system/review_attention.py"),
-    "bank_lines_unmatched": ("app-banking", "objects/system/bank_attention.py"),
+    "expenses_to_approve": ("app-finance", "objects/system/expense_attention.py", FIRST),
+    "time_to_approve": ("app-timers", "objects/system/time_attention.py", FIRST),
+    "backorders_waiting": ("app-catalog", "objects/system/backorder_attention.py", FIRST),
+    "disputes_open": ("app-disputes", "objects/system/dispute_attention.py", FIRST),
+    "scans_to_confirm": ("app-intake", "objects/system/scan_attention.py", FIRST),
+    "returns_to_disposition": ("app-returns", "objects/system/return_attention.py", FIRST),
+    "runs_needing_review": ("app-runner", "objects/system/review_attention.py", FIRST),
+    "bank_lines_unmatched": ("app-banking", "objects/system/bank_attention.py", FIRST),
+    "invoices_overdue": ("app-invoices", "objects/system/invoice_attention.py", SECOND),
+    "shipments_stuck_in_transit": ("app-shipping", "objects/system/shipment_attention.py", SECOND),
+    "mail_accounts_failing": ("app-mail-sync", "objects/system/mail_sync_attention.py", SECOND),
 }
 
 VIEWERS = {
@@ -61,26 +70,29 @@ VIEWERS = {
 }
 
 
-def _git_show(path: str) -> str | None:
+def _git_show(before: str, path: str) -> str | None:
     try:
-        return subprocess.run(["git", "show", f"{BEFORE}:{path}"], cwd=ROOT, check=True,
+        return subprocess.run(["git", "show", f"{before}:{path}"], cwd=ROOT, check=True,
                               capture_output=True, text=True).stdout
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
 
 
-def _old_provider(package: str, path: str):
-    source = _git_show(f"packages/{package}/{path}")
+def _old_provider(package: str, path: str, before: str):
+    source = _git_show(before, f"packages/{package}/{path}")
     if source is None:
-        pytest.skip(f"{BEFORE} is not in this checkout's history")
+        pytest.skip(f"{before} is not in this checkout's history")
     spec = importlib.util.spec_from_loader(f"old_{package}_{Path(path).stem}", loader=None)
     module = importlib.util.module_from_spec(spec)
     exec(compile(source, path, "exec"), module.__dict__)
     return module
 
 
-def _old_manifest_entry(package: str, attention_id: str) -> dict:
-    manifest = json.loads(_git_show(f"packages/{package}/dbbasic-package.json"))
+def _old_manifest_entry(package: str, attention_id: str, before: str) -> dict:
+    source = _git_show(before, f"packages/{package}/dbbasic-package.json")
+    if source is None:
+        pytest.skip(f"{before} is not in this checkout's history")
+    manifest = json.loads(source)
     return next(entry for entry in manifest["attention"] if entry["id"] == attention_id)
 
 
@@ -149,6 +161,32 @@ def _rows():
             ("inbound", "received", _ago(9)), ("inbound", "received", _ago(2)),
             ("outbound", "received", _ago(20)), ("inbound", "authorized", _ago(10)),
             ("inbound", "received", _ago(7, 2)))]
+    # Parcels on the road, either side of the stuck threshold (the setting
+    # below says 7; the provider's default was 10), one with no handover
+    # date, one inbound and one merely shipped.
+    out["shipments"] += [
+        {"direction": direction, "status": status, "shipped_on": shipped, "order_id": "o1"}
+        for direction, status, shipped in (
+            ("outbound", "in_transit", _day(30)), ("outbound", "in_transit", _day(7)),
+            ("outbound", "in_transit", _day(6)), ("outbound", "in_transit", ""),
+            ("inbound", "in_transit", _day(20)), ("outbound", "shipped", _day(40)),
+            ("outbound", "in_transit", _day(12)), ("outbound", "in_transit", _day(8)))]
+    out["invoices"] = [
+        {"doc_type": doc_type, "status": status, "due_date": due, "number": f"INV-{index}",
+         "customer_name": "C"}
+        for index, (doc_type, status, due) in enumerate((
+            ("invoice", "sent", _day(10)), ("invoice", "overdue", _day(45)),
+            ("invoice", "paid", _day(30)), ("invoice", "draft", _day(60)),
+            ("quote", "sent", _day(20)), ("invoice", "partial", _day(1)),
+            ("invoice", "sent", _day(0)), ("invoice", "sent", ""),
+            ("credit_note", "sent", _day(5)), ("invoice", "void", _day(9)),
+            ("invoice", "overdue", _day(3)), ("invoice", "sent", _day(-4))))]
+    out["mail_accounts"] = [
+        {"enabled": enabled, "sync_attempts": attempts, "email_address": f"m{index}@x.test",
+         "host": "imap.x.test"}
+        for index, (enabled, attempts) in enumerate((
+            ("true", "3"), ("true", "7"), ("false", "4"), ("true", "2"),
+            ("true", "0"), ("", "3"), ("true", "3"), ("false", "9")))]
     out["template_runs"] = [
         {"status": status, "price_cents": price, "template_id": "t1", "handler": "h"}
         for status, price in (("needs_review", "1250"), ("needs_review", "0"),
@@ -183,7 +221,8 @@ def site(tmp_path_factory):
     objects.mkdir(parents=True)
     # app-nav first: a package installed before the registry exists has its
     # attention entries skipped, exactly as on a real box.
-    packages = ["app-nav"] + sorted({package for package, _ in MIGRATED.values()})
+    packages = ["app-nav", "app-settings"] + sorted(
+        {package for package, _, _ in MIGRATED.values()})
     for package in _closure(packages):
         object_packages.install_package(
             package, root=PACKAGES_ROOT, base_dir=data, object_roots=[objects])
@@ -202,16 +241,24 @@ def site(tmp_path_factory):
         for row in rows:
             object_records.create_collection_record(
                 collection, row, base_dir=data, preserve_read_only=True)
+    object_records.create_collection_record(
+        "app_settings", {"id": "stuck", "key": "carrier.stuck_days", "value": "7"}, base_dir=data)
     return data
 
 
 def _old_answer(module, data, identity, monkeypatch):
-    """The deleted provider's COUNT, shown only what `identity` may read."""
+    """The deleted provider's COUNT, shown only what `identity` may read.
+
+    Except app_settings: a threshold is the box's configuration, the same
+    for every viewer, and not one of the rows being counted. (A member may
+    not read app_settings; filtering it would have the old provider judge
+    their parcels against the default while the box says otherwise.)"""
     access = object_access.Access(identity, base_dir=data)
     real = object_records.read_collection_records
 
     def visible_only(collection, **kwargs):
-        return access.visible(collection, real(collection, **kwargs))
+        rows = real(collection, **kwargs)
+        return rows if collection == "app_settings" else access.visible(collection, rows)
 
     with monkeypatch.context() as patch:
         patch.setenv("DBBASIC_DATA_DIR", str(data))
@@ -225,7 +272,7 @@ def _new_rows(data, identity):
 
 
 def test_every_migrated_queue_is_now_a_declaration_and_its_provider_is_gone():
-    for attention_id, (package, path) in MIGRATED.items():
+    for attention_id, (package, path, _before) in MIGRATED.items():
         manifest = json.loads((PACKAGES_ROOT / package / "dbbasic-package.json").read_text())
         entry = next(e for e in manifest["attention"] if e["id"] == attention_id)
         assert "object_id" not in entry and entry["collection"], attention_id
@@ -235,8 +282,8 @@ def test_every_migrated_queue_is_now_a_declaration_and_its_provider_is_gone():
 
 @pytest.mark.parametrize("attention_id", sorted(MIGRATED))
 def test_label_link_door_group_and_severity_are_unchanged(site, attention_id):
-    package, _ = MIGRATED[attention_id]
-    old = _old_manifest_entry(package, attention_id)
+    package, _, before = MIGRATED[attention_id]
+    old = _old_manifest_entry(package, attention_id, before)
     row = object_records.get_collection_record("attention_sources", attention_id, base_dir=site)
     for field in ("label", "path", "nav_id", "group", "severity"):
         assert row[field] == (old.get(field) or {"group": "Apps", "severity": "normal"}.get(field, "")), field
@@ -249,9 +296,9 @@ def test_label_link_door_group_and_severity_are_unchanged(site, attention_id):
 @pytest.mark.parametrize("attention_id", sorted(MIGRATED))
 def test_the_declared_count_is_the_old_providers_over_what_the_viewer_may_read(
         site, attention_id, viewer, monkeypatch):
-    package, path = MIGRATED[attention_id]
+    package, path, before = MIGRATED[attention_id]
     identity = VIEWERS[viewer]
-    old = _old_answer(_old_provider(package, path), site, identity, monkeypatch)
+    old = _old_answer(_old_provider(package, path, before), site, identity, monkeypatch)
     new = _new_rows(site, identity)[attention_id]
     assert (int(new["count"]), new["detail"]) == (old["count"], old["detail"])
 
@@ -259,10 +306,10 @@ def test_the_declared_count_is_the_old_providers_over_what_the_viewer_may_read(
 @pytest.mark.parametrize("attention_id", sorted(MIGRATED))
 def test_an_admin_sees_exactly_the_number_the_provider_used_to_report(
         site, attention_id, monkeypatch):
-    package, path = MIGRATED[attention_id]
+    package, path, before = MIGRATED[attention_id]
     with monkeypatch.context() as patch:
         patch.setenv("DBBASIC_DATA_DIR", str(site))
-        old = _old_provider(package, path).COUNT({})
+        old = _old_provider(package, path, before).COUNT({})
     new = _new_rows(site, VIEWERS["admin"])[attention_id]
     assert old["count"] > 0, "the seed must give every queue something to count"
     assert (int(new["count"]), new["detail"]) == (old["count"], old.get("detail", ""))
@@ -273,10 +320,10 @@ def test_the_intended_difference_a_user_with_no_grant_no_longer_sees_the_queue(
         site, attention_id, monkeypatch):
     """Before: computed with no viewer, shown to every signed-in user. After:
     the rows this user may read, which is none."""
-    package, path = MIGRATED[attention_id]
+    package, path, before = MIGRATED[attention_id]
     with monkeypatch.context() as patch:
         patch.setenv("DBBASIC_DATA_DIR", str(site))
-        old = _old_provider(package, path).COUNT({})
+        old = _old_provider(package, path, before).COUNT({})
     assert old["count"] > 0
     assert _new_rows(site, VIEWERS["nobody"])[attention_id]["count"] == "0"
 
@@ -299,3 +346,29 @@ def test_the_menu_shows_an_admin_every_queue_and_a_member_only_their_own(site, m
     ann = {row["id"]: row for row in nav.POST({"_identity": VIEWERS["ann"]})["attention"]}
     assert ann["expenses_to_approve"]["count"] < admin["expenses_to_approve"]["count"]
     assert nav.POST({"_identity": {}})["attention"] == []
+
+
+# The providers that stay code (orders_to_pick, products_to_reorder, ... --
+# docs/package-authoring.md says why) still compute one number over every
+# row. The intended difference for them: it reaches only viewers who may
+# read all of those rows, which on the shipped rules is admins.
+STAYED_CODE = ("orders_to_pick", "products_to_reorder")
+
+
+def test_a_providers_global_number_reaches_only_viewers_who_read_every_row(site, monkeypatch):
+    for source_id in STAYED_CODE:
+        source = object_records.get_collection_record("attention_sources", source_id, base_dir=site)
+        assert json.loads(source["reads"]), source_id
+        object_records.create_collection_record("attention_counts", {
+            "id": source_id, "source_id": source_id, "label": source["label"],
+            "path": source["path"], "count": "3", "detail": "everybody's"}, base_dir=site)
+    try:
+        nav = _nav_entries(site, monkeypatch)
+        shown = {viewer: {row["id"] for row in nav.POST({"_identity": identity})["attention"]}
+                 for viewer, identity in VIEWERS.items()}
+        assert set(STAYED_CODE) <= shown["admin"]
+        for viewer in ("manager", "ann", "bob", "nobody"):
+            assert not set(STAYED_CODE) & shown[viewer], viewer
+    finally:
+        for source_id in STAYED_CODE:
+            object_records.delete_collection_record("attention_counts", source_id, base_dir=site)

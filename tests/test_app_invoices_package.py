@@ -59,10 +59,8 @@ def test_get_package_normalizes_app_invoices_manifest():
         # 0.8.0 time and materials: approved hours become one invoice, the
         # last mile of the consulting billing mode.
         "action_generate_tm_invoice",
-        # 0.9.0: invoices past their due date, counted for the home
-        # page's attention band -- a queue the calendar creates with
-        # no write happening, so nothing else announces it.
-        "system_invoice_attention",
+        # 0.9.0 shipped system_invoice_attention for invoices past their
+        # due date; 0.14.0 declares that count in the manifest instead.
     }
     assert package["permissions"] == [{"path": "permissions/rules.json"}]
     assert {entry["collection"] for entry in package["seed"]} == {
@@ -429,3 +427,24 @@ def test_no_disallowed_org_names_leak_into_the_package():
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         assert not banned.search(text), f"disallowed reference found in {path}"
+
+
+def test_the_overdue_count_names_every_unsettled_status():
+    """The declared overdue count says which statuses are still owed as a
+    list, because a list is what the index can read; the provider it
+    replaced said which were SETTLED (paid, void, draft -- a draft was never
+    sent, so it cannot be late). The two are the same only while the list
+    plus the settled three is the whole enum plus blank. A status added to
+    the enum later fails here rather than silently never being overdue."""
+    manifest = json.loads((APP_INVOICES_DIR / "dbbasic-package.json").read_text())
+    [entry] = [e for e in manifest["attention"] if e["id"] == "invoices_overdue"]
+    owed = set(entry["where"]["status"]["value"])
+    schema = json.loads((APP_INVOICES_DIR / "schemas" / "invoices.json").read_text())
+    [status] = [f for f in schema["fields"] if f["name"] == "status"]
+    [doc_type] = [f for f in schema["fields"] if f["name"] == "doc_type"]
+    assert entry["where"]["status"]["op"] == "in"
+    assert owed | {"paid", "void", "draft"} == set(status["enum"]) | {""}
+    assert not owed & {"paid", "void", "draft"}
+    # Blank means invoice, as it did in the provider; the default is invoice.
+    assert entry["where"]["doc_type"] == {"op": "in", "value": ["invoice", ""]}
+    assert doc_type["default"] == "invoice"

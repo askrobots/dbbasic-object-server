@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 from conftest import stage_collection
+from test_attention_declared import shipped_count
 
 import object_execution
 import object_mail
@@ -589,7 +590,7 @@ def test_a_refused_login_is_recorded_without_the_password_and_backs_off(box):
 def test_three_failures_in_a_row_are_counted_on_the_home_page(box):
     box.server.user("me@dove.test", password="something else")
     account(box)
-    assert run(box, "COUNT", "system_mail_sync_attention") == {"count": 0}
+    assert shipped_count("app-mail-sync", "mail_accounts_failing", box.data)["count"] == 0
     for _ in range(3):
         retry_now_keep = acct(box)["sync_attempts"]
         object_records.update_collection_record(
@@ -597,8 +598,8 @@ def test_three_failures_in_a_row_are_counted_on_the_home_page(box):
             base_dir=box.data, actor="test", preserve_read_only=True)
         run(box)
         assert int(acct(box)["sync_attempts"]) == int(retry_now_keep or 0) + 1
-    counted = run(box, "COUNT", "system_mail_sync_attention")
-    assert counted["count"] == 1
+    counted = shipped_count("app-mail-sync", "mail_accounts_failing", box.data)
+    assert counted == {"count": 1, "detail": "failed 3 or more syncs in a row"}
     assert "me@dove.test" not in json.dumps(counted), "the home page count names nobody"
 
 
