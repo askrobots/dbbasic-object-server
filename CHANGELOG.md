@@ -254,6 +254,19 @@ Everything after the `2026.11v3` tag.
   business's name.** Both are now for staff only, and the remittance check
   asks whether the person may record a payment before anything is written. A
   partner's purchase order never holds stock on the shelf. `25a1528`
+- **Ten kilograms of coffee and ten paper bags arrived as the same "10".**
+  Every line crossed as a count. Each line now says what its quantity counts,
+  in the international unit codes invoicing networks use (kilogram, litre,
+  bag, box, hour and so on), taken from the line or from the product's unit;
+  quantities can be fractional, like 10.5 kg; and the unit is kept on the
+  other company's order and bill. A unit the box cannot name, such as
+  "bunch", is refused with what to set instead, rather than sent as a count.
+  `8ef8d6f`
+- **On a box with the totals reactions switched off, an order or invoice
+  would have been sent for nothing.** The sending box now works out the total
+  from the lines the way those reactions would, fills it in when it was never
+  filled, and refuses to send a record whose total disagrees with its lines,
+  showing both numbers and how to fix it. `8ef8d6f`
 
 ### Getting your data out
 
