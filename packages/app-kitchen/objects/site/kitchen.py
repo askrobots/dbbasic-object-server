@@ -42,11 +42,14 @@ tablet whose JavaScript has been asleep in a pocket. The day a page in
 this repo does subscribe, this is one line to change.
 
 Requires a signed-in identity, the same gate site_pick_list and
-site_stock use, and the same SHAPE: a sign-in prompt, not a 403. Orders
-are included when they belong to the signed-in user OR carry no owner at
-all -- guest web checkout leaves owner_id blank by design, so filtering
-strictly by owner would show an empty kitchen to the one person with food
-to make.
+site_stock use, and the same SHAPE: a sign-in prompt, not a 403. The
+queue is the orders the permission engine (object_access) lets the caller
+read, the same rows the orders API would list. It used to include every
+order that carried no owner at all, on the reasoning that guest checkout
+leaves owner_id blank; checkout stamps the shop's owner (shop.owner_id,
+default "shop") on a guest basket, and an order nobody owns is shown to
+nobody by the orders API, so the page showed customers' names and notes to
+every signed-in account that asked.
 
 Every pickup field is read with .get. `fulfillment_method` and
 `promised_at` belong to the pickup slice, and this page must be
@@ -60,6 +63,7 @@ import os
 import urllib.parse
 from datetime import datetime
 
+import object_access
 import object_records
 
 ACTOR = "site_kitchen"
@@ -176,8 +180,9 @@ def _clock(when):
     return when.strftime("%H:%M") if when is not None else ""
 
 
-def _orders_for(base, user_id):
-    """Every pickup order still being made, soonest promise first.
+def _orders_for(base, identity):
+    """Every pickup order still being made, soonest promise first, among
+    the orders this caller may read.
 
     A full scan of two collections, the same cost site_pick_list accepts
     and for the same reason: a shop with a kitchen this size has tens of
@@ -187,6 +192,7 @@ def _orders_for(base, user_id):
         rows = object_records.read_collection_records("orders", base_dir=base)
     except Exception:
         return [], {}, False
+    rows = object_access.Access(identity, base_dir=base).visible("orders", rows)
 
     saw_method = False
     open_orders = {}
@@ -198,8 +204,6 @@ def _orders_for(base, user_id):
         if _text(row.get("status")) not in PREPARING_STATUSES:
             continue
         if _text(row.get("fulfillment_method")) != PICKUP_METHOD:
-            continue
-        if _text(row.get("owner_id")) not in ("", user_id):
             continue
         open_orders[row["id"]] = row
 
@@ -314,7 +318,7 @@ def GET(request):
     else:
         base = _base_dir()
         now = _now()
-        orders, lines, saw_method = _orders_for(base, user_id)
+        orders, lines, saw_method = _orders_for(base, identity)
         if orders:
             queue = "".join(_ticket_html(order, lines.get(order["id"], []), now)
                             for order in orders)

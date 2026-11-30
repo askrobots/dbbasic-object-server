@@ -422,7 +422,7 @@ def test_the_queue_sorts_by_promised_time_and_shouts_about_a_late_one(
         tmp_path, monkeypatch):
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
     pickup_order(data_dir, "ord-late", number="PU-LATE", promised=when(-7),
-                 name="Grace Hopper")
+                 name="Grace Hopper", owner="dan")
     pickup_order(data_dir, "ord-soon", number="PU-SOON", promised=when(35),
                  name="Ada Lovelace", owner="dan")
     order_line(data_dir, "line-late", order_id="ord-late",
@@ -473,8 +473,9 @@ def test_an_order_with_no_promised_time_sorts_last_and_claims_nothing(
     """'We do not know when this was promised' is not a claim to urgency,
     and must never invent an emergency at the top of the queue."""
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
-    pickup_order(data_dir, "ord-none", number="PU-UNSET")
-    pickup_order(data_dir, "ord-soon", number="PU-SOON", promised=when(30))
+    pickup_order(data_dir, "ord-none", number="PU-UNSET", owner="dan")
+    pickup_order(data_dir, "ord-soon", number="PU-SOON", promised=when(30),
+                 owner="dan")
     order_line(data_dir, "line-none", order_id="ord-none")
     order_line(data_dir, "line-soon", order_id="ord-soon")
 
@@ -482,6 +483,32 @@ def test_an_order_with_no_promised_time_sorts_last_and_claims_nothing(
     assert body.index("PU-SOON") < body.index("PU-UNSET")
     assert "no promised time" in body
     assert "LATE" not in body
+
+
+def test_the_queue_shows_only_the_orders_the_caller_may_read(
+        tmp_path, monkeypatch):
+    """The page reads storage directly, so it asks the permission engine
+    what the orders API would answer: the caller's own orders and, for an
+    admin, all of them. An order with NO owner used to be shown to every
+    signed-in account (customer name, note and lines included); the orders
+    API shows it to nobody but an admin."""
+    data_dir, objects_root = setup_env(tmp_path, monkeypatch)
+    for order_id, number, owner in (("ord-mine", "PU-MINE", "dan"),
+                                    ("ord-eves", "PU-EVES", "eve"),
+                                    ("ord-nobody", "PU-NOBODY", "")):
+        pickup_order(data_dir, order_id, number=number, promised=when(20),
+                     owner=owner, customer_note=f"note for {number}")
+        order_line(data_dir, f"line-{order_id}", order_id=order_id)
+
+    body = kitchen(objects_root, user_id="dan")
+    assert "PU-MINE" in body
+    for hidden in ("PU-EVES", "PU-NOBODY", "note for PU-EVES", "note for PU-NOBODY"):
+        assert hidden not in body, f"dan was shown {hidden}"
+
+    admin = run(objects_root, "site_kitchen", "GET",
+                {"_identity": {"user_id": "ops", "roles": ["admin"]}})["body"]
+    for shown in ("PU-MINE", "PU-EVES", "PU-NOBODY"):
+        assert shown in admin
 
 
 def test_the_queue_asks_a_stranger_to_sign_in(tmp_path, monkeypatch):
