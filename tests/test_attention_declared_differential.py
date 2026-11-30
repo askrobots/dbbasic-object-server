@@ -46,6 +46,10 @@ MIGRATED = {
     "time_to_approve": ("app-timers", "objects/system/time_attention.py"),
     "backorders_waiting": ("app-catalog", "objects/system/backorder_attention.py"),
     "disputes_open": ("app-disputes", "objects/system/dispute_attention.py"),
+    "scans_to_confirm": ("app-intake", "objects/system/scan_attention.py"),
+    "returns_to_disposition": ("app-returns", "objects/system/return_attention.py"),
+    "runs_needing_review": ("app-runner", "objects/system/review_attention.py"),
+    "bank_lines_unmatched": ("app-banking", "objects/system/bank_attention.py"),
 }
 
 VIEWERS = {

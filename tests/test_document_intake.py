@@ -431,8 +431,8 @@ def test_the_count_opens_the_index_rather_than_a_filter_nothing_honours():
     assert source["nav_id"] == "scans"
     # The status filter is real, it just lives on the page: the generic list
     # builds its filter bar from the schema, and `extracted` -- the exact
-    # status the provider counts -- is one pick away in it.
+    # status the declared count counts -- is one pick away in it.
     schema = json.loads((APP_INTAKE_DIR / "schemas" / "scans.json").read_text())
     assert "status" in schema["views"]["filter_fields"]
-    scan_attention = (APP_INTAKE_DIR / "objects" / "system" / "scan_attention.py").read_text()
-    assert 'WAITING_STATUS = "extracted"' in scan_attention
+    assert source["collection"] == "scans"
+    assert json.loads(source["where"]) == {"status": "extracted"}

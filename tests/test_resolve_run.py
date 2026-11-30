@@ -10,10 +10,12 @@ can act on is money parked forever, so this is the other half -- and it
 is the only hand that moves a run out of needs_review.
 """
 
+import os
 import pathlib
 
 import pytest
 from conftest import stage_collection
+from test_attention_declared import shipped_count
 
 import object_execution
 import object_records
@@ -267,11 +269,10 @@ def test_resolving_never_contacts_a_provider(tmp_path, monkeypatch):
 # --- the queue has to be visible ------------------------------------------------
 
 def count_review():
-    return object_execution.execute_object(
-        RUNTIME,
-        object_execution.ObjectExecutionRequest(
-            "system_review_attention", method="COUNT", payload={}),
-        roots=[RUNNER_OBJECTS]).result
+    """The declared `runs_needing_review` count, as an admin sees it (the
+    whole queue) -- formerly system_review_attention's COUNT."""
+    return shipped_count("app-runner", "runs_needing_review",
+                         os.environ["DBBASIC_DATA_DIR"])
 
 
 def test_a_parked_run_shows_up_with_the_money_it_is_holding(
@@ -299,4 +300,4 @@ def test_only_needs_review_counts(tmp_path, monkeypatch):
 
 def test_it_degrades_to_zero_without_the_collection(tmp_path, monkeypatch):
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "empty"))
-    assert count_review() == {"count": 0}
+    assert count_review() == {"count": 0, "detail": ""}

@@ -350,7 +350,7 @@ def test_every_shipped_declaration_parses_and_counts_on_an_empty_box(tmp_path):
             declaration = object_attention.declaration_from_source(entry)
             assert object_attention.count(declaration, access, base_dir=tmp_path) == {
                 "count": 0, "detail": ""}
-    assert found >= 4
+    assert found >= 8
 
 
 def shipped_count(package_id, attention_id, base_dir, identity=ADMIN):

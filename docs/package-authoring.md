@@ -333,9 +333,9 @@ So it is declared, third use of the pattern that already fixed cron
 
 ```json
 "attention": [
-  {"id": "scans_to_confirm", "object_id": "system_scan_attention",
-   "label": "Receipts to confirm", "path": "/scans?status=extracted",
-   "nav_id": "scans", "group": "Money", "severity": "normal"}
+  {"id": "orders_to_pick", "object_id": "system_order_attention",
+   "label": "Orders to pick", "path": "/orders",
+   "nav_id": "orders", "group": "Commerce", "severity": "normal"}
 ]
 ```
 

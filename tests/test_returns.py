@@ -856,11 +856,13 @@ def _returns_seed_rows(name):
 
 
 def test_the_bench_lists_the_collection_the_count_actually_reads():
-    """The provider counts inbound shipments, and says in its own docstring
-    that counting return_authorizations would be counting intentions. The
-    page has to agree with it about what a return even is."""
-    provider = (APP_RETURNS_DIR / "objects" / "system" / "return_attention.py").read_text()
-    assert 'object_records.read_collection_records("shipments"' in provider
+    """The count is of inbound shipments that have ARRIVED (the box is
+    here), not of return_authorizations, which would be counting
+    intentions. The page has to agree with it about what a return even is."""
+    manifest = json.loads((APP_RETURNS_DIR / "dbbasic-package.json").read_text())
+    [entry] = [e for e in manifest["attention"] if e["id"] == "returns_to_disposition"]
+    assert entry["collection"] == "shipments"
+    assert entry["where"] == {"direction": "inbound", "status": "received"}
 
     rows = [row for row in _returns_seed_rows("views") if row["id"] == "view_returns_bench"]
     assert len(rows) == 1
