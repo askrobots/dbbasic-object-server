@@ -9,19 +9,29 @@ the newest DBBASIC_PERMISSION_AUDIT_KEEP_ROTATED are kept.
 
 How a cut works, and why it loses nothing:
 
-- Appends take no lock (one per request, so a lock would be one more file
-  open per request) and write each line with one O_APPEND write.
+- Appends never wait for a cut. Each line is one O_APPEND write, made
+  holding a SHARED flock on the open file itself (no second file to open;
+  appenders never wait for one another).
 - A cut is a rename of the active file, under an flock, by whichever
   writer first sees the file over the limit (re-checked under the lock, so
   several workers seeing it at once still cut once). A writer that opened
   the active file just before the rename writes into the renamed segment,
   which is the same inode. Nothing is copied at cut time.
 - That is why the newest segment stays plain and is only compressed at the
-  NEXT cut, a whole active file of appends later: by then no append that
-  started before its rename can still be under way. Compression writes a
+  NEXT cut, a whole active file of appends later. Compression writes a
   temp file, renames it into place, then removes the plain segment; a
   crash in between leaves both forms, which readers count once (the plain
   one, which is the source) and the next cut cleans up.
+- "A whole active file later" is usually long enough for a writer that
+  opened the file before its rename, and it is not a guarantee: a worker
+  descheduled between its open and its write (a busy box, more workers
+  than cores, a slower free-threaded interpreter) can wake after the next
+  cut copied the segment, and its line went into a file about to be
+  unlinked, or already unlinked, and was lost. CI lost lines this way on
+  3.14t. So the compressor holds an EXCLUSIVE flock on the segment from
+  before its copy until after its unlink, and an appender, once it holds
+  its shared lock, checks the file still has a link; if not, it reopens
+  the active file and appends there.
 - Segment names carry a sequence number before the timestamp, so they sort
   in the order they were cut even if the clock is set back.
 - A cut that fails (disk full, permissions) is abandoned and the entry is
@@ -88,10 +98,50 @@ def append_permission_audit(
         except OSError:
             pass  # the entry below matters more than the cut; the next append retries
 
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
+    for attempt in range(_APPEND_ATTEMPTS):
+        with path.open("a", encoding="utf-8") as handle:
+            # Shared lock on the file itself (no extra open), held until the
+            # close below has flushed the line. A compressor holds it
+            # exclusively from its copy to its unlink, so after taking it a
+            # handle on a segment that has since been compressed sees no
+            # links and starts again on the active file.
+            _lock(handle, shared=True)
+            if _unlinked(handle) and attempt + 1 < _APPEND_ATTEMPTS:
+                continue
+            handle.write(line)
+            handle.flush()
+            break
 
     return path
+
+
+# A handle needs a second attempt only when its file was cut AND the next
+# cut compressed it while this writer was between open and lock; a third
+# needs that twice more over. The bound is only so a filesystem that
+# reports no links for a live file can never spin an append forever.
+_APPEND_ATTEMPTS = 8
+
+
+def _lock(handle: Any, *, shared: bool) -> None:
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not a POSIX host
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+    except OSError:
+        # Where flock is emulated with fcntl locks (NFS), a shared lock on a
+        # write-only handle is EBADF. Losing this lock only reopens the old,
+        # rare race; failing would lose the entry, or the request, outright.
+        pass
+
+
+def _unlinked(handle: Any) -> bool:
+    try:
+        return os.fstat(handle.fileno()).st_nlink == 0
+    except OSError:
+        return False
 
 
 def get_permission_audit(
@@ -223,16 +273,23 @@ def _rotate(path: Path, *, max_bytes: int, keep: int | None) -> None:
 
 
 def _compress(segment: Path) -> None:
+    """Replace a plain segment with its gzip copy. The exclusive lock on the
+    segment is held from before the copy until after the unlink: a writer
+    still holding a handle on this inode either finishes its line before
+    the copy starts, or finds the file unlinked once it gets the lock and
+    appends to the active file instead (append_permission_audit)."""
     target = _gz_name(segment)
     temp = segment.with_name(f".{target.name}.tmp")
-    try:
-        with segment.open("rb") as source, gzip.open(temp, "wb", compresslevel=6) as sink:
-            shutil.copyfileobj(source, sink)
-        os.replace(temp, target)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
-    segment.unlink(missing_ok=True)
+    with segment.open("rb") as source:
+        _lock(source, shared=False)
+        try:
+            with gzip.open(temp, "wb", compresslevel=6) as sink:
+                shutil.copyfileobj(source, sink)
+            os.replace(temp, target)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        segment.unlink(missing_ok=True)
 
 
 def _gz_name(segment: Path) -> Path:

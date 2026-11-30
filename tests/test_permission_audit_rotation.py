@@ -110,6 +110,47 @@ def test_an_append_under_way_when_the_file_is_cut_is_not_lost(tmp_path, small):
     assert numbers.count(1000) == 1
 
 
+def test_an_append_stalled_until_its_segment_is_compressed_is_not_lost(tmp_path, small, monkeypatch):
+    """The newest segment is compressed only at the next cut, "a whole file
+    of appends later". That is not a guarantee: a worker descheduled
+    between opening the active file and writing to it can wake after the
+    next cut has copied its file and unlinked it. CI lost lines this way on
+    3.14t. Here the writer is held at exactly that point (after its open,
+    before its lock) until the file it opened has been cut AND compressed."""
+    data_dir = tmp_path / "data"
+    for n in range(3):
+        append(data_dir, n)
+    opened = threading.Event()
+    resume = threading.Event()
+    real_lock = audit._lock
+    stalled = []
+
+    def lock(handle, *, shared):
+        if shared and threading.current_thread().name == "stalled" and not stalled:
+            stalled.append(os.fstat(handle.fileno()).st_ino)
+            opened.set()
+            assert resume.wait(30)
+        return real_lock(handle, shared=shared)
+
+    monkeypatch.setattr(audit, "_lock", lock)
+    writer = threading.Thread(target=append, args=(data_dir, 1000), name="stalled")
+    writer.start()
+    assert opened.wait(30)
+    n = 3
+    try:
+        # Append until the inode the writer holds is gone: cut, then compressed.
+        while any(os.stat(s).st_ino == stalled[0] for s in
+                  [audit.audit_path(data_dir), *audit.list_rotated_audit_files(data_dir)]
+                  if not s.name.endswith(".gz")):
+            append(data_dir, n)
+            n += 1
+    finally:
+        resume.set()
+        writer.join(30)
+    numbers = all_numbers(data_dir)
+    assert sorted(numbers) == sorted([*range(n), 1000])
+
+
 def test_only_whole_segments_beyond_the_keep_count_are_deleted(tmp_path, small, monkeypatch):
     monkeypatch.setenv(audit.AUDIT_KEEP_ROTATED_ENV, "3")
     data_dir = tmp_path / "data"
