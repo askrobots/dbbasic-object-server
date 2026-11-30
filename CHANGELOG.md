@@ -104,8 +104,46 @@ Everything after the `2026.11v3` tag.
   skipped by trusted writers.** Usage events, stock moves, bank lines and
   shipment lines now declare these in the schema and every writer is held to
   them. `44f5fd2`
+- **A customer could mark their own invoice paid, reprice it or delete it.**
+  Checkout and the subscription biller raise invoices owned by the customer
+  they bill. An invoice's status, dates, money and tokens, and every amount on
+  its lines, are now staff's (`role:manager`) to change; customers read their
+  invoices and cannot delete them. `81d5222`
+- **A customer could refund their own payment, or record a payment against
+  their own invoice**, which marked it paid and let the shop ship with no
+  money moved. Payments and refunds are now recorded by staff; customers read
+  their own. Money back for a customer goes through returns and disputes.
+  `3c9915b` `d70cc2e`
+- **A subscriber could reactivate, reprice or extend their own
+  subscription.** They can still cancel it and change their contact details;
+  plan, status, dates and billing are staff's. `4df0dba`
+- **A wallet holder could point auto top-up at somebody else's saved card**,
+  or turn their balance into a gift card or another currency. They keep their
+  top-up settings; the card, kind, code and denomination are staff's.
+  `15de90e`
 
 ### Shop and checkout
+
+- **Any customer could write a 100%-off discount code, or list every code
+  and every other customer's redemptions.** Codes are written and read by
+  managers; a customer reads only their own redemptions. `5b606ca`
+- **Twenty shoppers checking out at once could all use a one-use code.** A
+  code's limits are now decided inside the write lock, and a plus-tag on an
+  email no longer makes a new customer for a per-customer limit. `985a8fa`
+- **One unit on the shelf could be sold to two online orders.** An online
+  order now holds its goods from checkout until it is paid, cancelled or its
+  hold lapses, decided atomically, so the last mug goes to one buyer; a
+  pay-at-pickup order holds until its window ends. Back-office orders do not
+  hold stock. `6b02eae`
+- **A product sold only to people in the shop could be basketed online.** A
+  product can be marked in store only (never reserved or sold online, and
+  optionally not shown), or limited per online order. `bd0a679`
+- **The shop said "In stock" for goods other orders were holding.** It now
+  shows what it can promise: "Only N left", "Sold out", or "In stock", with
+  nothing about other customers' orders. `9252072`
+- **Anybody signed in who held a buyer's tracking link could authorize a
+  return in their name.** The link works only signed out; a signed-in person
+  acts as themselves. `96cf5d2`
 
 - **A shopper could set the price of an extra.** A latte with "oat milk" in the
   note at 0c went to the kitchen and through checkout. Products now declare their
@@ -168,7 +206,7 @@ Everything after the `2026.11v3` tag.
   has no dependencies, and without the extra the exchange refuses and says
   what to install. The canonical bytes a signature covers are fixed and
   written down, the private key file is readable by the server alone, and no
-  backup contains it. `a8667f5`
+  backup contains it. `1991977`
 - **Every order and invoice that crossed to another company was retyped.**
   With app-exchange two companies' boxes become trading partners (one owner
   asks, the other accepts, either can end it) and send each other signed
@@ -176,7 +214,7 @@ Everything after the `2026.11v3` tag.
   with a key that partner's domain published, addressed to this box and not
   a replay; it is kept exactly as it arrived and answered with a signed
   receipt, and sending it again stores nothing twice. A partner that is down
-  is retried with growing gaps; a refusal is shown, not retried. `39dc9ca`
+  is retried with growing gaps; a refusal is shown, not retried. `134c9b3`
 - **A partner's documents now become the right records on arrival.** A
   customer's purchase order becomes a draft sale order; a confirmation is
   checked against the order it answers and differences are shown, not
@@ -186,12 +224,17 @@ Everything after the `2026.11v3` tag.
   confirms it, which records the payment; a goods receipt lands against its
   order. A document that cannot be placed waits with the reason. What a
   partner can cause is a short list in a rules file: create those records,
-  nothing else. `2764a6a`
+  nothing else. `3f6f39b`
 - **How to trade with another company's box, written down.** Installing,
   naming the box, backing up its key, connecting, sending, confirming a
   remittance, rotating a key, and exactly which bytes are signed, so another
   implementation can check them. Email for partners without a box is not
-  built yet. `459b094`
+  built yet. `d1c260b`
+- **A customer who owned an invoice could have confirmed a remittance for it,
+  recording money received on their own bill, or sent it to a partner in the
+  business's name.** Both are now for staff only, and the remittance check
+  asks whether the person may record a payment before anything is written. A
+  partner's purchase order never holds stock on the shelf. `9970a92`
 
 ### Getting your data out
 
@@ -204,8 +247,24 @@ Everything after the `2026.11v3` tag.
 - **The shop's carts declare their customer email as subject data.** The café
   fixes landed, so the stand-in entry in the export is replaced by the real
   declaration. `265e640`
+- **A restored backup was missing uploaded files, the permission rules and
+  the user list, while "verify" said all was well.** Backups now hold file
+  bytes, the permissions policy and the users and accounts (with their roles,
+  never passwords or keys, which are re-issued); verify names any file record
+  whose bytes are missing. `fc2e80a` The conformance replay was told a restore
+  point now holds three more files `6e9d489`, stated as "three more" rather
+  than two counts, which every new package changed. `429b1de`
+- **An export could not be imported back.** Computed fields are skipped with
+  a note instead of failing every row, and an import can map an export's
+  columns to themselves. `5cac69d`
 
 ### Building on the platform
+
+- **Turning reactions on after money had arrived silently skipped everything
+  before.** Paid invoices stayed "sent" and paying subscribers went past due.
+  The first pass now says what it stepped over, the operator can choose a
+  replay point, and a backlog larger than one page is no longer dropped.
+  `57b42d1`
 
 - **This changelog.** Entries are grouped by the problem a business would
   recognise, and `scripts/changelog_check.py` lists any commit since the last
