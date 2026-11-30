@@ -29,7 +29,8 @@ def _soon(hours=3):
 
 @pytest.fixture()
 def cafe():
-    with Sandbox(["app-shop", "app-pickup", "app-promotions"]) as box:
+    with Sandbox(["app-shop", "app-pickup", "app-promotions", "app-payments",
+                  "app-settings"]) as box:
         box.add_user("alice")
         box.add_user("mallory")
         box.add_user("maria", roles=["manager"])
@@ -330,3 +331,116 @@ def test_the_shop_page_takes_its_token_from_the_cart_not_from_the_visitor(cafe):
     tokens = {row["session_token"] for row in _rows(cafe, "carts")}
     assert chosen not in tokens and len(tokens) == 1
     assert len(next(iter(tokens))) >= 32
+
+
+# -- 4. an unpaid booking's hold lapses -----------------------------------------
+
+def _book_slot1(box, email):
+    box.basket = ""
+    _cart(box, product_id="latte")
+    return _checkout(box, customer_email=email, fulfillment_method="pickup",
+                     pickup_slot_id="slot1")
+
+
+def _age(box, order_id, minutes):
+    """Pretend the order was raised `minutes` ago (created_at is the record
+    store's own stamp, UTC with a Z)."""
+    from datetime import timezone
+    raised = (datetime.now(timezone.utc) - timedelta(minutes=minutes))
+    object_records.update_collection_record(
+        "orders", order_id,
+        {"created_at": raised.isoformat().replace("+00:00", "Z")},
+        base_dir=box.data_dir, preserve_read_only=True)
+
+
+def _picker_has_slot1(box):
+    status, body = box.call("anon", "POST", "/objects/action_pickup_slots", {})
+    assert status == 200
+    return any(slot["id"] == "slot1" for slot in body["slots"])
+
+
+def test_an_unpaid_checkout_stops_holding_its_window_after_the_hold(cafe):
+    """One unpaid order filled a one-place 6pm for good: the window refused
+    every later shopper and dropped off the picker."""
+    status, first = _book_slot1(cafe, "ghost@example.test")
+    assert status == 200, first
+    status, body = _book_slot1(cafe, "late@example.test")
+    assert status == 409 and "full" in body["error"]
+    assert not _picker_has_slot1(cafe)
+
+    _age(cafe, first["order_id"], 31)          # default hold: 30 minutes
+    assert _picker_has_slot1(cafe)
+    status, body = _book_slot1(cafe, "late@example.test")
+    assert status == 200, body
+
+
+def test_a_paid_booking_keeps_its_place_however_old(cafe):
+    status, first = _book_slot1(cafe, "paid@example.test")
+    assert status == 200
+    object_records.create_collection_record(
+        "payments", {"id": "pay-1", "invoice_id": first["invoice_id"],
+                     "amount_cents": "400", "status": "received",
+                     "method": "card", "received_on": "2026-11-30",
+                     "owner_id": "shop"},
+        base_dir=cafe.data_dir)
+    _age(cafe, first["order_id"], 600)
+    assert not _picker_has_slot1(cafe)
+    status, body = _book_slot1(cafe, "late@example.test")
+    assert status == 409
+
+
+def test_the_hold_is_a_setting_and_zero_keeps_every_hold(cafe):
+    status, first = _book_slot1(cafe, "ghost@example.test")
+    assert status == 200
+    status, setting = cafe.call("admin", "POST", "/collections/app_settings/records",
+                                {"key": "pickup.hold_minutes", "value": "0"})
+    assert status == 201, setting
+    _age(cafe, first["order_id"], 600)
+    assert not _picker_has_slot1(cafe)          # 0: holds never lapse
+    status, _ = cafe.call("admin", "PUT", "/collections/app_settings/records/"
+                          + setting["record"]["id"], {"value": "120"})
+    assert status == 200
+    _age(cafe, first["order_id"], 60)
+    assert not _picker_has_slot1(cafe)          # inside a two-hour hold
+    _age(cafe, first["order_id"], 121)
+    assert _picker_has_slot1(cafe)
+
+
+def test_a_public_caller_cannot_move_the_clock_the_slots_are_judged_by(cafe):
+    """`now` from the request decided "too soon" and "already passed"."""
+    status, body = cafe.call("anon", "POST", "/objects/action_pickup_slots",
+                             {"now": "2000-01-01T00:00:00"})
+    assert status == 200 and not body["now"].startswith("2000")
+
+
+def test_which_bookings_lapse_is_decided_from_evidence_and_fails_closed():
+    """Pure: cancelled always lapses; an unpaid draft lapses only past the
+    hold; unreadable payments lapse nothing; "Z" and "+00:00" are one
+    instant."""
+    import object_pickup
+    from datetime import timezone
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    orders = [
+        {"status": "draft", "invoice_id": "i1", "notes": "Web [pickup_slots/s1]",
+         "created_at": "2026-11-30T11:00:00Z"},                   # old, unpaid
+        {"status": "draft", "invoice_id": "i2", "notes": "[pickup_slots/s1]",
+         "created_at": "2026-11-30T11:50:00+00:00"},              # inside hold
+        {"status": "draft", "invoice_id": "i3", "notes": "[pickup_slots/s1]",
+         "created_at": "2026-11-30T09:00:00Z"},                   # old, paid
+        {"status": "cancelled", "notes": "[pickup_slots/s2]"},
+        {"status": "confirmed", "notes": "[pickup_slots/s2]",
+         "created_at": "2026-01-01T00:00:00Z"},
+        {"status": "draft", "invoice_id": "i4", "notes": "[pickup_slots/s1]"},  # no age
+    ]
+    paid = object_pickup.paid_invoice_ids(
+        [], [{"invoice_id": "i3", "status": "received"},
+             {"invoice_id": "i1", "status": "bounced"}])
+    assert object_pickup.lapsed_holds(orders, paid_invoice_ids=paid, now=now,
+                                      minutes=30) == {"s1": 1, "s2": 1}
+    assert object_pickup.lapsed_holds(orders, paid_invoice_ids=None, now=now,
+                                      minutes=30) == {"s2": 1}
+    assert object_pickup.lapsed_holds(orders, paid_invoice_ids=paid, now=now,
+                                      minutes=0) == {"s2": 1}
+    assert object_pickup.orders_holding({"id": "s1", "orders_taken": "3"},
+                                        {"s1": 1}) == 2
+    assert object_pickup.hold_minutes("") == 30

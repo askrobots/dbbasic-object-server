@@ -23,7 +23,17 @@ reason to insist on one of them.
 `now` is an argument rather than a hidden call to the clock so a test can
 stand at a chosen minute and watch the lead-time edge move, the same
 posture app-billing's runner takes with `today`. In production nothing
-passes it.
+passes it -- and since this object is public, a `now` that arrives over
+HTTP (the request carries `_identity`, which the server sets) is ignored:
+only an in-process caller may move the clock.
+
+**A booking that was never paid stops holding its place.** A window is
+judged by object_pickup's live count -- orders_taken less the bookings
+whose order is cancelled, or is an unpaid draft older than
+`pickup.hold_minutes` -- the same count action_checkout's gate uses, so
+the picker never offers a time the gate would call full or hides one it
+would take. See object_pickup for why that is a derived count and not a
+daemon sweeper.
 
 **The list is a snapshot, not a hold.** A slot returned here with one
 place left may be taken by somebody else before this customer commits;
@@ -36,6 +46,8 @@ rather than building a reservation ledger for it.
 import os
 from datetime import datetime, timedelta
 
+import object_collections
+import object_pickup
 import object_records
 
 ACTOR = "action_pickup_slots"
@@ -139,6 +151,32 @@ def is_bookable(slot, *, now, earliest):
     return _int(slot.get("orders_taken"), 0) < _int(slot.get("capacity"), 0)
 
 
+def _lapsed_holds(base, now):
+    """{slot_id: bookings whose hold has lapsed} -- object_pickup decides;
+    this only reads. Fails closed: orders, invoices or payments that cannot
+    be read lapse nothing, so the window looks as full as its counter says.
+    A box with no payments collection has simply taken no payments.
+    """
+    def rows(collection, *, absent):
+        try:
+            # access: pickup capacity: counts which bookings still hold a window; nothing is shown
+            return object_records.read_collection_records(collection, base_dir=base)
+        except object_collections.CollectionNotFoundError:
+            return absent
+        except Exception:
+            return None
+
+    orders = rows("orders", absent=[])
+    invoices = rows("invoices", absent=[])
+    payments = rows("payments", absent=[])
+    if orders is None or invoices is None:
+        return {}
+    minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
+    return object_pickup.lapsed_holds(
+        orders, now=now, minutes=minutes,
+        paid_invoice_ids=object_pickup.paid_invoice_ids(invoices, payments))
+
+
 def _present(slot):
     capacity = _int(slot.get("capacity"), 0)
     taken = _int(slot.get("orders_taken"), 0)
@@ -153,7 +191,10 @@ def _present(slot):
 
 def _bookable(request):
     base = _base_dir()
-    now = _moment(request.get("now")) or datetime.now()
+    # The server's clock: `now` is honoured only from an in-process caller
+    # (no `_identity`, which the server sets on every HTTP execution).
+    now = (_moment(request.get("now")) if "_identity" not in request else None) \
+        or datetime.now()
     lead = lead_minutes(base)
     earliest = now + timedelta(minutes=lead)
     location = _text(request.get("location_id"))
@@ -172,6 +213,9 @@ def _bookable(request):
                 "now": now.isoformat(),
                 "note": "pickup not installed (pickup_slots absent)"}
 
+    # The live count, the same one action_checkout's gate judges by:
+    # a booking whose hold has lapsed (object_pickup) holds no place.
+    rows = object_pickup.with_live_count(rows, _lapsed_holds(base, now))
     slots = [row for row in rows
              if is_bookable(row, now=now, earliest=earliest)
              and (not location or _text(row.get("location_id")) == location)]

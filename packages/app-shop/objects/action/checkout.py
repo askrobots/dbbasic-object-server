@@ -171,6 +171,16 @@ the order it was before. That is the regression that matters most here
 and it holds by construction rather than by a condition somebody has to
 remember.
 
+**An unpaid booking's hold lapses.** orders_taken is a counter checkout
+adds one to, and nothing took one off, so a shopper who checked out and
+never paid held their window forever -- one unpaid order filled a café's
+6pm. The gate (and the picker, and the next-free suggestion) now judge a
+window by object_pickup's live count: the counter less the bookings whose
+order is cancelled, or is still an unpaid draft raised more than
+`pickup.hold_minutes` ago (default 30; 0 = holds never lapse). The counter
+itself is not written; see object_pickup for why this is a derived count
+and not a daemon sweeper, and what it costs.
+
 **The race is real and is not pretended away.** Two shoppers can both
 pass this gate for the last place in a 6pm window, exactly as two can
 both pass the stock gate for the last unit, and for the same reason: the
@@ -263,6 +273,7 @@ import object_cart
 import object_collections
 import object_execution
 import object_ids
+import object_pickup
 import object_promotions
 import object_records
 import object_schemas
@@ -493,6 +504,32 @@ def _moment(value):
     return moment
 
 
+def _lapsed_holds(base, now):
+    """{slot_id: bookings whose hold has lapsed} -- object_pickup decides;
+    this only reads. Fails closed: orders, invoices or payments that cannot
+    be read lapse nothing, so the window looks as full as its counter says.
+    A box with no payments collection has simply taken no payments.
+    """
+    def rows(collection, *, absent):
+        try:
+            # access: pickup capacity: counts which bookings still hold a window; nothing is shown
+            return object_records.read_collection_records(collection, base_dir=base)
+        except object_collections.CollectionNotFoundError:
+            return absent
+        except Exception:
+            return None
+
+    orders = rows("orders", absent=[])
+    invoices = rows("invoices", absent=[])
+    payments = rows("payments", absent=[])
+    if orders is None or invoices is None:
+        return {}
+    minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
+    return object_pickup.lapsed_holds(
+        orders, now=now, minutes=minutes,
+        paid_invoice_ids=object_pickup.paid_invoice_ids(invoices, payments))
+
+
 def _slot_has_room(slot):
     return _int(slot.get("orders_taken"), 0) < _int(slot.get("capacity"), 0)
 
@@ -582,6 +619,8 @@ def _pickup_gate(base, request):
         return {**empty, "method": method,
                 "problems": ["This shop is not taking collection orders "
                              "(no pickup slots are configured)."]}
+    # Judged by the live count: a booking whose hold lapsed holds no place.
+    slots = object_pickup.with_live_count(slots, _lapsed_holds(base, now))
 
     if not slot_id:
         free = _next_free_slot(slots, earliest=earliest, location="")
