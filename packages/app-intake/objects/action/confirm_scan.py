@@ -1,7 +1,13 @@
 """action_confirm_scan -- a person says yes, and the record is theirs.
 
 POST {scan_id, project_id?, billable?, paid_by?, markup_bps?,
-      description?, incurred_on?, amount_cents?, currency?, preview?}
+      description?, incurred_on?, amount_cents?, currency?, preview?,
+      category_id?, business_purpose?, attendees?, location?}
+
+The expense links this scan as its receipt (`receipt_scan_id`, app-finance
+0.19.0) as well as naming it in `receipt_ref`, and stamps its category's
+requirements itself when a category is given -- this writes below the
+expenses hook, so it does what the hook would (object_expense_rules).
 
 The one write in this whole pipeline that matters. Everything upstream --
 OCR, extraction, confidence -- produced a suggestion; this creates the
@@ -57,6 +63,8 @@ import json
 import os
 
 import object_access
+import object_collections
+import object_expense_rules
 import object_ids
 import object_intake
 import object_records
@@ -178,6 +186,42 @@ def POST(request):
     }
     if _text(request.get("markup_bps")):
         expense["markup_bps"] = str(_int(request.get("markup_bps")))
+
+    # The scan IS the receipt (app-finance 0.19.0): linked as a relation,
+    # not only named in receipt_ref, so the receipt requirement and the
+    # audit trail can follow it. What an auditor also asks for -- category,
+    # purpose, attendees, place -- is typed in here by the person holding
+    # the receipt, who is the one who knows.
+    expense["receipt_scan_id"] = scan_id
+    for field in ("category_id", "business_purpose", "attendees", "location"):
+        if _text(request.get(field)):
+            expense[field] = _text(request.get(field))
+    if expense.get("category_id"):
+        # A storage-level writer stamps the category's requirements itself
+        # (expenses' LOCKED_CHECK refuses an unstamped categorised expense
+        # for every writer), with the same function the hook uses.
+        try:
+            # access: categories are policy every signed-in user reads; read only to stamp its requirements
+            category = object_records.get_collection_record(
+                "expense_categories", expense["category_id"], base_dir=base)
+        except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError):
+            return {"status": 400, "error": f"No expense category {expense['category_id']}."}
+        except Exception:
+            return {"status": 503, "error": "Expense categories are unreadable; try again."}
+        try:
+            expense.update(object_expense_rules.category_stamps(category, expense["amount_cents"]))
+        except ValueError:
+            pass                       # no amount yet: refused below, before anything is written
+    # An app-finance older than 0.19.0 has none of those fields; sending
+    # them would refuse the whole expense. Keep only what it declares.
+    try:
+        declared = {field.get("name") for field in
+                    (object_schemas.get_schema("expenses", base_dir=base).get("fields") or [])
+                    if isinstance(field, dict)}
+    except Exception:
+        declared = set()
+    if declared:
+        expense = {key: value for key, value in expense.items() if key in declared}
 
     if _truthy(request.get("preview")):
         return {"ok": True, "preview": True, "scan_id": scan_id,

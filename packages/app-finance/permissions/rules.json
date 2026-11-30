@@ -185,6 +185,16 @@
       ],
       "collection": "expenses",
       "reason": "approving spending means acting on somebody else's record, which the owner-filtered rule above deliberately cannot do; the hook still refuses self-approval"
-    }
+    },
+    {"effect": "allow", "principal": "role:finance", "actions": ["read"], "collection": "expenses",
+     "reason": "finance reports on and reimburses everybody's spending; it does not approve it (role:manager does) and cannot change it"},
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "expense_categories",
+     "reason": "a claimant has to see the categories, and what each one requires, to file an expense that will be accepted"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update"], "collection": "expense_categories",
+     "reason": "what each kind of spending requires and how much of it is deductible is finance's policy, kept as data with its source"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "expense_categories",
+     "reason": "a category is house policy, not its creator's row: somebody who has left role:finance must not keep editing it through the owner fallback, and nobody deletes a category approved expenses point at (deactivate it; admins may still delete)"},
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_expense_report",
+     "reason": "the report folds only the expenses the caller may read (object_access.Access.visible): a claimant sees their own, manager and finance the company's"}
   ]
 }

@@ -239,8 +239,10 @@ def site(tmp_path_factory):
         if not present(collection):
             continue
         for row in rows:
+            # roots: expenses declares a locked check (app-finance 0.19.0),
+            # and the record layer finds its object where it was installed.
             object_records.create_collection_record(
-                collection, row, base_dir=data, preserve_read_only=True)
+                collection, row, base_dir=data, preserve_read_only=True, roots=[objects])
     object_records.create_collection_record(
         "app_settings", {"id": "stuck", "key": "carrier.stuck_days", "value": "7"}, base_dir=data)
     return data

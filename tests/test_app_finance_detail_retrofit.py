@@ -32,7 +32,12 @@ def _seed_rows(name):
 
 def test_manifest_drops_bespoke_journal_page_and_seeds_the_detail_view():
     package = object_packages.get_package("app-finance", root=PACKAGES_ROOT)
-    assert {obj["id"] for obj in package["objects"]} == {
+    # Pinned as "at least these, and not the bespoke page": a package that
+    # adds an object (0.19.0's expense report) is not what this test is
+    # about (docs/package-authoring.md, "A failing pin on a pure addition").
+    objects = {obj["id"] for obj in package["objects"]}
+    assert "site_journal_view" not in objects
+    assert objects >= {
         "site_trial_balance", "site_setup_accounts",
         "site_statements",
         "hook_fin_journals",  # pre-write balance + closed-period hook
@@ -43,7 +48,7 @@ def test_manifest_drops_bespoke_journal_page_and_seeds_the_detail_view():
         # 0.10.0 added an attention provider for expenses waiting on an
         # approver; 0.17.0 declares that count instead (collection + where).
     }
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "denominations",  # 0.4.0: seeded units of value (USD/JPY/BTC/ETH/XAU/...)
         "fin_closed_periods",  # 0.7.0: settled books stay settled
         "rates",          # 0.5.0: observed conversion rates (header-only; fetched, not seeded)

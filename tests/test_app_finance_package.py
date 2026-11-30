@@ -171,9 +171,13 @@ def test_schema_json_files_are_valid_and_versioned():
                 # 2 -> 3: locked_when on approved/billed and validation.min 1
                 # on amount_cents, which replaced the hook's copies of both
                 assert payload["version"] >= 3
+                # 4 -> 5 (0.19.0): one receipt substantiates one expense.
                 assert payload["unique"] == [
                     {"fields": ["generated_from"],
-                     "message": "That scan has already been confirmed into an expense."}]
+                     "message": "That scan has already been confirmed into an expense."},
+                    {"fields": ["receipt_scan_id"],
+                     "message": "That receipt already substantiates another expense. "
+                                "One receipt, one claim."}]
             elif payload["name"] == "fin_closed_periods":
                 assert payload["version"] >= 1   # new in 0.7.0
             else:

@@ -1,0 +1,42 @@
+{
+  "name": "expense_categories",
+  "title": "Expense Categories",
+  "version": 1,
+  "description": "What kind of spending an expense is, and what that kind needs before somebody may approve it: a business purpose, the people who were there, a receipt above an amount, and how much of it the operator's accountant treats as deductible. Every number here is the OPERATOR'S DATA, with its source in notes -- never a constant in code -- because the rules change (the 2021-2022 restaurant-meal exception came and went) and a box that hard-coded one would be wrong the year it changed and silent about it. An expense copies what its category said onto itself when it is submitted and approved (docs/logic-decisions.md #1), so editing a category restates nothing already approved. Not tax advice: the seeded rows are a starting point to check with your accountant. Deactivate a category rather than delete it; approved expenses point at it.",
+  "fields": [
+    {"name": "id"},
+    {"name": "name", "type": "text", "required": true, "label": "Name",
+     "validation": {"max_length": 120}},
+    {"name": "account_id", "label": "Expense Account",
+     "relation": {"collection": "fin_accounts", "display_field": "name", "requires": "update"},
+     "help": "The account an expense in this category is debited to when it names none itself. Blank falls back to the expenses.journal.expense_account setting."},
+    {"name": "deductible_bps", "type": "integer", "required": true, "label": "Deductible (basis points)",
+     "validation": {"min": 0, "max": 10000},
+     "help": "How much of an expense in this category the books treat as deductible, in basis points: 10000 is all of it, 5000 half, 0 none. Copied onto each expense when it is approved."},
+    {"name": "requires_business_purpose", "type": "boolean", "default": "true", "label": "Needs a business purpose",
+     "help": "An expense in this category cannot be submitted or approved without saying what business it was for."},
+    {"name": "requires_attendees", "type": "boolean", "default": "false", "label": "Needs attendees",
+     "help": "An expense in this category cannot be submitted or approved without naming who was there and their business relationship (a meal, entertainment)."},
+    {"name": "receipt_required_over_cents", "type": "integer", "label": "Receipt required over",
+     "validation": {"min": 0},
+     "help": "A linked receipt is required when the amount is strictly OVER this many cents. 7499 requires one from $75.00; 0 requires one for every amount; blank never requires one (a mileage log is its own evidence)."},
+    {"name": "active", "type": "boolean", "default": "true", "label": "Active",
+     "help": "An inactive category cannot be chosen for an expense any more. Expenses already in it keep it."},
+    {"name": "notes", "type": "textarea", "label": "Notes and source",
+     "help": "Where the numbers above came from and when somebody last checked them. The source beside the number is what makes it reviewable."},
+    {"name": "owner_id", "type": "text", "label": "Owner"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "unique": [
+    {"fields": ["name"], "ignore_case": true,
+     "message": "There is already an expense category with that name."}
+  ],
+  "search": {"fields": ["name", "notes"]},
+  "forms": {"default": {"fields": ["name", "account_id", "deductible_bps",
+                                    "requires_business_purpose", "requires_attendees",
+                                    "receipt_required_over_cents", "active", "notes"]}},
+  "views": {"list_mode": "table",
+            "list_fields": ["name", "deductible_bps", "requires_business_purpose",
+                            "requires_attendees", "receipt_required_over_cents", "active"],
+            "filter_fields": ["active"]}
+}

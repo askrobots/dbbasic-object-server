@@ -5,3 +5,4 @@ route_statements	/statements	site_statements	10
 route_fin_accounts_index	/accounts	site_view_render	20
 route_expenses_index	/expenses	site_view_render	20
 route_fin_journals_index	/journals	site_view_render	20
+route_expense_categories_index	/expense-categories	site_view_render	20

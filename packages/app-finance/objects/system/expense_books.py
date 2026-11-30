@@ -101,6 +101,26 @@ def _record_for(request, base):
         return None
 
 
+def _category_account(base, category_id):
+    """The account the expense's category debits, "" when it names none,
+    None when the category cannot be read.
+
+    Between the expense's own account and the house default (0.19.0): a
+    category is where "meals go to Meals & Entertainment" is said once. An
+    unreadable category is not "no account": guessing the house default
+    would post to a line the operator may have moved it off, so EVENT skips
+    with a reason, as it does when the books themselves are unreadable."""
+    if not category_id:
+        return ""
+    try:
+        row = object_records.get_collection_record("expense_categories", category_id, base_dir=base)
+    except object_records.RecordNotFoundError:
+        return ""
+    except Exception:
+        return None
+    return _text(row.get("account_id"))
+
+
 _ON_THE_BOOKS = ("approved", "billed")
 
 
@@ -159,8 +179,12 @@ def EVENT(request):
     wanted = None
     amount = _int(expense.get("amount_cents"))
     if _text(expense.get("status")) in _ON_THE_BOOKS and amount > 0:
-        debit = (_text(expense.get("account_id"))
-                 or _setting(base, "expenses.journal.expense_account"))
+        debit = _text(expense.get("account_id"))
+        if not debit:
+            debit = _category_account(base, _text(expense.get("category_id")))
+            if debit is None:
+                return {"ok": True, "skipped": "expense category unreadable; not guessing the account"}
+        debit = debit or _setting(base, "expenses.journal.expense_account")
         personal = _text(expense.get("paid_by")) == "personal"
         credit = _setting(
             base,
