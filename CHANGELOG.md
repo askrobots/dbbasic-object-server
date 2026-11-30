@@ -287,6 +287,15 @@ Everything after the `2026.11v3` tag.
   and a manager accepts it, which changes the buyer's order to match with
   each change recorded under their name, or rejects it, which leaves the
   order alone. A supplier cannot call a changed order "accepted". `459d714`
+- **Ending a trading relationship, or refusing a document, told the other
+  company nothing.** Its box still showed them connected and kept sending,
+  and a refused invoice stayed open. Disconnecting now sends a signed notice
+  and the other box shows the partner as disconnected, with the reason. A
+  refused document comes back with a signed refusal the sender keeps; the
+  sender's invoice or order then reads "Refused by <partner>: <reason>" and
+  shows up on the home page as something to look at. A manager can also
+  refuse a document after it arrived, with a reason, and the sender is told
+  the same way. `de95084`
 
 ### Getting your data out
 
