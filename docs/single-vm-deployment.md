@@ -463,7 +463,15 @@ separate things have to be true, and on a stock install none of them is:
   which also reaches writes actions, runners and webhooks make at storage
   level -- a Stripe payment, a checkout, a shipment). Both default off.
   Turning them on is a deliberate act: read the open handler findings
-  (tax basis, order totals) before you do.
+  (tax basis, order totals) before you do. **Change dispatch starts from
+  the moment its first pass runs**: writes made before then (payments that
+  landed while the flag was off) are NOT dispatched, and the first pass
+  says so -- `GET /daemon/status` carries `change_dispatch_baseline` and a
+  `change_dispatch_skipped_history` warning with the count. To replay them,
+  delete `.change_dispatch_cursor` in the data dir and start the daemon once
+  with `DBBASIC_CHANGE_DISPATCH_FROM=beginning` (or an ISO timestamp). Read
+  what your handlers do first: state-based reactions (invoice status, books,
+  stock) are idempotent, but a replay queues an order email per order.
 - **Scheduled passes** (invoice aging, recurring journals, the biller, the
   usage rollup, tracking polls) run only in the daemon, `object_daemon.py`.
   `install.sh` does not create a service for it.

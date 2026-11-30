@@ -171,6 +171,15 @@ def reactions_status(
                        f"no handler while {object_change_dispatch.ENABLE_ENV} is unset"),
             "fix": f"set {object_change_dispatch.ENABLE_ENV}=true and run the daemon",
         })
+    baseline = object_change_dispatch.first_pass_report(base_dir=data_dir) if replay_on else None
+    if baseline and baseline.get("mode") == "from_now" and baseline.get("skipped_total"):
+        problems.append({
+            "id": "change_dispatch_skipped_history", "severity": "warning",
+            "impact": str(baseline.get("message") or ""),
+            "fix": (f"if those reactions matter, replay them once with "
+                    f"{object_change_dispatch.FROM_ENV}=beginning after removing the "
+                    f"dispatch cursor (read docs/logic-decisions.md #9 first)"),
+        })
     if cron and not croniter_available:
         problems.append({
             "id": "cron_needs_croniter", "severity": "error",
@@ -199,6 +208,7 @@ def reactions_status(
             "objects": len(handler_ids),
             "event_handlers_enabled": http_on,
             "change_dispatch_enabled": replay_on,
+            "change_dispatch_baseline": baseline,
         },
         "schedules": {
             "active": len(active),

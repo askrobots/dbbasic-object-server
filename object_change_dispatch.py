@@ -45,6 +45,23 @@ right guarantee to promise here, not exactly-once -- a handler that isn't
 idempotent under redelivery is a bug in the handler, not in this
 dispatcher.
 
+FIRST PASS ON A BOX WITH HISTORY. The cursor starts at "now": writes made
+before the first pass are NOT dispatched. That is a decision, not an
+accident, because replaying history is not safe for every reaction:
+system_order_email's idempotency marker lives on the outbox rows it has
+itself composed, so a replay from the beginning would queue a "confirmed"
+email for every order ever confirmed. State-based reactions (invoice_status,
+books, stock_books, ...) are safe to replay -- they are idempotent by
+provenance (#7) -- but the pass cannot treat reactions differently. What
+it does instead is refuse to be silent: the first pass records how much
+history it stepped over (``first_pass_report``, persisted in
+.change_dispatch_baseline.json, logged as a WARNING, surfaced by
+/daemon/status) and names the way back. The operator chooses a replay point
+for that first pass with DBBASIC_CHANGE_DISPATCH_FROM=beginning or an ISO
+timestamp, having read what the handlers do. (Found by simulation: the flag
+turned on after payments landed left paid invoices "sent" and subscribers
+past_due, with nothing saying so.)
+
 What this module DOES guard against is re-firing the SAME (change_id,
 handler_object_id) pair across this pass's own polls -- a cursor file
 (same posture as process_notifications: first run stamps "now" and never
@@ -63,6 +80,8 @@ act, not a silent default.
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,6 +95,13 @@ from python_object_runtime import PythonObjectRuntime
 
 ENABLE_ENV = "DBBASIC_ENABLE_CHANGE_DISPATCH"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
+
+FROM_ENV = "DBBASIC_CHANGE_DISPATCH_FROM"
+BASELINE_FILE_NAME = ".change_dispatch_baseline.json"
+# Reading the log in pages of this size; a pass never drops a backlog that
+# is bigger than one page.
+PAGE_SIZE_MAX = 1000
+_LOG = logging.getLogger("object_change_dispatch")
 
 CURSOR_FILE_NAME = ".change_dispatch_cursor"
 MARKER_FILE_NAME = ".change_dispatch_dispatched"
@@ -166,27 +192,13 @@ def dispatch_pending(
         cursor = ""
 
     if not cursor:
-        # First run: stamp "now" and dispatch only FUTURE changes. A brand
-        # new install (or a flag flipped on long after go-live) must never
-        # replay years of history through every handler the moment it
-        # turns on.
-        now_iso = datetime.now(timezone.utc).isoformat()
-        cursor_path.parent.mkdir(parents=True, exist_ok=True)
-        cursor_path.write_text(now_iso, encoding="utf-8")
-        return result
+        cursor = _first_pass_cursor(base_dir, collections, cursor_path)
+        if cursor is None:
+            return result
 
     fresh: list[dict[str, Any]] = []
     for collection in collections:
-        try:
-            payload = object_record_changes.list_record_changes(
-                collection, base_dir=base_dir, limit=limit
-            )
-        except (object_collections.InvalidCollectionNameError, OSError, ValueError):
-            continue
-        for change in payload.get("changes") or []:
-            ts = str(change.get("timestamp") or "")
-            if ts > cursor:
-                fresh.append(change)
+        fresh.extend(_changes_after(collection, cursor, base_dir=base_dir, page=limit))
     fresh.sort(key=lambda c: str(c.get("timestamp") or ""))
 
     result["processed"] = len(fresh)
@@ -275,6 +287,105 @@ def dispatch_pending(
         _clear_markers(marker_path)
 
     return result
+
+
+def first_pass_report(*, base_dir: Path | str) -> dict[str, Any] | None:
+    """What the first pass did about history, or None if it has not run.
+
+    {mode: "from_now" | "replay", cursor, at, skipped_before: {collection:
+    count}, skipped_total, message}. ``from_now`` with skipped_total > 0 means
+    writes older than the install point were never dispatched to their
+    handlers (see the module docstring)."""
+    try:
+        return json.loads((Path(base_dir) / BASELINE_FILE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _parse_from(value: str) -> str | None:
+    """The replay point as a cursor string, or None when it is unusable.
+    Normalised to the change log's own spelling (UTC isoformat) because two
+    spellings of one instant do not sort alike."""
+    text = value.strip()
+    if text.lower() == "beginning":
+        return "0"
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _first_pass_cursor(base_dir: Path, collections: list[str], cursor_path: Path) -> str | None:
+    """Decide and persist where the very first pass starts. Returns the
+    cursor to dispatch after, or None when nothing is to be dispatched this
+    pass (the default: start from now)."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    wanted = os.environ.get(FROM_ENV, "").strip()
+    replay = _parse_from(wanted) if wanted else None
+    bad_from = bool(wanted) and replay is None
+    start = replay if replay is not None else now_iso
+
+    skipped: dict[str, int] = {}
+    for collection in collections:
+        count = 0
+        for change in _changes_after(collection, "", base_dir=base_dir, page=PAGE_SIZE_MAX):
+            if str(change.get("timestamp") or "") <= start:
+                count += 1
+        if count:
+            skipped[collection] = count
+    total = sum(skipped.values())
+
+    if replay is not None:
+        mode = "replay"
+        message = (f"Change dispatch starts from {wanted!r} ({FROM_ENV}): "
+                   f"{total} older change(s) are not dispatched.")
+    else:
+        mode = "from_now"
+        message = (f"Change dispatch started at {now_iso}. {total} earlier change(s) "
+                   f"across {len(skipped)} watched collection(s) were NOT dispatched to "
+                   f"their handlers, so reactions to those writes (invoice status, "
+                   f"books, fulfilment, ...) never ran through this pass. To replay "
+                   f"them, remove {CURSOR_FILE_NAME} and set {FROM_ENV}=beginning (or an "
+                   f"ISO timestamp) for one daemon start -- first read what the "
+                   f"handlers do: replaying order emails queues a message per order.")
+        if bad_from:
+            message = (f"{FROM_ENV}={wanted!r} is not 'beginning' or an ISO timestamp "
+                       f"and was ignored. ") + message
+    if total or bad_from:
+        _LOG.warning(message)
+    report = {"mode": mode, "cursor": start, "at": now_iso,
+              "skipped_before": skipped, "skipped_total": total, "message": message}
+    base_dir.mkdir(parents=True, exist_ok=True)
+    (base_dir / BASELINE_FILE_NAME).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    cursor_path.write_text(start, encoding="utf-8")
+    return start if replay is not None else None
+
+
+def _changes_after(collection: str, cursor: str, *, base_dir: Path, page: int) -> list[dict[str, Any]]:
+    """Every change in a collection's log newer than ``cursor``, paging the
+    newest-first log until a page reaches the cursor. (A single read of
+    `limit` entries used to be all there was: a backlog larger than that
+    lost its older entries when the cursor jumped to the newest.)"""
+    page = max(1, min(int(page), PAGE_SIZE_MAX))
+    found: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        try:
+            payload = object_record_changes.list_record_changes(
+                collection, base_dir=base_dir, limit=page, offset=offset
+            )
+        except (object_collections.InvalidCollectionNameError, OSError, ValueError):
+            break
+        changes = payload.get("changes") or []
+        newer = [c for c in changes if str(c.get("timestamp") or "") > cursor]
+        found.extend(newer)
+        if len(newer) < len(changes) or not payload.get("has_more") or not changes:
+            break
+        offset += len(changes)
+    return found
 
 
 def _collections_with_record_handlers(index: dict[str, list[str]]) -> list[str]:
