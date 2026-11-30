@@ -305,6 +305,10 @@
                 "display_field": {
                   "description": "Which field of the target record pickers and lists show instead of the raw id. Example: \"name\".",
                   "$ref": "dron-common.schema.json#/$defs/fieldName"
+                },
+                "requires": {
+                  "description": "What a person writing this field over the API must be allowed to do to the record it points at: read (see it) or update (act on it). Checked on create, and on update when the pointer changes; a target the writer may not read is answered like a missing one. Use update when the row moves money, stock or state of its target (a refund on a payment, a line on an order). Absent means only that the id exists.",
+                  "enum": ["read", "update"]
                 }
               }
             }

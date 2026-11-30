@@ -550,6 +550,45 @@ no record): the list is allowed and the deny hides exactly the rows its
 filter names, per record. Before 2026-11-28 such a deny refused the whole
 list with 403 for every principal except `owner`.
 
+## Pointing at a record you may not act on
+
+A rule decides who may write a row. It says nothing about the row that row
+points at, and a row that points at something usually acts on it: a refund
+takes money out of its payment, a payment marks its invoice paid, a line
+changes its order's total, a stock move changes a product's level. Until
+2026-11-30 the shipped rules for all of those were "registered users create
+rows whose `owner_id` is their own", so any signed-in user could refund any
+customer's payment: the refund was theirs, the money was somebody else's.
+
+A relation states what its writer must be allowed to do to the target:
+
+```json
+{"name": "payment_id",
+ "relation": {"collection": "payments", "display_field": "reference", "requires": "update"}}
+```
+
+On a `POST` or `PUT` through the record API with enforcement on, the server
+reads the target and asks the engine, for the same subject and policy,
+whether it may `read` it and (for `"update"`) `update` it -- exactly the
+question `PUT /collections/payments/records/{id}` would ask, owner fallback,
+project grants and roles included. Admins pass, as they pass every rule.
+
+- Checked on create for every such field with a value, and on update for each
+  one whose value changes.
+- A target the writer may not read gets the same 400 a missing one gets
+  (`references a missing record`), so the check is no oracle for ids. One
+  they may read but not update gets a 403 naming the field.
+- An unreadable target collection is a 503; nothing is written.
+- `update` where the child moves money, stock or state of the parent (or a
+  rollup on the parent sums it); `read` where it is a reference (the contact
+  an invoice is for, the project a note is filed under, a public category).
+  A project member with a read grant can therefore still file a note under
+  the project: the engine has no "write member" action on a project row to
+  ask for.
+- Trusted server-side writers (actions, webhooks, the daemon) write through
+  `object_records` and never reach it. An action that writes a child of a
+  record it was handed asks `object_access` about that record itself (below).
+
 ## Objects That Read Storage Directly
 
 A page or action that reads records with `object_records` gets the raw row:

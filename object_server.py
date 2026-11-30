@@ -9541,6 +9541,140 @@ def _hook_protected_fields(collection: str) -> set[str]:
     return protected
 
 
+def _relation_requirements(collection: str) -> list[tuple[str, str, str]]:
+    """(field, target collection, action) for every relation the schema says
+    the writer must be allowed to act on: `"relation": {"collection": ...,
+    "requires": "read" | "update"}` (docs/permissions-model.md, "Pointing at
+    a record you may not act on")."""
+    required = []
+    for name, field in _schema_field_defs(collection).items():
+        relation = field.get("relation")
+        if not isinstance(relation, dict):
+            continue
+        action = relation.get("requires")
+        target = relation.get("collection")
+        if isinstance(action, str) and action and isinstance(target, str) and target:
+            required.append((name, target, action))
+    return required
+
+
+async def _refuse_unreachable_relations(
+    send,
+    *,
+    collection: str,
+    record: dict[str, Any],
+    existing: dict[str, Any] | None,
+    permission_check: dict[str, Any],
+) -> bool:
+    """Refuse a write that points a relation at a record the writer may not
+    act on. True when a refusal has been sent.
+
+    The rules decide who may write THIS row; until this check nothing asked
+    whether the writer may touch the row it points at. A registered user's
+    refund needed only its own owner_id to be theirs, so any signed-in user
+    could refund any customer's payment (and record a payment against any
+    invoice, a line on any order, a stock move on any product): the child
+    is the writer's, the money it moves is someone else's. A relation that
+    declares `requires` now has its target read under the same policy for
+    the same subject, and the write goes ahead only if the engine would let
+    that subject `read` it and, for `update`, `update` it -- the record API's
+    answer for the target row, owner fallback included.
+
+    Checked on create for every such relation with a value, and on update
+    for each one whose value changes (a row may keep pointing where it was
+    allowed to point). Only when enforcement is on: with it off, only the
+    admin token gets in, and an admin is allowed by the engine anyway.
+    Fails closed: a target that cannot be read is 503, a policy that cannot
+    be evaluated 500. A target the writer may not even read is answered
+    exactly like a missing one (the 400 relation validation gives), so this
+    is no oracle for which ids exist. A missing target is left to that
+    validation.
+
+    Trusted server-side writers (actions, the daemon, webhooks) write
+    through object_records and never reach this: an action that writes a
+    child of a record it was handed asks object_access itself
+    (docs/permissions-model.md, "Objects That Read Storage Directly").
+    """
+    if not permission_check.get("enforced"):
+        return False
+    requirements = _relation_requirements(collection)
+    if not requirements:
+        return False
+    subject = permission_check["subject"]
+    policy = permission_check["policy"]
+    for name, target, action in requirements:
+        raw = record.get(name)
+        value = "" if raw is None else str(raw)
+        if not value.strip():
+            continue
+        if existing is not None and value == ("" if existing.get(name) is None else str(existing.get(name))):
+            continue
+        try:
+            parent = object_records.get_collection_record(target, value, base_dir=_data_dir())
+        except (
+            object_collections.CollectionNotFoundError,
+            object_collections.InvalidCollectionNameError,
+            object_records.RecordNotFoundError,
+            object_records.InvalidRecordIdError,
+        ):
+            continue  # relation validation in object_records answers a missing target
+        except Exception:
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": (f"{target} could not be read, so whether you may point "
+                              f"'{name}' at {target}/{value} cannot be checked. Nothing "
+                              "was written."),
+                },
+                status=503,
+            )
+            return True
+        try:
+            readable = object_permissions.check_permission(
+                subject, object_permissions.READ, policy=policy, collection=target, record=parent
+            ).allowed
+            allowed = readable and (
+                action == object_permissions.READ
+                or object_permissions.check_permission(
+                    subject, action, policy=policy, collection=target, record=parent
+                ).allowed
+            )
+        except ValueError as exc:
+            await _send_json(
+                send,
+                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
+                status=500,
+            )
+            return True
+        if not readable:
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": f"Record field '{name}' references a missing record: {target}/{value}",
+                },
+                status=400,
+            )
+            return True
+        if not allowed:
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": (f"Record field '{name}' points at {target}/{value}, which you "
+                              f"may not {action}. A {collection} row acts on the record it "
+                              f"points at, so only someone allowed to {action} that record "
+                              "may write one."),
+                    "code": "forbidden",
+                    "field": name,
+                },
+                status=403,
+            )
+            return True
+    return False
+
+
 async def _apply_before_write_hook(
     send,
     headers: dict[str, str],
@@ -9814,6 +9948,15 @@ async def _handle_collection_record_create(
     owner = _signed_in_user_id(headers)
     if owner and _collection_has_owner_field(collection):
         record_payload = {**record_payload, "owner_id": owner}
+
+    if await _refuse_unreachable_relations(
+        send,
+        collection=collection,
+        record=record_payload,
+        existing=None,
+        permission_check=permission_check,
+    ):
+        return
 
     hooked = await _apply_before_write_hook(
         send,
@@ -10137,6 +10280,15 @@ async def _gated_record_update(
                 status=403,
             )
             return None
+
+    if await _refuse_unreachable_relations(
+        send,
+        collection=collection,
+        record=candidate,
+        existing=existing,
+        permission_check=permission_check,
+    ):
+        return None
 
     hooked = await _apply_before_write_hook(
         send,

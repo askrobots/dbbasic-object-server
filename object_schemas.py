@@ -928,8 +928,22 @@ def _normalize_field(payload: Any, *, schema: str) -> dict[str, Any]:
         field["validation"] = _normalize_validation_declarations(
             field["validation"], field=field, schema=schema
         )
+    relation = field.get("relation")
+    if isinstance(relation, dict) and "requires" in relation:
+        # What the HTTP writer must be allowed to do to the record the
+        # pointer names (object_server._refuse_unreachable_relations). A
+        # typo here would check nothing while reading as if it did.
+        if relation["requires"] not in RELATION_REQUIRES:
+            raise ValueError(
+                f"Schema field {schema}.{name}: relation 'requires' must be one of "
+                f"{', '.join(sorted(RELATION_REQUIRES))}"
+            )
 
     return field
+
+
+# The actions a relation may require of its writer on the target record.
+RELATION_REQUIRES = frozenset({"read", "update"})
 
 
 _NUMERIC_FIELD_TYPES = frozenset({"int", "integer", "float", "number", "currency"})

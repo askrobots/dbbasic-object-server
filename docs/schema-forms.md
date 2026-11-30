@@ -87,7 +87,10 @@ code, versioned and rolled back through the normal schema history.
   field of the target record to show in pickers. A bare string
   (`"relation": "projects"`) is shorthand. This is deliberately a pointer
   plus a display hint, not an association framework — no joins, no lazy
-  loading, no cascades.
+  loading, no cascades. `"requires": "read"` or `"update"` makes an API
+  writer prove they may see (or act on) the record the pointer names
+  before the write lands; see "Pointing at a record you may not act on" in
+  docs/permissions-model.md.
 - `validation` — explicit bounds, all enforced on write:
 
   ```json
