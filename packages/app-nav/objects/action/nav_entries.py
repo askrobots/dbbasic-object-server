@@ -33,7 +33,9 @@ of a home screen and belong on a list people already look at: an entry
 whose queue is non-empty comes back with `count`, `detail` and
 `severity`, so the app list reads "Invoices - 5 overdue" with no second
 surface to maintain. A code provider's number is read from
-`attention_counts`, the small table the daemon's rollup writes; a
+`attention_counts`, the small table the daemon's rollup writes, and
+returned only to a caller who may read every row it was folded from
+(object_attention.provider_shown_to: it is everybody's number); a
 declared count (`collection` + `where`) is counted for this caller by
 object_attention, through the field index and the permission engine, so
 it reads the queue and never folds the collection -- which is the rule

@@ -100,9 +100,12 @@ _ATTENTION_SEVERITIES = ("normal", "warning", "urgent")
 _ATTENTION_DEFAULT_GROUP = "Apps"
 _ATTENTION_DEFAULT_SEVERITY = "normal"
 # What the package OWNS: reinstalling restates every one of these.
-_ATTENTION_PACKAGE_FIELDS = ("object_id", "collection", "where", "detail",
+_ATTENTION_PACKAGE_FIELDS = ("object_id", "collection", "where", "detail", "reads",
                              "label", "path", "nav_id", "group", "severity")
-_ATTENTION_DECLARED_FIELDS = ("collection", "where", "detail")
+# Written (and shown in a plan) only when set, or when clearing a value a
+# previous version set: a provider entry with no `reads` plans and writes
+# exactly as it always has.
+_ATTENTION_OPTIONAL_FIELDS = ("collection", "where", "detail", "reads")
 # What the OPERATOR owns. A deployment that does not care about a queue
 # silences it here rather than by editing somebody else's manifest, and an
 # install never writes this column -- same posture as nav's
@@ -1544,7 +1547,9 @@ def _normalize_attention(payload: Any, *, package_id: str) -> list[dict[str, Any
     `extracted` is a waiting room and `confirmed` is not.
 
     `object_id` names the provider, an object exposing `COUNT(request) ->
-    {"count": int, "detail"?: str}`. Or, instead of `object_id`, the entry
+    {"count": int, "detail"?: str}`, with `reads` naming the collections it
+    folds (its number reaches only viewers who may read every row of them;
+    without it, only admins). Or, instead of `object_id`, the entry
     declares the count -- `collection`, `where`, optional `detail` -- and
     object_attention counts it for each viewer, through the permission
     engine; that is the form for "rows of one collection in a waiting
@@ -1576,7 +1581,21 @@ def _normalize_attention(payload: Any, *, package_id: str) -> list[dict[str, Any
             if not validate_object_id(object_id):
                 raise InvalidPackageManifestError(
                     f"Invalid package attention object_id: {object_id}")
-            declared = {"object_id": object_id, "collection": "", "where": "", "detail": ""}
+            # `reads`: the collections the provider folds its number from.
+            # The number is computed with no viewer, so it is shown only to
+            # a viewer who may read every row of each (object_attention.
+            # provider_shown_to); without it, only to admins.
+            try:
+                reads = object_attention.parse_reads(mapping.get("reads"))
+            except object_attention.InvalidDeclarationError as exc:
+                raise InvalidPackageManifestError(
+                    f"Package attention {attention_id}: {exc}") from exc
+            declared = {"object_id": object_id, "collection": "", "where": "", "detail": "",
+                        "reads": object_attention.canonical_json(reads)}
+        elif "reads" in mapping:
+            raise InvalidPackageManifestError(
+                f"Package attention {attention_id}: a declared count is counted for each "
+                "viewer over the rows they may read; reads is for a provider (object_id)")
 
         label = _required_text(mapping, "label", package_id=package_id)
         path = _required_text(mapping, "path", package_id=package_id)
@@ -1651,6 +1670,7 @@ def _normalize_attention_declaration(
         "collection": collection,
         "where": object_attention.canonical_json(where),
         "detail": object_attention.canonical_json(detail),
+        "reads": "",
     }
 
 
@@ -1737,7 +1757,7 @@ def _attention_change(
         # The declaration's three keys only when there is a declaration, so
         # a provider entry's plan reads exactly as it always has.
         **{field: entry[field] for field in _ATTENTION_PACKAGE_FIELDS
-           if entry[field] or field not in _ATTENTION_DECLARED_FIELDS},
+           if entry[field] or field not in _ATTENTION_OPTIONAL_FIELDS},
         "exists": live is not None,
         "action": action,
     }
@@ -1792,7 +1812,7 @@ def _apply_attention(
         # replacing a declaration that has to be cleared.
         row = {"package": package_id,
                **{field: entry[field] for field in _ATTENTION_PACKAGE_FIELDS
-                  if entry[field] or field not in _ATTENTION_DECLARED_FIELDS
+                  if entry[field] or field not in _ATTENTION_OPTIONAL_FIELDS
                   or str((live or {}).get(field) or "")}}
         if live is None:
             object_records.create_collection_record(

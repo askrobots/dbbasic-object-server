@@ -156,6 +156,19 @@ class Access:
             return False
         return decision.allowed
 
+    def reads_every_row(self, collection: str) -> bool:
+        """May this subject read every row of ``collection``, whole?
+
+        The question for a number computed over all of them (a code
+        attention provider's count). False whenever it cannot be proved:
+        see object_permissions.subject_reads_every_row.
+        """
+        try:
+            return object_permissions.subject_reads_every_row(
+                self.subject, collection, policy=self.policy)
+        except (TypeError, ValueError):
+            return False
+
     def get(self, collection: str, record_id: str, action: str = READ) -> dict[str, Any] | None:
         """The record, or None when it is missing OR this subject may not
         ``action`` it -- the same answer for both on purpose.

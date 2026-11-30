@@ -5,8 +5,9 @@ of one collection in a waiting state". The declaration says that instead,
 and these are the properties that make it safe to say:
 
 - `where` is the permission row-filter language and nothing else, plus one
-  documented operator (`older_than_days`). A bare list is refused rather
-  than given a meaning row filters do not give it.
+  documented operator (`older_than_days`, whose threshold may be read from
+  app_settings by key). A bare list is refused rather than given a meaning
+  row filters do not give it.
 - the count is over the rows the VIEWER may read, through the permission
   engine (object_access), and fails closed: no identity, no policy, no
   grant all count nothing.
@@ -14,6 +15,9 @@ and these are the properties that make it safe to say:
   a declaration without a literal equality is refused at install.
 - the rollup never computes it, and a global number a replaced provider
   left behind in attention_counts is neither shown nor kept.
+- what stays code still has one global number, and it reaches only a viewer
+  who may read every row of each collection its entry `reads` (admins
+  only without one); attention_counts itself is not readable over the API.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import object_attention
 import object_daemon
 import object_packages
 import object_permission_store
+import object_permissions
 import object_records
 
 POLICY = {
@@ -97,6 +102,15 @@ NOBODY = {"user_id": "zed"}
     ({"status": {"op": "like", "value": "a"}}, "unknown op"),
     ({"status": {"op": "in", "value": "a"}}, "list of strings"),
     ({"created_at": {"op": "older_than_days", "value": "7"}}, "whole number"),
+    ({"created_at": {"op": "older_than_days", "value": -1}}, "whole number"),
+    ({"created_at": {"op": "older_than_days", "value": {"setting": "a.b"}}}, "exactly setting"),
+    ({"created_at": {"op": "older_than_days",
+                     "value": {"setting": "a.b", "default": 7, "max": 9}}}, "exactly setting"),
+    ({"created_at": {"op": "older_than_days",
+                     "value": {"setting": "nodot", "default": 7}}}, "invalid setting key"),
+    ({"created_at": {"op": "older_than_days",
+                     "value": {"setting": "a.b", "default": "7"}}}, "as its default"),
+    ({"created_at": {"op": "gte", "value": {"setting": "a.b", "default": 7}}}, "string or number"),
     ({"amount": {"op": "gte", "value": "3"}}, "literal equality"),
     ({"owner_id": "$user_id"}, "literal equality"),
     ({"bad field": "x"}, "invalid field"),
@@ -119,7 +133,8 @@ def test_a_where_is_exactly_what_a_row_filter_accepts():
 @pytest.mark.parametrize("detail, message", [
     ({"op": "avg", "text": "{value}"}, "op must be"),
     ({"op": "sum", "text": "{value}"}, "field"),
-    ({"op": "count", "text": "no placeholder"}, "{value}"),
+    ({"op": "count", "text": "  "}, "short sentence"),
+    ({"op": "count", "text": "x" * 201}, "short sentence"),
     ({"op": "count", "text": "{value} of {total}"}, "no placeholder"),
     ({"op": "count", "format": "cents", "text": "{value}"}, "format"),
     ({"op": "count", "text": "{value}", "colour": "red"}, "unknown keys"),
@@ -235,6 +250,56 @@ def test_older_than_days_ages_a_datetime_in_elapsed_days_and_an_empty_one_not_at
     matched = [row for row in rows if object_attention._matches(
         row, compiled, None, now=NOW, today=NOW.date())]
     assert len(matched) == 3
+
+
+def _settings(box, *rows):
+    (box / "schemas" / "app_settings.json").write_text(json.dumps({
+        "name": "app_settings", "fields": [{"name": "id"}, {"name": "key"}, {"name": "value"}]}))
+    for index, (key, value) in enumerate(rows):
+        object_records.create_collection_record(
+            "app_settings", {"id": f"s{index}", "key": key, "value": value}, base_dir=box)
+
+
+STALE_BY_SETTING = {"op": "count", "text": "{value} stale",
+                    "where": {"opened_on": {"op": "older_than_days",
+                                            "value": {"setting": "claims.stale_days",
+                                                      "default": 20}}}}
+
+
+def test_a_threshold_may_be_read_from_a_setting_with_a_default(box):
+    """c1 is 28 days old by NOW, c2 one day. The default (20) counts c1."""
+    assert count_for(box, ADMIN, detail=STALE_BY_SETTING)["detail"] == "1 stale"
+    _settings(box, ("claims.stale_days", " 0 "))
+    assert count_for(box, ADMIN, detail=STALE_BY_SETTING)["detail"] == "2 stale"
+
+
+@pytest.mark.parametrize("value", ["soon", "7.5", "-3", "", "  "])
+def test_a_setting_that_is_not_a_whole_number_of_days_reads_as_the_default(box, value):
+    _settings(box, ("claims.stale_days", value))
+    assert count_for(box, ADMIN, detail=STALE_BY_SETTING)["detail"] == "1 stale"
+
+
+def test_the_first_non_blank_setting_row_is_the_one_read(box):
+    """The rule the providers used (app_settings declares the key unique,
+    so a second row is a hand edit)."""
+    _settings(box, ("claims.stale_days", ""), ("claims.stale_days", "0"),
+              ("claims.stale_days", "99"), ("other.stale_days", "99"))
+    assert count_for(box, ADMIN, detail=STALE_BY_SETTING)["detail"] == "2 stale"
+
+
+def test_a_settings_threshold_in_the_top_level_where_decides_the_count(box):
+    where = {"status": "waiting", "opened_on": {
+        "op": "older_than_days", "value": {"setting": "claims.stale_days", "default": 20}}}
+    assert count_for(box, ADMIN, where=where)["count"] == 1
+    _settings(box, ("claims.stale_days", "1"))
+    assert count_for(box, ADMIN, where=where)["count"] == 2
+
+
+def test_a_part_without_value_is_a_fixed_sentence_shown_when_it_counts(box):
+    detail = {"op": "count", "where": {"status": "nope"}, "text": "something is wrong"}
+    assert count_for(box, ADMIN, detail=detail)["detail"] == ""
+    detail = {"op": "count", "text": "failed 3 or more syncs in a row"}
+    assert count_for(box, ADMIN, detail=detail)["detail"] == "failed 3 or more syncs in a row"
 
 
 def test_max_age_names_the_oldest_and_ignores_undated_and_future_rows(box):
@@ -364,3 +429,165 @@ def shipped_count(package_id, attention_id, base_dir, identity=ADMIN):
     access = object_access.Access(identity, base_dir=base_dir)
     return object_attention.count(object_attention.declaration_from_source(entry),
                                   access, base_dir=base_dir)
+
+
+# --- what a code provider's number may reach -----------------------------------
+#
+# The providers that stay code (a fold across collections, arithmetic between
+# fields, a coalesce) are still computed by the daemon with no viewer. Their
+# number is shown only to someone the rows themselves could reach whole.
+
+def _provider_box(box, *, reads, rules=()):
+    _sources_box(box)
+    object_records.create_collection_record("attention_sources", {
+        "id": "claims_total", "package": "app-demo", "operator_muted": "false",
+        "object_id": "system_claims_total", "label": "All claims", "path": "/claims",
+        "reads": object_attention.canonical_json(reads)}, base_dir=box)
+    object_records.create_collection_record("attention_counts", {
+        "id": "claims_total", "source_id": "claims_total", "label": "All claims",
+        "path": "/claims", "count": "4", "detail": "1,374.00 across everybody"}, base_dir=box)
+    if rules:
+        object_permission_store.replace_policy(
+            {**POLICY, "rules": POLICY["rules"] + list(rules)}, box)
+
+
+def _shown(box, identity):
+    return {row["id"]: row["count"]
+            for row in object_attention.rows_for(identity, base_dir=box, now=NOW)}
+
+
+def test_a_providers_number_reaches_only_viewers_who_read_every_row(box):
+    """The manager's rule grants claims unfiltered; ann's grants her own."""
+    _provider_box(box, reads=["claims"])
+    assert _shown(box, ADMIN)["claims_total"] == "4"
+    assert _shown(box, MANAGER)["claims_total"] == "4"
+    assert "claims_total" not in _shown(box, ANN)
+    assert "claims_total" not in _shown(box, NOBODY)
+    assert _shown(box, {}) == {}
+
+
+def test_a_provider_that_names_no_collection_is_shown_only_to_an_admin(box):
+    _provider_box(box, reads=[])
+    assert "claims_total" in _shown(box, ADMIN)
+    assert "claims_total" not in _shown(box, MANAGER)
+
+
+def test_a_count_with_no_source_left_is_shown_only_to_an_admin(box):
+    _provider_box(box, reads=["claims"])
+    object_records.delete_collection_record("attention_sources", "claims_total", base_dir=box)
+    assert "claims_total" in _shown(box, ADMIN)
+    assert "claims_total" not in _shown(box, MANAGER)
+
+
+def test_a_hand_broken_reads_is_shown_only_to_an_admin(box):
+    _provider_box(box, reads=["claims"])
+    object_records.update_collection_record(
+        "attention_sources", "claims_total", {"reads": "claims"}, base_dir=box)
+    assert "claims_total" in _shown(box, ADMIN)
+    assert "claims_total" not in _shown(box, MANAGER)
+
+
+def test_every_collection_read_must_be_readable_whole(box):
+    (box / "schemas" / "claim_notes.json").write_text(json.dumps({
+        "name": "claim_notes", "fields": [{"name": "id"}, {"name": "owner_id"}]}))
+    _provider_box(box, reads=["claims", "claim_notes"])
+    assert "claims_total" not in _shown(box, MANAGER)
+    object_permission_store.replace_policy({**POLICY, "rules": POLICY["rules"] + [
+        {"effect": "allow", "principal": "role:manager", "actions": ["read"],
+         "collection": "claim_notes"}]}, box)
+    assert _shown(box, MANAGER)["claims_total"] == "4"
+
+
+def test_a_collection_the_box_does_not_have_holds_no_rows_and_is_skipped(box):
+    _provider_box(box, reads=["claims", "never_installed"])
+    assert _shown(box, MANAGER)["claims_total"] == "4"
+    # ...but a source whose every collection is absent is hidden.
+    object_records.update_collection_record(
+        "attention_sources", "claims_total",
+        {"reads": object_attention.canonical_json(["never_installed"])}, base_dir=box)
+    assert "claims_total" not in _shown(box, MANAGER)
+
+
+def test_a_deny_that_depends_on_the_row_means_not_every_row(box):
+    """The collection-level question skips a filtered deny, so it is asked
+    separately: a manager denied bob's rows does not read every row."""
+    _provider_box(box, reads=["claims"], rules=[
+        {"effect": "deny", "principal": "role:manager", "actions": ["read"],
+         "collection": "claims", "row_filter": {"owner_id": "bob"}}])
+    assert "claims_total" not in _shown(box, MANAGER)
+    assert "claims_total" in _shown(box, ADMIN)
+
+
+def test_a_field_restricted_grant_is_not_a_whole_read(box):
+    _provider_box(box, reads=["claims"], rules=[])
+    object_permission_store.replace_policy({**POLICY, "rules": [
+        POLICY["rules"][0], {**POLICY["rules"][1], "denied_fields": ["amount_cents"]}]}, box)
+    assert "claims_total" not in _shown(box, MANAGER)
+
+
+def test_an_unreadable_policy_shows_a_providers_number_to_nobody(box):
+    _provider_box(box, reads=["claims"])
+    (box / "permissions" / "policy.json").write_text("{not json")
+    assert "claims_total" not in _shown(box, ADMIN)
+
+
+def test_a_registered_access_mode_reads_every_row(box):
+    _provider_box(box, reads=["claims"])
+    object_permission_store.replace_policy({"access_mode": "registered", "rules": []}, box)
+    assert _shown(box, NOBODY)["claims_total"] == "4"
+
+
+def test_every_shipped_provider_says_what_it_reads():
+    """A provider entry without `reads` is shown to admins only -- safe, and
+    silently narrower than its package meant. Every shipped one names the
+    collections it folds."""
+    root = object_packages.Path(object_packages.__file__).parent / "packages"
+    providers = {}
+    for manifest in sorted(root.glob("*/dbbasic-package.json")):
+        payload = json.loads(manifest.read_text())
+        for entry in object_packages._normalize_attention(
+                payload.get("attention", []), package_id=payload["id"]):
+            if entry["object_id"]:
+                providers[entry["id"]] = json.loads(entry["reads"] or "[]")
+    assert providers == {
+        "orders_to_pick": ["orders", "order_lines", "shipments", "shipment_lines"],
+        "pos_short_received": ["orders", "order_lines", "receipts", "receipt_lines"],
+        "products_to_reorder": ["reorder_suggestions"],
+        "pickup_orders_overdue": ["orders"],
+        "scheduler_failures": ["scheduler_runs"],
+        "invoices_overdue": ["invoices"],
+        "mail_accounts_failing": ["mail_accounts"],
+        "shipments_stuck_in_transit": ["shipments"],
+    }
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"object_id": "system_x", "reads": "claims"}, "list of collection names"),
+    ({"object_id": "system_x", "reads": ["Bad-Name"]}, "list of collection names"),
+    ({"collection": "claims", "where": {"status": "w"}, "reads": ["claims"]},
+     "reads is for a provider"),
+])
+def test_a_reads_that_could_not_work_is_refused_in_the_manifest(entry, message):
+    with pytest.raises(object_packages.InvalidPackageManifestError, match=message):
+        _normalize(entry)
+
+
+def test_a_provider_entry_stores_its_reads_as_canonical_json():
+    [entry] = _normalize({"object_id": "system_x", "reads": ["claims", "notes", "claims"]})
+    assert entry["reads"] == '["claims","notes"]'
+    [entry] = _normalize({"object_id": "system_x"})
+    assert entry["reads"] == ""
+
+
+def test_attention_counts_is_not_readable_by_a_signed_in_user():
+    """The table holds the providers' global numbers. The menu reads it in
+    process and gates each row; the record API must not hand it out whole."""
+    root = object_packages.Path(object_packages.__file__).parent / "packages" / "app-nav"
+    rules = json.loads((root / "permissions" / "rules.json").read_text())["rules"]
+    policy = object_permissions.policy_from_dict({"access_mode": "role_based", "rules": rules})
+    member = object_permissions.PermissionSubject(user_id="ann")
+    row = {"id": "orders_to_pick", "count": "4"}
+    assert not object_permissions.check_permission(
+        member, "read", policy=policy, collection="attention_counts", record=row).allowed
+    assert not object_permissions.check_permission(
+        member, "read", policy=policy, collection="attention_counts").allowed

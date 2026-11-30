@@ -26,7 +26,11 @@ compared as one string), so it is refused here rather than given a second
 meaning; membership is `{"op": "in", "value": [...]}`. One operator is
 added, and only here: `older_than_days` (see `_age_days`), because "the
 oldest of these" and "how many are over a week old" were the sentence in
-half of the providers this replaced, and no row filter has a clock.
+half of the providers this replaced, and no row filter has a clock. Its
+threshold may name an app_settings key with a default
+(`{"setting": "carrier.stuck_days", "default": 10}`, `_setting_days`):
+the stuck-parcel provider read its threshold that way, and a number of
+days read by key is configuration, not an expression.
 
 **Counted for the viewer, through the permission engine.** The old
 providers ran in the daemon with no identity and their numbers were shown
@@ -51,8 +55,15 @@ collection. The index is per cache entry and rebuilt lazily after a
 write; a collection over DBBASIC_RECORDS_CACHE_MAX_ROWS has no index and
 is read whole, exactly as every API list of it already is. A per-viewer
 count could not be a rollup anyway without a row per viewer per queue.
-Code providers (`object_id`) are unchanged and still rolled up by
-object_daemon.process_attention.
+Code providers (`object_id`) are still rolled up by
+object_daemon.process_attention -- folding four collections per render is
+the thing the rollup exists to prevent -- and so still produce one number
+over everybody's rows. That number is shown only to a viewer who may read
+every row of each collection the entry's `reads` names
+(`provider_shown_to`), and to nobody but an admin when it names none: the
+only honest way to show an aggregate is to someone the rows themselves
+could reach. A per-viewer provider was rejected for the same reason the
+rollup exists.
 
 **The detail** is the second sentence ("3 over a week old"). A part, or a
 list of parts joined with ", ", each one of:
@@ -65,7 +76,8 @@ list of parts joined with ", ", each one of:
   age, from rows whose date parses and is not in the future.
 
 A part whose value is 0 is left out unless it says `"show_zero": true`,
-and a max_age part with no dated rows is always left out. `format` is
+and a max_age part with no dated rows is always left out. A `text`
+without `{value}` is a fixed sentence, shown when the part would be. `format` is
 `integer` (the default), `cents` ("1,234.56"), `dollars` ("$1234.56") or
 `hours` (seconds as hours, one decimal) -- the formats the replaced
 providers printed, kept so the sentences did not change. All integer
@@ -100,7 +112,13 @@ DETAIL_OPS = ("count", "sum", "max_age_days")
 FORMATS = ("integer", "cents", "dollars", "hours")
 DETAIL_LIMIT = 200
 _FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+# object_packages' attention collection pattern.
+_COLLECTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# app_settings' own key pattern (its schema's validation), so a declaration
+# cannot name a key no setting could ever have.
+_SETTING_KEY_RE = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+)+$")
+SETTINGS_COLLECTION = "app_settings"
 _TRUE = ("true", "1", "yes", "on")
 
 
@@ -151,9 +169,12 @@ def _parse_condition(field: str, condition: Mapping[str, Any]) -> dict[str, Any]
     op = str(condition.get("op") or "eq").strip().lower()
     value = condition.get("value")
     if op == OLDER_THAN_DAYS:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if isinstance(value, Mapping):
+            return {"op": op, "value": _parse_setting_value(field, value)}
+        if not _whole_days(value):
             raise InvalidDeclarationError(
-                f"where.{field} {OLDER_THAN_DAYS} needs a whole number of days")
+                f"where.{field} {OLDER_THAN_DAYS} needs a whole number of days "
+                "or {\"setting\": key, \"default\": days}")
         return {"op": op, "value": value}
     if op not in object_permissions.FILTER_OPERATORS:
         raise InvalidDeclarationError(f"where.{field} has an unknown op: {op}")
@@ -164,6 +185,29 @@ def _parse_condition(field: str, condition: Mapping[str, Any]) -> dict[str, Any]
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise InvalidDeclarationError(f"where.{field} {op} needs a string or number value")
     return {"op": op, "value": str(value)}
+
+
+def _whole_days(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def _parse_setting_value(field: str, value: Mapping[str, Any]) -> dict[str, Any]:
+    """`{"setting": "carrier.stuck_days", "default": 10}`: a threshold the
+    operator tunes in app_settings, with the default the package documents.
+
+    The only thing a declaration may read from settings is a whole number
+    of days, and only by naming the key: no expression, no other type."""
+    if set(value) != {"setting", "default"}:
+        raise InvalidDeclarationError(
+            f"where.{field} {OLDER_THAN_DAYS} setting takes exactly setting and default")
+    key = value.get("setting")
+    if not isinstance(key, str) or not _SETTING_KEY_RE.fullmatch(key):
+        raise InvalidDeclarationError(
+            f"where.{field} {OLDER_THAN_DAYS} names an invalid setting key: {key!r}")
+    if not _whole_days(value.get("default")):
+        raise InvalidDeclarationError(
+            f"where.{field} {OLDER_THAN_DAYS} setting needs a whole number of days as its default")
+    return {"setting": key, "default": value["default"]}
 
 
 def _iter_field_conditions(expected: Any) -> list[tuple[str, Any]]:
@@ -207,8 +251,12 @@ def parse_detail(detail: Any) -> list[dict[str, Any]]:
         if op not in DETAIL_OPS:
             raise InvalidDeclarationError(f"{label}.op must be one of {', '.join(DETAIL_OPS)}")
         text = part.get("text")
-        if not isinstance(text, str) or "{value}" not in text or len(text) > DETAIL_LIMIT:
-            raise InvalidDeclarationError(f"{label}.text must be a short sentence containing {{value}}")
+        # `{value}` is optional: a part without it is a fixed sentence,
+        # shown exactly when the part's value would have been ("failed 3 or
+        # more syncs in a row" -- the threshold is the where, not a number
+        # worth repeating).
+        if not isinstance(text, str) or not text.strip() or len(text) > DETAIL_LIMIT:
+            raise InvalidDeclarationError(f"{label}.text must be a short sentence")
         if text.replace("{value}", "").count("{") or text.replace("{value}", "").count("}"):
             raise InvalidDeclarationError(f"{label}.text may hold no placeholder but {{value}}")
         item: dict[str, Any] = {"op": op, "text": text}
@@ -299,8 +347,56 @@ def _age_days(value: Any, *, now: datetime, today: date) -> int | None:
     return (now - stamp).days
 
 
+def _setting_days(key: str, default: int, *, base_dir: Path | str) -> int:
+    """A whole-days threshold from app_settings, or `default`.
+
+    The rule every provider that read a setting used: the first row whose
+    key is exactly `key` and whose value is not blank, parsed as an integer.
+    A value that is not a whole number of days (`"soon"`, `"7.5"`, `"-3"`)
+    reads as the default, as does a box without app-settings: a typo in a
+    setting must not turn into "every parcel is stuck" or "none ever is".
+    The settings are read through the key index, not folded.
+    """
+    groups = (((("key", frozenset({key})),),),)
+    try:
+        rows, _narrowed = object_records.read_collection_records_for_plan(
+            SETTINGS_COLLECTION, groups, base_dir=base_dir)
+    except (object_collections.CollectionNotFoundError,
+            object_collections.InvalidCollectionNameError):
+        return default
+    for row in rows:
+        if row.get("key") == key and _text(row.get("value")):
+            try:
+                days = int(_text(row.get("value")))
+            except ValueError:
+                return default
+            return days if days >= 0 else default
+    return default
+
+
+def _resolve_settings(where: Mapping[str, Any], *, base_dir: Path | str,
+                      cache: dict[str, int]) -> dict[str, Any]:
+    """`where` with every `{"setting", "default"}` threshold replaced by the
+    number it reads now -- once per count, so every row and every detail
+    part is judged against the same threshold."""
+    def resolve(item):
+        if (isinstance(item, Mapping) and item.get("op") == OLDER_THAN_DAYS
+                and isinstance(item.get("value"), Mapping)):
+            key, default = item["value"]["setting"], item["value"]["default"]
+            if key not in cache:
+                cache[key] = _setting_days(key, default, base_dir=base_dir)
+            return {"op": OLDER_THAN_DAYS, "value": cache[key]}
+        return item
+
+    return {field: ([resolve(item) for item in expected] if isinstance(expected, list)
+                    else resolve(expected))
+            for field, expected in where.items()}
+
+
 def _split_where(where: Mapping[str, Any]) -> tuple[dict[str, Any], list[tuple[str, int]]]:
-    """(the row filter for record_matches_filter, the older_than_days checks)."""
+    """(the row filter for record_matches_filter, the older_than_days checks).
+
+    `where` has had its settings resolved (`_resolve_settings`)."""
     row_filter: dict[str, Any] = {}
     ages: list[tuple[str, int]] = []
     for field, expected in where.items():
@@ -386,7 +482,11 @@ def count(declaration: Mapping[str, Any], access: object_access.Access, *,
     now = now or datetime.now(timezone.utc)
     today = now.astimezone().date() if now.tzinfo else now.date()
     collection = declaration["collection"]
-    where = declaration["where"]
+    settings: dict[str, int] = {}
+    where = _resolve_settings(declaration["where"], base_dir=base_dir, cache=settings)
+    parts = [{**part, "where": _resolve_settings(part["where"], base_dir=base_dir, cache=settings)}
+             if part.get("where") else part
+             for part in declaration.get("detail") or ()]
     lookups = _equality_lookups(where)
     groups = (tuple(((field, values),) for field, values in lookups),) if lookups else None
     try:
@@ -402,7 +502,50 @@ def count(declaration: Mapping[str, Any], access: object_access.Access, *,
     if not visible:
         return {"count": 0, "detail": ""}
     return {"count": len(visible),
-            "detail": _detail(declaration.get("detail") or (), visible, subject, now=now, today=today)}
+            "detail": _detail(parts, visible, subject, now=now, today=today)}
+
+
+def parse_reads(reads: Any) -> list[str]:
+    """A code provider's `reads`, validated: the collections its number is
+    folded from, in the order given, without repeats. None/empty is none."""
+    if reads in (None, "", []):
+        return []
+    if not isinstance(reads, list) or not all(
+            isinstance(name, str) and _COLLECTION_RE.fullmatch(name) for name in reads):
+        raise InvalidDeclarationError("reads must be a list of collection names")
+    return list(dict.fromkeys(reads))
+
+
+def _installed(collection: str, base_dir: Path | str) -> bool:
+    return (object_records.collection_has_records(collection, base_dir=base_dir)
+            or (Path(base_dir) / "schemas" / f"{collection}.json").is_file())
+
+
+def provider_shown_to(access: object_access.Access, source: Mapping[str, Any] | None, *,
+                      base_dir: Path | str) -> bool:
+    """May this viewer be shown a code provider's stored number?
+
+    That number was folded by the daemon with no viewer, over every row of
+    the collections the provider reads, so it may only reach someone those
+    rows could reach whole: every collection in the source's `reads` that
+    this box has must be one the viewer reads every row of
+    (`Access.reads_every_row`). Fail closed: an admin always may (they read
+    everything anyway); otherwise a source with no `reads` -- a package
+    from before the key, or one that never said -- a `reads` that does not
+    parse, or an orphaned count with no source at all is shown to nobody
+    but an admin. A collection the box does not have holds no rows, so it
+    is skipped; a source all of whose collections are absent is hidden.
+    """
+    if access.is_admin:
+        return True
+    if source is None or not access.signed_in:
+        return False
+    try:
+        reads = parse_reads(json.loads(_text(source.get("reads")) or "[]"))
+    except (ValueError, InvalidDeclarationError):
+        return False
+    present = [name for name in reads if _installed(name, base_dir)]
+    return bool(present) and all(access.reads_every_row(name) for name in present)
 
 
 def _read(collection: str, base_dir: Path | str) -> list[dict[str, Any]] | None:
@@ -417,7 +560,8 @@ def rows_for(identity: Mapping[str, Any] | None, *, base_dir: Path | str,
              now: datetime | None = None) -> list[dict[str, Any]]:
     """Every attention row this viewer is shown, before sorting and zeros.
 
-    Code providers: their stored `attention_counts` row, exactly as before.
+    Code providers: their stored `attention_counts` row, only to a viewer
+    `provider_shown_to` allows (it used to reach every signed-in user).
     Declared sources: counted now, for this viewer (`count`), and any stored
     row for them ignored -- one written by a provider this declaration
     replaced, before the upgrade, is a global number this viewer may not be
@@ -436,20 +580,26 @@ def rows_for(identity: Mapping[str, Any] | None, *, base_dir: Path | str,
     now = now or datetime.now(timezone.utc)
 
     declared: dict[str, tuple[Mapping[str, Any], dict[str, Any] | None]] = {}
+    providers: dict[str, Mapping[str, Any]] = {}
     for source in sources:
         source_id = _text(source.get("id"))
-        if not source_id or not _text(source.get("collection")):
+        if not source_id:
+            continue
+        if not _text(source.get("collection")):
+            providers[source_id] = source
             continue
         try:
             declared[source_id] = (source, declaration_from_source(source))
         except InvalidDeclarationError:
             declared[source_id] = (source, None)
 
-    rows = [dict(row) for row in stored if _text(row.get("id")) not in declared]
+    access = object_access.Access(identity, base_dir=base_dir)
+    rows = [dict(row) for row in stored
+            if _text(row.get("id")) not in declared
+            and provider_shown_to(access, providers.get(_text(row.get("id"))), base_dir=base_dir)]
     if not declared:
         return rows
 
-    access = object_access.Access(identity, base_dir=base_dir)
     computed_at = now.isoformat()
     for source_id, (source, declaration) in declared.items():
         if declaration is None or _text(source.get("operator_muted")).lower() in _TRUE:

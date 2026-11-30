@@ -334,6 +334,7 @@ So it is declared, third use of the pattern that already fixed cron
 ```json
 "attention": [
   {"id": "orders_to_pick", "object_id": "system_order_attention",
+   "reads": ["orders", "order_lines", "shipments", "shipment_lines"],
    "label": "Orders to pick", "path": "/orders",
    "nav_id": "orders", "group": "Commerce", "severity": "normal"}
 ]
@@ -364,6 +365,11 @@ usually is), declare the count instead of writing a provider — see
   at nothing reads zero forever, and a queue that reads zero forever is
   indistinguishable from a queue that is empty — the silent failure this
   whole section exists to end.
+- `reads` (providers only) lists the collections the provider folds its
+  number from. The number is computed with no viewer, so it is shown only
+  to a viewer who may read **every row** of each listed collection the box
+  has — see [Who sees a provider's number](#who-sees-a-providers-number).
+  Leave it out and only admins see the count.
 - `label` is what a person calls the queue, in their words: "Receipts to
   confirm", not "scans.status=extracted".
 - `path` is where the count clicks through to. Required, starts with `/`,
@@ -400,7 +406,15 @@ is the one function that evaluates every declaration.
   "older_than_days", "value": 7}`. A `YYYY-MM-DD` value is aged in
   calendar days against the server's local date; any other value is an ISO
   datetime (`Z` accepted, naive read as UTC) aged in elapsed whole days. An
-  empty or unparseable value is never older than anything.
+  empty or unparseable value is never older than anything. "Due before
+  today" is `{"op": "older_than_days", "value": 1}` on a date.
+- **Its threshold may be a setting**: `{"op": "older_than_days", "value":
+  {"setting": "carrier.stuck_days", "default": 10}}` reads the first
+  `app_settings` row with exactly that key and a non-blank value, once per
+  count, through the key index. A value that is not a whole number of days
+  ≥ 0 (`soon`, `7.5`, `-3`), or a box without app-settings, reads as the
+  default. That is the only thing a declaration reads from settings: a
+  number of days, by key — never an expression.
 - **At least one literal equality is required** (`"status": "submitted"`,
   or `in`). The rows are fetched through the records cache's field index on
   it, so counting costs the queue, not the collection. A `where` made only
@@ -417,9 +431,12 @@ is the one function that evaluates every declaration.
 | `{"op": "max_age_days", "field": "requested_on", "text": "oldest {value} days"}` | the oldest dated row's age; undated and future rows add nothing |
 
 A part whose value is 0 is left out unless it says `"show_zero": true`; a
-`max_age_days` with no dated rows is always left out. `format` (sums only):
-`integer` (default), `cents` (`1,234.56`), `dollars` (`$1234.56`), `hours`
-(seconds as hours, one decimal). Integer arithmetic throughout.
+`max_age_days` with no dated rows is always left out. `{value}` is
+optional: a `text` without it is a fixed sentence shown exactly when the
+part would have been (`{"op": "count", "text": "failed 3 or more syncs in a
+row"}`). `format` (sums only): `integer` (default), `cents` (`1,234.56`),
+`dollars` (`$1234.56`), `hours` (seconds as hours, one decimal). Integer
+arithmetic throughout.
 
 **Counted for the viewer, through the permission engine.** A declared
 count is the number of matching rows *the person looking* may read
@@ -429,14 +446,14 @@ whole queue; a manager whose rule grants the collection sees the rows that
 rule grants; a member with an owner-filtered read sees their own; someone
 with no grant sees nothing. It fails closed wherever `object_access` does:
 no identity, an unreadable policy, project/share grants (not resolved).
-A code provider's number, by contrast, is computed with no viewer and shown
-to every signed-in user who can see its door — which is why a queue that
-can be declared should be.
+A code provider's number, by contrast, is computed with no viewer, so it
+reaches only viewers who may read every row it was folded from
+([below](#who-sees-a-providers-number)) — which is why a queue that can be
+declared should be: a member then sees their own share instead of nothing.
 
 Declared counts are therefore **not rolled up**: the daemon skips them,
-and removes any number a replaced provider left in `attention_counts`.
-That table is readable by every signed-in user, and a global count is
-exactly what a per-viewer one must not leak. The index read is what keeps
+and removes any number a replaced provider left in `attention_counts`, a
+global count being exactly what a per-viewer one must not leak. The index read is what keeps
 this inside the rule below: the cost of a home render is each queue's
 candidate rows, not a fold over the collection. (A collection over
 `DBBASIC_RECORDS_CACHE_MAX_ROWS` has no index and is read whole, exactly as
@@ -444,8 +461,35 @@ every API list of it already is.)
 
 Write a provider instead when the number needs another collection (a
 quantity still owed across order and receipt lines), arithmetic between
-fields, a threshold read from settings, or a comparison the row-filter
-language does not have.
+fields (how far below its reorder point the worst shelf is), one field
+standing in for another (a run's `started_at`, else its `created_at`), or
+a comparison the row-filter language does not have (a naive local
+datetime against the wall clock, in minutes). Those are loops, functions
+and expressions, and configuration never gets them.
+
+### Who sees a provider's number
+
+A provider's count was computed by the daemon over every row of the
+collections it reads, with no viewer, and until 2026-11 it was shown to
+every signed-in user — so a member with no grant on purchase orders saw how
+many were short. Now `object_attention.provider_shown_to` decides, fail
+closed:
+
+- an admin sees it;
+- anyone else sees it only when the entry's `reads` names at least one
+  collection the box has, and for **each** of them the viewer may read
+  every row, whole (`object_access.Access.reads_every_row`): no deny rule
+  that applies to them (filtered or not), and either the access mode allows
+  the read or some allow rule grants it with no row filter and no field
+  restriction. An own-rows grant is not enough — the number is everybody's
+  rows;
+- an entry with no `reads`, a `reads` that does not parse, or a stored
+  count whose source row is gone: admins only;
+- a listed collection the box does not have holds no rows and is skipped.
+
+`attention_counts` itself is readable by nobody but an admin: the menu
+reads it in process (`action_nav_entries`), and app-nav retracts the
+`registered` read rule it used to ship, so an upgraded box drops it too.
 
 ### The COUNT contract
 

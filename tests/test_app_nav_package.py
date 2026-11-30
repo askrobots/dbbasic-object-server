@@ -278,6 +278,14 @@ def test_the_home_page_escapes_what_the_registry_hands_it(installed):
 
 # --- attention: the counts on the doors, and the band above them ----------------
 
+# A stored count is a code provider's number over everybody's rows, and with
+# no source row naming what it reads it reaches only an admin
+# (object_attention.provider_shown_to); the presentation tests below look as
+# one. What a member is shown is tested where the gate is
+# (tests/test_attention_declared.py) and here, once.
+OPERATOR = {"user_id": "root", "roles": ["admin"]}
+
+
 def add_count(installed, count_id, **fields):
     row = {"id": count_id, "source_id": count_id, "label": count_id.title(),
            "path": f"/{count_id}", "nav_id": "", "group": "Work",
@@ -297,11 +305,23 @@ def test_a_door_with_a_queue_comes_back_carrying_its_number(installed):
               severity="warning")
 
     entries = {entry["id"]: entry for entry in
-               run(installed, "action_nav_entries", {"user_id": "alice"}).result["entries"]}
+               run(installed, "action_nav_entries", OPERATOR).result["entries"]}
     assert entries["invoices"]["count"] == 5
     assert entries["invoices"]["detail"] == "oldest 45 days late"
     assert entries["invoices"]["severity"] == "warning"
     assert "count" not in entries["home"]      # a quiet door carries nothing
+
+
+def test_a_global_number_nobody_vouched_for_does_not_reach_a_member(installed):
+    """Until 2026-11 every signed-in user was shown every stored count. A
+    count whose source does not say what it reads is everybody's rows, and
+    a member may not read everybody's rows."""
+    add_entry(installed, "invoices", group="Money", order="300")
+    add_count(installed, "invoices_overdue", nav_id="invoices", count="5")
+
+    member = run(installed, "action_nav_entries", {"user_id": "alice"}).result
+    assert member["attention"] == []
+    assert all("count" not in entry for entry in member["entries"])
 
 
 def test_an_empty_queue_contributes_nothing_at_all(installed):
@@ -321,7 +341,7 @@ def test_the_band_is_sorted_loudest_first(installed):
     add_count(installed, "scans_to_confirm", count="9", severity="normal")
     add_count(installed, "time_to_approve", count="30", severity="normal")
 
-    result = run(installed, "action_nav_entries", {"user_id": "alice"})
+    result = run(installed, "action_nav_entries", OPERATOR)
     assert [row["id"] for row in result.result["attention"]] == [
         "scheduler_failures", "invoices_overdue", "time_to_approve",
         "scans_to_confirm"]
@@ -352,7 +372,7 @@ def test_a_queue_whose_package_ships_no_door_still_reaches_the_band(installed):
     add_count(installed, "scans_to_confirm", label="Receipts to confirm",
               path="/scans?status=extracted", count="3", group="Money")
 
-    result = run(installed, "action_nav_entries", {"user_id": "alice"})
+    result = run(installed, "action_nav_entries", OPERATOR)
     assert [row["label"] for row in result.result["attention"]] == [
         "Receipts to confirm"]
 
@@ -374,7 +394,7 @@ def test_the_home_page_shows_the_band_above_the_grid(installed):
               path="/invoices", nav_id="invoices", count="5",
               detail="oldest 45 days late", severity="warning")
 
-    body = page(installed, {"user_id": "alice"})
+    body = page(installed, OPERATOR)
     assert "<h2>Needs you" in body
     assert body.index("Needs you") < body.index("<h2>Money</h2>")
     assert "Invoices past due" in body
@@ -399,7 +419,7 @@ def test_the_home_page_escapes_what_the_rollup_hands_it(installed):
     add_count(installed, "xss", label='<script>alert(1)</script>',
               detail='" onmouseover=x', count="1")
 
-    body = page(installed, {"user_id": "alice"})
+    body = page(installed, OPERATOR)
     assert "<script>alert(1)</script>" not in body
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
 

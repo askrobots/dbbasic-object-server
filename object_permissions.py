@@ -562,6 +562,57 @@ def subject_has_admin_role(subject: PermissionSubject, policy: PermissionPolicy)
     return _has_admin_role(_subject_roles(subject, policy), policy)
 
 
+def subject_reads_every_row(
+    subject: PermissionSubject | None,
+    collection: str,
+    *,
+    policy: PermissionPolicy | None,
+    now: datetime | None = None,
+) -> bool:
+    """True only when ``subject`` may read EVERY row ``collection`` holds or
+    could hold, whole -- the test for being shown a number computed over all
+    of them (object_attention: a code provider's count is folded with no
+    viewer, so it may only reach someone the rows themselves could reach).
+
+    Fail closed: anything this cannot prove is False. Concretely, in the
+    engine's own order: yes for an admin role; no when any deny that applies
+    to the subject could refuse a row (unfiltered, filtered, or for the
+    `owner` principal -- the collection-level question skips the last two,
+    see _matching_rule, so they are looked for here); yes when the access
+    mode allows the read with no rule; yes when some active allow rule that
+    applies grants the read with no row filter and no field restriction --
+    ANY such rule, not the first matching one, since a manager usually also
+    matches the `registered` own-rows rule listed before theirs; else no
+    (owner-fallback reads are per row by definition).
+    """
+    if policy is None:
+        return False
+    actor = subject or PermissionSubject.anonymous()
+    roles = _subject_roles(actor, policy)
+    if _has_admin_role(roles, policy):
+        return True
+    checked_at = _normalize_datetime(now or datetime.now(timezone.utc))
+
+    def applies(rule: PermissionRule) -> bool:
+        return (_rule_is_active(rule, checked_at) and _action_matches(rule, READ)
+                and _resource_matches(rule, collection=collection, object_id=None))
+
+    for rule in policy.rules:
+        if rule.effect == "deny" and applies(rule) and (
+                rule.principal == "owner"
+                or _principal_matches(rule.principal, actor, roles, record=None)):
+            return False
+    if _access_mode_decision(actor, policy.access_mode, READ,
+                             collection=collection, object_id=None).allowed:
+        return True
+    return any(
+        rule.effect == "allow" and applies(rule) and not rule.row_filter
+        and rule.fields is None and not rule.denied_fields
+        and rule.principal != "owner"
+        and _principal_matches(rule.principal, actor, roles, record=None)
+        for rule in policy.rules)
+
+
 def record_matches_filter(
     record: Mapping[str, Any],
     row_filter: Mapping[str, Any],

@@ -1,4 +1,7 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "attention_counts", "reason": "every count in attention_counts is a code provider's number folded with no viewer, over every row of the collections it reads; this rule let any signed-in user list them all over the API, which is the leak the menu now refuses (object_attention.provider_shown_to). The home page and the menu read the table in process through action_nav_entries, which needs no grant; an admin still reads it as an admin"}
+  ],
   "rules": [
     {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "attention_counts", "reason": "the daemon writes the counts and no person does. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
     {
@@ -42,13 +45,6 @@
       "actions": ["update"],
       "collection": "attention_sources",
       "reason": "an operator flips operator_muted to silence a queue this deployment does not work, without editing anybody's package"
-    },
-    {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": ["read"],
-      "collection": "attention_counts",
-      "reason": "the rollup a signed-in user's home page is folded from; the daemon writes it and no human needs to"
     }
   ]
 }

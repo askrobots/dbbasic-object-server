@@ -156,7 +156,10 @@
       "path": "/reorder",
       "group": "Warehouse",
       "severity": "warning",
-      "nav_id": "reorder"
+      "nav_id": "reorder",
+      "reads": [
+        "reorder_suggestions"
+      ]
     },
     {
       "id": "backorders_waiting",

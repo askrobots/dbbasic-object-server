@@ -6,7 +6,10 @@
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },
-  "dependencies": ["app-orders", "app-views"],
+  "dependencies": [
+    "app-orders",
+    "app-views"
+  ],
   "objects": [
     {
       "id": "hook_shipment_lines",
@@ -131,7 +134,10 @@
       "path": "/shipments",
       "group": "Warehouse",
       "severity": "warning",
-      "nav_id": "shipments"
+      "nav_id": "shipments",
+      "reads": [
+        "shipments"
+      ]
     }
   ]
 }
