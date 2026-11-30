@@ -1,14 +1,226 @@
-# Box-to-box exchange of business documents (proposal)
+# Box-to-box exchange of business documents
 
-**Status: PROPOSAL. Nothing in this document is built.** There is no
-`/.well-known/dbbasic` profile, no trading-partner collection, no inbox, no
-signed envelope and no exchange code in this repository today. Every
-"will", "would" and "is" below describes the intended design, not behaviour
-you can use. The mechanisms it says it would reuse (the email outbox, the
-daemon, `unique`, `locked_when`, `locked_checks`, relations with `requires`,
-the permission engine, the change log) do exist and are linked where they are
-named; the exchange built from them does not. The names in the examples
-(collections, fields, paths) are illustrative and will change.
+**Status: phase 0 is built** (packages `app-exchange` and `app-bills`, root
+modules `object_exchange` and `object_exchange_box`). Two companies' boxes can
+become trading partners and send each other signed purchase orders, order
+confirmations, invoices, credit notes, remittances and goods receipts; each
+document is verified, stored verbatim, answered with a signed receipt and
+turned into the right local record. What is built, how to use it and where
+it differs from the proposal come first; the proposal follows, unchanged
+except where it now says what was decided. Email fallback, the Peppol bridge,
+statements, despatch advice, three-way match and a directory are **not
+built** (see "What is left").
+
+## What is built (phase 0)
+
+| Piece | Where | What it does |
+|---|---|---|
+| Profile | `GET /.well-known/dbbasic` (core route) → `site_exchange_profile` | Domain, company name, exchange endpoint, Ed25519 public keys (active and retired, with key ids and rotation vouches), accepted document types, DRON document version, profile version; signed by the active key. 404 until the box is named, 409 naming the fix if the private key is missing. |
+| Identity and keys | `exchange_identity`, `exchange_keys`; private keys in `<data dir>/exchange/private/` | Domain and name set once (`op=setup`); the domain is then frozen. Private keys are 0600 files in a 0700 directory, outside every directory a runtime backup copies, never served or logged. Rotation (`op=rotate_key`) lists the old key as retired, deletes its private half, and has the old key sign (vouch for) the new one. |
+| Trading partners | `trading_partners`, `action_exchange_admin` | `connect` fetches the partner's profile from its own domain, pins its keys and sends a signed request; the partner's owner sees it as `pending` (attention) and `accept`s, which checks the request was signed with the key the requester's domain publishes, pins its keys and answers. `disconnect` refuses everything from that partner from the next request on. `set_types` says which document types may cross in each direction. Admins and the `owner` role only. |
+| Inbound | `POST /webhooks/exchange` (core raw-body route) → `webhook_exchange` | Checks in order (below), stores the raw body verbatim in `exchange_inbox` (frozen, `unique` on sender + document id), answers with a signed receipt. A resend stores nothing and returns the first receipt; the same id on a different document is refused. |
+| Mapping | `object_exchange_box._map_*`, as the `exchange_partner` principal | See the table below. A document that cannot be mapped stays in the inbox, `needs_attention`, with the reason (attention), and `op=remap` retries it once a package is installed. |
+| Outbound | `action_exchange_send` → `exchange_outbox` | Makes the signed envelope from a business record (one per record and type) and queues it. |
+| Delivery | `system_exchange_deliver`, scheduled every three minutes | Posts each due document with a freshly signed delivery stamp, verifies the partner's receipt against its pinned keys and keeps it; a refusal stops the row (`dead`, attention, `op=requeue`); no answer backs off from 1 minute doubling to 6 hours, 12 attempts. |
+| Supplier bills | `app-bills`: `supplier_bills`, `supplier_bill_lines` | The payable side. Received → approved → paid, by people only. An exchanged bill is the supplier's document and is frozen from creation. |
+
+What each document becomes:
+
+| Type | Sent from | At the receiver |
+|---|---|---|
+| `purchase_order` | an `orders` row with `doc_type: purchase` (name the partner) | a **draft** sale order and its lines, owned by whoever accepted the partner; totals stamped by the mapper; lines that do not add up to the stated total are flagged |
+| `order_confirmation` | the sale order made from that purchase order (`response`: accepted, rejected, amended) | checked against our purchase order; differences (answer, total, currency) are shown as attention, never applied to our order |
+| `invoice` | an `invoices` row whose source order came from the partner's purchase order (or name the partner) | a supplier bill in `received`, linked to our purchase order; **never paid automatically** |
+| `credit_note` | an `invoices` row with `doc_type: credit_note` (`credits_invoice_id` names the invoice it credits) | a supplier bill of type credit note, pointing at the bill it credits |
+| `remittance` | a supplier bill a person marked `paid` | `awaiting_confirmation`: a claim, not money. A person who sees it in the bank confirms it (`action_exchange_confirm_remittance`), which records the payment under the payments collection's own rules (its overpayment check included) |
+| `receipt` | an `app-receiving` receipt that is `received` | recorded against the sale order it answers |
+
+The inbound checks, in order: body size (512 KiB) and shape; the sender is a
+**connected** partner (one answer for unknown and disconnected); the
+document's signature and the delivery stamp's signature are by keys **pinned**
+for that partner (a new key is pinned only when a pinned key vouched for it);
+both verify; the stamp names this envelope (by SHA-256) and is within the
+clock window (`DBBASIC_EXCHANGE_CLOCK_WINDOW_SECONDS`, default 300); the
+recipient is this box; the document is well formed; its type is one this
+partner may send and this box accepts; and (sender, document id) is new.
+
+### The envelope
+
+```json
+{
+  "dron_document": "0.1",
+  "id": "doc-6f1c...",
+  "type": "invoice",
+  "sender": "supplier.example",
+  "recipient": "shop.example",
+  "created_at": "2026-12-03T09:30:00Z",
+  "refs": [{"id": "doc-91ab...", "type": "purchase_order"}],
+  "body": {
+    "number": "INV-77", "issue_date": "2026-12-03", "due_date": "2027-01-02",
+    "currency": "EUR",
+    "lines": [{"line_id": "1", "description": "Widget", "quantity": "12",
+               "unit_code": "C62", "unit_price_minor": 1850,
+               "line_extension_minor": 22200, "tax_rate_bps": 0}],
+    "totals": {"line_extension_minor": 22200, "tax_minor": 0,
+               "payable_minor": 22200}
+  }
+}
+```
+
+Field meanings, with their UBL 2.1 / EN 16931 equivalents (the Peppol bridge
+is a mapping of these names, not a redesign):
+
+| Field | Meaning | UBL / EN 16931 |
+|---|---|---|
+| `id` | the sender's unique id for this document; delivery is idempotent on (sender, id) | `cbc:UUID` |
+| `type` | `purchase_order`, `order_confirmation`, `invoice`, `credit_note`, `remittance`, `receipt` | Order, OrderResponse, Invoice, CreditNote, RemittanceAdvice, ReceiptAdvice |
+| `refs[]` | earlier documents this one answers, by id and type | `cac:OrderReference`, `cac:BillingReference` (BT-13, BT-25) |
+| `body.number` | the sender's own document number | `cbc:ID` (BT-1) |
+| `body.issue_date`, `body.due_date` | dates, `YYYY-MM-DD` | `cbc:IssueDate` (BT-2), `cbc:DueDate` (BT-9) |
+| `body.currency` | ISO 4217 code | `cbc:DocumentCurrencyCode` (BT-5) |
+| `lines[].quantity` | decimal **string** | `cbc:InvoicedQuantity` / `cbc:Quantity` (BT-129) |
+| `lines[].unit_code` | UN/ECE Recommendation 20 code (`C62` one, `H87` piece) | `@unitCode` (BT-130) |
+| `lines[].unit_price_minor` | net unit price, integer minor units | `cac:Price/cbc:PriceAmount` (BT-146) |
+| `lines[].line_extension_minor` | line net amount, integer minor units | `cbc:LineExtensionAmount` (BT-131) |
+| `lines[].tax_rate_bps` | tax rate in basis points (2000 = 20%) | `cbc:Percent` (BT-152) |
+| `totals.line_extension_minor` | sum of line net amounts | `cbc:LineExtensionAmount` (BT-106) |
+| `totals.charge_minor` | document-level charges (carriage) | `cbc:ChargeTotalAmount` (BT-108) |
+| `totals.tax_minor` | tax total | `cac:TaxTotal/cbc:TaxAmount` (BT-110) |
+| `totals.payable_minor` | amount due | `cbc:PayableAmount` (BT-115) |
+| `body.response` (confirmation) | accepted, rejected, amended | `cbc:OrderResponseCode` |
+| `body.paid_minor`, `paid_on`, `payment_reference`, `settles[]` (remittance) | amount paid, date, structured reference (ISO 11649 `RF...`), and the invoices settled with their amounts | `cbc:PaidAmount`, `cbc:PaidDate`, `cbc:PaymentID`, `cac:InvoiceDocumentReference` |
+| `body.received_on`, `lines[].quantity_received`, `quantity_rejected` (receipt) | goods received | `cbc:ReceivedQuantity`, `cbc:RejectedQuantity` |
+
+Money is always an integer in minor units with an ISO 4217 code; a float
+anywhere in a document is refused.
+
+### What is signed, exactly
+
+The canonical serialisation of a JSON value is
+`json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`
+encoded as UTF-8: keys sorted, no whitespace, strings as UTF-8. Floats are
+refused (they are where JSON libraries disagree), and object keys must be
+ASCII (where code-point and UTF-16 key order would differ), which makes the
+form byte-for-byte RFC 8785 (JCS) for every valid document; another engine
+can use a JCS library.
+
+What goes on the wire is:
+
+```json
+{"dron_delivery": "0.1",
+ "envelope": {...},
+ "signature": {"alg": "ed25519", "key_id": "ed25519:690b13c16d90c9cc", "value": "<base64url>"},
+ "delivery": {"sender": "...", "recipient": "...", "envelope_sha256": "<hex>",
+              "sent_at": "2026-12-03T09:30:05Z"},
+ "delivery_signature": {"alg": "ed25519", "key_id": "...", "value": "..."},
+ "key_vouches": [...]}
+```
+
+- `signature` is a **detached** Ed25519 signature over the canonical bytes of
+  `envelope`. It is made once and kept forever by both sides.
+- `delivery_signature` is over the canonical bytes of
+  `{"dron_delivery": "0.1", ...delivery}`, signed afresh on every attempt.
+  The clock window applies to it, so a captured request cannot be replayed
+  later while a retried document can be days old.
+- The receipt is `{"dron_receipt": "0.1", document_id, document_type, sender,
+  recipient, envelope_sha256, received_at, "status": "stored"}`, signed by the
+  receiver over its canonical bytes.
+- A vouch is the old key's signature over
+  `{"dron_key_vouch": "0.1", key_id, public_key}` of the new key.
+- A key id is `ed25519:` plus the first 16 hex characters of the SHA-256 of
+  the raw 32-byte public key; public keys and signatures are base64url
+  without padding. Each signed object carries its own marker key, so a
+  signature over one can never be presented as another.
+
+## How to use it
+
+1. Install the extra on each box: `pip install 'dbbasic-object-server[exchange]'`
+   (it adds `cryptography`). Without it every exchange call answers 409 and
+   says to install it; nothing else on the box changes.
+2. Install the packages: `app-exchange`, plus `app-orders` (purchase orders
+   and sale orders), `app-invoices` and `app-payments` (to invoice and be
+   paid), `app-bills` (to receive invoices), `app-receiving` (goods receipts).
+   A document whose target package is missing waits in the inbox and can be
+   remapped later.
+3. Name the box, as an admin or a user with the `owner` role:
+   `POST /objects/action_exchange_admin {"op": "setup", "domain": "shop.example", "company_name": "Shop Ltd"}`.
+   The domain must be the one the box is served on over HTTPS; it cannot be
+   changed later. Check `GET /.well-known/dbbasic`.
+4. **Back up the private key yourself.** It is
+   `<data dir>/exchange/private/<hex>.key`, and no runtime backup includes it.
+   Keep it with your other deployment secrets. A box restored without it
+   refuses to sign until it is put back or the key is rotated (and partners
+   then reconnect).
+5. Connect: `{"op": "connect", "domain": "supplier.example"}`. The supplier's
+   owner sees "Partners asking to connect" on the home page, finds the row in
+   `trading_partners` and sends `{"op": "accept", "partner_id": "..."}`.
+   Narrow what crosses with `{"op": "set_types", "partner_id": "...",
+   "receive_types": ["order_confirmation", "invoice", "credit_note"]}`.
+6. Send a record: `POST /objects/action_exchange_send {"collection": "orders",
+   "record_id": "...", "partner": "supplier.example"}`. The caller must be
+   allowed to update the record. The daemon delivers within three minutes
+   (the daemon needs the `scheduler` extra for its cron schedules); see the
+   result in `exchange_outbox` or on `/exchange`.
+7. Look at what arrived on `/exchange`. Supplier invoices are on `/bills`,
+   waiting to be approved; mark one `paid` (with `paid_on`) when you pay it,
+   then send it (`collection: supplier_bills`) to tell the supplier. At the
+   supplier, a remittance waits under "Remittances to confirm against the
+   bank" until somebody confirms it:
+   `POST /objects/action_exchange_confirm_remittance {"inbox_id": "..."}`.
+8. Rotate the key when needed: `{"op": "rotate_key"}`. Partners pin the new
+   key from the vouch carried on your next delivery; what the old key signed
+   still verifies.
+9. End a relationship: `{"op": "disconnect", "partner_id": "..."}`.
+
+## How phase 0 differs from the proposal below
+
+- **Document type names** follow the business words people use
+  (`purchase_order`, `order_confirmation`, `receipt`) rather than
+  `order`/`order_response`/`despatch_advice`; `credit_note` and `remittance`
+  moved into phase 0, `despatch_advice` and `statement` did not.
+- **JSON envelope**, not UBL XML (open decision 1): field meanings are named
+  after UBL / EN 16931 above.
+- **Request signatures** are a signed delivery stamp inside the JSON body,
+  not RFC 9421 HTTP Message Signatures: the stamp is checked with the same
+  code as the document, and it survives proxies that rewrite headers.
+- **Profile** carries domain, company name, endpoint, keys, types and
+  versions; no separate box id, country or tax ids yet. It is signed by its
+  active key, but trust comes only from the keys pinned when partners
+  connected.
+- **Key rotation** keeps every retired public key listed and has the old key
+  vouch for the new one; a key nobody pinned vouched for is refused, and the
+  partner must reconnect. **Key storage** (open decision 2): a 0600 file
+  under the data directory, excluded from runtime backups; who may rotate:
+  admins and the owner role.
+- **The inbox** is `exchange_inbox` (frozen by `locked_when` from creation;
+  `unique` on sender + id), and the outbox `exchange_outbox`.
+- **Mapping** is code in `object_exchange_box`, one function per type; what
+  it may write is declared, as permission rules granting the
+  `exchange_partner` role create on exactly orders, order_lines,
+  supplier_bills and supplier_bill_lines. Moving "which type becomes which
+  record" into package manifests is left for phase 1.
+- **What is automatic** (open decision 3): received purchase orders become
+  draft orders; invoices become bills waiting for approval and are never
+  paid; remittances record nothing until a person confirms them.
+
+## What is left
+
+- **Email fallback** (phase 3): not built. A partner without a box gets
+  nothing from the exchange.
+- **Phase 1**: despatch advice; three-way match of a bill against the
+  purchase order and goods receipt before approval (`locked_checks`); posting
+  supplier bills to the books; mapping declared in package manifests rather
+  than code; linking a partner to a local contact or organization; the order
+  totals and other reactions running through the change dispatcher instead of
+  the mapper stamping them; per-partner rate limits.
+- **Phase 2 and 3**: `statement`, the Peppol bridge, an opt-in directory,
+  the change log's hash chain that would make document hashes there
+  tamper-evident.
+- Large documents by reference (pull) and multi-recipient delivery.
+
+---
+
+The rest of this page is the proposal as agreed, kept for its reasoning.
 
 ## Why
 
@@ -96,7 +308,8 @@ partner is suspended until an owner re-confirms.
 ### 3. The document envelope
 
 Every document is one DRON document: JSON, versioned, signed. A short and
-**illustrative** example:
+**illustrative** example, as proposed (the built envelope is described under
+"The envelope" at the top of this page):
 
 ```json
 {
@@ -232,9 +445,12 @@ company keeps its own box.
 
 ## Phased plan
 
-- **Phase 0.** Identity profile, trading partners, inbox, signed `order` and
-  `invoice`. Measured by rerunning the two-company simulation with **zero
-  retyped steps** across the boundary.
+- **Phase 0 (built).** Identity profile, trading partners, inbox, signed
+  `order` and `invoice`. Measured by rerunning the two-company simulation with
+  **zero retyped steps** across the boundary: `tests/test_exchange_documents.py`
+  does this between two boxes, and as built phase 0 also carries the order
+  confirmation, remittance, credit note and goods receipt, and the supplier
+  bills package (see "What is built" at the top).
 - **Phase 1.** `order_response`, `despatch_advice`, `remittance`; a supplier
   bills package; sales order to invoice and purchase order to bill linking.
 - **Phase 2.** `statement`, `credit_note`.
@@ -244,11 +460,20 @@ company keeps its own box.
 
 1. **JSON envelope or UBL XML from day one.** JSON is far simpler to build and
    test now; UBL XML removes a later mapping for the Peppol bridge.
+   *Phase 0 built JSON, with UBL / EN 16931 meanings named per field.*
 2. **Key storage and protection.** Where the Ed25519 private key lives
    (see [secrets-and-credentials.md](secrets-and-credentials.md)), who can
-   rotate it, and what happens if it leaks.
+   rotate it, and what happens if it leaks. *Phase 0: a 0600 file under the
+   data directory, outside runtime backups; admins and the owner role rotate.
+   If it leaks: rotate (the old key vouches for the new one, so partners
+   follow), and since the leaked key can vouch too, have each partner
+   disconnect and reconnect, which re-pins from the profile. Revoking a
+   leaked key without reconnecting is not built.*
 3. **What is automatic per partner.** Proposed default: orders opt-in per
-   partner, invoices never automatic.
+   partner, invoices never automatic. *Phase 0: a purchase order becomes a
+   draft (nothing is committed until a person confirms the order); invoices
+   are never paid; `set_types` switches a type off per partner and
+   direction. A per-partner opt-in for orders is not built.*
 4. **An opt-in directory** so companies can find each other's boxes, versus
    exchanging profiles by hand.
 5. **When to build the Peppol bridge**, given it needs an access point and

@@ -27,6 +27,19 @@ process, and never appears in a schema field, a record, an API response, or a
 backup archive. A package that needs one **declares the env var name in its
 docs and reads it at runtime** — it never ships the value and never stores it.
 
+### 1a. The box's exchange signing key → a file the server makes
+
+Box-to-box exchange ([box-to-box-exchange.md](box-to-box-exchange.md)) signs
+with an Ed25519 private key the server generates itself, so it cannot come
+from the environment file. It is written once to
+`<data dir>/exchange/private/<hex>.key`, mode 0600 in a 0700 directory, with
+O_EXCL so it is never briefly readable by others. It is never a record, never
+served (only its public half is, in `/.well-known/dbbasic`), never logged,
+and never in a runtime backup: that directory is outside every directory a
+backup copies, and `tests/test_exchange_core.py` opens a real archive to
+check. Back it up yourself, with the other deployment secrets. A rotated
+key's file is deleted.
+
 ### 2. Per-user recoverable secrets → the identity vault
 
 A secret that belongs to *one user* and must be *recoverable to be used* (a BYO

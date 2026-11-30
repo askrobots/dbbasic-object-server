@@ -22,8 +22,11 @@ described by `dron/dron-view.schema.json`) and `seed/site_routes.tsv` (a URL
 pattern pointing at an object). See
 [package-authoring.md](package-authoring.md#seeded-views-and-site-routes).
 
-DRON documents for exchange between boxes are proposed in
-[box-to-box-exchange.md](box-to-box-exchange.md).
+DRON documents for exchange between boxes (`"dron_document": "0.1"`: a
+signed JSON envelope for a purchase order, invoice, remittance and the like)
+are described in [box-to-box-exchange.md](box-to-box-exchange.md); phase 0 is
+built. They are data a box sends, not declarations, and have no JSON Schema
+file in `dron/` yet: `object_exchange.validate_envelope` is their definition.
 
 ## What is in it, and what is not
 

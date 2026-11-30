@@ -86,6 +86,8 @@ stock log, and nothing in either column needed server code to exist.
 | `app-returns` | return_authorizations | `/returns` | The reverse trip, authorized before it arrives |
 | `app-pickup` | pickup_slots | `/pickup` | Collection windows generated before dawn, so the picker is never empty |
 | `app-kitchen` | — | `/kitchen` | The make-line view of open orders |
+| `app-exchange` | exchange_identity, exchange_keys, trading_partners, exchange_inbox, exchange_outbox | `/exchange` | Signed business documents between companies' boxes: mutual partners, a verified and frozen inbox, receipts, delivery with backoff ([box-to-box-exchange.md](box-to-box-exchange.md)) |
+| `app-bills` | supplier_bills, supplier_bill_lines | `/bills` | What suppliers bill us; approved and paid by people only; an exchanged bill is the supplier's document, frozen |
 
 ### AI, agents and jobs
 
