@@ -294,7 +294,45 @@ def test_import_requires_identity_and_ownership(tmp_path, monkeypatch):
                           "owner_id": "pat"}, base_dir=data_dir)
     other = run_import({"bank_account_id": "bank-2", "profile_id": PROFILE,
                         "content": STATEMENT})
-    assert other["status"] == 403
+    # Refused reads exactly like missing: a guessed id learns nothing.
+    assert other["status"] == 404
+    assert lines(data_dir) == [] and imports(data_dir) == []
+
+
+def test_import_is_refused_for_an_account_or_profile_the_caller_may_not_use(
+        tmp_path, monkeypatch):
+    """Asked of the permission engine, not "has an owner who is not me": an
+    account with NO owner used to take a statement from any signed-in user
+    (the value_accounts API shows it to nobody but an admin), and another
+    user's import profile was read by id with no check at all."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    object_records.create_collection_record(
+        "value_accounts", {"id": "bank-nobody", "name": "Nobody's",
+                           "fin_account_id": "acct-cash"}, base_dir=data_dir)
+    result = run_import({"bank_account_id": "bank-nobody", "profile_id": PROFILE,
+                         "content": STATEMENT})
+    assert result["status"] == 404
+    assert lines(data_dir) == [] and imports(data_dir) == []
+
+    object_records.create_collection_record(
+        "bank_import_profiles",
+        {"id": "profile-pat", "name": "Pat's bank", "bank_account_id": ACCOUNT,
+         "source_format": "csv", "column_map": json.dumps(COLUMN_MAP),
+         "has_balances": "false", "owner_id": "pat"}, base_dir=data_dir)
+    result = run_import({"bank_account_id": ACCOUNT, "profile_id": "profile-pat",
+                         "content": STATEMENT})
+    assert result["status"] == 404 and "profile" in result["error"].lower()
+    assert lines(data_dir) == []
+
+    admin = object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            "action_import_bank_csv", method="POST",
+            payload={"_identity": {"user_id": "ops", "roles": ["admin"]},
+                     "bank_account_id": "bank-nobody", "profile_id": PROFILE,
+                     "content": STATEMENT}),
+        roots=[BANKING_OBJECTS]).result
+    assert admin.get("status") == 200 or admin.get("imported"), admin
 
 
 def test_unreadable_statements_are_refused_not_half_read(tmp_path, monkeypatch):
