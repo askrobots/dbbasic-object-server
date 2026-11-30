@@ -39,9 +39,11 @@ appears because rows carry it, rather than a column of blanks appearing
 because a schema hoped somebody would.
 
 Sign-in gated exactly like site_pick_list: a sign-in prompt, not a 403, and
-shipments belonging to the signed-in operator OR to nobody (guest checkout
-leaves owner_id blank by design, so filtering strictly by owner would show
-an empty dock to the one person with parcels going out).
+the shipments (and the orders named on them) are the ones the permission
+engine (object_access) lets the caller read, the same rows the shipments
+API would list. A shipment with no owner at all used to be listed for every
+signed-in account, with its recipient's name and tracking number; the API
+shows it to nobody but an admin.
 """
 
 import html
@@ -49,6 +51,7 @@ import os
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_records
 
 ACTOR = "site_manifest"
@@ -120,7 +123,7 @@ _STYLE = """
 """
 
 
-def _rows_for(base, user_id, day, carrier_filter):
+def _rows_for(base, identity, day, carrier_filter):
     """Every parcel handed over on one day, grouped by carrier.
 
     Full scans of three collections, the same trade site_pick_list makes: a
@@ -133,6 +136,8 @@ def _rows_for(base, user_id, day, carrier_filter):
                                                            base_dir=base)
     except Exception:
         return {}, False
+    access = object_access.Access(identity, base_dir=base)
+    shipments = access.visible("shipments", shipments)
 
     wanted = _text(carrier_filter).lower()
     mine = []
@@ -143,8 +148,6 @@ def _rows_for(base, user_id, day, carrier_filter):
             continue
         if _text(row.get("shipped_on")) != day:
             continue
-        if _text(row.get("owner_id")) not in ("", user_id):
-            continue
         carrier = _text(row.get("carrier"))
         if wanted and carrier.lower() != wanted:
             continue
@@ -153,8 +156,8 @@ def _rows_for(base, user_id, day, carrier_filter):
         return {}, False
 
     try:
-        orders = {row["id"]: row for row in
-                  object_records.read_collection_records("orders", base_dir=base)}
+        orders = {row["id"]: row for row in access.visible(
+            "orders", object_records.read_collection_records("orders", base_dir=base))}
     except Exception:
         orders = {}
 
@@ -227,7 +230,7 @@ def GET(request):
                 'to see what went out.</p>')
         return _page(body, title="Shipping manifest")
 
-    grouped, weighed = _rows_for(base, user_id, day, carrier_filter)
+    grouped, weighed = _rows_for(base, identity, day, carrier_filter)
     parcels = sum(len(rows) for rows in grouped.values())
 
     if grouped:

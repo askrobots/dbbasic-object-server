@@ -781,6 +781,34 @@ def test_the_manifest_lists_one_day_for_one_carrier_and_nothing_else(
     assert "SO-0001" in body and "Ada Lovelace" in body and "ground" in body
 
 
+def test_the_manifest_lists_only_the_shipments_the_caller_may_read(
+        tmp_path, monkeypatch):
+    """The page reads storage directly, so it asks the permission engine
+    what the shipments API would answer. A shipment with NO owner used to be
+    listed for every signed-in account (recipient, tracking number); the API
+    shows it to nobody but an admin, and a second user's shipment is theirs."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    mine = hand_over(data_dir, objects_root, carrier="Van Lines",
+                     tracking="TRK-MINE", on="2026-07-24")
+    for tracking, owner in (("TRK-EVES", "eve"), ("TRK-NOBODY", "")):
+        shipment = hand_over(data_dir, objects_root, carrier="Van Lines",
+                             tracking=tracking, on="2026-07-24")
+        object_records.update_collection_record(
+            "shipments", shipment, {"owner_id": owner},
+            base_dir=data_dir, actor="test")
+
+    body = manifest(objects_root, date="2026-07-24")["body"]
+    assert "TRK-MINE" in body
+    assert "TRK-EVES" not in body and "TRK-NOBODY" not in body
+    assert "1 parcel" in body
+
+    admin = run(objects_root, "site_manifest", "GET",
+                {"date": "2026-07-24",
+                 "_identity": {"user_id": "ops", "roles": ["admin"]}})["body"]
+    for shown in ("TRK-MINE", "TRK-EVES", "TRK-NOBODY"):
+        assert shown in admin
+
+
 def test_a_parcel_still_on_the_bench_is_on_no_manifest(tmp_path, monkeypatch):
     """A manifest joins at `shipped`, which is when the handover date is
     stamped: a packed box nobody has handed over has been handed to
