@@ -255,6 +255,63 @@ Format per decision: **Decision · Rationale · Applies to · Status.**
 
 ---
 
+## The owner's money decisions (2026-11-30)
+
+Accepted from research article a614eae0. Each is built where it lands; the
+code names the decision.
+
+### 11. An issued invoice's total never changes; status follows the money
+
+- **Decision:** A debt is cancelled only by a credit note. "Refund this
+  sale" is a credit note plus a refund, and the invoice reads `refunded` with
+  nothing due. A refund alone, a bounce or a deleted payment reopens the
+  invoice and dunning resumes. The status is read off received, refunded and
+  credited (`object_corrections.money_status`): paid, partial, sent/overdue,
+  `credit_owed` (the shop owes the customer), `refunded`, `credited`.
+- **Applies to:** system_invoice_status, the aging pass, the overpayment
+  ceiling (credits count), app-counter's void (an issued line is credited,
+  not restated) and correction (a refund is a credit note plus the money).
+
+### 12. Tax is stamped per line at issue, once per rate group
+
+- **Decision:** The rate is stamped on each line when the document is
+  issued; tax is computed once per rate group, half-up, the odd cent to the
+  line with the largest remainder (`object_lines.allocate_tax`); never
+  recalculated after issue (credit notes use the original rate). Orders
+  store shipping and discount. Tax posts to Sales Tax Payable.
+- **Applies to:** object_lines, checkout, invoice_totals (drafts only),
+  order_totals, the counter's void and credit notes, system_books.
+
+### 13. Formulas count in exact integers
+
+- **Decision:** Whole numbers are integers of any size; Decimal only for
+  division; a division into an integer formula rounds half-up; `round()` and
+  `floor()` are available. Rollups sum exactly.
+- **Applies to:** object_computed.
+
+### Open: not settled by these decisions
+
+Written down rather than invented; each refuses (fails closed) today.
+
+- **A basket discount on a void or a line correction.** A promotion is
+  applied to the basket and rounded once. When one item comes off, does the
+  discount shrink (pro rata by net? by the promotion's own rule, e.g. a
+  minimum spend no longer met?) or stay whole? The void refuses where the
+  sale carries a basket discount. A correction after payment still credits
+  the line at its own price and stamped tax, which can give back more than
+  the customer paid for that item; the invoice then reads `credit_owed`.
+- **Part of a line credited.** A whole line is credited at exactly what it
+  was stamped with; part of a line at the original rate, rounded half-up on
+  its own. Several part-credits of one line can differ by a cent from its
+  stamped share. Whether the last part-credit should take the remainder is
+  not decided.
+- **An order with document-level tax and no issued invoice.** The share of
+  tax a line carried is recorded on the invoice line; an order whose tax was
+  typed on the document and never invoiced has nowhere to read it, and its
+  void still refuses.
+
+---
+
 ## How to use this
 
 - Placing a new rule? Walk

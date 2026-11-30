@@ -91,26 +91,23 @@ because invoices already carry a tax_cents field that means exactly
 this, and inventing a "Sales tax" pseudo-line beside a real field would
 give the same money two homes.
 
-One seam is left open rather than papered over. invoice_totals, if an
-operator ever turns DBBASIC_ENABLE_EVENT_HANDLERS on AND somebody edits
-a line of one of these invoices through the API, restates tax as the sum
-of the lines' own line_tax_cents -- and only the postage line carries
-one, so such a restatement would drop the tax on the goods. Nothing
-this file writes triggers that today (checkout writes through
-object_records directly, which never reaches the dispatcher), and the
-flag is off everywhere. The honest fixes are a decision for whoever owns
-invoice_totals -- either it learns to leave an invoice-level tax alone,
-or every taxable line carries its own rate -- and the second one costs a
-cent of per-line rounding drift, which is exactly the error the single
-rounding above exists to avoid. Written down here so the next person
-finds it before a customer does.
-
-The ORDER records tax_cents and a total_cents that includes both, but
-its subtotal stays goods-only -- so postage on an order is currently
-implied by total - subtotal - tax rather than stated. That is a known
-gap: orders has no shipping_cents column yet. The moment one exists this
-file stamps it (it checks the schema rather than assuming), and until
-then the itemisation lives where a customer actually reads it, on the
+The seam that used to be written down here is closed (decision 2, the
+owner's, 2026-11-30). invoice_totals restated a checkout invoice's tax as
+the sum of its lines' line_tax_cents, and only the postage line carried
+one, so an edited line dropped the tax on the goods (finding M1). Now
+EVERY taxable line is stamped with the rate and its share of the tax --
+computed once over the taxable sale and shared out by
+object_lines.allocate_tax, the odd cent to the line with the largest
+remainder, so the shares add up to exactly the single rounding above and
+no cent drifts -- and invoice_totals no longer folds an issued invoice at
+all. A discount line carries the rate of what it discounts.
+The ORDER records tax_cents, the postage (shipping_cents) and the basket
+discount (discount_cents, orders v14), and a total_cents that is subtotal -
+discount + shipping + tax; its subtotal stays goods-only. Neither postage
+nor the discount is an order line, which is why they are stored: the
+order's fold (order_totals) cannot see them otherwise, and used to restate
+the order to its goods plus tax (finding M2). Both are stamped through the
+schema check, so a shop on an older orders schema still checks out.
 invoice.
 
 **Special instructions and a gift message: two fields, not a subsystem.**
@@ -289,6 +286,7 @@ import object_cart
 import object_collections
 import object_execution
 import object_ids
+import object_lines
 import object_pickup
 import object_promotions
 import object_records
@@ -1570,6 +1568,11 @@ def POST(request):
     }
     if summary["shipping_cents"] and _has_field(base, "orders", "shipping_cents"):
         order_row["shipping_cents"] = str(summary["shipping_cents"])
+    # The basket discount, on the order beside the postage (orders v14), so
+    # order_totals' total -- subtotal - discount + shipping + tax -- is what
+    # the buyer owes rather than the goods plus tax (finding M2).
+    if summary["discount_cents"] and _has_field(base, "orders", "discount_cents"):
+        order_row["discount_cents"] = str(summary["discount_cents"])
 
     # Same schema-aware posture: a shop still on orders v4 has no
     # portal_token column, and writing one would be rejected -- which
@@ -1850,17 +1853,23 @@ def POST(request):
             # exactly the narrow escape hatch that flag exists for.
             base_dir=base, actor=ACTOR, preserve_read_only=True)
 
+        # Every line is built first and written after, because each taxable
+        # line is STAMPED with the rate and its share of the tax (decision
+        # 2, 2026-11-30): the tax is computed once over the taxable sale
+        # (object_cart.checkout_totals, one rate, rounded half-up) and
+        # shared out by object_lines.allocate_tax -- the odd cent to the
+        # line with the largest remainder -- so the lines add up to the
+        # invoice and a void, a refund or a credit note can take back
+        # exactly what one line carried, at the rate it was sold at.
+        rate = charges["tax_rate_bps"]
+        invoice_lines = []
         for line in summary["lines"]:
             # The invoice line's unit price is the EFFECTIVE one -- the
             # catalogue price plus the line's modifier -- so the invoice
             # stays an ordinary quantity x price document that adds up
-            # when anybody, or invoice_totals, multiplies it out. Carrying
-            # the delta as a separate column here instead would mean the
-            # one restatement this file already documents (invoice_totals
-            # recomputing a line) would quietly drop it, and the customer
-            # would be billed less than the shop is about to make. The
-            # NOTE is not on the invoice at all: it is an instruction to
-            # the kitchen, not a term of the sale.
+            # when anybody multiplies it out. The NOTE is not on the
+            # invoice at all: it is an instruction to the kitchen, not a
+            # term of the sale.
             modifier = int(line.get("modifier_cents") or 0)
             invoice_line = {
                 "id": object_ids.new_uuid4(),
@@ -1872,6 +1881,8 @@ def POST(request):
                 "line_total_cents": str(line["line_total_cents"]),
                 "owner_id": _text(cart.get("owner_id")),
             }
+            if rate:
+                invoice_line["tax_rate_bps"] = str(rate)
             # The order line this bills. Without it the two documents of
             # one sale were linked only by a matching description, so a
             # void or a correction on one could not find the other and
@@ -1881,15 +1892,14 @@ def POST(request):
             if line_ids.get(line["cart_item_id"]) and _has_field(
                     base, "invoice_lines", "order_line_id"):
                 invoice_line["order_line_id"] = line_ids[line["cart_item_id"]]
-            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-            object_records.create_collection_record(
-                "invoice_lines", invoice_line,
-                base_dir=base, actor=ACTOR, preserve_read_only=True)
+            invoice_lines.append(invoice_line)
 
         if summary["shipping_cents"]:
             # Postage as its own line, only when there is postage to
             # charge: a shop that does not post things must not grow a
-            # "Shipping 0.00" row on every bill.
+            # "Shipping 0.00" row on every bill. Where postage is taxable
+            # the line says so -- somebody auditing "was delivery taxed?"
+            # finds the answer on the line.
             shipping_line = {
                 "id": object_ids.new_uuid4(),
                 "invoice_id": invoice_id,
@@ -1899,46 +1909,52 @@ def POST(request):
                 "line_total_cents": str(summary["shipping_cents"]),
                 "owner_id": _text(cart.get("owner_id")),
             }
-            if charges["tax_shipping"] and charges["tax_rate_bps"]:
-                # Where postage is taxable, the line says so and carries
-                # its own share -- somebody auditing "was delivery taxed?"
-                # should find the answer on the line, not have to
-                # reverse-engineer it out of the invoice total.
-                shipping_line["tax_rate_bps"] = str(charges["tax_rate_bps"])
-                shipping_line["line_tax_cents"] = str(object_cart.tax_cents(
-                    summary["shipping_cents"], charges["tax_rate_bps"]))
-            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-            object_records.create_collection_record(
-                "invoice_lines", shipping_line, base_dir=base, actor=ACTOR)
+            if charges["tax_shipping"] and rate:
+                shipping_line["tax_rate_bps"] = str(rate)
+            invoice_lines.append(shipping_line)
 
         if summary["discount_cents"]:
             # THE DISCOUNT IS A LINE, and it is negative. Not a field
             # beside the total, and not silently baked into the goods
             # prices: the invoice's subtotal stays the sum of its own
-            # lines, so anybody -- a customer, an accountant,
-            # invoice_totals recomputing it one day -- adds the rows up
-            # and gets the number printed at the bottom. Baking it into
-            # the unit prices instead would leave a bill nobody can
-            # reconcile against the code the shopper was given, and a
-            # field beside the total would be money with two homes.
+            # lines, so anybody -- a customer, an accountant -- adds the
+            # rows up and gets the number printed at the bottom. It
+            # carries the rate of what it discounts (the goods, or taxable
+            # postage), because a discount comes off the taxable base.
             #
             # It names the CODE, because "Discount -6.00" invites the
             # phone call that "Discount (SPRING20) -6.00" answers.
+            discount_line = {
+                "id": object_ids.new_uuid4(),
+                "invoice_id": invoice_id,
+                "description": (f"Discount ({promo['code']})"
+                                if promo["code"] else "Discount"),
+                "quantity": "1",
+                "unit_price_cents": str(-summary["discount_cents"]),
+                "line_total_cents": str(-summary["discount_cents"]),
+                "owner_id": _text(cart.get("owner_id")),
+            }
+            taxed = (summary["discount_on"] != "shipping") or charges["tax_shipping"]
+            if rate and taxed:
+                discount_line["tax_rate_bps"] = str(rate)
+            invoice_lines.append(discount_line)
+
+        shares = object_lines.allocate_tax(invoice_lines)
+        if sum(shares) == summary["tax_cents"]:
+            for invoice_line, share in zip(invoice_lines, shares):
+                if invoice_line.get("tax_rate_bps"):
+                    invoice_line["line_tax_cents"] = str(share)
+        else:
+            # Cannot happen with one rate (the group's single rounding IS
+            # the checkout's); if it ever does, the document's tax stands
+            # and no line claims a share it cannot add up to.
+            for invoice_line in invoice_lines:
+                invoice_line.pop("tax_rate_bps", None)
+        for invoice_line in invoice_lines:
             # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
-                "invoice_lines",
-                {
-                    "id": object_ids.new_uuid4(),
-                    "invoice_id": invoice_id,
-                    "description": (f"Discount ({promo['code']})"
-                                    if promo["code"] else "Discount"),
-                    "quantity": "1",
-                    "unit_price_cents": str(-summary["discount_cents"]),
-                    "line_total_cents": str(-summary["discount_cents"]),
-                    "owner_id": _text(cart.get("owner_id")),
-                },
-                base_dir=base, actor=ACTOR)
-
+                "invoice_lines", invoice_line,
+                base_dir=base, actor=ACTOR, preserve_read_only=True)
         # The stamp is the join system_shop_fulfillment walks backwards:
         # a payment knows its invoice, and this is the only thing that says
         # which order that invoice was for.

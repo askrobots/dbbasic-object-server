@@ -12,6 +12,15 @@ Basis and account mapping are configuration (app_settings):
   payments.journal.cash_account       fin_accounts id
   payments.journal.receivable_account fin_accounts id (accrual)
   payments.journal.revenue_account    fin_accounts id
+  payments.journal.tax_account        fin_accounts id (Sales Tax Payable)
+
+Tax posts to Sales Tax Payable, never to revenue (decision 2, owner,
+2026-11-30). Accrual: an issued invoice is DR receivable (total) / CR
+revenue (total - tax) / CR tax (tax). Cash: each payment carries its pro-rata
+share of the invoice's stamped tax (half-up), and a refund or bounce takes
+its share back (a refund paying out a credit note at the credit note's own
+rate). A sale that carries tax with no tax account set is NOT booked: the
+result names the setting, rather than booking tax as revenue.
 Soft dependency: missing fin_journals collection or unmapped accounts ->
 skip with a reason in the result; billing works without books.
 
@@ -25,6 +34,7 @@ check; the hook remains the gate for human entries.
 """
 
 import os
+from decimal import ROUND_HALF_UP, Decimal
 
 import object_finance
 import object_records
@@ -64,30 +74,76 @@ def _books_ready(base):
 
 
 def _compose(base, *, generated_from, date, description, debit_account,
-             credit_account, amount_cents, owner_id, entity_id="", kind="standard"):
-    """One balanced entry: DR debit_account / CR credit_account, posted.
+             credit_account, amount_cents, owner_id, entity_id="", kind="standard",
+             tax_cents=0, tax_account="", tax_side="credit"):
+    """One balanced entry: DR debit_account / CR credit_account, posted --
+    with the tax part of the amount, when there is one, on the Sales Tax
+    Payable account instead (decision 2, 2026-11-30: tax posts to Sales Tax
+    Payable, not to revenue). `tax_side` says which side the tax line is
+    on: "credit" when the revenue side is credited (a sale, a payment on
+    cash basis), "debit" when it is debited (a refund, a bounce, a credit
+    note).
 
     Mechanics live in object_finance.compose_posted_journal (the shared
-    composer this module's hand-rolled version was extracted into); this
-    wrapper keeps the two-line one-amount policy shape the payment/refund/
-    bounce/issue entries all share.
+    composer this module's hand-rolled version was extracted into).
     """
     if amount_cents <= 0:
         return {"ok": True, "skipped": "zero amount"}
+    tax_cents = max(0, min(int(tax_cents or 0), amount_cents))
+    debit_lines = [{"account_id": debit_account, "debit_cents": amount_cents, "credit_cents": 0}]
+    credit_lines = [{"account_id": credit_account, "debit_cents": 0, "credit_cents": amount_cents}]
+    if tax_cents and tax_side == "credit":
+        credit_lines = [
+            {"account_id": credit_account, "debit_cents": 0,
+             "credit_cents": amount_cents - tax_cents},
+            {"account_id": tax_account, "debit_cents": 0, "credit_cents": tax_cents,
+             "memo": "Sales tax"}]
+    elif tax_cents:
+        debit_lines = [
+            {"account_id": debit_account, "debit_cents": amount_cents - tax_cents,
+             "credit_cents": 0},
+            {"account_id": tax_account, "debit_cents": tax_cents, "credit_cents": 0,
+             "memo": "Sales tax"}]
     return object_finance.compose_posted_journal(
         base,
         generated_from=generated_from,
         date=date,
         description=description,
-        lines=[
-            {"account_id": debit_account, "debit_cents": amount_cents, "credit_cents": 0},
-            {"account_id": credit_account, "debit_cents": 0, "credit_cents": amount_cents},
-        ],
+        lines=[line for line in debit_lines + credit_lines
+               if line["debit_cents"] or line["credit_cents"]],
         owner_id=owner_id,
         entity_id=entity_id,
         kind=kind,
         actor=ACTOR,
     )
+
+
+def tax_share(amount_cents, invoice):
+    """The tax part of `amount_cents` of money received on (or returned
+    against) an invoice: its share of the invoice's stamped tax, pro rata,
+    rounded half-up. On cash basis revenue and tax are recognised when the
+    money arrives, so each payment carries its share; never more than the
+    invoice's tax."""
+    try:
+        total = int(invoice.get("total_cents") or 0)
+        tax = int(invoice.get("tax_cents") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if total <= 0 or tax <= 0 or amount_cents <= 0:
+        return 0
+    share = (Decimal(amount_cents) * Decimal(tax) / Decimal(total)).to_integral_value(
+        rounding=ROUND_HALF_UP)
+    return min(int(share), tax, amount_cents)
+
+
+def _needs_tax_account(record_label, tax, tax_account):
+    if tax and not tax_account:
+        return {"ok": False, "skipped": "tax account unconfigured",
+                "needs_settings": ["payments.journal.tax_account"],
+                "error": (f"{record_label} carries {tax} of sales tax and was not booked: set "
+                          f"payments.journal.tax_account in app_settings to the Sales Tax "
+                          f"Payable account, so tax is not booked as revenue.")}
+    return None
 
 
 def _get(base, collection, record_id):
@@ -118,6 +174,7 @@ def EVENT(request):
     cash = _setting(base, "payments.journal.cash_account")
     receivable = _setting(base, "payments.journal.receivable_account")
     revenue = _setting(base, "payments.journal.revenue_account")
+    tax_account = _setting(base, "payments.journal.tax_account")
 
     try:
         if collection == "payments":
@@ -130,7 +187,13 @@ def EVENT(request):
             counter = receivable if basis == "accrual" else revenue
             if not cash or not counter:
                 return {"ok": True, "skipped": "accounts unconfigured"}
+            # Cash basis recognises revenue -- and the tax in it -- when the
+            # money arrives; accrual already did at issue.
+            tax = tax_share(amount, invoice) if basis != "accrual" else 0
             if action == "created" and (payment.get("status") or "received") == "received":
+                refusal = _needs_tax_account(f"Payment {record_id}", tax, tax_account)
+                if refusal:
+                    return refusal
                 return _compose(
                     base, generated_from=f"payments/{record_id}",
                     date=payment.get("received_on"),
@@ -138,11 +201,15 @@ def EVENT(request):
                                 f"for {invoice.get('number') or payment.get('invoice_id')}",
                     debit_account=cash, credit_account=counter,
                     amount_cents=amount, owner_id=payment.get("owner_id"),
-                    entity_id=entity,
+                    entity_id=entity, tax_cents=tax, tax_account=tax_account,
                 )
             if action == "updated" and payment.get("status") == "bounced":
-                if object_finance.find_journal_by_provenance(base, f"payments/{record_id}") is None:
+                original = object_finance.find_journal_by_provenance(base, f"payments/{record_id}")
+                if original is None:
                     return {"ok": True, "skipped": "no original entry to reverse"}
+                # Reverse exactly what the receipt booked: its tax line, if
+                # it had one, comes back off Sales Tax Payable.
+                booked_tax = _booked_tax(base, original, tax_account)
                 return _compose(
                     base, generated_from=f"payments/{record_id}:bounced",
                     date=payment.get("received_on"),
@@ -150,6 +217,7 @@ def EVENT(request):
                     debit_account=counter, credit_account=cash,
                     amount_cents=amount, owner_id=payment.get("owner_id"),
                     entity_id=entity, kind="reversing",
+                    tax_cents=booked_tax, tax_account=tax_account, tax_side="debit",
                 )
             return {"ok": True, "skipped": "no entry for this payment event"}
 
@@ -172,14 +240,27 @@ def EVENT(request):
                         "error": (f"Refund {record_id} was not booked: set "
                                   f"{' and '.join(needed)} in app_settings to accounts in "
                                   f"the chart of accounts.")}
+            amount = int(refund.get("amount_cents") or 0)
+            tax = 0
+            if basis != "accrual":
+                # The tax given back is the tax in what is given back: at
+                # the credit note's own rate when the refund pays one out
+                # (never recalculated after issue), else the invoice's.
+                note = _get(base, "invoices", refund.get("credit_note_id", "")) \
+                    if refund.get("credit_note_id") else None
+                tax = tax_share(amount, note or invoice)
+            refusal = _needs_tax_account(f"Refund {record_id}", tax, tax_account)
+            if refusal:
+                return refusal
             return _compose(
                 base, generated_from=f"refunds/{record_id}",
                 date=refund.get("refunded_on"),
                 description=f"Refund on payment {refund.get('payment_id')}",
                 debit_account=counter, credit_account=cash,
-                amount_cents=int(refund.get("amount_cents") or 0),
+                amount_cents=amount,
                 owner_id=refund.get("owner_id"),
                 entity_id=invoice.get("entity_id", ""),
+                tax_cents=tax, tax_account=tax_account, tax_side="debit",
             )
 
         if collection == "invoices":
@@ -190,6 +271,11 @@ def EVENT(request):
                 return {"ok": True, "skipped": "not an issued invoice"}
             if not receivable or not revenue:
                 return {"ok": True, "skipped": "accounts unconfigured"}
+            tax = int(invoice.get("tax_cents") or 0)
+            refusal = _needs_tax_account(f"Invoice {invoice.get('number') or record_id}",
+                                         tax, tax_account)
+            if refusal:
+                return refusal
             return _compose(
                 base, generated_from=f"invoices/{record_id}:issued",
                 date=invoice.get("issue_date"),
@@ -198,7 +284,23 @@ def EVENT(request):
                 amount_cents=int(invoice.get("total_cents") or 0),
                 owner_id=invoice.get("owner_id"),
                 entity_id=invoice.get("entity_id", ""),
+                tax_cents=tax, tax_account=tax_account,
             )
     except Exception as exc:  # never break the dispatcher
         return {"ok": False, "error": str(exc)[:200]}
     return {"ok": True, "skipped": "unhandled event"}
+
+
+def _booked_tax(base, journal_id, tax_account):
+    """The tax a composed journal credited to the tax account, so its
+    reversal takes back exactly that."""
+    if not tax_account:
+        return 0
+    try:
+        lines = object_records.read_collection_records("fin_journal_lines", base_dir=base)
+    except Exception:
+        return 0
+    journal_id = journal_id.get("id") if isinstance(journal_id, dict) else journal_id
+    return sum(int(line.get("credit_cents") or 0) for line in lines
+               if line.get("journal_id") == journal_id
+               and line.get("account_id") == tax_account)

@@ -291,8 +291,6 @@ def _order_lines(env, order_id):
             if line["order_id"] == order_id]
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M1: with shop.tax_shipping on only the postage line states a rate, so invoice_totals restates the document tax to the postage tax alone (2000/300/2300 becomes 2000/90/2090), see config-inventory/handlers.md")
 def test_m1_checkout_invoice_keeps_its_tax_when_only_the_postage_line_states_a_rate(env):
     """Goods 1400 + postage 600 at 15% with taxable postage: the customer
     agreed to 2300 (tax 300 on the whole 2000). action_checkout stamps the
@@ -319,8 +317,6 @@ def test_m1_checkout_invoice_keeps_its_tax_when_only_the_postage_line_states_a_r
            "checkout invoice (subtotal, tax, total) after invoice_totals folded its lines")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M1: editing any line of a taxable-postage checkout invoice over the API (handlers on) restates its tax from 300 to 90 and its total from 2300 to 2090, see config-inventory/handlers.md")
 def test_m1_editing_a_line_description_over_http_does_not_restate_the_invoice_tax(env):
     """The same fold reached the other way: a real PUT through the ASGI app
     with DBBASIC_ENABLE_EVENT_HANDLERS on. The edit changes a description
@@ -343,8 +339,6 @@ def test_m1_editing_a_line_description_over_http_does_not_restate_the_invoice_ta
            "checkout invoice (subtotal, tax, total) after a description-only line edit")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M2: order_totals restates a checkout order's total to subtotal + tax, dropping the postage action_checkout stamped (2116 becomes 1516), see config-inventory/handlers.md")
 def test_m2_checkout_order_total_keeps_the_postage_the_buyer_owes(env):
     """The documented live numbers: 1400 goods + 600 postage + 116 tax =
     2116. action_checkout stamps orders.total_cents as "what the buyer
@@ -372,8 +366,6 @@ def test_m2_checkout_order_total_keeps_the_postage_the_buyer_owes(env):
            "checkout order total_cents after order_totals folded its lines")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M2: order_totals restates a discounted checkout order to subtotal + tax, putting the promotion discount back on (1212 becomes 1492), see config-inventory/handlers.md")
 def test_m2_checkout_order_total_keeps_the_promotion_discount(env):
     """The other half of the same restatement: 1400 goods, 20% off (280),
     8.25% tax on the discounted 1120 = 92, so the buyer owes 1212. The fold
@@ -404,6 +396,27 @@ def test_m2_checkout_order_total_keeps_the_promotion_discount(env):
            "discounted checkout order total_cents after order_totals folded its lines")
 
 
+def _draft_with_document_tax(env):
+    """The 21.16 sale written as a DRAFT invoice with its tax on the
+    document and no rate on any line -- a hand-written bill still being
+    put together. Since decision 2 (2026-11-30) checkout stamps a rate on
+    every taxable line and invoice_totals folds drafts only, so a draft is
+    where the "fold must not replace a value it cannot reproduce" guard
+    still has work to do."""
+    env.install("app-settings", "app-invoices")
+    env.create("invoices", {
+        "id": "inv-d1", "number": "D1", "customer_name": "Ada", "status": "draft",
+        "subtotal_cents": "2000", "tax_cents": "116", "total_cents": "2116",
+        "owner_id": "shop"})
+    for line_id, description, price in (("l-mug", "Mug", "1400"),
+                                        ("l-post", "Shipping", "600")):
+        env.create("invoice_lines", {
+            "id": line_id, "invoice_id": "inv-d1", "description": description,
+            "quantity": "1", "unit_price_cents": price, "line_total_cents": price,
+            "owner_id": "shop"})
+    return "inv-d1"
+
+
 def test_d1_the_shop_cart_regression_payload_returns_before_the_fold(env):
     """D1 CONFIRMED by tracing, pinned here as a fact.
 
@@ -411,25 +424,16 @@ def test_d1_the_shop_cart_regression_payload_returns_before_the_fold(env):
     fires system_invoice_totals with
     {"collection": "invoice_lines", "action": "created", "record_id": ""}.
     invoice_totals.EVENT returns at its first guard (`not record_id`), so
-    neither _sync_triggering_line nor _recompute_invoice runs and that test
-    passes whether or not the "fold must not replace a value it cannot
-    reproduce" guard exists.
+    the fold never runs and that test passes whether or not the "fold must
+    not replace a value it cannot reproduce" guard exists.
 
-    Proof that the payload is inert: change a line so that a recompute WOULD
-    move the invoice, fire that exact payload, and nothing moves; fire the
-    real dispatcher's payload and the invoice follows the line."""
-    _shop(env, ("shop.tax_rate_bps", "825"), ("shop.shipping_flat_cents", "600"))
-    placed = _checkout(env)
-    invoice_id = placed["invoice_id"]
-    assert _money(env.get("invoices", invoice_id)) == (2000, 116, 2116)
-    goods = next(line for line in _invoice_lines(env, invoice_id)
-                 if line["description"] == "Mug")
-    # A line added rather than one repriced: an issued line's price changes
-    # only by a void now (object_corrections), and adding 100 moves the
-    # fold exactly as repricing the mug from 1400 to 1500 used to.
-    env.create("invoice_lines", {"invoice_id": invoice_id, "description": "Gift wrap",
-                                 "quantity": "1", "unit_price_cents": "100",
-                                 "owner_id": "shop"})
+    Proof that the payload is inert: add a line so that a fold WOULD move
+    the (draft) invoice, fire that exact payload, and nothing moves; fire
+    the real dispatcher's payload and the invoice follows the line."""
+    invoice_id = _draft_with_document_tax(env)
+    env.create("invoice_lines", {"id": "l-wrap", "invoice_id": invoice_id,
+                                 "description": "Gift wrap", "quantity": "1",
+                                 "unit_price_cents": "100", "owner_id": "shop"})
 
     as_test_shop_cart_sends_it = env.run(
         "system_invoice_totals", "EVENT",
@@ -440,8 +444,8 @@ def test_d1_the_shop_cart_regression_payload_returns_before_the_fold(env):
 
     as_the_dispatcher_sends_it = env.run(
         "system_invoice_totals", "EVENT",
-        event="invoice_lines.record.updated", collection="invoice_lines",
-        record_id=goods["id"], action="update")
+        event="invoice_lines.record.created", collection="invoice_lines",
+        record_id="l-wrap", action="create")
     assert as_the_dispatcher_sends_it == {
         "ok": True, "invoice_id": invoice_id, "changed": True}
     assert _money(env.get("invoices", invoice_id)) == (2100, 116, 2216)
@@ -452,31 +456,50 @@ def test_d1_the_fold_keeps_document_level_tax_when_no_line_states_a_rate(env):
     (1400 goods + 600 postage + 116 tax computed once on the document, no
     rate on any line), with invoice_totals actually run for every line the
     way the dispatcher runs it -- raw verb, real record ids. The guard holds:
-    the invoice stays 2000/116/2116 instead of being restated to 2000/0/2000.
-
-    (That this test has teeth was checked outside the checkout: with the
-    `any_line_states_a_rate` branch removed from a scratch copy of the
-    handler, the same steps give 2000/0/2000.)"""
-    _shop(env, ("shop.tax_rate_bps", "825"), ("shop.shipping_flat_cents", "600"))
-    placed = _checkout(env)
-    invoice_id = placed["invoice_id"]
-    assert placed["total_cents"] == 2116
-    lines = _invoice_lines(env, invoice_id)
-    assert sorted(line["description"] for line in lines) == ["Mug", "Shipping"]
-    assert all(not line["tax_rate_bps"] for line in lines)
-
-    for line in lines:
+    the invoice stays 2000/116/2116 instead of being restated to 2000/0/2000."""
+    invoice_id = _draft_with_document_tax(env)
+    for line_id in ("l-mug", "l-post"):
         result = env.run(
             "system_invoice_totals", "EVENT",
             event="invoice_lines.record.created", collection="invoice_lines",
-            record_id=line["id"], action="create")
+            record_id=line_id, action="create")
         assert result == {"ok": True, "invoice_id": invoice_id, "changed": False}
 
     assert _money(env.get("invoices", invoice_id)) == (2000, 116, 2116)
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M18: object_cart.tax_cents rounds half-up and object_lines.line_amounts floors for the same line_tax_cents (650 at 8.25% is 54 in the cart and 53 on the line), see config-inventory/handlers.md")
+def test_d2_checkout_stamps_every_taxable_line_with_its_rate_and_share(env):
+    """Decision 2 (2026-11-30): the rate is stamped per line at issue and
+    the tax is computed once per rate group, half-up, the odd cent to the
+    line with the largest remainder. 1400 goods + 650 taxable postage at
+    8.25%: 169.125 -> 169 for the sale; 115.5 + 53.625 floor to 168 and the
+    cent goes to the postage (.625 > .5). The lines add up to the invoice,
+    and a basket discount carries the rate of what it discounts."""
+    _shop(env, ("shop.tax_rate_bps", "825"), ("shop.shipping_flat_cents", "650"),
+          ("shop.tax_shipping", "true"))
+    placed = _checkout(env)
+    lines = {line["description"]: (line["tax_rate_bps"], line["line_tax_cents"])
+             for line in _invoice_lines(env, placed["invoice_id"])}
+    assert lines == {"Mug": ("825", "115"), "Shipping": ("825", "54")}
+    assert placed["tax_cents"] == 169
+
+
+def test_d2_a_discount_line_carries_the_rate_of_what_it_discounts(env):
+    _shop(env, ("shop.tax_rate_bps", "825"))
+    env.create("promotions", {
+        "id": "pr1", "code": "SPRING20", "kind": "percent", "value": "2000",
+        "is_active": "true", "stacking": "never", "owner_id": "shop"})
+    placed = _checkout(env, promo_code="SPRING20")
+    lines = sorted((line["unit_price_cents"], line["tax_rate_bps"], line["line_tax_cents"])
+                   for line in _invoice_lines(env, placed["invoice_id"]))
+    # 1400 x 8.25% = 115.5, -280 x 8.25% = -23.1: floors 115 and -24, the
+    # sale's 92 leaves one cent, which goes to the larger remainder (.9).
+    assert lines == [("-280", "825", "-23"), ("1400", "825", "115")]
+    assert placed["tax_cents"] == 92
+    order = env.get("orders", placed["order_id"])
+    assert (order["discount_cents"], order["total_cents"]) == ("280", "1212")
+
+
 def test_m18_the_cart_and_the_line_fold_agree_on_the_tax_of_one_line():
     """650 cents of postage at 825 bps is 53.625. action_checkout stamps the
     postage line's line_tax_cents with object_cart.tax_cents; invoice_totals
@@ -490,8 +513,6 @@ def test_m18_the_cart_and_the_line_fold_agree_on_the_tax_of_one_line():
            "line_tax_cents for 650 cents at 825 bps: object_lines vs object_cart")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M18: invoice_totals restates the postage line's stamped line_tax_cents with the other rounding rule (54 becomes 53), see config-inventory/handlers.md")
 def test_m18_invoice_totals_leaves_the_stamped_postage_line_tax_alone(env):
     """End to end: checkout stamps 54 on the postage line; the first event
     for that line makes invoice_totals write 53 over it."""
@@ -513,8 +534,6 @@ def test_m18_invoice_totals_leaves_the_stamped_postage_line_tax_alone(env):
            "postage line_tax_cents after invoice_totals synced the line")
 
 
-@pytest.mark.xfail(strict=True, raises=FindingReproduced,
-                   reason="FINDING M18: the cart rounds a fractional-quantity line half-up and order_totals floors it, so a 1.5 x 3.33 order line stamped 500 is restated to 499, see config-inventory/handlers.md")
 def test_m18_order_totals_leaves_a_fractional_quantity_line_total_alone(env):
     """The same disagreement on line_total_cents: 1.5 x 333 = 499.5, which
     object_cart.line_total_cents rounds to 500 (what the shopper was shown

@@ -16,7 +16,9 @@ always a whole number of cents. quantity is the one deliberate exception
 to "never a float" in this package, because it is a count/measure, not
 currency. Line/tax math uses Decimal (never a bare Python float) so a
 fractional quantity can never introduce binary-float rounding error, then
-floors to an integer number of cents -- never rounds up.
+rounds half-up to a whole number of cents, the cart's rule (decision 2,
+2026-11-30: it floored, so 1.5 kg at 3.33 was 500 in the basket and 499
+here, finding M18).
 
 Why subtotal_cents/tax_cents/total_cents/line_total_cents/line_tax_cents
 are NOT schema `read_only` despite the task brief asking for it: verified
@@ -47,7 +49,6 @@ write path.
 from __future__ import annotations
 
 import os
-from decimal import ROUND_FLOOR, Decimal
 
 import object_record_changes
 import object_finance
@@ -144,6 +145,14 @@ def _sync_triggering_line(record_id: str, action: str, base_dir: str) -> None:
         return
 
     line_total_cents, line_tax_cents = _line_amounts(line)
+    if _to_int(line.get("tax_rate_bps")):
+        # Its share of the order's tax, computed once per rate group
+        # (object_lines.allocate_tax), so the lines add up to the order.
+        siblings = [row for row in object_records.read_collection_records(
+            "order_lines", base_dir=base_dir) if row.get("order_id") == line.get("order_id")]
+        ids = [row.get("id") for row in siblings]
+        if record_id in ids:
+            line_tax_cents = object_lines.allocate_tax(siblings)[ids.index(record_id)]
     line_discount_cents = _line_discount(line)
     # The discount is STORED beside the total it produced, not left to be
     # re-derived: an invoice has to be able to print "10% off  -2.00"
@@ -181,39 +190,41 @@ def _recompute_order(order_id: str, base_dir: str) -> bool:
     except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
         return False
 
-    lines = object_records.read_collection_records("order_lines", base_dir=base_dir)
+    lines = [line for line in object_records.read_collection_records("order_lines", base_dir=base_dir)
+             if line.get("order_id") == order_id]
 
     subtotal_cents = 0
-    line_tax_cents_total = 0
     any_line_states_a_rate = False
     for line in lines:
-        if line.get("order_id") != order_id:
-            continue
-        line_total_cents, line_tax_cents = _line_amounts(line)
+        line_total_cents, _ = _line_amounts(line)
         subtotal_cents += line_total_cents
-        line_tax_cents_total += line_tax_cents
         if _to_int(line.get("tax_rate_bps")):
             any_line_states_a_rate = True
 
     # A fold must not replace a value it cannot reproduce -- the same rule,
     # and the same live bug, as invoice_totals. Tax may be computed once
-    # over the whole sale and stamped on the DOCUMENT (action_checkout) or
-    # stated per line; this pass can only see the second. A recomputed zero
-    # when no line states a rate means this object looked in the wrong
-    # place, not that no tax is owed.
+    # over the whole sale and stamped on the DOCUMENT (action_checkout, whose
+    # tax also covers taxable postage and is net of a basket discount, none
+    # of which is an order line) or stated per line; this pass can only see
+    # the second. A recomputed zero when no line states a rate means this
+    # object looked in the wrong place, not that no tax is owed. Where lines
+    # do state rates, the tax is computed once per rate group (decision 2).
     if any_line_states_a_rate:
-        tax_cents = line_tax_cents_total
+        tax_cents = object_lines.totals(lines)["tax_cents"]
     else:
         tax_cents = _to_int(order.get("tax_cents"))
 
-    # The order's total is what its OWN lines come to. Postage lives on the
-    # invoice, because the invoice is the document the customer pays and
-    # carriage is a cost of delivering the order rather than part of what
-    # was ordered. So an order and its invoice can legitimately differ by
-    # the postage, and that is not a discrepancy to paper over here -- a
-    # first attempt at this refused to let a recompute ever shrink a total,
-    # which duly broke the perfectly ordinary case of deleting a line.
-    total_cents = subtotal_cents + tax_cents
+    # What the buyer owes: the goods, less the basket discount, plus the
+    # postage, plus the tax. Orders STORE the postage and the discount
+    # (orders v13, decision 2) because neither is a line of the order; this
+    # fold used to define the total as "what its own lines come to" and so
+    # restated a checkout order of 2116 to 1516 (dropping the postage) and
+    # a discounted one of 1212 to 1492 (findings M2) -- an order that
+    # disagreed with its own invoice and a confirmation email quoting the
+    # wrong amount.
+    discount_cents = _to_int(order.get("discount_cents"))
+    shipping_cents = _to_int(order.get("shipping_cents"))
+    total_cents = subtotal_cents - discount_cents + shipping_cents + tax_cents
 
     changes = {}
     if _to_int(order.get("subtotal_cents")) != subtotal_cents:

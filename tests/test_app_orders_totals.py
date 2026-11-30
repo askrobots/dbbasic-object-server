@@ -109,9 +109,11 @@ def test_line_total_is_quantity_times_unit_price_floored(tmp_path):
     assert line["line_total_cents"] == "5997"  # 3 * 1999
 
 
-def test_line_tax_uses_basis_points_floored_not_rounded(tmp_path):
-    """8.25% (825 bps) of 5997 cents is 494.7825 cents -- must floor to
-    494, never round to 495 ("exact arithmetic, floor not round").
+def test_line_tax_uses_basis_points_rounded_half_up(tmp_path):
+    """8.25% (825 bps) of 5997 cents is 494.7525 cents -- 495, half-up.
+    It floored to 494, while the cart rounded the same line half-up
+    (finding M18). Decision 2 (owner, 2026-11-30): tax is rounded half-up,
+    once per rate group.
     """
     data_dir, object_root, runtime = _install(tmp_path)
     _make_order(data_dir)
@@ -121,7 +123,7 @@ def test_line_tax_uses_basis_points_floored_not_rounded(tmp_path):
 
     line = object_records.get_collection_record("order_lines", "ol_1", base_dir=data_dir)
     assert line["line_total_cents"] == "5997"
-    assert line["line_tax_cents"] == "494"
+    assert line["line_tax_cents"] == "495"
 
 
 def test_multi_line_order_totals_match_hand_computed_cents(tmp_path):
@@ -129,13 +131,13 @@ def test_multi_line_order_totals_match_hand_computed_cents(tmp_path):
 
     Line 1: qty 3, unit_price_cents 1999, tax_rate_bps 825
         line_total = 3 * 1999 = 5997
-        line_tax   = 5997 * 825 // 10000 = 494  (floor of 494.7825)
+        line_tax   = half-up(5997 * 825 / 10000) = 495  (494.7525)
     Line 2: qty 1, unit_price_cents 5000, tax_rate_bps 0
         line_total = 5000
         line_tax   = 0
     subtotal_cents = 5997 + 5000 = 10997
-    tax_cents      = 494 + 0     = 494
-    total_cents    = 10997 + 494 = 11491
+    tax_cents      = 495 + 0     = 495
+    total_cents    = 10997 + 495 = 11492
     """
     data_dir, object_root, runtime = _install(tmp_path)
     _make_order(data_dir)
@@ -149,8 +151,8 @@ def test_multi_line_order_totals_match_hand_computed_cents(tmp_path):
 
     order = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
     assert order["subtotal_cents"] == "10997"
-    assert order["tax_cents"] == "494"
-    assert order["total_cents"] == "11491"
+    assert order["tax_cents"] == "495"
+    assert order["total_cents"] == "11492"
 
 
 def test_fractional_quantity_uses_decimal_not_float(tmp_path):
@@ -203,7 +205,7 @@ def test_deleting_a_line_recovers_order_id_from_record_changes_and_resums(tmp_pa
     _fire(runtime, object_root, "ol_2", "created")
 
     order = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
-    assert order["total_cents"] == "11491"
+    assert order["total_cents"] == "11492"
 
     object_records.delete_collection_record("order_lines", "ol_2", base_dir=data_dir, actor="test")
     result = _fire(runtime, object_root, "ol_2", "delete")
@@ -212,8 +214,8 @@ def test_deleting_a_line_recovers_order_id_from_record_changes_and_resums(tmp_pa
 
     order_after = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
     assert order_after["subtotal_cents"] == "5997"
-    assert order_after["tax_cents"] == "494"
-    assert order_after["total_cents"] == "6491"
+    assert order_after["tax_cents"] == "495"
+    assert order_after["total_cents"] == "6492"
 
 
 def test_deleting_a_line_with_the_real_dispatcher_verb_resums_the_order(tmp_path):
@@ -232,7 +234,7 @@ def test_deleting_a_line_with_the_real_dispatcher_verb_resums_the_order(tmp_path
     _fire(runtime, object_root, "ol_2", "create")
 
     before = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
-    assert before["total_cents"] == "11491"
+    assert before["total_cents"] == "11492"
 
     object_records.delete_collection_record("order_lines", "ol_2", base_dir=data_dir, actor="test")
     result = _fire(runtime, object_root, "ol_2", "delete")
@@ -241,7 +243,7 @@ def test_deleting_a_line_with_the_real_dispatcher_verb_resums_the_order(tmp_path
 
     after = object_records.get_collection_record("orders", "ord_1", base_dir=data_dir)
     assert after["subtotal_cents"] == "5997"
-    assert after["total_cents"] == "6491"
+    assert after["total_cents"] == "6492"
 
 
 def test_zero_lines_leaves_order_at_zero_totals(tmp_path):

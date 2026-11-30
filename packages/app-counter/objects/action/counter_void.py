@@ -153,9 +153,15 @@ def _post(request):
     # credit note applied at once, and the invoice owes that much less.
     order_lines = [row for row in _rows(base, "order_lines")
                    if text(row.get("order_id")) == text(order.get("id"))]
+    billed = billing[0] if billing else None
+    billed_siblings = [row for row in all_invoice_lines
+                       if billed is not None
+                       and text(row.get("invoice_id")) == text(billed.get("invoice_id"))
+                       and text(row.get("id")) != text(billed.get("id"))]
     try:
         order_changes = object_corrections.void_restatement(
-            order, line, [row for row in order_lines if text(row.get("id")) != line_id])
+            order, line, [row for row in order_lines if text(row.get("id")) != line_id],
+            billed=billed, billed_siblings=billed_siblings)
     except object_corrections.VoidRefused as exc:
         return {"status": 409, "error": str(exc)}
 

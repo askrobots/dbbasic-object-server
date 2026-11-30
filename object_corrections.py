@@ -320,24 +320,46 @@ class VoidRefused(Exception):
 
 
 def void_restatement(document: Mapping[str, Any], line: Mapping[str, Any],
-                     siblings: Iterable[Mapping[str, Any]] = ()) -> dict[str, str]:
-    """The total fields a document takes when `line` is voided, by subtracting
+                     siblings: Iterable[Mapping[str, Any]] = (), *,
+                     billed: Mapping[str, Any] | None = None,
+                     billed_siblings: Iterable[Mapping[str, Any]] = ()) -> dict[str, str]:
+    """The total fields an ORDER takes when `line` is voided, by subtracting
     exactly what the line itself stamped -- never by re-folding the document,
     because a fold must not replace a value it cannot reproduce (AGENTS.md).
 
-    Refuses (VoidRefused) where the answer depends on an open owner decision:
-    - the document carries tax that no line states (checkout computes tax
-      once over the whole sale): how much of it belonged to this line is the
-      tax-basis-and-rounding decision tests/test_findings_handlers holds as
-      strict xfails (M1, M18);
-    - the document carries a discount line (a promotion, applied to the
-      basket and rounded once): whether it shrinks with the basket is the
-      same kind of decision.
+    `billed` is the issued invoice line that billed this order line, when
+    there is one: its stamped rate and share of the tax (decision 2,
+    2026-11-30) say what tax the item carried, so a void of a checkout sale
+    whose tax was computed over the whole bill takes off exactly that.
+    `billed_siblings` are that invoice's other lines.
+
+    Refuses (VoidRefused) where the answer is still an open owner decision:
+    - the document carries tax and neither the line nor the invoice line
+      billing it states a rate (an order with document-level tax and no
+      issued invoice): how much of the tax was this line's is not recorded;
+    - the sale carries a basket discount (orders.discount_cents, or a
+      negative discount line on the invoice): whether it shrinks with the
+      basket, and by how much, is not decided.
     `siblings` are the document's other lines (a discount line is negative).
     """
+    billed_siblings = list(billed_siblings) + list(siblings)
     states_rate = cents(line.get("tax_rate_bps")) > 0
     line_total = cents(line.get("line_total_cents"))
     line_tax = cents(line.get("line_tax_cents")) if states_rate else 0
+    if billed is not None and cents(billed.get("tax_rate_bps")) > 0:
+        # Decision 2 (2026-11-30): the rate and the line's share of the
+        # tax are stamped on the invoice line at issue, so the tax this
+        # item carried is recorded -- on the line that billed it -- and
+        # comes off with it, never recomputed.
+        states_rate = True
+        line_tax = cents(billed.get("line_tax_cents"))
+    if cents(document.get("discount_cents")) > 0 or any(
+            cents(row.get("unit_price_cents")) < 0 or cents(row.get("line_total_cents")) < 0
+            for row in billed_siblings):
+        raise VoidRefused(
+            "This bill carries a discount worked out over the whole basket, and whether "
+            "it shrinks when an item is removed is a decision the shop owner has not made "
+            "yet; nothing was voided.")
     if not states_rate and cents(document.get("tax_cents")) != 0:
         raise VoidRefused(
             "This sale's tax was worked out over the whole bill, not per line, so how "
@@ -345,12 +367,6 @@ def void_restatement(document: Mapping[str, Any], line: Mapping[str, Any],
             "is removed is a decision the shop owner has not made yet (tax basis and "
             "rounding); nothing was voided. Refund the line after payment instead, or "
             "ask the owner to decide.")
-    if any(cents(row.get("unit_price_cents")) < 0 or cents(row.get("line_total_cents")) < 0
-           for row in siblings):
-        raise VoidRefused(
-            "This bill carries a discount worked out over the whole basket, and whether "
-            "it shrinks when an item is removed is a decision the shop owner has not made "
-            "yet; nothing was voided.")
     return {
         "subtotal_cents": str(cents(document.get("subtotal_cents")) - line_total),
         "tax_cents": str(cents(document.get("tax_cents")) - line_tax),
@@ -541,6 +557,13 @@ def credit_note_documents(*, bill: Mapping[str, Any], order: Mapping[str, Any],
         if value:
             credit_line[field] = value
     amounts = object_lines.line_amounts(credit_line)
+    if billing and qty(quantity) == qty(billing.get("quantity")) and text(
+            billing.get("line_tax_cents")) and cents(billing.get("tax_rate_bps")):
+        # The whole line back: exactly what it was stamped with at issue,
+        # its share of the document's tax included (decision 2). Part of a
+        # line is priced at the original rate, rounded half-up on its own.
+        amounts = {**amounts, "line_total_cents": cents(billing.get("line_total_cents")),
+                   "line_tax_cents": cents(billing.get("line_tax_cents"))}
     credit_line["line_total_cents"] = str(amounts["line_total_cents"])
     credit_line["line_tax_cents"] = str(amounts["line_tax_cents"])
     amount = amounts["line_total_cents"] + amounts["line_tax_cents"]

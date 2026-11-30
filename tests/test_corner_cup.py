@@ -22,7 +22,7 @@ from scripts.try_package import Sandbox
 ROOT = Path(__file__).resolve().parents[1]
 
 PACKAGES = ["app-shop", "app-pickup", "app-payments", "app-settings",
-            "app-disputes", "app-kitchen", "app-counter"]
+            "app-disputes", "app-kitchen", "app-counter", "app-promotions"]
 
 
 def _put(box, collection, **row):
@@ -338,15 +338,52 @@ def test_the_void_fields_cannot_be_typed_over_the_api(cafe):
     assert _get(cafe, "order_lines", tea["id"])["quantity"] == "1"
 
 
-def test_a_void_refuses_where_the_tax_was_worked_out_over_the_whole_bill(cafe):
-    """Restating document-level tax for one line is the owner's open
-    tax-basis decision: the void refuses and changes nothing."""
+def test_a_void_takes_off_exactly_the_tax_the_line_was_stamped_with(cafe):
+    """The void used to refuse where the tax was worked out over the whole
+    bill: how much of it was the tea's was not recorded. Decision 2
+    (2026-11-30): checkout stamps the rate and each line's share on the
+    invoice line, so the void takes off exactly that -- 950 at 10% is 95,
+    the soup carrying 65 and the tea 30 -- from the order, and the credit
+    note gives back the tea and its 30."""
     _setting(cafe, "shop.tax_rate_bps", "1000")
     sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
     tea = _line_of(cafe, sale, "tea")
+    billed = next(row for row in _lines(cafe, "invoice_lines", "invoice_id", sale["invoice_id"])
+                  if row["order_line_id"] == tea["id"])
+    assert (billed["tax_rate_bps"], billed["line_tax_cents"]) == ("1000", "30")
+    status, body = _void(cafe, tea["id"])
+    assert status == 200, body
+    order = _get(cafe, "orders", sale["order_id"])
+    assert (order["subtotal_cents"], order["tax_cents"], order["total_cents"]) == (
+        "650", "65", "715")
+    invoice = _get(cafe, "invoices", sale["invoice_id"])
+    assert (invoice["total_cents"], invoice["balance_due_cents"]) == ("1045", "715")
+    [note_id] = body["credit_note_ids"]
+    note = _get(cafe, "invoices", note_id)
+    assert (note["subtotal_cents"], note["tax_cents"], note["total_cents"]) == ("300", "30", "330")
+
+
+def test_a_void_still_refuses_where_a_basket_discount_was_given(cafe):
+    """How much of a basket discount an item carried, and whether the
+    discount shrinks when the item comes off, is NOT settled by the owner's
+    decisions (docs/logic-decisions.md, "Open: not settled by these decisions"):
+    the void refuses and changes nothing rather than invent it."""
+    _put(cafe, "promotions", id="pr1", code="TEN", kind="percent", value="1000",
+         is_active="true", stacking="never")
+    status, cart = cafe.call("anon", "POST", "/objects/action_cart",
+                             {"action": "add", "product_id": "soup", "quantity": "1"})
+    assert status == 200, cart
+    cafe.call("anon", "POST", "/objects/action_cart",
+              {"action": "add", "product_id": "tea", "quantity": "1",
+               "session_token": cart["session_token"]})
+    status, sale = cafe.call("anon", "POST", "/objects/action_checkout",
+                             {"session_token": cart["session_token"], "promo_code": "TEN",
+                              "customer_email": "g@example.test", "fulfillment_method": "counter"})
+    assert status == 200 and sale["discount_cents"] == 95, sale
+    tea = _line_of(cafe, sale, "tea")
     before = _get(cafe, "invoices", sale["invoice_id"])
     status, body = _void(cafe, tea["id"])
-    assert status == 409 and "tax" in body["error"], body
+    assert status == 409 and "discount" in body["error"], body
     assert _get(cafe, "invoices", sale["invoice_id"]) == before
     assert _get(cafe, "order_lines", tea["id"])["quantity"] == "1"
 

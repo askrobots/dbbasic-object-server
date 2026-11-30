@@ -81,7 +81,9 @@ def test_no_discount_is_arithmetically_invisible():
     assert without["gross_cents"] == 999
     assert without["discount_cents"] == 0
     assert without["line_total_cents"] == 999
-    assert without["line_tax_cents"] == 199        # unchanged floor division
+    # 199.8: half-up since decision 2 (2026-11-30); it floored to 199,
+    # which disagreed with the cart's rounding of the same line (M18).
+    assert without["line_tax_cents"] == 200
 
 
 def test_a_row_written_before_any_of_these_columns_existed_still_folds():
@@ -90,13 +92,14 @@ def test_a_row_written_before_any_of_these_columns_existed_still_folds():
         "line_total_cents"] == 100
 
 
-def test_the_gross_floors_before_the_discount_is_taken():
-    """Off the already-floored gross, not off a fractional intermediate --
-    which is what keeps the zero case exact."""
+def test_the_gross_is_rounded_before_the_discount_is_taken():
+    """Off the already-rounded gross, not off a fractional intermediate --
+    which is what keeps the zero case exact. Half-up at every step since
+    decision 2 (2026-11-30), the cart's rule."""
     amounts = object_lines.line_amounts(
         line(quantity="0.5", unit_price_cents="333", discount_bps="1000"))
-    assert amounts["gross_cents"] == 166           # floor(166.5)
-    assert amounts["discount_cents"] == 16         # floor(16.6)
+    assert amounts["gross_cents"] == 167           # half-up(166.5)
+    assert amounts["discount_cents"] == 17         # half-up(16.7)
     assert amounts["line_total_cents"] == 150
 
 

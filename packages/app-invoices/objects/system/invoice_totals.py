@@ -15,8 +15,17 @@ Integer-cents arithmetic only, per 00-doctrine-and-contract.md /
 the one deliberate exception to "never a float" in this package, because
 it is a count/measure (e.g. 2.5 hours), not currency. Line/tax math uses
 Decimal (never a bare Python float) so a fractional quantity can never
-introduce binary-float rounding error, then floors to an integer number
-of cents -- never rounds up ("exact arithmetic, floor not round").
+introduce binary-float rounding error, then rounds half-up to a whole
+number of cents, the cart's rule (decision 2, 2026-11-30: it floored, and
+the same line was 54 at checkout and 53 here, finding M18). Tax is
+computed once per rate group and shared out to the lines
+(object_lines.allocate_tax).
+
+**Drafts only.** An issued invoice's total never changes and a stamped
+line tax is never recalculated after issue (the owner's decisions of
+2026-11-30), so this handler folds a DRAFT invoice and leaves an issued
+one -- invoice, credit note or quote -- exactly as stamped. It used to
+restate issued checkout invoices on a description edit (M1).
 
 Why these fields are NOT schema `read_only` despite the task brief asking
 for it: verified against object_records.py before writing this file.
@@ -54,7 +63,6 @@ question worth a shared helper one day).
 from __future__ import annotations
 
 import os
-from decimal import ROUND_FLOOR, Decimal
 
 import object_record_changes
 import object_finance
@@ -137,34 +145,37 @@ def _resolve_invoice_id(record_id: str, action: str, base_dir: str) -> str | Non
     return line.get("invoice_id") or None
 
 
-def _sync_triggering_line(record_id: str, action: str, base_dir: str) -> None:
-    """Recompute + write back the one line that triggered this dispatch.
-
-    No-op for delete (nothing left to write) and for a line already
-    carrying the correct stamped values (the idempotence guard).
-    """
-    if action == "delete":
-        return
+def _issued(invoice_id: str, base_dir: str) -> bool:
+    """Is this document issued -- an invoice past draft, or any credit
+    note or quote that is not a draft? Unreadable reads as issued: a fold
+    that cannot tell must not restate money (the closed direction)."""
     try:
-        line = object_records.get_collection_record("invoice_lines", record_id, base_dir=base_dir)
+        invoice = object_records.get_collection_record("invoices", invoice_id, base_dir=base_dir)
     except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
-        return
+        return False
+    except Exception:
+        return True
+    status = str(invoice.get("status") or "").strip().lower()
+    return status not in ("", "draft")
 
-    line_total_cents, line_tax_cents = _line_amounts(line)
+
+def _stamp_line(line: dict, line_total_cents: int, line_tax_cents: int, base_dir: str) -> None:
+    """Write back one draft line's net, its share of the document's tax and
+    its discount, unless it already carries them (the idempotence guard).
+
+    The discount is STORED beside the total it produced, not left to be
+    re-derived: an invoice has to be able to print "10% off  -2.00" next
+    to the line, and a reader who only has the net total cannot say what
+    was taken off or whether anything was."""
     line_discount_cents = _line_discount(line)
-    # The discount is STORED beside the total it produced, not left to be
-    # re-derived: an invoice has to be able to print "10% off  -2.00"
-    # next to the line, and a reader who only has the net total cannot
-    # say what was taken off or whether anything was.
     if line_total_cents == _to_int(line.get("line_total_cents")) and \
             line_tax_cents == _to_int(line.get("line_tax_cents")) and \
             line_discount_cents == _to_int(line.get("line_discount_cents")):
         return
-
     try:
         object_records.update_collection_record(
             "invoice_lines",
-            record_id,
+            line["id"],
             {"line_total_cents": str(line_total_cents),
              "line_tax_cents": str(line_tax_cents),
              "line_discount_cents": str(line_discount_cents)},
@@ -172,7 +183,7 @@ def _sync_triggering_line(record_id: str, action: str, base_dir: str) -> None:
             actor=ACTOR,
         )
     except (object_records.RecordNotFoundError, object_records.InvalidRecordPayloadError,
-            object_records.InvalidRecordIdError):
+            object_records.InvalidRecordIdError, object_records.CheckRefusedError):
         pass
 
 
@@ -189,19 +200,23 @@ def _recompute_invoice(invoice_id: str, base_dir: str) -> bool:
     except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
         return False
 
-    lines = object_records.read_collection_records("invoice_lines", base_dir=base_dir)
+    lines = [line for line in object_records.read_collection_records("invoice_lines", base_dir=base_dir)
+             if line.get("invoice_id") == invoice_id]
 
+    # Tax once per rate group, shared out to the lines (object_lines.
+    # allocate_tax, decision 2): each line is stamped with its share, so
+    # the lines add up to the document.
+    shares = object_lines.allocate_tax(lines)
     subtotal_cents = 0
     line_tax_cents_total = 0
     any_line_states_a_rate = False
-    for line in lines:
-        if line.get("invoice_id") != invoice_id:
-            continue
-        line_total_cents, line_tax_cents = _line_amounts(line)
+    for line, share in zip(lines, shares):
+        line_total_cents, _ = _line_amounts(line)
         subtotal_cents += line_total_cents
-        line_tax_cents_total += line_tax_cents
+        line_tax_cents_total += share
         if _to_int(line.get("tax_rate_bps")):
             any_line_states_a_rate = True
+        _stamp_line(line, line_total_cents, share, base_dir)
 
     # A fold must not replace a value it cannot reproduce.
     #
@@ -274,7 +289,16 @@ def EVENT(request):
         if not invoice_id:
             _logger.info("invoice_totals: no invoice_id resolved", record_id=record_id, action=action)
             return {"ok": True, "skipped": "no invoice_id"}
-        _sync_triggering_line(record_id, action, base_dir)
+        if _issued(invoice_id, base_dir):
+            # An issued invoice's total never changes, and a line's stamped
+            # tax is never recalculated after issue (the owner's decisions
+            # of 2026-11-30). This fold restated issued checkout invoices --
+            # 2300 became 2090 when only the postage line stated a rate
+            # (finding M1), and a stamped 54 became 53 (M18) -- on nothing
+            # more than a description edit. It folds drafts only now; an
+            # issued invoice changes by a credit note.
+            return {"ok": True, "invoice_id": invoice_id,
+                    "skipped": "issued: totals are stamped, not folded"}
         changed = _recompute_invoice(invoice_id, base_dir)
     except Exception as exc:  # never break the triggering write
         _logger.warning("invoice_totals recompute failed", error=str(exc))
