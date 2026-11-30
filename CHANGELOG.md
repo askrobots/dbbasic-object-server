@@ -1,0 +1,345 @@
+# Changelog
+
+What changed in the DBBASIC object server, written for the people who run a
+business on it rather than the people who build it. Entries are grouped by the
+problem a business would recognise ("a customer could mark someone else's
+invoice paid", "a coupon could be used twice", "a person who left still had
+access") and not by code package.
+
+Where the problems come from: the platform is exercised by simulated
+companies (a café, a clinic, a shop and others that buy, sell, book, ship and
+close their books on it) and by research into what real businesses complain
+about in their software. Each entry below names the commit that fixed it, and
+each fix landed with a test that fails without it. Commit messages say what
+went wrong and what happens now; where a message says how a problem was found,
+this file says so, and where it does not, this file does not guess.
+
+Hashes are short git commit ids: `git show <hash>` shows the change and its
+test. `scripts/changelog_check.py` lists any commit since the latest release
+that is missing from the Unreleased section below.
+
+## Unreleased
+
+Everything after the `2026.11v3` tag.
+
+### Who can see and change what
+
+- **A new install let any signed-in user run any action and read any
+  collection.** The starter policy carried one allow rule naming no resource,
+  which matches everything, so on a fresh box any account could run the billing
+  runner, the manager-only time-and-materials invoice generator, and read the
+  email outbox. The rule is gone from the starter policy. `25b8788`
+- **Boxes that already had that rule were not told.** The permissions report
+  and the startup log now flag any allow rule that names no resource as wide,
+  and the docs say how to remove it. `3e3240c`
+- **A person who left, or was disabled, kept working credentials.** Their
+  existing API key and sessions kept working and the admin route even minted
+  them new keys, because status was checked only when a session was created.
+  Every request now checks the user's status, leaving "active" revokes all
+  sessions and keys (so re-enabling does not bring them back), and admins get
+  routes to set status, set roles and offboard a user. `7e1ead7`
+- **Any registered user could refund anyone's payment or record a payment
+  against anyone's invoice.** A relation can now declare that its writer must be
+  allowed to update (or read) the thing it points at; refunds and payments do.
+  A target the writer cannot see is answered like a missing one. `a9e8cfe`
+- **The same hole existed for lines on anybody's invoice or order, stock moves
+  on anybody's product, journal lines in anybody's books, messages in anybody's
+  thread and disputes about anybody's payment.** Every such pointer now says what
+  its writer must be allowed to do to the target, a test fails on a new one that
+  says nothing, and an HTTP probe covers each. `1954d14`
+- **A dispute of your own about somebody else's payment credited your own
+  wallet.** Resolving a dispute and receiving a return now check you may act on
+  the order, the payment and each product they touch. Gift-card issue,
+  fulfilment and the order tracking page also stopped following an invoice id
+  typed as free text to a record with a different owner. `f439403`
+- **A create that named someone else as owner was quietly rewritten to the
+  writer, and one that named nobody was refused.** An omitted owner is now
+  filled in with the caller; naming another person is refused with 403 unless
+  you are an admin or a rule explicitly allows creating on behalf of others.
+  `db9b96c`
+- **Records with no owner showed up on staff screens.** An order with no owner
+  appeared, with its customer's name, note and lines, on the kitchen queue for
+  every signed-in account. `2772b98` The same for the pick list `87a8b0e`, and
+  a shipment's recipient and tracking number on the shipping manifest `3172ebd`.
+- **Any signed-in account could print any shipment by id** (recipient,
+  address, tracking number, lines and the order's notes). It now asks the
+  permission engine. `5cc3c21`
+- **A record with no owner could be mailed, with its lines, by any signed-in
+  account.** `f5e1b56`
+- **Bank statements went onto an account with no owner for any signed-in
+  account** (CSV `826aa81`, OFX `9019ff0`), **and any user's import profile
+  could be read by id** `826aa81`.
+- **An account with no owner could be cash-counted, and its variance booked,
+  by any signed-in account.** `83f8dfa`
+- **A bank line with no owner could be resolved, and its journal posted, by
+  anyone signed in; an NSF bounce hit whatever payment id it was given.**
+  `05f7a4d`
+- **Signed-in customers could edit the pickup slot board** on a public café:
+  raise a full window's capacity to 99, reopen a closed one, reset the count or
+  post a window of their own. Customers now read the board only; managers edit
+  it. `e1f44bd`
+- **Attention counts could reveal numbers from rows a viewer may not read.** A
+  code-defined count now reaches only viewers who may read every row it folds,
+  and the count list is no longer readable by every signed-in user. `143d5c1`
+- **A page or action could read records without asking who was asking, and
+  nothing noticed.** A guard test now fails when one does; 190 existing calls
+  were annotated with why they need not ask. `324514a`
+
+### Money and payments
+
+- **A recorded payment or refund could be deleted by its writer, and a
+  stock move edited or deleted, with only a hook standing in the way.** The
+  permission rules now grant none of those, so they answer 403, and the early
+  ceiling and headroom checks come from the one check every writer faces.
+  `6a8a2aa`
+- **Bank lines, expenses and time logs could be changed after they were
+  settled.** Evidence on a bank line, an approved or billed expense and
+  approved time are now frozen by declaration for every writer, deletes
+  included. `aaa6787`
+- **Duplicates slipped past hand-written checks** on wallets, settings, scans,
+  wallet entries and usage events; those are now plain uniqueness and
+  frozen-once-confirmed rules in the schema, so a duplicate is refused as a
+  duplicate. `dba9e55`
+- **A positive-quantity or matched-needs-a-target rule lived in code and was
+  skipped by trusted writers.** Usage events, stock moves, bank lines and
+  shipment lines now declare these in the schema and every writer is held to
+  them. `44f5fd2`
+
+### Shop and checkout
+
+- **A shopper could set the price of an extra.** A latte with "oat milk" in the
+  note at 0c went to the kitchen and through checkout. Products now declare their
+  extras and prices, the basket looks the price up, and checkout re-checks it.
+  Quantities must be finite, whole unless sold by measure, and never round a
+  priced line to 0c. `2661e5f`
+- **A shopper could redeem an expired code by sending their own date.**
+  Checkout now ignores a public request's own "today" and "now". `2661e5f`
+- **A basket was found by whatever token the client sent**, so "a" opened a
+  basket, a second caller with the same token read it, and a checked-out basket
+  gave away its order's pay and tracking links. The shop now mints the token,
+  refuses short or hand-made ones over HTTP, and checkout refuses short ones.
+  `b93d642`
+
+### Booking and pickup
+
+- **An unpaid checkout held its pickup slot forever.** A shopper who checked out
+  and never paid left a one-place 6pm window refusing everyone after them. A
+  window is now judged by its live count: cancelled orders and unpaid drafts older
+  than the hold (30 minutes by default) no longer count. `c82541c`
+
+### Books and tax
+
+- **An expense or payment recorded after its month was closed posted into the
+  closed month.** The closed-period rule is now enforced for every writer. A late
+  fact is booked on the first open day, keeps its real date, and raises an
+  attention count for review; hand reversals still refuse a closed date. `71626fc`
+
+### Getting your data out
+
+- **A subject access export left out a package's own personal data.** A
+  clinic's patients (keyed by email) and their appointments and treatment notes
+  were missing, and nothing said so. Fields now declare whether they hold a
+  person's data, the export follows declared relations from the person's own
+  rows, and it names any collection with an undeclared email-like field.
+  Erasure is still an open owner decision. `3cc9672`
+- **The shop's carts declare their customer email as subject data.** The café
+  fixes landed, so the stand-in entry in the export is replaced by the real
+  declaration. `265e640`
+
+### Building on the platform
+
+- **DRON, the declaration format, gets JSON Schemas.** They describe every key
+  and refuse the ones the loaders silently drop; a test holds them to the
+  loaders. `a958466`
+- **Fields can declare a strict bound and a required-when condition.** Both
+  are enforced for every writer. `c0aef63`
+- **Fields can be frozen by name.** A `locked_when` rule can name which fields
+  to freeze, and DRON describes seeded view blocks. `de9a826`
+- **Attention counts can be declared instead of coded.** A count is a
+  collection plus a condition, counted per viewer with the permission engine.
+  `504814f` Moved over: expenses, time, backorders and disputes `066c973`;
+  scans, returns, runs needing review and bank lines `1514709`; invoices past
+  due, stuck parcels and failing mailboxes `38ea6c4`.
+- **Payments, calendar and forum pages became view records** with the same
+  answers for owner, other user, admin and visitor, pinned by a test. `72bd729`
+- **Two queues on one menu entry showed a badge of 1.** The badge now sums
+  them. `86daa56`
+- **Installing app-nav left earlier packages without menu entries.** A package
+  installed before app-nav had its nav and attention skipped with no warning; app-nav
+  now writes the missing ones for every installed package, and an install whose own
+  entries are skipped says so. `4992704`
+- **A new package version could not improve a seeded view.** Seed rows merged
+  by id and never changed. An upgrade now replaces a column nobody edited, and
+  keeps and reports one somebody did. `70e471f`
+- **A refused search looked like a bad request.** `?search=` on the records list
+  now says where search is. `ca90ffc`
+- **Hooks drop checks the schema now declares** for pickup slots, receipt lines
+  and shipment lines. `6666265`
+- **Package authoring tooling.** A scaffold and an upgrade helper `0881347`; a
+  try-it-as-a-user sandbox `585a696` with `--brief` and `--rows` `b2f6864`;
+  tested recipes and docs `6c26a12` `9ef7e80`; package tests stop pinning
+  lists a package may grow `a44e129`.
+- **Test housekeeping.** A settings test no longer fails on a box that ran an
+  old hook `ba041f3`; the differential baseline moves past intended changes
+  `b014147` `0733f65`.
+- **A proposal for how boxes would exchange business documents.** Docs only;
+  not built. `9f84876`
+
+## 2026.11v3 (2026-11-29)
+
+A hardening release. Most entries were found by reading the shipped actions
+against what a customer or a clumsy double click could do; the commit messages
+describe the failing case for each. Summarised; see the hashes for detail.
+
+### Money and payments
+
+- **Two payments, or two refunds, submitted at once could pass a ceiling
+  together.** Two 6000 payments on a 10000 invoice both passed and 12000 was
+  received. A schema can now declare a check that runs inside the write lock, and
+  payments and refunds use it for every writer, including Stripe and checkout.
+  `276bb6c` `e7dba4e` `7b4e67e`
+- **A payment could be raised after the fact, a refunded payment deleted from
+  under its refund, and the overpayment ceiling was a total the owner could
+  type.** Non-admins can now change only status and notes on a payment; the
+  ceiling comes from the invoice's lines. `8d783b5`
+- **The Stripe webhook told Stripe "duplicate" when it could not read
+  payments, recorded unpaid sessions as money received, and ignored currency.**
+  It now answers 503, records only paid sessions and refuses a currency
+  mismatch. An NSF bounce that could not reverse its journal now refuses.
+  `5c8f223`
+- **Two clicks on Pay made two card sessions for one bill**, and an invoice
+  already paid could be offered a card checkout again. `17f9995`
+- **Two clicks resolving one dispute refunded twice, and a store credit had no
+  ceiling** (a 36.00 order could get 999,999.00 of credit). `e9784ff`
+- **A paid shipping label could be bought twice by a double click**, and an
+  unknown outcome from the carrier invited another purchase. `e4b9291`
+- **A gift card could pay for two orders**, and wallet debits (runs, top-ups,
+  gift cards) could overspend a balance when overlapping. `5bfc1e8` `e25d7a0`
+- **Time-and-materials invoices could share a number and bill an hour
+  twice** (30000 for 15000 of work). `d0e8cfb`
+- **Subscriptions and recurring journals skipped or double-handled a period**:
+  a daily template advanced a month, a failed read advanced the subscription so
+  the month was never invoiced, and a crash double-counted usage. `17e2bcf`
+- **Many money paths read "could not read" as "nothing there".** Matching bank
+  lines `605ce97`, receiving and checkout `12ecf6b`, returns `7418bd6`, drop-ship
+  `f078bdf`, runs `7db0220`, and the shared read helpers `9e2810e` now refuse with
+  503 and write nothing instead of guessing. A refusing hook's 503 now reaches the
+  client as 503 `8afaa9f`.
+
+### Who can see and change what
+
+- **Many pages and actions let any signed-in user act on someone else's
+  record**: print their kitchen ticket, raise a return, resolve a dispute, run a
+  private template. They now ask the permission engine. `aa217fe`
+- **The same for receiving, shipping, drop-ship, labels and returns**, and
+  repeated lines in one request could receive or refund twice. `4e8f0c4` Counting
+  stock and rendering a PDF: `5b45d38`.
+- **Grants for objects no package ships** (anything created under those ids
+  would have been public) were deleted. `d281173`
+- **A deny rule with a row filter turned every list into a 403**; it now hides
+  just those rows. `00aba62`
+- **Upgrading a package left its old, wider permission rules in place.**
+  Upgrades now retire rules a package no longer ships, and a test requires it.
+  `f38cacb` `1f56af9`
+- **A package can switch the owner fallback off for a collection**, so a user
+  cannot rewrite or delete their own settled run just because they own it.
+  `22d8e0d`
+- **A person could plant or clear a journal's provenance marker**, stopping a
+  payment from ever being booked or letting it be booked twice. `220479d`
+- **Opening a document or invoice link in a mail scanner marked it viewed.**
+  Views are now recorded by a POST from a real browser. `38803f7`
+
+### Shop and checkout
+
+- **A double click on Pay raised two orders and two invoices**, and two orders
+  booking one pickup window both wrote the same count. Checkout now claims the
+  basket first. `5bfc1e8`
+- **A retried checkout showed and sent the shopper to pay an order they had
+  already paid.** `6426fae`
+- **Shipping, receiving, drop-ship and returns could run four times on four
+  clicks** (four shipments for one order, a returned mug restocked and refunded
+  four times). Each now claims the record first and answers 409 to the second.
+  `8d3d5b3`
+- **A shipped sale could leave the shelf untouched or be costed blindly.**
+  If stock cannot be read, the result now says the stock did not move `34e7b0c`;
+  an unreadable cost is written uncosted and flagged `246b3e5`.
+- **Shop fulfilment answered "settled" when it could not read payments, so a
+  part-paid or refunded order shipped.** `12ecf6b`
+- **Lost parcels left orders stuck as shipped, and the confirmation email could
+  lack its tracking link.** `5845186`
+
+### Books and tax
+
+- **A posted journal's owner could re-date, edit, delete or empty it**, and lines
+  could be moved out of a closed year. Posted journals, closed periods and
+  approved time are final, lines included; the fix is a reversing journal.
+  `e59cd6a`
+- **Reversing a journal posted into a closed period.** `e131b7c`
+- **Four overlapping reversals of one journal posted four mirrors.** One
+  journal per provenance marker now. `8646501`
+- **Stock moves could be edited or deleted** (a purchase of 10 edited to
+  -1000); they are now append-only for non-admins and a sale is never costed
+  blind. `c86abb0` The weighted-average cost mistook sales for transfers, and a
+  double-submitted count adjusted twice. `c145348`
+- **A cash count booked its journal before its evidence, and a double click
+  booked a shortage twice.** `7b06322`
+- **Confirming a scan could book several expenses**, one per retry. `15033d7`
+- **A bank import that stopped part-way could never be finished**; importing
+  the file again now resumes it. `c03eab0`
+- **Rejecting an approved expense left it on the books.** `5845186`
+- **Duplicates were possible by overlap**: schemas can declare unique keys
+  checked inside the write lock, and usage events, scans, bank lines and
+  setting keys use them. `cafcec2` `487b322`
+- **Settled records could be deleted or edited by an overlapping write.**
+  `locked_when` freezes them inside the write lock. `b143f39` `6032694`
+
+### Getting your data out
+
+- **The data export implied it was complete when it searched only five email
+  collections.** It now searches seven more and says which are not searchable.
+  `e7ccdc5`
+
+### Building on the platform
+
+- **Installed handlers and schedules could silently not run.** The server now
+  says which are inert and why. `5589e7e`
+- **A write could be reported refused after it landed**; `08ba48f`.
+  **A cache could skip another process's write** `8e77d47` `b98a7d1`. **A broken
+  seed row or a held marker silently skipped** `ff0d8a4` `567ca78`. **A package
+  install can reuse an existing backup as its restore point** `b3c1922`. **The
+  permission audit log grew forever** `bede2a3`.
+- **Faster requests**, measured against the previous tree with a differential
+  test that replays one session and compares every response: `aed8beb`
+  `f053b00` `9dcf5ab` `2d279a7` `82493d5` `7bd5776` `167cd64` `128555d`
+  `8103c97` `f4c3d22` `4c5a849`.
+- **Plain-language refusals and docs**: `f7a906f` `c7ecbd5` `192c6d1` `53fda75`.
+- **Tests pinning 136 known problems as expected failures** `6067a81`, and the
+  benchmark tools `8be3671`.
+
+## 2026.11v2 (2026-11-23)
+
+- **One-click installs now install the starting apps in dependency order**,
+  with a readable owner id; cloud-init clones the release. `9ea1fef`
+
+## 2026.11v1 (2026-11-23)
+
+The first tagged release: about 490 commits of platform and starting apps
+(records, permissions, packages, sites, invoices, stock, wallets, banking,
+pickup, shop and more). Fixes within it that a business would notice:
+
+- **Checkout's tax was zeroed by a later recompute** (a quoted 2116 became 2000)
+  and **an order could ship twice from one payment** (four units for an order
+  of two). Both were found by buying a mug through the live shop; the tests had
+  exercised objects directly and could not see either. `2d26493` `f5aa125`
+- **An edit in a datetime field silently shifted times** by the viewer's zone.
+  `5d2da24`
+- **A setting saved twice could be ignored with no warning.** `3f7684b`
+- **Restore points filled the disk in about a day** on the production box; they
+  are now swept. `d9ef710`
+- **One bad request could take a worker for good until the server said "busy".**
+  `a180596`
+- **Cheap AI models recorded a cost of 0 on every call.** `a23cbff`
+- **Getting data in and out**: import/export with dry run `38ab189`, admin
+  backups you can download `b5a7e7a`, your files as a mountable folder `4791a1b`.
+- **Self-service signup, email verification and password reset**, off by default
+  and refusing to turn on until the policy is safe. `8470d5c`
