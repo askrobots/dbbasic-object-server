@@ -325,7 +325,7 @@ def test_an_out_of_stock_variant_is_shown_and_not_addable(
     body = page(objects_root, product_id="tote")["body"]
 
     assert 'value="tote-m" disabled' in body
-    assert "Out of stock" in body
+    assert "Sold out" in body
     assert "M / navy" in body                           # shown, not hidden
     assert 'value="tote-l" required' in body
 

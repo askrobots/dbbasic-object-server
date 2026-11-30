@@ -658,7 +658,7 @@ def test_a_physical_product_says_whether_it_is_there(tmp_path, monkeypatch):
     product(data_dir, "p2", "Bowl", 900)
     stock_in(data_dir, "p1", 4)
     assert "In stock" in page(product_id="p1")["body"]
-    assert "Out of stock" in page(product_id="p2")["body"]
+    assert "Sold out" in page(product_id="p2")["body"]
 
 
 def test_something_that_never_runs_out_says_nothing_about_stock(
@@ -668,7 +668,7 @@ def test_something_that_never_runs_out_says_nothing_about_stock(
     data_dir = setup_env(tmp_path, monkeypatch, page=True)
     product(data_dir, "p1", "Setup", 2500, product_type="service")
     body = page(product_id="p1")["body"]
-    assert "In stock" not in body and "Out of stock" not in body
+    assert "In stock" not in body and "Sold out" not in body
 
 
 def test_an_unknown_product_is_a_friendly_404_not_a_traceback(

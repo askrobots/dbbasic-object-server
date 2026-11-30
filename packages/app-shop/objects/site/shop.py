@@ -419,37 +419,58 @@ def _product_cards(products, token):
 
 
 def _stock_state(base, product):
-    """True, False, or None when nothing in this shop counts this thing.
+    """What may be promised, or None when nothing in this shop counts this
+    thing.
 
-    The three-way answer is the point. None is not "out": a service, a
+    None is the point. None is not "out": a service, a
     download, or a server with no stock app installed has no shelf, and
     collapsing that into False would refuse to sell the things that never
     run out. It is the same tracked-type rule action_checkout applies, so
     the page cannot promise what checkout would refuse -- nor refuse what
     checkout would happily take.
+
+    The answer is object_reservations.promise -- {"state", "left"} -- from
+    what is AVAILABLE: on hand less what live online orders hold. On hand
+    alone said "In stock" about a mug three unpaid orders were already
+    holding, and checkout then refused the shopper it had just invited.
     """
     if object_stock is None:
         return None
     if str(product.get("product_type") or "") not in STOCKED_TYPES:
         return None
     try:
-        return object_stock.total_quantity(product.get("id"), base_dir=base) > 0
+        on_hand = object_stock.total_quantity(product.get("id"), base_dir=base)
+        held = object_reservations.read_holds(base).get(str(product.get("id")), 0)
+        return object_reservations.promise(
+            on_hand - held, low=object_reservations.low_stock_threshold(base))
     except Exception:
+        # A shelf that cannot be counted says nothing, rather than a number
+        # it cannot stand behind; checkout still decides.
         return None
 
 
+STOCK_WORDS = {"sold_out": "Sold out", "in_stock": "In stock"}
+
+
+def _stock_words(promised):
+    if promised["state"] == "low":
+        return f"Only {promised['left']} left"
+    return STOCK_WORDS[promised["state"]]
+
+
 def _availability(base, product):
-    """One low-key line: in stock, out of stock, or nothing at all.
+    """One low-key line: in stock, only N left, sold out, or nothing at all.
 
     Silence is the right answer more often than it looks -- see
     _stock_state. Where stock IS counted, zero means zero: checkout
     refuses that sale, and a page that promised otherwise would be sending
-    shoppers into a wall.
+    shoppers into a wall. A number only when it is small: see
+    object_reservations.promise for why an exact count is not shown.
     """
-    state = _stock_state(base, product)
-    if state is None:
+    promised = _stock_state(base, product)
+    if promised is None:
         return ""
-    return f'<p class="stock">{"In stock" if state else "Out of stock"}</p>'
+    return f'<p class="stock">{_stock_words(promised)}</p>'
 
 
 def _preview(token, request=None):
@@ -531,6 +552,16 @@ def _line_extras(line):
     return blocks
 
 
+def _line_stock(line):
+    """The "Only 2 left" or "Sold out" under a basket line, from what
+    action_cart says can still be promised; nothing when there is plenty,
+    or when the thing is not counted at all."""
+    promised = line.get("stock")
+    if not isinstance(promised, dict) or promised.get("state") not in ("low", "sold_out"):
+        return ""
+    return f'<span class="line-stock">{_esc(_stock_words(promised))}</span>'
+
+
 def _cart_table(cart, token, preview=None):
     lines = cart.get("lines") or []
     if not lines:
@@ -543,7 +574,7 @@ def _cart_table(cart, token, preview=None):
         # line happened to be first.
         rows.append(f"""
 <tr>
-  <td>{_esc(line['description'])}{_line_extras(line)}</td>
+  <td>{_esc(line['description'])}{_line_extras(line)}{_line_stock(line)}</td>
   <td class="num">
     <form method="post" action="/shop" class="shop-form">
       <input type="hidden" name="do" value="set">
@@ -708,16 +739,18 @@ def _picker(base, product, children, token):
             rows.append(f'<label class="option out"><input type="radio" '
                         f'name="product_id" value="{value}" disabled> {label} '
                         f'&mdash; In store only</label>')
-        elif _stock_state(base, choice) is False:
+        elif (promised := _stock_state(base, choice)) and promised["state"] == "sold_out":
             rows.append(f'<label class="option out"><input type="radio" '
                         f'name="product_id" value="{value}" disabled> {label} '
-                        f'&mdash; Out of stock</label>')
+                        f'&mdash; Sold out</label>')
         else:
             money = (f'{_esc(choice.get("currency") or "USD")} '
                      f'{_money(choice.get("price_cents"))}')
+            few = (f' ({_stock_words(promised)})'
+                   if promised and promised["state"] == "low" else "")
             rows.append(f'<label class="option"><input type="radio" '
                         f'name="product_id" value="{value}" required> {label} '
-                        f'&mdash; {money}</label>')
+                        f'&mdash; {money}{few}</label>')
     return f"""
 <form method="post" action="/shop" class="shop-form">
   <input type="hidden" name="do" value="add">

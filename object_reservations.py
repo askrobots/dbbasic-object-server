@@ -162,6 +162,46 @@ def online_refusal(product: dict | None, wanted: Any) -> str:
     return ""
 
 
+DEFAULT_LOW_STOCK = 3
+
+
+def promise(available: Any, *, low: int = DEFAULT_LOW_STOCK) -> dict:
+    """What a storefront may say about a shelf: {"state", "left"}.
+
+    `state` is "sold_out" (nothing can be promised), "low" (1..low left,
+    and `left` says how many) or "in_stock" (`left` is None). Said from
+    AVAILABLE, never on hand: a page that says "3 in stock" while three
+    unpaid orders hold them sends a shopper into a refusal at checkout.
+
+    And never more than that. The number is shown only when it is small
+    (shop.low_stock_threshold, default 3; 0 = never a number), because it
+    is the one thing other customers' orders leak into this page: an exact
+    count on every product page would let anybody watch it fall and read
+    off what the shop is selling, and to whom by timing. Nothing about
+    WHICH orders hold what is ever returned.
+    """
+    left = _qty(available)
+    if left <= 0:
+        return {"state": "sold_out", "left": 0}
+    if low > 0 and left <= low:
+        whole = int(left) if left == left.to_integral_value() else left
+        return {"state": "low", "left": whole}
+    return {"state": "in_stock", "left": None}
+
+
+def low_stock_threshold(base_dir: Path | str) -> int:
+    """shop.low_stock_threshold as a whole number; blank or unreadable is
+    the default, negative is 0."""
+    rows = _rows("app_settings", base_dir, required=False) or []
+    for row in rows:
+        if _text(row.get("key")) == "shop.low_stock_threshold" and _text(row.get("value")):
+            try:
+                return max(0, int(_text(row.get("value"))))
+            except ValueError:
+                break
+    return DEFAULT_LOW_STOCK
+
+
 def moved_by_line(moves: Iterable[dict], shipment_lines: Iterable[dict]) -> dict[str, Decimal]:
     """{order_line_id: quantity whose sale move has been written}."""
     moved_lines = set()

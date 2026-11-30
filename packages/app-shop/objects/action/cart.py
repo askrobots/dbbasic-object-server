@@ -267,6 +267,36 @@ def _items_of(base, cart_id):
     return [row for row in rows if _text(row.get("cart_id")) == cart_id]
 
 
+def _promised(base, product_ids):
+    """{product_id: object_reservations.promise(...)} for the tracked
+    products among these -- AVAILABLE (on hand less what live online orders
+    hold), never on hand, and never anything about whose orders those are.
+    A product or a shelf that cannot be read is simply left out: the basket
+    is a view, and checkout is where the answer is enforced."""
+    import object_stock
+    out = {}
+    if not product_ids:
+        return out
+    try:
+        held = object_reservations.read_holds(base)
+        low = object_reservations.low_stock_threshold(base)
+    except Exception:
+        return out
+    for product_id in product_ids:
+        try:
+            # access: storefront catalog: the shop page shows live products to anyone, by design
+            product = object_records.get_collection_record("products", product_id,
+                                                           base_dir=base)
+            if not object_reservations.tracked(product):
+                continue
+            on_hand = object_stock.total_quantity(product_id, base_dir=base)
+        except Exception:
+            continue
+        out[product_id] = object_reservations.promise(
+            on_hand - held.get(product_id, 0), low=low)
+    return out
+
+
 def _state(base, cart, items):
     summary = object_cart.totals(items)
     # The extras each line carries, by name, beside the money they cost --
@@ -277,6 +307,12 @@ def _state(base, cart, items):
     for line in summary["lines"]:
         if extras.get(line["cart_item_id"]):
             line["modifiers"] = extras[line["cart_item_id"]]
+    # What the shelf can still promise for each line's product, so a basket
+    # says "only 2 left" or "sold out" before checkout has to refuse it.
+    promised = _promised(base, {_text(item.get("product_id")) for item in items})
+    for line in summary["lines"]:
+        if line.get("product_id") in promised:
+            line["stock"] = promised[line["product_id"]]
     return {"ok": True, "cart_id": cart["id"],
             "session_token": _text(cart.get("session_token")),
             "status": _text(cart.get("status")), **summary}
