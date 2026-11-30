@@ -71,6 +71,7 @@ def record_baseline(
     schemas: Mapping[str, str],
     schema_bodies: Mapping[str, Any] | None = None,
     permissions: Iterable[Mapping[str, Any]] | None = None,
+    seed_rows: Mapping[str, Any] | None = None,
     installed_at: str | None = None,
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> dict[str, Any]:
@@ -91,6 +92,15 @@ def record_baseline(
     baseline stamped before permissions were recorded says nothing about
     what was shipped, which is not the same as "shipped no rules" (see
     object_packages._permission_retractions).
+
+    `seed_rows` is `{collection: {record_id: {"shipped": {column: sha},
+    "live": {column: sha}}}}`: per seeded row and column, the hash of what
+    the package shipped and of what the row held right after the install
+    wrote it. It is what lets a LATER install tell a column nobody has
+    touched (replace it with the new version's) from one an operator edited
+    (keep it), without ever storing the values themselves. Absent for a
+    baseline stamped before rows were tracked; such a row can only be
+    adopted, never replaced (object_packages._reconcile_seed_rows).
     """
     baseline = {
         "package": package_id,
@@ -102,6 +112,11 @@ def record_baseline(
     }
     if permissions is not None:
         baseline["permissions"] = [dict(rule) for rule in permissions]
+    if seed_rows is not None:
+        baseline["seed_rows"] = {
+            collection: {rid: dict(entry) for rid, entry in rows.items()}
+            for collection, rows in seed_rows.items()
+        }
     _write_baseline(baseline, baseline_path(package_id, base_dir=base_dir))
     return baseline
 

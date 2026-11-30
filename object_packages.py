@@ -606,6 +606,19 @@ def install_package(
 
     installed_seed = []
     seed_warnings: list[str] = []
+    # Which seed ids each collection already held BEFORE this install wrote
+    # anything: the rows an upgrade may refresh, as against the rows this
+    # install just created (see _reconcile_seed_rows).
+    seed_preexisting: dict[str, set[str]] = {}
+    for entry, planned, _destination, _content in seed_writes:
+        if planned.get("installed"):
+            try:
+                seed_preexisting.setdefault(entry["collection"], set()).update(
+                    str(row.get("id") or "")
+                    for row in object_records.read_collection_records(
+                        entry["collection"], base_dir=base))
+            except Exception:  # noqa: BLE001 -- unreadable: nothing is refreshed
+                seed_preexisting.setdefault(entry["collection"], set())
     for entry, planned, destination, content in seed_writes:
         # Seed into a collection that already holds records: MERGE by id rather
         # than skip. Add only the seed rows whose id isn't already present;
@@ -698,6 +711,35 @@ def install_package(
             )
         installed_seed.append(written)
 
+    # Seeded rows: refresh the ones an operator never touched, remember what
+    # every row looked like, and say what was left alone and why.
+    new_seed_baseline: dict[str, dict[str, Any]] = {}
+    previous_seed_rows = existing_baseline.get("seed_rows") or {}
+    for (entry, _planned, _destination, content), item in zip(seed_writes, installed_seed):
+        collection = entry["collection"]
+        replaced, kept, rows_baseline = _reconcile_seed_rows(
+            collection, content, base_dir=base, package_id=package_id,
+            previous=previous_seed_rows.get(collection) or {},
+            preexisting=seed_preexisting.get(collection, set()),
+        )
+        new_seed_baseline.setdefault(collection, {}).update(rows_baseline)
+        if replaced:
+            item["replaced"] = replaced
+            if item.get("status") == "skipped":
+                item["status"] = "merged"
+            item["reason"] = (
+                f"{item.get('reason') or 'seed merged'}; refreshed {len(replaced)} "
+                f"row(s) an operator had not edited"
+            )
+        if kept:
+            item["kept"] = kept
+            seed_warnings.append(
+                f"Seed {collection}: {len(kept)} row(s) differ from this version but were "
+                f"left as they are: " + ", ".join(
+                    f"{row['id']} ({row['reason']}: {', '.join(row['columns'])})"
+                    for row in kept[:10]) + (" ..." if len(kept) > 10 else "")
+            )
+
     # Retire before merging: the rules this package used to ship and no
     # longer does leave the policy first, then this version's are appended.
     # The reverse order would leave a tightened rule in force beside the
@@ -752,6 +794,7 @@ def install_package(
         # What this version shipped, so the next install can retire what it
         # no longer does (see _permission_retractions).
         permissions=[_rule_baseline_payload(rule) for rule in shipped_rules],
+        seed_rows=new_seed_baseline,
         base_dir=base,
     )
 
@@ -2695,6 +2738,110 @@ def _merge_seed_rows(
         except Exception as exc:  # noqa: BLE001 -- one bad seed row never fails the install
             rejected.append(_seed_refusal(record_id, exc))
     return added, rejected
+
+
+_SEED_ROW_UNTRACKED = ("id", "created_at", "updated_at")
+
+
+def _seed_row_columns(rows: list[dict[str, str]]) -> list[str]:
+    header = list(rows[0].keys()) if rows else []
+    return [c for c in header if c and c not in _SEED_ROW_UNTRACKED]
+
+
+def _reconcile_seed_rows(
+    collection: str,
+    content: bytes,
+    *,
+    base_dir: Path,
+    package_id: str,
+    previous: Mapping[str, Any],
+    preexisting: set[str],
+) -> tuple[list[str], list[dict[str, Any]], dict[str, Any]]:
+    """Refresh seeded rows a new package version changed, never an edited one.
+
+    Seed rows merge by id, so a row that is already there was never touched
+    -- which meant a shipped view could not be improved on a box that had it
+    (a new id on the same route collides). This is the same three-way idea
+    the schemas and permission rules use, per COLUMN of each row:
+
+    - the package's value for a column did not change since the baseline:
+      nothing to do, and an operator's edit to it is theirs;
+    - it changed, and the live value is still what the install wrote (its
+      hash is the baseline's): the row is refreshed to the new value;
+    - it changed, but the live value is not what the install wrote, or no
+      baseline exists for it (the box was installed before rows were
+      tracked) and the live value is not already the shipped one: LEFT ALONE
+      and reported under `kept` with the columns, because an edit and an
+      old default look the same without a baseline.
+
+    Rows this install created (`id` not in `preexisting`) are only recorded.
+    Returns (ids refreshed, kept rows, the new per-row baseline). Hashes,
+    not values, are stored, and `id`, `created_at` and `updated_at` are not
+    tracked. A refresh the collection refuses is reported as kept, with its
+    code, and never fails the install.
+    """
+    try:
+        rows = list(csv.DictReader(io.StringIO(content.decode("utf-8")), delimiter="\t"))
+        live_rows = {
+            str(row.get("id") or ""): row
+            for row in object_records.read_collection_records(collection, base_dir=base_dir)
+        }
+    except Exception:  # noqa: BLE001 -- the baseline is a convenience, never a gate
+        return [], [], dict(previous)
+    columns = _seed_row_columns(rows)
+    sha = object_package_baselines.sha256_text
+    replaced: list[str] = []
+    kept: list[dict[str, Any]] = []
+    baseline: dict[str, Any] = {}
+    for seed in rows:
+        record_id = (seed.get("id") or "").strip()
+        live = live_rows.get(record_id)
+        if not record_id or live is None:
+            continue
+        old = previous.get(record_id) or {}
+        old_shipped = old.get("shipped") or {}
+        old_live = old.get("live") or {}
+        shipped = dict(old_shipped)
+        seen = dict(old_live)
+        if record_id not in preexisting:
+            shipped = {c: sha(seed.get(c) or "") for c in columns}
+            seen = {c: sha(live.get(c) or "") for c in columns}
+            baseline[record_id] = {"shipped": shipped, "live": seen}
+            continue
+        changes: dict[str, str] = {}
+        held: list[str] = []
+        reason = "edited"
+        for column in columns:
+            want = seed.get(column) or ""
+            have = live.get(column) or ""
+            if column in old_shipped and sha(want) == old_shipped[column]:
+                continue                      # the package did not change it
+            if have == want:
+                shipped[column], seen[column] = sha(want), sha(have)
+            elif column in old_live and sha(have) == old_live[column]:
+                changes[column] = want        # still what the install wrote
+            else:
+                held.append(column)
+                if column not in old_live:
+                    reason = "no baseline"
+        if changes:
+            try:
+                stored = object_records.update_collection_record(
+                    collection, record_id, changes, base_dir=base_dir,
+                    actor=f"package:{package_id}", preserve_read_only=True)
+            except Exception as exc:  # noqa: BLE001 -- one row never fails the install
+                refusal = _seed_refusal(record_id, exc)
+                kept.append({"id": record_id, "reason": f"refused: {refusal['code']}",
+                             "columns": sorted(changes)})
+            else:
+                replaced.append(record_id)
+                for column, value in changes.items():
+                    shipped[column] = sha(value)
+                    seen[column] = sha(stored.get(column) or "")
+        if held:
+            kept.append({"id": record_id, "reason": reason, "columns": held})
+        baseline[record_id] = {"shipped": shipped, "live": seen}
+    return replaced, kept, baseline
 
 
 def _write_file_atomic_bytes(path: Path, content: bytes) -> None:

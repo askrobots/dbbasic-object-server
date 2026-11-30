@@ -22,8 +22,13 @@ Every installed app is three independent layers:
    the users. Lives entirely outside the package (already true today).
 
 An upgrade replaces layer 1. It must never silently destroy layers 2 or 3.
-Layer 3 is solved: seed is install-once (see [`package-authoring.md`](package-authoring.md)). This
-document is about layer 2.
+Layer 3 is solved: seed rows merge by id and never overwrite a live row an
+operator changed (see [`package-authoring.md`](package-authoring.md)). A seeded
+row's columns follow the same baseline rule as schemas: a column the package
+changed is refreshed only when it still holds what the last install wrote, and
+an edited one is kept and reported
+([Changing a seeded row in a new version](package-authoring.md#changing-a-seeded-row-in-a-new-version)).
+This document is about layer 2.
 
 ## Rule 0: Provenance Baselines
 
