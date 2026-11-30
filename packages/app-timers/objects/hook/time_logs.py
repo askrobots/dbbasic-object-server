@@ -18,21 +18,14 @@ happened is resolved and written onto the entry (docs/logic-decisions.md
 and "why am I being charged this?" stays answerable years later via
 rate_card_id.
 
-After that the entry is frozen. Correcting approved or billed time is a
-compensating entry or a credit on the invoice, never an edit to the
-record of what happened (#5, #8). Note the standing posture: hooks gate
-the PUBLIC write surface, so the invoice generator -- a trusted
-server-side writer going through object_records directly -- stamps
-invoice_id and moves approved to billed without asking permission here.
-
-The freeze is stated twice, on purpose. Here it is a sentence a person can
-act on, for an edit over HTTP. In the schema it is `locked_when` on
-approved/billed with the same three fields in `except`
-(_ALLOWED_AFTER_APPROVAL below; a test holds the two together), checked
-by object_records inside the write lock for every writer -- which is what
-covers the three things this hook cannot: a DELETE (the person who logged
-an approved, rated entry could delete it, and the manager's approval with
-it), an edit that overlaps the approval, and a storage-level writer.
+After that the entry is frozen -- but that is no longer said here. The
+schema's `locked_when` on approved/billed (only status, invoice_id and
+notes may still change; no delete), checked by object_records inside the
+write lock for every writer, is the whole rule, and `transitions` leaves
+billed terminal. The hook's copy of it ran before the lock, never saw a
+DELETE, and never saw a storage-level writer. The invoice generator, a
+trusted server-side writer, moves approved to billed and stamps invoice_id
+through the `except` fields.
 """
 
 import os
@@ -40,10 +33,6 @@ from datetime import datetime, timezone
 
 import object_rates
 import object_records
-
-# What an entry may still change once a human has approved it. Everything
-# else about it is now evidence.
-_ALLOWED_AFTER_APPROVAL = {"status", "invoice_id", "notes"}
 
 
 def _base_dir():
@@ -76,27 +65,11 @@ def BEFORE_WRITE(request):
         return None
     record = dict(request.get("record") or {})
     existing = request.get("existing") or {}
-    changes = request.get("changes") or {}
     subject = request.get("subject") or {}
     actor = str(subject.get("user_id") or "")
 
     was = str(existing.get("status") or "") if action == "update" else ""
     now = str(record.get("status") or existing.get("status") or "draft")
-
-    # --- frozen once approved -------------------------------------------
-    if action == "update" and was in ("approved", "billed"):
-        touched = [field for field in changes
-                   if field not in _ALLOWED_AFTER_APPROVAL]
-        if touched:
-            return {"error": (
-                f"This time entry is {was} and its record of what happened is "
-                f"settled. Correct it with a compensating entry or a credit on "
-                f"the invoice, not by editing "
-                f"{', '.join(sorted(touched))}."), "status": 409}
-        if was == "billed" and now != "billed":
-            return {"error": ("Billed time cannot be reopened. A disputed hour "
-                              "is a credit on the invoice, not a rewind."),
-                    "status": 409}
 
     # --- submitting ------------------------------------------------------
     if now == "submitted" and was != "submitted":

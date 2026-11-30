@@ -740,7 +740,7 @@ def test_an_approved_time_log_cannot_be_deleted_by_its_owner(tmp_path, monkeypat
     stamp are gone."""
     site = timers_site(tmp_path, monkeypatch)
     refused_by_hook(site.put("time_logs", "t1", "ann", {"duration_seconds": "72000"}),
-                    "editing approved time", status=409)
+                    "editing approved time", status=409, code="record_locked")
 
     status, _ = site.delete("time_logs", "t1", "ann")
 
@@ -759,7 +759,7 @@ def test_a_billed_time_log_cannot_be_deleted_by_its_owner(tmp_path, monkeypatch)
                                             base_dir=site.data, actor="generate_tm_invoice")
     must(site.get("time_logs", "t1")["status"] == "billed", "not billed")
     refused_by_hook(site.put("time_logs", "t1", "bob", {"status": "rejected"}),
-                    "reopening billed time", status=409)
+                    "reopening billed time", status=400, code=None)
 
     status, _ = site.delete("time_logs", "t1", "ann")
 
@@ -1178,11 +1178,15 @@ def test_the_bank_line_duplicate_gate_refuses_when_its_read_fails(tmp_path, monk
     site = banking_site(tmp_path, monkeypatch)
     ok(site.post("bank_lines", "ann", {"id": "b1", **BANK_LINE}), "first line")
     refused_by_hook(site.post("bank_lines", "ann", {"id": "b2", **BANK_LINE}),
-                    "duplicate line with a readable ledger", status=409)
+                    "duplicate line with a readable ledger", status=409,
+                    code="unique_violation")
 
-    with failing_reads("bank_lines", "object_banking.py") as fired:
+    # The hook that read the ledger first is gone: `unique` holds inside the
+    # write lock and depends on no look-before-write read, so the helper's
+    # read failing changes nothing (nothing calls it on this path).
+    with failing_reads("bank_lines", "object_banking.py"):
         status, _ = site.post("bank_lines", "ann", {"id": "b3", **BANK_LINE})
-    must(fired == ["existing_line_keys"], f"the simulated failure fired in {fired}")
+    must(status == 409, f"the duplicate was answered {status}")
 
     lines = object_records.read_collection_records("bank_lines", base_dir=site.data)
     assert len(lines) == 1, (

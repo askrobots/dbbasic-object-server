@@ -28,17 +28,18 @@ def refused(result, *, code, status=409):
 # --- time logs ---------------------------------------------------------------------
 
 
-def test_the_time_log_lock_carries_the_same_allow_list_as_the_hook():
-    """Two statements of one rule (the hook says it in a sentence a person
-    can act on; the schema makes it hold inside the lock and on delete).
-    They must not drift apart."""
+def test_the_time_log_lock_is_the_only_statement_of_the_freeze():
+    """The freeze used to be stated twice (the hook's allow-list and the
+    schema's `locked_when`) and a test held the two together. The hook's copy
+    is gone: it ran before the lock, never saw a delete or a storage-level
+    writer. The schema's rule is the whole of it."""
     schema = json.loads((PACKAGES / "app-timers" / "schemas" / "time_logs.json").read_text())
     (rule,) = schema["locked_when"]
     hook = (PACKAGES / "app-timers" / "objects" / "hook" / "time_logs.py").read_text()
 
     assert rule["when"] == {"status": ["approved", "billed"]}
     assert rule.get("allow_delete") is not True
-    assert '_ALLOWED_AFTER_APPROVAL = {"status", "invoice_id", "notes"}' in hook
+    assert "_ALLOWED_AFTER_APPROVAL" not in hook
     assert sorted(rule["except"]) == ["invoice_id", "notes", "status"]
 
 

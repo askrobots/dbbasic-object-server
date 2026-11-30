@@ -15,7 +15,12 @@ Approval stamps the markup and the billable amount (docs/logic-decisions.md
 #1), so re-running a bill can never apply this quarter's markup policy to
 last quarter's approved costs. After that the expense is frozen -- a
 mistake is corrected by a compensating entry or a credit, never by
-editing the record of what was spent (#5, #8). The journal itself is a
+editing the record of what was spent (#5, #8). The freeze is the schema's
+`locked_when` (approved and billed; status, invoice_id, notes and
+receipt_ref may still move), checked inside the write lock for every
+writer and on delete; `transitions` leaves billed terminal; `amount_cents`
+declares `validation.min` 1 and `incurred_on` is `required`, so the hook no
+longer carries a copy of those either. The journal itself is a
 REACTION and lives in system_expense_books (#6), not here: a books
 mapping that is not configured yet must never block somebody from
 recording that they bought a plane ticket.
@@ -26,8 +31,6 @@ from datetime import datetime, timezone
 
 import object_rates
 import object_records
-
-_ALLOWED_AFTER_APPROVAL = {"status", "invoice_id", "notes", "receipt_ref"}
 
 
 def _base_dir():
@@ -61,48 +64,18 @@ def BEFORE_WRITE(request):
         # Same guard, same reason, as hook_time_logs: asked about a delete,
         # the rules below mistook an approved expense for one being
         # approved and answered with the self-approval refusal or a markup
-        # stamp. This hook takes no position on a delete yet; whether an
-        # approved or billed expense may be deleted is its own gate.
+        # stamp. This hook takes no position on a delete; whether an
+        # approved or billed expense may be deleted is the schema's
+        # `locked_when` (it may not).
         return None
     record = dict(request.get("record") or {})
     existing = request.get("existing") or {}
-    changes = request.get("changes") or {}
     subject = request.get("subject") or {}
     actor = str(subject.get("user_id") or "")
 
     was = str(existing.get("status") or "") if action == "update" else ""
     now = str(record.get("status") or existing.get("status") or "draft")
     merged = {**existing, **record}
-
-    if action == "create" and _int(merged.get("amount_cents")) <= 0:
-        return {"error": ("An expense needs an amount. A refund or a credit "
-                          "note is its own positive record on the other side, "
-                          "never a negative spend."), "status": 400}
-
-    # --- frozen once approved -------------------------------------------
-    if action == "update" and was in ("approved", "billed"):
-        touched = [field for field in changes
-                   if field not in _ALLOWED_AFTER_APPROVAL]
-        if touched:
-            return {"error": (
-                f"This expense is {was}; what was spent is settled and its "
-                f"journal is already posted. Correct it with a compensating "
-                f"entry or a credit, not by editing "
-                f"{', '.join(sorted(touched))}."), "status": 409}
-        if was == "billed" and now != "billed":
-            return {"error": ("A billed expense cannot be reopened. A dispute "
-                              "is a credit on the invoice, not a rewind."),
-                    "status": 409}
-
-    # --- submitting ------------------------------------------------------
-    if now == "submitted" and was != "submitted":
-        if _int(merged.get("amount_cents")) <= 0:
-            return {"error": "An expense with no amount has nothing to approve.",
-                    "status": 400}
-        if not str(merged.get("incurred_on") or "").strip():
-            return {"error": ("An expense needs the date it was incurred: that "
-                              "is the period its journal belongs to."),
-                    "status": 400}
 
     # --- approving -------------------------------------------------------
     if now == "approved" and was != "approved":

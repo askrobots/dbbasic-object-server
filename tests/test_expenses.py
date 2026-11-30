@@ -10,6 +10,8 @@ the client will see.
 
 import pathlib
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -179,24 +181,23 @@ def test_the_default_markup_comes_from_settings(tmp_path, monkeypatch):
 
 
 def test_an_expense_needs_an_amount(tmp_path, monkeypatch):
-    setup_env(tmp_path, monkeypatch)
-    outcome = hook({"description": "Nothing", "amount_cents": "0",
-                    "owner_id": "dana"}, action="create")
-    assert outcome["status"] == 400 and "negative spend" in outcome["error"]
+    """`validation.min` 1 on amount_cents (the hook's copy of it is gone), so
+    it holds for the storage-level writers the hook never saw."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="below min"):
+        object_records.create_collection_record(
+            "expenses", {"id": "e0", "description": "Nothing", "incurred_on": "2026-06-01",
+                         "amount_cents": "0", "owner_id": "dana"}, base_dir=data_dir)
 
 
-def test_submitting_needs_the_date_the_money_was_spent(tmp_path, monkeypatch):
-    """Schema `required` already blocks this on the public write path;
-    the gate matters for rows a trusted server-side writer put there,
-    which skip validation by design."""
-    setup_env(tmp_path, monkeypatch)
-    outcome = hook({"status": "submitted"},
-                   existing={"id": "e1", "amount_cents": "25000",
-                             "incurred_on": "", "owner_id": "dana",
-                             "status": "draft"},
-                   changes={"status": "submitted"}, actor="dana")
-    assert outcome["status"] == 400
-    assert "period its journal belongs to" in outcome["error"]
+def test_an_expense_needs_the_date_the_money_was_spent(tmp_path, monkeypatch):
+    """`required` on incurred_on: that is the period its journal belongs to,
+    and the hook's own submit-time copy of the rule was dead code."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="incurred_on"):
+        object_records.create_collection_record(
+            "expenses", {"id": "e0", "description": "Nothing", "incurred_on": "",
+                         "amount_cents": "100", "owner_id": "dana"}, base_dir=data_dir)
 
 
 def test_an_explicit_zero_markup_beats_the_house_policy(tmp_path, monkeypatch):
@@ -214,10 +215,15 @@ def test_approved_spending_is_frozen(tmp_path, monkeypatch):
     spend(data_dir, "e1", status="submitted")
     approve(data_dir, "e1")
 
-    existing = expense(data_dir, "e1")
-    outcome = hook({"amount_cents": "99999"}, existing=existing,
-                   changes={"amount_cents": "99999"})
-    assert outcome["status"] == 409 and "settled" in outcome["error"]
+    # `locked_when` on approved/billed, inside the write lock, for every
+    # writer and for delete.
+    with pytest.raises(object_records.RecordLockedError, match="settled"):
+        object_records.update_collection_record(
+            "expenses", "e1", {"amount_cents": "99999"}, base_dir=data_dir)
+    with pytest.raises(object_records.RecordLockedError):
+        object_records.delete_collection_record("expenses", "e1", base_dir=data_dir)
+    object_records.update_collection_record(
+        "expenses", "e1", {"notes": "receipt found"}, base_dir=data_dir)
 
 
 # --- the books ----------------------------------------------------------------

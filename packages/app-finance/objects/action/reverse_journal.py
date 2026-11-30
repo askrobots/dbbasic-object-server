@@ -8,7 +8,7 @@ instance of a schema-derived action (the record's real verb, not an edit).
 POST payload: {"journal_id": "...", "date"?: "YYYY-MM-DD"}. Allowed for
 the journal's owner or an admin (the executing identity arrives in
 request["_identity"]). Refuses non-posted journals and journals already
-reversed (generated_from scan). The mirror swaps every line's debit/credit,
+reversed (the unique generated_from key). The mirror swaps every line's debit/credit,
 stamps kind=reversing + generated_from="reversal:{id}", and posts (a mirror
 of a balanced entry is balanced by construction; re-verified anyway).
 
@@ -68,10 +68,10 @@ def POST(request):
     if journal.get("status") != "posted":
         return {"status": 409, "error": "Only a posted journal can be reversed; edit the draft instead."}
 
+    # "Already reversed" is the books' provenance key, not a scan here:
+    # fin_journals.generated_from is unique (inside the write lock), and
+    # compose_posted_journal below answers a repeat with `skipped`.
     marker = f"reversal:{journal_id}"
-    existing = object_finance.find_journal_by_provenance(base, marker)
-    if existing is not None:
-        return {"status": 409, "error": f"Already reversed by journal {existing.get('id')}."}
 
     date = str(request.get("date") or "").strip() or str(journal.get("date") or "")
     if request.get("date") and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):

@@ -230,33 +230,37 @@ def test_same_day_twins_both_land_but_a_replay_does_not(tmp_path, monkeypatch):
     assert len(lines(data_dir)) == 3
 
 
-def test_hook_rejects_a_duplicate_line_on_the_http_path(tmp_path, monkeypatch):
+def test_hook_stamps_the_hash_and_the_unique_key_rejects_a_duplicate_line(tmp_path, monkeypatch):
+    """The hook no longer looks the duplicate up (that read ran before the
+    write lock). It stamps the content hash a line POSTed without one lacks,
+    and the schema's `unique` on line_hash, per bank account, refuses the
+    repeat inside the lock for every writer."""
     data_dir = setup_env(tmp_path, monkeypatch)
     import_statement()
     existing = lines(data_dir)[0]
-    outcome = object_execution.execute_object(
-        RUNTIME,
-        object_execution.ObjectExecutionRequest(
-            "hook_bank_lines", method="BEFORE_WRITE",
-            payload={"action": "create", "collection": "bank_lines",
-                     "record": {"bank_account_id": ACCOUNT,
-                                "posted_on": existing["posted_on"],
-                                "amount_cents": existing["amount_cents"],
-                                "description": existing["description"]}}),
-        roots=[BANKING_OBJECTS]).result
-    assert outcome["status"] == 409
-    assert "already on file" in outcome["error"]
 
-    fresh = object_execution.execute_object(
-        RUNTIME,
-        object_execution.ObjectExecutionRequest(
-            "hook_bank_lines", method="BEFORE_WRITE",
-            payload={"action": "create", "collection": "bank_lines",
-                     "record": {"bank_account_id": ACCOUNT, "posted_on": "2026-07-20",
-                                "amount_cents": "-999", "description": "SOMETHING NEW"}}),
-        roots=[BANKING_OBJECTS]).result
+    def stamp(record):
+        return object_execution.execute_object(
+            RUNTIME,
+            object_execution.ObjectExecutionRequest(
+                "hook_bank_lines", method="BEFORE_WRITE",
+                payload={"action": "create", "collection": "bank_lines", "record": record}),
+            roots=[BANKING_OBJECTS]).result
+
+    repeat = stamp({"bank_account_id": ACCOUNT, "posted_on": existing["posted_on"],
+                    "amount_cents": existing["amount_cents"],
+                    "description": existing["description"]})["record"]
+    assert repeat["line_hash"] == existing["line_hash"]
+    with pytest.raises(object_records.UniqueConstraintError, match="already on file"):
+        object_records.create_collection_record(
+            "bank_lines", {"id": "again", **repeat}, base_dir=data_dir)
+
+    fresh = stamp({"bank_account_id": ACCOUNT, "posted_on": "2026-07-20",
+                   "amount_cents": "-999", "description": "SOMETHING NEW"})
     # A new line is allowed through, with its dedup hash stamped for next time.
     assert fresh["record"]["line_hash"]
+    object_records.create_collection_record(
+        "bank_lines", {"id": "fresh", **fresh["record"]}, base_dir=data_dir)
 
 
 def test_external_ids_dedup_when_the_bank_supplies_them(tmp_path, monkeypatch):

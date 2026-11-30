@@ -9,6 +9,8 @@ every act of reconciliation must carry a name.
 import json
 import pathlib
 
+import pytest
+
 import object_execution
 import object_records
 import python_object_runtime
@@ -192,33 +194,43 @@ def test_matcher_is_a_no_op_without_banking_data(tmp_path, monkeypatch):
 # --- evidence immutability ----------------------------------------------------
 
 def test_the_bank_words_cannot_be_edited(tmp_path, monkeypatch):
+    """The schema's `locked_when` (not a hook) freezes the evidence fields,
+    inside the write lock, for every writer."""
     data_dir = setup_env(tmp_path, monkeypatch)
     make_line(data_dir, "L1", amount=150000, desc="ACME CORP PAYMENT")
-    existing = line(data_dir, "L1")
 
     for field, value in (("amount_cents", "140000"), ("posted_on", "2026-07-03"),
                          ("description", "SOMETHING ELSE"), ("raw", "tampered"),
                          ("bank_account_id", ACCOUNT_2)):
-        outcome = hook("update", existing=existing, changes={field: value})
-        assert outcome["status"] == 409, field
-        assert "cannot be edited" in outcome["error"]
+        with pytest.raises(object_records.RecordLockedError) as refused:
+            object_records.update_collection_record(
+                "bank_lines", "L1", {field: value}, base_dir=data_dir)
+        assert field in refused.value.fields
+        assert "cannot be edited" in str(refused.value)
+    assert line(data_dir, "L1")["amount_cents"] == "150000"
 
     # Reconciliation work on the same record is allowed.
-    assert hook("update", existing=existing,
-                changes={"match_status": "matched", "matched_to": "payments/p1"}) is None
-    assert hook("update", existing=existing,
-                changes={"resolved_as": "fee", "match_status": "resolved"}) is None
+    object_records.update_collection_record(
+        "bank_lines", "L1", {"match_status": "matched", "matched_to": "payments/p1"},
+        base_dir=data_dir)
+    object_records.update_collection_record(
+        "bank_lines", "L1", {"resolved_as": "fee", "match_status": "resolved"},
+        base_dir=data_dir)
 
 
 def test_matched_requires_a_well_formed_target(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     make_line(data_dir, "L1", amount=150000)
     existing = line(data_dir, "L1")
+    # Present-or-absent is the hook's (the schema has no required-when) ...
     bare = hook("update", existing=existing, changes={"match_status": "matched"})
     assert bare["status"] == 400 and "matched_to" in bare["error"]
-    malformed = hook("update", existing=existing,
-                     changes={"match_status": "matched", "matched_to": "p1"})
-    assert malformed["status"] == 400
+    # ... and the shape is the field's validation.pattern, for every writer.
+    with pytest.raises(object_records.InvalidRecordPayloadError):
+        object_records.update_collection_record(
+            "bank_lines", "L1", {"match_status": "matched", "matched_to": "p1"},
+            base_dir=data_dir)
+    assert line(data_dir, "L1")["match_status"] == "unmatched"
 
 
 def test_confirming_a_match_is_an_ordinary_attributed_update(tmp_path, monkeypatch):

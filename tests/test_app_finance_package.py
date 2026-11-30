@@ -168,7 +168,9 @@ def test_schema_json_files_are_valid_and_versioned():
             elif payload["name"] == "expenses":
                 # 1 -> 2: generated_from, unique, so one scan books one
                 # expense (confirm_scan retries and double clicks)
-                assert payload["version"] == 2
+                # 2 -> 3: locked_when on approved/billed and validation.min 1
+                # on amount_cents, which replaced the hook's copies of both
+                assert payload["version"] == 3
                 assert payload["unique"] == [
                     {"fields": ["generated_from"],
                      "message": "That scan has already been confirmed into an expense."}]

@@ -1,7 +1,7 @@
 {
   "name": "expenses",
   "title": "Expenses",
-  "version": 2,
+  "version": 3,
   "description": "Money the business spent, and sometimes money a client owes back. An expense is an accounting fact first and a billable item second, which is why it lives with the books rather than with the invoices: an unbillable expense still costs the company and still belongs in the ledger. It walks the same approval ladder as time (draft -> submitted -> approved -> billed) and for the same reason -- somebody other than the spender says yes before it becomes either a journal entry or a line on a client's bill. paid_by is the field most expense systems get wrong by omitting: a card the company holds and a card an employee holds produce DIFFERENT journals (credit the clearing account, or credit a liability owed back to the person), and guessing from the amount is not a strategy. markup_bps is in basis points to match invoice_lines' tax_rate_bps; it is stamped at approval alongside the billable amount, so re-running a bill can never apply this quarter's markup policy to last quarter's approved costs (docs/logic-decisions.md #1). Approved expenses are frozen: a mistaken one is corrected by a compensating entry or a credit, never by editing the record of what was spent (#5, #8).",
   "fields": [
     {"name": "id"},
@@ -10,6 +10,7 @@
     {"name": "incurred_on", "type": "date", "required": true, "label": "Incurred",
      "help": "The day the money was spent, which is the day the books belong to -- not the day somebody got round to entering it."},
     {"name": "amount_cents", "type": "integer", "required": true, "label": "Amount",
+     "validation": {"min": 1},
      "help": "What it cost, in integer minor units (docs/logic-decisions.md #10). The cost, not the price to the client."},
     {"name": "currency", "type": "text", "default": "USD", "label": "Currency"},
     {"name": "project_id", "label": "Project",
@@ -56,6 +57,11 @@
   "unique": [
     {"fields": ["generated_from"],
      "message": "That scan has already been confirmed into an expense."}
+  ],
+  "locked_when": [
+    {"when": {"status": ["approved", "billed"]},
+     "except": ["status", "invoice_id", "notes", "receipt_ref"],
+     "message": "This expense is approved or billed: what was spent is settled and its journal is already posted. Only status, invoice_id, notes and receipt_ref may change, and it cannot be deleted. Correct it with a compensating entry or a credit."}
   ],
   "hooks": {"before_write": "hook_expenses"},
   "search": {"fields": ["description", "notes", "receipt_ref"]},

@@ -1,7 +1,7 @@
 {
   "name": "bank_lines",
   "title": "Bank Lines",
-  "version": 2,
+  "version": 3,
   "storage": "append",
   "description": "Imported statement lines -- the independent third-party record the books are checked against, and the reason bank reconciliation is the #1 practical anti-fraud control. Append-only and never hand-edited: `raw` keeps the original row verbatim forever and the parsed fields are a VIEW of it, so nobody can quietly 'fix up' the evidence to agree with the books. amount_cents is signed (money into the account positive, out negative). Everything an operator DOES with a line -- matching it, resolving it as a fee or a transfer -- is a separate attributed update, so who reconciled what and when is structural, which matters because reconciliation performed invisibly by the same hands that move money is the classic fraud hole. hooks.before_write rejects duplicates within an account (external_id when the bank gives one, else line_hash). v2 declares both dedup keys unique per bank account -- external_id, and line_hash -- enforced inside the write lock (docs/validation-and-logic.md), which is the same rule the hook and both importers already apply by reading first. Reading first is not enough: two overlapping posts of one line each found nothing and both landed, and an importer whose read failed re-imported lines already on file. A line with no external_id (most CSV exports) is exempt from that key and held by its line_hash.",
   "unique": [
@@ -9,6 +9,12 @@
      "message": "A statement line with this bank transaction id is already on file for this bank account. Bank lines are append-only evidence: re-importing a statement never duplicates it."},
     {"fields": ["line_hash"], "scope": ["bank_account_id"],
      "message": "This statement line is already on file for this bank account (same date, amount and description). Bank lines are append-only evidence: re-importing a statement never duplicates it."}
+  ],
+  "locked_when": [
+    {"when": {"match_status": ["unmatched", "suggested", "matched", "resolved", ""]},
+     "except": ["match_status", "matched_to", "resolved_as", "suggestions", "owner_id", "entity_id"],
+     "allow_delete": true,
+     "message": "A bank line records what the bank said and cannot be edited. Import a corrected statement instead -- reconciliation means explaining the difference between the bank and the books, never editing one to match the other."}
   ],
   "hooks": {"before_write": "hook_bank_lines"},
   "fields": [
@@ -37,6 +43,7 @@
      },
      "help": "unmatched -> suggested (the matcher proposed something) -> matched (a human confirmed) or resolved (booked as a fee/interest/transfer/NSF/timing item). Every move is attributed."},
     {"name": "matched_to", "type": "text", "label": "Matched To",
+     "validation": {"pattern": "[^/\\s]+/[^/\\s]+"},
      "help": "collection/record_id of the book-side record this line is, e.g. payments/p1 or fin_journals/j9."},
     {"name": "resolved_as", "type": "enum", "label": "Resolved As",
      "enum": ["fee", "interest", "transfer", "nsf", "timing", "other"],

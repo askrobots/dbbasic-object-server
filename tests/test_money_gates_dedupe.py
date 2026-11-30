@@ -351,18 +351,22 @@ def test_usage_events_already_recorded_twice_can_still_be_rated(tmp_path, monkey
     assert [row["rated"] for row in site.rows("usage_events")] == ["true", "true"]
 
 
-def test_the_bank_line_hook_refuses_rather_than_stamps_when_it_cannot_read(tmp_path, monkeypatch):
-    """The reproduction asserts nothing lands. This pins WHO refuses: the
-    hook, saying why -- not the constraint further down catching what a
-    blind hook let through."""
+def test_an_unreadable_ledger_is_no_longer_the_bank_hooks_to_answer(tmp_path, monkeypatch):
+    """The hook used to read bank_lines and refuse (503) when it could not,
+    because the helper answered "none on file" and the duplicate passed. It
+    reads nothing now: the duplicate is `unique`'s, inside the lock, and a
+    hook that cannot look cannot fail open. What still holds is the outcome
+    the old test existed for: with the helper's read failing, the repeat of
+    a line already on file is refused and nothing lands."""
     site = banking_site(tmp_path, monkeypatch)
+    ok(site.post("bank_lines", "ann", {"id": "b0", **BANK_LINE}), "first line")
 
     with failing_reads("bank_lines", "object_banking.py") as fired:
         status, body = site.post("bank_lines", "ann", {"id": "b1", **BANK_LINE})
-    must(fired == ["existing_line_keys"], f"the simulated failure fired in {fired}")
 
-    assert body.get("code") == "hook_rejected" and "could not be read" in body["error"], (status, body)
-    assert site.rows("bank_lines") == []
+    assert fired == [], f"something still reads the ledger before the lock: {fired}"
+    assert status == 409 and body.get("code") == "unique_violation", (status, body)
+    assert [row["id"] for row in site.rows("bank_lines")] == ["b0"]
 
 
 # --- settings --------------------------------------------------------------------------

@@ -10,6 +10,8 @@ hour is never billed twice.
 
 import pathlib
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -244,10 +246,13 @@ def test_approved_time_is_frozen(tmp_path, monkeypatch):
     log_time(data_dir, "t1", status="submitted")
     approve(data_dir, "t1")
 
-    existing = entry(data_dir, "t1")
-    outcome = hook(data_dir, {"duration_seconds": "72000"}, existing=existing,
-                   changes={"duration_seconds": "72000"})
-    assert outcome["status"] == 409 and "settled" in outcome["error"]
+    # The schema's `locked_when` (approved/billed), not the hook: inside the
+    # write lock, for every writer, and for delete.
+    with pytest.raises(object_records.RecordLockedError, match="settled"):
+        object_records.update_collection_record(
+            "time_logs", "t1", {"duration_seconds": "72000"}, base_dir=data_dir)
+    with pytest.raises(object_records.RecordLockedError):
+        object_records.delete_collection_record("time_logs", "t1", base_dir=data_dir)
 
 
 def test_billed_time_cannot_be_reopened(tmp_path, monkeypatch):
@@ -257,10 +262,11 @@ def test_billed_time_cannot_be_reopened(tmp_path, monkeypatch):
     approve(data_dir, "t1")
     generate({"project_id": "proj-acme"})
 
-    existing = entry(data_dir, "t1")
-    outcome = hook(data_dir, {"status": "draft"}, existing=existing,
-                   changes={"status": "draft"})
-    assert outcome["status"] == 409 and "credit on the invoice" in outcome["error"]
+    # `transitions: billed -> []`, not the hook: terminal for every writer.
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="cannot move from 'billed'"):
+        object_records.update_collection_record(
+            "time_logs", "t1", {"status": "draft"}, base_dir=data_dir)
+    assert entry(data_dir, "t1")["status"] == "billed"
 
 
 # --- generating the invoice --------------------------------------------------
