@@ -418,3 +418,45 @@ def test_staff_record_and_bounce_a_customers_payment(paid_customer):
                             {"invoice_id": body["record"]["id"], "amount_cents": "3000",
                              "received_on": "2026-11-03", "method": "cash"})
     assert status == 201, body
+
+
+# -- survey: app-billing wallets: the holder sets their top-up, not the money --
+
+@pytest.fixture()
+def wallet_holder():
+    with Sandbox(["app-billing"]) as box:
+        box.add_user("cust")
+        status, body = box.call("admin", "POST", "/collections/wallets/records",
+                                {"kind": "balance", "owner_id": "cust",
+                                 "stripe_customer_id": "cus_CUST",
+                                 "payment_method_ref": "pm_CUST"})
+        assert status == 201, body
+        box.wallet = body["record"]["id"]
+        yield box
+
+
+def test_a_wallet_holder_cannot_repoint_its_card_denomination_or_kind(wallet_holder):
+    """The registered update grant let the holder point stripe_customer_id and
+    payment_method_ref at another customer's saved card (which the replenish
+    handler charges off-session into THIS wallet), restate the balance in
+    another denomination, or make it a bearer gift card."""
+    box = wallet_holder
+    path = f"/collections/wallets/records/{box.wallet}"
+    for change in ({"stripe_customer_id": "cus_VICTIM"}, {"payment_method_ref": "pm_VICTIM"},
+                   {"denomination_id": "anything"}, {"kind": "gift_card"},
+                   {"code": "GIFT-1234"}):
+        status, body = box.call("cust", "PUT", path, change)
+        assert status == 403, (change, body)
+    record = box.call("admin", "GET", path)[1]["record"]
+    assert (record["stripe_customer_id"], record["payment_method_ref"], record["kind"]) == (
+        "cus_CUST", "pm_CUST", "balance")
+
+
+def test_a_wallet_holder_still_sets_their_own_auto_top_up(wallet_holder):
+    box = wallet_holder
+    status, body = box.call("cust", "PUT", f"/collections/wallets/records/{box.wallet}",
+                            {"auto_replenish_enabled": "true",
+                             "auto_replenish_threshold_minor": "500",
+                             "auto_replenish_amount_minor": "2000",
+                             "auto_replenish_monthly_cap_minor": "4000"})
+    assert status == 200, body
