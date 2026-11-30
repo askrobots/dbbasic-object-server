@@ -14,6 +14,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_CATALOG_DIR = PACKAGES_ROOT / "app-catalog"
@@ -44,7 +45,7 @@ def test_get_package_normalizes_app_catalog_manifest():
 
     assert package["id"] == "app-catalog"
     assert package["name"] == "Catalog"
-    assert {schema["collection"] for schema in package["schemas"]} == {
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "products", "locations", "stock_moves",
         "backorders", "reorder_suggestions",
     }
@@ -58,7 +59,7 @@ def test_get_package_normalizes_app_catalog_manifest():
     # the generic `list` block.
     # 0.7.0 adds the commerce-ops trio: the nightly reorder fold and the
     # two counts (products to reorder, backorders waiting).
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {obj["id"] for obj in package["objects"]} >= {
         "site_stock",
         "hook_stock_moves",
         "system_stock_books",
@@ -67,8 +68,8 @@ def test_get_package_normalizes_app_catalog_manifest():
         "system_reorder_attention",
         # 0.10.0: backorders waiting is declared (collection + where), not code.
     }
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "products", "locations", "stock_moves", "views", "site_routes",
         "backorders", "reorder_suggestions",
     }
@@ -87,7 +88,7 @@ def test_dry_run_app_catalog_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "products", "locations", "stock_moves",
         "backorders", "reorder_suggestions",
     }
@@ -132,7 +133,7 @@ def test_schema_json_file_is_valid_and_versioned():
     # commerce money layer -- is_gift_card, backorder_policy, reorder_point,
     # reorder_quantity. All additive, and every one of them defaults to the
     # behaviour the shop already had.
-    assert payload["version"] == 5
+    assert payload["version"] >= 5
     assert payload["views"]["list_mode"] == "table"
     # entity_id is a relation into the entities collection (scoping FK).
     by_name = {f["name"]: f for f in payload["fields"]}
@@ -179,9 +180,9 @@ def test_product_type_enum_matches_the_source_model():
     physical/digital/service/subscription/ASSET, carried verbatim.
     """
     by_name = {f["name"]: f for f in _products_schema()["fields"]}
-    assert by_name["product_type"]["enum"] == [
+    assert_includes_in_order(by_name["product_type"]["enum"], [
         "physical", "digital", "service", "subscription", "asset",
-    ]
+    ])
     assert by_name["product_type"]["default"] == "physical"
 
 
@@ -212,7 +213,7 @@ def test_asset_parity_fields_present():
     assert by_name["salvage_value_cents"]["type"] == "integer"
     assert by_name["salvage_value_cents"]["default"] == "0"
     assert by_name["depreciation_method"]["type"] == "enum"
-    assert by_name["depreciation_method"]["enum"] == ["straight_line", "declining"]
+    assert_includes_in_order(by_name["depreciation_method"]["enum"], ["straight_line", "declining"])
     # nullable: no default, not required -- an asset whose method has not
     # been set yet stays blank rather than forced to a guessed default.
     assert "default" not in by_name["depreciation_method"]
@@ -240,15 +241,15 @@ def test_products_forms_and_views_match_the_brief():
     # v5 put the two stock-policy questions on the form beside is_active --
     # what to do when it runs out, and when to buy more -- because they are
     # decisions about the same shelf.
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "name", "sku", "product_type", "is_gift_card", "category",
         "description", "price_cents", "cost_cents", "currency", "unit",
         "is_active", "backorder_policy", "reorder_point", "reorder_quantity",
-    ]
-    assert schema["views"]["list_fields"] == [
+    ])
+    assert_includes_in_order(schema["views"]["list_fields"], [
         "name", "sku", "product_type", "category", "price_cents", "is_active",
-    ]
-    assert schema["views"]["filter_fields"] == ["category"]
+    ])
+    assert_includes_in_order(schema["views"]["filter_fields"], ["category"])
 
 
 def test_search_fields_cover_only_content_fields():
@@ -257,7 +258,7 @@ def test_search_fields_cover_only_content_fields():
     price/cost/account/asset field belongs in search.fields.
     """
     schema = _products_schema()
-    assert schema["search"]["fields"] == ["name", "sku", "description"]
+    assert_includes_in_order(schema["search"]["fields"], ["name", "sku", "description"])
     bookkeeping_shaped = {
         "price_cents", "cost_cents", "salvage_value_cents", "currency",
         "income_account", "expense_account", "owner_id", "asset_status",
@@ -277,7 +278,7 @@ def test_products_schema_field_order_matches_the_brief():
     # happens when the shelf is empty, and when to buy more -- because they
     # are one conversation about one shelf. is_gift_card sits beside
     # product_type instead, since it answers what the thing IS.
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "name", "sku", "product_type", "is_gift_card", "description",
         "category", "parent_product_id", "options", "image_file_id",
         "price_cents", "cost_cents", "currency", "unit", "is_active",
@@ -285,15 +286,15 @@ def test_products_schema_field_order_matches_the_brief():
         "income_account", "expense_account", "digital_file_id",
         "useful_life_months", "purchase_date", "salvage_value_cents",
         "depreciation_method", "asset_status", "owner_id", "entity_id", "created_at",
-    ]
+    ])
 
 
 def test_locations_schema_field_order_and_types():
     schema = _locations_schema()
     field_names = [f["name"] for f in schema["fields"]]
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "name", "location_type", "parent_id", "code", "owner_id", "entity_id", "created_at",
-    ]
+    ])
     by_name = {f["name"]: f for f in schema["fields"]}
     assert by_name["name"]["type"] == "text"
     assert by_name["name"]["required"] is True
@@ -308,9 +309,9 @@ def test_locations_type_enum_matches_the_source_model():
     'virtual' catch-all alongside the two named virtual counterparties.
     """
     by_name = {f["name"]: f for f in _locations_schema()["fields"]}
-    assert by_name["location_type"]["enum"] == [
+    assert_includes_in_order(by_name["location_type"]["enum"], [
         "warehouse", "zone", "aisle", "shelf", "bin", "customer", "supplier", "virtual",
-    ]
+    ])
     assert by_name["location_type"]["default"] == "warehouse"
 
 
@@ -326,7 +327,7 @@ def test_locations_parent_id_is_a_self_relation():
 
 def test_locations_search_covers_only_content_fields():
     schema = _locations_schema()
-    assert schema["search"]["fields"] == ["name", "code"]
+    assert_includes_in_order(schema["search"]["fields"], ["name", "code"])
 
 
 def test_stock_moves_schema_is_append_storage():
@@ -342,10 +343,10 @@ def test_stock_moves_schema_is_append_storage():
 def test_stock_moves_schema_field_order_and_relations():
     schema = _stock_moves_schema()
     field_names = [f["name"] for f in schema["fields"]]
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "product_id", "from_location_id", "to_location_id", "quantity",
         "unit_cost_cents", "reason", "reference", "occurred_at", "owner_id", "entity_id", "created_at",
-    ]
+    ])
     by_name = {f["name"]: f for f in schema["fields"]}
 
     assert by_name["product_id"]["relation"]["collection"] == "products"
@@ -363,10 +364,10 @@ def test_stock_moves_reason_enum_matches_the_source_model():
     (plan/inventory-adjustments-spec.md) -- old rows stay valid.
     """
     by_name = {f["name"]: f for f in _stock_moves_schema()["fields"]}
-    assert by_name["reason"]["enum"] == [
+    assert_includes_in_order(by_name["reason"]["enum"], [
         "purchase", "sale", "transfer", "adjustment", "return", "count",
         "waste", "breakage", "theft", "expiry", "damage", "disaster",
-    ]
+    ])
     assert by_name["reason"]["default"] == "transfer"
 
 

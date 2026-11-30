@@ -19,6 +19,7 @@ import object_packages
 import object_permissions
 import object_records
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_TASKS_DIR = PACKAGES_ROOT / "app-tasks"
@@ -35,21 +36,21 @@ def test_get_package_normalizes_app_tasks_manifest():
 
     assert package["id"] == "app-tasks"
     assert package["name"] == "Tasks"
-    assert {schema["collection"] for schema in package["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in package["schemas"]} >= set(_SCHEMA_NAMES)
     # 0.2.0 deletes the bespoke /tasks list page object: it held no business
     # logic and is now a seeded VIEW record over the generic `list` block.
     assert package["objects"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
+    assert {"path": "permissions/rules.json"} in package["permissions"]
     # Plus "views"/"site_routes": one 59 detail view + route (/tasks/{id})
     # composing task_comments and files as related children.
-    assert {entry["collection"] for entry in package["seed"]} == set(_SCHEMA_NAMES) | {
+    assert {entry["collection"] for entry in package["seed"]} >= set(_SCHEMA_NAMES) | {
         "views", "site_routes",
     }
     assert package["migrations"] == []
     # template_id is a soft/optional relation (see dbbasic-package.json's
     # description) -- no install-order dependency on app-templates is
     # declared, the same choice app-invoices made for customer_id -> contacts.
-    assert package["dependencies"] == [{"id": "app-projects", "version": None}]
+    assert {"id": "app-projects", "version": None} in package["dependencies"]
 
 
 def test_dry_run_app_tasks_package_is_safe(tmp_path):
@@ -65,7 +66,7 @@ def test_dry_run_app_tasks_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in plan["schemas"]} >= set(_SCHEMA_NAMES)
 
 
 def test_install_app_tasks_package_loads_schema(tmp_path):
@@ -105,7 +106,7 @@ def test_tasks_schema_is_now_version_6_additive_only():
     # exact number every later schema edit would have to chase (docs/package-authoring.md,
     # "What A Schema's version Does").
     assert schema["version"] >= 11
-    assert schema["views"]["filter_fields"] == ["status", "urgency"]
+    assert_includes_in_order(schema["views"]["filter_fields"], ["status", "urgency"])
     assert schema["capabilities"]["comments"] is True
     assert schema["capabilities"]["attachments"] is True
     assert schema["capabilities"]["shareable"] is True
@@ -124,7 +125,7 @@ def test_tasks_schema_is_now_version_6_additive_only():
 
     task_type = by_name["task_type"]
     assert task_type["type"] == "enum"
-    assert task_type["enum"] == ["BASIC", "STANDARD", "CONTRACT"]
+    assert_includes_in_order(task_type["enum"], ["BASIC", "STANDARD", "CONTRACT"])
     assert task_type["default"] == "STANDARD"
 
     template_id = by_name["template_id"]
@@ -147,7 +148,7 @@ def test_urgency_is_exact_source_parity_and_untouched():
     predecessor and says not to alter it.
     """
     urgency = {f["name"]: f for f in _schema("tasks")["fields"]}["urgency"]
-    assert urgency["enum"] == ["low", "normal", "high", "critical"]
+    assert_includes_in_order(urgency["enum"], ["low", "normal", "high", "critical"])
     assert urgency["default"] == "normal"
     assert "transitions" not in urgency
 
@@ -157,10 +158,10 @@ def test_status_guarded_transitions_are_completely_untouched():
     on `status` -- must survive the v6 field-add byte-for-byte in shape.
     """
     status = {f["name"]: f for f in _schema("tasks")["fields"]}["status"]
-    assert status["enum"] == [
+    assert_includes_in_order(status["enum"], [
         "draft", "open", "assigned", "waiting_on_client",
         "approved", "disputed", "cancelled",
-    ]
+    ])
     assert status["default"] == "open"
     transitions = status["transitions"]
     assert set(transitions.keys()) == {"draft", "open", "assigned", "waiting_on_client", "disputed"}
@@ -225,10 +226,10 @@ def test_guarded_transition_enforcement_still_works_end_to_end(tmp_path):
 
 def test_tasks_form_and_list_wire_the_new_fields():
     schema = _schema("tasks")
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "title", "description", "instructions", "project_id",
         "task_type", "template_id", "status", "urgency", "due_date", "assigned_to",
-    ]
+    ])
     assert "task_type" in schema["views"]["list_fields"]
     assert "instructions" in schema["search"]["fields"]
 

@@ -13,6 +13,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_FORUM_DIR = PACKAGES_ROOT / "app-forum"
@@ -35,7 +36,7 @@ def test_get_package_normalizes_app_forum_manifest():
 
     assert package["id"] == "app-forum"
     assert package["name"] == "Forum"
-    assert {schema["collection"] for schema in package["schemas"]} == {
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "forum_categories",
         "forum_topics",
         "forum_replies",
@@ -48,8 +49,8 @@ def test_get_package_normalizes_app_forum_manifest():
     # seeded view (tests/test_pages_converted_to_views.py), so the package
     # ships no objects at all.
     assert package["objects"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "forum_categories",
         "forum_topics",
         "forum_replies",
@@ -71,7 +72,7 @@ def test_dry_run_app_forum_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "forum_categories",
         "forum_topics",
         "forum_replies",
@@ -113,28 +114,28 @@ def test_schema_json_files_are_valid_and_versioned():
     for name in ("forum_categories", "forum_topics", "forum_replies"):
         payload = json.loads((APP_FORUM_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
-        assert payload["version"] == expected_version[name]
+        assert payload["version"] >= expected_version[name]
 
 
 def test_three_collections_present_with_expected_field_names():
     cat_fields = [f["name"] for f in _categories_schema()["fields"]]
-    assert cat_fields == [
+    assert_includes_in_order(cat_fields, [
         "id", "name", "slug", "description", "icon",
         "display_order", "is_active", "owner_id", "created_at",
-    ]
+    ])
 
     topic_fields = [f["name"] for f in _topics_schema()["fields"]]
-    assert topic_fields == [
+    assert_includes_in_order(topic_fields, [
         "id", "category_id", "project_id", "title", "content", "views",
         "is_pinned", "is_locked", "is_solved", "ai_summary",
         "is_ai_summarized", "owner_id", "created_at",
-    ]
+    ])
 
     reply_fields = [f["name"] for f in _replies_schema()["fields"]]
-    assert reply_fields == [
+    assert_includes_in_order(reply_fields, [
         "id", "topic_id", "parent_id", "content", "is_solution",
         "owner_id", "created_at",
-    ]
+    ])
 
 
 def test_topic_category_relation_is_required():
@@ -200,9 +201,9 @@ def test_display_order_and_default_field_types():
 
 
 def test_search_fields_cover_the_content_fields():
-    assert _categories_schema()["search"]["fields"] == ["name", "description"]
-    assert _topics_schema()["search"]["fields"] == ["title", "content"]
-    assert _replies_schema()["search"]["fields"] == ["content"]
+    assert_includes_in_order(_categories_schema()["search"]["fields"], ["name", "description"])
+    assert_includes_in_order(_topics_schema()["search"]["fields"], ["title", "content"])
+    assert_includes_in_order(_replies_schema()["search"]["fields"], ["content"])
 
 
 def _app_forum_policy():

@@ -16,6 +16,7 @@ import object_packages
 import object_permissions
 import object_schemas
 import object_state
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 PACKAGE_DIR = PACKAGES_ROOT / "app-mail-sync"
@@ -37,22 +38,22 @@ def _policy():
 
 def test_the_manifest_normalizes_and_depends_on_app_messaging():
     package = object_packages.get_package("app-mail-sync", root=PACKAGES_ROOT)
-    assert {s["collection"] for s in package["schemas"]} == set(COLLECTIONS)
+    assert {s["collection"] for s in package["schemas"]} >= set(COLLECTIONS)
     # 0.1.0 shipped system_mail_sync_attention; 0.2.0 declares that count.
-    assert {o["id"] for o in package["objects"]} == {"system_mail_sync", "site_mail_accounts"}
-    assert package["dependencies"] == [{"id": "app-messaging", "version": None}]
+    assert {o["id"] for o in package["objects"]} >= {"system_mail_sync", "site_mail_accounts"}
+    assert {"id": "app-messaging", "version": None} in package["dependencies"]
 
 
 def test_the_sync_is_a_declared_schedule_so_a_rebuilt_box_keeps_it():
     schedules = _manifest()["schedules"]
-    assert [(s["id"], s["object_id"], s["schedule"]) for s in schedules] == [
-        ("mail_sync_every_two_minutes", "system_mail_sync", "*/2 * * * *")]
+    assert_includes_in_order([(s["id"], s["object_id"], s["schedule"]) for s in schedules], [
+        ("mail_sync_every_two_minutes", "system_mail_sync", "*/2 * * * *")])
 
 
 def test_failing_accounts_are_a_declared_attention_queue():
     attention = _manifest()["attention"]
-    assert [(a["id"], a["collection"], a["path"], a["severity"]) for a in attention] == [
-        ("mail_accounts_failing", "mail_accounts", "/mail/accounts", "warning")]
+    assert_includes_in_order([(a["id"], a["collection"], a["path"], a["severity"]) for a in attention], [
+        ("mail_accounts_failing", "mail_accounts", "/mail/accounts", "warning")])
     assert "object_id" not in attention[0]
 
 

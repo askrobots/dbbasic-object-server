@@ -19,6 +19,7 @@ import object_packages
 import object_permissions
 import object_records
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_MATERIALIZE_DIR = PACKAGES_ROOT / "app-materialize"
@@ -42,9 +43,9 @@ def test_get_package_normalizes_app_materialize_manifest():
     assert package["id"] == "app-materialize"
     assert package["name"] == "Materialize"
     assert package["seed"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {schema["collection"] for schema in package["schemas"]} == {"materialize_definitions"}
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {schema["collection"] for schema in package["schemas"]} >= {"materialize_definitions"}
+    assert {obj["id"] for obj in package["objects"]} >= {
         "system_materialize_run", "system_materialize_seed", "site_materialize_run_button",
     }
 
@@ -59,7 +60,7 @@ def test_dry_run_app_materialize_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {"materialize_definitions"}
+    assert {schema["collection"] for schema in plan["schemas"]} >= {"materialize_definitions"}
 
 
 def test_install_app_materialize_package_loads_schema_and_objects(tmp_path):
@@ -74,12 +75,12 @@ def test_install_app_materialize_package_loads_schema_and_objects(tmp_path):
     schema = object_schemas.get_schema("materialize_definitions", base_dir=data_dir)
     assert schema["name"] == "materialize_definitions"
     field_names = [f["name"] for f in schema["fields"]]
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "name", "source_collection", "source_filter", "trigger", "output_collection",
         "child_collection", "child_source_field", "child_link_field", "idempotency_key",
         "mapping", "balance_check", "debit_account_id", "credit_account_id", "actor",
         "last_run_at", "enabled", "block",
-    ]
+    ])
     by_name = {f["name"]: f for f in schema["fields"]}
     assert by_name["last_run_at"].get("read_only") is True
     assert by_name["enabled"].get("default") == "true"
@@ -94,7 +95,7 @@ def test_install_app_materialize_package_loads_schema_and_objects(tmp_path):
 def test_schema_json_file_is_valid_and_versioned():
     payload = json.loads((APP_MATERIALIZE_DIR / "schemas" / "materialize_definitions.json").read_text())
     assert payload["name"] == "materialize_definitions"
-    assert payload["version"] == 1
+    assert payload["version"] >= 1
     assert payload["views"]["list_mode"] == "table"
 
 

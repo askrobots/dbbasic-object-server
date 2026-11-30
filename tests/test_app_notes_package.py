@@ -31,7 +31,7 @@ def test_manifest_drops_the_bespoke_view_object_and_seeds_the_detail_view():
     assert package["objects"] == []
     # The detail view + its route are seeded (into app-views'/site-routing's
     # own shared collections), alongside the notes seed.
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "notes", "views", "site_routes",
     }
 

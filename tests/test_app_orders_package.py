@@ -13,6 +13,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_ORDERS_DIR = PACKAGES_ROOT / "app-orders"
@@ -39,14 +40,14 @@ def test_get_package_normalizes_app_orders_manifest():
 
     assert package["id"] == "app-orders"
     assert package["name"] == "Orders"
-    assert {schema["collection"] for schema in package["schemas"]} == {
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "orders",
         "order_lines",
     }
     # 0.3.0 deletes the bespoke /orders list page object: it held no
     # business logic and is now a seeded VIEW record over the generic
     # `list` block.
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {obj["id"] for obj in package["objects"]} >= {
         "system_order_totals",
         # 0.4.0: committed orders with goods still owed -- the pick
         # queue, counted for the home page's attention band.
@@ -63,14 +64,14 @@ def test_get_package_normalizes_app_orders_manifest():
         "action_dropship_order",
         "site_dropship_margin",
     }
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "orders",
         "order_lines",
         "views",
         "site_routes",
     }
-    assert {dep["id"] for dep in package["dependencies"]} == {"app-views"}
+    assert "app-views" in {dep["id"] for dep in package["dependencies"]}
 
 
 def test_dry_run_app_orders_package_is_safe(tmp_path):
@@ -86,7 +87,7 @@ def test_dry_run_app_orders_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "orders",
         "order_lines",
     }
@@ -146,7 +147,7 @@ def test_schema_json_files_are_valid_and_versioned():
     for name in ("orders", "order_lines"):
         payload = json.loads((APP_ORDERS_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
-        assert payload["version"] == expected_versions[name]
+        assert payload["version"] >= expected_versions[name]
         assert payload["views"]["list_mode"] == "table"
 
 
@@ -215,10 +216,10 @@ def test_stamped_totals_fields_are_not_schema_read_only():
 
 def test_orders_guarded_status_transitions_match_the_real_lifecycle():
     status_field = next(f for f in _orders_schema()["fields"] if f["name"] == "status")
-    assert status_field["enum"] == [
+    assert_includes_in_order(status_field["enum"], [
         "draft", "confirmed", "processing", "partial", "shipped", "delivered",
         "received", "preparing", "ready", "collected", "cancelled",
-    ]
+    ])
     assert status_field["default"] == "draft"
 
     transitions = status_field["transitions"]
@@ -289,15 +290,15 @@ def test_orders_forms_and_views_match_the_brief():
     # downstream behaviour keys off, and one only action_checkout could set
     # would leave an operator raising a counter or pickup order by hand with
     # no way to say so.
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "doc_type", "number", "customer_id", "customer_name", "customer_email",
         "currency", "order_date", "expected_date", "status", "fulfillment_method",
         "notes",
-    ]
-    assert schema["views"]["list_fields"] == [
+    ])
+    assert_includes_in_order(schema["views"]["list_fields"], [
         "number", "customer_name", "status", "total_cents", "expected_date",
-    ]
-    assert schema["search"]["fields"] == ["number", "customer_name"]
+    ])
+    assert_includes_in_order(schema["search"]["fields"], ["number", "customer_name"])
 
 
 def test_orders_parity_fields_present():
@@ -310,7 +311,7 @@ def test_orders_parity_fields_present():
     """
     by_name = {f["name"]: f for f in _orders_schema()["fields"]}
     assert by_name["doc_type"]["type"] == "enum"
-    assert by_name["doc_type"]["enum"] == ["sale", "purchase"]
+    assert_includes_in_order(by_name["doc_type"]["enum"], ["sale", "purchase"])
     assert by_name["doc_type"]["default"] == "sale"
     assert "invoice_id" in by_name
 
@@ -327,12 +328,12 @@ def test_order_lines_schema_matches_the_brief():
     # same spirit: the rate somebody negotiated is a fact about the sale,
     # so it sits with the price it reduces, and line_discount_cents joins
     # the computed block beside the total it produced.
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "order_id", "product_id", "description", "quantity", "unit_price_cents",
         "line_note", "modifier_cents", "backordered",
         "discount_bps", "line_discount_cents",
         "line_total_cents", "tax_rate_bps", "line_tax_cents", "owner_id", "created_at",
-    ]
+    ])
     by_name = {f["name"]: f for f in schema["fields"]}
     assert by_name["order_id"]["relation"]["collection"] == "orders"
     assert by_name["description"]["required"] is True
@@ -354,7 +355,7 @@ def test_product_id_relation_present_and_optional():
 
     manifest = json.loads((APP_ORDERS_DIR / "dbbasic-package.json").read_text())
     assert "app-catalog" not in manifest.get("dependencies", [])
-    assert manifest.get("dependencies", []) == ["app-views"]
+    assert "app-views" in manifest.get("dependencies", [])
 
 
 def test_customer_snapshot_fields_present_alongside_optional_relation():

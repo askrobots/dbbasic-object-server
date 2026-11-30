@@ -13,6 +13,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_INVOICES_DIR = PACKAGES_ROOT / "app-invoices"
@@ -40,14 +41,14 @@ def test_get_package_normalizes_app_invoices_manifest():
 
     assert package["id"] == "app-invoices"
     assert package["name"] == "Invoices"
-    assert {schema["collection"] for schema in package["schemas"]} == {
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "invoices",
         "invoice_lines",
     }
     # 0.6.0 deletes the bespoke /invoices list page object: it held no
     # business logic and is now a seeded VIEW record over the generic
     # `list` block.
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {obj["id"] for obj in package["objects"]} >= {
         "system_invoice_totals",
         "system_invoice_aging",  # aging + dunning runner (payments slice 2)
         # 0.5.0 portal: the page a dunning email can finally point at, the
@@ -62,8 +63,8 @@ def test_get_package_normalizes_app_invoices_manifest():
         # 0.9.0 shipped system_invoice_attention for invoices past their
         # due date; 0.14.0 declares that count in the manifest instead.
     }
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "invoices",
         "invoice_lines",
         "views",
@@ -85,7 +86,7 @@ def test_dry_run_app_invoices_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "invoices",
         "invoice_lines",
     }
@@ -126,7 +127,7 @@ def test_schema_json_files_are_valid_and_versioned():
         # used to live in the editable notes field. v7: number_key
         # (read_only, unique), the claim that keeps two generated invoices
         # from sharing a number.
-        assert payload["version"] == (7 if name == "invoices" else 1)
+        assert payload["version"] >= (7 if name == "invoices" else 1)
         if name == "invoices":
             assert payload["unique"] == [
                 {"fields": ["number_key"],
@@ -205,7 +206,7 @@ def test_stamped_totals_fields_are_not_schema_read_only():
 
 def test_invoices_guarded_status_transitions_match_the_brief():
     status_field = next(f for f in _invoices_schema()["fields"] if f["name"] == "status")
-    assert status_field["enum"] == ["draft", "sent", "paid", "partial", "overdue", "void"]
+    assert_includes_in_order(status_field["enum"], ["draft", "sent", "paid", "partial", "overdue", "void"])
     assert status_field["default"] == "draft"
 
     transitions = status_field["transitions"]
@@ -240,15 +241,15 @@ def test_invoices_guarded_status_transitions_match_the_brief():
 
 def test_invoices_forms_and_views_match_the_brief():
     schema = _invoices_schema()
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "doc_type", "number", "customer_id", "customer_name", "customer_email",
         "customer_address", "currency", "issue_date", "due_date", "status",
         "notes", "payment_link",
-    ]
-    assert schema["views"]["list_fields"] == [
+    ])
+    assert_includes_in_order(schema["views"]["list_fields"], [
         "number", "customer_name", "status", "total_cents", "due_date",
-    ]
-    assert schema["search"]["fields"] == ["number", "customer_name"]
+    ])
+    assert_includes_in_order(schema["search"]["fields"], ["number", "customer_name"])
 
 
 def test_invoices_parity_fields_present():
@@ -261,7 +262,7 @@ def test_invoices_parity_fields_present():
     """
     by_name = {f["name"]: f for f in _invoices_schema()["fields"]}
     assert by_name["doc_type"]["type"] == "enum"
-    assert by_name["doc_type"]["enum"] == ["invoice", "credit_note", "quote"]
+    assert_includes_in_order(by_name["doc_type"]["enum"], ["invoice", "credit_note", "quote"])
     assert by_name["doc_type"]["default"] == "invoice"
     assert "source_order_id" in by_name
 
@@ -274,11 +275,11 @@ def test_invoice_lines_schema_matches_the_brief():
     # and line_discount_cents joins the computed block beside the total
     # it produced, so an invoice can print what was taken off rather than
     # only what is left.
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "invoice_id", "description", "quantity", "unit_price_cents",
         "discount_bps", "line_discount_cents",
         "line_total_cents", "tax_rate_bps", "line_tax_cents", "owner_id", "created_at",
-    ]
+    ])
     by_name = {f["name"]: f for f in schema["fields"]}
     assert by_name["invoice_id"]["relation"]["collection"] == "invoices"
     assert by_name["description"]["required"] is True

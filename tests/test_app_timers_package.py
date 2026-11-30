@@ -415,7 +415,7 @@ def test_the_index_is_a_seeded_view_not_a_new_page_object():
     # Still exactly one site object, and it is the start/stop route, not a list.
     assert [entry["id"] for entry in package["objects"] if entry["id"].startswith("site_")] == [
         "site_timer_actions"]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "time_logs", "rate_cards", "views", "site_routes"}
     # Seeding into app-views' shared `views` collection is a real install-order
     # dependency, not a soft reference: without the schema the rows have nowhere

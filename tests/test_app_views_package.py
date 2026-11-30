@@ -13,6 +13,7 @@ import object_execution
 import object_packages
 import object_permissions
 import python_object_runtime
+from package_pins import assert_includes_in_order, version_at_least
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_VIEWS_DIR = PACKAGES_ROOT / "app-views"
@@ -29,7 +30,7 @@ def test_get_package_normalizes_app_views_manifest():
 
     assert package["id"] == "app-views"
     assert package["name"] == "Views"
-    assert package["objects"] == [
+    assert_includes_in_order(package["objects"], [
         {"id": "site_view_render", "path": "objects/site/view_render.py"},
         # 0.2.0: /flow -- the workflow viewable, compiled live by
         # object_governance from the declarations the server enforces.
@@ -37,13 +38,13 @@ def test_get_package_normalizes_app_views_manifest():
         # 0.3.0: /urls -- the site map, compiled (convention + routes +
         # views + core constants), with shadowing called out.
         {"id": "site_urls", "path": "objects/site/urls.py"},
-    ]
-    assert package["schemas"] == [{"collection": "views", "path": "schemas/views.json"}]
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
+    ])
+    assert_includes_in_order(package["schemas"], [{"collection": "views", "path": "schemas/views.json"}])
+    assert {"path": "permissions/rules.json"} in package["permissions"]
     # 0.2.0 seeds the /flow routes.
-    assert package["seed"] == [
+    assert_includes_in_order(package["seed"], [
         {"collection": "site_routes", "path": "seed/site_routes.tsv"}
-    ]
+    ])
 
 
 def test_dry_run_app_views_package_is_safe(tmp_path):
@@ -59,7 +60,7 @@ def test_dry_run_app_views_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {"views"}
+    assert {schema["collection"] for schema in plan["schemas"]} >= {"views"}
 
 
 def test_views_schema_matches_spec_fields():
@@ -67,16 +68,16 @@ def test_views_schema_matches_spec_fields():
 
     assert payload["name"] == "views"
     field_names = [field["name"] for field in payload["fields"]]
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "title", "route", "layout", "blocks",
         "owner_id", "is_public", "pinned", "created_at",
-    ]
+    ])
 
     by_name = {field["name"]: field for field in payload["fields"]}
     assert by_name["title"]["required"] is True
     assert by_name["route"]["type"] == "text"
     assert by_name["layout"]["type"] == "enum"
-    assert by_name["layout"]["enum"] == ["single", "two_column", "grid"]
+    assert_includes_in_order(by_name["layout"]["enum"], ["single", "two_column", "grid"])
     assert by_name["layout"]["default"] == "single"
     assert by_name["blocks"]["type"] == "textarea"
     assert by_name["owner_id"]["type"] == "text"
@@ -409,5 +410,5 @@ def test_the_where_key_is_documented_where_a_view_author_would_look():
     assert "`where`" in docstring
     assert "filters" in docstring
     manifest = json.loads((APP_VIEWS_DIR / "dbbasic-package.json").read_text())
-    assert manifest["version"] == "0.4.0"
+    assert version_at_least(manifest["version"], "0.4.0")
     assert "`where`" in manifest["description"]

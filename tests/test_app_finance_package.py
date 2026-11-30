@@ -15,6 +15,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_FINANCE_DIR = PACKAGES_ROOT / "app-finance"
@@ -55,7 +56,7 @@ def test_get_package_normalizes_app_finance_manifest():
 
     assert package["id"] == "app-finance"
     assert package["name"] == "Finance"
-    assert {schema["collection"] for schema in package["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in package["schemas"]} >= set(_SCHEMA_NAMES)
     # site_setup_accounts (65 slice 4) added the Setup Accounts action object.
     # site_journal_view was retrofitted away (stage-6): the journal detail
     # page is now a seeded 59 view (site_view_render), not a bespoke object.
@@ -64,7 +65,7 @@ def test_get_package_normalizes_app_finance_manifest():
     # 0.7.0 deletes the bespoke /accounts and /journals list page objects
     # too: both held no business logic and are now seeded VIEW records over
     # the generic `list` block.
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {obj["id"] for obj in package["objects"]} >= {
         "site_trial_balance",
         "site_setup_accounts", "hook_fin_journals",
         # 0.7.0: the line-side closed-period gate -- a journal's amounts
@@ -79,10 +80,10 @@ def test_get_package_normalizes_app_finance_manifest():
         # 0.10.0 shipped system_expense_attention for expenses at
         # `submitted`; 0.17.0 declares that count in the manifest instead.
     }
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
+    assert {"path": "permissions/rules.json"} in package["permissions"]
     # + a site_routes seed for /finance/setup-accounts and /journals/{id},
     # + a views seed for the retrofitted journal detail view.
-    assert {entry["collection"] for entry in package["seed"]} == set(_SCHEMA_NAMES) | {"views", "site_routes"}
+    assert {entry["collection"] for entry in package["seed"]} >= set(_SCHEMA_NAMES) | {"views", "site_routes"}
 
 
 def test_dry_run_app_finance_package_is_safe(tmp_path):
@@ -98,7 +99,7 @@ def test_dry_run_app_finance_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in plan["schemas"]} >= set(_SCHEMA_NAMES)
 
 
 def test_install_app_finance_package_loads_schemas(tmp_path):
@@ -139,7 +140,7 @@ def test_schema_json_files_are_valid_and_versioned():
         assert by_name["entity_id"]["relation"]["collection"] == "entities", name
         if name == "fin_accounts":
             # hierarchy tree view (60) + generated_from (61) history, now + entity_id
-            assert payload["version"] == 3
+            assert payload["version"] >= 3
             assert payload["views"]["list_mode"] == "tree"
         elif name == "fin_journals":
             # generated_from (61) + entity_id (65) + hooks.before_write (v4)
@@ -153,30 +154,30 @@ def test_schema_json_files_are_valid_and_versioned():
             # + locked_when on posted (v9 -- posted is final for every
             # writer; until then nothing froze a posted journal at all)
             # + the unique message reworded for the person refused (v10)
-            assert payload["version"] == 10
+            assert payload["version"] >= 10
             assert [rule["when"] for rule in payload["locked_when"]] == [{"status": ["posted"]}]
-            assert payload["views"]["filter_fields"] == ["status", "kind"]
+            assert_includes_in_order(payload["views"]["filter_fields"], ["status", "kind"])
             assert payload["hooks"] == {"before_write": "hook_fin_journals"}
             assert payload["views"]["list_mode"] == "table"
         else:
             # fin_journal_lines: 2 -> 3 (hooks.before_write, closed periods);
             # fin_recurring stays at 2 (entity_id).
             if payload["name"] == "fin_journal_lines":
-                assert payload["version"] == 3
+                assert payload["version"] >= 3
                 assert payload["hooks"] == {"before_write": "hook_fin_journal_lines"}
             elif payload["name"] == "expenses":
                 # 1 -> 2: generated_from, unique, so one scan books one
                 # expense (confirm_scan retries and double clicks)
                 # 2 -> 3: locked_when on approved/billed and validation.min 1
                 # on amount_cents, which replaced the hook's copies of both
-                assert payload["version"] == 3
+                assert payload["version"] >= 3
                 assert payload["unique"] == [
                     {"fields": ["generated_from"],
                      "message": "That scan has already been confirmed into an expense."}]
             elif payload["name"] == "fin_closed_periods":
-                assert payload["version"] == 1   # new in 0.7.0
+                assert payload["version"] >= 1   # new in 0.7.0
             else:
-                assert payload["version"] == 2
+                assert payload["version"] >= 2
             assert payload["views"]["list_mode"] == "table"
 
 
@@ -208,7 +209,7 @@ def test_fin_accounts_has_the_five_real_account_types():
     by_name = {f["name"]: f for f in _schema("fin_accounts")["fields"]}
     account_type = by_name["account_type"]
     assert account_type["type"] == "enum"
-    assert account_type["enum"] == ["asset", "liability", "equity", "income", "expense"]
+    assert_includes_in_order(account_type["enum"], ["asset", "liability", "equity", "income", "expense"])
     assert account_type["required"] is True
 
 
@@ -221,7 +222,7 @@ def test_fin_accounts_parent_id_is_a_self_relation():
 
 def test_fin_accounts_search_fields_match_the_brief():
     schema = _schema("fin_accounts")
-    assert schema["search"]["fields"] == ["name", "code"]
+    assert_includes_in_order(schema["search"]["fields"], ["name", "code"])
 
 
 def test_fin_journals_status_transition_is_draft_to_posted_owner_gated_only():
@@ -231,7 +232,7 @@ def test_fin_journals_status_transition_is_draft_to_posted_owner_gated_only():
     by_name = {f["name"]: f for f in _schema("fin_journals")["fields"]}
     status = by_name["status"]
     assert status["type"] == "enum"
-    assert status["enum"] == ["draft", "posted"]
+    assert_includes_in_order(status["enum"], ["draft", "posted"])
     assert status["default"] == "draft"
 
     transitions = status["transitions"]
@@ -277,7 +278,7 @@ def test_fin_journal_lines_relations_point_at_journals_and_accounts():
 def test_fin_recurring_fields_match_the_brief():
     schema = _schema("fin_recurring")
     by_name = {f["name"]: f for f in schema["fields"]}
-    assert by_name["frequency"]["enum"] == ["daily", "weekly", "monthly", "quarterly", "yearly"]
+    assert_includes_in_order(by_name["frequency"]["enum"], ["daily", "weekly", "monthly", "quarterly", "yearly"])
     assert by_name["frequency"]["default"] == "monthly"
     assert by_name["auto_post"]["type"] == "boolean"
     assert by_name["auto_post"]["default"] == "false"

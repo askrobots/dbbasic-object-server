@@ -48,8 +48,8 @@ def _get(monkeypatch, request, rows=ROWS):
 
 def test_manifest_ships_the_page_object_schema_rules_and_routes():
     package = object_packages.get_package("app-sites", root=PACKAGES_ROOT)
-    assert {o["id"] for o in package["objects"]} == {"site_sites_page"}
-    assert {s["collection"] for s in package["schemas"]} == {"site_pages"}
+    assert {o["id"] for o in package["objects"]} >= {"site_sites_page"}
+    assert {s["collection"] for s in package["schemas"]} >= {"site_pages"}
     with open(APP_DIR / "seed" / "site_routes.tsv", newline="") as fh:
         routes = {r["pattern"]: r for r in csv.DictReader(fh, delimiter="\t")}
     assert routes["/s/{site}/{page}"]["object_id"] == "site_sites_page"

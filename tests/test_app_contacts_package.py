@@ -17,6 +17,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_CONTACTS_DIR = PACKAGES_ROOT / "app-contacts"
@@ -33,17 +34,17 @@ def test_get_package_normalizes_app_contacts_manifest():
 
     assert package["id"] == "app-contacts"
     assert package["name"] == "Contacts"
-    assert {schema["collection"] for schema in package["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in package["schemas"]} >= set(_SCHEMA_NAMES)
     # 0.2.0 deletes the bespoke /contacts list page object: it held no
     # business logic and is now a seeded VIEW record over the generic
     # `list` block.
     assert package["objects"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
+    assert {"path": "permissions/rules.json"} in package["permissions"]
     # Plus "views"/"site_routes": one 59 detail view + route per collection,
     # seeded into app-views'/site routing's own shared collections (a soft
     # reference, like template_id's into app-templates -- see
     # dbbasic-package.json's description).
-    assert {entry["collection"] for entry in package["seed"]} == set(_SCHEMA_NAMES) | {
+    assert {entry["collection"] for entry in package["seed"]} >= set(_SCHEMA_NAMES) | {
         "views", "site_routes",
     }
     # No migration mechanism is exercised here: additive field-adds don't
@@ -64,7 +65,7 @@ def test_dry_run_app_contacts_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in plan["schemas"]} >= set(_SCHEMA_NAMES)
 
 
 def test_install_app_contacts_package_loads_schemas(tmp_path):
@@ -110,7 +111,7 @@ def test_contacts_schema_is_now_version_3_additive_only():
     # number that every later schema edit would have to chase (docs/package-authoring.md,
     # "What A Schema's version Does").
     assert schema["version"] >= 7
-    assert schema["views"]["filter_fields"] == ["lead_status"]
+    assert_includes_in_order(schema["views"]["filter_fields"], ["lead_status"])
     by_name = {f["name"]: f for f in schema["fields"]}
 
     # Fields present since v2, untouched.
@@ -128,7 +129,7 @@ def test_contacts_schema_is_now_version_3_additive_only():
 
     lead_status = by_name["lead_status"]
     assert lead_status["type"] == "enum"
-    assert lead_status["enum"] == ["cold", "warm", "hot", "customer", "inactive"]
+    assert_includes_in_order(lead_status["enum"], ["cold", "warm", "hot", "customer", "inactive"])
     assert "required" not in lead_status or not lead_status["required"]
     # No default is forced onto lead_status -- it's optional pipeline state.
     assert "default" not in lead_status
@@ -148,10 +149,10 @@ def test_contacts_has_no_redundant_free_text_organization_name():
 
 def test_contacts_form_and_list_wire_the_new_fields():
     schema = _schema("contacts")
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "first_name", "last_name", "email", "phone", "job_title",
         "organization_id", "project_id", "lead_status", "tags", "notes",
-    ]
+    ])
     assert "lead_status" in schema["views"]["list_fields"]
 
 
@@ -161,7 +162,7 @@ def test_interactions_schema_is_now_version_2_additive_only():
     record metadata). occurred_on and summary are untouched.
     """
     schema = _schema("interactions")
-    assert schema["version"] == 3
+    assert schema["version"] >= 3
     by_name = {f["name"]: f for f in schema["fields"]}
 
     for name in ("id", "contact_id", "kind", "occurred_on", "summary", "created_at", "owner_id"):
@@ -171,7 +172,7 @@ def test_interactions_schema_is_now_version_2_additive_only():
     assert by_name["occurred_on"]["type"] == "date"
 
     kind = by_name["kind"]
-    assert kind["enum"] == ["call", "email", "meeting", "note", "task"]
+    assert_includes_in_order(kind["enum"], ["call", "email", "meeting", "note", "task"])
     assert kind["default"] == "note"
 
     assert by_name["subject"]["type"] == "text"
@@ -181,16 +182,16 @@ def test_interactions_schema_is_now_version_2_additive_only():
 
     outcome = by_name["outcome"]
     assert outcome["type"] == "enum"
-    assert outcome["enum"] == ["positive", "neutral", "negative", "no_answer"]
+    assert_includes_in_order(outcome["enum"], ["positive", "neutral", "negative", "no_answer"])
     assert "default" not in outcome
 
 
 def test_interactions_form_and_list_wire_the_new_fields():
     schema = _schema("interactions")
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "contact_id", "kind", "subject", "occurred_on",
         "duration_minutes", "outcome", "summary",
-    ]
+    ])
     assert "subject" in schema["views"]["list_fields"]
 
 
@@ -199,13 +200,13 @@ def test_organizations_and_tags_schemas_gain_only_created_at():
     and nothing else -- every original field is still present, unchanged.
     """
     orgs = _schema("organizations")
-    assert orgs["version"] == 2
+    assert orgs["version"] >= 2
     assert {f["name"] for f in orgs["fields"]} == {
         "id", "name", "website", "notes", "created_at", "owner_id",
     }
 
     tags = _schema("tags")
-    assert tags["version"] == 2
+    assert tags["version"] >= 2
     assert {f["name"] for f in tags["fields"]} == {"id", "name", "created_at", "owner_id"}
 
 

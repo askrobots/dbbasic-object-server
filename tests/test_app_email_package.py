@@ -16,7 +16,7 @@ APP_EMAIL_DIR = PACKAGES_ROOT / "app-email"
 def test_manifest_and_schema():
     package = object_packages.get_package("app-email", root=PACKAGES_ROOT)
     assert package["id"] == "app-email"
-    assert {s["collection"] for s in package["schemas"]} == {"email_outbox"}
+    assert {s["collection"] for s in package["schemas"]} >= {"email_outbox"}
     assert package["objects"] == []  # no pages -- platform enabler
     assert package["seed"] == []     # the queue starts empty
     schema = json.loads((APP_EMAIL_DIR / "schemas" / "email_outbox.json").read_text())

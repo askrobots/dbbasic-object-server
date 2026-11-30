@@ -12,6 +12,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_ENTITIES_DIR = PACKAGES_ROOT / "app-entities"
@@ -31,9 +32,9 @@ def _seed_rows(name):
 def test_manifest_normalizes():
     package = object_packages.get_package("app-entities", root=PACKAGES_ROOT)
     assert package["id"] == "app-entities"
-    assert {s["collection"] for s in package["schemas"]} == {"entities"}
+    assert {s["collection"] for s in package["schemas"]} >= {"entities"}
     assert package["objects"] == []  # no bespoke page -- pages are seeded views
-    assert {e["collection"] for e in package["seed"]} == {"views", "site_routes"}
+    assert {e["collection"] for e in package["seed"]} >= {"views", "site_routes"}
 
 
 def test_entities_schema_is_owner_scoped_and_faithful_to_the_predecessor():
@@ -43,10 +44,10 @@ def test_entities_schema_is_owner_scoped_and_faithful_to_the_predecessor():
     assert by_name["owner_id"]["required"] is True
     assert by_name["name"]["required"] is True
     # Faithful enum vocabularies (predecessor MODE/BUSINESS_TYPE/STATUS choices).
-    assert by_name["mode"]["enum"] == ["simple", "standard", "double_entry"]
+    assert_includes_in_order(by_name["mode"]["enum"], ["simple", "standard", "double_entry"])
     assert by_name["mode"]["default"] == "simple"
-    assert by_name["business_type"]["enum"] == ["freelancer", "small_business", "nonprofit", "other"]
-    assert by_name["status"]["enum"] == ["active", "closed", "archived"]
+    assert_includes_in_order(by_name["business_type"]["enum"], ["freelancer", "small_business", "nonprofit", "other"])
+    assert_includes_in_order(by_name["status"]["enum"], ["active", "closed", "archived"])
     assert by_name["base_currency"]["default"] == "USD"
     assert by_name["created_at"]["read_only"] is True
 

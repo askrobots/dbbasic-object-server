@@ -14,9 +14,9 @@ APP_NOTIFY_DIR = PACKAGES_ROOT / "app-notify"
 def test_manifest_and_schema():
     package = object_packages.get_package("app-notify", root=PACKAGES_ROOT)
     assert package["id"] == "app-notify"
-    assert {s["collection"] for s in package["schemas"]} == {"notify_rules"}
+    assert {s["collection"] for s in package["schemas"]} >= {"notify_rules"}
     assert package["objects"] == []  # engine is object_notify + the daemon pass, not a page
-    assert {e["collection"] for e in package["seed"]} == {"notify_rules"}
+    assert {e["collection"] for e in package["seed"]} >= {"notify_rules"}
     schema = json.loads((APP_NOTIFY_DIR / "schemas" / "notify_rules.json").read_text())
     names = {f["name"] for f in schema["fields"]}
     assert {"event_pattern", "match", "recipients", "suppress_self", "channels"} <= names

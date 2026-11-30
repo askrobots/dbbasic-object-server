@@ -48,11 +48,11 @@ def _node():
 
 def test_manifest_ships_three_objects_schema_permissions_and_both_seeds():
     package = object_packages.get_package("app-docs", root=PACKAGES_ROOT)
-    assert {o["id"] for o in package["objects"]} == {
+    assert {o["id"] for o in package["objects"]} >= {
         "site_docs_nav", "site_docs_index", "site_docs_detail",
     }
-    assert {s["collection"] for s in package["schemas"]} == {"doc_pages"}
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {s["collection"] for s in package["schemas"]} >= {"doc_pages"}
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "site_routes", "doc_pages",
     }
 

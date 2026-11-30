@@ -18,6 +18,7 @@ import object_packages
 import object_permissions
 import object_records
 import python_object_runtime
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_NAV_DIR = PACKAGES_ROOT / "app-nav"
@@ -80,12 +81,12 @@ def test_get_package_normalizes_the_app_nav_manifest():
     package = object_packages.get_package("app-nav", root=PACKAGES_ROOT)
 
     assert package["id"] == "app-nav"
-    assert [entry["id"] for entry in package["objects"]] == [
-        "action_nav_entries", "site_home"]
-    assert package["schemas"] == [
+    assert_includes_in_order([entry["id"] for entry in package["objects"]], [
+        "action_nav_entries", "site_home"])
+    assert_includes_in_order(package["schemas"], [
         {"collection": "nav_entries", "path": "schemas/nav_entries.json"},
         {"collection": "attention_sources", "path": "schemas/attention_sources.json"},
-        {"collection": "attention_counts", "path": "schemas/attention_counts.json"}]
+        {"collection": "attention_counts", "path": "schemas/attention_counts.json"}])
     assert package["nav"][0]["path"] == "/"
 
 
@@ -310,6 +311,26 @@ def test_a_door_with_a_queue_comes_back_carrying_its_number(installed):
     assert entries["invoices"]["detail"] == "oldest 45 days late"
     assert entries["invoices"]["severity"] == "warning"
     assert "count" not in entries["home"]      # a quiet door carries nothing
+
+
+def test_two_queues_on_one_door_are_summed_into_its_badge(installed):
+    """Found by a usability trial: a user with one owned and one assigned
+    item (two attention sources, one nav_id) saw a badge of 1, because the
+    louder queue won and the other was dropped. The door's number is the
+    total waiting behind it; the severity is the loudest; both rows stay in
+    the band."""
+    add_entry(installed, "tasks", group="Work", order="10")
+    add_count(installed, "tasks_owned", nav_id="tasks", count="1",
+              detail="1 owned", severity="normal")
+    add_count(installed, "tasks_assigned", nav_id="tasks", count="2",
+              detail="2 assigned", severity="warning")
+
+    result = run(installed, "action_nav_entries", OPERATOR).result
+    entry = {e["id"]: e for e in result["entries"]}["tasks"]
+    assert entry["count"] == 3
+    assert entry["severity"] == "warning"
+    assert entry["detail"] == "2 assigned; 1 owned"
+    assert sorted(row["count"] for row in result["attention"]) == [1, 2]
 
 
 def test_a_global_number_nobody_vouched_for_does_not_reach_a_member(installed):

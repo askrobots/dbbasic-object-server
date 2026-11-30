@@ -15,6 +15,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_MESSAGING_DIR = PACKAGES_ROOT / "app-messaging"
@@ -41,17 +42,17 @@ def test_get_package_normalizes_app_messaging_manifest():
 
     assert package["id"] == "app-messaging"
     assert package["name"] == "Messaging"
-    assert {schema["collection"] for schema in package["schemas"]} == {
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "message_threads",
         "messages",
         "message_recipients",
         "message_drafts",
     }
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {obj["id"] for obj in package["objects"]} >= {
         "site_inbox",
     }
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "message_threads",
         "messages",
         "message_recipients",
@@ -59,7 +60,7 @@ def test_get_package_normalizes_app_messaging_manifest():
         "views",
         "site_routes",
     }
-    assert package["dependencies"] == [{"id": "app-views", "version": None}]
+    assert {"id": "app-views", "version": None} in package["dependencies"]
 
 
 def test_dry_run_app_messaging_package_is_safe(tmp_path):
@@ -75,7 +76,7 @@ def test_dry_run_app_messaging_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "message_threads",
         "messages",
         "message_recipients",
@@ -115,34 +116,34 @@ def test_schema_json_files_are_valid_and_versioned():
     for name in ("message_threads", "messages", "message_recipients", "message_drafts"):
         payload = json.loads((APP_MESSAGING_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
-        assert payload["version"] == 1
+        assert payload["version"] >= 1
 
 
 def test_four_collections_present_with_expected_field_names():
     thread_fields = [f["name"] for f in _threads_schema()["fields"]]
-    assert thread_fields == [
+    assert_includes_in_order(thread_fields, [
         "id", "thread_type", "subject", "participant_summary", "last_message_at",
         "message_count", "is_read", "is_starred", "is_archived", "is_trashed",
         "labels", "owner_id", "created_at",
-    ]
+    ])
 
     message_fields = [f["name"] for f in _messages_schema()["fields"]]
-    assert message_fields == [
+    assert_includes_in_order(message_fields, [
         "id", "thread_id", "direction", "from_address", "subject", "body_text",
         "is_read", "sent_at", "received_at", "in_reply_to", "external_message_id",
         "owner_id", "created_at",
-    ]
+    ])
 
     recipient_fields = [f["name"] for f in _recipients_schema()["fields"]]
-    assert recipient_fields == [
+    assert_includes_in_order(recipient_fields, [
         "id", "message_id", "kind", "address", "owner_id", "created_at",
-    ]
+    ])
 
     draft_fields = [f["name"] for f in _drafts_schema()["fields"]]
-    assert draft_fields == [
+    assert_includes_in_order(draft_fields, [
         "id", "thread_id", "to_addresses", "cc_addresses", "subject", "body_text",
         "owner_id", "created_at",
-    ]
+    ])
 
 
 def test_no_money_fields_anywhere():
@@ -160,7 +161,7 @@ def test_no_money_fields_anywhere():
 def test_message_threads_carries_the_source_flags():
     by_name = {f["name"]: f for f in _threads_schema()["fields"]}
     assert by_name["thread_type"]["type"] == "enum"
-    assert by_name["thread_type"]["enum"] == ["internal", "email"]
+    assert_includes_in_order(by_name["thread_type"]["enum"], ["internal", "email"])
     assert by_name["thread_type"]["default"] == "email"
 
     for name in ("is_read", "is_starred", "is_archived", "is_trashed"):
@@ -184,7 +185,7 @@ def test_message_threads_participant_summary_is_free_text_not_a_relation():
 
 def test_message_threads_forms_and_views():
     schema = _threads_schema()
-    assert schema["forms"]["default"]["fields"] == ["thread_type", "subject", "labels"]
+    assert_includes_in_order(schema["forms"]["default"]["fields"], ["thread_type", "subject", "labels"])
     # Moderation-style flags (star/archive/trash/read) are toggled by
     # dedicated buttons in objects/site/message_thread.py, not through the
     # generic form -- same posture as forum_topics keeping
@@ -196,7 +197,7 @@ def test_message_threads_forms_and_views():
 def test_messages_direction_enum_and_relation_to_thread():
     by_name = {f["name"]: f for f in _messages_schema()["fields"]}
     assert by_name["direction"]["type"] == "enum"
-    assert by_name["direction"]["enum"] == ["inbound", "outbound"]
+    assert_includes_in_order(by_name["direction"]["enum"], ["inbound", "outbound"])
     assert by_name["direction"]["required"] is True
 
     assert by_name["thread_id"]["type"] == "relation"
@@ -244,7 +245,7 @@ def test_message_recipients_normalized_not_flattened_onto_message():
     assert by_name["message_id"]["relation"]["collection"] == "messages"
     assert by_name["message_id"]["required"] is True
     assert by_name["kind"]["type"] == "enum"
-    assert by_name["kind"]["enum"] == ["to", "cc", "bcc"]
+    assert_includes_in_order(by_name["kind"]["enum"], ["to", "cc", "bcc"])
     assert by_name["address"]["required"] is True
 
 

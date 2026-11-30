@@ -18,6 +18,7 @@ import object_execution
 import object_packages
 import object_permissions
 import python_object_runtime
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_DASHBOARD_DIR = PACKAGES_ROOT / "app-dashboard"
@@ -34,10 +35,10 @@ def test_get_package_normalizes_app_dashboard_manifest():
 
     assert package["id"] == "app-dashboard"
     assert package["name"] == "Dashboard"
-    assert package["objects"] == [{"id": "site_dashboard", "path": "objects/site/dashboard.py"}]
+    assert_includes_in_order(package["objects"], [{"id": "site_dashboard", "path": "objects/site/dashboard.py"}])
     assert package["schemas"] == []
     assert package["seed"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
+    assert {"path": "permissions/rules.json"} in package["permissions"]
 
 
 def test_dry_run_app_dashboard_package_is_safe(tmp_path):

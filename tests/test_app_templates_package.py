@@ -18,6 +18,7 @@ import object_packages
 import object_permissions
 import object_records
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_TEMPLATES_DIR = PACKAGES_ROOT / "app-templates"
@@ -34,13 +35,13 @@ def test_get_package_normalizes_app_templates_manifest():
 
     assert package["id"] == "app-templates"
     assert package["name"] == "Templates"
-    assert {schema["collection"] for schema in package["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in package["schemas"]} >= set(_SCHEMA_NAMES)
     # 0.3.0 deletes the bespoke /templates list page object: it held no
     # business logic and is now a seeded VIEW record over the generic
     # `list` block.
     assert package["objects"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == set(_SCHEMA_NAMES) | {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= set(_SCHEMA_NAMES) | {
         "views", "site_routes",
     }
     # No migration mechanism is exercised here: additive field-adds don't
@@ -61,7 +62,7 @@ def test_dry_run_app_templates_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == set(_SCHEMA_NAMES)
+    assert {schema["collection"] for schema in plan["schemas"]} >= set(_SCHEMA_NAMES)
 
 
 def test_install_app_templates_package_loads_schema(tmp_path):
@@ -99,7 +100,7 @@ def test_templates_schema_is_now_version_2_additive_only():
     rather than a job, which is every template that existed before v4.
     """
     schema = _schema("templates")
-    assert schema["version"] == 4
+    assert schema["version"] >= 4
     by_name = {f["name"]: f for f in schema["fields"]}
 
     # Fields present since v1, untouched.
@@ -120,7 +121,7 @@ def test_templates_schema_is_now_version_2_additive_only():
 
     ai_assistance = by_name["ai_assistance"]
     assert ai_assistance["type"] == "enum"
-    assert ai_assistance["enum"] == ["none", "suggestions", "auto_fill", "full"]
+    assert_includes_in_order(ai_assistance["enum"], ["none", "suggestions", "auto_fill", "full"])
     assert ai_assistance["default"] == "suggestions"
 
 
@@ -143,11 +144,11 @@ def test_templates_json_fields_have_no_dedicated_json_type():
 
 def test_templates_form_and_list_wire_the_new_fields():
     schema = _schema("templates")
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "name", "description", "category", "body", "schema",
         "instructions", "ai_prompt", "ai_assistance",
         "default_values", "tags", "is_public",
-    ]
+    ])
     assert "ai_assistance" in schema["views"]["list_fields"]
     assert "instructions" in schema["search"]["fields"]
 

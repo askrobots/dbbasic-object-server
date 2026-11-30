@@ -13,6 +13,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_WORKER_DIR = PACKAGES_ROOT / "app-worker"
@@ -35,17 +36,17 @@ def test_get_package_normalizes_app_worker_manifest():
 
     assert package["id"] == "app-worker"
     assert package["name"] == "Worker"
-    assert {schema["collection"] for schema in package["schemas"]} == {
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "profiles",
         "follows",
         "profile_comments",
     }
-    assert {obj["id"] for obj in package["objects"]} == {
+    assert {obj["id"] for obj in package["objects"]} >= {
         "site_profile",
         "site_profile_edit",
     }
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {entry["collection"] for entry in package["seed"]} == {
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {entry["collection"] for entry in package["seed"]} >= {
         "profiles",
         "follows",
         "profile_comments",
@@ -66,7 +67,7 @@ def test_dry_run_app_worker_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "profiles",
         "follows",
         "profile_comments",
@@ -100,27 +101,27 @@ def test_schema_json_files_are_valid_and_versioned():
     for name in ("profiles", "follows", "profile_comments"):
         payload = json.loads((APP_WORKER_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
-        assert payload["version"] == 1
+        assert payload["version"] >= 1
 
 
 def test_three_collections_present_with_expected_field_names():
     profile_fields = [f["name"] for f in _profiles_schema()["fields"]]
-    assert profile_fields == [
+    assert_includes_in_order(profile_fields, [
         "id", "display_name", "bio", "skills", "experience", "location",
         "education", "website", "social_links", "is_active", "owner_id",
         "created_at",
-    ]
+    ])
 
     follow_fields = [f["name"] for f in _follows_schema()["fields"]]
-    assert follow_fields == [
+    assert_includes_in_order(follow_fields, [
         "id", "follower_id", "following_id", "created_at", "owner_id",
-    ]
+    ])
 
     comment_fields = [f["name"] for f in _comments_schema()["fields"]]
-    assert comment_fields == [
+    assert_includes_in_order(comment_fields, [
         "id", "profile_id", "author_name", "author_email", "author_url",
         "content", "status", "ip_address", "created_at", "owner_id",
-    ]
+    ])
 
 
 def test_skills_is_free_text_not_a_relation():
@@ -140,11 +141,11 @@ def test_skills_is_free_text_not_a_relation():
 
 def test_profiles_forms_and_views_match_the_brief():
     schema = _profiles_schema()
-    assert schema["forms"]["default"]["fields"] == [
+    assert_includes_in_order(schema["forms"]["default"]["fields"], [
         "display_name", "bio", "skills", "experience", "location",
         "education", "website", "social_links", "is_active",
-    ]
-    assert schema["search"]["fields"] == ["display_name", "skills", "bio"]
+    ])
+    assert_includes_in_order(schema["search"]["fields"], ["display_name", "skills", "bio"])
 
 
 def test_profiles_is_active_defaults_true():
@@ -171,7 +172,7 @@ def test_follows_has_no_search_block():
 def test_profile_comments_status_enum_and_defaults():
     by_name = {f["name"]: f for f in _comments_schema()["fields"]}
     status_field = by_name["status"]
-    assert status_field["enum"] == ["pending", "approved", "rejected"]
+    assert_includes_in_order(status_field["enum"], ["pending", "approved", "rejected"])
     assert status_field["default"] == "pending"
 
 

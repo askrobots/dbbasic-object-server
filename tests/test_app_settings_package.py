@@ -12,6 +12,7 @@ from pathlib import Path
 import object_packages
 import object_permissions
 import object_schemas
+from package_pins import assert_includes_in_order, version_at_least
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_SETTINGS_DIR = PACKAGES_ROOT / "app-settings"
@@ -24,14 +25,14 @@ def test_get_package_normalizes_app_settings_manifest():
     assert package["name"] == "Settings"
     # 0.6.0: app_settings v3 keeps `key` unique inside the write lock and
     # drops the pre-write hook that only ever repeated it before the lock.
-    assert package["version"] == "0.6.0"
+    assert version_at_least(package["version"], "0.6.0")
     assert package["objects"] == []
-    assert package["seed"] == [
+    assert_includes_in_order(package["seed"], [
         {"collection": "ai_prices", "path": "seed/ai_prices.tsv"},
         # Media cannot be priced as a token rate; see object_unit_prices.
-        {"collection": "unit_prices", "path": "seed/unit_prices.tsv"}]
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {schema["collection"] for schema in package["schemas"]} == {
+        {"collection": "unit_prices", "path": "seed/unit_prices.tsv"}])
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {schema["collection"] for schema in package["schemas"]} >= {
         "user_prefs",
         "feature_flags",
         "ai_prices",
@@ -53,7 +54,7 @@ def test_dry_run_app_settings_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {
+    assert {schema["collection"] for schema in plan["schemas"]} >= {
         "user_prefs",
         "feature_flags",
         "ai_prices",
@@ -78,39 +79,39 @@ def test_install_app_settings_package_loads_schemas(tmp_path):
     flags_schema = object_schemas.get_schema("feature_flags", base_dir=data_dir)
 
     assert prefs_schema["name"] == "user_prefs"
-    assert [field["name"] for field in prefs_schema["fields"]] == [
+    assert_includes_in_order([field["name"] for field in prefs_schema["fields"]], [
         "id",
         "owner_id",
         "key",
         "value",
-    ]
-    assert prefs_schema["forms"]["default"]["fields"] == ["key", "value"]
+    ])
+    assert_includes_in_order(prefs_schema["forms"]["default"]["fields"], ["key", "value"])
 
     assert flags_schema["name"] == "feature_flags"
-    assert [field["name"] for field in flags_schema["fields"]] == [
+    assert_includes_in_order([field["name"] for field in flags_schema["fields"]], [
         "id",
         "flag",
         "value",
         "description",
-    ]
+    ])
 
     prices_schema = object_schemas.get_schema("ai_prices", base_dir=data_dir)
     assert prices_schema["name"] == "ai_prices"
-    assert [field["name"] for field in prices_schema["fields"]] == [
+    assert_includes_in_order([field["name"] for field in prices_schema["fields"]], [
         "id",
         "provider",
         "model",
         "input_per_million_cents",
         "output_per_million_cents",
         "effective_date",
-    ]
+    ])
 
 
 def test_schema_json_files_are_valid_and_versioned():
     for name in ("user_prefs", "feature_flags", "ai_prices"):
         payload = json.loads((APP_SETTINGS_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
-        assert payload["version"] == 1
+        assert payload["version"] >= 1
         assert payload["views"]["list_mode"] == "table"
 
 

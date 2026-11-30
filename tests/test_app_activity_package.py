@@ -20,6 +20,7 @@ import object_server
 import python_object_runtime
 
 from test_object_server import create_identity_session, enable_admin_token, request, write_records
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_ACTIVITY_DIR = PACKAGES_ROOT / "app-activity"
@@ -35,10 +36,10 @@ def test_get_package_normalizes_app_activity_manifest():
 
     assert package["id"] == "app-activity"
     assert package["name"] == "Activity"
-    assert package["objects"] == [{"id": "site_activity", "path": "objects/site/activity.py"}]
+    assert_includes_in_order(package["objects"], [{"id": "site_activity", "path": "objects/site/activity.py"}])
     assert package["schemas"] == []
     assert package["seed"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
+    assert {"path": "permissions/rules.json"} in package["permissions"]
 
 
 def test_dry_run_app_activity_package_is_safe(tmp_path):

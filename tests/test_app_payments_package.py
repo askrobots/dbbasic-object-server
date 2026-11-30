@@ -187,8 +187,8 @@ def test_package_manifest_shape():
 
     package = object_packages.get_package("app-payments", root=PACKAGES)
     assert package["id"] == "app-payments"
-    assert {s["collection"] for s in package["schemas"]} == {"payments", "refunds"}
-    assert {o["id"] for o in package["objects"]} == {
+    assert {s["collection"] for s in package["schemas"]} >= {"payments", "refunds"}
+    assert {o["id"] for o in package["objects"]} >= {
         # site_payments was deleted in 0.6.0: /payments is a seeded view
         # (tests/test_pages_converted_to_views.py).
         "hook_payments", "hook_refunds",

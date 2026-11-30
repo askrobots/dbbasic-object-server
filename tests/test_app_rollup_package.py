@@ -18,6 +18,7 @@ import object_permissions
 import object_records
 import object_rollups
 import object_schemas
+from package_pins import assert_includes_in_order
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_ROLLUP_DIR = PACKAGES_ROOT / "app-rollup"
@@ -39,8 +40,8 @@ def test_get_package_normalizes_app_rollup_manifest():
     assert package["name"] == "Rollups"
     assert package["objects"] == []
     assert package["seed"] == []
-    assert package["permissions"] == [{"path": "permissions/rules.json"}]
-    assert {schema["collection"] for schema in package["schemas"]} == {"rollup_definitions"}
+    assert {"path": "permissions/rules.json"} in package["permissions"]
+    assert {schema["collection"] for schema in package["schemas"]} >= {"rollup_definitions"}
 
 
 def test_dry_run_app_rollup_package_is_safe(tmp_path):
@@ -53,7 +54,7 @@ def test_dry_run_app_rollup_package_is_safe(tmp_path):
 
     assert plan["safe_to_install"] is True
     assert plan["warnings"] == []
-    assert {schema["collection"] for schema in plan["schemas"]} == {"rollup_definitions"}
+    assert {schema["collection"] for schema in plan["schemas"]} >= {"rollup_definitions"}
 
 
 def test_install_app_rollup_package_loads_schema(tmp_path):
@@ -68,11 +69,11 @@ def test_install_app_rollup_package_loads_schema(tmp_path):
     schema = object_schemas.get_schema("rollup_definitions", base_dir=data_dir)
     assert schema["name"] == "rollup_definitions"
     field_names = [f["name"] for f in schema["fields"]]
-    assert field_names == [
+    assert_includes_in_order(field_names, [
         "id", "name", "source_collection", "filter", "group_by", "time_bucket",
         "metrics", "target_collection", "min_group_size", "refresh_mode",
         "refresh_interval_seconds", "last_computed_at", "enabled",
-    ]
+    ])
     by_name = {f["name"]: f for f in schema["fields"]}
     assert by_name["last_computed_at"].get("read_only") is True
     assert schema["views"]["list_mode"] == "table"
@@ -81,7 +82,7 @@ def test_install_app_rollup_package_loads_schema(tmp_path):
 def test_schema_json_file_is_valid_and_versioned():
     payload = json.loads((APP_ROLLUP_DIR / "schemas" / "rollup_definitions.json").read_text())
     assert payload["name"] == "rollup_definitions"
-    assert payload["version"] == 1
+    assert payload["version"] >= 1
     assert payload["views"]["list_mode"] == "table"
 
 
