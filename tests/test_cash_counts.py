@@ -190,6 +190,27 @@ def test_only_counted_accounts_can_be_counted(tmp_path, monkeypatch):
     assert "Import its statement instead" in result["error"]
 
 
+def test_an_account_with_no_owner_is_counted_by_an_admin_only(tmp_path, monkeypatch):
+    """The check used to be "has an owner who is not me", so any signed-in
+    user could count against, and book a variance into, an account nobody
+    owns; the value_accounts API shows it to nobody but an admin."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    make_till(data_dir)
+    object_records.update_collection_record(
+        "value_accounts", TILL, {"owner_id": ""}, base_dir=data_dir, actor="test")
+    refused = count({"value_account_id": TILL, "counted_minor": 100}, user="mallory")
+    assert refused["status"] == 404
+    assert counts(data_dir) == []
+    admin = object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            "action_record_count", method="POST",
+            payload={"_identity": {"user_id": "ops", "roles": ["admin"]},
+                     "value_account_id": TILL, "counted_minor": 0}),
+        roots=[BANKING_OBJECTS]).result
+    assert admin.get("status") not in (403, 404), admin
+
+
 def test_refusals(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     make_till(data_dir)
@@ -197,7 +218,8 @@ def test_refusals(tmp_path, monkeypatch):
     assert count({"value_account_id": TILL, "counted_minor": -5})["status"] == 400
     assert count({"value_account_id": "nope", "counted_minor": 100})["status"] == 404
     other = count({"value_account_id": TILL, "counted_minor": 100}, user="mallory")
-    assert other["status"] == 403
+    assert other["status"] == 404          # refused reads like missing
+    assert counts(data_dir) == []
     anon = object_execution.execute_object(
         RUNTIME,
         object_execution.ObjectExecutionRequest(

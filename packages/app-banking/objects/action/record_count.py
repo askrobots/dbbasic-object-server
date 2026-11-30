@@ -59,6 +59,7 @@ import os
 from datetime import date
 
 import object_finance
+import object_access
 import object_ids
 import object_money
 import object_records
@@ -128,7 +129,6 @@ def _release_basis(base, count_id):
 def POST(request):
     identity = request.get("_identity") or {}
     user_id = identity.get("user_id") or ""
-    is_admin = "admin" in (identity.get("roles") or [])
     if not user_id:
         return {"status": 403, "error": "Sign in to record a count."}
 
@@ -145,13 +145,14 @@ def POST(request):
         return {"status": 400, "error": "A count cannot be negative."}
 
     base = _base_dir()
-    try:
-        account = object_records.get_collection_record(
-            "value_accounts", account_id, base_dir=base)
-    except Exception:
+    # The account is the unit of access: asked of the permission engine (the
+    # same answer the value_accounts API gives), not "has an owner who is not
+    # me", which let anybody act on an account that had no owner. A refused
+    # account reads exactly like a missing one.
+    account = object_access.Access(identity, base_dir=base).get(
+        "value_accounts", account_id, action=object_access.UPDATE)
+    if account is None:
         return {"status": 404, "error": f"Value account not found: {account_id}"}
-    if account.get("owner_id") and account["owner_id"] != user_id and not is_admin:
-        return {"status": 403, "error": "That account belongs to someone else."}
 
     if (account.get("verification") or "") != "physical_count":
         return {"status": 409,
