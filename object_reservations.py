@@ -7,8 +7,11 @@ sometimes you'd have a special only upon entry and they have a line inside
 the store or outside, or even had people a number ticket so they don't have
 line jumpers." So an online order RESERVES: from checkout, what it ordered
 is held against the shelf, and the next shopper is promised only what is
-left. The flag half -- goods that are never held for anybody online -- is
-a separate change.
+left. The flag half is products.in_store_only: goods that are never put in
+an online basket nor held for anybody online, because the people in the
+shop (queueing, or holding a numbered ticket) come first. `online_refusal`
+is the one sentence every door gives for it, and for the optional
+products.online_max_per_order.
 
 **What was wrong.** action_checkout's stock gate summed stock_moves and
 subtracted nothing, and stock moves only when money arrives
@@ -120,6 +123,43 @@ def reserves(order: dict) -> bool:
 def tracked(product: dict | None) -> bool:
     """Is this a thing on a shelf that can run out?"""
     return product is not None and _text(product.get("product_type")) in STOCKED_TYPES
+
+
+def in_store_only(product: dict | None) -> bool:
+    """products.in_store_only: never put in an online basket, never held
+    for an online order. The counter sells it."""
+    return bool(product) and _text(product.get("in_store_only")).lower() in _TRUE
+
+
+def shown_online(product: dict | None) -> bool:
+    """Does the online shop list this product? Always, unless it is in
+    store only AND the shop chose not to show it (products.show_online)."""
+    if not in_store_only(product):
+        return True
+    return _text(product.get("show_online") or "true").lower() in _TRUE
+
+
+def online_cap(product: dict | None) -> Decimal | None:
+    """products.online_max_per_order, or None for no limit (blank or 0)."""
+    cap = _qty((product or {}).get("online_max_per_order"))
+    return cap if cap > 0 else None
+
+
+def online_refusal(product: dict | None, wanted: Any) -> str:
+    """Why an online basket or order cannot take `wanted` of this product,
+    or "". The one sentence the basket, checkout and the locked check all
+    give, so a shopper hears the same refusal from every door."""
+    if not product:
+        return ""
+    name = _text(product.get("name")) or _text(product.get("id"))
+    if in_store_only(product):
+        return (f"{name} is sold in the shop only: it cannot be ordered or "
+                f"reserved online. Come in to buy it.")
+    cap = online_cap(product)
+    if cap is not None and _qty(wanted) > cap:
+        return (f"{name} is limited to {format(cap.normalize(), 'f')} per "
+                f"online order.")
+    return ""
 
 
 def moved_by_line(moves: Iterable[dict], shipment_lines: Iterable[dict]) -> dict[str, Decimal]:

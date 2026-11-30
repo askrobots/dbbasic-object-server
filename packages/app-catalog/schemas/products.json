@@ -1,8 +1,8 @@
 {
   "name": "products",
   "title": "Products",
-  "version": 8,
-  "description": "Sellable items: physical goods, digital downloads, services, subscriptions, and depreciable assets share this one schema via product_type. Locations and stock_moves (derived stock levels) now live alongside this schema in the same package -- see schemas/locations.json, schemas/stock_moves.json, and object_stock.py. Orders and order lines are a separate package (app-orders); this schema's product_id is what their order_lines optionally relate to. price_cents/cost_cents/salvage_value_cents are integer cents, never a float or currency type. v4 is merchandising, and its one load-bearing decision is that A VARIANT IS A PRODUCT: a size/colour configuration gets its own row here -- own SKU, own price, own stock level -- with parent_product_id naming the row it displays under and options saying what it is. Stock moves, pricing, checkout, fulfillment and the books all key on product_id TODAY, so variants-as-products means every one of those keeps working with ZERO changes, and 'how many medium navy totes are left?' is the same question as any other stock question, answered by the same fold. The alternative -- a variants table hanging under one product -- is the model that gives every integration a products-vs-variants split personality, two ids for one sellable thing, and a stock report that cannot answer the question anybody actually asks. category is one flat text field and deliberately not a taxonomy tree; image_file_id is a POINTER into the owner's files (served by the existing /api/files/{id} endpoint), never bytes in the catalogue. v5 is the commerce money layer's half of the catalogue, and it is four fields and no new machinery. is_gift_card marks a product that sells STORED VALUE rather than a thing -- an ordinary sale whose fulfilment credits a wallet (app-billing) instead of putting something in a box. backorder_policy decides what checkout does when the shelf is empty, defaulting to refuse, which is exactly today's behaviour: a catalogue that has never heard of the field behaves identically, and nothing starts selling stock it does not have because a column was missing. reorder_point and reorder_quantity feed a nightly fold that writes a SUGGESTION, never a purchase order -- a machine that raises POs on its own is how a business orders forty pallets of the wrong thing. v6: relation.requires update: a variant hangs under a product its writer may update, in an entity they may update. v7 adds modifiers: the priced extras a line of this product may carry (oat milk +60c), declared HERE by the seller so the public basket can be told which extra and never what it costs. v8: expected_loss_bps, the shortage a count normally finds, so a count variance above normal stands out (action_apply_count). Quantities of a product are decimal already -- unit names what one of it is (kg, L), and a stock move may carry 2.25 of it.",
+  "version": 9,
+  "description": "Sellable items: physical goods, digital downloads, services, subscriptions, and depreciable assets share this one schema via product_type. Locations and stock_moves (derived stock levels) now live alongside this schema in the same package -- see schemas/locations.json, schemas/stock_moves.json, and object_stock.py. Orders and order lines are a separate package (app-orders); this schema's product_id is what their order_lines optionally relate to. price_cents/cost_cents/salvage_value_cents are integer cents, never a float or currency type. v4 is merchandising, and its one load-bearing decision is that A VARIANT IS A PRODUCT: a size/colour configuration gets its own row here -- own SKU, own price, own stock level -- with parent_product_id naming the row it displays under and options saying what it is. Stock moves, pricing, checkout, fulfillment and the books all key on product_id TODAY, so variants-as-products means every one of those keeps working with ZERO changes, and 'how many medium navy totes are left?' is the same question as any other stock question, answered by the same fold. The alternative -- a variants table hanging under one product -- is the model that gives every integration a products-vs-variants split personality, two ids for one sellable thing, and a stock report that cannot answer the question anybody actually asks. category is one flat text field and deliberately not a taxonomy tree; image_file_id is a POINTER into the owner's files (served by the existing /api/files/{id} endpoint), never bytes in the catalogue. v5 is the commerce money layer's half of the catalogue, and it is four fields and no new machinery. is_gift_card marks a product that sells STORED VALUE rather than a thing -- an ordinary sale whose fulfilment credits a wallet (app-billing) instead of putting something in a box. backorder_policy decides what checkout does when the shelf is empty, defaulting to refuse, which is exactly today's behaviour: a catalogue that has never heard of the field behaves identically, and nothing starts selling stock it does not have because a column was missing. reorder_point and reorder_quantity feed a nightly fold that writes a SUGGESTION, never a purchase order -- a machine that raises POs on its own is how a business orders forty pallets of the wrong thing. v6: relation.requires update: a variant hangs under a product its writer may update, in an entity they may update. v7 adds modifiers: the priced extras a line of this product may carry (oat milk +60c), declared HERE by the seller so the public basket can be told which extra and never what it costs. v8: expected_loss_bps, the shortage a count normally finds, so a count variance above normal stands out (action_apply_count). Quantities of a product are decimal already -- unit names what one of it is (kg, L), and a stock move may carry 2.25 of it. in_store_only, show_online and online_max_per_order -- the owner's 'the inventory should have a flag to not allow pick reservations, because sometimes you'd have a special only upon entry'. An in-store-only product is never put in an online basket or held by an online order; the counter sells it as before.",
   "fields": [
     {
       "name": "id"
@@ -67,7 +67,8 @@
       "relation": {
         "collection": "products",
         "display_field": "name",
-     "requires": "update"},
+        "requires": "update"
+      },
       "help": "The product this one displays under -- DISPLAY GROUPING ONLY, and nothing else. It does not change how this row is sold, counted, picked or booked: the variant has its own SKU, its own price_cents and its own stock level, and every system in the building still keys on product_id exactly as it did. That is the whole point (see this schema's description): the shop page collapses children under the parent card and the product page offers a picker, and no other code learns a new noun. Blank for the ordinary case, which is most products."
     },
     {
@@ -138,6 +139,27 @@
         "notify"
       ],
       "help": "What checkout does when the shelf is empty. refuse is the DEFAULT and is exactly today's behaviour, which is the whole safety of this field: a catalogue written before it existed, or a value typed wrong, or a product somebody imported all behave as the shop behaved yesterday, and nothing starts selling stock it does not have because a column was missing. allow takes the order anyway and marks the line backordered -- real stores sell the incoming shipment, and a hard refusal on every empty shelf is a shop turning away money it could take -- and the goods ship when stock exists, never before. notify still refuses, but RECORDS THE INTEREST (a backorders row) so somebody can be told when it is back: refusing while remembering beats refusing and forgetting, which loses the customer twice."
+    },
+    {
+      "name": "in_store_only",
+      "type": "boolean",
+      "default": "false",
+      "label": "In Store Only",
+      "help": "Sold only to people in the shop: it cannot be added to an online basket, and no online order can reserve it (action_cart refuses it, checkout refuses it, and the locked check on order_lines refuses a reserving order's line for it). For the special that exists only upon entry, where the people queueing inside or holding a numbered ticket must not be overtaken by somebody's phone -- the owner's words: 'the inventory should have a flag to not allow pick reservations'. The counter still sells it: an order typed in the back office does not reserve and is never refused by this flag, and stock moves are untouched. Default false, so every existing product sells online as before."
+    },
+    {
+      "name": "show_online",
+      "type": "boolean",
+      "default": "true",
+      "label": "Show Online",
+      "help": "For an in-store-only product: whether the online shop still lists it (marked 'In store only', with no Add button) so people know to come in, or leaves it off the shop entirely. Ignored for a product that can be bought online, which is always listed -- hiding something a shopper could buy would be a shop refusing sales it cannot see."
+    },
+    {
+      "name": "online_max_per_order",
+      "type": "integer",
+      "default": "0",
+      "label": "Online Limit per Order",
+      "help": "The most of this product one online order may take; 0 or blank is no limit. Refused in the basket, at checkout and by the locked check, so one shopper cannot reserve the whole shelf of a special. The counter is not limited by it."
     },
     {
       "name": "reorder_point",
@@ -248,7 +270,8 @@
       "relation": {
         "collection": "entities",
         "display_field": "name",
-     "requires": "update"},
+        "requires": "update"
+      },
       "help": "The set of books this belongs to (65 multi-entity). Optional during rollout; backfilled to the owner's default entity, set by the entity switcher on new writes."
     },
     {
@@ -273,6 +296,9 @@
         "unit",
         "is_active",
         "backorder_policy",
+        "in_store_only",
+        "show_online",
+        "online_max_per_order",
         "reorder_point",
         "reorder_quantity",
         "expected_loss_bps"

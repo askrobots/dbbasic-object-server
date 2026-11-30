@@ -1271,13 +1271,14 @@ def _lost_the_race(base, items, products, exc):
                           f"Nothing was ordered; try again in a moment.")}
     try:
         levels, tracked = _on_hand(base, products)
-        unavailable = object_cart.checkout_blockers(
-            items, products, levels, tracked=tracked)["unavailable"]
+        blockers = object_cart.checkout_blockers(items, products, levels,
+                                                 tracked=tracked)
+        unavailable, inactive = blockers["unavailable"], blockers["inactive"]
     except Exception:
-        unavailable = []
+        unavailable, inactive = [], []
     return {"status": 409,
             "error": "Some items cannot be ordered right now.",
-            "unavailable": unavailable, "inactive": [],
+            "unavailable": unavailable, "inactive": inactive,
             "reserve_error": str(exc)[:300]}
 
 

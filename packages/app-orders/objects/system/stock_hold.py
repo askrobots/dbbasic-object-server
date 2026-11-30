@@ -18,7 +18,11 @@ a race"); a check the store runs under a lock can. The gate still runs
 first, so a shopper hears every problem together and before anything is
 written -- this is the part that holds when the gate was raced.
 
-What it refuses: a line of an order that RESERVES (orders.reserves_stock,
+What it refuses: a line of a reserving order for a product sold in the
+shop only (products.in_store_only) or beyond the product's online limit
+per order (products.online_max_per_order) -- the sentence action_cart and
+checkout give too, object_reservations.online_refusal; and a line of an
+order that RESERVES (orders.reserves_stock,
 stamped by checkout) for a tracked product whose seller does not take
 backorders, when on hand less what other live orders hold is less than
 this line plus the order's other lines of that product. Everything else is
@@ -120,6 +124,26 @@ def LOCKED_CHECK(request):
         return None
     name = _text(product.get("name")) or product_id
 
+    try:
+        lines = object_records.read_collection_records("order_lines", base_dir=base)
+    except Exception as exc:  # noqa: BLE001
+        return _unknown("order_lines", exc)
+    line_id = _text(record.get("id"))
+    # This order's lines of this product, this one as it is about to be
+    # stored: they all have to fit, together -- on the shelf and under the
+    # product's per-order online limit.
+    wanted = _qty(record.get("quantity")) + sum(
+        (_qty(line.get("quantity")) for line in lines
+         if _text(line.get("order_id")) == _text(order.get("id"))
+         and _text(line.get("product_id")) == product_id
+         and _text(line.get("id")) != line_id), Decimal("0"))
+
+    # Sold in the shop only, or over the online limit: no online order
+    # holds it, whatever the shelf says (products.in_store_only).
+    refusal = object_reservations.online_refusal(product, wanted)
+    if refusal:
+        return {"status": 409, "error": refusal}
+
     if not object_reservations.tracked(product):
         return None
     if _text(product.get("backorder_policy")).lower() == "allow":
@@ -129,15 +153,6 @@ def LOCKED_CHECK(request):
         on_hand = _on_hand(product_id, base)
         if on_hand is None:
             return None
-        lines = object_records.read_collection_records("order_lines", base_dir=base)
-        line_id = _text(record.get("id"))
-        # This order's lines of this product, this one as it is about to be
-        # stored: they all have to fit, together.
-        wanted = _qty(record.get("quantity")) + sum(
-            (_qty(line.get("quantity")) for line in lines
-             if _text(line.get("order_id")) == _text(order.get("id"))
-             and _text(line.get("product_id")) == product_id
-             and _text(line.get("id")) != line_id), Decimal("0"))
         mine = [_text(line.get("id")) for line in lines
                 if _text(line.get("order_id")) == _text(order.get("id"))]
         held = object_reservations.read_holds(

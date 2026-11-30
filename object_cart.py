@@ -652,6 +652,23 @@ def checkout_blockers(items: list[dict], products: dict[str, dict],
                              "description": _text(product.get("name")),
                              "reason": "no longer for sale"})
 
+    # Sold in the shop only, or past the per-order online limit
+    # (object_reservations.online_refusal): a basket can hold a line that
+    # was fine when it went in and is not any more, so checkout asks again.
+    # The limit is per PRODUCT across the basket's lines, not per line.
+    import object_reservations
+    wanted_by_product: dict[str, Decimal] = {}
+    for item in items:
+        pid = _text(item.get("product_id"))
+        wanted_by_product[pid] = wanted_by_product.get(pid, Decimal(0)) + _num(item.get("quantity"))
+    for pid, wanted in wanted_by_product.items():
+        product = products.get(pid)
+        refusal = object_reservations.online_refusal(product, wanted)
+        if product is not None and refusal and pid not in {row["product_id"] for row in inactive}:
+            inactive.append({"product_id": pid,
+                             "description": _text(product.get("name")),
+                             "reason": refusal})
+
     # Extras and quantities are money too: a changed extra is a price
     # change the shopper confirms, an unreproducible one is a line that
     # cannot be sold (line_money_problems).

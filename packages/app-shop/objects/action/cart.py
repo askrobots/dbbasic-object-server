@@ -43,6 +43,16 @@ names the options -- a "no" that does not say what to do instead is a
 lost sale. site_shop mirrors the same rule when it decides whether to
 draw an Add button, so the page never offers what this would refuse.
 
+**In store only is refused here too** (products.in_store_only): the owner
+wanted a flag "to not allow pick reservations, because sometimes you'd
+have a special only upon entry", where the people queueing in the shop --
+or holding a numbered ticket -- must not be overtaken by somebody's phone.
+Such a product never enters an online basket; the counter sells it from
+the back office, which this object never sees. So does the optional
+products.online_max_per_order, counted across the basket's lines of that
+product. The sentence is object_reservations.online_refusal, the same one
+checkout and the locked check give.
+
 **An instruction is not a product, and it makes its own line.** A large
 latte is genuinely its own product with its own SKU, price and stock, and
 variants-as-products above already handles that correctly. "No onions" is
@@ -102,6 +112,7 @@ import secrets
 import object_cart
 import object_ids
 import object_records
+import object_reservations
 
 ACTOR = "action_cart"
 
@@ -384,6 +395,14 @@ def POST(request):
     if _text(product.get("is_active")).lower() in INACTIVE:
         return {"status": 409,
                 "error": f"{_text(product.get('name')) or product_id} is not for sale."}
+    if object_reservations.in_store_only(product):
+        # Sold to the people in the shop, never put in an online basket --
+        # the special that exists only upon entry (products.in_store_only).
+        # Refused HERE, where the shopper is looking, and again at checkout
+        # and by the locked check, for a basket filled before the flag was
+        # set and for any other writer.
+        return {"status": 409, "code": "in_store_only",
+                "error": object_reservations.online_refusal(product, 1)}
 
     variants = _variants_of(base, product_id)
     if variants and _price_cents(product) <= 0:
@@ -483,6 +502,15 @@ def POST(request):
         problem = object_cart.quantity_problem(wanted, product)
         if problem:
             return {"status": 400, "error": problem}
+        # The per-order online limit counts every line of this product in
+        # the basket, not just this one (products.online_max_per_order).
+        others = sum((object_cart._num(i.get("quantity")) for i in items
+                      if _text(i.get("product_id")) == product_id
+                      and (existing is None or i.get("id") != existing.get("id"))),
+                     object_cart._num(0))
+        limit = object_reservations.online_refusal(product, wanted + others)
+        if limit:
+            return {"status": 409, "code": "online_limit", "error": limit}
     if wanted <= 0:
         if existing:
             # access: guest basket: found by its unguessable session_token; its items are the basket's own

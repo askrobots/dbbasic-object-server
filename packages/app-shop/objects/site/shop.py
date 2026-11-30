@@ -71,6 +71,7 @@ import urllib.parse
 
 import object_execution
 import object_records
+import object_reservations
 import python_object_runtime
 
 try:
@@ -96,6 +97,15 @@ FILES_PATH = "/api/files"
 # never hidden: a blank field is a filing omission, not a decision to stop
 # selling something.
 UNCATEGORISED = "Everything else"
+
+# What an in-store-only product offers instead of an Add button
+# (products.in_store_only): the owner's special "only upon entry", where the
+# people in the shop -- queueing, or holding a numbered ticket -- come first.
+# action_cart refuses it whatever a page offers; this only makes the page
+# say so before anybody tries.
+IN_STORE_ONLY = ('<p class="stock in-store-only"><strong>In store only</strong>'
+                 ' &mdash; come in to buy it; it cannot be ordered or reserved '
+                 'online.</p>')
 
 _STYLE = """
 .shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 1rem; margin: 1rem 0 2rem; }
@@ -179,8 +189,13 @@ def _products(base):
         rows = object_records.read_collection_records("products", base_dir=base)
     except Exception:
         return []
+    # An in-store-only product the shop chose not to show online
+    # (products.show_online) is not on this page at all, and its own page
+    # answers like a missing one; one it does show is marked and offers no
+    # Add button (_card).
     live = [row for row in rows
-            if str(row.get("is_active") or "").lower() not in ("false", "0", "no", "off")]
+            if str(row.get("is_active") or "").lower() not in ("false", "0", "no", "off")
+            and object_reservations.shown_online(row)]
     return sorted(live, key=lambda row: str(row.get("name") or ""))
 
 
@@ -339,7 +354,10 @@ def _card(product, children, token):
     is broken.
     """
     currency = _esc(product.get("currency") or "USD")
-    if _sellable(product, children):
+    if object_reservations.in_store_only(product):
+        price = f"{currency} {_money(product.get('price_cents'))}"
+        action = IN_STORE_ONLY
+    elif _sellable(product, children):
         price = f"{currency} {_money(product.get('price_cents'))}"
         action = _add_form(product, token)
     else:
@@ -686,7 +704,11 @@ def _picker(base, product, children, token):
     for choice in choices:
         label = _esc(_option_label(choice))
         value = _esc(choice.get("id"))
-        if _stock_state(base, choice) is False:
+        if object_reservations.in_store_only(choice):
+            rows.append(f'<label class="option out"><input type="radio" '
+                        f'name="product_id" value="{value}" disabled> {label} '
+                        f'&mdash; In store only</label>')
+        elif _stock_state(base, choice) is False:
             rows.append(f'<label class="option out"><input type="radio" '
                         f'name="product_id" value="{value}" disabled> {label} '
                         f'&mdash; Out of stock</label>')
@@ -738,8 +760,11 @@ def _render_detail(base, product, children, parent, token, fresh):
     # Availability belongs to a thing that can be added; for a parent the
     # answer is per-variant and lives on each radio, where the choice is.
     stock = "" if children else _availability(base, product)
-    buy = (_picker(base, product, children, token) if children
-           else _add_form(product, token))
+    if object_reservations.in_store_only(product) and not children:
+        stock, buy = "", IN_STORE_ONLY
+    else:
+        buy = (_picker(base, product, children, token) if children
+               else _add_form(product, token))
     body = f"""
 <div class="breadcrumb"><a href="/">Home</a> / <a href="/shop">Shop</a> /
 {_esc(product.get('name'))}</div>
