@@ -47,10 +47,13 @@ _DOUBLE_ENTRY = [
     ("asset", "Prepaid Expenses", "1510"), ("asset", "Barter Clearing", "1290"),
     ("liability", "Accounts Payable", "2100"),
     ("liability", "Credit Card", "2200"), ("liability", "Sales Tax Payable", "2300"),
+    # Billed in advance, not yet earned (decision 4, 2026-11-30).
+    ("liability", "Deferred Revenue", "2350"),
     ("liability", "Loans Payable", "2400"), ("equity", "Owner's Equity", "3100"),
     ("equity", "Retained Earnings", "3200"), ("equity", "Owner's Draw", "3300"),
     ("income", "Sales Revenue", "4100"), ("income", "Service Revenue", "4200"),
-    ("income", "Other Income", "4900"), ("expense", "Cost of Goods Sold", "5000"),
+    ("income", "Other Income", "4900"), ("income", "Interest Income", "4910"),
+    ("expense", "Cost of Goods Sold", "5000"),
     # Contra-COGS (decision 6, 2026-11-30): scrap proceeds and supplier
     # rebates bring the cost of what was sold down; expense-type accounts
     # that carry a credit balance, so the income statement nets them against
@@ -62,8 +65,24 @@ _DOUBLE_ENTRY = [
     ("expense", "Travel", "5500"), ("expense", "Meals & Entertainment", "5600"),
     ("expense", "Payroll", "5700"), ("expense", "Insurance", "5800"),
     ("expense", "Depreciation", "5810"), ("expense", "Interest Expense", "5820"),
-    ("expense", "Taxes", "5830"),
+    ("expense", "Taxes", "5830"), ("expense", "Bank Fees", "5840"),
 ]
+# The settings an account answers (decision 7, 2026-11-30): with a chart
+# that has the account, setup maps the key to it -- only where the key is
+# not set already, because an operator's own mapping is never overwritten.
+# The banking pair is what /books-status reported as "Books NOT READY" on a
+# fresh double-entry chart (reconcile.journal.interest_account had no
+# account to point at at all, since the chart had no Interest Income).
+SETTINGS_BY_ACCOUNT = (
+    ("reconcile.journal.interest_account", "Interest Income"),
+    ("reconcile.journal.fees_account", "Bank Fees"),
+    ("payments.journal.tax_account", "Sales Tax Payable"),
+    ("payments.journal.deferred_revenue_account", "Deferred Revenue"),
+    ("barter.journal.clearing_account", "Barter Clearing"),
+    ("inventory.journal.scrap_sales_account", "Scrap Sales (contra-COGS)"),
+    ("inventory.journal.vendor_rebates_account", "Vendor Rebates (contra-COGS)"),
+)
+
 CHART_BY_MODE = {"simple": _SIMPLE, "standard": _STANDARD, "double_entry": _DOUBLE_ENTRY}
 
 
@@ -110,20 +129,54 @@ def POST(request):
     have = {a.get("name") for a in all_accounts if a.get("entity_id") == entity_id}
 
     created, skipped = 0, 0
+    ids = {a.get("name"): a.get("id") for a in all_accounts if a.get("entity_id") == entity_id}
     for account_type, name, code in chart:
         if name in have:
             skipped += 1
             continue
         # access: accounts of the caller's own entity, after the owner check above
-        object_records.create_collection_record(
+        row = object_records.create_collection_record(
             ACCOUNTS_COLLECTION,
             {"name": name, "code": code, "account_type": account_type,
              "entity_id": entity_id, "owner_id": user_id, "is_active": "true"},
             base_dir=base_dir, actor="setup_accounts",
         )
+        ids[name] = row["id"]
         created += 1
+    mapped = _map_settings(base_dir, ids)
 
     _logger.info("setup_accounts", entity_id=entity_id, mode=mode, created=created, skipped=skipped)
     return {"content_type": "application/json",
             "body": json.dumps({"status": "ok", "mode": mode,
-                                "created": created, "skipped": skipped})}
+                                "created": created, "skipped": skipped,
+                                "settings": mapped})}
+
+
+def _map_settings(base_dir, ids):
+    """Point each unset setting at the account that answers it, when this
+    chart has one. Returns {key: account_id} for what was written. A box
+    without app-settings is left alone: the keys are then the operator's."""
+    try:
+        # access: box configuration, read to leave an operator's own mapping alone
+        settings = object_records.read_collection_records("app_settings", base_dir=base_dir)
+    except Exception:
+        return {}
+    have = {row.get("key") for row in settings if str(row.get("value") or "").strip()}
+    mapped = {}
+    for key, account_name in SETTINGS_BY_ACCOUNT:
+        account_id = ids.get(account_name)
+        if key in have or not account_id:
+            continue
+        existing = next((row for row in settings if row.get("key") == key), None)
+        if existing is not None:
+            # access: box configuration, an unset key written by the account setup the entity's owner asked for
+            object_records.update_collection_record(
+                "app_settings", existing["id"], {"value": account_id},
+                base_dir=base_dir, actor="setup_accounts")
+        else:
+            # access: box configuration, an unset key written by the account setup the entity's owner asked for
+            object_records.create_collection_record(
+                "app_settings", {"key": key, "value": account_id},
+                base_dir=base_dir, actor="setup_accounts")
+        mapped[key] = account_id
+    return mapped

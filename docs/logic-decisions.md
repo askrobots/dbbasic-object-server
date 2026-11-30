@@ -325,6 +325,16 @@ code names the decision.
   only), the double-entry chart (Barter Clearing 1290, Scrap Sales 5010,
   Vendor Rebates 5020).
 
+### 17. Interest Income 4910 and Bank Fees 5840; setup maps what it can
+
+- **Decision:** The double-entry chart has Interest Income (4910) and Bank
+  Fees (5840), and account setup writes `reconcile.journal.interest_account`
+  -- a fresh box reported "Books NOT READY" for banking with nothing to
+  point it at. Setup maps every key an account in the chart answers (also
+  fees, Sales Tax Payable, Deferred Revenue, Barter Clearing and the
+  contra-COGS pair), only where the key is unset.
+- **Applies to:** app-finance's site_setup_accounts.
+
 ### Open: not settled by these decisions
 
 Written down rather than invented; each refuses (fails closed) today.

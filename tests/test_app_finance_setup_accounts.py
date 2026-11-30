@@ -62,8 +62,8 @@ def test_each_mode_seeds_its_chart_owned_and_scoped(tmp_path, monkeypatch):
     data_dir = _install(tmp_path)
     mod = _load_object(data_dir, monkeypatch)
     # double_entry: 29, plus Barter Clearing and the two contra-COGS accounts
-    # (decision 6, 2026-11-30).
-    for mode, count in (("simple", 2), ("standard", 15), ("double_entry", 32)):
+    # (decision 6), Deferred Revenue, Interest Income and Bank Fees (decisions 4, 7).
+    for mode, count in (("simple", 2), ("standard", 15), ("double_entry", 35)):
         eid = _entity(data_dir, "7", mode)
         status, body = _post(mod, "7", eid)
         assert status == 200 and body["mode"] == mode and body["created"] == count
@@ -134,3 +134,37 @@ def test_mcp_setup_finance_accounts_requires_entity_id():
 
     with pytest.raises(ValueError):
         object_mcp.tool_route("setup_finance_accounts", {})
+
+
+def test_double_entry_setup_maps_the_settings_its_accounts_answer(tmp_path, monkeypatch):
+    """Decision 7 (owner, 2026-11-30): the chart gains Interest Income 4910
+    and Bank Fees 5840, and setup points reconcile.journal.interest_account
+    (and the other keys an account in the chart answers) at them. A fresh
+    double-entry box read "Books NOT READY" for banking because the chart
+    had no interest account to point at. An operator's own mapping is never
+    overwritten."""
+    import object_books_status
+    data_dir = _install(tmp_path)
+    object_packages.install_package("app-settings", root=PACKAGES_ROOT, base_dir=data_dir,
+                                    object_roots=[tmp_path / "objects"], allow_replace=True)
+    object_records.create_collection_record(
+        "app_settings", {"key": "reconcile.journal.fees_account", "value": "mine"},
+        base_dir=data_dir)
+    mod = _load_object(data_dir, monkeypatch)
+    eid = _entity(data_dir, "7", "double_entry")
+    status, body = _post(mod, "7", eid)
+    assert status == 200
+    accounts = {a["name"]: a for a in _accounts_for(data_dir, eid)}
+    assert (accounts["Interest Income"]["code"], accounts["Interest Income"]["account_type"]) == (
+        "4910", "income")
+    assert (accounts["Bank Fees"]["code"], accounts["Bank Fees"]["account_type"]) == ("5840", "expense")
+    settings = {r["key"]: r["value"] for r in object_records.read_collection_records(
+        "app_settings", base_dir=data_dir)}
+    assert settings["reconcile.journal.interest_account"] == accounts["Interest Income"]["id"]
+    assert settings["reconcile.journal.fees_account"] == "mine"            # left alone
+    assert settings["payments.journal.tax_account"] == accounts["Sales Tax Payable"]["id"]
+    assert settings["payments.journal.deferred_revenue_account"] == accounts["Deferred Revenue"]["id"]
+    assert "reconcile.journal.fees_account" not in body["settings"]
+    checks = {c["id"]: c["status"] for c in object_books_status._banking_checks(
+        object_books_status._load_settings(data_dir), object_books_status._account_ids(data_dir))}
+    assert checks["banking.interest_account"] == "ok"
