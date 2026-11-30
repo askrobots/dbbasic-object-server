@@ -68,6 +68,7 @@ stock log, and nothing in either column needed server code to exist.
 | `app-billing` | wallets, wallet_entries, billing_plans, subscriptions, usage_events, usage_summaries | `/customer-funds` | Prepaid balances as a LIABILITY: a top-up is not revenue until the work is done, and the reconciliation proves it |
 | `app-banking` | value_accounts, value_account_counts, bank_import_profiles, bank_statement_imports, bank_lines | `/reconcile` | Statement import and matching — the anti-fraud keystone |
 | `app-entities` | entities | `/entities` | Multi-entity: separate books under one login |
+| `app-assets` | fixed_assets, asset_work, asset_disposals, asset_tax_entries, loss_events | `/assets`, `/losses` | Monthly book depreciation, one idempotent journal per asset-month; disposals stamp their gain or loss; every loss is approved by somebody other than its reporter ([assets-and-losses.md](assets-and-losses.md)) |
 | `app-promotions` | promotions, promotion_redemptions | `/promotions` | Basket-level codes, rounded once, with every blocker returned at once |
 | `app-disputes` | disputes | `/disputes` | Chargebacks and what was said about them |
 | `app-integrity` | anchors | `/ledger-integrity` | A daily digest per money ledger, so a break can be bracketed to a day |

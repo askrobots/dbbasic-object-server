@@ -83,6 +83,10 @@ flowchart TB
   (`scripts/try_package.py`), worked recipes (a read-all role, owned-or-assigned
   counts, freezing fields, adding a field to a list), seeded views and routes,
   and rules for generated packages.
+- [assets-and-losses.md](assets-and-losses.md) — the fixed-asset register,
+  monthly book depreciation, improvements vs repairs, disposals with their gain
+  or loss, one approved record for any loss, and stock by the litre (not tax
+  advice: what is left to the accountant).
 - [dron.md](dron.md) — DRON 0.1, the portable description of an app's data and
   rules (collections, manifest, permissions), with the JSON Schema files in
   `dron/` that define it and the tests that keep them true to the loaders.
