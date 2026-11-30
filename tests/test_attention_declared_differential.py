@@ -156,7 +156,9 @@ def _rows():
                               ("needs_review", ""))]
     out["bank_lines"] = [
         {"match_status": status, "posted_on": posted, "amount_cents": "100",
-         "bank_account_id": "va1"}
+         "bank_account_id": "va1",
+         # A matched line names its target (bank_lines.matched_to required_when).
+         "matched_to": "payments/p1" if status == "matched" else ""}
         for status, posted in (("unmatched", _day(8)), ("", _day(30)), ("matched", _day(40)),
                                ("unmatched", _day(1)), ("suggested", _day(9)),
                                ("unmatched", _day(7)))]

@@ -1,7 +1,7 @@
 {
   "name": "stock_moves",
   "title": "Stock Moves",
-  "version": 4,
+  "version": 5,
   "storage": "append",
   "hooks": {
     "before_write": "hook_stock_moves"
@@ -28,6 +28,11 @@
         "collection": "locations",
         "display_field": "name"
       },
+      "validation": {
+        "required_when": {
+          "reason": ["waste", "breakage", "theft", "expiry", "damage", "disaster"]
+        }
+      },
       "help": "Optional -- blank means an external origin (e.g. a purchase, where stock enters from outside any tracked location)."
     },
     {
@@ -44,7 +49,10 @@
       "type": "number",
       "required": true,
       "label": "Quantity",
-      "help": "A count/measure, not money -- may be fractional. The one deliberate float-shaped exception in this package, same as app-orders' order_lines.quantity: Decimal arithmetic everywhere this is read (object_stock.py), never a bare float."
+      "validation": {
+        "exclusive_min": 0
+      },
+      "help": "More than zero: direction comes from the from/to locations and a correction is a new compensating move, never a negative row. A count/measure, not money -- may be fractional. The one deliberate float-shaped exception in this package, same as app-orders' order_lines.quantity: Decimal arithmetic everywhere this is read (object_stock.py), never a bare float."
     },
     {
       "name": "unit_cost_cents",

@@ -264,11 +264,29 @@ def test_a_shipment_line_must_ship_something(tmp_path, monkeypatch):
     data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
     created = create_shipment(objects_root, order_id="ord-1",
                               lines=[{"order_line_id": "line-1", "quantity": "1"}])
-    refused = hook(objects_root, {"id": object_ids.new_uuid4(),
-                                  "shipment_id": created["shipment_id"],
-                                  "order_line_id": "line-1", "quantity": "0"})
-    assert refused["status"] == 400
-    assert "positive quantity" in refused["error"]
+    # The schema's `exclusive_min: 0` on quantity (no longer the hook's), so
+    # the action and an import meet it as well as the HTTP write path.
+    for quantity in ("0", "-1"):
+        with pytest.raises(object_records.InvalidRecordPayloadError):
+            object_records.create_collection_record(
+                "shipment_lines",
+                {"id": object_ids.new_uuid4(), "shipment_id": created["shipment_id"],
+                 "order_line_id": "line-1", "quantity": quantity},
+                base_dir=data_dir)
+    line_id = object_records.read_collection_records("shipment_lines", base_dir=data_dir)[0]["id"]
+    for quantity in ("0", ""):
+        with pytest.raises(object_records.InvalidRecordPayloadError):
+            object_records.update_collection_record(
+                "shipment_lines", line_id, {"quantity": quantity}, base_dir=data_dir)
+    with pytest.raises(object_records.InvalidRecordPayloadError,
+                       match="'quantity' must be greater than 0"):
+        object_records.create_collection_record(
+            "shipment_lines",
+            {"id": object_ids.new_uuid4(), "shipment_id": created["shipment_id"],
+             "order_line_id": "line-1", "quantity": "0"},
+            base_dir=data_dir)
+    assert len(object_records.read_collection_records(
+        "shipment_lines", base_dir=data_dir)) == 1
 
 
 def test_lines_of_a_lost_shipment_do_not_consume_the_order(tmp_path, monkeypatch):

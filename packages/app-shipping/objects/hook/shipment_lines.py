@@ -1,7 +1,7 @@
 """Pre-write hook for shipment_lines: you cannot ship what was not ordered,
 and you cannot add to a box that has already gone.
 
-Three gates, all of them things the schema has no way to say. (The order
+Two gates, both of them things the schema has no way to say. (The order
 line has to exist: that is a `relation` on `order_line_id` now, held for
 every writer.)
 
@@ -35,9 +35,10 @@ An update is now checked against BOTH parents, and a delete (which no
 rule grants a signed-in user today, but an admin has) against the one the
 line is on.
 
-**Quantity must be positive.** Direction is what the shipment's direction
-field is for; a negative shipment line would be a correction pretending to
-be a fact (docs/logic-decisions.md #3).
+(That the quantity is positive is the schema's `exclusive_min: 0`, for every
+writer. Direction is what the shipment's direction field is for; a negative
+shipment line would be a correction pretending to be a fact --
+docs/logic-decisions.md #3.)
 
 Trusted server-side writes bypass hooks by design (docs/validation-and-logic.md),
 so action_create_shipment carries the same cumulative check itself and
@@ -135,12 +136,6 @@ def BEFORE_WRITE(request):
     quantity = _quantity(record.get("quantity"))
     if quantity is None:
         return None                 # schema validation owns the type error
-    if quantity <= 0:
-        return {"error": ("A shipment line must ship a positive quantity. "
-                          "Nothing physically moved is what an absent line "
-                          "means, and a correction is a new document, never "
-                          "a negative row."),
-                "status": 400}
 
     shipment_id = _text(record.get("shipment_id"))
     parents = [shipment_id]

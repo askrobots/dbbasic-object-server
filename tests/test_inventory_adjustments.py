@@ -6,6 +6,8 @@ to an on-hand number (docs/logic-decisions.md #3)."""
 import pathlib
 from decimal import Decimal
 
+import pytest
+
 import object_execution
 import object_records
 import object_schemas
@@ -165,14 +167,22 @@ def test_later_product_cost_edit_never_touches_the_stamped_move(tmp_path, monkey
 
 
 def test_hook_gates_quantity_and_loss_shape(tmp_path, monkeypatch):
-    setup_env(tmp_path, monkeypatch)
-    zero = run_hook({"product_id": "p", "quantity": "0", "reason": "waste",
-                     "from_location_id": "loc1"})
-    assert zero["status"] == 400 and "positive" in zero["error"]
-    negative = run_hook({"product_id": "p", "quantity": "-2", "reason": "sale"})
-    assert negative["status"] == 400
-    no_from = run_hook({"product_id": "p", "quantity": "1", "reason": "theft"})
-    assert no_from["status"] == 400 and "from_location_id" in no_from["error"]
+    data_dir = setup_env(tmp_path, monkeypatch)
+    make_product(data_dir)
+    # Positive quantity and "a loss leaves a location" are the schema's
+    # `exclusive_min` and `required_when`, checked by the write path for
+    # every writer (the hook no longer says either).
+    schema = object_schemas.get_schema("stock_moves", base_dir=data_dir)
+    fields = {field["name"]: field for field in schema["fields"]}
+    assert fields["quantity"]["validation"] == {"exclusive_min": 0}
+    for quantity in ("0", "-2"):
+        with pytest.raises(object_records.InvalidRecordPayloadError,
+                           match="'quantity' must be greater than 0"):
+            make_move(data_dir, "m-bad", reason="sale", qty=quantity)
+    for reason in ("waste", "breakage", "theft", "expiry", "damage", "disaster"):
+        with pytest.raises(object_records.InvalidRecordPayloadError,
+                           match="'from_location_id' is required when reason is one of"):
+            make_move(data_dir, "m-bad", reason=reason)
     with_to = run_hook({"product_id": "p", "quantity": "1", "reason": "waste",
                         "from_location_id": "loc1", "to_location_id": "loc2"})
     assert with_to["status"] == 400 and "destination" in with_to["error"]

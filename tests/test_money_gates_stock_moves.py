@@ -30,6 +30,15 @@ def hook_refused(result, status=409):
     return body["error"]
 
 
+def validation_refused(result):
+    """The schema's own field rules (`exclusive_min`, `required_when`): the
+    ordinary validation 400, which carries no code, and the same for every
+    writer, not only the ones that pass a hook."""
+    got, body = result
+    assert got == 400 and body.get("code") is None, (got, body)
+    return body["error"]
+
+
 def forbidden(result):
     """The ledger is append-only for the person who recorded a move: the
     rules grant create and read only and deny the owner fallback for update
@@ -94,13 +103,13 @@ def test_an_admin_can_repair_a_move_but_not_into_a_shape_a_create_would_refuse(t
     ok(site.put("stock_moves", "m1", "admin", {"quantity": "8"}), "admin corrects the count")
     assert on_hand(site) == 7
 
-    hook_refused(site.put("stock_moves", "m1", "admin", {"quantity": "-1000"}), status=400)
+    error = validation_refused(site.put("stock_moves", "m1", "admin", {"quantity": "-1000"}))
+    assert "'quantity' must be greater than 0" in error
     error = hook_refused(site.put("stock_moves", "m2", "admin", {"to_location_id": "shelf"}),
                          status=400)
     assert "cannot have a destination" in error
-    error = hook_refused(site.put("stock_moves", "m2", "admin", {"from_location_id": ""}),
-                         status=400)
-    assert "must say which location" in error
+    error = validation_refused(site.put("stock_moves", "m2", "admin", {"from_location_id": ""}))
+    assert "'from_location_id' is required when reason is one of waste" in error
     assert Decimal(site.get("stock_moves", "m1")["quantity"]) == 8
     assert site.get("stock_moves", "m2")["to_location_id"] == ""
 

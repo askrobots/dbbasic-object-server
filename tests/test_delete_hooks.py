@@ -342,8 +342,9 @@ def plausible_row(schema, status, owner):
 
 def test_there_are_hooks_to_audit():
     # 17 until wallets, scans and app_settings became declarations (unique,
-    # locked_when) and their hooks were deleted.
-    assert len(HOOKS) >= 14, [path.name for path in HOOKS]
+    # locked_when) and their hooks were deleted; 13 after usage_events'
+    # "quantity above zero" became validation.exclusive_min.
+    assert len(HOOKS) >= 13, [path.name for path in HOOKS]
 
 
 @pytest.mark.parametrize("path", HOOKS, ids=lambda path: f"{path.parents[2].name}/{path.stem}")

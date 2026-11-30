@@ -93,8 +93,9 @@ asks for non-blank, not for a particular value. Those stay in a hook or a
 - **Numeric range is declared field by field, and most money fields do not
   declare it yet.** `validation.min`/`max` is enforced, but a price can still
   go negative wherever no schema says otherwise. The collections where it
-  mattered first (payments, refunds) declare `min: 1`; the others still rely
-  on their hook, which only the public write surface reaches.
+  mattered first (payments, refunds) declare `min: 1`, and the quantities of
+  usage events, stock moves and shipment lines declare `exclusive_min: 0`; the
+  others still rely on their hook, which only the public write surface reaches.
 - **Declarative cross-field rules** — no formula language yet for
   "end_date > start_date" (`visible_when` handles conditional *visibility*,
   not validation). The general mechanism exists, though: a **pre-write hook**

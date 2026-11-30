@@ -221,10 +221,25 @@ def test_the_bank_words_cannot_be_edited(tmp_path, monkeypatch):
 def test_matched_requires_a_well_formed_target(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     make_line(data_dir, "L1", amount=150000)
-    existing = line(data_dir, "L1")
-    # Present-or-absent is the hook's (the schema has no required-when) ...
-    bare = hook("update", existing=existing, changes={"match_status": "matched"})
-    assert bare["status"] == 400 and "matched_to" in bare["error"]
+    # Present-or-absent is the field's validation.required_when, for every
+    # writer: the same 400 the hook gave, from the write path itself ...
+    with pytest.raises(object_records.InvalidRecordPayloadError,
+                       match="'matched_to' is required when match_status is matched"):
+        object_records.update_collection_record(
+            "bank_lines", "L1", {"match_status": "matched"}, base_dir=data_dir)
+    assert line(data_dir, "L1")["match_status"] == "unmatched"
+    # ... a matched line cannot have its target blanked, and a line cannot
+    # be created already matched to nothing (the hook looked at updates only) ...
+    object_records.update_collection_record(
+        "bank_lines", "L1", {"match_status": "matched", "matched_to": "payments/p1"},
+        base_dir=data_dir)
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="'matched_to' is required"):
+        object_records.update_collection_record(
+            "bank_lines", "L1", {"matched_to": ""}, base_dir=data_dir)
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="'matched_to' is required"):
+        make_line(data_dir, "L2", amount=100, match_status="matched")
+    object_records.update_collection_record(
+        "bank_lines", "L1", {"match_status": "unmatched", "matched_to": ""}, base_dir=data_dir)
     # ... and the shape is the field's validation.pattern, for every writer.
     with pytest.raises(object_records.InvalidRecordPayloadError):
         object_records.update_collection_record(

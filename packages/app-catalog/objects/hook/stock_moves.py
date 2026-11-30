@@ -2,12 +2,13 @@
 
 Three jobs (the first two from plan/inventory-adjustments-spec.md):
 
-- GATES the schema can't express: quantity must be positive (direction
-  comes from from/to locations, corrections are new compensating moves --
-  never negative quantities; the numeric-range repeat counter ticks again,
-  see docs/logic-decisions.md #4), and a LOSS move (waste/breakage/theft/
-  expiry/damage/disaster) must leave a real location and have no
-  destination -- you cannot waste goods INTO a shelf.
+- A GATE the schema can't express: a LOSS move (waste/breakage/theft/
+  expiry/damage/disaster) has no destination -- you cannot waste goods
+  INTO a shelf. (That it must LEAVE a real location is the schema's
+  `required_when` on from_location_id, and that quantity is positive --
+  direction comes from from/to locations, corrections are new compensating
+  moves, never negative quantities -- is its `exclusive_min: 0`; both are
+  checked for every writer, which this hook never was.)
 
 - STAMPS unit_cost_cents when the client omitted it (docs/logic-decisions.md
   #1: the cost at the moment of movement; editing the product's cost
@@ -38,7 +39,6 @@ average could not be read is a wrong number written down for good.
 """
 
 import os
-from decimal import Decimal, InvalidOperation
 
 import object_collections
 import object_records
@@ -75,23 +75,8 @@ def BEFORE_WRITE(request):
         if not changed:
             return None
 
-    try:
-        quantity = Decimal(str(record.get("quantity") or "0"))
-    except InvalidOperation:
-        return None  # schema validation reports the type error properly
-    if quantity <= 0:
-        return {"error": "Stock move quantity must be positive -- direction "
-                         "comes from the from/to locations, and corrections "
-                         "are new compensating moves, never negative rows.",
-                "status": 400}
-
     reason = (record.get("reason") or "").strip()
     if reason in LOSS_REASONS:
-        if not (record.get("from_location_id") or "").strip():
-            return {"error": f"A {reason} move must say which location the "
-                             "goods left (from_location_id is required for "
-                             "loss reasons).",
-                    "status": 400}
         if (record.get("to_location_id") or "").strip():
             return {"error": f"A {reason} move cannot have a destination -- "
                              "lost goods leave the system. Clear "

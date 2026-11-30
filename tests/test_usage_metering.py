@@ -66,15 +66,6 @@ def run(object_id, payload=None):
         roots=[BILLING_OBJECTS]).result
 
 
-def hook(record):
-    return object_execution.execute_object(
-        RUNTIME,
-        object_execution.ObjectExecutionRequest(
-            "hook_usage_events", method="BEFORE_WRITE",
-            payload={"action": "create", "collection": "usage_events", "record": record}),
-        roots=[BILLING_OBJECTS]).result
-
-
 def summaries(data_dir):
     return object_records.read_collection_records("usage_summaries", base_dir=data_dir)
 
@@ -140,12 +131,19 @@ def test_a_retried_request_is_not_billed_twice(tmp_path, monkeypatch):
         meter(data_dir, "req-abc", 1000, eid="ue-retry")
 
 
-def test_negative_usage_is_refused(tmp_path, monkeypatch):
-    setup_env(tmp_path, monkeypatch)
-    verdict = hook({"event_id": "req-neg", "metric": "ai.tokens",
-                    "quantity": "-5", "owner_id": "dan"})
-    assert verdict["status"] == 400
-    assert "correction is a credit" in verdict["error"]
+def test_usage_that_is_not_positive_is_refused_for_every_writer(tmp_path, monkeypatch):
+    """The schema's `validation.exclusive_min: 0` on quantity (the hook that
+    said so is gone): zero and negative usage are refused by the write path
+    itself, so a handler or an import meets the same rule as a form, and a
+    fraction of a unit is still a measurement."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    for n, quantity in enumerate(("-5", "0", "0.0")):
+        with pytest.raises(object_records.InvalidRecordPayloadError,
+                           match="'quantity' must be greater than 0"):
+            meter(data_dir, f"req-{n}", quantity, eid=f"ue-bad-{n}")
+    meter(data_dir, "req-tiny", "0.0000001")
+    assert [row["event_id"] for row in object_records.read_collection_records(
+        "usage_events", base_dir=data_dir)] == ["req-tiny"]
 
 
 # --- the fold ---------------------------------------------------------------------

@@ -66,13 +66,16 @@ def make_import(data_dir, iid, *, bank_account_id, period_end, closing_cents,
 
 
 def make_line(data_dir, lid, *, bank_account_id, amount, on="2026-07-02", desc="",
-             status="unmatched", resolved_as="", owner="dan", suggestions=""):
+             status="unmatched", resolved_as="", owner="dan", suggestions="",
+             matched_to=""):
+    # A matched line names its target (bank_lines.matched_to required_when).
+    matched_to = matched_to or ("payments/p1" if status == "matched" else "")
     return object_records.create_collection_record(
         "bank_lines",
         {"id": lid, "bank_account_id": bank_account_id, "posted_on": on,
          "amount_cents": str(amount), "description": desc, "raw": f"raw:{desc}",
          "line_hash": f"h-{lid}", "match_status": status, "resolved_as": resolved_as,
-         "suggestions": suggestions, "owner_id": owner},
+         "matched_to": matched_to, "suggestions": suggestions, "owner_id": owner},
         base_dir=data_dir)
 
 

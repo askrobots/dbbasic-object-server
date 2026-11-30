@@ -132,11 +132,20 @@ def product(data_dir, product_id, name, cents, **fields):
 
 
 def stock_in(data_dir, product_id, quantity):
+    """Put `quantity` on the shelf. Zero writes nothing (a move must move
+    something -- stock_moves.quantity is `exclusive_min: 0`, for every
+    writer), and a negative number is a move OFF the shelf."""
+    if quantity == 0:
+        return None
+    off = quantity < 0
     return object_records.create_collection_record(
         "stock_moves",
         {"id": object_ids.new_uuid4(), "product_id": product_id,
-         "to_location_id": "loc-shelf", "quantity": str(quantity),
-         "reason": "purchase", "occurred_at": "2026-06-01", "owner_id": "shop"},
+         "to_location_id": "" if off else "loc-shelf",
+         "from_location_id": "loc-shelf" if off else "",
+         "quantity": str(abs(quantity)),
+         "reason": "sale" if off else "purchase",
+         "occurred_at": "2026-06-01", "owner_id": "shop"},
         base_dir=data_dir)
 
 

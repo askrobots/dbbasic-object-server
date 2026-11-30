@@ -370,8 +370,8 @@ def LOCKED_CHECK(request):
         amount = int(record.get("amount_cents") or 0)
     except (TypeError, ValueError):
         amount = 0
-    if amount <= 0:
-        return {"error": "Payment amount must be a positive number of cents.", "status": 409}
+    # A positive amount is the schema's validation.min (and required), for
+    # every writer, and this runs after validation; refunds say the same.
 
     if action == "update":
         changed = set(_changed(record, existing, ("amount_cents", "invoice_id", "status")))

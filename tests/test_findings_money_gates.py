@@ -254,7 +254,6 @@ def run_object(object_id, payload, package, *, method="POST"):
 
 GATED = [
     ("app-billing", "wallet_entries", "hook_wallet_entries"),
-    ("app-billing", "usage_events", "hook_usage_events"),
     ("app-payments", "payments", "hook_payments"),
     ("app-payments", "refunds", "hook_refunds"),
     ("app-catalog", "stock_moves", "hook_stock_moves"),
@@ -274,6 +273,7 @@ DECLARED = [
     ("app-intake", "scans", "locked_when"),
     ("app-settings", "app_settings", "unique"),
     ("app-billing", "wallets", "unique"),
+    ("app-billing", "usage_events", "unique"),
 ]
 
 
@@ -666,7 +666,7 @@ def test_a_stock_move_cannot_be_edited_to_a_negative_quantity(tmp_path, monkeypa
     goes from 10 to -1000 with no compensating move."""
     site = stock_site(tmp_path, monkeypatch)
     refused_by_hook(move(site, "m0", to_location_id="shelf", quantity="-5", reason="purchase"),
-                    "negative quantity on create", status=400)
+                    "negative quantity on create", status=400, code=None)
     ok(move(site, "m1", to_location_id="shelf", quantity="10", reason="purchase"), "purchase")
     must(on_hand(site) == 10, f"on hand {on_hand(site)}")
 

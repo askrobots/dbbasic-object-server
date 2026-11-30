@@ -1,6 +1,6 @@
 """Pre-write hook for bank_lines: what a schema cannot say.
 
-Two jobs remain, both small.
+One job remains, and it is small.
 
 **On CREATE, stamp the line hash.** A CSV export rarely carries the bank's
 own transaction id, so the fallback key is a content hash of date, amount
@@ -10,12 +10,12 @@ compares a stored value, and a line POSTed without one has none: this hook
 computes it so that the key has something to hold. Nobody can write a
 formula that is a sha256, so this stays code.
 
-**On UPDATE, a line marked `matched` must say what it matched.** A status
-with no substance is a claim without evidence. The schema cannot express
-"required when match_status is matched".
-
 Everything else this hook used to do is declared:
 
+- *A line marked `matched` must say what it matched* -- `required_when` on
+  `matched_to` (a status with no substance is a claim without evidence), for
+  every writer, on create as well as update, judged on the line as it will
+  be stored.
 - *A statement line lands exactly once per bank account* -- the schema's two
   `unique` keys (`external_id`, `line_hash`, each scoped to the bank
   account), checked inside the write lock for every writer. The hook's own
@@ -35,17 +35,7 @@ import object_banking
 
 
 def BEFORE_WRITE(request):
-    action = request.get("action")
-    if action == "update":
-        existing = request.get("existing") or {}
-        changes = request.get("changes") or {}
-        if changes.get("match_status") == "matched":
-            target = str(changes.get("matched_to") or existing.get("matched_to") or "").strip()
-            if not target:
-                return {"error": "Set matched_to (e.g. payments/<id>) when marking a line matched.",
-                        "status": 400}
-        return None
-    if action != "create":
+    if request.get("action") != "create":
         return None
     record = request.get("record") or {}
 

@@ -1,7 +1,7 @@
 {
   "name": "shipment_lines",
   "title": "Shipment Lines",
-  "version": 2,
+  "version": 3,
   "hooks": {"before_write": "hook_shipment_lines"},
   "description": "What was actually in the box. This is the collection partial fulfillment is derived FROM: cumulative shipped quantity per order line is a fold over these rows, and orders.status (partial/shipped/delivered) is a read of that fold, never a hand-maintained flag. The gate that makes the fold trustworthy lives in hook_shipment_lines: cumulative quantity across every shipment of one order line may never exceed the quantity ordered, refused with all three numbers rather than a shrug. description is STAMPED from the order line at creation so a packing slip printed next year still says what the packer put in the box, even if the product has since been renamed (docs/logic-decisions.md #1).",
   "fields": [
@@ -50,6 +50,8 @@
       "name": "quantity",
       "type": "number",
       "default": "1",
+      "required": true,
+      "validation": {"exclusive_min": 0},
       "label": "Quantity",
       "help": "A count/measure, not money -- may be fractional, same deliberate exception order_lines.quantity documents. Read with Decimal everywhere (hook_shipment_lines, action_create_shipment, system_order_fulfillment), never a bare float."
     },
