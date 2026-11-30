@@ -587,3 +587,51 @@ def test_a_refusal_must_name_a_document_we_sent_that_partner(trade):
                                    "reason": "no"})
     status, answer = post(network, seller, wire_from(buyer, forged))
     assert status == 404 and answer["code"] == "unknown_document", answer
+
+
+# --- 6. what a box needs to trade, said in plain words ---------------------------------
+
+def checks_of(box, user="owner"):
+    status, body = box.admin("check", user=user)
+    assert status == 200, body
+    return body, {c["id"]: c for c in body["checks"]}
+
+
+def test_the_setup_check_says_what_a_box_needs_and_how_to_fix_it(monkeypatch):
+    """The simulation's setup needed someone who knew the internals. The
+    check names each thing -- the trading name, the key and where its backup
+    is, the daemon, the totals reactions, who holds which role, partners,
+    packages -- with the fix, and it changes nothing."""
+    import importlib.util
+    import pathlib
+    with two_companies(PACKAGES, buyer="brewly.example", seller="beanco.example") as (
+            network, buyer, seller):
+        body, checks = checks_of(buyer)
+        assert body["ready"] is False and checks["daemon"]["severity"] == "error"
+        assert "object_daemon.py" in checks["daemon"]["fix"]
+        assert checks["domain"]["ok"] and "brewly.example" in checks["domain"]["finding"]
+        key = checks["key"]
+        assert key["severity"] == "warning" and "exchange/private/" in key["finding"]
+        assert "record_key_backup" in key["fix"]
+        assert checks["totals"]["severity"] == "warning"
+        assert "DBBASIC_ENABLE_CHANGE_DISPATCH" in checks["totals"]["fix"]
+        assert checks["roles"]["ok"] and "owner" in checks["roles"]["finding"]
+        assert checks["partners"]["severity"] == "warning" and "connect" in checks["partners"]["fix"]
+        assert checks["packages"]["ok"], checks["packages"]
+
+        status, answer = buyer.admin("check", user="clerk")
+        assert status == 403, "the check is for whoever runs the box"
+
+        # Each fix, made, turns its check green.
+        status, answer = buyer.admin("record_key_backup", where="1Password, vault Ops")
+        assert status == 200, answer
+        (pathlib.Path(buyer.data_dir) / ".daemon_heartbeat").write_text("{}\n")
+        monkeypatch.setenv("DBBASIC_ENABLE_EVENT_HANDLERS", "true")
+        connect(buyer, seller)
+        body, checks = checks_of(buyer)
+        assert checks["key"]["ok"] and "1Password, vault Ops" in checks["key"]["finding"]
+        assert checks["daemon"]["ok"] and checks["totals"]["ok"] and checks["partners"]["ok"]
+        if importlib.util.find_spec("croniter") is None:
+            assert checks["scheduler"]["severity"] == "error"
+        else:
+            assert body["ready"] is True, body

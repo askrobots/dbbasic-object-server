@@ -1,8 +1,8 @@
 {
   "name": "exchange_keys",
   "title": "Exchange Keys",
-  "version": 1,
-  "description": "The PUBLIC halves of this box's Ed25519 signing keys, as listed in its profile. The private halves are files under the data directory's exchange/private/ (0600, never a record, never in a backup, never served or logged; object_exchange). One key is active and signs; a rotated key is retired, keeps its row so documents and receipts it signed still verify, and its private half is deleted. A new key carries a vouch: the previous key's signature over it, which is how a partner that pinned the old key learns to trust the new one. key_id is derived from the public key, so a row cannot claim another key's id; key_id, public_key and the vouch are frozen from creation.",
+  "version": 2,
+  "description": "The PUBLIC halves of this box's Ed25519 signing keys, as listed in its profile. The private halves are files under the data directory's exchange/private/ (0600, never a record, never in a backup, never served or logged; object_exchange). One key is active and signs; a rotated key is retired, keeps its row so documents and receipts it signed still verify, and its private half is deleted. A new key carries a vouch: the previous key's signature over it, which is how a partner that pinned the old key learns to trust the new one. key_id is derived from the public key, so a row cannot claim another key's id; key_id, public_key and the vouch are frozen from creation. v2: backup_note and backed_up_at: where the operator says the private file is backed up, which the readiness check (op=check) reports.",
   "fields": [
     {"name": "id"},
     {"name": "key_id", "type": "text", "required": true, "label": "Key Id"},
@@ -14,7 +14,11 @@
     {"name": "created_at", "type": "text", "label": "Created"},
     {"name": "retired_at", "type": "text", "label": "Retired"},
     {"name": "vouched_by", "type": "text", "label": "Vouched By"},
-    {"name": "vouch_signature", "type": "textarea", "label": "Vouch Signature"}
+    {"name": "vouch_signature", "type": "textarea", "label": "Vouch Signature"},
+    {"name": "backup_note", "type": "text", "label": "Backed Up In",
+     "help": "Where the operator says this key's private file is kept (op=record_key_backup). The box cannot see it: no backup it makes holds the key.",
+     "validation": {"max_length": 300}},
+    {"name": "backed_up_at", "type": "text", "label": "Backup Recorded"}
   ],
   "unique": [{"fields": ["key_id"], "message": "That key is already listed."}],
   "locked_when": [

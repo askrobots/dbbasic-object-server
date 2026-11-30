@@ -4,8 +4,14 @@ POST {op, ...}. Only an admin or a user with the `owner` role (checked here
 as well as by the execute rule, because every write below is a trusted
 storage-level write and this object is the gate):
 
+- check: what this box needs to trade, each with its fix in plain words --
+  the trading name, the key and where its backup is, the daemon and the
+  scheduler, the totals reactions, who holds the owner and manager roles,
+  partners waiting, packages missing. Changes nothing.
 - setup {domain, company_name, document_types?}: name this box and make its
   first key. The domain cannot be changed afterwards.
+- record_key_backup {where}: say where the private key file is backed up
+  (the box cannot see it; the check reports it).
 - rotate_key: a new active key vouched for by the old one; the old key is
   listed as retired and its private half deleted.
 - connect {domain}: fetch the partner's profile from its own domain, pin its
@@ -31,6 +37,10 @@ def POST(request):
     op = str(request.get("op") or "")
     try:
         access = box.require_manager(request.get("_identity"), base)
+        if op == "check":
+            return box.readiness(base)
+        if op == "record_key_backup":
+            return box.record_key_backup(base, str(request.get("where") or ""))
         if op == "setup":
             types = request.get("document_types")
             if isinstance(types, str):

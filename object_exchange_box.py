@@ -379,6 +379,172 @@ def fetch_profile(domain: str) -> dict[str, Any]:
     return check_profile(payload, domain)
 
 
+def record_key_backup(base: str, where: str) -> dict[str, Any]:
+    """The operator says where the active private key is backed up. The box
+    cannot see a backup (the key is deliberately in none of its own), so
+    this is a person's statement, recorded with when they made it, and
+    what the readiness check reports; it is asked again after a rotation,
+    because the new key is a new file."""
+    where = _text(where)[:300]
+    if not where:
+        raise Refusal(400, "no_location",
+                      "Say where the key is kept (\"1Password, vault Ops\", \"sealed USB in the safe\").")
+    key = active_key(base)
+    object_records.update_collection_record(
+        "exchange_keys", key["id"], {"backup_note": where, "backed_up_at": ex.utc_stamp()},
+        base_dir=base, actor=ACTOR)
+    return {"ok": True, "key_id": key["key_id"], "backup_note": where}
+
+
+def _check(checks: list[dict[str, Any]], check_id: str, severity: str, finding: str,
+           fix: str = "") -> None:
+    checks.append({"id": check_id, "ok": severity == "ok", "severity": severity,
+                   "finding": finding, "fix": fix})
+
+
+def readiness(base: str) -> dict[str, Any]:
+    """Everything a box needs to trade, checked and said in plain words, each
+    with the fix. The two-company simulation needed someone who knew the
+    internals: totals stamped by hand on a stock box, the manager role to
+    issue invoices, the private key backed up by hand, the daemon running
+    for anything to be delivered. Read-only: it changes nothing."""
+    import object_daemon_status
+    import object_identity
+
+    checks: list[dict[str, Any]] = []
+    if ex.available():
+        _check(checks, "crypto", "ok", "The signing library (the exchange extra) is installed.")
+    else:
+        _check(checks, "crypto", "error", "The signing library is not installed, so nothing can be "
+               "signed, sent or received.", ex.EXTRA_HINT)
+
+    me = identity(base)
+    domain = _text((me or {}).get("domain"))
+    if domain:
+        _check(checks, "domain", "ok", f"This box trades as {domain} "
+               f"({_text(me.get('company_name'))}). Partners reach it at "
+               f"{ex.endpoint_for(domain)}; that address must serve this box over HTTPS.")
+    else:
+        _check(checks, "domain", "error", "This box has no trading name yet.",
+               "As an admin or owner: action_exchange_admin {\"op\": \"setup\", \"domain\": "
+               "\"yourcompany.example\", \"company_name\": \"Your Company Ltd\"}. The domain is "
+               "permanent: it is who you are to every partner.")
+
+    active = [k for k in keys(base) if _text(k.get("status")) == "active"]
+    if domain and not active:
+        _check(checks, "key", "error", "There is no signing key.", "Run setup again to make one.")
+    elif active:
+        key = active[-1]
+        path = ex.private_dir(base) / f"{_text(key['key_id'])[8:]}.key"
+        if not ex.has_private_key(base, _text(key["key_id"])):
+            _check(checks, "key", "error",
+                   f"The private key {key['key_id']} is missing from {path}, so nothing can be "
+                   f"signed (a restore does not bring it back: no backup holds it).",
+                   "Put the key file back from where you keep it, or rotate the key "
+                   "(op=rotate_key) and ask partners to reconnect.")
+        elif _text(key.get("backup_note")):
+            _check(checks, "key", "ok", f"The signing key is at {path}; you said it is backed up "
+                   f"in: {key['backup_note']} ({key.get('backed_up_at')}).")
+        else:
+            _check(checks, "key", "warning",
+                   f"The signing key is at {path} and nobody has said it is backed up. No backup "
+                   f"this box makes contains it: lose the disk and you lose the identity every "
+                   f"partner trusts.",
+                   f"Copy {path} somewhere safe with your other secrets, then record where: "
+                   f"action_exchange_admin {{\"op\": \"record_key_backup\", \"where\": \"...\"}}.")
+
+    status = object_daemon_status.reactions_status(base_dir=base)
+    queued = sum(1 for r in _rows("exchange_outbox", base) if _text(r.get("status")) == "queued")
+    if status["daemon"]["running"]:
+        _check(checks, "daemon", "ok", "The daemon is running: queued documents are delivered "
+               "every three minutes.")
+    else:
+        _check(checks, "daemon", "error",
+               "The daemon is not running, so nothing you send is delivered"
+               + (f" ({queued} document(s) waiting)" if queued else "") + ".",
+               "Run `python object_daemon.py` as a service beside the server (with the scheduler "
+               "extra installed: pip install 'dbbasic-object-server[scheduler]'). To deliver "
+               "once by hand, an admin can POST /objects/system_exchange_deliver.")
+    if not status["schedules"]["croniter_available"]:
+        _check(checks, "scheduler", "error", "The scheduler extra (croniter) is missing, so the "
+               "delivery pass never comes due even with the daemon running.",
+               "pip install 'dbbasic-object-server[scheduler]' in the server's environment.")
+
+    handlers = status["handlers"]
+    if handlers["event_handlers_enabled"] or handlers["change_dispatch_enabled"]:
+        _check(checks, "totals", "ok", "The totals reactions run: an order's or invoice's total "
+               "follows its lines.")
+    else:
+        _check(checks, "totals", "warning",
+               "The totals reactions are off (the default), so editing a line does not update its "
+               "order's or invoice's total. The exchange copes: a received order is totalled as it "
+               "arrives, a record never totalled is totalled when you send it, and a record whose "
+               "total disagrees with its lines is refused with both numbers -- but you would then "
+               "have to correct it by hand.",
+               "Set DBBASIC_ENABLE_CHANGE_DISPATCH=true and run the daemon (or "
+               "DBBASIC_ENABLE_EVENT_HANDLERS=true for edits made through the API), so totals "
+               "follow line edits.")
+
+    try:
+        users = object_identity.list_users(base_dir=base)
+    except Exception:  # a status read never fails
+        users = []
+
+    def holders(role: str) -> list[str]:
+        return sorted(_text(u.get("user_id")) for u in users
+                      if role in (u.get("roles") or []) and _text(u.get("status") or "active") == "active")
+
+    owners, managers = holders(MANAGER_ROLE), holders(STAFF_ROLE)
+    who = (f"Owner role (manages partners and keys, sends, decides): {', '.join(owners) or 'nobody'}. "
+           f"Manager role (sends documents, confirms remittances against the bank, decides on "
+           f"confirmations): {', '.join(managers) or 'nobody'}. Admins can do all of it.")
+    if managers:
+        _check(checks, "roles", "ok", who)
+    else:
+        _check(checks, "roles", "warning", who + " Without a manager, recording a partner's "
+               "payment (and issuing invoices at all) is left to admins.",
+               "Give the people who run the books role:manager (an admin: PUT "
+               "/identity/users/<user>/roles), and the business's owner role:owner.")
+
+    partners_ = partners(base)
+    by_status: dict[str, int] = {}
+    for row in partners_:
+        by_status[_text(row.get("status"))] = by_status.get(_text(row.get("status")), 0) + 1
+    if by_status.get("pending"):
+        _check(checks, "partners", "warning",
+               f"{by_status['pending']} compan(y/ies) asked to connect and wait for you.",
+               "Look at trading_partners rows with status pending and accept the ones you know "
+               "(op=accept); ignore the rest.")
+    else:
+        _check(checks, "partners", "ok" if by_status.get("connected") else "warning",
+               f"Connected partners: {by_status.get('connected', 0)}.",
+               "" if by_status.get("connected") else
+               "Connect to a partner: action_exchange_admin {\"op\": \"connect\", \"domain\": "
+               "\"partner.example\"}; their owner accepts.")
+
+    targets = {"orders": "purchase orders and confirmations (app-orders)",
+               "invoices": "invoicing customers (app-invoices)",
+               "payments": "recording customers' remittances (app-payments)",
+               "supplier_bills": "receiving invoices and credit notes (app-bills)",
+               "supplier_payments": "paying suppliers part or whole (app-bills 0.3.0)",
+               "receipts": "goods receipts (app-receiving)"}
+    missing = [f"{text}" for name, text in targets.items() if not _installed(name, base)]
+    if missing:
+        _check(checks, "packages", "warning", "Not installed, so those documents wait in the "
+               "inbox: " + "; ".join(missing) + ".",
+               "Install the packages for the documents you trade; waiting documents are mapped "
+               "with op=remap.")
+    else:
+        _check(checks, "packages", "ok", "Every package a document can become is installed.")
+
+    errors = [c for c in checks if c["severity"] == "error"]
+    warnings = [c for c in checks if c["severity"] == "warning"]
+    summary = ("Ready to trade." if not errors and not warnings else
+               "Can trade, with things to fix." if not errors else "Not ready to trade.")
+    return {"ok": True, "ready": not errors, "summary": summary,
+            "errors": len(errors), "warnings": len(warnings), "checks": checks}
+
+
 # --- partners ------------------------------------------------------------------------
 
 def partners(base: str) -> list[dict[str, Any]]:
@@ -1920,9 +2086,15 @@ def send(base: str, identity_: Mapping[str, Any] | None, *, collection: str, rec
                       f"are new documents (a credit note), not a second copy.",
                       document_id=already["document_id"], outbox_id=already["id"])
     document_id = f"doc-{object_ids.new_uuid4()}"
-    envelope, signature = _signed_envelope(base, doc_id=document_id, doc_type=doc_type,
-                                           sender=_text(me["domain"]), recipient=domain,
-                                           body=body, refs=refs)
+    try:
+        envelope, signature = _signed_envelope(base, doc_id=document_id, doc_type=doc_type,
+                                               sender=_text(me["domain"]), recipient=domain,
+                                               body=body, refs=refs)
+    except ex.EnvelopeError as exc:
+        # Our own record does not make a well-formed document (no lines, a
+        # date or currency missing): say what, rather than fail the request.
+        raise Refusal(409, "not_sendable", "This record does not make a well-formed document: "
+                      + "; ".join(exc.problems) + ".", problems=exc.problems) from exc
     row = {"id": object_ids.new_uuid4(), "document_id": document_id, "document_type": doc_type,
            "partner_domain": domain, "source_collection": collection, "source_record_id": record_id,
            "envelope": json.dumps({"envelope": envelope, "signature": signature}, sort_keys=True,
