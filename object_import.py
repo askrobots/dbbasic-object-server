@@ -84,6 +84,16 @@ Updates (the ``--update-existing`` duplicate path) never touch read-only
 fields, preserved or not -- an existing record's own history shouldn't
 shift just because a repeat import touched other fields on it.
 
+COMPUTED FIELDS AND ROUND-TRIPS: ``export`` emits every field the read API
+returns, computed ones (rollups, formulas) included. A computed value is
+derived by the target, so importing one is meaningless; rather than refuse
+the row (which, in a run with linked collections, cascades into every row
+whose relation points at it), ``run`` drops computed fields and says so in
+the report (``notes``, per collection and per row). A collection config
+with ``"identity": true`` maps each source column that is a schema field to
+the same-named field, so an export is a valid input with no mapping written;
+a column that is not a field stays an unmapped-column error.
+
 SPEC CONFLICTS (13-import-export-spec.md vs. this module, per the task
 that produced it -- the task wins, noted here for the record):
 
@@ -206,6 +216,11 @@ def _normalize_collection_config(name: str, raw: Any, *, base: Path) -> dict[str
         "ignore_fields": list(ignore_fields),
         "value_maps": list(value_maps),
         "constants": dict(constants),
+        # An export is its own input: every source column that is a field of
+        # the schema maps to the same-named field, with no per-column
+        # mapping to write. Columns that are NOT fields stay unmapped (and
+        # are reported as such), so a typo still fails loudly.
+        "identity": bool(raw.get("identity")),
     }
 
 
@@ -430,6 +445,7 @@ class RowOutcome:
     status: str  # "ok" | "exists" | "error" -- validation-time classification, never mutated
     reasons: list[str]
     action: str | None = None  # "created" | "updated" | "skipped" -- set only on a real run
+    notes: list[str] = dataclass_field(default_factory=list)  # non-fatal: e.g. computed fields skipped
 
 
 @dataclass
@@ -443,6 +459,8 @@ class CollectionReport:
     updated: int = 0
     skipped: int = 0
     rows: list[RowOutcome] = dataclass_field(default_factory=list)
+    # Collection-level, non-fatal notes (a computed field was skipped on N rows).
+    notes: list[str] = dataclass_field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -454,6 +472,7 @@ class CollectionReport:
             "created": self.created,
             "updated": self.updated,
             "skipped": self.skipped,
+            "notes": self.notes,
             "rows": [
                 {
                     "row": row.row_number,
@@ -461,6 +480,7 @@ class CollectionReport:
                     "status": row.status,
                     "reasons": row.reasons,
                     "action": row.action,
+                    "notes": row.notes,
                 }
                 for row in self.rows
             ],
@@ -505,9 +525,21 @@ def run_import(
         report = CollectionReport(collection=collection, total=len(source_rows))
         seen_in_file: set[str] = set()
         valid_rows: dict[int, dict[str, Any]] = {}
+        schema_fields = _schema_fields_or_empty(collection, base_dir=base_dir, roots=roots)
+        computed_names = {f["name"] for f in schema_fields if _is_computed_field(f)}
+        if cfg.get("identity"):
+            cfg = _with_identity_mapping(cfg, source_rows, {f["name"] for f in schema_fields})
+        skipped_computed: dict[str, int] = {}
 
         for row_number, source_row in enumerate(source_rows, start=1):
             dest, reasons = map_row(source_row, cfg)
+            # A computed field is derived by the target (a rollup, a
+            # formula): an export carries its value, and importing it would
+            # be refused. It is dropped, and said so -- not an error.
+            dropped = [name for name in dest if name in computed_names]
+            for name in dropped:
+                del dest[name]
+                skipped_computed[name] = skipped_computed.get(name, 0) + 1
             record_id = str(dest.get("id", ""))
 
             if reasons:
@@ -536,12 +568,19 @@ def run_import(
             seen_in_file.add(record_id)
             known_ids[collection].add(record_id)
             status = "exists" if record_id in existing_ids else "ok"
-            report.rows.append(RowOutcome(row_number, record_id, status, []))
+            report.rows.append(RowOutcome(
+                row_number, record_id, status, [],
+                notes=[f"computed field '{name}' skipped (derived by the target)"
+                       for name in dropped]))
             if status == "exists":
                 report.exists += 1
             else:
                 report.ok += 1
             valid_rows[row_number] = dest
+
+        report.notes = [
+            f"computed field '{name}' skipped on {count} row(s): the target derives it"
+            for name, count in sorted(skipped_computed.items())]
 
         if not dry_run:
             _execute_collection(
@@ -558,6 +597,27 @@ def run_import(
         reports.append(report)
 
     return reports
+
+
+def _schema_fields_or_empty(collection: str, *, base_dir: Path,
+                            roots: Iterable[Path] | None) -> list[dict[str, Any]]:
+    try:
+        return list(object_records._schema_fields(collection, base_dir=base_dir, roots=roots))
+    except Exception:  # noqa: BLE001 -- validate_row reports a missing schema itself
+        return []
+
+
+def _with_identity_mapping(cfg: dict[str, Any], source_rows: list[dict[str, Any]],
+                           field_names: set[str]) -> dict[str, Any]:
+    """The config with each source column that names a schema field mapped
+    to itself, unless the config already says what to do with that column."""
+    handled = set(cfg["mapping"]) | set(cfg["extra_fields"]) | set(cfg["ignore_fields"])
+    mapping = dict(cfg["mapping"])
+    for row in source_rows:
+        for column in row:
+            if column not in handled and (column in field_names or column == "id"):
+                mapping[column] = column
+    return {**cfg, "mapping": mapping}
 
 
 def _existing_ids(collection: str, *, base_dir: Path, roots: Iterable[Path] | None) -> set[str]:
@@ -710,6 +770,8 @@ def _print_run_report(reports: list[CollectionReport], *, json_output: bool, dry
         if not dry_run:
             summary += f" -- {report.created} created, {report.updated} updated, {report.skipped} skipped"
         print(summary)
+        for note in report.notes:
+            print(f"  note: {note}")
         for row in report.rows:
             if row.status == "error":
                 print(f"  row {row.row_number} (id={row.id or '?'}): " + "; ".join(row.reasons))
