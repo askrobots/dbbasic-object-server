@@ -55,6 +55,8 @@ From Python (this is what tests/test_try_package.py does):
         box.add_user("bob", roles=["auditor"])
         status, body = box.call("ann", "POST", "/collections/notes/records",
                                 {"title": "hi", "owner_id": "ann"})
+        # after editing the package's files on disk, install the new version
+        # over the same data (an upgrade): box.reinstall("app-notes")
 
 Standard library and this repository only.
 """
@@ -190,6 +192,18 @@ class Sandbox:
             shutil.rmtree(self._tmp, ignore_errors=True)
             self._tmp = None
 
+    def reinstall(self, package_id: str) -> dict[str, Any]:
+        """Install `package_id` again over the data already here, as an upgrade
+        (`allow_replace`): edit the package's files first, then call this, then
+        look at what the old records and the new schema now say."""
+        return object_packages.install_package(
+            package_id,
+            root=self.packages_dir,
+            base_dir=self.data_dir,
+            object_roots=[self.objects_dir],
+            allow_replace=True,
+        )
+
     # -- people ------------------------------------------------------------
 
     def add_user(self, user_id: str, roles: Iterable[str] = ()) -> str:
@@ -289,13 +303,18 @@ def row_title(block: dict[str, Any], record: dict[str, Any]) -> str:
     return "(untitled)"
 
 
-def row_subtitle(block: dict[str, Any], record: dict[str, Any]) -> str:
+def row_subtitle(block: dict[str, Any], record: dict[str, Any],
+                 types: dict[str, str] | None = None) -> str:
+    """A mirror of the subtitle in packages/app-views/objects/site/view_render.py:
+    a blank value draws no line, and a boolean field (per the schema) reads Yes/No."""
     field = block.get("subtitle_field")
     if not field:
         return ""
     value = record.get(field)
-    if value is None:
+    if value is None or str(value).strip() == "":
         return ""
+    if (types or {}).get(field) == "boolean":
+        value = "Yes" if str(value) == "true" else "No"
     label = f"{block['subtitle_label']}: " if block.get("subtitle_label") else ""
     return f"{label}{value}"
 
@@ -335,6 +354,8 @@ def view_rows(box: "Sandbox", user: str, route: str) -> list[str]:
         schema_body = schema.get("schema") if isinstance(schema, dict) else None
         schema_body = schema_body if isinstance(schema_body, dict) else {}
         views_cfg = schema_body.get("views") or {}
+        field_types = {f.get("name"): str(f.get("type") or "").lower()
+                       for f in schema_body.get("fields", []) if isinstance(f, dict)}
         mode = views_cfg.get("list_mode", "")
         sort_field = block.get("sort_by") or "created_at"
         reverse = not (block.get("sort_by") and block.get("sort_dir") == "asc") and block.get("sort") not in ("oldest", "asc")
@@ -351,7 +372,7 @@ def view_rows(box: "Sandbox", user: str, route: str) -> list[str]:
                 lines.append("    " + " | ".join(str(record.get(c, "")) for c in columns))
         else:
             for record in rows[:cap]:
-                subtitle = row_subtitle(block, record)
+                subtitle = row_subtitle(block, record, field_types)
                 lines.append(f"    {row_title(block, record)}" + (f"  /  {subtitle}" if subtitle else ""))
         if len(rows) > cap:
             lines.append(f"    ... {len(rows) - cap} more behind 'Show all'")

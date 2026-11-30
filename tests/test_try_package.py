@@ -233,3 +233,29 @@ def test_rows_shows_what_each_person_would_see_in_a_seeded_list(capsys):
     assert "list notes as ann: 1 row(s)" in out and "    first note" in out
     assert "list notes as bob: 0 row(s)" in out
     assert "no view has the route /nowhere" in out
+
+
+def test_a_blank_subtitle_draws_no_line_and_a_boolean_reads_yes_or_no():
+    block = {"subtitle_field": "pinned", "subtitle_label": "Pinned"}
+    assert try_package.row_subtitle(block, {"pinned": ""}) == ""
+    assert try_package.row_subtitle(block, {"pinned": "  "}) == ""
+    assert try_package.row_subtitle(block, {}) == ""
+    assert try_package.row_subtitle(block, {"pinned": "true"}) == "Pinned: true"   # no schema: as stored
+    types = {"pinned": "boolean"}
+    assert try_package.row_subtitle(block, {"pinned": "true"}, types) == "Pinned: Yes"
+    assert try_package.row_subtitle(block, {"pinned": "false"}, types) == "Pinned: No"
+    assert try_package.row_subtitle(block, {"pinned": ""}, types) == ""
+
+
+def test_the_browser_subtitle_does_what_the_mirror_does():
+    """No JS engine here, so pin the pieces of the real code the mirror copies:
+    view_render skips a blank value and formats a boolean from cfg.fieldTypes,
+    and the list generator is what fills cfg.fieldTypes from the schema."""
+    from pathlib import Path
+    packages = Path(__file__).resolve().parents[1] / "packages"
+    render = (packages / "app-views" / "objects" / "site" / "view_render.py").read_text()
+    assert 'if (v == null || String(v).trim() === "") return "";' in render
+    assert 'cfg.fieldTypes[sf] === "boolean"' in render
+    assert '(String(v) === "true" ? "Yes" : "No")' in render
+    listing = (packages / "app-theme" / "objects" / "site" / "list.py").read_text()
+    assert "cfg.fieldTypes[f.name] = String(f.type" in listing

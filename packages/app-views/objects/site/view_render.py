@@ -292,7 +292,14 @@ function renderList(block, mount) {
   if (block.subtitle_field) {
     const sf = block.subtitle_field;
     const lbl = block.subtitle_label ? String(block.subtitle_label) + ": " : "";
-    cfg.subtitle = (r) => (r[sf] == null ? "" : lbl + String(r[sf]));
+    // A blank value draws no line (never a bare "Pinned:"), and a boolean field
+    // reads Yes/No; list.py fills cfg.fieldTypes from the schema before rows draw.
+    cfg.subtitle = (r) => {
+      const v = r[sf];
+      if (v == null || String(v).trim() === "") return "";
+      const isBool = cfg.fieldTypes && cfg.fieldTypes[sf] === "boolean";
+      return lbl + (isBool ? (String(v) === "true" ? "Yes" : "No") : String(v));
+    };
   }
   // `href_template` points row titles at the collection's REAL detail page
   // when it differs from the naive /{collection}/{id} default -- fin_journals

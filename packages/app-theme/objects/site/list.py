@@ -1010,6 +1010,12 @@ _JS = r"""
       // filters layer on top of it rather than replacing it.
       const baseWhere = cfg.where ? Object.assign({}, cfg.where) : null;
       const resolved = await resolveListMode(collection);
+      // Field types for row text (a view block's subtitle shows a boolean as
+      // Yes/No). Empty when the schema was not fetched: values show as stored.
+      cfg.fieldTypes = {};
+      ((resolved.schema && resolved.schema.fields) || []).forEach((f) => {
+        cfg.fieldTypes[f.name] = String(f.type || "").toLowerCase();
+      });
 
       // Wire filters (enum/boolean) once, before dispatching a mode -- they
       // apply to whichever renderer becomes active.
