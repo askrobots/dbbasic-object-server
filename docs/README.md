@@ -23,6 +23,8 @@ flowchart TB
   boundaries.
 - [quickstart.md](quickstart.md) — a fresh VM to a running server, login, HTTPS
   domain, and a first app in ~30 minutes with `scripts/install.sh`.
+- [CHANGELOG.md](../CHANGELOG.md) — what changed, in plain language, grouped by
+  the business problem each fix solved.
 - [comparisons.md](comparisons.md) — what DBBASIC deletes vs Django/Rails,
   enterprise stacks, JS meta-frameworks, and no-code — and the cost of each.
 - [analytics.md](analytics.md) — first-party, server-side traffic: why a tag

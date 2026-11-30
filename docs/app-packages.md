@@ -36,7 +36,7 @@ else. See [design-system](design-system.md) and the
 
 ## The Suite
 
-Fifty-two packages. They are grouped here by what they are FOR rather than
+Fifty-eight packages. They are grouped here by what they are FOR rather than
 alphabetically, because the grouping is the argument: the money apps share
 one ledger and one composer, the commerce apps share one catalogue and one
 stock log, and nothing in either column needed server code to exist.
