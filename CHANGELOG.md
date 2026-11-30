@@ -22,6 +22,25 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Milestone: two companies' own boxes traded with each other
+
+- **A supplier and a café exchanged a whole purchase cycle, box to box, with
+  nothing retyped.** Each runs its own box. The buyer's purchase order became
+  a draft order at the supplier; a short shipment came back as an amended
+  confirmation and was flagged; the invoice became a bill that only a person
+  pays; the payment notice became a payment only after a manager matched it
+  to the bank; a credit note arrived linked to its bill. Every document is
+  signed with the sending company's key and kept exactly as it arrived.
+  Failed deliveries arrived once, resends and replays were stored once, a key
+  change kept trading, and a forged invoice, a stranger, an edited amount, a
+  stale replay and a disconnected partner were all refused. Most small
+  businesses' software never talks to the other company's at all: orders and
+  invoices travel as PDFs and are retyped. Proven so far in one process
+  without real HTTPS; partial payments, credit notes that reduce balances,
+  units and line-by-line confirmation come next (docs/box-to-box-exchange.md,
+  "Proven" and "What is left"). `1991977` `134c9b3` `3f6f39b` `d1c260b`
+  `25a1528`
+
 ### Who can see and change what
 
 - **A new install let any signed-in user run any action and read any
@@ -234,7 +253,7 @@ Everything after the `2026.11v3` tag.
   recording money received on their own bill, or sent it to a partner in the
   business's name.** Both are now for staff only, and the remittance check
   asks whether the person may record a payment before anything is written. A
-  partner's purchase order never holds stock on the shelf. `9970a92`
+  partner's purchase order never holds stock on the shelf. `25a1528`
 
 ### Getting your data out
 
@@ -253,7 +272,7 @@ Everything after the `2026.11v3` tag.
   never passwords or keys, which are re-issued); verify names any file record
   whose bytes are missing. `fc2e80a` The conformance replay was told a restore
   point now holds three more files `6e9d489`, stated as "three more" rather
-  than two counts, which every new package changed. `429b1de`
+  than two counts, which every new package changed. `09ece66`
 - **An export could not be imported back.** Computed fields are skipped with
   a note instead of failing every row, and an import can map an export's
   columns to themselves. `5cac69d`
@@ -310,7 +329,7 @@ Everything after the `2026.11v3` tag.
   AI: the declarations (DRON), the 58-app suite by area, box-to-box exchange
   and its honest limits, how simulated businesses and research feed the
   changelog, and what is not claimed yet. The module inventory, endpoint list
-  and settings moved out to the docs that already hold them. `db0af85`
+  and settings moved out to the docs that already hold them. `53244a7`
 
 ## 2026.11v3 (2026-11-29)
 

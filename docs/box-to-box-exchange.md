@@ -207,8 +207,57 @@ What goes on the wire is:
   draft orders; invoices become bills waiting for approval and are never
   paid; remittances record nothing until a person confirms them.
 
+## Proven: two companies traded (2026-11-30)
+
+Phase 0 was run as a two-company simulation the day it was built: an AI
+agent played the owners of BeanCo Roasters (supplier) and Brewly (café,
+buyer), each on its own box with its own data, keys and users, plus an
+attacker on a third box that was never connected. Everything went through
+each box's HTTP API; nothing was retyped between the companies.
+
+- Brewly asked to connect, BeanCo accepted; both sides showed connected.
+- Brewly's purchase order (3 lines, 411.00) became a draft sale order at
+  BeanCo with the same lines and total.
+- BeanCo shipped 8 of 10 kg and confirmed 374.00 as "amended"; Brewly's side
+  flagged the difference as attention and left its own order alone.
+- BeanCo's invoice became a supplier bill at Brewly in `received`, paid by
+  nothing but a person.
+- Brewly's remittance waited at BeanCo as awaiting confirmation; a clerk
+  could not confirm it, a manager could, and only then was the payment
+  recorded and BeanCo's invoice settled.
+- BeanCo's credit note for a damaged kilogram arrived linked to the bill it
+  credits.
+- Two failed deliveries were retried with backoff and arrived once; a
+  resend and a byte-for-byte replay were recognised and stored nothing new;
+  BeanCo rotated its key mid-way and kept trading.
+- Refused: an invoice "from BeanCo" signed with the attacker's key
+  (`key_not_pinned`), the attacker's own unconnected domain
+  (`not_a_partner`), BeanCo's real invoice with the amount edited
+  (`bad_signature`), a remittance replayed after the clock window
+  (`stale_delivery`), and an invoice sent after Brewly disconnected BeanCo.
+- Document ids matched on both sides throughout.
+
+Limits of that proof: both boxes ran in one process with an in-process
+transport (sockets blocked), so real HTTPS, DNS and two machines are not yet
+exercised; the delivery pass was ticked by hand instead of by the daemon;
+the bank match was a person's confirmation.
+
 ## What is left
 
+- **Found by the two-company simulation** (phase 1 first):
+  - a bill has no paid amount and a remittance always pays the whole bill,
+    so a 60% payment cannot be expressed;
+  - a credit note reduces neither side's balance, and the seller shows it as
+    a positive balance due;
+  - every line travels as unit `C62` (one), so 10 kg and 10 bags arrive
+    alike; order lines have no unit field;
+  - a confirmation is compared on its response and total, not line by line,
+    and a flagged difference has no action to resolve it;
+  - disconnecting or refusing tells the other side nothing: it still shows
+    the partner connected and the refused invoice open;
+  - setup needs someone who knows the internals: totals stamped by hand on a
+    stock box, the manager role to issue invoices, the private key backed up
+    by hand, the daemon running for anything to be delivered.
 - **Email fallback** (phase 3): not built. A partner without a box gets
   nothing from the exchange.
 - **Phase 1**: despatch advice; three-way match of a bill against the
