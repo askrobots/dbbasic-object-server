@@ -199,8 +199,17 @@ INTENDED: dict[str, tuple[int, int, str, str]] = {
         '{"status": "error", "error": "Record field \'project_id\' references a missing record: '
         'projects/' + _M31B_PROJECT + '"}'),
 }
-# Same status; the body differs only by these replacements (old -> new).
-INTENDED_EDITS: dict[str, list[tuple[str, str]]] = {
+# Same status; the body differs only by these replacements (old -> new, and
+# optionally how many times old occurs; default exactly once).
+#
+# m28 (a package install takes a restore-point backup): the archive now also
+# carries permissions/policy.json and identity/users.tsv + accounts.tsv
+# (docs/http-api-contract.md "Backups"), so the restore point holds three
+# more files.
+INTENDED_EDITS: dict[str, list[tuple]] = {
+    "m28 install package :: POST /packages/hello-world/install": [
+        ('"files": 435,', '"files": 438,', 3),  # the backup, named three times in the answer
+    ],
     _M06 + "order-after :: GET /collections/orders/records/o1_0": [
         ('"subtotal_cents": "10000"', '"subtotal_cents": "11000"'),
         ('"total_cents": "10000"', '"total_cents": "11000"'),
@@ -232,8 +241,8 @@ def _intended(a: tuple, b: tuple) -> bool:
         return (a[1], b[1], a[3], b[3]) == INTENDED[label]
     if label in INTENDED_EDITS:
         body = a[3]
-        for old_text, new_text in INTENDED_EDITS[label]:
-            if body.count(old_text) != 1:
+        for old_text, new_text, *times in INTENDED_EDITS[label]:
+            if body.count(old_text) != (times[0] if times else 1):
                 return False
             body = body.replace(old_text, new_text)
         return a[1] == b[1] and body == b[3]
