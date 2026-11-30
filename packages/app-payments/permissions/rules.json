@@ -38,6 +38,29 @@
       ],
       "object_id": "site_payments",
       "reason": "the bespoke /payments page was deleted in 0.6.0 (the index is a seeded view through site_view_render, which carries its own public grant); no package ships this object, so the grant would make whatever is later created under the id runnable"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "refunds",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "withdrawn in app-payments 0.7.0: it let the customer who owns a payment (checkout and the Stripe webhook record payments owned by the payer) POST a refund of it, which the books then journalled -- money out, decided by the person receiving it. Replaced by an owner-filtered read; refunds are created by role:manager"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "refunds",
+      "reason": "replaced in app-payments 0.7.0 by the same opt-out covering update as well"
     }
   ],
   "rules": [
@@ -59,15 +82,34 @@
       "effect": "allow",
       "principal": "registered",
       "actions": [
-        "create",
-        "read",
-        "update"
+        "read"
       ],
       "collection": "refunds",
       "row_filter": {
         "owner_id": "$user_id"
       },
-      "reason": "signed-in users record and read the refunds they recorded and may correct only what the hook allows. No delete: recorded money does not mutate, so removing a refund is an admin's repair, not an owner's edit"
+      "reason": "a customer reads the refunds made to them. READ ONLY since 0.7.0: a payment is owned by whoever paid it (checkout, the Stripe webhook), so a create grant here let the payer refund themselves and have the books journal it. A customer who wants money back asks through a return (app-returns) or a dispute (app-disputes), and a member of staff decides"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "read",
+        "update"
+      ],
+      "collection": "payments",
+      "reason": "staff read every payment and work them (bounce one, annotate it -- hook_payments lets nobody but an admin change what a payment records). It is also what refunds.payment_id's relation.requires: update asks of a refund's writer, so the staff who refund a customer's payment must hold it"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "refunds",
+      "reason": "refunds are staff work: the role that already issues and corrects invoices (app-invoices) sends money back. hook_refunds still caps every refund at what the payment can give back and lets nobody but an admin change more than the reason; no delete (a deleted refund reopens its headroom)"
     },
     {
       "effect": "allow",
@@ -100,10 +142,11 @@
       "effect": "deny",
       "principal": "owner_fallback",
       "actions": [
+        "update",
         "delete"
       ],
       "collection": "refunds",
-      "reason": "a recorded refund is never deleted by the person who recorded it: deleting one reopens its headroom. No rule grants delete; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for this action only: admins and in-process writers are unaffected"
+      "reason": "a recorded refund is neither edited nor deleted by the person it names as owner, who is usually the customer it paid: deleting one reopens its headroom, and correcting one is staff's (the manager grant above) or an admin's. No rule grants a registered user update or delete; this switches the engine's owner fallback off for both. Admins and in-process writers are unaffected"
     }
   ]
 }

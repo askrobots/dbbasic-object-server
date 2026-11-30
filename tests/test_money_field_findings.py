@@ -107,3 +107,64 @@ def test_the_withdrawn_invoice_grants_are_retracted():
                 "actions": ["create", "read", "update", "delete"],
                 "collection": collection,
                 "row_filter": {"owner_id": "$user_id"}} in retracted
+
+
+# -- 2. app-payments: refunds are staff work ----------------------------------
+
+@pytest.fixture()
+def paid_customer():
+    with Sandbox(["app-payments"]) as box:
+        box.add_user("cust")
+        box.add_user("maria", roles=["manager"])
+        status, body = box.call("admin", "POST", "/collections/invoices/records",
+                                {"number": "INV-1", "customer_name": "Cust",
+                                 "status": "sent", "total_cents": "5000",
+                                 "owner_id": "cust"})
+        assert status == 201
+        box.invoice = body["record"]["id"]
+        status, body = box.call("admin", "POST", "/collections/payments/records",
+                                {"invoice_id": box.invoice, "amount_cents": "5000",
+                                 "received_on": "2026-11-01", "owner_id": "cust"})
+        assert status == 201, body
+        box.payment = body["record"]["id"]
+        yield box
+
+
+def test_a_customer_cannot_refund_their_own_payment(paid_customer):
+    """POST /collections/refunds as the payment's owner answered 201 and the
+    books journalled it: money out, decided by the person receiving it.
+    Customer-initiated refunds go through returns and disputes, which a
+    member of staff decides."""
+    box = paid_customer
+    status, body = box.call("cust", "POST", "/collections/refunds/records",
+                            {"payment_id": box.payment, "amount_cents": "5000",
+                             "refunded_on": "2026-11-02"})
+    assert status == 403, body
+    status, body = box.call("admin", "GET",
+                            f"/collections/refunds/records?payment_id={box.payment}")
+    assert body["records"] == []
+
+
+def test_staff_refund_and_the_customer_reads_it(paid_customer):
+    box = paid_customer
+    status, body = box.call("maria", "POST", "/collections/refunds/records",
+                            {"payment_id": box.payment, "amount_cents": "2000",
+                             "refunded_on": "2026-11-02", "owner_id": "maria"})
+    assert status == 201, body
+    refund = body["record"]["id"]
+    # the customer's refund rows are theirs to read, never to edit
+    status, body = box.call("admin", "PUT", f"/collections/refunds/records/{refund}",
+                            {"owner_id": "cust"})
+    assert status == 200, body
+    status, body = box.call("cust", "GET", f"/collections/refunds/records/{refund}")
+    assert status == 200 and body["record"]["amount_cents"] == "2000"
+    status, body = box.call("cust", "PUT", f"/collections/refunds/records/{refund}",
+                            {"reason": "changed my mind"})
+    assert status == 403, body
+
+
+def test_the_withdrawn_refund_grant_is_retracted():
+    retracted = _retracted("app-payments")
+    assert {"effect": "allow", "principal": "registered",
+            "actions": ["create", "read", "update"], "collection": "refunds",
+            "row_filter": {"owner_id": "$user_id"}} in retracted

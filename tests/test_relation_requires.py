@@ -47,7 +47,12 @@ def box():
         # since app-invoices 0.15.0 (a machine-raised invoice's owner is the
         # customer it bills), so the clerk who issues one holds role:manager.
         sandbox.add_user("ann", roles=["manager"])
-        sandbox.add_user("mallory")
+        # Since app-payments 0.7.0 no plain registered user may file a refund
+        # at all (a payment's owner is the payer). mallory holds a role that
+        # files refunds of her own and nothing else, which is the shape the
+        # pointer check below has to hold against: a writer allowed to create
+        # the row, pointing it at a payment she has nothing to do with.
+        sandbox.add_user("mallory", roles=["clerk"])
         sandbox.add_user("carol", roles=["auditor"])
         sandbox.add_user("bea", roles=["bookkeeper"])
         _grant(sandbox, {"effect": "allow", "principal": "role:auditor", "actions": ["read"],
@@ -58,6 +63,9 @@ def box():
         _grant(sandbox, {"effect": "allow", "principal": "role:auditor", "actions": ["create"],
                          "collection": "refunds", "row_filter": {"owner_id": "$user_id"},
                          "reason": "test: an auditor may file refunds of their own"})
+        _grant(sandbox, {"effect": "allow", "principal": "role:clerk", "actions": ["create"],
+                         "collection": "refunds", "row_filter": {"owner_id": "$user_id"},
+                         "reason": "test: a clerk may file refunds of their own"})
         yield sandbox
 
 
@@ -123,8 +131,8 @@ def test_a_registered_user_cannot_record_a_payment_against_another_users_invoice
 
 
 def test_the_person_who_recorded_the_payment_still_refunds_it(box):
-    """The shipped rule's intent -- signed-in users record refunds of the
-    payments they recorded -- is unchanged, ceiling and all."""
+    """The person who recorded the payment (staff: role:manager since
+    app-payments 0.7.0) refunds it, ceiling and all."""
     _, payment_id = _ann_paid_invoice(box)
     status, body = _refund(box, "ann", payment_id, amount=4000)
     assert status == 201, body

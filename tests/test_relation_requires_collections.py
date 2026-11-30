@@ -298,4 +298,8 @@ def test_every_collection_with_a_requirement_is_probed():
     """A requirement on a collection no registered user may write is real
     (an operator may grant one) but has nothing to probe here; the list is
     the shipped ones a registered user can reach."""
-    assert "refunds" in PROBED and "payments" in PROBED and "stock_moves" in PROBED
+    assert "payments" in PROBED and "stock_moves" in PROBED
+    # Refunds are staff-only since app-payments 0.7.0 (no registered create or
+    # update), so their pointer check is pinned in tests/test_relation_requires.py
+    # with a role granted create, rather than probed here.
+    assert "refunds" not in PROBED
