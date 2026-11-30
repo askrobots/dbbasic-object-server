@@ -1,12 +1,23 @@
 {
+  "retracted": [
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "pickup_slots", "reason": "replaced in 0.1.3 by the same opt-out covering update as well"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update"], "collection": "pickup_slots", "reason": "withdrawn in 0.1.3: it let any signed-in customer of a public shop raise a slot's capacity, reopen a closed window, rewrite orders_taken or post a window of their own onto the public time picker (bug-reports 2026-11-30, café run). Slots are shop configuration; customers read them and the checkout counts them as a trusted writer"}
+  ],
   "rules": [
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["delete"], "collection": "pickup_slots", "reason": "a window somebody may have booked into is closed with is_open=false, never deleted. No rule grants this; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for these actions only: an explicit grant still grants, and admins and in-process writers are unaffected"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "pickup_slots", "reason": "a window somebody may have booked into is closed with is_open=false, never deleted; and it is edited by the shop's managers, not by whoever happens to be named as its owner -- a manager who created a slot and has since lost the role must not keep editing it through the fallback. No rule grants delete; this switches the fallback off for these actions only: the manager grant still grants update, and admins and in-process writers are unaffected"},
     {
       "effect": "allow",
       "principal": "registered",
+      "actions": ["read"],
+      "collection": "pickup_slots",
+      "reason": "the board of collection windows is shop-wide furniture, read by every storefront render, so it is deliberately NOT row-filtered to an owner the way orders and shipments are. READ ONLY: on a public shop every customer is a registered user, and a grant of update here let any of them raise a slot's capacity or rewrite orders_taken through PUT /collections/pickup_slots/records/{id}. Writing the board is the manager rule below; counting a booking is action_checkout, a trusted server-side writer that asks no rule"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
       "actions": ["create", "read", "update"],
       "collection": "pickup_slots",
-      "reason": "the board of collection windows is shop-wide furniture, not one person's paperwork: it is read by every storefront render and edited by whoever is on shift, so it is deliberately NOT row-filtered to an owner the way orders and shipments are -- a slot owned by whoever happened to be signed in when the generator last ran would be invisible to the person actually standing at the counter. No delete, for the same reason a shipment has none: a window somebody has already booked into cannot be made not to have existed, and the way to stop taking orders for it is is_open=false, which keeps the orders that are already in it"
+      "reason": "whoever runs the shift opens, closes and resizes windows -- the same role that already makes the shop's other operational calls (role:manager in app-invoices, app-timers, app-nav). No delete, for the same reason a shipment has none: a window somebody has already booked into cannot be made not to have existed, and the way to stop taking orders for it is is_open=false, which keeps the orders that are already in it"
     },
     {
       "effect": "allow",

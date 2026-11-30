@@ -241,7 +241,7 @@ OPTED_OUT = {
     "conversions": ("app-analytics", {"update", "delete"}),
     "disputes": ("app-disputes", {"delete"}),
     "page_views": ("app-analytics", {"update", "delete"}),
-    "pickup_slots": ("app-pickup", {"delete"}),
+    "pickup_slots": ("app-pickup", {"update", "delete"}),
     "project_access": ("app-projects", {"update"}),
     "promotion_redemptions": ("app-promotions", {"update", "delete"}),
     "promotions": ("app-promotions", {"delete"}),
