@@ -1,9 +1,9 @@
 {
   "name": "promotion_redemptions",
   "title": "Promotion Redemptions",
-  "version": 1,
+  "version": 2,
   "storage": "append",
-  "description": "One row per use of a code, append-only: these rows ARE the redemption count (promotions.redemptions_used is a rollup over them), so a row is never edited or deleted -- a use given back is a compensating record on the order that gave it back, exactly as refunds correct payments and reversing journals correct postings (docs/logic-decisions.md #3). The load-bearing property is that THE TERMS ARE STAMPED HERE: kind, value, minimum_spend_cents and stacking are copied off the promotion at the moment somebody redeems it, so editing the promotion next month changes what the NEXT shopper gets and nothing else. Without that stamp, a shop that raises SPRING20 from 10% to 20% silently restates every receipt already issued under it, and the customer asking why their order shows one number and the promotion page shows another is right to be confused. discount_cents is the money that actually came off, computed once by object_promotions.discount_for and recorded rather than recomputed: a number rederived later from terms that have since moved is the very drift this row exists to prevent. code_used is stored upper-cased -- the comparison form -- because that is what a fold over these rows matches on.",
+  "description": "One row per use of a code, append-only: these rows ARE the redemption count (promotions.redemptions_used is a rollup over them), so a row is never edited or deleted -- a use given back is a compensating record on the order that gave it back, exactly as refunds correct payments and reversing journals correct postings (docs/logic-decisions.md #3). The load-bearing property is that THE TERMS ARE STAMPED HERE: kind, value, minimum_spend_cents and stacking are copied off the promotion at the moment somebody redeems it, so editing the promotion next month changes what the NEXT shopper gets and nothing else. Without that stamp, a shop that raises SPRING20 from 10% to 20% silently restates every receipt already issued under it, and the customer asking why their order shows one number and the promotion page shows another is right to be confused. discount_cents is the money that actually came off, computed once by object_promotions.discount_for and recorded rather than recomputed: a number rederived later from terms that have since moved is the very drift this row exists to prevent. The overall cap and the per-customer limit are enforced INSIDE the write lock (locked_checks redemption_caps): checkout's own gate is a read before the write, and twenty concurrent shoppers all passed it. The per-customer key is object_promotions.customer_key (lower-case, plus-tag stripped). code_used is stored upper-cased -- the comparison form -- because that is what a fold over these rows matches on.",
   "fields": [
     {"name": "id"},
     {"name": "promotion_id", "required": true, "label": "Promotion",
@@ -32,6 +32,15 @@
     {"name": "owner_id", "type": "text", "label": "Owner"},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Recorded"}
   ],
+  "locked_checks": [
+    {"name": "redemption_caps",
+     "object": "hook_promotion_redemptions",
+     "function": "LOCKED_CHECK",
+     "reads": ["promotions"],
+     "lock": "promotion_redemptions",
+     "on": {"create": true, "update": false, "delete": false}}
+  ],
+  "hooks": {"before_write": "hook_promotion_redemptions"},
   "forms": {"default": {"fields": ["promotion_id", "code_used", "order_id",
                                     "customer_email", "discount_cents"]}},
   "views": {"list_mode": "table",

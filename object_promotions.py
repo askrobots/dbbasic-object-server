@@ -219,17 +219,63 @@ def redemptions_of(promo: dict | None, redemptions: Iterable[dict]) -> list[dict
             if _text(row.get("promotion_id")) == promotion_id]
 
 
+def customer_key(email: Any) -> str:
+    """The person a per-customer limit counts, from an email address.
+
+    Lower-cased and trimmed (the same address with a capital letter is the
+    same person), and with any plus-tag stripped from the local part:
+    `ada+spring@example.com` and `ada@example.com` are one mailbox, and a
+    limit that a `+1`, `+2`... suffix walks around is not a limit.
+
+    Deliberately NOT done: removing dots from the local part (only some
+    providers ignore them, and treating `a.b@` and `ab@` as one person
+    would refuse two real people at the others), or following domain
+    aliases. A determined shopper with a second mailbox is out of scope
+    for an email-keyed limit; a casual `+tag` or Shift key is not.
+    Stored rows keep the address as typed; both sides are keyed here at
+    comparison time, so rows written before this rule are counted too.
+    """
+    text = _text(email).lower()
+    local, at, domain = text.rpartition("@")
+    if not at:
+        return text
+    return local.split("+", 1)[0] + "@" + domain
+
+
 def customer_redemptions(promo: dict | None, redemptions: Iterable[dict],
                          customer_email: Any) -> list[dict]:
-    """This customer's uses of this promotion, matched case-insensitively
-    on the email -- the same address typed with a capital letter is the
-    same person, and a per-customer limit that Shift keys around is not a
-    limit."""
-    email = _text(customer_email).lower()
-    if not email:
+    """This customer's uses of this promotion, matched on customer_key."""
+    key = customer_key(customer_email)
+    if not key:
         return []
     return [row for row in redemptions_of(promo, redemptions)
-            if _text(row.get("customer_email")).lower() == email]
+            if customer_key(row.get("customer_email")) == key]
+
+
+def capacity_blockers(promo: dict | None, customer_email: Any,
+                      redemptions: Iterable[dict]) -> list[str]:
+    """The reasons a code is USED UP: its overall cap and its per-customer
+    limit, nothing else. The one place those two rules are written; both
+    `blockers` (the early, advisory answer) and the schema's locked check
+    (the answer inside the write lock) call it, so they cannot drift."""
+    if promo is None:
+        return []
+    used = redemptions_of(promo, redemptions)
+    shown = normalize_code(promo.get("code"))
+    reasons: list[str] = []
+    cap = max(0, _int(promo.get("max_redemptions")))
+    if cap and len(used) >= cap:
+        reasons.append(f"The code {shown} has been used {len(used)} times and "
+                       f"its limit is {cap}.")
+    per_customer = max(0, _int(promo.get("per_customer_limit")))
+    if per_customer:
+        mine = customer_redemptions(promo, used, customer_email)
+        if len(mine) >= per_customer:
+            reasons.append(
+                f"The code {shown} has already been used {len(mine)} times by "
+                f"{_text(customer_email)} and allows {per_customer} per "
+                f"customer.")
+    return reasons
 
 
 def blockers(promo: dict | None, subtotal_cents: Any, customer_email: Any,
@@ -272,19 +318,7 @@ def blockers(promo: dict | None, subtotal_cents: Any, customer_email: Any,
         reasons.append(f"The code {shown} needs a basket of at least "
                        f"{minimum / 100:.2f}; this one is {subtotal / 100:.2f}.")
 
-    cap = max(0, _int(promo.get("max_redemptions")))
-    if cap and len(used) >= cap:
-        reasons.append(f"The code {shown} has been used {len(used)} times and "
-                       f"its limit is {cap}.")
-
-    per_customer = max(0, _int(promo.get("per_customer_limit")))
-    if per_customer:
-        mine = customer_redemptions(promo, used, customer_email)
-        if len(mine) >= per_customer:
-            reasons.append(
-                f"The code {shown} has already been used {len(mine)} times by "
-                f"{_text(customer_email)} and allows {per_customer} per "
-                f"customer.")
+    reasons.extend(capacity_blockers(promo, customer_email, used))
 
     stacking = _text(promo.get("stacking")) or "never"
     combined = [normalize_code(other) for other in others

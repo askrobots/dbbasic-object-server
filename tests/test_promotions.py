@@ -370,6 +370,25 @@ def checkout(objects_root, **payload):
                objects_root)
 
 
+def cart_items_for(data_dir, cart_id, token, item_id, product_id="p1", cents=10000):
+    """An extra open basket holding one unit of a product."""
+    object_records.create_collection_record(
+        "carts", {"id": cart_id, "session_token": token, "status": "open",
+                  "currency": "USD", "owner_id": "shop"}, base_dir=data_dir)
+    object_records.create_collection_record(
+        "cart_items", {"id": item_id, "cart_id": cart_id, "product_id": product_id,
+                       "description": "Enamel Mug", "quantity": "1",
+                       "unit_price_cents": str(cents), "owner_id": "shop"},
+        base_dir=data_dir)
+
+
+def checkout_as(objects_root, token, email, **payload):
+    payload.setdefault("today", TODAY)
+    return run("action_checkout",
+               {"session_token": token, "customer_email": email, **payload},
+               objects_root)
+
+
 def basket_of(objects_root, data_dir, cents=10000, quantity=1):
     product(data_dir, "p1", "Enamel Mug", cents)
     stock_in(data_dir, "p1", 10)

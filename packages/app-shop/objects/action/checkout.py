@@ -1532,6 +1532,62 @@ def POST(request):
         _release_the_cart(base, claimed, order_id)
         raise
 
+    # The redemption, with the TERMS STAMPED ON IT -- written right after the
+    # order row and BEFORE its lines, the invoice or any stock effect,
+    # because it is where the code's caps are decided. The gate above is a
+    # read, so any number of concurrent shoppers pass it; the cap and the
+    # per-customer limit are a schema locked check inside this write's lock
+    # (app-promotions hook_promotion_redemptions), so exactly the allowed
+    # number of redemptions land. The redemption cannot come first (it
+    # relates to the order, which must exist), so a refusal here takes back
+    # the bare draft order, which has nothing hanging off it yet, and
+    # releases the basket's claim: the shopper is told, nothing is billed.
+    # Any OTHER failure to record is forgiving as before: a code that
+    # cannot be recorded must not cost the shopper the order -- the
+    # discount is already in the totals and a missing row undercounts.
+    redemption_id = ""
+    redemption_error = ""
+    if promo["promo"] and summary["discount_cents"]:
+        redemption_id = object_ids.new_uuid4()
+        try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+            object_records.create_collection_record(
+                "promotion_redemptions",
+                {
+                    "id": redemption_id,
+                    # Everything object_promotions.terms() hands back is
+                    # the promotion AS IT WAS: kind, value, minimum and
+                    # stacking. Editing the promotion next month therefore
+                    # changes what the next shopper gets and restates
+                    # nothing anybody has already been given (doctrine #1).
+                    **object_promotions.terms(promo["promo"]),
+                    "order_id": order_id,
+                    "customer_email": email,
+                    # The money that actually came off, recorded rather
+                    # than rederivable: a number recomputed later from
+                    # terms that have since moved is exactly the drift the
+                    # stamp exists to prevent.
+                    "discount_cents": str(summary["discount_cents"]),
+                    "redeemed_at": datetime.now().isoformat(timespec="seconds"),
+                    "owner_id": _text(cart.get("owner_id")),
+                },
+                base_dir=base, actor=ACTOR)
+        except object_records.CheckRefusedError as exc:
+            try:
+                # access: guest checkout: taking back the draft order this very request just created
+                object_records.delete_collection_record(
+                    "orders", order_id, base_dir=base, actor=ACTOR)
+            except Exception:
+                pass
+            _release_the_cart(base, claimed, order_id)
+            sentence = str(exc)
+            return {"status": exc.status if exc.status in (409, 503) else 409,
+                    "error": sentence, "money_problems": [sentence],
+                    "promo_problems": [sentence]}
+        except Exception as exc:
+            redemption_id = ""
+            redemption_error = str(exc)[:200]
+
     # The per-line instruction and its delta, carried straight through --
     # see the module docstring. Same schema-aware posture as everything
     # else here: an app-orders that predates the columns costs the cook a
@@ -1578,44 +1634,6 @@ def POST(request):
     # that was never created would be a queue full of ghosts.
     backordered = _record_backorders(base, blockers["backordered"], order_id,
                                      line_ids, email, today, cart)
-
-    # The redemption, with the TERMS STAMPED ON IT. Written once the order
-    # exists, because a redemption naming an order that was never created
-    # is a used-up code against nothing. Wrapped, because a code that
-    # cannot be recorded must not cost the shopper the order they just
-    # placed -- the discount is already in the totals above, and a missing
-    # redemption row is visible (and its absence undercounts, which is the
-    # forgiving direction) where a lost order is not.
-    redemption_id = ""
-    redemption_error = ""
-    if promo["promo"] and summary["discount_cents"]:
-        redemption_id = object_ids.new_uuid4()
-        try:
-            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-            object_records.create_collection_record(
-                "promotion_redemptions",
-                {
-                    "id": redemption_id,
-                    # Everything object_promotions.terms() hands back is
-                    # the promotion AS IT WAS: kind, value, minimum and
-                    # stacking. Editing the promotion next month therefore
-                    # changes what the next shopper gets and restates
-                    # nothing anybody has already been given (doctrine #1).
-                    **object_promotions.terms(promo["promo"]),
-                    "order_id": order_id,
-                    "customer_email": email,
-                    # The money that actually came off, recorded rather
-                    # than rederivable: a number recomputed later from
-                    # terms that have since moved is exactly the drift the
-                    # stamp exists to prevent.
-                    "discount_cents": str(summary["discount_cents"]),
-                    "redeemed_at": datetime.now().isoformat(timespec="seconds"),
-                    "owner_id": _text(cart.get("owner_id")),
-                },
-                base_dir=base, actor=ACTOR)
-        except Exception as exc:
-            redemption_id = ""
-            redemption_error = str(exc)[:200]
 
     # The cart was CLAIMED for this order before anything was written (see
     # _claim_the_cart); this stamp finishes the job -- the terminal status
