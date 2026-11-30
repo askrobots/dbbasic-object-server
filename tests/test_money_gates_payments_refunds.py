@@ -166,7 +166,8 @@ def test_an_admin_can_correct_a_payment_amount_within_the_same_ceiling(tmp_path,
 def test_an_admin_with_a_session_rather_than_the_token_is_an_admin_too(tmp_path, monkeypatch):
     site = build_site(tmp_path, monkeypatch,
                       ["app-views", "app-settings", "app-invoices", "app-payments"],
-                      users=("ann", "root"), roles={"root": ["admin"]}, handlers=True)
+                      users=("ann", "root"), roles={"ann": ["manager"], "root": ["admin"]},
+                      handlers=True)
     ok(site.post("invoices", "ann", {"id": "inv1", "number": "INV-1", "customer_name": "Acme"}),
        "invoice")
     ok(site.post("invoice_lines", "ann", {"id": "l1", "invoice_id": "inv1", "description": "work",

@@ -33,7 +33,9 @@ from pathlib import Path
 
 import pytest
 
+import object_field_permissions
 import object_ids
+import object_permissions
 import object_records
 from scripts.try_package import Sandbox
 
@@ -179,6 +181,22 @@ def parent(box, owner, collection, cache):
     return cache[key]
 
 
+def registered_may_write(field, owner="ann"):
+    """Whether the field's schema permissions let a plain signed-in owner of
+    the row write it. A pointer they may not write at all (invoice_lines.
+    invoice_id since app-invoices 0.15.0) has no relation check to probe:
+    the field permission refuses it first, for ann as much as for mallory."""
+    access = object_field_permissions.field_access(
+        field, subject=object_permissions.PermissionSubject(user_id=owner),
+        policy=object_permissions.PermissionPolicy(access_mode="role_based"),
+        record={"owner_id": owner})
+    return access in (None, object_field_permissions.EDIT)
+
+
+def _field(collection, name):
+    return next(f for f in SCHEMAS[collection][1].get("fields", []) if f.get("name") == name)
+
+
 def payload(box, owner, collection, field_name, parent_id, cache):
     """A complete HTTP body for `collection`: required fields filled, other
     required pointers at the writer's own parents, `field_name` at parent_id."""
@@ -200,6 +218,12 @@ def payload(box, owner, collection, field_name, parent_id, cache):
         elif field.get("required"):
             body[name] = _value(field)
     body.update(OVERRIDES.get(collection, {}))
+    # Only what a signed-in owner may write: a staff-only field (an
+    # invoice's status and total since app-invoices 0.15.0) would be refused
+    # for its own sake and hide the pointer check this probes.
+    body = {name: value for name, value in body.items()
+            if name == "owner_id" or name not in {f["name"] for f in schema.get("fields", [])}
+            or registered_may_write(_field(collection, name), owner)}
     body[field_name] = parent_id
     return body
 
@@ -238,6 +262,8 @@ def probe(box, collection):
     results = []
     for coll, field_name, target, action in REQUIREMENTS:
         if coll != collection:
+            continue
+        if not registered_may_write(_field(coll, field_name)):
             continue
         anns = parent(box, "ann", target, cache)
         readable = box.call("mallory", "GET", f"/collections/{target}/records/{anns}")[0] == 200

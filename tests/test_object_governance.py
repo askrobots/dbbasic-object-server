@@ -22,7 +22,8 @@ ROOTS = [PACKAGES / "app-payments" / "objects", PACKAGES / "app-invoices" / "obj
 
 def setup_env(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
-    for pkg, name in (("app-invoices", "invoices"), ("app-payments", "payments")):
+    for pkg, name in (("app-invoices", "invoices"), ("app-payments", "payments"),
+                      ("app-tasks", "tasks")):
         stage_collection(data_dir, pkg, name)
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
     return data_dir
@@ -49,8 +50,12 @@ def test_governs_reads_transitions_with_their_guards(tmp_path, monkeypatch):
     moves = info["declarations"]["transitions"]["status"]
     targets = {t["to"] for t in moves["draft"]}
     assert targets == {"sent", "void"}
-    # guards travel with the edge -- who may make the move is part of the map
-    assert moves["draft"][0]["when"] == {"owner_id": "$user_id"}
+    # guards travel with the edge -- who may make the move is part of the map.
+    # (invoices dropped its owner guards in app-invoices 0.15.0: who may move
+    # an invoice is a staff field permission now, so tasks carries the example.)
+    tasks = object_governance.governs("tasks", base_dir=data_dir, roots=ROOTS)
+    draft = tasks["declarations"]["transitions"]["status"]["draft"]
+    assert draft[0]["when"] == {"owner_id": "$user_id"}
 
 
 def test_handles_parser_accepts_the_real_source_shape(tmp_path, monkeypatch):
@@ -75,8 +80,10 @@ def test_mermaid_compiles_states_guards_gates_and_reactions(tmp_path, monkeypatc
     assert source.count('system_books[/"system_books"/]') == 1
 
     invoices = object_governance.workflow_mermaid("invoices", base_dir=data_dir, roots=ROOTS)
-    assert 'invoices_draft -->|"owner_id=$user_id"| invoices_sent' in invoices
+    assert "invoices_draft --> invoices_sent" in invoices   # an unguarded edge
     assert "system_invoice_portal_link" in invoices
+    tasks = object_governance.workflow_mermaid("tasks", base_dir=data_dir, roots=ROOTS)
+    assert 'tasks_draft -->|"owner_id=$user_id"| tasks_open' in tasks
 
 
 def test_missing_layers_report_as_empty_not_as_errors(tmp_path, monkeypatch):
@@ -157,9 +164,10 @@ def test_flow_page_renders_the_compiled_picture(tmp_path, monkeypatch):
     detail = _flow({"_identity": {"user_id": "dan"}, "collection": "invoices"})
     body = detail["body"]
     assert "<svg" in body                      # the drawn state machine
-    assert "owner_id = $user_id" in body       # guards are readable, not hidden
     assert "system_books" in body              # reactions listed
     assert "flowchart LR" in body              # mermaid source for reuse
+    guarded = _flow({"_identity": {"user_id": "dan"}, "collection": "tasks"})["body"]
+    assert "owner_id = $user_id" in guarded    # guards are readable, not hidden
 
 
 def test_flow_page_shows_the_rules_enforced_inside_the_write_lock(tmp_path, monkeypatch):

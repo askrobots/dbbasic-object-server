@@ -1,23 +1,24 @@
 {
   "retracted": [
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_invoices", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"},
-    {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_invoice_view", "reason": "an earlier version's grant for an object this package no longer ships"}
+    {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_invoice_view", "reason": "an earlier version's grant for an object this package no longer ships"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "invoices", "row_filter": {"owner_id": "$user_id"}, "reason": "withdrawn in 0.15.0: a machine-raised invoice is owned by the customer it bills, and delete let that customer erase what they owe (an issued invoice is voided, never deleted). Replaced by the same grant without delete"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "invoice_lines", "row_filter": {"owner_id": "$user_id"}, "reason": "withdrawn in 0.15.0: deleting a line of a customer-owned invoice restated the bill. Replaced by the same grant without delete"}
   ],
   "rules": [
     {
-      "effect": "allow",
-      "principal": "registered",
-      "actions": [
-        "create",
-        "read",
-        "update",
-        "delete"
-      ],
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": ["delete"],
       "collection": "invoices",
-      "row_filter": {
-        "owner_id": "$user_id"
-      },
-      "reason": "signed-in users manage invoices, quotes, and credit notes they created"
+      "reason": "an issued invoice is voided, never deleted, and the person an invoice names as owner is, on a machine-raised one, the customer it bills. No rule grants delete; this switches the engine's owner fallback off for it, so the owner cannot erase the debt. Admins and in-process writers are unaffected"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": ["delete"],
+      "collection": "invoice_lines",
+      "reason": "removing a line restates the bill it belongs to, and the line's owner is the invoice's owner -- on a machine-raised invoice, the customer. No rule grants delete; this switches the owner fallback off for it. Admins and in-process writers are unaffected"
     },
     {
       "effect": "allow",
@@ -25,14 +26,49 @@
       "actions": [
         "create",
         "read",
-        "update",
-        "delete"
+        "update"
+      ],
+      "collection": "invoices",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "signed-in users read the invoices, quotes and credit notes that are theirs, and may draft one. What they may change is narrowed by the schema's field permissions: the status, the dates, the totals, the dunning stamps and the tokens are staff's (role:manager, role:admin) and the platform's reactions', because the owner of a checkout or subscription invoice is the customer being billed. No delete (0.15.0)"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "create",
+        "read",
+        "update"
       ],
       "collection": "invoice_lines",
       "row_filter": {
         "owner_id": "$user_id"
       },
-      "reason": "signed-in users manage line items on documents they created"
+      "reason": "signed-in users read the lines of their own documents. Which invoice a line is on and everything it charges are staff-only field permissions in invoice_lines.json; no delete (0.15.0)"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "invoices",
+      "reason": "billing staff: the role that already decides when approved hours go out as an invoice (action_generate_tm_invoice) sends, voids and corrects invoices, including the customer-owned ones checkout and the subscription biller raise. Not delete: an issued invoice is voided"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "create",
+        "read",
+        "update"
+      ],
+      "collection": "invoice_lines",
+      "reason": "billing staff write the lines of any invoice; the totals handler restamps the header from them"
     },
     {
       "effect": "allow",

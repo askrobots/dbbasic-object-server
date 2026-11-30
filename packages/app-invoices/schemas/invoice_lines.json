@@ -1,8 +1,8 @@
 {
   "name": "invoice_lines",
   "title": "Invoice Lines",
-  "version": 2,
-  "description": "Line items belonging to one invoice/quote/credit note. line_total_cents and line_tax_cents are stamped by the invoice_totals handler on every create/update/delete. See plan/vocabulary/20-invoice-spec.md. v2: invoice_id declares relation.requires update. A registered user's own line could be added to anybody's invoice, changing what that customer is billed.",
+  "version": 3,
+  "description": "Line items belonging to one invoice/quote/credit note. line_total_cents and line_tax_cents are stamped by the invoice_totals handler on every create/update/delete. See plan/vocabulary/20-invoice-spec.md. v2: invoice_id declares relation.requires update. A registered user's own line could be added to anybody's invoice, changing what that customer is billed. v3: what a line charges is staff's to set. A line on a customer-owned invoice (checkout, the subscription biller) is owned by that customer, and v2 let them PUT unit_price_cents=0 and have the totals handler restate the bill. invoice_id and every quantity, price, rate and stamped amount are field permissions {edit: role:manager, role:admin; default: read}; the totals handler writes in process and is untouched.",
   "fields": [
     {
       "name": "id"
@@ -15,9 +15,17 @@
       "relation": {
         "collection": "invoices",
         "display_field": "number",
-     "requires": "update"},
+        "requires": "update"
+      },
       "label": "Invoice",
-      "help": "Set once at creation and not intended to change after. Not schema read_only -- see dbbasic-package.json's description for why (a required, client-submitted-at-creation field cannot also be read_only on this platform: the server rejects any client submission of a read_only field, even the first one)."
+      "help": "Set once at creation and not intended to change after. Not schema read_only -- see dbbasic-package.json's description for why (a required, client-submitted-at-creation field cannot also be read_only on this platform: the server rejects any client submission of a read_only field, even the first one).",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "description",
@@ -34,45 +42,94 @@
       "type": "number",
       "default": "1",
       "label": "Quantity",
-      "help": "A count/measure, not money -- may be fractional (e.g. 2.5 hours). This is the one deliberate use of a float-shaped field in this package; every *_cents field stays integer."
+      "help": "A count/measure, not money -- may be fractional (e.g. 2.5 hours). This is the one deliberate use of a float-shaped field in this package; every *_cents field stays integer.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "unit_price_cents",
       "type": "integer",
       "required": true,
-      "label": "Unit Price (cents)"
+      "label": "Unit Price (cents)",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "discount_bps",
       "type": "integer",
       "label": "Discount %",
-      "help": "A negotiated reduction on THIS line, in basis points (1000 = 10%). Not a promotion -- a promo code applies to the whole basket and is rounded once (app-promotions); this comes off one row and prints beside it. Tax is charged on the discounted amount, because a discount on goods reduces the taxable base. A flat per-unit reduction is a negative modifier_cents; the percentage is what nothing else could express."
+      "help": "A negotiated reduction on THIS line, in basis points (1000 = 10%). Not a promotion -- a promo code applies to the whole basket and is rounded once (app-promotions); this comes off one row and prints beside it. Tax is charged on the discounted amount, because a discount on goods reduces the taxable base. A flat per-unit reduction is a negative modifier_cents; the percentage is what nothing else could express.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "line_discount_cents",
       "type": "integer",
       "label": "Discount",
-      "help": "Computed from discount_bps."
+      "help": "Computed from discount_bps.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "line_total_cents",
       "type": "integer",
       "default": "0",
       "label": "Line Total (cents)",
-      "help": "Stamped by invoice_totals: floor(quantity * unit_price_cents). Never user-entered."
+      "help": "Stamped by invoice_totals: floor(quantity * unit_price_cents). Never user-entered.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "tax_rate_bps",
       "type": "integer",
       "label": "Tax Rate (bps)",
-      "help": "Basis points, e.g. 825 = 8.25%. Optional; blank or 0 means no tax on this line."
+      "help": "Basis points, e.g. 825 = 8.25%. Optional; blank or 0 means no tax on this line.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "line_tax_cents",
       "type": "integer",
       "default": "0",
       "label": "Line Tax (cents)",
-      "help": "Stamped by invoice_totals: line_total_cents * tax_rate_bps // 10000 (floor, not round)."
+      "help": "Stamped by invoice_totals: line_total_cents * tax_rate_bps // 10000 (floor, not round).",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "owner_id",

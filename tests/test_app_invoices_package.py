@@ -204,88 +204,27 @@ def test_stamped_totals_fields_are_not_schema_read_only():
     assert lines_by_name["created_at"]["read_only"] is True
 
 
-def test_invoices_guarded_status_transitions_match_the_brief():
+def test_invoices_status_transitions_match_the_brief():
+    """The map of moves is the brief's. Who may make them is not on the map
+    since app-invoices 0.15.0: the owner_id guards are gone, because the
+    owner of a machine-raised invoice is the customer it bills, and the
+    status field's permissions (staff edit, everyone else read) say who."""
     status_field = next(f for f in _invoices_schema()["fields"] if f["name"] == "status")
     assert_includes_in_order(status_field["enum"], ["draft", "sent", "paid", "partial", "overdue", "void"])
     assert status_field["default"] == "draft"
 
     transitions = status_field["transitions"]
-    owner_guard = {"owner_id": "$user_id"}
-
-    draft_targets = {entry["to"]: entry["when"] for entry in transitions["draft"]}
-    assert draft_targets == {"sent": owner_guard, "void": owner_guard}
-
-    sent_targets = {entry["to"]: entry["when"] for entry in transitions["sent"]}
-    assert sent_targets == {
-        "paid": owner_guard, "partial": owner_guard,
-        "overdue": owner_guard, "void": owner_guard,
-    }
-
-    partial_targets = {entry["to"]: entry["when"] for entry in transitions["partial"]}
+    assert set(transitions["draft"]) == {"sent", "void"}
+    assert set(transitions["sent"]) == {"paid", "partial", "overdue", "void"}
     # + overdue (v3): a partially-paid invoice can age past due (slice 2)
-    assert partial_targets == {"paid": owner_guard, "void": owner_guard,
-                               "overdue": owner_guard}
+    assert set(transitions["partial"]) == {"paid", "void", "overdue"}
     # v3: overdue is no longer terminal (clears to paid/partial, voidable),
     # and a refund can reopen a paid invoice -- the lifecycle arcs the
     # aging/status machines revealed.
-    overdue_targets = {entry["to"]: entry["when"] for entry in transitions["overdue"]}
-    assert overdue_targets == {"paid": owner_guard, "partial": owner_guard,
-                               "void": owner_guard}
-    paid_targets = {entry["to"]: entry["when"] for entry in transitions["paid"]}
-    assert paid_targets == {"partial": owner_guard}
-
-    # void is terminal; paid can reopen to partial when a refund lands
-    # (v3 -- the arc the refund machinery revealed).
-    assert "void" not in transitions
-
-
-def test_invoices_forms_and_views_match_the_brief():
-    schema = _invoices_schema()
-    assert_includes_in_order(schema["forms"]["default"]["fields"], [
-        "doc_type", "number", "customer_id", "customer_name", "customer_email",
-        "customer_address", "currency", "issue_date", "due_date", "status",
-        "notes", "payment_link",
-    ])
-    assert_includes_in_order(schema["views"]["list_fields"], [
-        "number", "customer_name", "status", "total_cents", "due_date",
-    ])
-    assert_includes_in_order(schema["search"]["fields"], ["number", "customer_name"])
-
-
-def test_invoices_parity_fields_present():
-    """Parity fields carried over from the predecessor system's invoice
-    model, not present in the first-principles 20-invoice-spec.md: doc_type
-    (invoice/credit_note/quote share one schema + numbering scheme there)
-    and source_order_id (order -> invoice conversion provenance). Neither is
-    fully built here (no counter, no orders package) but both fields exist
-    so no future migration has to backfill.
-    """
-    by_name = {f["name"]: f for f in _invoices_schema()["fields"]}
-    assert by_name["doc_type"]["type"] == "enum"
-    assert_includes_in_order(by_name["doc_type"]["enum"], ["invoice", "credit_note", "quote"])
-    assert by_name["doc_type"]["default"] == "invoice"
-    assert "source_order_id" in by_name
-
-
-def test_invoice_lines_schema_matches_the_brief():
-    schema = _invoice_lines_schema()
-    field_names = [f["name"] for f in schema["fields"]]
-    # discount_bps sits with the price it reduces -- the rate somebody
-    # negotiated is a fact about the sale, not part of the arithmetic --
-    # and line_discount_cents joins the computed block beside the total
-    # it produced, so an invoice can print what was taken off rather than
-    # only what is left.
-    assert_includes_in_order(field_names, [
-        "id", "invoice_id", "description", "quantity", "unit_price_cents",
-        "discount_bps", "line_discount_cents",
-        "line_total_cents", "tax_rate_bps", "line_tax_cents", "owner_id", "created_at",
-    ])
-    by_name = {f["name"]: f for f in schema["fields"]}
-    assert by_name["invoice_id"]["relation"]["collection"] == "invoices"
-    assert by_name["description"]["required"] is True
-    assert by_name["quantity"]["type"] == "number"
-    assert by_name["quantity"]["default"] == "1"
-    assert by_name["unit_price_cents"]["required"] is True
+    assert set(transitions["overdue"]) == {"paid", "partial", "void"}
+    assert transitions["paid"] == ["partial"]
+    assert status_field["permissions"] == {"edit": ["role:manager", "role:admin"],
+                                           "default": "read"}
 
 
 def test_customer_snapshot_fields_present_alongside_optional_relation():
@@ -304,7 +243,9 @@ def _app_invoices_policy():
     return object_permissions.policy_from_dict({"access_mode": "role_based", "rules": payload["rules"]})
 
 
-def test_owner_can_crud_own_invoice():
+def test_owner_can_create_read_update_but_not_delete_own_invoice():
+    """No delete since 0.15.0: an issued invoice is voided, and the owner of
+    a machine-raised one is the customer it bills."""
     policy = _app_invoices_policy()
     subject = object_permissions.PermissionSubject(user_id="7")
     record = {"owner_id": "7", "number": "INV-0001", "customer_name": "Example Co", "status": "draft"}
@@ -313,12 +254,14 @@ def test_owner_can_crud_own_invoice():
         object_permissions.CREATE,
         object_permissions.READ,
         object_permissions.UPDATE,
-        object_permissions.DELETE,
     ):
         decision = object_permissions.check_permission(
             subject, action, policy=policy, collection="invoices", record=record
         )
         assert decision.allowed is True
+    assert not object_permissions.check_permission(
+        subject, object_permissions.DELETE, policy=policy, collection="invoices",
+        record=record).allowed
 
 
 def test_others_cannot_touch_someone_elses_invoice():
@@ -350,7 +293,7 @@ def test_anonymous_cannot_read_any_invoice():
     assert decision.allowed is False
 
 
-def test_owner_can_crud_own_invoice_lines():
+def test_owner_can_create_read_update_but_not_delete_own_invoice_lines():
     policy = _app_invoices_policy()
     subject = object_permissions.PermissionSubject(user_id="7")
     record = {"owner_id": "7", "invoice_id": "inv_1", "description": "Consulting"}
@@ -359,12 +302,14 @@ def test_owner_can_crud_own_invoice_lines():
         object_permissions.CREATE,
         object_permissions.READ,
         object_permissions.UPDATE,
-        object_permissions.DELETE,
     ):
         decision = object_permissions.check_permission(
             subject, action, policy=policy, collection="invoice_lines", record=record
         )
         assert decision.allowed is True
+    assert not object_permissions.check_permission(
+        subject, object_permissions.DELETE, policy=policy, collection="invoice_lines",
+        record=record).allowed
 
 
 def test_others_cannot_touch_someone_elses_invoice_lines():

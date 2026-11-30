@@ -43,7 +43,10 @@ def _grant(box, rule):
 @pytest.fixture
 def box():
     with Sandbox(["app-payments"]) as sandbox:
-        sandbox.add_user("ann")
+        # ann runs the books: an invoice's status and total are staff fields
+        # since app-invoices 0.15.0 (a machine-raised invoice's owner is the
+        # customer it bills), so the clerk who issues one holds role:manager.
+        sandbox.add_user("ann", roles=["manager"])
         sandbox.add_user("mallory")
         sandbox.add_user("carol", roles=["auditor"])
         sandbox.add_user("bea", roles=["bookkeeper"])

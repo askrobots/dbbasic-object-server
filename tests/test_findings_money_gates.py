@@ -462,10 +462,15 @@ def test_a_signed_in_user_cannot_write_the_wallet_ledger_and_the_marker_gate_hol
 
 def payments_site(tmp_path, monkeypatch):
     """One invoice whose only line is 10000, total stamped by the real
-    invoice_totals handler (handlers on, as any box taking payments runs)."""
+    invoice_totals handler (handlers on, as any box taking payments runs).
+
+    ann is the business's billing clerk, so she holds role:manager: since
+    app-invoices 0.15.0 an invoice's amounts and status are staff fields (a
+    machine-raised invoice's owner is the customer it bills). She is still
+    not an admin, which is what every gate below distinguishes."""
     site = build_site(tmp_path, monkeypatch,
                       ["app-views", "app-settings", "app-invoices", "app-payments"],
-                      handlers=True)
+                      roles={"ann": ["manager"]}, handlers=True)
     ok(site.post("invoices", "ann", {"id": "inv1", "number": "INV-1", "customer_name": "Acme"}),
        "invoice")
     ok(site.post("invoice_lines", "ann", {"id": "l1", "invoice_id": "inv1", "description": "work",

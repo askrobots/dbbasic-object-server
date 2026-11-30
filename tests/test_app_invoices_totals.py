@@ -15,6 +15,7 @@ import object_packages
 import object_permissions
 import object_record_changes
 import object_records
+import object_schemas
 import python_object_runtime
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
@@ -320,16 +321,22 @@ def test_owner_may_move_draft_to_sent(tmp_path):
     )  # no exception == allowed
 
 
-def test_non_owner_may_not_move_draft_to_sent(tmp_path):
+def test_who_moves_the_status_is_the_field_permission_not_a_guard(tmp_path):
+    """app-invoices 0.15.0 dropped the owner_id guards: the owner of a
+    machine-raised invoice is the customer it bills, so "the owner may send
+    it" was "the customer may mark it paid". A move is valid for any writer
+    the status field's permissions let write it (staff over the API; the
+    platform's reactions in process); the guard no longer decides."""
     data_dir, _object_root, _runtime = _install(tmp_path)
-    subject = object_permissions.PermissionSubject(user_id="someone_else")
-    existing = {"status": "draft", "owner_id": "u1"}
-    updated = {"status": "sent", "owner_id": "u1"}
-
-    with pytest.raises(object_records.TransitionNotAllowedError):
-        object_records._validate_field_transitions(
-            "invoices", existing, updated, base_dir=data_dir, roots=None, subject=subject,
-        )
+    subject = object_permissions.PermissionSubject(user_id="staff", roles=("manager",))
+    object_records._validate_field_transitions(
+        "invoices", {"status": "draft", "owner_id": "u1"},
+        {"status": "sent", "owner_id": "u1"}, base_dir=data_dir, roots=None, subject=subject,
+    )  # no exception == allowed
+    status = next(f for f in object_schemas.get_schema("invoices", base_dir=data_dir)["fields"]
+                  if f["name"] == "status")
+    assert status["permissions"]["default"] == "read"
+    assert set(status["permissions"]["edit"]) == {"role:manager", "role:admin"}
 
 
 def test_paid_and_void_are_terminal(tmp_path):

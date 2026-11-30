@@ -1,8 +1,8 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 8,
-  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read.",
+  "version": 9,
+  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice.",
   "fields": [
     {
       "name": "id"
@@ -17,7 +17,14 @@
         "credit_note",
         "quote"
       ],
-      "help": "invoice/credit_note/quote share this schema. Real predecessor numbers each type separately (INV-####/CN-####/QT-####); auto-numbering is deferred here (see the number field) but the type is captured now so nothing is lost."
+      "help": "invoice/credit_note/quote share this schema. Real predecessor numbers each type separately (INV-####/CN-####/QT-####); auto-numbering is deferred here (see the number field) but the type is captured now so nothing is lost. Staff-only (v9): turning an invoice into a quote takes it out of aging and dunning.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "number",
@@ -33,7 +40,8 @@
       "relation": {
         "collection": "contacts",
         "display_field": "first_name",
-     "requires": "read"},
+        "requires": "read"
+      },
       "help": "Optional cross-reference only. The snapshot fields below are what every surface renders -- editing the contact later never rewrites an already-issued document."
     },
     {
@@ -67,6 +75,13 @@
       "label": "Currency (ISO 4217)",
       "validation": {
         "pattern": "^[A-Z]{3}$"
+      },
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
       }
     },
     {
@@ -84,126 +99,104 @@
       ],
       "transitions": {
         "draft": [
-          {
-            "to": "sent",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "void",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          }
+          "sent",
+          "void"
         ],
         "sent": [
-          {
-            "to": "paid",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "partial",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "overdue",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "void",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          }
+          "paid",
+          "partial",
+          "overdue",
+          "void"
         ],
         "partial": [
-          {
-            "to": "paid",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "void",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "overdue",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          }
+          "paid",
+          "void",
+          "overdue"
         ],
         "overdue": [
-          {
-            "to": "paid",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "partial",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          },
-          {
-            "to": "void",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          }
+          "paid",
+          "partial",
+          "void"
         ],
         "paid": [
-          {
-            "to": "partial",
-            "when": {
-              "owner_id": "$user_id"
-            }
-          }
+          "partial"
         ]
       },
-      "help": "paid and void are terminal. Every other move requires the invoice owner. overdue is a manual move in v1 -- a daemon pass that flips sent->overdue once due_date has passed is a later slice, not built here."
+      "help": "paid and void are terminal. Moved by staff (role:manager, role:admin) and by the platform's reactions (app-payments' invoice status handler, the aging pass) -- never by the invoice's owner, who on a machine-raised invoice is the customer being billed: v8 let that owner PUT status=paid, which stopped dunning with the balance unchanged and is what app-shop's fulfillment trusts before shipping. The field permission is the gate; the map below only says which moves exist.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "issue_date",
       "type": "date",
-      "label": "Issue Date"
+      "label": "Issue Date",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "due_date",
       "type": "date",
-      "label": "Due Date"
+      "label": "Due Date",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      },
+      "help": "Staff-only (v9): a due date pushed out by the payer is dunning switched off."
     },
     {
       "name": "subtotal_cents",
       "type": "integer",
       "default": "0",
       "label": "Subtotal (cents)",
-      "help": "Stamped by the invoice_totals handler: sum of every line's line_total_cents. Never user-entered -- see package README-equivalent (dbbasic-package.json description) for why this is not schema read_only."
+      "help": "Stamped by the invoice_totals handler: sum of every line's line_total_cents. Never user-entered -- see package README-equivalent (dbbasic-package.json description) for why this is not schema read_only.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "tax_cents",
       "type": "integer",
       "default": "0",
       "label": "Tax (cents)",
-      "help": "Stamped by invoice_totals: sum of every line's line_tax_cents (line_total_cents * tax_rate_bps // 10000, floored)."
+      "help": "Stamped by invoice_totals: sum of every line's line_tax_cents (line_total_cents * tax_rate_bps // 10000, floored).",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "total_cents",
       "type": "integer",
       "default": "0",
       "label": "Total (cents)",
-      "help": "Stamped by invoice_totals: subtotal_cents + tax_cents."
+      "help": "Stamped by invoice_totals: subtotal_cents + tax_cents.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "payments_received_cents",
@@ -246,12 +239,26 @@
       "name": "dunning_level",
       "type": "integer",
       "default": "0",
-      "label": "Dunning level"
+      "label": "Dunning level",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "last_dunned_on",
       "type": "date",
-      "label": "Last dunned"
+      "label": "Last dunned",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "notes",
@@ -266,13 +273,27 @@
     {
       "name": "paid_at",
       "type": "datetime",
-      "label": "Paid At"
+      "label": "Paid At",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "public_token",
       "type": "text",
       "label": "Public Link Token",
-      "help": "Separate rotatable token for a future public/printable view (plan/vocabulary/20-invoice-spec.md's /i/{token} route). The public page itself is a later slice -- not built here."
+      "help": "Separate rotatable token for a future public/printable view (plan/vocabulary/20-invoice-spec.md's /i/{token} route). The public page itself is a later slice -- not built here.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "portal_token",
@@ -286,19 +307,40 @@
       "type": "integer",
       "default": "0",
       "label": "Portal Views",
-      "help": "Stamped by site_invoice_portal on every /pay/{token} view (best-effort -- a counter write must never break the page the customer is trying to read). Dunning intelligence: 'viewed 3x, still unpaid' is a materially different follow-up than 'never opened', per plan/customer-payment-portal-spec.md."
+      "help": "Stamped by site_invoice_portal on every /pay/{token} view (best-effort -- a counter write must never break the page the customer is trying to read). Dunning intelligence: 'viewed 3x, still unpaid' is a materially different follow-up than 'never opened', per plan/customer-payment-portal-spec.md.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "last_viewed_at",
       "type": "datetime",
       "label": "Portal Last Viewed",
-      "help": "Stamped alongside portal_views on every portal page view. Blank means never opened."
+      "help": "Stamped alongside portal_views on every portal page view. Blank means never opened.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "source_order_id",
       "type": "text",
       "label": "Source Order",
-      "help": "Provenance link to the order this invoice was converted from (real predecessor's convert_to_invoice). No orders/catalog package exists yet in this codebase -- the field is kept so a future app-orders package has somewhere to record it without a backfill."
+      "help": "Provenance link to the order this invoice was converted from (real predecessor's convert_to_invoice). No orders/catalog package exists yet in this codebase -- the field is kept so a future app-orders package has somewhere to record it without a backfill.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "generated_from",
@@ -355,8 +397,12 @@
     ]
   },
   "unique": [
-    {"fields": ["number_key"],
-     "message": "That invoice number has already been issued."}
+    {
+      "fields": [
+        "number_key"
+      ],
+      "message": "That invoice number has already been issued."
+    }
   ],
   "search": {
     "fields": [
