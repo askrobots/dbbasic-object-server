@@ -13,6 +13,7 @@ import re
 import tempfile
 import threading
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -431,6 +432,7 @@ def _normalize_schema(
         raise ValueError(f"Schema fields must be a list: {schema}")
 
     fields = [_normalize_field(field, schema=schema) for field in fields_payload]
+    _check_required_when_fields(fields, schema=schema)
     normalized = {
         "name": name,
         "title": _optional_string(payload.get("title")) or _title_from_name(name),
@@ -878,8 +880,132 @@ def _normalize_field(payload: Any, *, schema: str) -> dict[str, Any]:
         field["transitions"] = _normalize_transitions(
             payload["transitions"], field_name=f"{schema}.{name}.transitions"
         )
+    if isinstance(field.get("validation"), dict):
+        field["validation"] = _normalize_validation_declarations(
+            field["validation"], field=field, schema=schema
+        )
 
     return field
+
+
+_NUMERIC_FIELD_TYPES = frozenset({"int", "integer", "float", "number", "currency"})
+
+
+def _validation_number(value: Any, *, where: str, key: str) -> Decimal:
+    """A bound as an exact Decimal: a JSON number or a numeric string, finite.
+    A bool is refused (``True`` would load as the bound 1)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{where}: '{key}' must be a number")
+    try:
+        number = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise ValueError(f"{where}: '{key}' must be a number") from None
+    if not number.is_finite():
+        raise ValueError(f"{where}: '{key}' must be a finite number")
+    return number
+
+
+def _normalize_validation_declarations(
+    validation: dict[str, Any],
+    *,
+    field: dict[str, Any],
+    schema: str,
+) -> dict[str, Any]:
+    """Check the declarations of a field's ``validation`` that are judged at
+    load: ``exclusive_min`` / ``exclusive_max`` and ``required_when``. The older
+    keys (``min``, ``pattern`` ...) are judged at write time and untouched.
+
+    Strict, like `unique` and `locked_when`: these are gates, so a declaration
+    that cannot be enforced is an error and never "no rule".
+
+    - ``exclusive_min`` / ``exclusive_max`` are numbers, on a numeric field
+      (a text field would refuse every write with "must be a number"), and
+      together with ``min`` / ``max`` they must leave at least one value.
+    - ``required_when`` is ``{field: value | [values]}``, the shape
+      `locked_when.when` uses: at least one field, each a string or a
+      non-empty list of strings, never the field itself, never a computed or
+      read-only field (nobody can supply one). Canonical form: values are
+      always lists. That the named fields exist is checked once the whole
+      field list is known (`_check_required_when_fields`).
+    """
+    name = field["name"]
+    where = f"Schema field {schema}.{name} validation"
+    result = dict(validation)
+
+    bounds: dict[str, Decimal] = {}
+    for key in ("min", "max", "exclusive_min", "exclusive_max"):
+        if key not in validation:
+            continue
+        if key.startswith("exclusive_"):
+            if str(field.get("type") or "text").lower() not in _NUMERIC_FIELD_TYPES:
+                raise ValueError(
+                    f"{where}: '{key}' needs a numeric field (integer, number or currency)"
+                )
+            bounds[key] = _validation_number(validation[key], where=where, key=key)
+        else:
+            try:
+                number = Decimal(str(validation[key]).strip())
+            except InvalidOperation:
+                continue  # judged (and refused) at write time, as before
+            if number.is_finite():
+                bounds[key] = number
+    if any(key.startswith("exclusive_") for key in bounds):
+        lows = [(v, key.startswith("exclusive_")) for key, v in bounds.items() if "min" in key]
+        highs = [(v, key.startswith("exclusive_")) for key, v in bounds.items() if "max" in key]
+        for low, low_open in lows:
+            for high, high_open in highs:
+                if low > high or (low == high and (low_open or high_open)):
+                    raise ValueError(f"{where}: the bounds leave no value that is allowed")
+
+    if "required_when" in validation:
+        when = validation["required_when"]
+        if not isinstance(when, Mapping) or not when:
+            raise ValueError(
+                f'{where}: \'required_when\' must be like {{"status": ["matched"]}} '
+                "and name at least one field"
+            )
+        if field.get("type") == "computed" or field.get("computed") or any(
+            field.get(key) for key in ("read_only", "readonly", "readOnly")
+        ):
+            raise ValueError(
+                f"{where}: 'required_when' on a computed or read-only field "
+                "can never be satisfied"
+            )
+        canonical: dict[str, list[str]] = {}
+        for other, wanted in when.items():
+            if not isinstance(other, str) or not _FIELD_NAME_RE.fullmatch(other):
+                raise ValueError(f"{where}: 'required_when' has an invalid field name: {other!r}")
+            if other == name:
+                raise ValueError(f"{where}: 'required_when' cannot depend on the field itself")
+            values = [wanted] if isinstance(wanted, str) else wanted
+            if (
+                not isinstance(values, list)
+                or not values
+                or not all(isinstance(item, str) for item in values)
+            ):
+                raise ValueError(
+                    f"{where}: 'required_when.{other}' must be a string or a "
+                    "non-empty list of strings"
+                )
+            canonical[other] = list(values)
+        result["required_when"] = canonical
+    return result
+
+
+def _check_required_when_fields(fields: list[dict[str, Any]], *, schema: str) -> None:
+    """A ``required_when`` that names a field the schema does not declare would
+    load as a rule that never applies (a typo is the usual cause)."""
+    declared = {field["name"] for field in fields}
+    for field in fields:
+        validation = field.get("validation")
+        if not isinstance(validation, dict) or "required_when" not in validation:
+            continue
+        for other in validation["required_when"]:
+            if other not in declared:
+                raise ValueError(
+                    f"Schema field {schema}.{field['name']} validation: "
+                    f"'required_when' names '{other}', which is not a field of {schema}"
+                )
 
 
 def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any]]:

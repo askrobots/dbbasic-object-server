@@ -21,6 +21,7 @@ from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -5413,6 +5414,8 @@ def _validate_record_against_schema(
         _validate_field_rules(field, value)
         _validate_field_relation(field, value, base_dir=base_dir)
 
+    _check_required_when(fields, record, collection=collection, base_dir=base_dir, roots=roots)
+
 
 def _check_field_storable(record: dict[str, Any]) -> None:
     """Reject a write whose any field value cannot be safely stored in the
@@ -5667,6 +5670,82 @@ def _validate_field_rules(field: dict[str, Any], value: str) -> None:
     if "max" in validation:
         if _parse_float(value, field_name=name) > _rule_float(validation["max"], name, "max"):
             raise InvalidRecordPayloadError(f"Record field '{name}' is above max")
+    # Strict bounds, compared exactly (Decimal, not float): "greater than
+    # zero" must refuse 0 and must admit 0.0000001. Declared strictly at
+    # schema load (object_schemas._normalize_validation_declarations).
+    if "exclusive_min" in validation:
+        if _exact_number(value, name) <= _exact_bound(validation["exclusive_min"], name, "exclusive_min"):
+            raise InvalidRecordPayloadError(
+                f"Record field '{name}' must be greater than {validation['exclusive_min']}"
+            )
+    if "exclusive_max" in validation:
+        if _exact_number(value, name) >= _exact_bound(validation["exclusive_max"], name, "exclusive_max"):
+            raise InvalidRecordPayloadError(
+                f"Record field '{name}' must be less than {validation['exclusive_max']}"
+            )
+
+
+def _exact_number(value: str, name: str) -> Decimal:
+    """The stored text as an exact Decimal, after the same checks `min`
+    makes (a number, finite)."""
+    number = _parse_float(value, field_name=name)
+    try:
+        return Decimal(value.strip())
+    except InvalidOperation:
+        return Decimal(repr(number))  # float() reads forms Decimal does not
+
+
+def _exact_bound(value: Any, name: str, rule_name: str) -> Decimal:
+    _rule_float(value, name, rule_name)
+    return Decimal(str(value).strip())
+
+
+def _required_when_conditions(field: dict[str, Any]) -> dict[str, list[str]] | None:
+    validation = field.get("validation")
+    if not isinstance(validation, dict):
+        return None
+    conditions = validation.get("required_when")
+    if not isinstance(conditions, dict) or not conditions:
+        return None
+    return {
+        key: [wanted] if isinstance(wanted, str) else list(wanted)
+        for key, wanted in conditions.items()
+    }
+
+
+def _check_required_when(
+    fields: list[dict[str, Any]],
+    record: dict[str, str],
+    *,
+    collection: str,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> None:
+    """Refuse a record that matches a field's ``validation.required_when``
+    and leaves the field blank.
+
+    Judged on the record as it will be STORED (an update's merged row, booleans
+    in their canonical "true"/"false"), so the write that sets the condition
+    must also set the field, and a write that blanks the field while the
+    condition holds is refused. Blank means empty or only whitespace.
+    """
+    declared = [(field, _required_when_conditions(field)) for field in fields]
+    declared = [(field, when) for field, when in declared if when]
+    if not declared:
+        return
+    stored = _canonicalize_schema_values(collection, record, base_dir=base_dir, roots=roots)
+    for field, when in declared:
+        if str(stored.get(field["name"]) or "").strip():
+            continue
+        if all(str(stored.get(other) or "") in wanted for other, wanted in when.items()):
+            condition = " and ".join(
+                f"{other} is {wanted[0]}" if len(wanted) == 1
+                else f"{other} is one of {', '.join(wanted)}"
+                for other, wanted in when.items()
+            )
+            raise InvalidRecordPayloadError(
+                f"Record field '{field['name']}' is required when {condition}"
+            )
 
 
 def _parse_integer(value: str, *, field_name: str) -> int:

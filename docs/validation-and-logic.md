@@ -21,6 +21,8 @@ What is enforced today:
 | Enum membership | `enum: [...]` | ✅ (value must be in the list) |
 | Length bounds | `validation.min_length` / `max_length` | ✅ |
 | Numeric range | `validation.min` / `max` | ✅ (every writer; `payments.amount_cents` and `refunds.amount_cents` declare `min: 1`) |
+| Strict numeric bound | `validation.exclusive_min` / `exclusive_max` | ✅ (every writer; "greater than zero" — see below) |
+| Required once a state holds | `validation.required_when` | ✅ (every writer; "a matched line names its target" — see below) |
 | Pattern | `validation.pattern` (regex) | ✅ |
 | Referential integrity | `relation: {collection}` | ✅ (id must exist in the target) |
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
@@ -34,6 +36,57 @@ most no-code tools skip both. A relation is a *validated pointer*: you cannot
 point a `project_id` at a project that doesn't exist. A status field with a
 `transitions` map is a state machine: an order can go `open → cancelled` only
 if the schema says so.
+
+### Strict bounds and conditional required fields
+
+```json
+{"name": "quantity", "type": "number", "required": true,
+ "validation": {"exclusive_min": 0}},
+
+{"name": "matched_to", "type": "text",
+ "validation": {"required_when": {"match_status": ["matched"]}}}
+```
+
+**`exclusive_min` / `exclusive_max`** say *strictly* greater / less than a
+number. `min` and `max` are inclusive, so `min: 0` admits a zero and "usage is
+positive" or "a stock move moves something" could not be said without code.
+Use `min: 1` for a whole-number count (`payments.amount_cents`); use
+`exclusive_min: 0` where fractions are real (`quantity`, which may be 1.5 or
+0.0000001). The comparison is exact (decimal, not float), the field must be
+numeric, and a blank value is left to `required`, as it is for `min`. The
+refusal reads `Record field 'quantity' must be greater than 0`. They combine
+with `min` / `max`; a range that allows nothing (`exclusive_min: 5` with
+`max: 5`) is refused at schema load.
+
+**`required_when`** says the field must be non-blank (not empty, not only
+spaces) while the record matches **every** condition, in the shape
+`locked_when.when` uses: `{field: value}` or `{field: [values]}`, where a field
+holds one of its values (compared exactly, as stored; booleans as `true` /
+`false`). It is judged on the record **as it will be stored**: on an update,
+the stored row with the submitted changes applied. So the write that sets
+`match_status` to `matched` must also set `matched_to` (or find it already
+set), a write that blanks `matched_to` while the line is matched is refused,
+and moving the line out of `matched` frees the field. The refusal reads
+`Record field 'matched_to' is required when match_status is matched`.
+
+Both are checked by `object_records` with the other field rules, on create
+and update, for every writer: HTTP, MCP, handlers, the daemon, imports. A
+refusal is the ordinary validation **400** (`InvalidRecordPayloadError`) and
+nothing is written. A row that already breaks a rule when a declaration is
+added stays on file, but is refused on its next write whatever that write
+changes — the same as `min`.
+
+**Refused at schema load** (`ValueError`, never "no rule"): a bound that is not
+a finite number, an exclusive bound on a non-numeric field, bounds that leave
+no value, a `required_when` that is empty, names a field the schema does not
+declare (a typo would never apply), names the field itself, has a value that is
+not a string or a non-empty list of strings, or sits on a computed or
+read-only field.
+
+**What they do not do.** They cannot say "forbidden when" (a loss move must have
+*no* destination) or compare two fields (`taken <= capacity`), and `required_when`
+asks for non-blank, not for a particular value. Those stay in a hook or a
+[locked check](#locked-checks--a-decision-across-collections-made-inside-the-write-lock).
 
 ### Known gaps
 
