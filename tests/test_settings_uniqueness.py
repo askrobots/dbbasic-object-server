@@ -84,4 +84,5 @@ def test_the_schema_declares_the_key_unique_and_no_longer_a_hook():
     schema = json.loads(SCHEMA.read_text())
     assert [(rule["fields"], rule.get("scope", [])) for rule in schema["unique"]] == [(["key"], [])]
     assert "hooks" not in schema
-    assert not (REPO_ROOT / "packages" / "app-settings" / "objects" / "hook").exists()
+    # No hook source ships; a stale __pycache__ left by an older checkout is not one.
+    assert not list((REPO_ROOT / "packages" / "app-settings" / "objects").glob("hook/*.py"))
