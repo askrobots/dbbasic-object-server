@@ -539,15 +539,42 @@ def accept(base: str, partner_id: str, *, local_owner: str) -> dict[str, Any]:
     return {"ok": True, "partner_id": partner_id, "status": "connected"}
 
 
-def disconnect(base: str, partner_id: str) -> dict[str, Any]:
+def disconnect(base: str, partner_id: str, *, reason: str = "") -> dict[str, Any]:
+    """End a relationship: refuse everything from this partner from now on,
+    and tell them, with a signed connection_end, so their box shows us
+    disconnected too (the simulation found the other side still showing
+    "connected" and still sending). Ours is decided first and does not
+    depend on theirs: if the notice cannot be delivered, we are still
+    disconnected here and the answer says they were not told."""
+    me = require_identity(base)
     row = _get("trading_partners", partner_id, base)
     if not row:
         raise Refusal(404, "no_partner", "No such partner.")
+    was = _text(row.get("status"))
+    reason = _text(reason)[:300]
     object_records.update_collection_record(
         "trading_partners", partner_id,
-        {"status": "disconnected", "disconnected_at": ex.utc_stamp()}, base_dir=base, actor=ACTOR)
-    return {"ok": True, "partner_id": partner_id, "status": "disconnected",
-            "message": "Documents from this partner are refused from now on."}
+        {"status": "disconnected", "disconnected_at": ex.utc_stamp(), "disconnected_by": "us",
+         "disconnect_reason": reason}, base_dir=base, actor=ACTOR)
+    answer = {"ok": True, "partner_id": partner_id, "status": "disconnected", "notified": False,
+              "message": "Documents from this partner are refused from now on."}
+    if was not in ("connected", "requested") or not _text(row.get("exchange_endpoint")):
+        return answer
+    envelope, signature = _signed_envelope(
+        base, doc_id=f"end-{object_ids.new_uuid4()}", doc_type="connection_end",
+        sender=_text(me["domain"]), recipient=_text(row["domain"]),
+        body={"reason": reason} if reason else {})
+    try:
+        status, reply = _post(_text(row["exchange_endpoint"]), _wire(base, envelope, signature))
+    except Refusal as refusal:
+        status, reply = 0, {"error": refusal.message}
+    if 200 <= status < 300:
+        answer.update(notified=True, message=answer["message"] + f" {row['domain']} was told.")
+    else:
+        why = reply.get("error") if isinstance(reply, Mapping) else ""
+        answer["message"] += (f" {row['domain']} could not be told ({status or 'no answer'}: "
+                              f"{why}); they will be refused all the same.")
+    return answer
 
 
 def set_types(base: str, partner_id: str, *, receive_types: Any = None,
@@ -642,8 +669,11 @@ def _inbound(base: str, raw: Any) -> dict[str, Any]:
         return _inbound_connection_request(base, me, wire, envelope)
 
     partner = partner_by_domain(base, sender) if ex.valid_domain(sender) else None
-    if doc_type == "connection_accept":
+    if doc_type in ("connection_accept", "connection_end"):
         if not partner or _text(partner.get("status")) not in ("requested", "connected"):
+            # One answer for unknown and disconnected, as for every other
+            # document: a notice from a partner we already let go changes
+            # nothing, and saying so would tell a prober who they were.
             raise _refuse_not_partner()
     elif not partner or _text(partner.get("status")) != "connected":
         raise _refuse_not_partner()
@@ -651,6 +681,35 @@ def _inbound(base: str, raw: Any) -> dict[str, Any]:
     pinned = _pinned(partner)
     widened = _absorb_vouches(pinned, wire.get("key_vouches"))
     _verify_wire(widened, wire, envelope)
+    # From here the sender is proven: a refusal is answered with a SIGNED
+    # refusal receipt naming the document, which the sender's box verifies
+    # and records against what it sent (phase 0 answered a bare error the
+    # sender could not tell from a proxy's, and showed the document open).
+    try:
+        return _inbound_verified(base, me, partner, raw, wire, envelope, widened)
+    except Refusal as refusal:
+        if doc_type in ex.DOCUMENT_TYPES and ex.valid_id(envelope.get("id")):
+            refusal.extra["refusal"] = _signed_refusal(base, me, envelope, refusal)
+        raise
+
+
+def _signed_refusal(base: str, me: Mapping[str, Any], envelope: Mapping[str, Any],
+                    refusal: Refusal) -> dict[str, Any]:
+    receipt = {"dron_receipt": ex.DRON_DOCUMENT_VERSION, "document_id": _text(envelope.get("id")),
+               "document_type": _text(envelope.get("type")), "sender": _text(envelope.get("sender")),
+               "recipient": _text(me["domain"]),
+               "envelope_sha256": ex.sha256_hex(ex.canonical(envelope)),
+               "received_at": ex.utc_stamp(), "status": "refused", "code": refusal.code,
+               "reason": refusal.message[:500]}
+    return {"receipt": receipt, "signature": _sign(base, ex.receipt_message(receipt)),
+            "key_vouches": _vouches(base)}
+
+
+def _inbound_verified(base: str, me: Mapping[str, Any], partner: Mapping[str, Any], raw: str,
+                      wire: Mapping[str, Any], envelope: Mapping[str, Any],
+                      widened: dict[str, str]) -> dict[str, Any]:
+    sender = _text(envelope.get("sender"))
+    doc_type = envelope.get("type")
     if envelope.get("recipient") != _text(me["domain"]):
         raise Refusal(400, "wrong_recipient", "The document is addressed to another box.")
     try:
@@ -664,9 +723,14 @@ def _inbound(base: str, raw: Any) -> dict[str, Any]:
         if _text(partner.get("status")) == "requested":
             object_records.update_collection_record(
                 "trading_partners", partner["id"],
-                {"status": "connected", "connected_at": ex.utc_stamp(), "last_error": ""},
+                {"status": "connected", "connected_at": ex.utc_stamp(), "last_error": "",
+                 "disconnected_by": "", "disconnect_reason": ""},
                 base_dir=base, actor=ACTOR)
         return {"status": 200, "ok": True, "connected": True}
+    if doc_type == "connection_end":
+        return _inbound_connection_end(base, partner, envelope)
+    if doc_type == "document_refusal":
+        return _inbound_document_refusal(base, partner, wire, envelope)
 
     if doc_type not in _types(partner.get("receive_types")):
         raise Refusal(403, "type_not_allowed",
@@ -674,6 +738,77 @@ def _inbound(base: str, raw: Any) -> dict[str, Any]:
     if doc_type not in _types(me.get("document_types")):
         raise Refusal(403, "type_not_allowed", f"This box does not accept {doc_type} documents.")
     return _store(base, me, partner, raw, wire, envelope)
+
+
+def _inbound_connection_end(base: str, partner: Mapping[str, Any],
+                            envelope: Mapping[str, Any]) -> dict[str, Any]:
+    """The partner ended the relationship. Recorded as disconnected BY THEM,
+    with their reason, so this box refuses their documents, stops sending
+    them ours (delivery and send both re-read the row) and shows why. A
+    notice older than the connection it would end is refused: a captured
+    notice from an earlier relationship cannot end a new one."""
+    made = ex.parse_stamp(envelope.get("created_at"))
+    since = ex.parse_stamp(partner.get("connected_at")) or ex.parse_stamp(partner.get("requested_at"))
+    if made and since and made < since:
+        raise Refusal(409, "stale_notice", "This notice predates the connection it would end.")
+    reason = _text((envelope.get("body") or {}).get("reason"))[:300]
+    object_records.update_collection_record(
+        "trading_partners", partner["id"],
+        {"status": "disconnected", "disconnected_at": ex.utc_stamp(), "disconnected_by": "them",
+         "disconnect_reason": reason,
+         "last_error": f"{partner['domain']} ended the connection"
+                       + (f": {reason}" if reason else ".")}, base_dir=base, actor=ACTOR)
+    return {"status": 200, "ok": True, "disconnected": True}
+
+
+def _related_record_note(base: str, collection: str, record_id: str, note: str) -> None:
+    """Show what the partner said on the record a document was made from (an
+    invoice reads "refused by partner: ..."), where its schema has the place
+    for it. Best effort: the outbox row is the record of the refusal."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base)
+    except (object_schemas.SchemaNotFoundError, object_collections.CollectionNotFoundError):
+        return
+    if not any(f.get("name") == "exchange_status" for f in schema.get("fields") or []):
+        return
+    try:
+        object_records.update_collection_record(collection, record_id,
+                                                {"exchange_status": note[:500]}, base_dir=base,
+                                                actor=ACTOR, preserve_read_only=True)
+    except (object_records.RecordNotFoundError, object_records.RecordLockedError,
+            object_records.InvalidRecordPayloadError, object_records.CheckRefusedError):
+        pass
+
+
+def _record_refusal(base: str, row: Mapping[str, Any], partner_domain: str, code: str,
+                    reason: str, evidence: Mapping[str, Any]) -> dict[str, Any]:
+    note = f"Refused by {partner_domain}: {reason}" + (f" ({code})" if code else "")
+    updated = object_records.update_collection_record(
+        "exchange_outbox", row["id"],
+        {"status": "refused", "refused_at": ex.utc_stamp(), "refusal_reason": note[:500],
+         "refusal": json.dumps(evidence, sort_keys=True, ensure_ascii=False),
+         "last_error": note[:500], "updated_at": ex.utc_stamp()}, base_dir=base, actor=ACTOR)
+    _related_record_note(base, _text(row.get("source_collection")),
+                         _text(row.get("source_record_id")), note)
+    return updated
+
+
+def _inbound_document_refusal(base: str, partner: Mapping[str, Any], wire: Mapping[str, Any],
+                              envelope: Mapping[str, Any]) -> dict[str, Any]:
+    """The partner refused a document we delivered (a person there decided:
+    "this invoice is not ours", "wrong prices"). Recorded against our outbox
+    row -- status refused, the reason, and the signed notice as evidence --
+    and on the record it was made from, and shown as attention here."""
+    body = envelope.get("body") or {}
+    row = _outbox_source(base, _text(body.get("document_id")), _text(partner["domain"]))
+    if not row or _text(row.get("envelope_sha256")) != _text(body.get("envelope_sha256")):
+        raise Refusal(404, "unknown_document", "This box sent no such document to you.")
+    if _text(row.get("status")) == "refused":
+        return {"status": 200, "ok": True, "duplicate": True}
+    _record_refusal(base, row, _text(partner["domain"]), _text(body.get("code")),
+                    _text(body.get("reason")),
+                    {"envelope": dict(envelope), "signature": dict(wire["signature"])})
+    return {"status": 200, "ok": True, "recorded": True}
 
 
 def _inbound_connection_request(base: str, me: Mapping[str, Any], wire: Mapping[str, Any],
@@ -1809,6 +1944,61 @@ def send(base: str, identity_: Mapping[str, Any] | None, *, collection: str, rec
             "outbox_id": row["id"], "partner": domain, "status": "queued"}
 
 
+def refuse_document(base: str, inbox_id: str, identity_: Mapping[str, Any] | None, *,
+                    reason: str) -> dict[str, Any]:
+    """A person refuses a document a partner delivered ("not our order",
+    "these prices were never agreed"): the sender is told with a signed
+    document_refusal naming the document by id and hash, which its box
+    records against what it sent; here the inbox row records the decision
+    and a bill made from a refused invoice is disputed. Nothing is recorded
+    unless the sender was told, so the two boxes never disagree about
+    whether a document was refused. Staff only."""
+    me = require_identity(base)
+    reason = _text(reason)[:500]
+    if not reason:
+        raise Refusal(400, "no_reason", "Say why the document is refused; the sender is told.")
+    row = _get("exchange_inbox", inbox_id, base)
+    if not row:
+        raise Refusal(404, "no_document", "No such inbox document.")
+    if _text(row.get("resolution")):
+        raise Refusal(409, "already_decided", f"This document was already {row['resolution']}.")
+    if _text(row.get("document_type")) == "remittance" \
+            and _text(row.get("mapping_status")) != AWAITING_CONFIRMATION:
+        raise Refusal(409, "already_recorded", "A confirmed remittance is a recorded payment.")
+    access = object_access.Access(identity_, base_dir=base)
+    if not is_staff(access):
+        raise Refusal(403, "not_allowed", "Refusing a partner's document is for staff.")
+    partner = _get("trading_partners", _text(row.get("partner_id")), base) or {}
+    if _text(partner.get("status")) != "connected":
+        raise Refusal(409, "not_connected", "That partner is no longer connected.")
+    envelope, signature = _signed_envelope(
+        base, doc_id=f"refusal-{object_ids.new_uuid4()}", doc_type="document_refusal",
+        sender=_text(me["domain"]), recipient=_text(partner["domain"]),
+        refs=[{"id": _text(row["document_id"]), "type": _text(row["document_type"])}],
+        body={"document_id": _text(row["document_id"]),
+              "envelope_sha256": _text(row["envelope_sha256"]),
+              "code": "refused_by_person", "reason": reason})
+    status, reply = _post(_text(partner["exchange_endpoint"]), _wire(base, envelope, signature))
+    if not 200 <= status < 300:
+        why = reply.get("error") if isinstance(reply, Mapping) else ""
+        raise Refusal(502, "not_delivered",
+                      f"{partner['domain']} could not be told ({status}: {why}); nothing was "
+                      f"recorded. Try again.")
+    object_records.update_collection_record(
+        "exchange_inbox", inbox_id,
+        {"mapping_status": MAPPED, "resolution": "refused", "resolved_by": access.user_id,
+         "resolved_at": ex.utc_stamp(),
+         "mapping_reason": f"Refused by {access.user_id}: {reason}. {partner['domain']} was told."[:2000],
+         "updated_at": ex.utc_stamp()}, base_dir=base, actor=ACTOR)
+    if _text(row.get("mapped_collection")) == "supplier_bills" and _text(row.get("mapped_record_id")):
+        bill = _get("supplier_bills", _text(row["mapped_record_id"]), base) or {}
+        if _text(bill.get("status")) == "received":
+            object_records.update_collection_record(
+                "supplier_bills", bill["id"], {"status": "disputed"}, base_dir=base,
+                actor=f"exchange-refuse:{access.user_id}")
+    return {"ok": True, "inbox_id": inbox_id, "resolution": "refused", "told": partner["domain"]}
+
+
 def _due(row: Mapping[str, Any], now: datetime) -> bool:
     if _text(row.get("status")) != "queued":
         return False
@@ -1821,7 +2011,7 @@ def backoff_seconds(attempts: int) -> int:
 
 
 def _check_receipt(base: str, partner: Mapping[str, Any], row: Mapping[str, Any],
-                   answer: Any, me: Mapping[str, Any]) -> str:
+                   answer: Any, me: Mapping[str, Any], *, status: str = "stored") -> str:
     """'' when the answer is a receipt for exactly this document, signed by a
     key pinned for this partner; otherwise what is wrong with it."""
     if not isinstance(answer, Mapping):
@@ -1831,7 +2021,7 @@ def _check_receipt(base: str, partner: Mapping[str, Any], row: Mapping[str, Any]
         return "the answer carried no signed receipt"
     expected = {"dron_receipt": ex.DRON_DOCUMENT_VERSION, "document_id": row["document_id"],
                 "sender": _text(me["domain"]), "recipient": row["partner_domain"],
-                "envelope_sha256": row["envelope_sha256"], "status": "stored"}
+                "envelope_sha256": row["envelope_sha256"], "status": status}
     for key, value in expected.items():
         if receipt.get(key) != value:
             return f"the receipt's {key} does not match"
@@ -1870,6 +2060,15 @@ def deliver_one(base: str, row: Mapping[str, Any], now: datetime | None = None) 
                           receipt=json.dumps(answer, sort_keys=True), receipt_verified="true")
     elif status and 400 <= status < 500 and status not in (408, 425, 429):
         reason = answer.get("error") if isinstance(answer, Mapping) else ""
+        signed = answer.get("refusal") if isinstance(answer, Mapping) else None
+        if isinstance(signed, Mapping) and not _check_receipt(base, partner, row, signed, me,
+                                                              status="refused"):
+            object_records.update_collection_record("exchange_outbox", row["id"], update,
+                                                    base_dir=base, actor=ACTOR)
+            receipt = signed["receipt"]
+            return _record_refusal(base, row, _text(partner["domain"]),
+                                   _text(receipt.get("code")), _text(receipt.get("reason")),
+                                   dict(signed))
         update.update(status="dead", last_error=f"Refused by the partner ({status}): {reason}"[:500])
     else:
         reason = answer.get("error") if isinstance(answer, Mapping) else ""

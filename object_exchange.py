@@ -114,8 +114,12 @@ DOCUMENT_TYPES = (
     "receipt",
 )
 # Messages about the relationship itself, never business documents: they
-# are not stored in the inbox and not mapped.
-CONTROL_TYPES = ("connection_request", "connection_accept")
+# are not stored in the inbox and not mapped. connection_end says the sender
+# ended the relationship (the receiver records the partner disconnected);
+# document_refusal says a person at the sender refused a document the
+# receiver delivered, naming it by id and envelope hash.
+CONTROL_TYPES = ("connection_request", "connection_accept", "connection_end",
+                 "document_refusal")
 
 # How a confirmation answers one line of the order (UBL LineStatusCode /
 # OrderResponse LineResponse): as asked, changed (quantity, unit or price),
@@ -519,6 +523,16 @@ def validate_envelope(envelope: Any) -> None:
                     total += item["amount_minor"]
             if _is_int(body.get("paid_minor")) and total != body["paid_minor"]:
                 problems.append("body.paid_minor must equal the sum of body.settles amounts")
+    elif doc_type == "connection_end":
+        if "reason" in body and not isinstance(body["reason"], str):
+            problems.append("body.reason must be text")
+    elif doc_type == "document_refusal":
+        if not valid_id(body.get("document_id")):
+            problems.append("body.document_id must name the refused document")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(body.get("envelope_sha256") or "")):
+            problems.append("body.envelope_sha256 must be the refused envelope's SHA-256")
+        if not isinstance(body.get("reason"), str) or not body["reason"].strip():
+            problems.append("body.reason is required")
     elif doc_type == "receipt":
         if not _DATE_RE.match(str(body.get("received_on") or "")):
             problems.append("body.received_on must be YYYY-MM-DD")

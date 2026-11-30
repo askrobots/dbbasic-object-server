@@ -465,3 +465,125 @@ def test_a_confirmation_as_ordered_maps_cleanly_line_by_line(trade):
     status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
                               {"inbox_id": row["id"], "decision": "accept"})
     assert status == 409, "nothing to decide"
+
+
+# --- 5. disconnect notices and refusals ------------------------------------------------
+
+def partner_row(box, domain):
+    return only(box.records("trading_partners"), domain=domain)
+
+
+def test_disconnecting_tells_the_other_side_which_stops_sending(trade):
+    """Phase 0: BeanCo disconnected Brewly and Brewly's box still showed it
+    connected and kept sending. Now the other box gets a signed notice and
+    records the partner as disconnected by them, with the reason."""
+    network, buyer, seller = trade
+    status, body = seller.admin("disconnect", partner_id=partner_row(seller, buyer.domain)["id"],
+                                reason="account closed")
+    assert status == 200 and body["notified"] is True, body
+    theirs = partner_row(buyer, seller.domain)
+    assert (theirs["status"], theirs["disconnected_by"], theirs["disconnect_reason"]) == \
+        ("disconnected", "them", "account closed")
+    assert "ended the connection: account closed" in theirs["last_error"]
+    assert partner_row(seller, buyer.domain)["disconnected_by"] == "us"
+    order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-9",
+                                     "customer_name": "BeanCo", "currency": "EUR",
+                                     "order_date": "2026-12-01"})
+    create(buyer, "order_lines", {"order_id": order["id"], "description": "Beans",
+                                  "quantity": "1", "unit_code": "KGM", "unit_price_cents": 100})
+    status, body = buyer.send("orders", order["id"], partner=seller.domain)
+    assert status == 409 and body["code"] == "not_connected", body
+
+
+def test_a_notice_that_cannot_be_delivered_still_disconnects_us(trade):
+    network, buyer, seller = trade
+    network.down.add(buyer.domain)
+    status, body = seller.admin("disconnect", partner_id=partner_row(seller, buyer.domain)["id"])
+    network.down.discard(buyer.domain)
+    assert status == 200 and body["notified"] is False and "could not be told" in body["message"]
+    assert partner_row(seller, buyer.domain)["status"] == "disconnected"
+    assert partner_row(buyer, seller.domain)["status"] == "connected"
+
+
+def test_a_notice_from_a_stranger_or_an_old_relationship_ends_nothing(trade):
+    from test_exchange_protocol import post, wire_from
+    network, buyer, seller = trade
+    stale = ex.new_envelope(doc_id="end-old", doc_type="connection_end", sender=seller.domain,
+                            recipient=buyer.domain, body={}, created_at="2020-01-01T00:00:00Z")
+    status, answer = post(network, buyer, wire_from(seller, stale))
+    assert status == 409 and answer["code"] == "stale_notice", answer
+    assert partner_row(buyer, seller.domain)["status"] == "connected"
+
+
+def test_a_document_the_partner_refuses_is_recorded_as_refused_with_its_signed_reason(trade):
+    """A type the partner does not take is refused AFTER its box verified
+    who sent it, so the answer is a signed refusal receipt. The sender
+    keeps it, marks the outbox row refused (attention), and the order says
+    so -- phase 0 left a dead row and the order looked sent."""
+    network, buyer, seller = trade
+    status, body = seller.admin("set_types", partner_id=partner_row(seller, buyer.domain)["id"],
+                                receive_types=["remittance", "receipt"])
+    assert status == 200, body
+    order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-10",
+                                     "customer_name": "BeanCo", "currency": "EUR",
+                                     "order_date": "2026-12-01"})
+    create(buyer, "order_lines", {"order_id": order["id"], "description": "Beans",
+                                  "quantity": "1", "unit_code": "KGM", "unit_price_cents": 100})
+    status, body = buyer.send("orders", order["id"], partner=seller.domain)
+    assert status == 200, body
+    result = buyer.deliver()
+    assert result["delivered"] == 0
+    [row] = buyer.records("exchange_outbox")
+    assert row["status"] == "refused", row
+    assert "does not accept purchase_order" in row["refusal_reason"]
+    import json
+    refusal = json.loads(row["refusal"])
+    assert refusal["receipt"]["status"] == "refused" and refusal["receipt"]["code"] == "type_not_allowed"
+    assert get(buyer, "orders", order["id"])["exchange_status"].startswith(
+        f"Refused by {seller.domain}: ")
+    status, counts = buyer.call("owner", "GET",
+                                "/collections/exchange_outbox/records?status=refused")
+    assert status == 200 and len(counts["records"]) == 1
+
+
+def test_a_person_refusing_an_invoice_tells_the_seller_whose_invoice_then_says_so(trade):
+    network, buyer, seller = trade
+    invoice = invoice_for(seller, buyer, "INV-X", [("Beans", "5", "KGM", 2000)])
+    doc = sent_and_delivered(seller, "invoices", invoice["id"], partner=buyer.domain)
+    inbox = only(buyer.records("exchange_inbox"), document_id=doc)
+    status, body = buyer.call("clerk", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": inbox["id"], "decision": "refuse",
+                               "note": "not our order"})
+    assert status == 403, body
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": inbox["id"], "decision": "refuse"})
+    assert status == 400, "a refusal says why"
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": inbox["id"], "decision": "refuse",
+                               "note": "not our order"})
+    assert status == 200, body
+
+    # The buyer: decided, and the bill is disputed rather than waiting to be paid.
+    inbox = only(buyer.records("exchange_inbox"), document_id=doc)
+    assert (inbox["resolution"], inbox["resolved_by"]) == ("refused", "owner")
+    assert get(buyer, "supplier_bills", inbox["mapped_record_id"])["status"] == "disputed"
+
+    # The seller: the outbox row and the invoice both say so, with attention.
+    [row] = [r for r in seller.records("exchange_outbox") if r["document_id"] == doc]
+    assert row["status"] == "refused" and "not our order" in row["refusal_reason"]
+    assert get(seller, "invoices", invoice["id"])["exchange_status"] == \
+        f"Refused by {buyer.domain}: not our order (refused_by_person)"
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": inbox["id"], "decision": "refuse", "note": "again"})
+    assert status == 409
+
+
+def test_a_refusal_must_name_a_document_we_sent_that_partner(trade):
+    from test_exchange_protocol import post, wire_from
+    network, buyer, seller = trade
+    forged = ex.new_envelope(doc_id="refusal-x", doc_type="document_refusal",
+                             sender=buyer.domain, recipient=seller.domain,
+                             body={"document_id": "doc-never-sent", "envelope_sha256": "0" * 64,
+                                   "reason": "no"})
+    status, answer = post(network, seller, wire_from(buyer, forged))
+    assert status == 404 and answer["code"] == "unknown_document", answer

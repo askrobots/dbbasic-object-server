@@ -321,10 +321,14 @@ def test_a_stranger_is_refused(connected):
 
 
 def test_a_disconnected_partner_is_refused_immediately(connected):
+    """Even when the notice never reached it: the buyer still thinks it is
+    connected and sends, and the seller refuses."""
     network, buyer, seller = connected
     [partner] = seller.records("trading_partners")
+    network.down.add(buyer.domain)
     status, body = seller.admin("disconnect", partner_id=partner["id"])
-    assert status == 200, body
+    network.down.discard(buyer.domain)
+    assert status == 200 and body["notified"] is False, body
     buyer.send("orders", purchase_order(buyer)["id"], partner=seller.domain)
     result = buyer.deliver()
     assert result["dead"] == 1
@@ -350,7 +354,8 @@ def test_a_type_the_partner_may_not_send_is_refused(connected):
     buyer.send("orders", purchase_order(buyer)["id"], partner=seller.domain)
     buyer.deliver()
     [row] = buyer.records("exchange_outbox")
-    assert row["status"] == "dead" and "does not accept purchase_order" in row["last_error"]
+    # Refused after the seller verified who sent it: a signed refusal, kept.
+    assert row["status"] == "refused" and "does not accept purchase_order" in row["last_error"]
     assert seller.records("exchange_inbox") == []
 
 

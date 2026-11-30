@@ -13,7 +13,9 @@ storage-level write and this object is the gate):
 - accept {partner_id}: accept a pending request (checks that the key it was
   signed with is the one the requester's domain publishes), connect, and
   tell the partner. Accepting again resends the acceptance.
-- disconnect {partner_id}: refuse everything from this partner from now on.
+- disconnect {partner_id, reason?}: refuse everything from this partner from
+  now on, and tell them (a signed connection_end; their box records us as
+  disconnected, with the reason).
 - set_types {partner_id, receive_types?, send_types?}: which document types
   may cross in each direction.
 - remap {inbox_id}: try mapping a document that needs attention again.
@@ -44,7 +46,8 @@ def POST(request):
         if op == "accept":
             return box.accept(base, request.get("partner_id") or "", local_owner=access.user_id)
         if op == "disconnect":
-            return box.disconnect(base, request.get("partner_id") or "")
+            return box.disconnect(base, request.get("partner_id") or "",
+                                  reason=str(request.get("reason") or ""))
         if op == "set_types":
             return box.set_types(base, request.get("partner_id") or "",
                                  receive_types=request.get("receive_types"),
