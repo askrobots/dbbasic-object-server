@@ -1,7 +1,7 @@
 {
   "name": "carts",
   "title": "Carts",
-  "version": 3,
+  "version": 4,
   "description": "What somebody intends to buy, before they commit to it. Deliberately NOT a draft order: an order is a commitment with a number, a customer and a books consequence, and it sits in a sequence people count, while a basket is a browsing artefact that usually gets abandoned. Modelling the basket as a draft order fills that sequence with junk and makes 'how many orders did we take?' unanswerable -- so carts are their own collection with their own short lifetime. A cart is keyed by a session token rather than an account, because requiring somebody to sign in before they can put something in a basket is the single biggest conversion loss in small-business retail; owner_id is stamped only if and when they sign in. checked_out_order_id is what makes checkout idempotent: a cart that already became an order never becomes a second one, however many times a browser retries the request. v2 adds customer_note and gift_message: two fields, entered at checkout, not a subsystem. They are collected here because here is where the shopper is typing, and action_checkout stamps them onto the ORDER as well the moment orders declares the same two columns -- the picker and the packer are the people who need them, and they read the order, not somebody's abandoned basket. v3 adds checkout_claim: checked_out_order_id was stamped only after the order and its invoice existed, so a double click inside that window raised two orders and billed twice; the claim is written first, as a compare-and-set, and only the submit that holds it writes anything.",
   "fields": [
     {"name": "id"},
@@ -15,7 +15,7 @@
        "checked_out": []
      },
      "help": "abandoned returns to open because somebody coming back a week later to the same basket is a sale, not a mistake. checked_out is terminal -- the order is the thing to change now."},
-    {"name": "customer_email", "type": "text", "label": "Email",
+    {"name": "customer_email", "type": "text", "label": "Email", "subject": "email",
      "help": "Collected at checkout, not before. It is what an order needs to send a receipt to; an account is offered afterwards, if at all."},
     {"name": "customer_name", "type": "text", "label": "Name"},
     {"name": "currency", "type": "text", "default": "USD", "label": "Currency"},

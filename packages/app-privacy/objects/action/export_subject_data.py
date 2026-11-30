@@ -114,9 +114,7 @@ EMAIL_LIKE_NAMES = ("sent_to", "to")
 # the installed schema says nothing about that field, and
 # tests/test_privacy.py fails as soon as the shipped schema declares it, so
 # an entry cannot outlive its reason. (collection, field, kind)
-PENDING_DECLARATIONS = (
-    ("carts", "customer_email", SUBJECT_EMAIL),
-)
+PENDING_DECLARATIONS = ()
 
 CONVERSIONS = "conversions"
 
