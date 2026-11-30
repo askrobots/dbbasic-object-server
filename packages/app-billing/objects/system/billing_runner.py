@@ -4,13 +4,27 @@ POST {today?, dry_run?} -- the daily pass that turns subscriptions into
 money owed. Three jobs, in this order:
 
 1. **Trials that ended** become active (or move on unpaid, below).
-2. **Periods that closed** raise ONE invoice for the period just ended
-   and advance the subscription's dates. Idempotent by provenance:
+2. **The base fee is billed in advance, usage in arrears** (decision 4,
+   owner, 2026-11-30). A period that has begun with its base fee unbilled
+   -- a new subscription's first, or the one current when billing moved
+   from arrears to advance -- is billed at once (marker
+   subscriptions/{id}:{start}:base, number ...-ADV). Each base-fee line is
+   stamped with the service period it bills (invoice_lines.service_start/
+   service_end); that stamp is how a period's fee is known to be billed,
+   and how accrual books defer it. Revenue billed in advance is released
+   from Deferred Revenue month by month as it is earned, by this pass, on
+   accrual books only.
+3. **Periods that closed** raise ONE invoice -- the closed period's rated
+   usage plus the NEXT period's base fee, or the usage alone for a
+   subscription cancelling at that period's end (cancellation runs to the
+   period's end; staff may end one now with a pro-rata credit note,
+   action_subscription_credit_unused) -- and advance the subscription's
+   dates. Idempotent by provenance:
    generated_from = "subscriptions/{id}:{period_start}", so a biller that
    runs twice, or is re-run after a crash, cannot double-bill. That
    property is not a nicety -- double-billing is the failure customers
    never forgive, and a dedup table would be one more thing to get wrong.
-3. **Unpaid invoices age the subscription**: past due beyond a grace
+4. **Unpaid invoices age the subscription**: past due beyond a grace
    window moves active -> past_due, and further silence -> suspended.
    Paying restores service, because the ladder must be climbable in both
    directions or a paying customer stays cut off.
@@ -154,32 +168,33 @@ def _usage_lines(base, subscription, plan, period_start, period_end):
     return rated["lines"], rated["total_minor"], rated["unpriced"], [r["id"] for r in mine]
 
 
-def _raise_invoice(base, subscription, plan, period_start, period_end, today):
-    """One invoice for the period that just ended: the base fee, plus any
-    rated usage overage."""
-    marker = f"subscriptions/{subscription['id']}:{period_start}"
-    existing = _existing_invoice(base, marker)
-    if existing is _UNREADABLE:
-        return {"error": "invoices unreadable; not risking a second invoice, "
-                         "period left open for the next pass",
-                "marker": marker, "retry": True}
-    if existing:
-        return {"skipped": "already invoiced", "marker": marker}
+def _base_billed(base, subscription_id, period_start):
+    """Has this subscription's base fee for the period starting
+    `period_start` been billed? True/False, or _UNREADABLE. A base-fee line
+    is the only line the biller stamps with service_start (usage is billed
+    in arrears for service already delivered), so the question is whether
+    any of this subscription's invoices carries one for that day."""
+    marker = f"subscriptions/{subscription_id}:"
+    try:
+        invoices = {row["id"] for row in object_records.read_collection_records(
+            "invoices", base_dir=base) if _is_subscription_invoice(row, marker)
+            and str(row.get("status") or "") != "void"}
+        if not invoices:
+            return False
+        lines = object_records.read_collection_records("invoice_lines", base_dir=base)
+    except Exception:
+        return _UNREADABLE
+    return any(line.get("invoice_id") in invoices
+               and str(line.get("service_start") or "")[:10] == period_start
+               for line in lines)
 
-    base_minor = _int(plan.get("base_minor"))
-    usage = _usage_lines(base, subscription, plan, period_start, period_end)
-    if usage is None:
-        return {"error": "usage_summaries unreadable; period left open for "
-                         "the next pass", "marker": marker, "retry": True}
-    usage_lines, usage_minor, unpriced, summary_ids = usage
-    if base_minor <= 0 and usage_minor <= 0:
-        return {"skipped": "nothing to bill for this period",
-                **({"unpriced_metrics": unpriced} if unpriced else {})}
-    total_minor = base_minor + usage_minor
 
+def _write_invoice(base, subscription, *, marker, number, today, lines):
+    """One biller invoice with its lines. Each line is
+    (description, quantity, unit_minor, amount_minor, service_start, service_end)."""
+    total_minor = sum(line[3] for line in lines)
     grace = _int(_setting(base, "billing.invoice_due_days", "14"), 14)
     invoice_id = object_ids.new_uuid4()
-    number = f"SUB-{str(subscription['id'])[:8]}-{period_start[:7]}"
     object_records.create_collection_record(
         "invoices",
         {
@@ -201,52 +216,183 @@ def _raise_invoice(base, subscription, plan, period_start, period_end, today):
             "owner_id": subscription.get("owner_id", ""),
         },
         base_dir=base, actor=ACTOR, preserve_read_only=True)
+    for description, quantity, unit_minor, amount_minor, start, end in lines:
+        row = {"id": object_ids.new_uuid4(), "invoice_id": invoice_id,
+               "description": description, "quantity": str(quantity),
+               "unit_price_cents": str(unit_minor or 0),
+               "line_total_cents": str(amount_minor),
+               "owner_id": subscription.get("owner_id", "")}
+        if start:
+            row["service_start"], row["service_end"] = start, end
+        object_records.create_collection_record(
+            "invoice_lines", row, base_dir=base, actor=ACTOR, preserve_read_only=True)
+    return invoice_id, total_minor
+
+
+def _base_line(plan, start, end):
+    base_minor = _int(plan.get("base_minor"))
+    return (f"{plan.get('name') or 'Subscription'} ({start} to {end})", 1, base_minor,
+            base_minor, start, end)
+
+
+def _open_period(base, subscription, plan, period_start, period_end, today):
+    """Bill the current period's base fee IN ADVANCE when nothing has
+    (decision 4): a new subscription's first period, or the period that was
+    current when billing moved from arrears to advance. Idempotent by its
+    own marker and by the base-billed check."""
+    base_minor = _int(plan.get("base_minor"))
+    if base_minor <= 0:
+        return None
+    billed = _base_billed(base, subscription["id"], period_start)
+    if billed is _UNREADABLE:
+        return {"error": "invoices unreadable; the period's base fee was not billed in "
+                         "advance, left for the next pass", "retry": True}
+    if billed:
+        return None
+    marker = f"subscriptions/{subscription['id']}:{period_start}:base"
+    existing = _existing_invoice(base, marker)
+    if existing is _UNREADABLE:
+        return {"error": "invoices unreadable; not risking a second invoice",
+                "marker": marker, "retry": True}
+    if existing:
+        return None
+    invoice_id, total = _write_invoice(
+        base, subscription, marker=marker, today=today,
+        number=f"SUB-{str(subscription['id'])[:8]}-{period_start[:7]}-ADV",
+        lines=[_base_line(plan, period_start, period_end)])
+    return {"invoice_id": invoice_id, "billed_in_advance": period_start,
+            "amount_minor": total, "base_minor": total, "usage_minor": 0}
+
+
+def _raise_invoice(base, subscription, plan, period_start, period_end, today,
+                   next_period=None):
+    """One invoice at the close of a period: that period's rated usage (in
+    ARREARS -- it has been used) plus the NEXT period's base fee (in ADVANCE
+    -- decision 4, owner, 2026-11-30), unless the subscription is cancelling
+    at this period's end, in which case only the usage."""
+    marker = f"subscriptions/{subscription['id']}:{period_start}"
+    existing = _existing_invoice(base, marker)
+    if existing is _UNREADABLE:
+        return {"error": "invoices unreadable; not risking a second invoice, "
+                         "period left open for the next pass",
+                "marker": marker, "retry": True}
+    if existing:
+        return {"skipped": "already invoiced", "marker": marker}
+
+    usage = _usage_lines(base, subscription, plan, period_start, period_end)
+    if usage is None:
+        return {"error": "usage_summaries unreadable; period left open for "
+                         "the next pass", "marker": marker, "retry": True}
+    usage_lines, usage_minor, unpriced, summary_ids = usage
+    lines = []
+    base_minor = 0
+    if next_period is not None and _int(plan.get("base_minor")) > 0:
+        billed = _base_billed(base, subscription["id"], next_period[0])
+        if billed is _UNREADABLE:
+            return {"error": "invoices unreadable; period left open for the next pass",
+                    "marker": marker, "retry": True}
+        if not billed:
+            lines.append(_base_line(plan, *next_period))
+            base_minor = lines[-1][3]
+    for line in usage_lines:
+        # The line says what was used, what the plan included, and what
+        # the overage cost -- a bill a customer can check rather than
+        # a single opaque "usage" figure they can only dispute.
+        lines.append((f"{line['metric']}: {line['quantity']} used, "
+                      f"{line['included']} included, {line['overage']} billable",
+                      line["overage"], line["unit_minor"], line["amount_minor"], "", ""))
+    if base_minor <= 0 and usage_minor <= 0:
+        return {"skipped": "nothing to bill for this period",
+                **({"unpriced_metrics": unpriced} if unpriced else {})}
+    number = f"SUB-{str(subscription['id'])[:8]}-{period_start[:7]}"
     try:
-        if base_minor > 0:
-            object_records.create_collection_record(
-                "invoice_lines",
-                {
-                    "id": object_ids.new_uuid4(),
-                    "invoice_id": invoice_id,
-                    "description": f"{plan.get('name') or 'Subscription'} "
-                                   f"({period_start} to {period_end})",
-                    "quantity": "1",
-                    "unit_price_cents": str(base_minor),
-                    "line_total_cents": str(base_minor),
-                    "owner_id": subscription.get("owner_id", ""),
-                },
-                base_dir=base, actor=ACTOR)
-        for line in usage_lines:
-            # The line says what was used, what the plan included, and what
-            # the overage cost -- a bill a customer can check rather than
-            # a single opaque "usage" figure they can only dispute.
-            object_records.create_collection_record(
-                "invoice_lines",
-                {
-                    "id": object_ids.new_uuid4(),
-                    "invoice_id": invoice_id,
-                    "description": (f"{line['metric']}: {line['quantity']} used, "
-                                    f"{line['included']} included, "
-                                    f"{line['overage']} billable"),
-                    "quantity": str(line["overage"]),
-                    "unit_price_cents": str(line["unit_minor"] or 0),
-                    "line_total_cents": str(line["amount_minor"]),
-                    "owner_id": subscription.get("owner_id", ""),
-                },
-                base_dir=base, actor=ACTOR)
+        invoice_id, total_minor = _write_invoice(
+            base, subscription, marker=marker, number=number, today=today, lines=lines)
         for summary_id in summary_ids:
             object_records.update_collection_record(
                 "usage_summaries", summary_id, {"invoiced": "true"},
                 base_dir=base, actor=ACTOR)
     except Exception as exc:
-        return {"invoice_id": invoice_id, "warning": f"line not written: {str(exc)[:100]}"}
+        return {"warning": f"invoice not fully written: {str(exc)[:100]}"}
     return {"invoice_id": invoice_id, "number": number, "amount_minor": total_minor,
             "base_minor": base_minor, "usage_minor": usage_minor,
+            **({"base_for": next_period[0]} if base_minor else {}),
             **({"unpriced_metrics": unpriced} if unpriced else {})}
 
 
+def _release_deferred(base, today):
+    """Accrual books: release revenue billed in advance as it is earned,
+    one installment per service month (decision 4). Each base-fee line whose
+    invoice was booked with a Deferred Revenue part is released in n parts
+    over its service period (n = its months, at least 1), part k due on the
+    service start advanced k months (the last on service_end), amount
+    half-up(total*k/n) - half-up(total*(k-1)/n), so the parts add up to the
+    line exactly. Idempotent by provenance invoice_lines/<id>:released:<k>."""
+    if _setting(base, "payments.accounting_basis", "cash") != "accrual":
+        return []
+    deferred = _setting(base, "payments.journal.deferred_revenue_account", "")
+    revenue = _setting(base, "payments.journal.revenue_account", "")
+    if not deferred or not revenue:
+        return []
+    try:
+        import object_finance
+        invoices = {row["id"]: row for row in object_records.read_collection_records(
+            "invoices", base_dir=base)}
+        lines = object_records.read_collection_records("invoice_lines", base_dir=base)
+        deferring = {row.get("journal_id") for row in object_records.read_collection_records(
+            "fin_journal_lines", base_dir=base)
+            if row.get("account_id") == deferred and _int(row.get("credit_cents")) > 0}
+    except Exception:
+        return []
+    out = []
+    for line in lines:
+        start = str(line.get("service_start") or "")[:10]
+        end = str(line.get("service_end") or "")[:10]
+        invoice = invoices.get(line.get("invoice_id"))
+        if not start or not end or invoice is None or invoice.get("status") == "void":
+            continue
+        issued = object_finance.find_journal_by_provenance(
+            base, f"invoices/{invoice['id']}:issued")
+        if not issued or issued.get("id") not in deferring:
+            # Only revenue that was booked as deferred is released.
+            continue
+        total = _int(line.get("line_total_cents"))
+        dues = []
+        step = start
+        while True:
+            step = _advance(step, "month")
+            if not step or step >= end:
+                dues.append(end)
+                break
+            dues.append(step)
+            if len(dues) > 120:
+                break
+        n = len(dues)
+        for k, due in enumerate(dues, start=1):
+            if due > today:
+                break
+            amount = _half_up(total * k, n) - _half_up(total * (k - 1), n)
+            if amount <= 0:
+                continue
+            result = object_finance.compose_posted_journal(
+                base, generated_from=f"invoice_lines/{line['id']}:released:{k}",
+                date=due, description=(f"Revenue earned: {line.get('description') or ''} "
+                                       f"({k} of {n})"),
+                lines=[{"account_id": deferred, "debit_cents": amount, "credit_cents": 0},
+                       {"account_id": revenue, "debit_cents": 0, "credit_cents": amount}],
+                owner_id=invoice.get("owner_id", ""), entity_id=invoice.get("entity_id", ""),
+                actor=ACTOR)
+            if result.get("journal_id") and not result.get("skipped"):
+                out.append({"line": line["id"], "released": amount, "part": k, "of": n})
+    return out
+
+
+def _half_up(numerator, denominator):
+    return (2 * numerator + denominator) // (2 * denominator)
 def _unpaid_days(base, subscription, today):
-    """Days past due of the oldest unpaid invoice for this subscriber."""
+    """Days past due of the oldest unpaid invoice for this subscriber. Only
+    an invoice that still owes something counts (status follows the money:
+    sent, partial, overdue)."""
     worst = 0
     marker = f"subscriptions/{subscription['id']}:"
     try:
@@ -256,7 +402,7 @@ def _unpaid_days(base, subscription, today):
     for row in rows:
         if not _is_subscription_invoice(row, marker):
             continue
-        if row.get("status") in ("paid", "void"):
+        if row.get("status") not in ("sent", "partial", "overdue"):
             continue
         due = str(row.get("due_date") or "")[:10]
         if not due or due >= today:
@@ -281,13 +427,18 @@ def _close_period(base, sub, plan, period_start, period_end, today):
         return ({"error": f"plan {sub.get('plan_id')!r} not found; period left "
                           "open until the subscription names a plan that exists"},
                 0, 0)
-    outcome = _raise_invoice(base, sub, plan, period_start, period_end, today)
+    next_end = _advance(period_end, plan.get("period") or "month")
+    if not next_end:
+        return {"warning": "could not compute the next period"}, 0, 0
+    # Cancellation runs to the period's end: the period was paid in
+    # advance, so the closing invoice carries only its usage and no next
+    # base fee (decision 4).
+    next_period = None if _truthy(sub.get("cancel_at_period_end")) else (period_end, next_end)
+    outcome = _raise_invoice(base, sub, plan, period_start, period_end, today,
+                             next_period=next_period)
     invoiced = 1 if outcome.get("invoice_id") else 0
     if outcome.get("error"):
         return outcome, invoiced, 0
-    next_end = _advance(period_end, plan.get("period") or "month")
-    if not next_end:
-        return {**outcome, "warning": "could not compute the next period"}, invoiced, 0
     object_records.update_collection_record(
         "subscriptions", sub["id"],
         {"current_period_start": period_end, "current_period_end": next_end},
@@ -296,7 +447,7 @@ def _close_period(base, sub, plan, period_start, period_end, today):
 
 
 def _bill_subscription(base, sub, plans, today, dry_run, grace, suspend_after):
-    """One subscription's three jobs. Returns (results, invoiced, advanced,
+    """One subscription's jobs. Returns (results, invoiced, advanced,
     status_moves)."""
     results = []
     invoiced = advanced = laddered = 0
@@ -318,12 +469,27 @@ def _bill_subscription(base, sub, plans, today, dry_run, grace, suspend_after):
         laddered += 1
         results.append({"subscription": sub_id, "trial_ended": trial_end})
 
-    # 2. close the period -- wallet mode never gets a periodic invoice,
-    #    because its money already moved when the usage did.
+    billable = mode in ("subscription", "hybrid") and status in ("active", "past_due")
+    period_start = str(sub.get("current_period_start") or "")[:10]
     period_end = str(sub.get("current_period_end") or "")[:10]
-    if (mode in ("subscription", "hybrid") and status in ("active", "past_due")
-            and period_end and period_end <= today):
-        period_start = str(sub.get("current_period_start") or "")[:10] or period_end
+
+    # 2. the base fee is billed IN ADVANCE (decision 4): a period that has
+    #    begun with its base fee unbilled -- a new subscription's first, or
+    #    the one current when billing moved from arrears -- is billed now.
+    #    Later periods' base fees ride on the invoice that closes the one
+    #    before. A subscription cancelling at period end is not billed for
+    #    a period it will not have.
+    if (billable and plan and period_start and period_end and period_start <= today
+            and not dry_run):
+        opened = _open_period(base, sub, plan, period_start, period_end, today)
+        if opened:
+            results.append({"subscription": sub_id, **opened})
+            invoiced += 1 if opened.get("invoice_id") else 0
+
+    # 3. close the period -- wallet mode never gets a periodic invoice,
+    #    because its money already moved when the usage did.
+    if billable and period_end and period_end <= today:
+        period_start = period_start or period_end
         if dry_run:
             results.append({"subscription": sub_id, "would_invoice_period": period_start})
         else:
@@ -340,7 +506,7 @@ def _bill_subscription(base, sub, plans, today, dry_run, grace, suspend_after):
                                 "canceled": "at period end, as requested"})
                 return results, invoiced, advanced, laddered
 
-    # 3. the ladder: unpaid invoices age the subscription
+    # 4. the ladder: unpaid invoices age the subscription
     overdue_days = _unpaid_days(base, sub, today)
     if not dry_run and overdue_days:
         if status == "active" and overdue_days > grace:
@@ -356,7 +522,6 @@ def _bill_subscription(base, sub, plans, today, dry_run, grace, suspend_after):
             laddered += 1
             results.append({"subscription": sub_id, "suspended_after_days": overdue_days})
     return results, invoiced, advanced, laddered
-
 
 def POST(request):
     base = _base_dir()
@@ -393,5 +558,10 @@ def POST(request):
         advanced += did_advance
         laddered += did_ladder
 
-    return {"ok": True, "today": today, "invoiced": invoiced, "advanced": advanced,
-            "status_moves": laddered, "results": results}
+    out = {"ok": True, "today": today, "invoiced": invoiced, "advanced": advanced,
+           "status_moves": laddered, "results": results}
+    if not dry_run:
+        released = _release_deferred(base, today)
+        if released:
+            out["revenue_released"] = released
+    return out

@@ -305,6 +305,36 @@ def EVENT(request):
                     entity_id=invoice.get("entity_id", ""),
                     tax_cents=tax, tax_account=tax_account, tax_side="debit",
                 )
+            deferred = _billed_in_advance(base, invoice)
+            if deferred:
+                # Decision 4 (2026-11-30): a subscription's base fee is
+                # billed in advance; on accrual books what is billed before
+                # the service is delivered is Deferred Revenue, released
+                # month by month as it is earned (system_billing_runner).
+                deferred_account = _setting(base, "payments.journal.deferred_revenue_account")
+                if not deferred_account:
+                    return {"ok": False, "skipped": "deferred revenue account unconfigured",
+                            "needs_settings": ["payments.journal.deferred_revenue_account"],
+                            "error": (f"Invoice {invoice.get('number') or record_id} bills "
+                                      f"{deferred} in advance and was not booked: set "
+                                      f"payments.journal.deferred_revenue_account in "
+                                      f"app_settings, so revenue not yet earned is not "
+                                      f"booked as earned.")}
+                total = int(invoice.get("total_cents") or 0)
+                earned = total - tax - deferred
+                lines = [{"account_id": receivable, "debit_cents": total, "credit_cents": 0},
+                         {"account_id": revenue, "debit_cents": 0, "credit_cents": earned},
+                         {"account_id": deferred_account, "debit_cents": 0,
+                          "credit_cents": deferred, "memo": "Billed in advance"},
+                         {"account_id": tax_account, "debit_cents": 0, "credit_cents": tax,
+                          "memo": "Sales tax"}]
+                return object_finance.compose_posted_journal(
+                    base, generated_from=f"invoices/{record_id}:issued",
+                    date=invoice.get("issue_date"),
+                    description=f"Invoice {invoice.get('number') or record_id} issued",
+                    lines=[line for line in lines if line["debit_cents"] or line["credit_cents"]],
+                    owner_id=invoice.get("owner_id"), entity_id=invoice.get("entity_id", ""),
+                    actor=ACTOR)
             return _compose(
                 base, generated_from=f"invoices/{record_id}:issued",
                 date=invoice.get("issue_date"),
@@ -318,6 +348,22 @@ def EVENT(request):
     except Exception as exc:  # never break the dispatcher
         return {"ok": False, "error": str(exc)[:200]}
     return {"ok": True, "skipped": "unhandled event"}
+
+
+def _billed_in_advance(base, invoice):
+    """The part of an invoice that bills service not yet delivered when it
+    is issued: its lines whose service period ends after the issue date
+    (invoice_lines.service_start/service_end, stamped by the subscription
+    biller). 0 for goods and one-off work, which carry no service period."""
+    issued = str(invoice.get("issue_date") or "")[:10]
+    try:
+        lines = object_records.read_collection_records("invoice_lines", base_dir=base)
+    except Exception:
+        return 0
+    return sum(int(line.get("line_total_cents") or 0) for line in lines
+               if line.get("invoice_id") == invoice.get("id")
+               and str(line.get("service_end") or "")[:10] > issued
+               and str(line.get("service_start") or ""))
 
 
 def _booked_tax(base, journal_id, tax_account):

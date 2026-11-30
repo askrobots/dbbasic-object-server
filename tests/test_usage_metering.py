@@ -187,13 +187,15 @@ def test_overage_becomes_a_line_a_customer_can_check(tmp_path, monkeypatch):
     meter(data_dir, "e1", 120000, cost=1200)       # 20k over the 100k allowance
     run("system_usage_rollup", {"today": "2026-06-20"})
     result = run("system_billing_runner", {"today": "2026-07-01"})
-    assert result["invoiced"] == 1
+    assert result["invoiced"] == 2      # June's base in advance (late), then the close
 
-    invoice = object_records.read_collection_records("invoices", base_dir=data_dir)[0]
-    assert invoice["total_cents"] == "44900"       # 4900 base + 40000 overage
+    totals = sorted(int(i["total_cents"]) for i in
+                    object_records.read_collection_records("invoices", base_dir=data_dir))
+    # The close: July's 4900 base in advance + June's 40000 overage in arrears.
+    assert totals == [4900, 44900]
 
     rows = sorted(lines(data_dir), key=lambda r: int(r["line_total_cents"]))
-    assert len(rows) == 2
+    assert len(rows) == 3
     usage_line = rows[-1]
     # The line shows used / included / billable, not one opaque number.
     assert "120000 used" in usage_line["description"]
@@ -207,9 +209,10 @@ def test_usage_within_the_allowance_bills_only_the_base(tmp_path, monkeypatch):
     meter(data_dir, "e1", 50000)
     run("system_usage_rollup", {"today": "2026-06-20"})
     run("system_billing_runner", {"today": "2026-07-01"})
-    invoice = object_records.read_collection_records("invoices", base_dir=data_dir)[0]
-    assert invoice["total_cents"] == "4900"
-    assert len(lines(data_dir)) == 1
+    totals = [i["total_cents"] for i in
+              object_records.read_collection_records("invoices", base_dir=data_dir)]
+    assert totals == ["4900", "4900"]       # June's and July's base fees, no overage
+    assert len(lines(data_dir)) == 2
 
 
 def test_a_summary_is_never_billed_in_two_periods(tmp_path, monkeypatch):
@@ -223,7 +226,7 @@ def test_a_summary_is_never_billed_in_two_periods(tmp_path, monkeypatch):
     run("system_billing_runner", {"today": "2026-08-01"})
     totals = sorted(int(i["total_cents"]) for i in
                     object_records.read_collection_records("invoices", base_dir=data_dir))
-    assert totals == [4900, 44900]
+    assert totals == [4900, 4900, 44900]
 
 
 def test_pure_metered_plan_with_no_base_still_bills_usage(tmp_path, monkeypatch):

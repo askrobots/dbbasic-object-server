@@ -289,6 +289,19 @@ code names the decision.
   `floor()` are available. Rollups sum exactly.
 - **Applies to:** object_computed.
 
+### 14. Subscriptions bill the base fee in advance, usage in arrears
+
+- **Decision:** A period's base fee is billed when the period begins (the
+  invoice closing one period carries the next period's fee); its usage is
+  billed when it closes. Cash basis recognises revenue on receipt; accrual
+  posts what is billed in advance to Deferred Revenue and releases it
+  monthly. Cancellation runs to the period's end; staff may instead end a
+  subscription now with a pro-rata credit note. Usage is bucketed by when it
+  occurred.
+- **Applies to:** system_billing_runner, system_usage_rollup, system_books
+  (deferral), invoice_lines.service_start/service_end,
+  action_subscription_credit_unused.
+
 ### Open: not settled by these decisions
 
 Written down rather than invented; each refuses (fails closed) today.
@@ -309,6 +322,17 @@ Written down rather than invented; each refuses (fails closed) today.
   tax a line carried is recorded on the invoice line; an order whose tax was
   typed on the document and never invoiced has nowhere to read it, and its
   void still refuses.
+- **Late usage for a period already invoiced.** Usage belongs to the period
+  it occurred in; an event folded after that period's bill went out would
+  change a bill already sent. Whether it is billed on the next invoice, and
+  against which period's allowance, is not decided: such events stay
+  unrated and the rollup reports them (`late_for_invoiced_period`).
+- **A pro-rata credit on accrual books.** The credit note for unused days
+  reverses revenue; the part of it that was still in Deferred Revenue (not
+  yet released) is not separated, so until the period's release runs the
+  books carry the credit against revenue while the deferral is released in
+  full. Whether the credit should reverse Deferred Revenue first is not
+  decided.
 
 ---
 

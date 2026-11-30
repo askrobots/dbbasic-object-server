@@ -152,6 +152,24 @@
         "owner_id": "$user_id"
       },
       "reason": "the buckets a bill is computed from are readable by the person being billed; they are written by the rollup pass alone"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "execute"
+      ],
+      "object_id": "action_subscription_credit_unused",
+      "reason": "ending a subscription early with a pro-rata credit note for the unused days of a period billed in advance is staff's call (decision 4, 2026-11-30); the subscriber's own cancel runs to the period's end. The action also asks that the caller may update the subscription"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:owner",
+      "actions": [
+        "execute"
+      ],
+      "object_id": "action_subscription_credit_unused",
+      "reason": "ending a subscription early with a pro-rata credit note for the unused days of a period billed in advance is staff's call (decision 4, 2026-11-30); the subscriber's own cancel runs to the period's end. The action also asks that the caller may update the subscription"
     }
   ],
   "retracted": [
