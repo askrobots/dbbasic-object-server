@@ -22,6 +22,9 @@ described by `dron/dron-view.schema.json`) and `seed/site_routes.tsv` (a URL
 pattern pointing at an object). See
 [package-authoring.md](package-authoring.md#seeded-views-and-site-routes).
 
+DRON documents for exchange between boxes are proposed in
+[box-to-box-exchange.md](box-to-box-exchange.md).
+
 ## What is in it, and what is not
 
 DRON is **facts about data**. Every declaration is something you could say
