@@ -75,7 +75,10 @@ flowchart TB
 - [app-packages.md](app-packages.md) — the installed app suite and the
   schema+rules+page pattern every app repeats.
 - [package-authoring.md](package-authoring.md) — manifest, layout, install
-  semantics, dry-run workflow, and rules for generated packages.
+  semantics, dry-run workflow, how to try a change as users with roles
+  (`scripts/try_package.py`), worked recipes (a read-all role, owned-or-assigned
+  counts, freezing fields, adding a field to a list), seeded views and routes,
+  and rules for generated packages.
 - [dron.md](dron.md) — DRON 0.1, the portable description of an app's data and
   rules (collections, manifest, permissions), with the JSON Schema files in
   `dron/` that define it and the tests that keep them true to the loaders.

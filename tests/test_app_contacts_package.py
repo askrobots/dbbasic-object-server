@@ -105,7 +105,11 @@ def test_contacts_schema_is_now_version_3_additive_only():
     formula-fields adopter; derived, never client-written).
     """
     schema = _schema("contacts")
-    assert schema["version"] == 7
+    # The history above is the claim; the number is a label nothing compares, so
+    # this asks for "at least the version that added all of it", not for an exact
+    # number that every later schema edit would have to chase (docs/package-authoring.md,
+    # "What A Schema's version Does").
+    assert schema["version"] >= 7
     assert schema["views"]["filter_fields"] == ["lead_status"]
     by_name = {f["name"]: f for f in schema["fields"]}
 

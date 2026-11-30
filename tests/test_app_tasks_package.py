@@ -101,7 +101,10 @@ def test_tasks_schema_is_now_version_6_additive_only():
     schema changes are purely additive.
     """
     schema = _schema("tasks")
-    assert schema["version"] == 11
+    # A label nothing compares: "at least the version that added all of this", not an
+    # exact number every later schema edit would have to chase (docs/package-authoring.md,
+    # "What A Schema's version Does").
+    assert schema["version"] >= 11
     assert schema["views"]["filter_fields"] == ["status", "urgency"]
     assert schema["capabilities"]["comments"] is True
     assert schema["capabilities"]["attachments"] is True

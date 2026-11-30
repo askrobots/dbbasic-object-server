@@ -46,7 +46,8 @@ code, versioned and rolled back through the normal schema history.
   fields; forms render them display-only.
 - `transitions` — for lifecycle fields, which values each current value
   may move to. Enforced on record update; values missing from the map
-  are terminal. This is data plus one check, not a state machine
+  are terminal. (`done`, `closed`, `won` mean nothing to the platform: a
+  status is final only because nothing lists a move out of it.) This is data plus one check, not a state machine
   framework — no hooks, no callbacks, no side effects:
 
   ```json
@@ -137,8 +138,14 @@ rollback like source code:
   them inherit filtering, the 50-row cap, and live updates. A mode whose
   required field can't be derived falls back to the row list with a visible
   notice — never a blank page.
-- `views.list_fields` — columns (table), card fields (board), or summary
-  fields (rows). Relation fields resolve to the referenced record's label.
+- `views.list_fields` — the columns of a `table` list and the extra lines on
+  each `board` card (a board's own `views.board.card_fields` wins). **Only those
+  two modes use it**: the plain row list (`list_mode` absent, `cards` or
+  `feed`), `tree` and `calendar` show a title (and, for rows, a created date)
+  and ignore it; a row list takes its title and subtitle from the view block's
+  `title_field` and `subtitle_field` instead. Relation fields resolve to the
+  referenced record's label. To add a field to a list page, see the recipe in
+  [`package-authoring.md`](package-authoring.md#add-a-field-and-show-it-in-a-list-page).
 - `views.filter_fields` — fields to expose as a **filter bar** above the list
   (enum → a select of its options, boolean → Yes/No). A pick narrows the fetch
   server-side (`field=value`, after the permission row filter) and composes

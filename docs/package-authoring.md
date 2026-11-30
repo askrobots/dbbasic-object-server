@@ -16,10 +16,16 @@ packages/{package_id}/
   dbbasic-package.json
   objects/            # object source files
   schemas/            # collection schema JSON files
-  seed/               # initial records TSV files
-  permissions/        # declared, not yet installed (merge semantics pending)
-  migrations/         # declared, not yet run (run semantics pending)
+  seed/               # initial records, TSV files (new ids are added on every install)
+  permissions/        # rule fragments: merged into the deployment policy on install
+  migrations/         # declared, not run: install refuses a package that lists any
 ```
+
+`permissions/` is installed: each file is `{"rules": [...]}`, and install
+validates the rules, tags them with this package's id and appends the ones the
+policy does not already hold ([What install does](#what-install-actually-does-today)
+has the detail, including how a rule is retired). `seed/` is merged by record
+id, not written once ([same section](#what-install-actually-does-today)).
 
 A good package is one app primitive: contacts, notes, tasks, articles,
 invoices. Small enough to review, complete enough to install and use.
@@ -67,11 +73,20 @@ Rules the server enforces:
   validated with the same rules as the rest of the server.
 - All paths are package-relative. Absolute paths, null bytes, and `..`
   traversal are rejected at parse time.
-- Unknown manifest sections are meant to be rejected rather than ignored.
-  (The loader does not yet: it skips a section or a key it does not know, so
-  a misspelt `schedule` ships nothing and says nothing. The DRON package
-  schema, [below](#editor-help-the-dron-schemas), does refuse them, and CI
-  validates every shipped manifest against it.)
+- **Unknown manifest sections and keys are DROPPED, not rejected.** The
+  loader skips a section or a key it does not know and installs the rest, so
+  a misspelt `schedule` (for `schedules`), a `nav` entry's `lable`, or a
+  rule's `rowfilter` ships nothing and says nothing: the install succeeds.
+  The same is true of schema files (an unknown key is dropped when the schema
+  is loaded) and permission fragments. What does catch a typo is the DRON
+  JSON Schema, [below](#editor-help-the-dron-schemas), through your editor or
+  through `tests/test_dron_schema.py`, which validates every shipped manifest,
+  schema and rules file against it (it needs no `jsonschema` package; it
+  carries its own small validator). A package of your own is checked the same
+  way once it sits under `packages/`: `python -m pytest tests/test_dron_schema.py
+  -k your-package-id`. What the loader does refuse at install time (a bad
+  path, an unparseable cron, a malformed `unique`, `locked_when` or
+  `required_when`, a duplicate id) is listed with each section.
 
 ## What Install Actually Does Today
 
@@ -80,20 +95,29 @@ Installs are deliberately conservative:
 - `objects` entries are written under the configured objects root. Existing
   objects require `allow_replace`.
 - `schemas` entries are validated and written under `data/schemas/`. Existing
-  schemas require `allow_replace`.
-- `seed` TSV is **install-once**: it is written only when the target
-  collection has no records file yet. On a reinstall or upgrade of a package
-  whose collection already holds data, seeding is skipped (reported as
-  `status: "skipped"`, `action: "skip"`) — it never overwrites live data, and
-  it never blocks the install. This is what makes an in-place upgrade safe:
+  schemas require `allow_replace`; with it, an unedited schema is replaced
+  (`updated`), and one an operator has customised is merged field by field
+  (`merged`) or parked as a conflict to resolve. See
+  [What a schema's `version` does](#what-a-schemas-version-does).
+- `seed` TSV is **merged by `id`**: a collection with no records takes the
+  whole file; a collection that already holds records gets only the seed rows
+  whose `id` it does not have (reported `status: "merged"`, or `"skipped"`
+  when nothing was new). A row that is already there is never touched, so a
+  reinstall never overwrites live data and never blocks the install, and
+  **changing a seeded row in a new package version does not change the row on
+  a box that already has it** (this is why editing a shipped view or route
+  record needs a new `id`, or an edit through the API, to take effect on
+  an upgrade). A row the collection refuses (a `unique` key live data already
+  holds, a value its schema rejects) is listed under `rejected` in the result
+  and the rest still merge. This is what makes an in-place upgrade safe:
   reinstall with `allow_replace` to ship new object code, a migrated schema,
   and re-merged permissions while every existing record is preserved. Live
   records live outside the package, in `data/collections/<name>/records.tsv`
   keyed by collection, so an upgrade has no reason to touch them. (Evolving a
   schema across an upgrade — backfilling a newly added field on old rows — is
   the separate `migrations` story below, not yet implemented; adding a
-  read-only/server-set field like `created_at` is safe because old rows simply
-  read as empty for it.)
+  field is safe because old rows simply read as empty for it, and a `default`
+  applies to rows written from then on, not to old ones.)
 - `permissions` entries MERGE: each fragment file is
   `{"rules": [ ... ]}` using the same rule shape as the policy document
   (`effect`, `principal`, `actions`, optional `collection`/`object_id`,
@@ -407,7 +431,8 @@ is the one function that evaluates every declaration.
   because in a row filter it is not membership. "Not one of these" is a
   list of `ne` conditions.
 - **One operator is added**, for attention only: `{"op":
-  "older_than_days", "value": 7}`. A `YYYY-MM-DD` value is aged in
+  "older_than_days", "value": 7}`, which is **inclusive**: a row matches when
+  its age is 7 or more days (`age >= 7`). A `YYYY-MM-DD` value is aged in
   calendar days against the server's local date; any other value is an ISO
   datetime (`Z` accepted, naive read as UTC) aged in elapsed whole days. An
   empty or unparseable value is never older than anything. "Due before
@@ -664,7 +689,10 @@ loader at install; the test lists each such case.
    schemas section of [`http-api-contract.md`](http-api-contract.md) for validation and field
    permission options).
 4. Seed TSV: first row is the header, tab-separated, and must include `id`.
-5. Dry-run before any install:
+5. Try it before you install anywhere real:
+   [`scripts/try_package.py`](#try-your-change) installs the package into a
+   scratch directory and calls it as users with roles, enforcement on.
+   Then dry-run:
 
    ```http
    GET /packages/{package_id}?dry_run=true
@@ -685,6 +713,460 @@ loader at install; the test lists each such case.
    `GET /packages/{package_id}/changes` for the install changelog, and use
    `POST /packages/{package_id}/restore` if the install needs to be rolled
    back (requires `DBBASIC_ENABLE_PACKAGE_RESTORE=true`).
+
+## What A Schema's `version` Does
+
+`"version": 7` in a collection schema is a **label**, a whole number you
+raise by hand. Exactly what it does:
+
+- It is stored and echoed: `GET /schemas/<collection>` (admin) and the schema
+  listings report it, so a person can tell which shipped shape a box holds.
+  It is absent from `GET /api/schema/<collection>`, the public structure-only
+  view the generated forms read. A schema with no `version` reads as `1`; one
+  that is not a whole number of at least 1 is refused when the schema loads.
+- **Nothing compares it.** Install decides what to do by comparing content
+  hashes of the shipped file, the live file and the last installed copy, so an
+  edit you forgot to bump still installs (the number is part of the content,
+  so a bump alone installs too, as an update). It runs no migration, rewrites
+  no record, and does not touch a cache (the schema cache follows the file
+  itself).
+- On an upgrade of a customised schema (`merged`, above), fields are merged
+  and everything else, the number included, is taken from the shipped file.
+- It is not the schema history. `PUT /schemas/<collection>` records a numbered
+  version of its own under `data/schema_versions/` (that is what
+  `?versions=true` lists and what rollback restores); a package install does
+  not write to it, and the two numbers are unrelated. A package install is
+  undone by its restore point.
+
+So: raise it when you change a schema's shape, as a note to the next reader;
+the engine does not need it. **A test must not pin the number to prove a
+change.** Assert the fields, the rules and the views the test is about, or
+`schema["version"] >= N` when the history is the point. Two package tests
+(`tests/test_app_contacts_package.py`, `tests/test_app_tasks_package.py`)
+pinned the exact number, so every schema edit meant editing a test for no
+reason; they now say `>=`. A few older package tests still pin their own
+schema's number; if one fails only on the number after you bumped it, the test
+is what is wrong.
+
+The `version` in `dbbasic-package.json` is a different thing: the package's
+release, recorded in its install baseline and in the install changelog. Bump
+that on any content change.
+
+## Try Your Change
+
+A rule or a schema is only half checked by reading it; the other half is what
+the API answers a person with that role, with permission enforcement on.
+`scripts/try_package.py` does that in one command: it installs packages into
+a throwaway data directory, creates users with the roles you name and an API
+key for each, and sends the requests you list, as those users, through the
+real application. Standard library only, no network, no port opened, nothing
+left running; the scratch directory is removed when it finishes
+(`--data-dir DIR` keeps the data instead).
+
+```sh
+python scripts/try_package.py deals \
+  --user ann --user bob --user carol:auditor \
+  --call 'ann POST /collections/deals/records {"title": "Ann one", "owner_id": "ann"}' \
+  --call 'ann PUT /collections/deals/records/$last_id {"title": "Ann 1"}' \
+  --call 'bob GET /collections/deals/records' \
+  --call 'carol GET /collections/deals/records' \
+  --call 'anon GET /collections/deals/records'
+```
+
+- A package name that lists `dependencies` found beside it installs those
+  first (`app-nav`, `app-views`, ...). Other packages directories:
+  `--packages-dir`.
+- `--user NAME[:ROLE,ROLE]` makes a user. A role is just a name; a rule's
+  `"principal": "role:auditor"` matches users whose roles include `auditor`.
+  Roles live on the user record (`data/identity/users.tsv`): set them when the
+  user is created, as here, with `POST /identity/users` (`"roles": [...]`),
+  with `object_identity_cli.py create-user --roles a,b`, or in Python with
+  `object_identity.create_user({"user_id": "carol", "roles": ["auditor"]})`.
+  The deployment policy's `user_roles` map (`{"carol": ["auditor"]}`, written
+  with `PUT /permissions/policy`) assigns roles too, and the two add together.
+  `admin` and `superuser` are the admin roles, and the admin token bypasses
+  every rule.
+- A call is `USER METHOD PATH [JSON]`; USER is a `--user` name, `admin` (the
+  admin token) or `anon` (no credentials). Each answer prints as its status and
+  JSON. `$last_id` in a path is the id of the record the previous call returned.
+- **A create must send `owner_id`** (or whichever field the collection's rule
+  filters on), set to the caller's own id. The record API does not fill it in
+  for you, and a create is judged against the rule's `row_filter` like any other
+  request: without it, or with someone else's id, the answer is
+  `403 {"error": "no matching role rule", "code": "forbidden"}`, which reads as
+  "no permission" and is really "your record does not match your own grant".
+  (Generated forms send it for you, from the signed-in viewer.)
+- Enforcement is on; `--no-enforce` turns it off, and then only the admin token
+  gets in. Event handlers, schedules and the attention rollup are daemon work and
+  do not run here (they are off on a stock install too).
+
+From Python, for a test of your own (this is what
+`tests/test_try_package.py` does):
+
+```python
+from scripts.try_package import Sandbox
+
+with Sandbox(["deals"]) as box:
+    box.add_user("ann")
+    box.add_user("carol", roles=["auditor"])
+    status, body = box.call("ann", "POST", "/collections/deals/records",
+                            {"title": "Ann one", "owner_id": "ann"})
+    status, body = box.call("carol", "GET", "/collections/deals/records")
+```
+
+Putting your package under `packages/` also lets the DRON test check it
+(`python -m pytest tests/test_dron_schema.py -k deals`), which is how a
+misspelt key is found, since the loader drops what it does not know.
+
+## Recipes
+
+Four things people ask for first, each as a small change to one package,
+`deals`, with what to expect. Create the three files, then run any recipe's
+commands with `scripts/try_package.py` above. (`tests/test_package_recipes.py`
+builds the package from these exact blocks and checks every result stated here,
+so they stay true.)
+
+`packages/deals/dbbasic-package.json`:
+
+<!-- recipe: deals-manifest -->
+```json
+{
+  "id": "deals",
+  "name": "Deals",
+  "version": "0.1.0",
+  "description": "Deals, each owned by one person",
+  "compatibility": {"dbbasic_object_server": ">=0.1.0"},
+  "dependencies": [],
+  "objects": [],
+  "schemas": [{"collection": "deals", "path": "schemas/deals.json"}],
+  "permissions": [{"path": "permissions/rules.json"}],
+  "seed": [],
+  "migrations": []
+}
+```
+
+`packages/deals/schemas/deals.json`:
+
+<!-- recipe: deals-schema -->
+```json
+{
+  "name": "deals",
+  "title": "Deals",
+  "version": 1,
+  "fields": [
+    {"name": "id"},
+    {"name": "title", "type": "text", "required": true},
+    {"name": "description", "type": "textarea"},
+    {"name": "status", "type": "enum", "enum": ["open", "won", "lost"],
+     "default": "open", "transitions": {"open": ["won", "lost"]}},
+    {"name": "amount_cents", "type": "integer"},
+    {"name": "assigned_to", "type": "text"},
+    {"name": "owner_id", "type": "text"}
+  ],
+  "forms": {"default": {"fields": ["title", "description", "status", "amount_cents", "assigned_to"]}},
+  "views": {"list_mode": "table", "list_fields": ["title", "status", "amount_cents"]},
+  "search": {"fields": ["title", "description"]}
+}
+```
+
+`packages/deals/permissions/rules.json`:
+
+<!-- recipe: deals-rules -->
+```json
+{
+  "rules": [
+    {"effect": "allow", "principal": "registered",
+     "actions": ["create", "read", "update", "delete"],
+     "collection": "deals", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people manage their own deals"}
+  ]
+}
+```
+
+As it stands, `ann` sees and changes her own deals, and nobody else's.
+
+### A role reads every row while only owners write
+
+Add a second rule to `rules.json`: the role's grant has **no `row_filter`**,
+and a grant with no filter is every row.
+
+<!-- recipe: deals-auditor-rule -->
+```json
+{"effect": "allow", "principal": "role:auditor", "actions": ["read"],
+ "collection": "deals",
+ "reason": "auditors read every deal and change none"}
+```
+
+Rules add up: a request is allowed when any allow rule matches, and each rule
+brings its own row filter. So an auditor reads every row through this rule and,
+being signed in, still owns whatever she creates through the first. With
+`ann` (two deals), `bob` (one) and `carol` (role `auditor`):
+
+| Request | Answer |
+|---|---|
+| `ann GET /collections/deals/records` | `200`, `total: 2`, her rows |
+| `bob GET /collections/deals/records` | `200`, `total: 1`, his row |
+| `carol GET /collections/deals/records` | `200`, `total: 3`, everyone's |
+| `carol GET ...records?limit=2&offset=2` | `200`, `count: 1`, `total: 3`, `has_more: false` |
+| `carol GET ...records?owner_id=ann` | `200`, `total: 2`: filters apply after the grant |
+| `carol GET /api/search?q=Ann&collections=deals` | `200`, Ann's deals |
+| `carol PUT` or `DELETE` on Ann's deal | `403 no matching role rule` |
+| `bob PUT` on Ann's deal | `403 no matching role rule` |
+| `ann POST` with `owner_id: "ann"` | `201`; without it, or with `"bob"`: `403` |
+
+Listing, paging and filtering are all done after the permission filter, so
+`total` is the number of rows the caller may read.
+
+### A count over rows I own **or** am assigned
+
+`where` is a row filter: its entries are ANDed, and **there is no OR and no
+NOT** (adding either is a design decision that has not been taken). Write two
+entries, one per condition, in the manifest. A queue declared with `collection`
+and `where` is counted **for the viewer, over the rows the viewer may read**, so
+the second queue also needs a read grant on the assigned rows, or the assignee
+sees 0, and a zero is never shown.
+
+<!-- recipe: deals-attention -->
+```json
+{
+  "dependencies": ["app-nav"],
+  "attention": [
+    {"id": "deals_i_own", "collection": "deals",
+     "where": {"status": "open", "owner_id": "$user_id"},
+     "label": "Open deals I own", "path": "/deals", "group": "Work"},
+    {"id": "deals_assigned_to_me", "collection": "deals",
+     "where": {"status": "open", "assigned_to": "$user_id"},
+     "label": "Open deals assigned to me", "path": "/deals", "group": "Work"}
+  ]
+}
+```
+
+(Both keys go into `dbbasic-package.json`. `app-nav` must be installed:
+it owns the registry the entries are written to, and without it they are
+skipped with a note.) And in `rules.json`:
+
+<!-- recipe: deals-assignee-rule -->
+```json
+{"effect": "allow", "principal": "registered", "actions": ["read"],
+ "collection": "deals", "row_filter": {"assigned_to": "$user_id"},
+ "reason": "assignees read the deals assigned to them"}
+```
+
+Read the result the way the menu does: `GET /objects/action_nav_entries`,
+as each person, and look at `attention`. With Ann owning two open deals that
+are assigned to Bob, and Bob owning one:
+
+| Viewer | `attention` |
+|---|---|
+| `ann` | `deals_i_own` count `2` |
+| `bob` | `deals_assigned_to_me` count `2`, `deals_i_own` count `1` |
+| `carol` (auditor, owns none) | nothing: both queues are 0 |
+
+A deal that is both owned and assigned to the same person counts in both
+queues: they are two numbers, not a union. If you need the union as one number,
+that is a provider object (`COUNT`), below.
+
+### Freeze some fields once a record is settled
+
+`locked_when` freezes a record while its **stored** state matches `when`. Two
+ways to say which fields stay free, and a rule uses one of them:
+
+- `"except": [...]` freezes everything **except** the listed fields. Fields you
+  add to the schema later are frozen too, which is the safe direction for money
+  and the surprising one for a note field nobody thought about.
+- `"fields": [...]` freezes **only** the listed fields; every other field,
+  including ones added later, stays editable. Use it when most of the record
+  is allowed to keep changing. The names must be declared fields (not `id`),
+  and a rule with both `except` and `fields` is refused at schema load.
+
+<!-- recipe: deals-locked-when -->
+```json
+{
+  "locked_when": [
+    {"when": {"status": ["won", "lost"]},
+     "fields": ["title", "description", "amount_cents"],
+     "message": "A settled deal's title, description and amount are frozen."}
+  ]
+}
+```
+
+(Add that key to `deals.json`.) With a `won` deal:
+
+| Request | Answer |
+|---|---|
+| `PUT` `{"assigned_to": "carol"}` | `200`: not a frozen field |
+| `PUT` `{"title": "late"}` | `409 {"code": "record_locked", "fields": ["title"], "error": "A settled deal's ..."}` |
+| `PUT` `{"title": "<its current title>"}` | `200`: sending a frozen field back unchanged is not a change |
+| `DELETE` | `409 record_locked`, `fields: []` (`allow_delete` defaults to `false`) |
+| the admin token does the same `PUT` | `409`: nobody is exempt |
+| `PUT` `{"status": "open"}` | `400 ... cannot move from 'won' to 'open' (allowed: none)` |
+
+The last row is not the lock: it is the `transitions` map. **`done`, `won`,
+`closed` mean nothing to the platform.** A status is terminal only because it
+has no entry in `transitions` (values missing from the map are terminal); a
+status you can leave is a status you listed moves for. The `fields` form does
+not name `status`, so the transitions alone decide where a settled deal may
+go. In the `except` form you would list `status` to let the lock be left, and
+leave it out to make the state final. Details: "Locked when settled" in
+[`validation-and-logic.md`](validation-and-logic.md).
+
+### Add a field and show it in a list page
+
+Five places know about a field; the list page needs the first and one of the
+next two:
+
+1. `fields`: `{"name": "priority", "type": "enum", "enum": ["low", "normal",
+   "high"], "default": "normal", "label": "Priority"}`. The record API accepts,
+   validates and returns it from here.
+2. `forms.default.fields`: add `"priority"`. When a schema lists form fields,
+   a field not listed is not on the form.
+3. `views.list_fields`: add `"priority"`. This is what the **table** list
+   shows as columns and what the **board** shows on each card. The list page
+   itself is a seeded view record over the schema's `views.list_mode` (see
+   [Seeded views and site routes](#seeded-views-and-site-routes)); the plain
+   row list (`list_mode` absent, `cards` or `feed`) and the tree and calendar
+   modes do not show `list_fields` at all, only a title and a date. To put a
+   field on a row list, name it as the list block's `subtitle_field`.
+4. `views.detail_fields`, if the schema declares one, for the detail page;
+   `search.fields` to make it searchable text; `views.filter_fields` for a
+   filter select (enums and booleans).
+5. Bump `version`, and reinstall with `allow_replace`
+   (`POST /packages/deals/install` with `{"allow_replace": true}`, or
+   `install_package(..., allow_replace=True)` in Python): the schema comes back
+   `updated`.
+
+What to expect afterwards: `GET /api/schema/deals` lists `priority` under
+`fields` and in `views.list_fields`; a deal created from now on without a
+priority reads `normal`; **a deal written before the change has no value** (a
+`default` fills new writes, not old rows), so `?priority=normal` does not list
+it. Backfill old rows with an update if the page should show a value for them.
+A value outside the enum is refused `400 Record field 'priority' must be one of: low, normal, high`.
+
+## Seeded Views And Site Routes
+
+Most app pages are not code. A page is a record in the `views` collection
+whose `blocks` column says what to draw, and a row in `site_routes` that points
+a URL at the renderer. A package ships both as seed files.
+
+`seed/views.tsv` (first row is the header, tab-separated):
+
+| Column | Meaning |
+|---|---|
+| `id` | the record id; unique across every package, so prefix it (`view_deals`) |
+| `title` | required; the page heading |
+| `route` | the path the page answers, e.g. `/deals` or `/deals/{deal_id}`. At most one `{name}` capture; that captured id is what `$record_id` means in the blocks |
+| `layout` | `single` (default), `two_column` or `grid` |
+| `blocks` | a JSON list of blocks, on one line (below) |
+| `owner_id` | leave blank for a package's page |
+| `is_public` | `true` lets anyone read the **view record**. What its blocks show is still decided by the viewer's own permissions, so a public view over private rows renders an empty frame for a stranger |
+| `pinned` | `true` puts it in the nav app switcher |
+| `created_at` | any timestamp |
+
+`seed/site_routes.tsv`:
+
+| Column | Meaning |
+|---|---|
+| `id` | the row id |
+| `pattern` | `/deals`, `/deals/{deal_id}` or `/deals/{deal_id:uuid}` (`:uuid` only matches a UUID) |
+| `object_id` | `site_view_render` for a view |
+| `priority` | an integer; the lowest wins, and a tie goes to the pattern with more literal segments |
+| `host` | optional; the row applies to that host only |
+
+```text
+id	pattern	object_id	priority
+route_deals	/deals	site_view_render	20
+route_deals_detail	/deals/{deal_id}	site_view_render	10
+```
+
+```text
+id	title	route	layout	blocks	owner_id	is_public	pinned	created_at
+view_deals	Deals	/deals	single	[{"kind": "list", "collection": "deals", "search": true, "sort": true, "add": true, "owner_scoped": true, "title_field": "title", "add_label": "+ New Deal"}]		true	false	2026-01-01T00:00:00
+view_deals_detail	Deal	/deals/{deal_id}	single	[{"kind": "detail", "collection": "deals", "record_id": "$record_id", "editable": true, "deletable": true, "delete_redirect": "/deals"}]		true	false	2026-01-01T00:00:00
+```
+
+To wire them in: add both seed files to the manifest (`{"collection": "views",
+"path": "seed/views.tsv"}` and the same for `site_routes`), list `app-views` in
+`dependencies` (it ships the `views` schema and the `site_view_render` object,
+and it is not installed for you), and run the server with
+`DBBASIC_ENABLE_SITE_ROUTES=true` (routes are off by default; see
+[`site-routing.md`](site-routing.md)). Each view's `route` and its
+`site_routes` row must say the same pattern: the renderer finds the view by
+matching the request against the views' `route` columns. Two reminders from the
+install section: seed rows are merged by `id`, so changing a row of a shipped
+view on a box that has it needs a new id; and the TSV cannot hold a tab or a
+newline inside `blocks`, so keep each block list on one line.
+
+**Blocks.** `kind` is one of `list`, `form`, `detail`, `related`, `thread`,
+`count`, `aggregate`, `markdown`, `reader`, `object`. An unknown kind or key is
+not an error at runtime, it is a placeholder card or silently ignored, so check
+them with the DRON schema instead: `dron/dron-view.schema.json` describes every
+kind and option with a sentence each, and `tests/test_dron_schema.py` validates
+every shipped `views.tsv` against it, and every `site_routes.tsv`, so a
+misspelt option fails there (`python -m pytest tests/test_dron_schema.py -k
+deals`). The `list` block's options:
+
+| Option | Does |
+|---|---|
+| `collection` | required |
+| `title` | a heading above the list |
+| `search` | `true`: a search box (text search over the schema's `search.fields`) |
+| `sort` | `true`: a Newest/Oldest select; `"oldest"` starts oldest first; always by `created_at` |
+| `sort_by`, `sort_dir` | sort by this field instead, `asc` or `desc` (default `desc`) |
+| `add`, `add_label` | `true`: a button that opens the generated create form |
+| `owner_scoped` | `true`: ask only for the viewer's own rows. A request, not access control |
+| `where` | a standing narrowing, `{field: "value"}`, equality only, applied after the permission filter; keeps the table, filter bar and realtime |
+| `title_field`, `subtitle_field`, `subtitle_label` | which fields label a row (default: the first of `title`, `name`, `label`, `subject`, `body`, `text`, `content`, `message`, `description`, `email`, then the id) |
+| `href_template`, `href_field` | where a row title links, when not `/<collection>/<id>` |
+| `row_actions: false`, `link: false` | no edit/delete buttons, no detail link: for logs and reports |
+| `row_limit` | rows drawn before "Show all" (default 50) |
+| `filters`, `limit` | **avoid**: they swap in a bare list of titles with none of the above. Use `where` and `row_limit` |
+
+**Which list modes show `list_fields`.** The mode is `views.list_mode` in the
+collection's schema, not in the block.
+
+| `list_mode` | Shows |
+|---|---|
+| `table` | one column per `views.list_fields` entry (every field when none is listed), relation columns by label, headers sort |
+| `board` | cards grouped by an enum (`views.board.group_field`; default the schema's `flow` field, else the first enum with `transitions`, else the first enum), each card's extra lines from `views.board.card_fields` else `views.list_fields`; a collection with `list_fields` also gets a Board / Table toggle |
+| `tree` | a title per node, nested by `views.tree.parent_field` (default `parent_id`); **no `list_fields`** |
+| `calendar` | a title per day, by `views.calendar.date_field`; **no `list_fields`** |
+| absent, `cards`, `feed` | rows of avatar, title, created date and tags, plus the block's `subtitle_field`; **no `list_fields`** |
+
+A mode whose field cannot be found (no enum for a board, no self-relation for a
+tree) falls back to the row list with a notice. `views.filter_fields` (enum and
+boolean fields) adds a filter bar above every mode.
+
+## Semantics At A Glance
+
+Small facts that were guessed at, in one place. The fuller account is linked.
+
+- **`older_than_days: N` is inclusive**: a row matches when its age is `N` or
+  more days (`age >= N`). A date-only value (`2026-11-20`) ages in calendar days
+  against the server's local date, so a date `N` days back matches today; a
+  datetime ages in elapsed whole days. A blank, unparseable or future value
+  never matches. ("Due before today" is `older_than_days: 1` on a date.)
+  [Declared counts](#declared-counts-collection--where).
+- **`unique` compares trimmed values and ignores blank ones.** `"evt-1"` and
+  `"evt-1 "` collide; a record whose key field is blank has no key. A violation
+  is `409 {"code": "unique_violation", "error": <your `message`, else a
+  generated sentence>, "fields": [...], "scope": [...]}`; the id of the
+  record holding the key is not returned. `ignore_case` is opt-in.
+  ([`validation-and-logic.md`](validation-and-logic.md#uniqueness--declared-in-the-schema-enforced-inside-the-write-lock))
+- **`locked_when` refuses with `409 record_locked`**, and `fields` lists the
+  frozen fields the write tried to change (`[]` for a delete). `allow_delete`
+  defaults to `false`: a settled record cannot be deleted. Judged by the stored
+  record, for every writer, the admin token included.
+- **No status means "done".** Only the `transitions` map says where a value may
+  go; a value with no entry is terminal. `done`, `closed`, `won` are your words.
+- **Roles are assigned on the user** (`roles` when the user is created) and in
+  the policy's `user_roles`; rules match them as `role:<name>`.
+  [Try Your Change](#try-your-change).
+- **Schema validation of your package** is `tests/test_dron_schema.py`, with no
+  `jsonschema` package needed. **Searching** is `GET /api/search?q=...&collections=<c>`;
+  `GET /collections/<c>/records` takes `limit`, `offset` and field filters
+  (`field=value`, `field.op=value`; ops `eq ne in gte lte gt lt`), and
+  `?search=ann` is refused `400` as an unknown field. `q` and `sort` are
+  reserved there and ignored.
 
 ## A Minimal Working Example
 
@@ -717,8 +1199,9 @@ browser users carry their session cookie automatically.
   content — packages are meant to be shareable source.
 - Keep one package per app primitive; use `dependencies` to declare (not yet
   resolve) cross-package needs.
-- Bump `version` on any content change so install changelogs and restore
-  points stay meaningful.
+- Bump the manifest's `version` on any content change so install changelogs and
+  restore points stay meaningful. (A schema's own `version` is a label, not a
+  switch: [what it does](#what-a-schemas-version-does).)
 - Prefer seed data that demonstrates the schema without pretending to be real
   data.
 - Dry-run output is the review artifact: a package that cannot explain itself
