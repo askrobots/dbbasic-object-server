@@ -39,7 +39,7 @@ Everything after the `2026.11v3` tag.
   without real HTTPS; partial payments, credit notes that reduce balances,
   units and line-by-line confirmation come next (docs/box-to-box-exchange.md,
   "Proven" and "What is left"). `1991977` `134c9b3` `3f6f39b` `d1c260b`
-  `25a1528`
+  `25a1528` `46c04f7`
 
 ### Who can see and change what
 
