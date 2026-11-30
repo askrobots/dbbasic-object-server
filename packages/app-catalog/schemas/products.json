@@ -1,8 +1,8 @@
 {
   "name": "products",
   "title": "Products",
-  "version": 7,
-  "description": "Sellable items: physical goods, digital downloads, services, subscriptions, and depreciable assets share this one schema via product_type. Locations and stock_moves (derived stock levels) now live alongside this schema in the same package -- see schemas/locations.json, schemas/stock_moves.json, and object_stock.py. Orders and order lines are a separate package (app-orders); this schema's product_id is what their order_lines optionally relate to. price_cents/cost_cents/salvage_value_cents are integer cents, never a float or currency type. v4 is merchandising, and its one load-bearing decision is that A VARIANT IS A PRODUCT: a size/colour configuration gets its own row here -- own SKU, own price, own stock level -- with parent_product_id naming the row it displays under and options saying what it is. Stock moves, pricing, checkout, fulfillment and the books all key on product_id TODAY, so variants-as-products means every one of those keeps working with ZERO changes, and 'how many medium navy totes are left?' is the same question as any other stock question, answered by the same fold. The alternative -- a variants table hanging under one product -- is the model that gives every integration a products-vs-variants split personality, two ids for one sellable thing, and a stock report that cannot answer the question anybody actually asks. category is one flat text field and deliberately not a taxonomy tree; image_file_id is a POINTER into the owner's files (served by the existing /api/files/{id} endpoint), never bytes in the catalogue. v5 is the commerce money layer's half of the catalogue, and it is four fields and no new machinery. is_gift_card marks a product that sells STORED VALUE rather than a thing -- an ordinary sale whose fulfilment credits a wallet (app-billing) instead of putting something in a box. backorder_policy decides what checkout does when the shelf is empty, defaulting to refuse, which is exactly today's behaviour: a catalogue that has never heard of the field behaves identically, and nothing starts selling stock it does not have because a column was missing. reorder_point and reorder_quantity feed a nightly fold that writes a SUGGESTION, never a purchase order -- a machine that raises POs on its own is how a business orders forty pallets of the wrong thing. v6: relation.requires update: a variant hangs under a product its writer may update, in an entity they may update. v7 adds modifiers: the priced extras a line of this product may carry (oat milk +60c), declared HERE by the seller so the public basket can be told which extra and never what it costs.",
+  "version": 8,
+  "description": "Sellable items: physical goods, digital downloads, services, subscriptions, and depreciable assets share this one schema via product_type. Locations and stock_moves (derived stock levels) now live alongside this schema in the same package -- see schemas/locations.json, schemas/stock_moves.json, and object_stock.py. Orders and order lines are a separate package (app-orders); this schema's product_id is what their order_lines optionally relate to. price_cents/cost_cents/salvage_value_cents are integer cents, never a float or currency type. v4 is merchandising, and its one load-bearing decision is that A VARIANT IS A PRODUCT: a size/colour configuration gets its own row here -- own SKU, own price, own stock level -- with parent_product_id naming the row it displays under and options saying what it is. Stock moves, pricing, checkout, fulfillment and the books all key on product_id TODAY, so variants-as-products means every one of those keeps working with ZERO changes, and 'how many medium navy totes are left?' is the same question as any other stock question, answered by the same fold. The alternative -- a variants table hanging under one product -- is the model that gives every integration a products-vs-variants split personality, two ids for one sellable thing, and a stock report that cannot answer the question anybody actually asks. category is one flat text field and deliberately not a taxonomy tree; image_file_id is a POINTER into the owner's files (served by the existing /api/files/{id} endpoint), never bytes in the catalogue. v5 is the commerce money layer's half of the catalogue, and it is four fields and no new machinery. is_gift_card marks a product that sells STORED VALUE rather than a thing -- an ordinary sale whose fulfilment credits a wallet (app-billing) instead of putting something in a box. backorder_policy decides what checkout does when the shelf is empty, defaulting to refuse, which is exactly today's behaviour: a catalogue that has never heard of the field behaves identically, and nothing starts selling stock it does not have because a column was missing. reorder_point and reorder_quantity feed a nightly fold that writes a SUGGESTION, never a purchase order -- a machine that raises POs on its own is how a business orders forty pallets of the wrong thing. v6: relation.requires update: a variant hangs under a product its writer may update, in an entity they may update. v7 adds modifiers: the priced extras a line of this product may carry (oat milk +60c), declared HERE by the seller so the public basket can be told which extra and never what it costs. v8: expected_loss_bps, the shortage a count normally finds, so a count variance above normal stands out (action_apply_count). Quantities of a product are decimal already -- unit names what one of it is (kg, L), and a stock move may carry 2.25 of it.",
   "fields": [
     {
       "name": "id"
@@ -154,6 +154,16 @@
       "help": "How many to suggest buying. 0 means the suggestion carries no quantity and simply says the shelf is low, which is honest: how much to buy depends on lead time, case size and what the supplier will sell, and a machine that guessed would be guessing about somebody's money."
     },
     {
+      "name": "expected_loss_bps",
+      "type": "integer",
+      "label": "Expected Loss At Count (bps)",
+      "validation": {
+        "min": 0,
+        "max": 10000
+      },
+      "help": "Optional. The shortage a physical count normally finds, in basis points of the book quantity (250 = 2.5%): a cask loses some volume to evaporation every year, a bulk bin a little to handling. A count shortage above it stands out -- action_apply_count says so and, where app-assets is installed, opens a loss event for somebody to look at and approve. Blank: no expectation, nothing is flagged. 0: every shortage stands out."
+    },
+    {
       "name": "income_account",
       "type": "text",
       "label": "Income Account",
@@ -264,7 +274,8 @@
         "is_active",
         "backorder_policy",
         "reorder_point",
-        "reorder_quantity"
+        "reorder_quantity",
+        "expected_loss_bps"
       ]
     }
   },

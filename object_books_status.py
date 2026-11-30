@@ -262,7 +262,10 @@ def _inventory_checks(settings, account_ids) -> list[dict[str, Any]]:
 # package object module for one constant would tie this pure status
 # module's import-time behavior to package install state. If that list
 # ever changes there, it should change here too.
-_LOSS_REASONS = ("waste", "breakage", "theft", "expiry", "damage", "disaster")
+# "shrinkage" is a loss reason too, but its override key IS the base
+# inventory.journal.shrinkage_account checked above, so it is not repeated.
+_LOSS_REASONS = ("waste", "breakage", "theft", "expiry", "damage", "disaster",
+                 "evaporation")
 
 
 def _inventory_reason_overrides(settings, account_ids) -> list[dict[str, Any]]:

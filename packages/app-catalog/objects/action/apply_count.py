@@ -34,6 +34,25 @@ changed, so a later recount is an ordinary count.
 Deliberately per-product v1: count-sheet workflows (a counts collection +
 a runner) arrive when someone actually counts more than a shelf at a time
 (docs/logic-decisions.md #4).
+
+A shortage may say what it was (optional `reason`): `evaporation` (a
+liquid that lost volume in storage) or `shrinkage` (missing, cause unknown)
+instead of the bare `adjustment`. The move then carries that loss reason
+and its journal routes to inventory.journal.<reason>_account, falling back
+to the shrinkage account as before. An overage cannot be a loss and is
+refused with one.
+
+Expected loss. A product may declare expected_loss_bps -- the shortage a
+count normally finds, in basis points of the book quantity (a cask's yearly
+evaporation, a bulk bin's handling loss). A shortage above it stands out:
+the answer says so (`expected_loss.above_expected`), and where app-assets
+is installed a loss event is opened for it (status reported, reported by
+the counter, linked to the move, estimated at the journal's amount) so it
+is counted on the home page until somebody else looks at it and approves or
+rejects it. Within the expectation nothing is opened: a normal loss that
+raised a flag every count would train people to ignore the flag. Quantities
+here are Decimal throughout (a count of 185.1 litres against a book 190.25
+is a 5.15 shortage, and 271 bps of it).
 """
 
 import os
@@ -42,6 +61,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import object_access
+import object_collections
 import object_finance
 import object_records
 import object_stock
@@ -64,9 +84,15 @@ def _setting(base, key, default=""):
     return default
 
 
+LOSS_REASONS_AT_COUNT = ("evaporation", "shrinkage")
+
+
 def _compose_variance_journal(base, move, direction):
     inventory_acct = _setting(base, "inventory.journal.inventory_account")
     shrinkage_acct = _setting(base, "inventory.journal.shrinkage_account")
+    reason = move.get("reason") or ""
+    if direction == "shortage" and reason in LOSS_REASONS_AT_COUNT:
+        shrinkage_acct = _setting(base, f"inventory.journal.{reason}_account", shrinkage_acct)
     if not inventory_acct or not shrinkage_acct:
         return {"ok": True, "skipped": "accounts unconfigured"}
     try:
@@ -78,7 +104,8 @@ def _compose_variance_journal(base, move, direction):
     if amount <= 0:
         return {"ok": True, "skipped": "no stamped cost; nothing to book"}
     if direction == "shortage":
-        debit_acct, credit_acct, what = shrinkage_acct, inventory_acct, "Count shortage"
+        what = f"Count shortage ({reason})" if reason in LOSS_REASONS_AT_COUNT else "Count shortage"
+        debit_acct, credit_acct = shrinkage_acct, inventory_acct
     else:
         debit_acct, credit_acct, what = inventory_acct, shrinkage_acct, "Count overage"
     return object_finance.compose_posted_journal(
@@ -114,6 +141,10 @@ def POST(request):
         return {"status": 400, "error": "counted_qty must be a number."}
     if counted < 0:
         return {"status": 400, "error": "counted_qty must not be negative."}
+    reason = str(request.get("reason") or "adjustment").strip()
+    if reason not in ("adjustment",) + LOSS_REASONS_AT_COUNT:
+        return {"status": 400, "error": ("reason is adjustment (the default), evaporation "
+                                         "or shrinkage.")}
 
     try:
         product = access.get("products", product_id, action=object_access.UPDATE)
@@ -131,6 +162,10 @@ def POST(request):
         return {"status": 200, "variance": "0",
                 "note": "count matches the book quantity; no move written"}
 
+    if variance > 0 and reason != "adjustment":
+        return {"status": 400, "error": (f"The count found more than the books hold; "
+                                         f"{reason} is a loss and cannot add stock.")}
+
     counted_on = str(request.get("counted_on") or "").strip() or date.today().isoformat()
     move = {
         "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"dbbasic:apply_count:{basis}")),
@@ -139,7 +174,7 @@ def POST(request):
         "to_location_id": location_id if variance > 0 else "",
         "quantity": str(abs(variance)),
         "unit_cost_cents": str(product.get("cost_cents") or "").strip(),
-        "reason": "adjustment",
+        "reason": reason,
         "reference": "count variance",
         "occurred_at": counted_on,
         "owner_id": user_id,
@@ -159,6 +194,86 @@ def POST(request):
 
     direction = "shortage" if variance < 0 else "overage"
     journal = _compose_variance_journal(base, move, direction)
-    return {"status": 200, "move_id": move["id"], "variance": str(variance),
-            "direction": direction, "on_hand_before": str(on_hand),
-            "journal": journal}
+    answer = {"status": 200, "move_id": move["id"], "variance": str(variance),
+              "direction": direction, "on_hand_before": str(on_hand),
+              "journal": journal}
+    expected = _expected_loss(product, on_hand, variance)
+    if expected is not None:
+        if expected["above_expected"]:
+            expected["loss_event"] = _open_loss_event(base, product, move, on_hand, counted,
+                                                      expected, user_id)
+        answer["expected_loss"] = expected
+    return answer
+
+
+def _expected_loss(product, on_hand, variance):
+    """{expected_bps, actual_bps, above_expected} for a shortage against a
+    product that declares an expectation; None when it declares none or the
+    count found no shortage. actual_bps is rounded half up; above means
+    strictly above, compared exactly (shortage * 10000 > on_hand * expected).
+    A shortage from a shelf the books say is empty (or negative) has no rate
+    and is always above."""
+    text = str(product.get("expected_loss_bps") or "").strip()
+    if not text or variance >= 0:
+        return None
+    try:
+        expected_bps = int(text)
+    except ValueError:
+        return None
+    shortage = -variance
+    if on_hand <= 0:
+        return {"expected_bps": expected_bps, "actual_bps": None, "above_expected": True}
+    actual = (shortage * 10000 / on_hand).to_integral_value(rounding=ROUND_HALF_UP)
+    return {"expected_bps": expected_bps, "actual_bps": int(actual),
+            "above_expected": shortage * 10000 > on_hand * expected_bps}
+
+
+def _open_loss_event(base, product, move, on_hand, counted, expected, user_id):
+    """A reported loss event for a shortage above normal, or why there is none.
+
+    Soft dependency, the same posture as the journal: loss_events belongs to
+    app-assets, which depends on this package and not the other way round,
+    so a box without it simply gets the flag in the answer. The id is
+    derived from the move, so the event is opened once per move whatever
+    retries. A storage-level write: hook_loss_events never runs, so the
+    reporter is stamped here, from the signed-in counter -- and the
+    loss_events locked check still refuses an approval by that same person.
+    """
+    try:
+        amount = int((Decimal(str(move["quantity"])) * int(move.get("unit_cost_cents") or 0))
+                     .to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError):
+        amount = 0
+    actual = expected.get("actual_bps")
+    day = str(move["occurred_at"])[:10]
+    event = {
+        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"dbbasic:count_loss:{move['id']}")),
+        "occurred_on": day,
+        "discovered_on": day,
+        "kind": move["reason"] if move["reason"] in LOSS_REASONS_AT_COUNT else "shrinkage",
+        "subject": "inventory",
+        "what": f"{product.get('name') or product.get('id')}: {move['quantity']} short at count"[:300],
+        "how_discovered": (f"Physical count on {day}: the books held {on_hand}, {counted} were "
+                           f"counted. The shortage is "
+                           f"{actual if actual is not None else 'an undefined share'} bps of the "
+                           f"book quantity, above the {expected['expected_bps']} bps this product "
+                           f"normally loses."),
+        "estimated_amount_cents": str(amount),
+        "product_id": product["id"],
+        "stock_move_id": move["id"],
+        "status": "reported",
+        "reported_by": user_id,
+        "owner_id": user_id,
+    }
+    if product.get("entity_id"):
+        event["entity_id"] = product["entity_id"]
+    try:
+        # access: system write of a reported (unapproved) loss for the count the caller just made
+        object_records.create_collection_record("loss_events", event, base_dir=base, actor=ACTOR)
+    except object_collections.CollectionNotFoundError:
+        return {"skipped": "loss events are not installed (app-assets)"}
+    except object_records.DuplicateRecordIdError:
+        return {"id": event["id"], "skipped": "already opened for this count"}
+    except Exception as exc:
+        return {"skipped": f"could not open a loss event: {str(exc)[:160]}"}
+    return {"id": event["id"], "status": "reported"}

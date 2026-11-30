@@ -43,7 +43,8 @@ HANDLES = ["stock_moves.record.created"]
 
 ACTOR = "system_stock_books"
 
-LOSS_REASONS = {"waste", "breakage", "theft", "expiry", "damage", "disaster"}
+LOSS_REASONS = {"waste", "breakage", "theft", "expiry", "damage", "disaster",
+                "evaporation", "shrinkage"}
 
 
 def _base_dir():

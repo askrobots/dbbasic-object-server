@@ -44,7 +44,8 @@ import object_collections
 import object_records
 import object_stock
 
-LOSS_REASONS = {"waste", "breakage", "theft", "expiry", "damage", "disaster"}
+LOSS_REASONS = {"waste", "breakage", "theft", "expiry", "damage", "disaster",
+                "evaporation", "shrinkage"}
 
 _MISSING = (object_records.RecordNotFoundError,
             object_collections.CollectionNotFoundError,
