@@ -9,3 +9,4 @@ route_expense_categories_index	/expense-categories	site_view_render	20
 route_vehicles_index	/vehicles	site_view_render	20
 route_mileage_logs_index	/mileage	site_view_render	20
 route_mileage_rates_index	/mileage-rates	site_view_render	20
+route_fringe_benefits_index	/fringe-benefits	site_view_render	20

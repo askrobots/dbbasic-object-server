@@ -207,6 +207,9 @@
     {"effect": "allow", "principal": "role:finance", "actions": ["read"], "collection": "mileage_logs", "reason": "finance reconciles mileage reimbursements against the log"},
     {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "mileage_rates", "reason": "a driver should be able to see the rate their trip will be paid at"},
     {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update"], "collection": "mileage_rates", "reason": "the reimbursement rate is finance's policy, kept as data with its source"},
-    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "mileage_rates", "reason": "a rate is house policy, not its creator's row: somebody who has left role:finance must not keep changing it, and nobody deletes a year approved trips were priced from (admins may)"}
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "mileage_rates", "reason": "a rate is house policy, not its creator's row: somebody who has left role:finance must not keep changing it, and nobody deletes a year approved trips were priced from (admins may)"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["create", "read", "update"], "collection": "fringe_benefits", "reason": "the register is pay information about named people, kept by finance for the payroll provider"},
+    {"effect": "deny", "principal": "owner_fallback", "actions": ["read", "update", "delete"], "collection": "fringe_benefits", "reason": "a row is not its recorder's: somebody who has left role:finance must not keep reading or changing pay information through the owner fallback; corrections are edits by finance, removal is an admin's"},
+    {"effect": "allow", "principal": "role:finance", "actions": ["execute"], "object_id": "action_fringe_export", "reason": "the export is the whole register; the object asks again (admin, or reads every row) before reading"}
   ]
 }

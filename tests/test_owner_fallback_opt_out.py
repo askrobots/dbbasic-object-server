@@ -241,6 +241,7 @@ OPTED_OUT = {
     "conversions": ("app-analytics", {"update", "delete"}),
     "disputes": ("app-disputes", {"delete"}),
     "expense_categories": ("app-finance", {"update", "delete"}),
+    "fringe_benefits": ("app-finance", {"read", "update", "delete"}),
     "mileage_logs": ("app-finance", {"delete"}),
     "mileage_rates": ("app-finance", {"update", "delete"}),
     "vehicles": ("app-finance", {"delete"}),
