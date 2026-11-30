@@ -146,7 +146,22 @@ def compose_for_move(base, move):
     else:
         loss_acct = _setting(base, f"inventory.journal.{reason}_account", shrinkage_acct)
     if not inventory_acct or not loss_acct:
-        return {"ok": True, "skipped": "accounts unconfigured"}
+        # Loud, not silent (Corner Cup: a cafe recorded waste for weeks and
+        # nothing said its books were not receiving any of it). The books
+        # are installed, so an unmapped account is a gap somebody must
+        # close: the result names the settings. The move itself stands --
+        # stock keeping works without books.
+        needed = []
+        if not inventory_acct:
+            needed.append("inventory.journal.inventory_account")
+        if not loss_acct:
+            needed.append("inventory.journal.cogs_account" if direction == "sale"
+                          else f"inventory.journal.{reason}_account or "
+                               f"inventory.journal.shrinkage_account")
+        return {"ok": False, "skipped": "accounts unconfigured", "needs_settings": needed,
+                "error": (f"Nothing was booked for stock move {move.get('id')}: set "
+                          f"{' and '.join(needed)} in app_settings to accounts in the chart "
+                          f"of accounts.")}
 
     amount = _loss_amount_cents(move)
     if amount <= 0:

@@ -262,6 +262,22 @@ def find_journal_by_provenance(base_dir, generated_from):
     return None if row is _UNREADABLE else row
 
 
+def _accounts_missing(base_dir, account_ids):
+    """The account ids (in order, once each) the chart of accounts does not
+    have; [] when all exist; _UNREADABLE when fin_accounts cannot be read.
+    A blank id is missing."""
+    try:
+        chart = {str(row.get("id") or "") for row in
+                 object_records.read_collection_records("fin_accounts", base_dir=base_dir)}
+    except Exception:
+        return _UNREADABLE
+    out = []
+    for account_id in account_ids:
+        if (not account_id or account_id not in chart) and account_id not in out:
+            out.append(account_id)
+    return out
+
+
 def compose_posted_journal(base_dir, *, generated_from, date, description,
                            lines, owner_id, entity_id="", kind="standard",
                            actor="object_finance", post=True, if_closed="next_open"):
@@ -336,6 +352,25 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
 
     if not normalized or (debits == 0 and credits == 0):
         return {"ok": True, "skipped": "zero amount"}
+
+    # Every account must exist in the chart BEFORE the header is written.
+    # A line naming an account the chart does not have is refused by the
+    # line's relation check -- after the header already landed -- so a box
+    # with account settings but no chart of accounts got a silent EMPTY
+    # draft journal for every waste move (Corner Cup, a Haiku simulation of
+    # a counter cafe): nothing booked, and nothing said so. Now nothing is
+    # written and the answer names the accounts the chart lacks.
+    missing = _accounts_missing(base_dir, [spec["account_id"] for spec in normalized])
+    if missing is _UNREADABLE:
+        return {"ok": False, "error": ("The chart of accounts (fin_accounts) could not be "
+                                       "read, so nothing was booked."),
+                "books_unreadable": True}
+    if missing:
+        return {"ok": False, "missing_accounts": missing,
+                "error": (f"The chart of accounts has no account "
+                          f"{', '.join(repr(a) for a in missing)}, so nothing was booked. "
+                          f"Set up the chart of accounts (fin_accounts) or point the "
+                          f"setting at an account that exists.")}
 
     journal_id = object_ids.new_uuid4()
     natural = str(date or "")

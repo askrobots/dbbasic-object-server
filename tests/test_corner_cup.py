@@ -700,3 +700,76 @@ def test_a_remake_after_the_hand_over_wastes_the_new_unit_not_a_third(cafe):
     assert _on_hand(cafe, "soup") == 18
     assert _hand_over(cafe, sale)[1].get("moved") == []
     assert _on_hand(cafe, "soup") == 18
+
+
+# --- 7. books with no chart of accounts refuse loudly -------------------------------
+
+
+def _run(object_id, **payload):
+    import object_execution
+    import python_object_runtime
+    outcome = object_execution.execute_object(
+        python_object_runtime.PythonObjectRuntime(),
+        object_execution.ObjectExecutionRequest(object_id, method="EVENT", payload=payload))
+    assert outcome.ok, outcome
+    return outcome.result
+
+
+@pytest.fixture()
+def books_cafe(monkeypatch):
+    monkeypatch.setenv("DBBASIC_ENABLE_EVENT_HANDLERS", "true")
+    with Sandbox(PACKAGES + ["app-finance"]) as box:
+        box.add_user("mo", roles=["manager"])
+        _put(box, "locations", id="shelf", name="Shelf", location_type="warehouse")
+        _put(box, "products", id="soup", name="Soup", price_cents="650",
+             product_type="physical", is_active="true")
+        _put(box, "stock_moves", product_id="soup", to_location_id="shelf",
+             quantity="20", reason="purchase", unit_cost_cents="200")
+        yield box
+
+
+def test_waste_with_settings_but_no_chart_writes_no_empty_journal(books_cafe):
+    """Corner Cup set the inventory account settings on a box with no chart
+    of accounts: every waste move left an EMPTY draft journal behind (the
+    header landed, the lines were refused) and nothing said so."""
+    box = books_cafe
+    _setting(box, "inventory.journal.inventory_account", "1300")
+    _setting(box, "inventory.journal.shrinkage_account", "5200")
+    box.add_user("shop", roles=["manager"])
+    status, move = box.call("shop", "POST", "/collections/stock_moves/records",
+                            {"product_id": "soup", "from_location_id": "shelf",
+                             "quantity": "1", "reason": "waste", "unit_cost_cents": "200",
+                             "owner_id": "shop"})
+    assert status == 201, move
+    assert _rows(box, "fin_journals") == []
+    move_id = move["record"]["id"] if "record" in move else move["id"]
+    result = _run("system_stock_books", collection="stock_moves", record_id=move_id,
+                  action="create")
+    assert result["ok"] is False and sorted(result["missing_accounts"]) == ["1300", "5200"]
+    assert "chart of accounts" in result["error"]
+    assert _rows(box, "fin_journals") == []
+
+
+def test_waste_with_no_account_settings_says_which_settings_it_needs(books_cafe):
+    box = books_cafe
+    move = _put(box, "stock_moves", product_id="soup", from_location_id="shelf",
+                quantity="1", reason="waste", unit_cost_cents="200")
+    result = _run("system_stock_books", collection="stock_moves", record_id=move["id"],
+                  action="create")
+    assert result["ok"] is False
+    assert "inventory.journal.inventory_account" in result["needs_settings"]
+    assert "inventory.journal.inventory_account" in result["error"]
+
+
+def test_a_refund_with_no_account_settings_says_which_settings_it_needs(books_cafe):
+    box = books_cafe
+    sale = _sell(box, ("soup", "1"))
+    _pay(box, sale["invoice_id"])
+    payment = _rows(box, "payments")[0]
+    refund = _put(box, "refunds", payment_id=payment["id"], invoice_id=sale["invoice_id"],
+                  amount_cents="100", refunded_on="2026-11-30")
+    result = _run("system_books", collection="refunds", record_id=refund["id"], action="create")
+    assert result["ok"] is False
+    assert result["needs_settings"] == ["payments.journal.cash_account",
+                                        "payments.journal.revenue_account"]
+    assert _rows(box, "fin_journals") == []

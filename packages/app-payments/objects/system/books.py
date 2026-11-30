@@ -160,7 +160,18 @@ def EVENT(request):
             invoice = _get(base, "invoices", refund.get("invoice_id", "")) or {}
             counter = receivable if basis == "accrual" else revenue
             if not cash or not counter:
-                return {"ok": True, "skipped": "accounts unconfigured"}
+                # Loud (Corner Cup): money went back to a customer and the
+                # books, which are installed, recorded nothing. Name what
+                # to set; the refund itself stands.
+                needed = [key for key, value in (
+                    ("payments.journal.cash_account", cash),
+                    ("payments.journal.receivable_account" if basis == "accrual"
+                     else "payments.journal.revenue_account", counter)) if not value]
+                return {"ok": False, "skipped": "accounts unconfigured",
+                        "needs_settings": needed,
+                        "error": (f"Refund {record_id} was not booked: set "
+                                  f"{' and '.join(needed)} in app_settings to accounts in "
+                                  f"the chart of accounts.")}
             return _compose(
                 base, generated_from=f"refunds/{record_id}",
                 date=refund.get("refunded_on"),
