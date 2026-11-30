@@ -159,25 +159,29 @@ def _attention_rows(identity):
 
 
 def _decorate(entries, attention):
-    """Hang each entry's loudest count on it, in place.
+    """Hang each entry's queue total on it, in place.
 
-    One count per door, deliberately. A menu line can carry one number,
-    and the full list -- including the queues whose package ships no door
-    at all -- is what the home band is for. When two sources name the
-    same entry the louder one wins, which is already the order
-    `attention` arrives in.
+    One badge per door, and it is the SUM of every queue that names the
+    door: a user with one owned and one assigned item, as two sources on
+    one `nav_id`, is shown 2, not whichever queue sorted first. Until
+    2026-11 the louder source won and the other was silently dropped,
+    which made a door under-report exactly when it had two reasons to be
+    opened. The badge takes the loudest severity among its queues and
+    their `detail` sentences joined in that same loudest-first order
+    (`attention` arrives sorted that way); the separate rows, with their
+    own counts, are still all in `attention` for the home band.
     """
     by_nav = {}
     for row in attention:
-        if row["nav_id"] and row["nav_id"] not in by_nav:
-            by_nav[row["nav_id"]] = row
+        if row["nav_id"]:
+            by_nav.setdefault(row["nav_id"], []).append(row)
     for entry in entries:
-        row = by_nav.get(entry["id"])
-        if row is None:
+        rows = by_nav.get(entry["id"])
+        if not rows:
             continue
-        entry["count"] = row["count"]
-        entry["detail"] = row["detail"]
-        entry["severity"] = row["severity"]
+        entry["count"] = sum(row["count"] for row in rows)
+        entry["detail"] = "; ".join(row["detail"] for row in rows if row["detail"])
+        entry["severity"] = rows[0]["severity"]
 
 
 def _entries(request):
