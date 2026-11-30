@@ -11,17 +11,23 @@ free text. So nobody could answer "what was refunded, for which item, and
 who agreed to it", and the documents disagreed.
 
 **What a correction is.** The original sale is left exactly as charged.
-A refund is a refunds row (app-payments) carrying order_line_id,
-invoice_line_id, quantity, reason_code, approved_by and approval_id; a
-credit note is an invoices row of doc_type credit_note that names the
-invoice it credits, with one line citing the order line (order_line_id) and
-the invoice line it gives back (credits_line_id). The amount is what
-those units were charged, priced the way the line was
-(object_corrections.correction_amount: modifier, line discount, the line's
-own tax). The ledger's locked checks refuse a line that is not on the bill's
-order and a quantity that, with every refund and credit note already citing
-the line, would correct more than was sold -- inside the lock, so two
-cashiers cannot both give back the same soup.
+Every correction is a CREDIT NOTE, because a debt is cancelled only by a
+credit note (the owner's decision of 2026-11-30): an invoices row of
+doc_type credit_note that names the invoice it credits, with one line
+citing the order line (order_line_id) and the invoice line it gives back
+(credits_line_id), priced as the bill priced that line -- its unit price,
+discount and stamped tax rate (object_corrections.credit_note_documents).
+settle=refund is that credit note PLUS the money back: a refunds row citing
+the credit note (credit_note_id), the line, quantity, reason_code,
+approved_by and approval_id. "Refund this sale" therefore leaves the
+invoice reading paid for what was kept, or refunded when all of it came
+back, with nothing due; before this the refund alone left the debt
+standing, and the invoice was dunned for the soup it had refunded. The
+ledger's locked checks refuse a line that is not on the bill's order and a
+quantity that, with every credit note already citing the line, would
+correct more than was sold -- inside the lock, so two cashiers cannot both
+give back the same soup. The units are counted once, on the credit note's
+line; the refund that pays it out is capped at the credit note's value.
 
 **One credit-note model (with app-exchange).** A credit note is applied by
 an invoice_credits row (app-invoices), written here in the same act that
@@ -43,11 +49,8 @@ needs a manager, which fails closed rather than open.
 
 **Not here, on purpose.** Goodwill when the charge was right is
 action_counter_goodwill (a goodwill record, separate from refunds); an
-unpaid item is voided (action_counter_void). How the invoice's status reads
-after a refund is an open owner decision (tests/test_findings_handlers M3):
-this records the refund and leaves the status to system_invoice_status as it
-is today. Document-level tax is not apportioned to the line (the open
-tax-basis decision); the answer says so when the bill carried any.
+unpaid item is voided (action_counter_void). The invoice's status follows
+the money (system_invoice_status): it is not set here.
 """
 
 from __future__ import annotations
@@ -59,7 +62,6 @@ import object_access
 import object_collections
 import object_corrections
 import object_ids
-import object_lines
 import object_record_changes
 import object_records
 
@@ -134,7 +136,18 @@ def _post(request):
     refusal = object_corrections.ceiling_refusal(line, quantity, already)
     if refusal:
         return {"status": 409, "error": refusal}
-    amount = object_corrections.correction_amount(line, quantity)
+    # Every correction after payment is a credit note (the owner's decision
+    # of 2026-11-30: a debt is cancelled only by a credit note); a refund
+    # is that credit note plus the money back. Priced as the bill priced
+    # the line, at its stamped rate.
+    credit_note_id = object_ids.new_uuid4()
+    documents = object_corrections.credit_note_documents(
+        bill=bill, order=order, line=line, billing=billing, quantity=quantity,
+        reason_code=text(reason.get("code")), reason_label=text(reason.get("label")),
+        approved_by="", note=text(request.get("note"))[:300],
+        today=date.today().isoformat(), credit_note_id=credit_note_id,
+        line_id=object_ids.new_uuid4(), credit_id=object_ids.new_uuid4())
+    amount = object_corrections.cents(documents[0]["total_cents"])
     if amount <= 0:
         return {"status": 409, "error": "Those units were charged nothing; there is nothing to give back."}
 
@@ -165,7 +178,19 @@ def _post(request):
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     actor = f"{ACTOR}:{who}"
     note = text(request.get("note"))[:300]
-    record_id = object_ids.new_uuid4()
+    header, credit_line, credit = documents
+    header["approved_by"] = approved_by
+    # A refund needs one payment with that much left to give back; found
+    # before anything is written, so a refund that cannot be paid out does
+    # not leave a credit note behind.
+    payment = None
+    if settle == "refund":
+        payment = _refundable_payment(base, bill, payments, amount)
+        if payment is None:
+            return {"status": 409,
+                    "error": (f"No single payment on this bill has {amount} left to give back; "
+                              f"nothing was recorded.")}
+    record_id = object_ids.new_uuid4() if settle == "refund" else credit_note_id
     used_for = f"{'refunds' if settle == 'refund' else 'invoices'}/{record_id}"
     if approval is not None:
         try:
@@ -180,12 +205,7 @@ def _post(request):
 
     reason_text = f"{text(reason.get('label'))}" + (f": {note}" if note else "")
     try:
-        if settle == "refund":
-            result = _refund(base, record_id, bill, payments, line, billing, quantity, amount,
-                             reason, reason_text, approval, approved_by, today, actor)
-        else:
-            result = _credit_note(base, record_id, bill, order, line, billing, quantity, amount,
-                                  reason, note, approved_by, today, actor)
+        result = _credit_note(base, header, credit_line, credit, actor)
     except Exception as exc:  # noqa: BLE001
         if approval is not None:
             try:
@@ -198,24 +218,33 @@ def _post(request):
         status = getattr(exc, "status", None)
         return {"status": status if isinstance(status, int) and 400 <= status < 600 else 409,
                 "error": f"Nothing was recorded: {str(exc)[:240]}"}
-    if isinstance(result, dict) and result.get("status", 200) != 200:
-        return result
-    document_tax = object_corrections.cents(bill.get("tax_cents"))
+    if settle == "refund":
+        try:
+            result.update(_refund(base, record_id, bill, payment, line, billing, quantity,
+                                  amount, reason, reason_text, approval, approved_by, today,
+                                  actor, credit_note_id))
+        except Exception as exc:  # noqa: BLE001
+            # The credit note stands (the debt is cancelled) and the money did
+            # not go back: the invoice reads credit_owed, which is true, and
+            # the answer says so rather than claiming a refund.
+            return {"status": 409, "credit_note_id": credit_note_id,
+                    "error": (f"The credit note {header['number']} was issued, but the refund "
+                              f"could not be recorded ({str(exc)[:200]}). The invoice now shows "
+                              f"credit owed to the customer; record the refund once the cause "
+                              f"is fixed.")}
     out = {"status": 200, "ok": True, "settle": settle, "amount_cents": amount,
            "order_line_id": line_id, "quantity": quantity, "reason_code": text(reason.get("code")),
            "approved_by": approved_by, **result}
-    if document_tax and not object_corrections.cents(line.get("tax_rate_bps")):
-        out["note"] = ("The bill's tax was worked out over the whole sale; none of it was given "
-                       "back with this line. How much belongs to one item is a decision the "
-                       "shop owner has not made yet.")
+    if object_corrections.cents(bill.get("tax_cents")) and not object_corrections.cents(
+            credit_line.get("tax_rate_bps")):
+        out["note"] = ("The bill's tax was worked out over the whole sale and no rate was "
+                       "stamped on this line, so none of it was given back with the line.")
     return out
 
 
-def _refund(base, record_id, bill, payments, line, billing, quantity, amount, reason,
-            reason_text, approval, approved_by, today, actor):
+def _refundable_payment(base, bill, payments, amount):
     text = object_corrections.text
     refunds = _rows(base, "refunds")
-    candidates = []
     for payment in payments:
         if (text(payment.get("invoice_id")) != text(bill.get("id"))
                 or text(payment.get("status") or "received") != "received"):
@@ -223,16 +252,21 @@ def _refund(base, record_id, bill, payments, line, billing, quantity, amount, re
         given = sum(object_corrections.cents(r.get("amount_cents")) for r in refunds
                     if text(r.get("payment_id")) == text(payment.get("id")))
         if object_corrections.cents(payment.get("amount_cents")) - given >= amount:
-            candidates.append(payment)
-    if not candidates:
-        return {"status": 409,
-                "error": (f"No single payment on this bill has {amount} left to give back; "
-                          f"nothing was recorded.")}
-    payment = candidates[0]
+            return payment
+    return None
+
+
+def _refund(base, record_id, bill, payment, line, billing, quantity, amount, reason,
+            reason_text, approval, approved_by, today, actor, credit_note_id):
+    """The money back for the credit note just issued: a refunds row citing
+    the line (for the record) and the credit note (whose line is what
+    counts against what was sold)."""
+    text = object_corrections.text
     row = {"id": record_id, "payment_id": payment["id"], "invoice_id": text(bill.get("id")),
            "amount_cents": str(amount), "reason": reason_text, "refunded_on": today,
            "order_line_id": text(line.get("id")), "quantity": quantity,
            "reason_code": text(reason.get("code")), "approved_by": approved_by,
+           "credit_note_id": credit_note_id,
            "owner_id": text(payment.get("owner_id"))}
     if billing:
         row["invoice_line_id"] = text(billing.get("id"))
@@ -243,47 +277,12 @@ def _refund(base, record_id, bill, payments, line, billing, quantity, amount, re
     return {"refund_id": stored["id"], "payment_id": payment["id"]}
 
 
-def _credit_note(base, record_id, bill, order, line, billing, quantity, amount, reason, note,
-                 approved_by, today, actor):
-    text = object_corrections.text
-    net = object_lines.line_amounts({**line, "quantity": quantity})
-    number = f"CN-{text(bill.get('number'))}-{record_id[:6].upper()}"
-    header = {"id": record_id, "doc_type": "credit_note", "number": number,
-              "customer_id": text(bill.get("customer_id")),
-              "customer_name": text(bill.get("customer_name")) or "Customer",
-              "customer_email": text(bill.get("customer_email")),
-              "currency": text(bill.get("currency")) or "USD",
-              "status": "sent", "issue_date": today,
-              "subtotal_cents": str(net["line_total_cents"]),
-              "tax_cents": str(net["line_tax_cents"]), "total_cents": str(amount),
-              "source_order_id": text(order.get("id")),
-              "credits_invoice_id": text(bill.get("id")),
-              "reason_code": text(reason.get("code")), "approved_by": approved_by,
-              "notes": (f"Credits {text(bill.get('number'))}: {text(line.get('description'))} "
-                        f"x {quantity} ({text(reason.get('label'))})" + (f". {note}" if note else "")),
-              "owner_id": text(bill.get("owner_id"))}
+def _credit_note(base, header, credit_line, credit, actor):
+    """Issue the credit note and apply it, in that order. The rows are
+    object_corrections.credit_note_documents', shared with the void."""
+    record_id = header["id"]
     # access: system write after access check above (the caller read the order and its bill)
     object_records.create_collection_record("invoices", header, base_dir=base, actor=actor)
-    # Priced exactly as the order line was (unit price plus modifier, its
-    # discount and its own tax rate), so the credit line folds to the same
-    # amount under object_lines as the units it credits.
-    credit_line = {"id": object_ids.new_uuid4(), "invoice_id": record_id,
-                   "description": f"Credit: {text(line.get('description'))}",
-                   "quantity": quantity,
-                   "unit_price_cents": str(object_corrections.cents(line.get("unit_price_cents"))
-                                           + object_corrections.cents(line.get("modifier_cents"))),
-                   "order_line_id": text(line.get("id")),
-                   "owner_id": text(bill.get("owner_id"))}
-    if billing:
-        credit_line["credits_line_id"] = text(billing.get("id"))
-    # unit_code: what the quantity counts (app-exchange's units on lines),
-    # so one bag credited is sent as one bag, not as one "one".
-    for field in ("unit_code", "discount_bps", "tax_rate_bps"):
-        if text(line.get(field)):
-            credit_line[field] = text(line.get(field))
-    amounts = object_lines.line_amounts(credit_line)
-    credit_line["line_total_cents"] = str(amounts["line_total_cents"])
-    credit_line["line_tax_cents"] = str(amounts["line_tax_cents"])
     try:
         # access: system write after access check above (the credit note this call just raised)
         object_records.create_collection_record("invoice_lines", credit_line, base_dir=base,
@@ -297,16 +296,11 @@ def _credit_note(base, record_id, bill, order, line, billing, quantity, amount, 
         raise
     # Applied in the same act that issues it, as the exchange applies a
     # credit note it sends: the bill owes this much less, and the credit
-    # note itself is not money anybody owes. Without this row the credit
-    # note read as a balance due and the bill it credits did not move.
-    credit_id = object_ids.new_uuid4()
+    # note itself is not money anybody owes.
     try:
         # access: system write after access check above (applying the credit note this call just raised to the bill the caller read)
-        object_records.create_collection_record("invoice_credits", {
-            "id": credit_id, "credit_note_id": record_id,
-            "invoice_id": text(bill.get("id")), "amount_cents": str(amount),
-            "applied_on": today, "source": "counter",
-            "owner_id": text(bill.get("owner_id"))}, base_dir=base, actor=actor)
+        object_records.create_collection_record("invoice_credits", credit, base_dir=base,
+                                                actor=actor)
     except Exception:
         # A credit note that reduces nothing is the bug this exists to stop:
         # take back the header (its line stays as the record, at a void note).
@@ -314,9 +308,8 @@ def _credit_note(base, record_id, bill, order, line, billing, quantity, amount, 
         object_records.update_collection_record("invoices", record_id, {"status": "void"},
                                                 base_dir=base, actor=actor)
         raise
-    return {"credit_note_id": record_id, "number": number, "invoice_credit_id": credit_id}
-
-
+    return {"credit_note_id": record_id, "number": header["number"],
+            "invoice_credit_id": credit["id"]}
 def _t(value):
     return str(value if value is not None else "").strip()
 

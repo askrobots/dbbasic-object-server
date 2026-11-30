@@ -8,15 +8,22 @@ cashier removing an item deleted the order line; the invoice kept billing
 it, because nothing linked the two documents and nothing asked why. After
 payment the same staff edited lines in place on each document separately.
 
-**What a void is.** The order line and every invoice line billing it
-(invoice_lines.order_line_id) go to quantity zero with voided_at,
-void_reason_code and voided_by stamped; the rows stay, so the receipt
-history still shows what was rung up and why it came off. Each document's
+**What a void is.** The order line goes to quantity zero with voided_at,
+void_reason_code and voided_by stamped; the row stays, so the receipt
+history still shows what was rung up and why it came off, and the order's
 totals are restated by exactly what the voided line stamped
-(object_corrections.void_restatement), never by re-folding the document.
-The locked check settled_line on both line collections accepts exactly this
-shape while nothing has been paid, and nothing once money has arrived: a
-paid sale is corrected by action_counter_correct, citing the line.
+(object_corrections.void_restatement), never by re-folding the order.
+
+An ISSUED invoice is not restated: its total never changes (the owner's
+decision of 2026-11-30). Each invoice line billing the item is credited by
+a credit note citing it (object_corrections.credit_note_documents, the
+same rows action_counter_correct writes), applied at once, so the invoice
+owes exactly that much less and still shows what was billed. This used to
+zero the invoice line and lower the invoice's total in place.
+
+The locked check settled_line accepts the order line's void while nothing
+has been paid, and nothing once money has arrived: a paid sale is corrected
+by action_counter_correct, citing the line.
 
 **Who.** A cashier may void an unpaid line (execute grant: cashier, shift
 lead, manager, owner). The caller must be able to read the order through
@@ -45,6 +52,7 @@ from datetime import datetime, timezone
 import object_access
 import object_collections
 import object_corrections
+import object_ids
 import object_record_changes
 import object_records
 import object_schemas
@@ -138,20 +146,16 @@ def _post(request):
                           "void the invoice and raise a new one."),
                 "invoice_ids": unlinked}
 
-    # The restatements, decided before anything is written.
+    # The restatements, decided before anything is written. The ORDER is
+    # restated by exactly the voided line; an issued INVOICE is not
+    # restated at all -- its total never changes (the owner's decision of
+    # 2026-11-30) -- so each invoice line billing this item is credited by a
+    # credit note applied at once, and the invoice owes that much less.
     order_lines = [row for row in _rows(base, "order_lines")
                    if text(row.get("order_id")) == text(order.get("id"))]
     try:
         order_changes = object_corrections.void_restatement(
             order, line, [row for row in order_lines if text(row.get("id")) != line_id])
-        invoice_changes = {}
-        for row in billing:
-            invoice = next(i for i in issued if text(i.get("id")) == text(row.get("invoice_id")))
-            siblings = [r for r in all_invoice_lines
-                        if text(r.get("invoice_id")) == text(invoice.get("id"))
-                        and text(r.get("id")) != text(row.get("id"))]
-            invoice_changes[text(invoice.get("id"))] = object_corrections.void_restatement(
-                invoice, row, siblings)
     except object_corrections.VoidRefused as exc:
         return {"status": 409, "error": str(exc)}
 
@@ -160,22 +164,29 @@ def _post(request):
     actor = f"{ACTOR}:{who}"
     reason_code = text(reason.get("code"))
     note = text(request.get("note"))[:300]
+    credits = []
+    for row in billing:
+        invoice = next(i for i in issued if text(i.get("id")) == text(row.get("invoice_id")))
+        credits.append(object_corrections.credit_note_documents(
+            bill=invoice, order=order, line=line, billing=row, quantity=row.get("quantity"),
+            reason_code=reason_code, reason_label=text(reason.get("label")),
+            approved_by=who, note=note, today=when[:10],
+            credit_note_id=object_ids.new_uuid4(), line_id=object_ids.new_uuid4(),
+            credit_id=object_ids.new_uuid4()))
     done = []
     try:
-        for row in billing:
-            # access: system write after access check above (the caller read this invoice line)
-            object_records.update_collection_record(
-                "invoice_lines", row["id"],
-                object_corrections.voided(row, when=when, reason_code=reason_code, by=who,
-                                          fields=_fields(base, "invoice_lines")),
-                base_dir=base, actor=actor, preserve_read_only=True,
-                expected_rev=object_records.compute_record_rev(row))
-            done.append(f"invoice_lines/{row['id']}")
-        for invoice_id, changes in invoice_changes.items():
-            # access: system write after access check above (the caller read this invoice)
-            object_records.update_collection_record(
-                "invoices", invoice_id, changes, base_dir=base, actor=actor)
-            done.append(f"invoices/{invoice_id}")
+        for header, credit_line, credit in credits:
+            # access: system write after access check above (the caller read the invoice this credits)
+            object_records.create_collection_record("invoices", header, base_dir=base, actor=actor)
+            done.append(f"invoices/{header['id']}")
+            # access: system write after access check above (the credit note this call just raised)
+            object_records.create_collection_record("invoice_lines", credit_line, base_dir=base,
+                                                    actor=actor, preserve_read_only=True)
+            done.append(f"invoice_lines/{credit_line['id']}")
+            # access: system write after access check above (applying the credit note this call just raised)
+            object_records.create_collection_record("invoice_credits", credit, base_dir=base,
+                                                    actor=actor)
+            done.append(f"invoice_credits/{credit['id']}")
         # access: system write after access check above (access.get on the order line)
         object_records.update_collection_record(
             "order_lines", line_id,
@@ -198,9 +209,9 @@ def _post(request):
     return {"status": 200, "ok": True, "order_line_id": line_id,
             "reason_code": reason_code, "note": note, "voided_by": who, "voided_at": when,
             "invoice_line_ids": [row["id"] for row in billing],
-            "order_totals": order_changes, "invoice_totals": invoice_changes}
-
-
+            "credit_note_ids": [header["id"] for header, _, _ in credits],
+            "credited_cents": sum(int(header["total_cents"]) for header, _, _ in credits),
+            "order_totals": order_changes}
 def _t(value):
     return str(value if value is not None else "").strip()
 

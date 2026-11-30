@@ -35,10 +35,12 @@ functions here, no I/O; the two package objects read the rows and ask.
 How an invoice's status reads after a refund or a credit is the owner's
 decision of 2026-11-30, written down in money_status below: an issued
 invoice's total never changes, a debt is cancelled only by a credit note,
-and the status follows the money. Still open here: how tax is restated
-when a line changes. A void restates totals only by
-the amounts stamped on the voided line itself, and refuses where the tax was
-computed over the whole document (see void_refusal).
+and the status follows the money. So an issued invoice line is never voided
+in place either: an item comes off an issued bill by a credit note citing
+it (credit_note_documents), and only the order line is voided. A void
+restates the ORDER only by the amounts stamped on the voided line itself,
+and refuses where the tax was computed over the whole document (see
+void_restatement).
 """
 
 from __future__ import annotations
@@ -202,6 +204,14 @@ def line_refusal(*, kind: str, action: str, existing: Mapping[str, Any] | None,
     if received > 0:
         return after_payment
     touched = _changed(existing, record, (*inputs, *VOID_FIELDS))
+    if touched and issued_bill and kind == "invoice":
+        # An issued invoice's total never changes (the owner's decision of
+        # 2026-11-30): an item comes off it by a credit note citing the
+        # line, which action_counter_void issues. Only an order line is
+        # voided in place; a draft invoice is still being written.
+        return (f"This invoice has been issued, so its total never changes: a line comes off "
+                f"it by a credit note citing the line (action_counter_void issues one), not "
+                f"by an edit. Changed: {', '.join(touched)}.")
     if touched and issued_bill and not is_void(existing, record, inputs):
         return (f"This {what}'s bill has been issued, so what a line sold and for how "
                 f"much changes only by a void with a reason (action_counter_void), "
@@ -448,6 +458,10 @@ def corrected_quantity(order_line_id: str, *, refunds: Iterable[Mapping[str, Any
     order_line_id = text(order_line_id)
     total = Decimal("0")
     for row in refunds:
+        if text(row.get("credit_note_id")):
+            # Money back for a credit note: the credit note's line is the
+            # correction and is counted below; the refund only pays it out.
+            continue
         if (text(row.get("order_line_id")) == order_line_id
                 and text(row.get("id")) != text(exclude_refund_id)):
             total += qty(row.get("quantity"))
@@ -489,6 +503,67 @@ def correction_amount(order_line: Mapping[str, Any], quantity: Any) -> int:
     import object_lines
     amounts = object_lines.line_amounts({**dict(order_line), "quantity": text(quantity)})
     return amounts["line_total_cents"] + amounts["line_tax_cents"]
+
+
+def credit_note_documents(*, bill: Mapping[str, Any], order: Mapping[str, Any],
+                          line: Mapping[str, Any], billing: Mapping[str, Any] | None,
+                          quantity: Any, reason_code: str, reason_label: str,
+                          approved_by: str, note: str, today: str, credit_note_id: str,
+                          line_id: str, credit_id: str) -> tuple[dict, dict, dict]:
+    """(header, line, applied credit): the three rows that issue a credit
+    note for `quantity` of an order line against its issued bill and apply
+    it at once (one credit-note model: an invoice_credits row, source
+    counter). Shared by action_counter_correct (after payment) and
+    action_counter_void (issued, unpaid: an issued invoice's total never
+    changes, so an item comes off it by a credit note).
+
+    Priced the way the line was billed: the invoice line's own stamped
+    rate when there is one (tax is never recalculated after issue), its
+    unit price, modifier and discount. The amount is the credit line's net
+    plus its tax (object_lines.line_amounts)."""
+    import object_lines
+    source = dict(billing or line)
+    credit_line = {"id": line_id, "invoice_id": credit_note_id,
+                   "description": f"Credit: {text(line.get('description'))}",
+                   "quantity": text(quantity),
+                   "unit_price_cents": str(cents(line.get("unit_price_cents"))
+                                           + cents(line.get("modifier_cents"))),
+                   "order_line_id": text(line.get("id")),
+                   "owner_id": text(bill.get("owner_id"))}
+    if billing:
+        credit_line["credits_line_id"] = text(billing.get("id"))
+        credit_line["unit_price_cents"] = text(billing.get("unit_price_cents")) \
+            or credit_line["unit_price_cents"]
+    # unit_code: what the quantity counts (app-exchange's units on lines),
+    # so one bag credited is sent as one bag, not as one "one".
+    for field in ("unit_code", "discount_bps", "tax_rate_bps"):
+        value = text(source.get(field)) or text(line.get(field))
+        if value:
+            credit_line[field] = value
+    amounts = object_lines.line_amounts(credit_line)
+    credit_line["line_total_cents"] = str(amounts["line_total_cents"])
+    credit_line["line_tax_cents"] = str(amounts["line_tax_cents"])
+    amount = amounts["line_total_cents"] + amounts["line_tax_cents"]
+    header = {"id": credit_note_id, "doc_type": "credit_note",
+              "number": f"CN-{text(bill.get('number'))}-{credit_note_id[:6].upper()}",
+              "customer_id": text(bill.get("customer_id")),
+              "customer_name": text(bill.get("customer_name")) or "Customer",
+              "customer_email": text(bill.get("customer_email")),
+              "currency": text(bill.get("currency")) or "USD",
+              "status": "sent", "issue_date": today,
+              "subtotal_cents": str(amounts["line_total_cents"]),
+              "tax_cents": str(amounts["line_tax_cents"]), "total_cents": str(amount),
+              "source_order_id": text(order.get("id")),
+              "credits_invoice_id": text(bill.get("id")),
+              "reason_code": reason_code, "approved_by": approved_by,
+              "notes": (f"Credits {text(bill.get('number'))}: {text(line.get('description'))} "
+                        f"x {text(quantity)} ({reason_label})" + (f". {note}" if note else "")),
+              "owner_id": text(bill.get("owner_id"))}
+    credit = {"id": credit_id, "credit_note_id": credit_note_id,
+              "invoice_id": text(bill.get("id")), "amount_cents": str(amount),
+              "applied_on": today, "source": "counter",
+              "owner_id": text(bill.get("owner_id"))}
+    return header, credit_line, credit
 
 
 def approval_refusal(approval: Mapping[str, Any] | None, *, kind: str, order_line_id: str,

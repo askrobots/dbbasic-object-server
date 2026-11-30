@@ -301,7 +301,45 @@ def LOCKED_CHECK(request):
                           f"not {_stored(record.get('invoice_id')) or 'blank'}. Nothing was "
                           "recorded."), "status": 409}
     return (_line_ceiling(action, record, existing, invoice_id, base)
-            or _goodwill_ceiling(record, existing, base))
+            or _goodwill_ceiling(record, existing, base)
+            or _credit_note_ceiling(record, existing, invoice_id, base))
+
+
+def _credit_note_ceiling(record, existing, invoice_id, base):
+    """A refund that returns the money a credit note cancelled (refunds v7,
+    credit_note_id: refunding a sale is a credit note plus a refund, the
+    owner's decision of 2026-11-30) cites a credit note that credits this
+    refund's invoice and is not void, and the refunds citing it never add up
+    to more than the credit note is worth."""
+    credit_note_id = _stored(record.get("credit_note_id")).strip()
+    if not credit_note_id:
+        return None
+    import object_collections
+    try:
+        try:
+            note = object_records.get_collection_record("invoices", credit_note_id, base_dir=base)
+        except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
+            note = None
+        given = sum(int(_stored(r.get("amount_cents")) or 0)
+                    for r in object_records.read_collection_records("refunds", base_dir=base)
+                    if _stored(r.get("credit_note_id")) == credit_note_id
+                    and _stored(r.get("id")) != _stored(existing.get("id")))
+    except object_collections.CollectionNotFoundError:
+        note, given = None, 0
+    except Exception:
+        return _unreadable("The credit note this refund returns money for")
+    if (note is None or _stored(note.get("doc_type")) != "credit_note"
+            or _stored(note.get("status")) == "void"):
+        return {"error": f"Credit note {credit_note_id} does not exist. Nothing was recorded.",
+                "status": 409}
+    if _stored(note.get("credits_invoice_id")) != invoice_id:
+        return {"error": (f"Credit note {credit_note_id} credits another invoice, not "
+                          f"{invoice_id or 'none'}. Nothing was recorded."), "status": 409}
+    value = int(_stored(note.get("total_cents")) or 0)
+    if given + int(_stored(record.get("amount_cents")) or 0) > value:
+        return {"error": (f"Credit note {credit_note_id} is worth {value}; {given} has already "
+                          f"been refunded against it. Nothing was recorded."), "status": 409}
+    return None
 
 
 def _goodwill_ceiling(record, existing, base):
@@ -374,6 +412,12 @@ def _line_ceiling(action, record, existing, invoice_id, base):
         return {"error": (f"Order line {line_id} is not on the order invoice {invoice_id or 'none'} "
                           f"bills, so this refund cannot cite it. Nothing was recorded."),
                 "status": 409}
+    if _stored(record.get("credit_note_id")).strip():
+        # The credit note this refund pays out already counted these units
+        # against the line (its own line cites it); counting the refund too
+        # would give back one soup and call it two. _credit_note_ceiling
+        # caps the money at the credit note's value.
+        return None
     refusal = object_corrections.ceiling_refusal(line, record.get("quantity"), already)
     if refusal:
         return {"error": refusal + " Nothing was recorded.", "status": 409}

@@ -1,1 +1,1 @@
-id	payment_id	invoice_id	amount_cents	reason	refunded_on	payment_seq	order_line_id	invoice_line_id	quantity	reason_code	approval_id	approved_by	goodwill_id	owner_id	created_at
+id	payment_id	invoice_id	amount_cents	reason	refunded_on	payment_seq	order_line_id	invoice_line_id	quantity	reason_code	approval_id	approved_by	goodwill_id	credit_note_id	owner_id	created_at

@@ -267,23 +267,32 @@ def _line_of(box, sale, product_id):
 
 def test_a_cashier_voids_an_unpaid_item_from_the_order_and_its_invoice_together(cafe):
     """Corner Cup deleted the tea from an unpaid order and the invoice kept
-    billing it. A void zeroes both lines, records why and who, and restates
-    both totals by exactly that line."""
+    billing it. A void zeroes the order line, records why and who, and
+    restates the order by exactly that line. The issued invoice keeps its
+    total (decision 1, 2026-11-30: an issued invoice's total never
+    changes): a credit note citing the tea is issued and applied, so the
+    invoice owes exactly what the order now says."""
     sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
     tea = _line_of(cafe, sale, "tea")
     status, body = _void(cafe, tea["id"], note="changed their mind")
     assert status == 200, body
     order_line = _get(cafe, "order_lines", tea["id"])
+    assert order_line["quantity"] == "0" and order_line["line_total_cents"] == "0"
+    assert order_line["void_reason_code"] == "customer_error"
+    assert order_line["voided_by"] == "cara" and order_line["voided_at"]
     invoice_line = next(row for row in _lines(cafe, "invoice_lines", "invoice_id", sale["invoice_id"])
                         if row["order_line_id"] == tea["id"])
-    for row in (order_line, invoice_line):
-        assert row["quantity"] == "0" and row["line_total_cents"] == "0"
-        assert row["void_reason_code"] == "customer_error"
-        assert row["voided_by"] == "cara" and row["voided_at"]
+    assert invoice_line["quantity"] == "1" and invoice_line["line_total_cents"] == "300"
+    [note_id] = body["credit_note_ids"]
+    note = _get(cafe, "invoices", note_id)
+    assert (note["doc_type"], note["credits_invoice_id"], note["total_cents"],
+            note["reason_code"]) == ("credit_note", sale["invoice_id"], "300", "customer_error")
+    [credit_line] = _lines(cafe, "invoice_lines", "invoice_id", note_id)
+    assert credit_line["credits_line_id"] == invoice_line["id"]
     order = _get(cafe, "orders", sale["order_id"])
     invoice = _get(cafe, "invoices", sale["invoice_id"])
-    assert order["total_cents"] == invoice["total_cents"] == "650"
-    assert invoice["balance_due_cents"] == "650"
+    assert order["total_cents"] == "650" and invoice["total_cents"] == "950"
+    assert invoice["balance_due_cents"] == "650" and invoice["status"] == "sent"
     # Both rows are still there: the history shows what was rung up.
     assert len(_lines(cafe, "order_lines", "order_id", sale["order_id"])) == 2
     status, body = _void(cafe, tea["id"])
@@ -404,6 +413,95 @@ def test_a_paid_item_is_refunded_by_a_line_refund_that_cites_it(cafe):
     assert status == 409 and "already corrected" in body["error"], body
     status, body = _correct(cafe, soup["id"], settle="credit_note")
     assert status == 409, body
+
+
+@pytest.fixture()
+def follows(monkeypatch):
+    """Reactions on, the way a box running the daemon has them: replay the
+    change log so system_invoice_status sees the storage-level writes the
+    counter actions make. Returns a function that replays until quiet."""
+    import object_change_dispatch
+
+    def replay(box):
+        for _ in range(8):
+            outcome = object_change_dispatch.dispatch_pending(
+                base_dir=box.data_dir, roots=[box.objects_dir])
+            assert outcome["errors"] == 0, outcome["results"]
+            if not outcome["processed"]:
+                return
+        raise AssertionError("change dispatch never went quiet")
+
+    monkeypatch.setenv(object_change_dispatch.ENABLE_ENV, "true")
+    return replay
+
+
+def _money(box, invoice_id):
+    invoice = _get(box, "invoices", invoice_id)
+    return (invoice["status"], invoice["total_cents"], invoice["credited_cents"],
+            invoice["amount_paid_cents"], invoice["balance_due_cents"])
+
+
+def test_refunding_a_paid_item_is_a_credit_note_and_a_refund_so_nothing_is_dunned(cafe, follows):
+    """Decision 1 (2026-11-30): a debt is cancelled only by a credit note,
+    so "refund this soup" is a credit note (the soup is no longer owed) and
+    a refund (the money goes back). The refund alone used to leave the soup
+    owing on a bill the customer had paid, and the aging pass would have
+    dunned them for it. Refund the rest and the invoice reads refunded."""
+    follows(cafe)
+    sale = _paid_sale(cafe, ("soup", "1"), ("tea", "1"))
+    follows(cafe)
+    assert _money(cafe, sale["invoice_id"]) == ("paid", "950", "0", "950", "0")
+    status, body = _correct(cafe, _line_of(cafe, sale, "soup")["id"], user="mo")
+    assert status == 200, body
+    refund = _get(cafe, "refunds", body["refund_id"])
+    assert refund["credit_note_id"] == body["credit_note_id"]
+    note = _get(cafe, "invoices", body["credit_note_id"])
+    assert (note["doc_type"], note["total_cents"]) == ("credit_note", "650")
+    follows(cafe)
+    assert _money(cafe, sale["invoice_id"]) == ("paid", "950", "650", "300", "0")
+    status, body = _correct(cafe, _line_of(cafe, sale, "tea")["id"], user="mo")
+    assert status == 200, body
+    follows(cafe)
+    assert _money(cafe, sale["invoice_id"]) == ("refunded", "950", "950", "0", "0")
+
+
+def test_a_credit_note_on_a_paid_bill_reads_credit_owed_until_the_money_goes_back(cafe, follows):
+    """A counter credit note on a fully paid invoice made balance_due
+    negative and the status still said paid. Status follows the money: the
+    shop owes the customer 300 (credit_owed) until a refund citing the
+    credit note pays it out, and then the bill is simply paid for what was
+    kept."""
+    follows(cafe)
+    sale = _paid_sale(cafe, ("soup", "1"), ("tea", "1"))
+    status, body = _correct(cafe, _line_of(cafe, sale, "tea")["id"], user="mo",
+                            settle="credit_note", reason_code="quality")
+    assert status == 200, body
+    follows(cafe)
+    assert _money(cafe, sale["invoice_id"]) == ("credit_owed", "950", "300", "950", "-300")
+    payment = next(p for p in _rows(cafe, "payments") if p["invoice_id"] == sale["invoice_id"])
+    for amount, expected in (("301", 409), ("300", 201)):
+        status, out = cafe.call("mo", "POST", "/collections/refunds/records",
+                                {"payment_id": payment["id"], "amount_cents": amount,
+                                 "refunded_on": "2026-11-30",
+                                 "credit_note_id": body["credit_note_id"]})
+        assert status == expected, out
+    follows(cafe)
+    assert _money(cafe, sale["invoice_id"]) == ("paid", "950", "300", "650", "0")
+
+
+def test_a_payment_cannot_pay_what_a_credit_note_already_cancelled(cafe):
+    """The overpayment ceiling knew refunds and not credit notes, so a bill
+    of 950 with the tea voided (credited 300) took a payment of 950 and
+    read 300 overpaid."""
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    status, body = _void(cafe, _line_of(cafe, sale, "tea")["id"])
+    assert status == 200, body
+    status, body = cafe.call("mo", "POST", "/collections/payments/records",
+                             {"invoice_id": sale["invoice_id"], "amount_cents": "950",
+                              "method": "cash", "received_on": "2026-11-30"})
+    assert status == 409 and "650" in body["error"], body
+    _pay(cafe, sale["invoice_id"], amount="650")
+    assert _get(cafe, "invoices", sale["invoice_id"])["balance_due_cents"] == "0"
 
 
 def test_a_cashier_needs_a_managers_approval_above_the_threshold(cafe):
