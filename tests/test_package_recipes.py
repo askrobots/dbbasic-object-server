@@ -35,8 +35,11 @@ def test_every_recipe_block_the_page_promises_is_there():
         "deals-attention", "deals-assignee-rule", "deals-locked-when",
         "deals-nav", "deals-close-date-manifest", "deals-close-date-field",
         "deals-close-date-checks", "deals-follow-up-field", "deals-follow-up-check-entry",
+        "deals-type-schema", "deals-type-manifest", "deals-type-rule", "deals-type-fields",
+        "deals-type-keys",
     }
-    assert set(PYTHON_RECIPES) == {"deals-close-check", "deals-follow-up-check", "upgrade-test"}
+    assert set(PYTHON_RECIPES) == {"deals-close-check", "deals-follow-up-check", "upgrade-test",
+                                   "deals-type-hook"}
 
 
 def test_the_upgrade_test_recipe_runs_as_printed(tmp_path, monkeypatch):
@@ -440,3 +443,63 @@ def test_integers_and_booleans_come_back_as_strings_and_the_schema_says_which(tm
         status, body = box.call("ann", "POST", "/collections/notes/records",
                                 {"content": "n", "owner_id": "ann", "is_public": False})
         assert body["record"]["is_public"] == "false"
+
+
+# --- A requirement another collection decides (deals-type-*) -----------------
+
+def build_typed(tmp_path):
+    """The base deals package with the six deal-type blocks applied as the
+    page says: a new schema file, two manifest keys merged, a rule appended,
+    three fields appended, two schema keys merged, a new hook file."""
+    root = build(tmp_path)
+    package = root / "deals"
+    manifest = json.loads((package / "dbbasic-package.json").read_text())
+    schema = json.loads((package / "schemas" / "deals.json").read_text())
+    rules = json.loads((package / "permissions" / "rules.json").read_text())
+    (package / "schemas" / "deal_types.json").write_text(json.dumps(RECIPES["deals-type-schema"]))
+    manifest.update(RECIPES["deals-type-manifest"])
+    rules["rules"].append(RECIPES["deals-type-rule"])
+    schema["fields"].extend(RECIPES["deals-type-fields"])
+    schema.update(json.loads(json.dumps(RECIPES["deals-type-keys"])))
+    (package / "objects" / "hook").mkdir(parents=True)
+    (package / "objects" / "hook" / "deal_po.py").write_text(PYTHON_RECIPES["deals-type-hook"] + "\n")
+    (package / "dbbasic-package.json").write_text(json.dumps(manifest))
+    (package / "schemas" / "deals.json").write_text(json.dumps(schema))
+    (package / "permissions" / "rules.json").write_text(json.dumps(rules))
+    return root
+
+
+def test_recipe_f_a_requirement_another_collection_decides(tmp_path):
+    import object_records
+
+    with Sandbox(["deals"], packages_dir=build_typed(tmp_path)) as box:
+        box.add_user("ann")
+        status, body = box.call("admin", "POST", "/collections/deal_types/records",
+                                {"name": "Enterprise", "requires_po": True})
+        assert status == 201, body
+        enterprise = body["record"]["id"]
+
+        status, body = box.call("ann", "POST", RECORDS, {"title": "Big", "owner_id": "ann",
+                                                         "deal_type_id": enterprise})
+        assert (status, body["record"]["po_required"]) == (201, "true")
+        big = body["record"]["id"]
+        status, body = box.call("ann", "PUT", f"{RECORDS}/{big}", {"status": "won"})
+        assert (status, body["error"]) == (
+            400, "Record field 'po_number' is required when po_required is true and status is won")
+        status, body = box.call("ann", "PUT", f"{RECORDS}/{big}", {"status": "won", "po_number": "PO-1"})
+        assert status == 200, body
+
+        plain = create(box, "ann", "Small")
+        status, body = box.call("ann", "PUT", f"{RECORDS}/{plain}", {"status": "won"})
+        assert (status, body["record"]["po_required"]) == (200, "false")
+
+        with pytest.raises(object_records.CheckRefusedError, match="po_required must be true"):
+            object_records.create_collection_record(
+                "deals", {"title": "Import", "owner_id": "ann", "deal_type_id": enterprise,
+                          "po_required": "false"},
+                base_dir=box.data_dir, roots=[box.objects_dir])
+
+        status, _ = box.call("admin", "PUT", f"/collections/deal_types/records/{enterprise}",
+                             {"requires_po": False})
+        assert status == 200
+        assert box.call("ann", "GET", f"{RECORDS}/{big}")[1]["record"]["po_required"] == "true"

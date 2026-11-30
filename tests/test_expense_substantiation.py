@@ -412,3 +412,64 @@ def test_the_accountable_plan_window_is_a_setting(box):
     ok(box.call("admin", "POST", "/collections/app_settings/records",
                 {"key": "expenses.accountable_plan_days", "value": "30"}))
     assert _attention(box, "ann")["expenses_past_accountable_window"]["count"] == 1
+
+
+# --- the upgrade --------------------------------------------------------------
+
+BEFORE = "9f84876"      # app-finance 0.18.1 / app-intake 0.5.2, the last release before categories
+
+
+def test_an_upgrade_leaves_expenses_written_before_it_working(tmp_path, monkeypatch):
+    """Install the packages as they shipped before 0.19.0, write expenses the
+    old way (a submitted one, an approved one, a draft from a confirmed
+    scan), upgrade over the same data, and carry each on: the submitted one
+    is approved, the approved one rejected, and the old draft categorised
+    and submitted under the new rules. Nothing written before the upgrade is
+    refused for lacking what did not exist when it was written."""
+    import subprocess
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", BEFORE, "packages"], cwd=ROOT, capture_output=True)
+    if archive.returncode != 0:
+        pytest.skip(f"{BEFORE} is not in this checkout")
+    old = tmp_path / "old"
+    old.mkdir()
+    import io
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(old, filter="data")
+    names = ("app-nav", "app-settings", "app-views", "app-entities", "app-intake", "app-finance")
+    monkeypatch.setenv("DBBASIC_ENABLE_EVENT_HANDLERS", "true")
+    object_handlers.invalidate()
+    with Sandbox(["app-nav", "app-settings", "app-intake", "app-finance"],
+                 packages_dir=old / "packages") as box:
+        box.add_user("ann")
+        box.add_user("mia", roles=["manager"])
+        legacy = {}
+        for key in ("submitted", "approved", "draft"):
+            record = ok(box.call("ann", "POST", RECORDS, {
+                "description": f"old {key}", "incurred_on": "2025-02-02", "amount_cents": 15000,
+                "receipt_ref": "shoebox #4", "owner_id": "ann"}))["record"]
+            if key != "draft":
+                ok(put(box, "ann", record["id"], {"status": "submitted"}))
+            if key == "approved":
+                ok(put(box, "mia", record["id"], {"status": "approved"}))
+            legacy[key] = record["id"]
+
+        box.packages_dir = ROOT / "packages"
+        for name in names:
+            box.reinstall(name)
+        object_handlers.invalidate()
+
+        ok(put(box, "mia", legacy["submitted"], {"status": "approved"}))
+        ok(put(box, "mia", legacy["approved"], {"status": "rejected"}))
+        assert ok(box.call("ann", "GET", f"{RECORDS}/{legacy['approved']}"))["record"]["receipt_ref"] == "shoebox #4"
+        # The old draft, categorised now, meets the new rules like any other.
+        ok(put(box, "ann", legacy["draft"], {"category_id": SUPPLIES}))
+        assert "receipt_scan_id" in refused(put(box, "ann", legacy["draft"], {"status": "submitted"}), 400)
+        ok(put(box, "ann", legacy["draft"], {"receipt_scan_id": scan(box)}))
+        ok(put(box, "ann", legacy["draft"], {"status": "submitted"}))
+        report = ok(box.call("ann", "GET", "/objects/action_expense_report?period=year"))
+        assert report["totals"]["unclassified_cents"] == 15000     # the one approved after the upgrade
+        assert [gap["missing"] for gap in report["gaps"]] == [["category"]]
+    object_handlers.invalidate()

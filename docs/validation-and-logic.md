@@ -504,7 +504,14 @@ with `occurred_on` and `period_review=pending` saying so
 package: every writer, every failure mode, the lock order, six processes
 writing every covered collection in random order),
 `tests/test_money_gates_locked_ceilings.py` and
-`tests/test_money_gates_ceiling_races.py` (the money).
+`tests/test_money_gates_ceiling_races.py` (the money). Also `expenses.category_stamps` (`hook_expenses`, reading
+`expense_categories`: an expense's stamped requirements and deductible share
+must be what its category says when it is created, recategorised, submitted
+or approved), `mileage_logs.mileage_rules` (`hook_mileage_logs`, reading
+`mileage_rates` and `vehicles` and the other trips on the vehicle: no
+backwards or overlapping odometer readings, no approval at a rate other than
+the year's) and `fringe_benefits.fringe_period`; see
+[`expense-substantiation.md`](expense-substantiation.md).
 
 ## Pre-write hooks — code inside the write path
 

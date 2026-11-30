@@ -24,6 +24,8 @@ this page is the authoring workflow.
 | make a value unique, required only in some state, or bounded | [Add a field](#add-a-field-and-show-it-in-a-list-page) links each rule |
 | compare a datetime with now in a check (aware or naive, UTC, unparseable values) | [Comparing a datetime with now](#comparing-a-datetime-with-now) |
 | refuse a write on the date, on another field, or on another collection | [What can't be declared](#what-cant-be-declared) |
+| require a field when a row of another collection says so (a category, a type) | [A requirement another collection decides](#a-requirement-another-collection-decides) |
+| see a whole app built that way (expenses, mileage, a register) | [expense-substantiation.md](expense-substantiation.md) |
 | change a page or route I already shipped | [Changing a seeded row in a new version](#changing-a-seeded-row-in-a-new-version) |
 | decide what to bump in `version` | [Which version to bump](#which-version-to-bump) |
 | know why an integer comes back as `"4"` | [What a record looks like on the wire](#what-a-record-looks-like-on-the-wire) |
@@ -1448,6 +1450,7 @@ doing something wrong: it needs the tool in the right-hand column.
 | comparing two fields (`end_on > start_on`, `taken <= capacity`) | a bound is a constant | a locked check on the record's own fields |
 | "forbidden when" (a lost deal must have **no** reason code) | `required_when` asks for non-blank, never blank | a locked check |
 | a rule that needs rows of **other** collections (a sum against a ceiling) | | a locked check with `reads` ([Locked checks](validation-and-logic.md#locked-checks--a-decision-across-collections-made-inside-the-write-lock)) |
+| `required_when` whose condition is in **another** collection ("a PO number when the deal's type says so") | `required_when` reads only the record | stamp the condition onto the record with a hook, keep `required_when` on the stamp, and refuse a wrong stamp with a locked check ([below](#a-requirement-another-collection-decides)) |
 | a rule about **who** may do it, that no row filter can state | | a pre-write hook, which gets the caller; a check never does |
 
 ### A check that reads the record and the clock
@@ -1593,6 +1596,150 @@ What to know, each verified in `object_records` and by
   to those collections takes; a check of the record's own fields needs none
   and costs one `flock` round trip. Details, failure modes and cost:
   [Locked checks](validation-and-logic.md#locked-checks--a-decision-across-collections-made-inside-the-write-lock).
+
+### A requirement another collection decides
+
+"A purchase order number is required when the deal's **type** says so" is a
+`required_when` whose condition lives in another collection, and
+`required_when` reads only the record. The way through, used by app-finance's
+expense categories ([`expense-substantiation.md`](expense-substantiation.md)),
+is to **copy the condition onto the record** and let three tools each do the
+part only it can:
+
+1. a pre-write hook **stamps** what the other collection says
+   (`po_required`) on every API write, so nobody has to type it;
+2. `required_when` on the stamped field makes it **binding**, declared, for
+   every writer;
+3. a locked check **refuses a stamp that disagrees** with the other
+   collection, inside the write lock and for every writer, so a writer below
+   the hook (an import, an action) cannot skip the rule by leaving the stamp
+   out.
+
+The stamp is also the point-in-time record of the rule that applied
+([`logic-decisions.md`](logic-decisions.md) #1). Six changes to the base
+`deals` package.
+
+**1. `packages/deals/schemas/deal_types.json`** (a new file):
+
+<!-- recipe: deals-type-schema -->
+```json
+{
+  "name": "deal_types",
+  "title": "Deal Types",
+  "version": 1,
+  "fields": [
+    {"name": "id"},
+    {"name": "name", "type": "text", "required": true},
+    {"name": "requires_po", "type": "boolean", "default": "false"}
+  ]
+}
+```
+
+**2. `dbbasic-package.json`**: merge these keys into the top level (they
+replace `objects` and `schemas`; `deal_types` is listed first so its schema
+exists before a deal points at it):
+
+<!-- recipe: deals-type-manifest -->
+```json
+{
+  "objects": [{"id": "hook_deal_po", "path": "objects/hook/deal_po.py"}],
+  "schemas": [{"collection": "deal_types", "path": "schemas/deal_types.json"},
+              {"collection": "deals", "path": "schemas/deals.json"}]
+}
+```
+
+**3. `permissions/rules.json`**: append this object to the `rules` array:
+
+<!-- recipe: deals-type-rule -->
+```json
+{"effect": "allow", "principal": "registered", "actions": ["read"],
+ "collection": "deal_types",
+ "reason": "everybody filing a deal needs to see the types and what each requires"}
+```
+
+**4. `schemas/deals.json`**: append these three field objects to the `fields`
+array:
+
+<!-- recipe: deals-type-fields -->
+```json
+[
+  {"name": "deal_type_id",
+   "relation": {"collection": "deal_types", "display_field": "name", "requires": "read"}},
+  {"name": "po_required", "type": "boolean"},
+  {"name": "po_number", "type": "text",
+   "validation": {"required_when": {"po_required": "true", "status": ["won"]}}}
+]
+```
+
+**5. `schemas/deals.json`**: merge these keys into the schema's top level:
+
+<!-- recipe: deals-type-keys -->
+```json
+{
+  "hooks": {"before_write": "hook_deal_po"},
+  "locked_checks": [
+    {"name": "po_stamp", "object": "hook_deal_po", "function": "LOCKED_CHECK",
+     "reads": ["deal_types"],
+     "on": {"create": true, "update": ["deal_type_id", "po_required"], "delete": false}}
+  ]
+}
+```
+
+**6. `packages/deals/objects/hook/deal_po.py`** (a new file):
+
+<!-- recipe: deals-type-hook -->
+```python
+import os
+
+import object_records
+
+
+def requires_po(deal_type_id, base):
+    """"true" or "false", as the deal type says. Raises if the type cannot be read."""
+    if not deal_type_id:
+        return "false"
+    row = object_records.get_collection_record("deal_types", deal_type_id, base_dir=base)
+    return "true" if row.get("requires_po") == "true" else "false"
+
+
+def BEFORE_WRITE(request):
+    if request["action"] not in ("create", "update"):
+        return None
+    record = dict(request["record"])
+    base = os.environ.get("DBBASIC_DATA_DIR", "data")
+    record["po_required"] = requires_po(record.get("deal_type_id", ""), base)
+    return {"record": record}
+
+
+def LOCKED_CHECK(request):
+    record = request["record"]
+    wanted = requires_po(record.get("deal_type_id", ""), request["base_dir"])
+    if (record.get("po_required") or "false") != wanted:
+        return {"error": f"po_required must be {wanted}, as the deal type says.", "status": 409}
+    return None
+```
+
+With a type "Enterprise" (`requires_po: true`) made by an admin:
+
+| Request | Answer |
+|---|---|
+| `ann POST` a deal of that type | `201`, `po_required: "true"` (stamped; she did not send it) |
+| `ann PUT` `{"status": "won"}` | `400 Record field 'po_number' is required when po_required is true and status is won` |
+| `ann PUT` `{"status": "won", "po_number": "PO-1"}` | `200` |
+| `ann POST` a deal with no type, then `PUT` won | `200`: `po_required` is `false` |
+| a writer below the hook creates one with `po_required: "false"` | `CheckRefusedError` (over HTTP: `409 check_refused`), nothing written |
+| an admin later sets `requires_po: false` on the type | deals already written keep `po_required: "true"` until their next write through the API restamps them |
+
+This hook restamps on every write, which is the simple choice. app-finance's
+expense hook restamps only when the stamp is *judged* (a new category or
+amount, a move into submitted or approved), so an approved expense keeps the
+rule it was approved under for good; `object_expense_rules.stamps_are_judged`
+is that decision written down.
+
+The check `reads` `deal_types`, so every write to a deal type waits on the
+same lock: a type changed in the middle of a deal's write cannot slip
+between the check and the append. A hook that cannot read the type raises,
+which refuses the write (fail closed); so does the check (`503`).
 
 ## Seeded Views And Site Routes
 

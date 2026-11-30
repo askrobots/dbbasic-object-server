@@ -56,6 +56,10 @@ flowchart TB
   no per-app UI code.
 - [capabilities.md](capabilities.md) — per-collection behaviors from a schema
   flag: comments, attachments, owner-checked sharing, and how to add one.
+- [expense-substantiation.md](expense-substantiation.md) — expenses that hold up
+  in an audit: categories that require a purpose, attendees and a receipt,
+  the deductible report, a mileage log and a fringe-benefit register, with
+  every rate and threshold kept as operator data. Not tax advice.
 - [validation-and-logic.md](validation-and-logic.md) — what's validated on every
   write, and the business-logic/automation substrate (transitions, notify,
   triggers, computed, connectors).
