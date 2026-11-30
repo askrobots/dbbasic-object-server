@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import object_access
 import object_corrections
 import object_execution
+import object_record_changes
 import object_records
 import python_object_runtime
 
@@ -55,7 +56,7 @@ def _move(order_id, actor):
     return outcome.result
 
 
-def POST(request):
+def _post(request):
     text = object_corrections.text
     base = _base_dir()
     access = object_access.Access(request.get("_identity"), base_dir=base)
@@ -97,3 +98,14 @@ def POST(request):
                                                 base_dir=base, actor=actor)
     return {"status": 200, "ok": True, "order_id": order["id"], "moved": moved.get("moved", []),
             "owed_cents": owed}
+
+
+def _t(value):
+    return str(value if value is not None else "").strip()
+
+
+def POST(request):
+    """Every record change this action writes carries why, as the history
+    entry's message (object_record_changes.change_reason)."""
+    with object_record_changes.change_reason("handed over at the counter"):
+        return _post(request)

@@ -358,8 +358,8 @@ def _correct(box, line_id, user="cara", **payload):
                     {"order_line_id": line_id, **payload})
 
 
-def _paid_sale(box, *items):
-    sale = _sell(box, *items)
+def _paid_sale(box, *items, **sell):
+    sale = _sell(box, *items, **sell)
     status, body = box.call("cara", "POST", "/objects/action_counter_pay",
                             {"order_id": sale["order_id"], "method": "cash"})
     assert status == 200, body
@@ -857,3 +857,82 @@ def test_waste_says_when_the_books_will_not_receive_it(books_cafe):
     _setting(box, "inventory.journal.shrinkage_account", "5200")
     status, body = _waste(box, mode="count", product_id="soup", quantity="1")
     assert "has no account" in body["books_warning"]
+
+
+# --- 9. managers read the history, with the reason; complaints per customer ---------
+
+
+def _history(box, user, **payload):
+    return box.call(user, "POST", "/objects/action_counter_history", payload)
+
+
+def test_a_manager_reads_who_voided_what_and_why_without_the_admin_token(cafe):
+    """The change log was admin-token only and never said why: Corner
+    Cup's managers borrowed the owner's login to ask who changed a line."""
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    tea = _line_of(cafe, sale, "tea")
+    assert _void(cafe, tea["id"], note="changed their mind")[0] == 200
+    status, body = _history(cafe, "lee", collection="order_lines", record_id=tea["id"])
+    assert status == 200, body
+    [void] = [c for c in body["changes"] if c["action"] == "update"]
+    assert void["actor"] == "action_counter_void:cara"
+    assert void["message"] == "void (customer_error): changed their mind"
+    status, body = _history(cafe, "lee", collection="invoice_lines")
+    assert any(c["message"].startswith("void (customer_error)") for c in body["changes"])
+    # A cashier reads the records but not their history; nobody reads the
+    # history of a collection outside the shop's sales through this door.
+    assert _history(cafe, "cara", collection="order_lines")[0] == 403
+    assert _history(cafe, "lee", collection="app_settings")[0] == 400
+
+
+def test_the_history_shows_only_records_the_caller_may_read(cafe):
+    _put(cafe, "orders", number="PO-9", customer_name="Mill", doc_type="purchase")
+    cafe.add_user("stranger", roles=["shift_lead"])
+    status, body = _history(cafe, "stranger", collection="orders")
+    assert status == 200 and body["changes"]          # staff read every order
+    cafe.add_user("nobody")
+    status, body = cafe.call("nobody", "POST", "/objects/action_counter_history",
+                             {"collection": "orders"})
+    assert status == 403, body
+
+
+def test_an_http_write_can_say_why_and_the_history_keeps_it(cafe):
+    import asyncio
+    from scripts import try_package
+    cafe.add_user("shop", roles=["manager"])
+    sale = _sell(cafe, ("soup", "1"))
+    soup = _line_of(cafe, sale, "soup")
+    headers = cafe.headers("shop") + [("x-dbbasic-change-reason", "no croutons, allergy")]
+    status, _ = asyncio.run(try_package._asgi(
+        f"/collections/order_lines/records/{soup['id']}", "PUT", "",
+        b'{"line_note": "no croutons"}', headers))
+    assert status == 200
+    status, body = _history(cafe, "mo", collection="order_lines", record_id=soup["id"])
+    assert body["changes"][0]["message"] == "no croutons, allergy"
+
+
+def test_complaints_per_customer_per_month(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    regular = _paid_sale(cafe, ("soup", "1"), ("tea", "1"), email="Reg@Example.test")
+    other = _paid_sale(cafe, ("tea", "1"), email="once@example.test")
+    assert _correct(cafe, _line_of(cafe, regular, "soup")["id"], user="mo",
+                    reason_code="quality")[0] == 200
+    assert cafe.call("cara", "POST", "/objects/action_counter_remake",
+                     {"order_line_id": _line_of(cafe, regular, "tea")["id"],
+                      "reason_code": "quality"})[0] == 200
+    assert _goodwill(cafe, order_id=regular["order_id"])[0] == 201
+    _put(cafe, "disputes", kind="product", order_id=other["order_id"],
+         customer_email="once@example.test", summary="Cold tea")
+    status, body = cafe.call("mo", "POST", "/objects/action_counter_customer_history", {})
+    assert status == 200, body
+    top, second = body["customers"]
+    assert top["customer"] == "reg@example.test" and top["complaints"] == 3
+    [month] = top["months"]
+    assert (month["refunds"], month["refunded_cents"], month["remakes"], month["goodwill"]) == (
+        1, 650, 1, 1)
+    assert second == {"customer": "once@example.test", "complaints": 1,
+                      "months": [{**second["months"][0], "disputes": 1, "complaints": 1}]}
+    status, body = cafe.call("mo", "POST", "/objects/action_counter_customer_history",
+                             {"customer_email": "once@example.test"})
+    assert [c["customer"] for c in body["customers"]] == ["once@example.test"]
+    assert cafe.call("cara", "POST", "/objects/action_counter_customer_history", {})[0] == 403

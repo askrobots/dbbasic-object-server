@@ -26,6 +26,7 @@ from datetime import date
 import object_access
 import object_corrections
 import object_ids
+import object_record_changes
 import object_records
 
 ACTOR = "action_counter_pay"
@@ -36,7 +37,7 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def POST(request):
+def _post(request):
     text = object_corrections.text
     base = _base_dir()
     access = object_access.Access(request.get("_identity"), base_dir=base)
@@ -76,3 +77,14 @@ def POST(request):
         return {"status": exc.status, "error": str(exc)}
     return {"status": 200, "ok": True, "payment_id": stored["id"],
             "invoice_id": row["invoice_id"], "amount_cents": amount}
+
+
+def _t(value):
+    return str(value if value is not None else "").strip()
+
+
+def POST(request):
+    """Every record change this action writes carries why, as the history
+    entry's message (object_record_changes.change_reason)."""
+    with object_record_changes.change_reason(f"payment taken at the counter ({_t(request.get('method')) or 'cash'})"):
+        return _post(request)

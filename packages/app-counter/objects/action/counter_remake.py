@@ -37,6 +37,7 @@ import object_access
 import object_collections
 import object_corrections
 import object_ids
+import object_record_changes
 import object_records
 import object_reservations
 import object_stock
@@ -56,7 +57,7 @@ def _rows(base, collection):
         return []
 
 
-def POST(request):
+def _post(request):
     text = object_corrections.text
     base = _base_dir()
     access = object_access.Access(request.get("_identity"), base_dir=base)
@@ -178,3 +179,14 @@ def POST(request):
                 "changed": done}
     return {"status": 200, "ok": True, "remake_id": remake_id, "remake_line_id": new_line_id,
             "waste_move_id": waste_id, "waste_counts_for_line": waste_for if tracked else ""}
+
+
+def _t(value):
+    return str(value if value is not None else "").strip()
+
+
+def POST(request):
+    """Every record change this action writes carries why, as the history
+    entry's message (object_record_changes.change_reason)."""
+    with object_record_changes.change_reason(f"remake ({_t(request.get('reason_code'))})" + (f": {_t(request.get('note'))}" if _t(request.get("note")) else "")):
+        return _post(request)

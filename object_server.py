@@ -400,6 +400,10 @@ async def app(scope: dict[str, Any], receive, send) -> None:
         request_headers.get(object_correlation.CORRELATION_ID_HEADER)
     )
     correlation_token = object_correlation.set_current_correlation_id(correlation_id)
+    # Why this request changes what it changes, when the caller says
+    # (object_record_changes: the history records it as the entry message).
+    reason_token = object_record_changes.set_change_reason(
+        request_headers.get(object_record_changes.CHANGE_REASON_HEADER))
     minted_visitor_token = _mint_visitor_token(path, request_headers)
 
     async def send_with_metrics(message):
@@ -431,6 +435,7 @@ async def app(scope: dict[str, Any], receive, send) -> None:
     try:
         await _handle_http(scope, receive, send_with_metrics)
     finally:
+        object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
         duration_ms = (time.perf_counter() - started_at) * 1000
         _metrics.record_request(method, path, status_code, duration_ms)

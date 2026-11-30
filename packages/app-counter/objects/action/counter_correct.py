@@ -60,6 +60,7 @@ import object_collections
 import object_corrections
 import object_ids
 import object_lines
+import object_record_changes
 import object_records
 
 ACTOR = "action_counter_correct"
@@ -89,7 +90,7 @@ def _threshold(base):
     return 0
 
 
-def POST(request):
+def _post(request):
     text = object_corrections.text
     base = _base_dir()
     access = object_access.Access(request.get("_identity"), base_dir=base)
@@ -314,3 +315,14 @@ def _credit_note(base, record_id, bill, order, line, billing, quantity, amount, 
                                                 base_dir=base, actor=actor)
         raise
     return {"credit_note_id": record_id, "number": number, "invoice_credit_id": credit_id}
+
+
+def _t(value):
+    return str(value if value is not None else "").strip()
+
+
+def POST(request):
+    """Every record change this action writes carries why, as the history
+    entry's message (object_record_changes.change_reason)."""
+    with object_record_changes.change_reason(f"{_t(request.get('settle')) or 'refund'} of {_t(request.get('quantity')) or '1'} ({_t(request.get('reason_code'))})" + (f": {_t(request.get('note'))}" if _t(request.get("note")) else "")):
+        return _post(request)

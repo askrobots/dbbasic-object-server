@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 import object_access
 import object_collections
 import object_corrections
+import object_record_changes
 import object_records
 import object_schemas
 
@@ -71,7 +72,7 @@ def _rows(base, collection):
         return []
 
 
-def POST(request):
+def _post(request):
     text = object_corrections.text
     base = _base_dir()
     access = object_access.Access(request.get("_identity"), base_dir=base)
@@ -198,3 +199,14 @@ def POST(request):
             "reason_code": reason_code, "note": note, "voided_by": who, "voided_at": when,
             "invoice_line_ids": [row["id"] for row in billing],
             "order_totals": order_changes, "invoice_totals": invoice_changes}
+
+
+def _t(value):
+    return str(value if value is not None else "").strip()
+
+
+def POST(request):
+    """Every record change this action writes carries why, as the history
+    entry's message (object_record_changes.change_reason)."""
+    with object_record_changes.change_reason(f"void ({_t(request.get('reason_code'))})" + (f": {_t(request.get('note'))}" if _t(request.get("note")) else "")):
+        return _post(request)

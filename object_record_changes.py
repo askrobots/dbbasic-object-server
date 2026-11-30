@@ -34,6 +34,51 @@ class InvalidRecordChangeError(ValueError):
     """Raised when a record change entry is not safe to write or read."""
 
 
+# --- why a change was made -------------------------------------------------------
+#
+# A change entry said who and what, never why: Corner Cup (a Haiku
+# simulation of a counter cafe) found paid lines edited with no reason
+# anywhere, and a manager reading the history could not tell a correction
+# from a mistake. The reason travels like the correlation id does: a
+# context value for the request or action, set from the
+# X-DBBASIC-Change-Reason header on an HTTP write or by an action around
+# its own writes (a void, a refund), and written as the entry's `message`
+# in place of the generic "Updated record". Nothing about the entry's shape
+# changes; an entry made without a reason reads exactly as before.
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+CHANGE_REASON_HEADER = "x-dbbasic-change-reason"
+MAX_REASON_LENGTH = 300
+_current_reason: ContextVar[str] = ContextVar("dbbasic_change_reason", default="")
+
+
+def current_change_reason() -> str:
+    return _current_reason.get()
+
+
+def set_change_reason(reason: str | None):
+    """Set the reason for the writes that follow; returns a reset token."""
+    text = " ".join(str(reason or "").split())[:MAX_REASON_LENGTH]
+    return _current_reason.set(text)
+
+
+def reset_change_reason(token) -> None:
+    _current_reason.reset(token)
+
+
+@contextmanager
+def change_reason(reason: str | None):
+    """``with change_reason("void: customer_error"):`` -- every record
+    change written inside carries the reason as its message."""
+    token = set_change_reason(reason)
+    try:
+        yield
+    finally:
+        reset_change_reason(token)
+
+
 def append_record_change(
     *,
     collection: str,
@@ -66,7 +111,8 @@ def append_record_change(
         "record_id": record_id,
         "action": action,
         "actor": _clean_text(actor, default="api"),
-        "message": _clean_text(message, default=_default_message(action)),
+        "message": _clean_text(message or current_change_reason(),
+                               default=_default_message(action)),
         "correlation_id": correlation_id or None,
         "changed_fields": _changed_fields(before_snapshot, after_snapshot),
         "before": before_snapshot,

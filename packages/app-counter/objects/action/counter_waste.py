@@ -38,6 +38,7 @@ import object_collections
 import object_corrections
 import object_finance
 import object_ids
+import object_record_changes
 import object_records
 import object_reservations
 import object_stock
@@ -84,7 +85,7 @@ def _books_warning(base, settings, reason):
     return ""
 
 
-def POST(request):
+def _post(request):
     text = object_corrections.text
     base = _base_dir()
     access = object_access.Access(request.get("_identity"), base_dir=base)
@@ -192,3 +193,14 @@ def POST(request):
     if books_warning:
         out["books_warning"] = books_warning
     return out
+
+
+def _t(value):
+    return str(value if value is not None else "").strip()
+
+
+def POST(request):
+    """Every record change this action writes carries why, as the history
+    entry's message (object_record_changes.change_reason)."""
+    with object_record_changes.change_reason(f"waste ({_t(request.get('reason_code'))}, {_t(request.get('mode')) or 'count'})" + (f": {_t(request.get('note'))}" if _t(request.get("note")) else "")):
+        return _post(request)
