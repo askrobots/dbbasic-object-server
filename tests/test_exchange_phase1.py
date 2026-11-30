@@ -340,3 +340,128 @@ def test_a_credit_note_for_an_invoice_we_hold_no_bill_for_stands_on_account(trad
     assert get(seller, "invoices", credit["id"])["balance_due_cents"] == "0"
     [applied] = seller.records("invoice_credits")
     assert applied["invoice_id"] == "" and applied["amount_cents"] == "700"
+
+
+# --- 4. line-by-line confirmations ------------------------------------------------------
+
+def brewly_order(buyer, seller, number="PO-200"):
+    """Brewly's purchase order: 10 kg of beans, 10 bags, 6 litres of oat milk."""
+    order = create(buyer, "orders", {"doc_type": "purchase", "number": number,
+                                     "customer_name": "BeanCo", "currency": "EUR",
+                                     "order_date": "2026-12-01"})
+    lines = {}
+    for description, quantity, unit, price in (("Yirgacheffe beans", "10", "KGM", 2400),
+                                               ("Paper bags", "10", "XBG", 35),
+                                               ("Oat milk", "6", "LTR", 210)):
+        lines[description] = create(buyer, "order_lines", {
+            "order_id": order["id"], "description": description, "quantity": quantity,
+            "unit_code": unit, "unit_price_cents": price})
+    doc = sent_and_delivered(buyer, "orders", order["id"], partner=seller.domain)
+    inbox = only(seller.records("exchange_inbox"), document_id=doc)
+    return order, lines, inbox["mapped_record_id"]
+
+
+def amend(seller, sale_id):
+    """BeanCo can ship 8 kg, not 10; bags went up to 40c; no oat milk; and it
+    adds a free-ish sample. Then it stamps the totals itself, as a box with
+    the totals handlers off must."""
+    sale_lines = {l["description"]: l for l in lines_of(seller, "order_lines", "order_id", sale_id)}
+    put(seller, "order_lines", sale_lines["Yirgacheffe beans"]["id"], {"quantity": "8"})
+    put(seller, "order_lines", sale_lines["Paper bags"]["id"], {"unit_price_cents": 40})
+    status, body = seller.call("owner", "DELETE",
+                               f"/collections/order_lines/records/{sale_lines['Oat milk']['id']}")
+    assert status in (200, 204), body
+    create(seller, "order_lines", {"order_id": sale_id, "description": "Decaf sample",
+                                   "quantity": "1", "unit_code": "XBG", "unit_price_cents": 500})
+    total = 8 * 2400 + 10 * 40 + 500
+    put(seller, "orders", sale_id, {"subtotal_cents": total, "total_cents": total})
+    return total
+
+
+def test_a_confirmation_is_compared_line_by_line_and_accepting_it_is_a_recorded_change(trade):
+    """Phase 0 compared a confirmation on its answer and total only, and a
+    flagged difference had no way to be resolved. Now each line is
+    answered and compared -- quantity, unit, price, rejected, added -- every
+    difference is listed, and a person accepts (our order becomes what was
+    confirmed, each write under their name) or rejects it."""
+    import json
+    import object_record_changes
+    network, buyer, seller = trade
+    order, lines, sale_id = brewly_order(buyer, seller)
+    total = amend(seller, sale_id)
+
+    # The seller cannot call a changed order "accepted": the lines say amended.
+    status, body = seller.send("orders", sale_id, response="accepted")
+    assert status == 409 and body["code"] == "response_disagrees" and body["derived"] == "amended"
+    conf_doc = sent_and_delivered(seller, "orders", sale_id)
+    [sent] = [r for r in seller.records("exchange_outbox") if r["document_id"] == conf_doc]
+    sent_body = json.loads(sent["envelope"])["envelope"]["body"]
+    assert sent_body["response"] == "amended"
+    assert sorted((l["description"], l["line_status"]) for l in sent_body["lines"]) == [
+        ("Decaf sample", "added"), ("Oat milk", "rejected"), ("Paper bags", "changed"),
+        ("Yirgacheffe beans", "changed")]
+
+    # The buyer sees every difference, and its order is untouched.
+    row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    assert row["mapping_status"] == "needs_attention"
+    reason = row["mapping_reason"]
+    for words in ("line 'Yirgacheffe beans': quantity 10 -> 8",
+                  "line 'Paper bags': unit price 35 -> 40", "line 'Oat milk' rejected",
+                  "line 'Decaf sample' added: 1 XBG at 500"):
+        assert words in reason, (words, reason)
+    assert get(buyer, "orders", order["id"])["total_cents"] == str(24000 + 350 + 1260)
+
+    # A customer account cannot decide; staff can.
+    status, body = buyer.call("clerk", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": row["id"], "decision": "accept"})
+    assert status == 403, body
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": row["id"], "decision": "accept"})
+    assert status == 200, body
+
+    ours = {l["description"]: l for l in lines_of(buyer, "order_lines", "order_id", order["id"])}
+    assert (ours["Yirgacheffe beans"]["quantity"], ours["Paper bags"]["unit_price_cents"],
+            ours["Oat milk"]["quantity"]) == ("8", "40", "0")
+    assert (ours["Decaf sample"]["quantity"], ours["Decaf sample"]["unit_code"]) == ("1", "XBG")
+    assert get(buyer, "orders", order["id"])["total_cents"] == str(total), \
+        "both companies' orders now say the same"
+    with buyer.active():
+        change = object_record_changes.latest_record_change(
+            "order_lines", lines["Yirgacheffe beans"]["id"], base_dir=str(buyer.data_dir))
+    assert "exchange-accept:owner" in json.dumps(change), change
+    row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    assert (row["mapping_status"], row["resolution"], row["resolved_by"]) == \
+        ("mapped", "accepted", "owner")
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": row["id"], "decision": "accept"})
+    assert status == 409, "decided once"
+
+
+def test_rejecting_an_amended_confirmation_leaves_our_order_alone(trade):
+    network, buyer, seller = trade
+    order, lines, sale_id = brewly_order(buyer, seller, "PO-201")
+    amend(seller, sale_id)
+    conf_doc = sent_and_delivered(seller, "orders", sale_id)
+    row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    before = sorted((l["description"], l["quantity"], l["unit_price_cents"])
+                    for l in lines_of(buyer, "order_lines", "order_id", order["id"]))
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": row["id"], "decision": "reject",
+                               "note": "we need the full 10 kg"})
+    assert status == 200, body
+    after = sorted((l["description"], l["quantity"], l["unit_price_cents"])
+                   for l in lines_of(buyer, "order_lines", "order_id", order["id"]))
+    assert after == before
+    row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    assert row["resolution"] == "rejected" and "we need the full 10 kg" in row["mapping_reason"]
+
+
+def test_a_confirmation_as_ordered_maps_cleanly_line_by_line(trade):
+    network, buyer, seller = trade
+    order, lines, sale_id = brewly_order(buyer, seller, "PO-202")
+    conf_doc = sent_and_delivered(seller, "orders", sale_id)
+    row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    assert row["mapping_status"] == "mapped" and "as ordered" in row["mapping_reason"]
+    status, body = buyer.call("owner", "POST", "/objects/action_exchange_resolve",
+                              {"inbox_id": row["id"], "decision": "accept"})
+    assert status == 409, "nothing to decide"

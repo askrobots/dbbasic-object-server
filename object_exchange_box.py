@@ -866,7 +866,8 @@ def _lines_total(lines: list[Mapping[str, Any]]) -> int:
 def _document_lines(body: Mapping[str, Any], owner: str) -> list[dict[str, Any]]:
     out = []
     for line in body.get("lines") or []:
-        row = {"description": _text(line.get("description"))[:300],
+        row = {"partner_line_id": _text(line.get("line_id"))[:128],
+               "description": _text(line.get("description"))[:300],
                "quantity": _decimal_text(line.get("quantity")),
                "unit_code": _text(line.get("unit_code")) or ex.DEFAULT_UNIT_CODE,
                "unit_price_cents": str(int(line.get("unit_price_minor") or 0)),
@@ -933,16 +934,75 @@ def _map_order_confirmation(base, inbox_row, envelope, partner):
     differences = []
     if body.get("response") != "accepted":
         differences.append(f"the seller's answer is {body.get('response')}")
+    line_diffs = confirmation_differences(base, order, body)
+    differences += [text for kind, text in line_diffs if kind["kind"] != "none"]
+    caveat = "".join(f" Note: {text}." for kind, text in line_diffs if kind["kind"] == "none")
     if int(_text(order.get("total_cents")) or 0) != body["totals"]["payable_minor"]:
         differences.append(f"the confirmed total is {body['totals']['payable_minor']}, "
                            f"our order says {order.get('total_cents')}")
     if body.get("currency") != _text(order.get("currency")):
         differences.append(f"currency {body.get('currency')} vs ours {order.get('currency')}")
     if differences:
-        return (NEEDS_ATTENTION, "Confirmed with differences: " + "; ".join(differences) + ".",
-                "orders", order["id"])
+        return (NEEDS_ATTENTION, "Confirmed with differences: " + "; ".join(differences) + "."
+                + caveat, "orders", order["id"])
     return (MAPPED, f"{partner['domain']} confirmed purchase order {order.get('number')} "
-                    f"as ordered (their number {body['number']}).", "orders", order["id"])
+                    f"as ordered (their number {body['number']}).{caveat}", "orders", order["id"])
+
+
+def _our_line_as_sent(base: str, line: Mapping[str, Any]) -> dict[str, Any]:
+    """One of our order lines in the terms a document states it."""
+    try:
+        unit = _line_unit(base, line)
+    except Refusal:
+        unit = _text(line.get("unit_code")) or ex.DEFAULT_UNIT_CODE
+    return {"quantity": _decimal_text(line.get("quantity") or "1"), "unit_code": unit,
+            "unit_price_minor": _int_text(line.get("unit_price_cents"))
+            + _int_text(line.get("modifier_cents"))}
+
+
+def confirmation_differences(base: str, order: Mapping[str, Any],
+                             body: Mapping[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """Every line-level difference between our purchase order as it stands
+    and a seller's confirmation of it, as (what to do, words): changed lines
+    (quantity, unit, price), lines rejected or missing, and lines the
+    seller added. Our own computation, not the seller's line_status: the
+    seller saying "accepted" proves nothing about the numbers. A
+    confirmation from an engine that does not refer to our lines
+    (no ref_line_id anywhere) is compared on its total only, and says so."""
+    ours = {_text(l["id"]): l for l in _record_lines(base, "order_lines", "order_id",
+                                                     _text(order["id"]))}
+    theirs = [l for l in body.get("lines") or [] if isinstance(l, Mapping)]
+    if not any(_text(l.get("ref_line_id")) for l in theirs):
+        return [({"kind": "none"}, "the confirmation does not refer to our lines, so it was "
+                                   "compared on its total only")]
+    by_ref = {_text(l.get("ref_line_id")): l for l in theirs if _text(l.get("ref_line_id"))}
+    out = []
+    for line_id, line in sorted(ours.items(), key=lambda kv: _text(kv[1].get("description"))):
+        name = _text(line.get("description"))
+        answer = by_ref.get(line_id)
+        if _same_quantity(line.get("quantity"), "0") and (
+                answer is None or _text(answer.get("line_status")) == "rejected"):
+            continue  # a line we already took off (an earlier accepted amendment)
+        if answer is None or _text(answer.get("line_status")) == "rejected":
+            out.append(({"kind": "rejected", "line_id": line_id},
+                        f"line {name!r} rejected"))
+            continue
+        changes = _line_changes(_our_line_as_sent(base, line), answer)
+        if changes:
+            out.append(({"kind": "changed", "line_id": line_id, "answer": dict(answer)},
+                        f"line {name!r}: " + ", ".join(changes)))
+    for line in theirs:
+        ref = _text(line.get("ref_line_id"))
+        if not ref and _text(line.get("line_status")) != "rejected":
+            out.append(({"kind": "added", "answer": dict(line)},
+                        f"line {_text(line.get('description'))!r} added: "
+                        f"{_decimal_text(line.get('quantity'))} "
+                        f"{_text(line.get('unit_code')) or ex.DEFAULT_UNIT_CODE} at "
+                        f"{line.get('unit_price_minor')}"))
+        elif ref and ref not in ours:
+            out.append(({"kind": "unknown", "answer": dict(line)},
+                        f"line {_text(line.get('description'))!r} answers a line we never ordered"))
+    return out
 
 
 def _map_bill(base, inbox_row, envelope, partner, doc_type):
@@ -1136,6 +1196,113 @@ def remap(base: str, inbox_id: str) -> dict[str, Any]:
         raise Refusal(409, "not_retryable",
                       "Only a document that needs attention and made no record is retried.")
     return {"ok": True, **map_document(base, row)}
+
+
+def resolve_confirmation(base: str, inbox_id: str, identity_: Mapping[str, Any] | None, *,
+                         decision: str, note: str = "") -> dict[str, Any]:
+    """A person decides on a confirmation that differs from our order.
+
+    accept: our purchase order becomes what the seller confirmed, through
+    recorded changes -- each line write is made under this person's name
+    (actor exchange-accept:<user>, in the change log beside every other
+    write), changed lines take the confirmed quantity, unit and price,
+    rejected lines go to quantity 0 (kept, so what we asked for stays
+    visible), added lines are added, and the order's totals are stamped from
+    its lines. The inbox row records who decided what, and when, and the
+    differences that were applied. Nothing is applied that a person did not
+    see: the differences are recomputed from the stored document against
+    the order as it stands now.
+
+    reject: nothing in our order changes; the decision is recorded the same
+    way. (Telling the seller is a new document, not built yet.)
+
+    Staff only, and only someone who may update the order."""
+    if decision not in ("accept", "reject"):
+        raise Refusal(400, "bad_decision", "decision is accept or reject.")
+    row = _get("exchange_inbox", inbox_id, base)
+    if not row or _text(row.get("document_type")) != "order_confirmation":
+        raise Refusal(404, "no_document", "No such order confirmation.")
+    if _text(row.get("mapping_status")) != NEEDS_ATTENTION or _text(row.get("resolution")) \
+            or _text(row.get("mapped_collection")) != "orders":
+        raise Refusal(409, "not_pending",
+                      "Only a confirmation that differs from our order, and that nobody has "
+                      "decided on yet, is accepted or rejected.")
+    access = object_access.Access(identity_, base_dir=base)
+    if not is_staff(access):
+        raise Refusal(403, "not_allowed", "Deciding on a supplier's confirmation is for staff.")
+    order = access.get("orders", _text(row.get("mapped_record_id")), action="update")
+    if order is None:
+        raise Refusal(404, "no_order", "No such order.")
+    envelope = _json(row.get("raw_body"), {}).get("envelope") or {}
+    body = envelope.get("body") or {}
+    if body.get("currency") != _text(order.get("currency")):
+        raise Refusal(409, "currency_mismatch",
+                      "The confirmation is in another currency; it cannot be applied to this "
+                      "order. Reject it and ask the seller.")
+    differences = confirmation_differences(base, order, body)
+    actor = f"exchange-accept:{access.user_id}"
+    applied = []
+    if decision == "accept":
+        if any(d["kind"] in ("none", "unknown") for d, _ in differences):
+            raise Refusal(409, "not_line_by_line",
+                          "This confirmation cannot be applied line by line ("
+                          + "; ".join(t for d, t in differences if d["kind"] in ("none", "unknown"))
+                          + "). Change the order by hand, or reject it.")
+        for change, text in differences:
+            line = ({} if change["kind"] == "added" else
+                    _get("order_lines", change["line_id"], base) or {})
+            if change["kind"] != "added" and not access.can("update", "order_lines", line):
+                raise Refusal(403, "not_allowed", f"You may not change {text}.")
+        for change, text in differences:
+            answer = change.get("answer") or {}
+            if change["kind"] == "changed":
+                line = _get("order_lines", change["line_id"], base) or {}
+                object_records.update_collection_record(
+                    "order_lines", change["line_id"],
+                    {"quantity": _decimal_text(answer.get("quantity")),
+                     "unit_code": _text(answer.get("unit_code")) or ex.DEFAULT_UNIT_CODE,
+                     "unit_price_cents": str(int(answer.get("unit_price_minor") or 0)
+                                             - _int_text(line.get("modifier_cents")))},
+                    base_dir=base, actor=actor)
+            elif change["kind"] == "rejected":
+                object_records.update_collection_record(
+                    "order_lines", change["line_id"], {"quantity": "0"}, base_dir=base, actor=actor)
+            elif change["kind"] == "added":
+                object_records.create_collection_record("order_lines", {
+                    "id": object_ids.new_uuid4(), "order_id": order["id"],
+                    "partner_line_id": _text(answer.get("line_id"))[:128],
+                    "description": _text(answer.get("description"))[:300] or "item",
+                    "quantity": _decimal_text(answer.get("quantity")),
+                    "unit_code": _text(answer.get("unit_code")) or ex.DEFAULT_UNIT_CODE,
+                    "unit_price_cents": str(int(answer.get("unit_price_minor") or 0)),
+                    "tax_rate_bps": str(int(answer.get("tax_rate_bps") or 0)),
+                    "owner_id": _text(order.get("owner_id"))}, base_dir=base, actor=actor)
+            applied.append(text)
+        lines = _record_lines(base, "order_lines", "order_id", _text(order["id"]))
+        totals = line_derived_totals(order, lines)
+        object_records.update_collection_record(
+            "orders", order["id"], {k: str(v) for k, v in totals.items()}, base_dir=base,
+            actor=actor)
+        reason = (f"Amended confirmation {body.get('number')} accepted by {access.user_id}; our "
+                  f"order now says what the seller confirmed ("
+                  + ("; ".join(applied) or "no line changes") + f"), total {totals['total_cents']}.")
+        if totals["total_cents"] != int((body.get("totals") or {}).get("payable_minor") or 0):
+            reason += (f" Its total still differs from the confirmed "
+                       f"{(body.get('totals') or {}).get('payable_minor')}: check document-level "
+                       f"tax or charges.")
+    else:
+        reason = (f"Confirmation {body.get('number')} rejected by {access.user_id}"
+                  + (f": {_text(note)[:300]}" if _text(note) else "")
+                  + ". Our order was not changed. Differences: "
+                  + ("; ".join(t for _, t in differences) or "none") + ".")
+    object_records.update_collection_record(
+        "exchange_inbox", inbox_id,
+        {"mapping_status": MAPPED, "mapping_reason": reason[:2000],
+         "resolution": "accepted" if decision == "accept" else "rejected",
+         "resolved_by": access.user_id, "resolved_at": ex.utc_stamp(),
+         "updated_at": ex.utc_stamp()}, base_dir=base, actor=ACTOR)
+    return {"ok": True, "inbox_id": inbox_id, "resolution": decision + "ed",
+            "order_id": order["id"], "applied": applied, "message": reason}
 
 
 def confirm_remittance(base: str, inbox_id: str, identity_: Mapping[str, Any] | None, *,
@@ -1332,6 +1499,73 @@ def _priced_body(base: str, record: Mapping[str, Any], lines: list[Mapping[str, 
     return body
 
 
+def _same_quantity(a: Any, b: Any) -> bool:
+    try:
+        return Decimal(_text(a) or "0") == Decimal(_text(b) or "0")
+    except InvalidOperation:
+        return _text(a) == _text(b)
+
+
+def _line_changes(asked: Mapping[str, Any], answered: Mapping[str, Any]) -> list[str]:
+    """What differs between a line as asked for and as answered, in words:
+    quantity, unit and unit price, the three things a confirmation commits."""
+    out = []
+    unit_a = _text(asked.get("unit_code")) or ex.DEFAULT_UNIT_CODE
+    unit_b = _text(answered.get("unit_code")) or ex.DEFAULT_UNIT_CODE
+    if not _same_quantity(asked.get("quantity"), answered.get("quantity")):
+        out.append(f"quantity {_decimal_text(asked.get('quantity'))} -> "
+                   f"{_decimal_text(answered.get('quantity'))}")
+    if unit_a != unit_b:
+        out.append(f"unit {unit_a} -> {unit_b}")
+    if int(asked.get("unit_price_minor") or 0) != int(answered.get("unit_price_minor") or 0):
+        out.append(f"unit price {asked.get('unit_price_minor')} -> {answered.get('unit_price_minor')}")
+    return out
+
+
+def _confirm_lines(body: dict[str, Any], origin: Mapping[str, Any] | None,
+                   lines: list[Mapping[str, Any]], requested: str) -> None:
+    """Answer the buyer's purchase order line by line (UBL OrderResponse
+    LineResponse): each of our lines names the buyer's line it answers
+    (ref_line_id) and says accepted, changed or added; each of the buyer's
+    lines we no longer have is answered rejected with quantity 0. The
+    document's response is derived from the lines -- a seller who says
+    "accepted" while a line changed is refused, because the buyer's box
+    compares the lines and would flag it anyway, and the two answers would
+    disagree in a signed document."""
+    asked = {}
+    if origin:
+        envelope = _json(origin.get("raw_body"), {}).get("envelope") or {}
+        asked = {_text(l.get("line_id")): l for l in (envelope.get("body") or {}).get("lines") or []
+                 if isinstance(l, Mapping)}
+    answered = set()
+    for entry, line in zip(body["lines"], lines):
+        ref = _text(line.get("partner_line_id"))
+        if ref and ref in asked:
+            answered.add(ref)
+            entry["ref_line_id"] = ref
+            entry["line_status"] = "changed" if _line_changes(asked[ref], entry) else "accepted"
+        else:
+            entry["line_status"] = "added"
+    for ref, line in asked.items():
+        if ref in answered or not ex.valid_id(ref):
+            continue
+        body["lines"].append({
+            "line_id": f"rejected-{ref}"[:128], "ref_line_id": ref,
+            "description": _text(line.get("description")) or "item", "quantity": "0",
+            "unit_code": _text(line.get("unit_code")) or ex.DEFAULT_UNIT_CODE,
+            "unit_price_minor": int(line.get("unit_price_minor") or 0),
+            "line_extension_minor": 0, "line_status": "rejected"})
+    statuses = {l["line_status"] for l in body["lines"]}
+    derived = ("rejected" if statuses == {"rejected"} else
+               "accepted" if statuses == {"accepted"} else "amended")
+    if requested and requested != derived:
+        raise Refusal(409, "response_disagrees",
+                      f"The lines say this order is {derived} (line by line: "
+                      + ", ".join(sorted(statuses)) + f"), not {requested}. Send it as {derived}, "
+                      f"or change the lines first.", derived=derived)
+    body["response"] = derived
+
+
 def _inbox_for_record(base: str, collection: str, record_id: str) -> dict[str, Any] | None:
     for row in _rows("exchange_inbox", base):
         if _text(row.get("mapped_collection")) == collection \
@@ -1358,7 +1592,12 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
     partner = ""
     if collection == "orders":
         lines = _record_lines(base, "order_lines", "order_id", rid)
-        record = _settle_totals(base, "orders", dict(record), lines)
+        if _text(record.get("doc_type")) != "purchase" and _text(requested.get("response")) == "rejected":
+            # Rejecting the whole order: every line the buyer asked for is
+            # answered "rejected" and nothing is payable.
+            lines = []
+        else:
+            record = _settle_totals(base, "orders", dict(record), lines)
         body = _priced_body(base, record, lines, date_field="order_date")
         if _text(record.get("doc_type")) == "purchase":
             return "purchase_order", partner, body, refs
@@ -1366,7 +1605,7 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
         if origin and _text(origin.get("document_type")) == "purchase_order":
             partner = _text(origin["sender"])
             refs.append({"id": _text(origin["document_id"]), "type": "purchase_order"})
-        body["response"] = _text(requested.get("response")) or "accepted"
+        _confirm_lines(body, origin, lines, _text(requested.get("response")))
         return "order_confirmation", partner, body, refs
     if collection == "invoices":
         if _text(record.get("doc_type")) == "quote":

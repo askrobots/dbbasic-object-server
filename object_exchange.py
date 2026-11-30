@@ -117,6 +117,11 @@ DOCUMENT_TYPES = (
 # are not stored in the inbox and not mapped.
 CONTROL_TYPES = ("connection_request", "connection_accept")
 
+# How a confirmation answers one line of the order (UBL LineStatusCode /
+# OrderResponse LineResponse): as asked, changed (quantity, unit or price),
+# not supplied (sent with quantity 0), or a line the buyer did not ask for.
+LINE_STATUSES = ("accepted", "changed", "rejected", "added")
+
 ALG = "ed25519"
 EXTRA_HINT = (
     "Box-to-box exchange needs the `cryptography` package for Ed25519: "
@@ -427,6 +432,10 @@ def _check_lines(lines: Any, problems: list[str], *, priced: bool, quantity_key:
             problems.append(f"{where}.{quantity_key} must be a decimal string")
         if "unit_code" in line and not _UNIT_RE.match(str(line["unit_code"])):
             problems.append(f"{where}.unit_code must be a UN/ECE Rec 20 code")
+        if "ref_line_id" in line and not valid_id(line["ref_line_id"]):
+            problems.append(f"{where}.ref_line_id must name a line of the document answered")
+        if "line_status" in line and line["line_status"] not in LINE_STATUSES:
+            problems.append(f"{where}.line_status must be one of {', '.join(LINE_STATUSES)}")
         if priced:
             _check_money(line, "unit_price_minor", problems, where)
             _check_money(line, "line_extension_minor", problems, where)
