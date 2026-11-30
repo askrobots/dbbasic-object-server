@@ -247,6 +247,11 @@ Everything after the `2026.11v3` tag.
   `b014147` `0733f65`.
 - **A proposal for how boxes would exchange business documents.** Docs only;
   not built. `9f84876`
+- **The README says what this is today.** One page for a newcomer, person or
+  AI: the declarations (DRON), the 58-app suite by area, box-to-box exchange
+  and its honest limits, how simulated businesses and research feed the
+  changelog, and what is not claimed yet. The module inventory, endpoint list
+  and settings moved out to the docs that already hold them. `db0af85`
 
 ## 2026.11v3 (2026-11-29)
 
