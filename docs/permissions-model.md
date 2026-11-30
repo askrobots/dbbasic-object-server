@@ -858,6 +858,48 @@ about whether the owner may update or delete, are both listed in
 fails when a new collection or a narrowed grant leaves an owner's update
 or delete resting on the fallback alone.
 
+### Who owns a record you create
+
+On `POST /collections/<name>/records`, for a collection whose schema declares
+an `owner_id` field and a caller signed in as a person (a session or one of
+their API keys):
+
+| `owner_id` sent | What happens |
+|---|---|
+| left out, or blank | The caller owns the row: the server fills in their id **before** the permission check, so a rule filtered on `{"owner_id": "$user_id"}` judges the row they will actually own. The returned record shows it. |
+| the caller's own id | Kept. |
+| somebody else's id | Kept exactly as sent, and refused with `403 {"code": "forbidden", "field": "owner_id"}` unless the caller holds an admin role or an allow rule with `"on_behalf": true` covers this create. Nothing is written. |
+
+The server never rewrites an `owner_id` the client sent. It used to: a
+treasurer recording a donation for a donor got `201` and a row the server had
+quietly made the treasurer's own, so the donor never saw it.
+
+`on_behalf` is the grant for staff entering records for members, donors or
+patients:
+
+```json
+{"effect": "allow", "principal": "role:treasurer", "actions": ["create", "read"],
+ "collection": "donations", "on_behalf": true,
+ "reason": "the treasurer enters donations for donors"}
+```
+
+It is deliberately narrow, and a rule outside this shape makes the policy
+invalid rather than granting nothing: an allow, naming a collection, covering
+`create`, for a `role:<name>` or `user:<id>` principal. `registered`, `public`,
+`owner`, `account:` and `subscription:` are refused, because a row owned by
+someone else is theirs to read, change and delete (the owner fallback above),
+and "any signed-in user may plant rows in anyone's account" is the forgery
+this check exists to stop. The rule's `row_filter` still has to match the
+record as sent (an on-behalf grant limited to `{"fund": "general"}` does not
+cover other funds), and an explicit deny still wins. A create grant without
+`on_behalf` -- even one with no row filter -- lets its principal create rows
+they own, and only those.
+
+The admin token is not a person: seeding, migration and scripts that send an
+`owner_id` keep it. Only `owner_id` is handled this way; `user_id` and
+`created_by` are written as sent and judged by the rules like any other field.
+`tests/test_create_owner_id.py` walks each case through HTTP.
+
 ## Sharing
 
 Sharing is just a rule:

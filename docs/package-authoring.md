@@ -997,13 +997,17 @@ python scripts/try_package.py deals \
   start a real server with it set) to get the page. What comes back is the page
   shell, not the rows, which the browser fetches afterwards; `--rows` does not
   need the variable, because it reads the `views` records directly.
-- **A create must send `owner_id`** (or whichever field the collection's rule
-  filters on), set to the caller's own id. The record API does not fill it in
-  for you, and a create is judged against the rule's `row_filter` like any other
-  request: without it, or with someone else's id, the answer is
-  `403 {"error": "no matching role rule", "code": "forbidden"}`, which reads as
-  "no permission" and is really "your record does not match your own grant".
-  (Generated forms send it for you, from the signed-in viewer.)
+- **`owner_id` on a create is yours unless your role says otherwise.** Leave
+  it out (or send your own id) and the server fills in the caller before the
+  rules are asked, so an own-rows rule (`{"owner_id": "$user_id"}`) allows it.
+  Someone else's id is refused with `403`, `"field": "owner_id"`, and is never
+  rewritten: only an admin role or a rule with `"on_behalf": true` (staff
+  entering records for others) may create a row another user owns
+  (docs/permissions-model.md, "Who owns a record you create"). The server fills
+  in only `owner_id`; any other field a rule filters on must be sent, and a
+  create without it is answered `403 {"error": "no matching role rule"}`,
+  which reads as "no permission" and is really "your record does not match
+  your own grant".
 - Enforcement is on; `--no-enforce` turns it off, and then only the admin token
   gets in. Event handlers, schedules and the attention rollup are daemon work and
   do not run here (they are off on a stock install too).
@@ -1162,7 +1166,7 @@ being signed in, still owns whatever she creates through the first. With
 | `carol GET /api/search?q=Ann&collections=deals` | `200`, Ann's deals |
 | `carol PUT` or `DELETE` on Ann's deal | `403 no matching role rule` |
 | `bob PUT` on Ann's deal | `403 no matching role rule` |
-| `ann POST` with `owner_id: "ann"` | `201`; without it, or with `"bob"`: `403` |
+| `ann POST` with `owner_id: "ann"`, or without it | `201`, owned by `ann`; with `"bob"`: `403` |
 
 Listing, paging and filtering are all done after the permission filter, so
 `total` is the number of rows the caller may read.

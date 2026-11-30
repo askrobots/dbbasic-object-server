@@ -82,9 +82,11 @@ def test_enforcement_is_on_and_roles_decide(packages):
         assert status == 201
         record_id = body["record"]["id"]
 
-        # The trap the docs name: a create that omits owner_id is refused, because
-        # the record does not match the caller's own grant.
-        status, body = box.call("ann", "POST", "/collections/widgets/records", {"title": "x"})
+        # A create naming someone else is refused: the record does not match the
+        # caller's own grant. (One that omits owner_id is the caller's: the
+        # server stamps it before the rule is asked; tests/test_create_owner_id.py.)
+        status, body = box.call("ann", "POST", "/collections/widgets/records",
+                                {"title": "x", "owner_id": "bob"})
         assert (status, body["code"], body["error"]) == (403, "forbidden", "no matching role rule")
 
         listing = {who: box.call(who, "GET", "/collections/widgets/records")

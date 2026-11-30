@@ -110,6 +110,10 @@
           "type": "string",
           "pattern": "^\\d{4}-\\d{2}-\\d{2}"
         },
+        "on_behalf": {
+          "description": "true lets the principal create rows whose owner_id names ANOTHER user: staff entering a donation for a donor or an appointment for a patient. Without it a signed-in create owns its row itself: owner_id left out is filled with the caller's id, and owner_id naming someone else is refused with 403 (never rewritten). Valid only on an allow that names a collection and covers create, for a role:<name> or user:<id> principal; the rule's row_filter still has to match the record as sent, and an explicit deny still wins. Example: true.",
+          "type": "boolean"
+        },
         "reason": {
           "description": "Why the rule exists, in a sentence a reviewer can judge. Shown in audit and in explanations of a refusal. Every shipped rule carries one; for a retracted rule it says why the rule was withdrawn.",
           "type": "string"
@@ -133,6 +137,32 @@
             "properties": {
               "effect": {
                 "const": "deny"
+              }
+            }
+          }
+        },
+        {
+          "description": "on_behalf hands somebody else a row, so it is a staff grant: an allow, on a named collection, covering create, for a role or one user. The engine also requires create (or \"*\") among the actions, and refuses any other shape as an invalid policy.",
+          "if": {
+            "required": [
+              "on_behalf"
+            ],
+            "properties": {
+              "on_behalf": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "collection"
+            ],
+            "properties": {
+              "effect": {
+                "const": "allow"
+              },
+              "principal": {
+                "pattern": "^(role|user):.+$"
               }
             }
           }

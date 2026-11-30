@@ -59,14 +59,19 @@ def test_an_api_key_cannot_create_for_someone_else(tmp_path, monkeypatch):
     assert status == 403
 
 
-def test_the_stamp_is_the_keys_user_not_the_clients_claim(monkeypatch, tmp_path):
-    """Where a rule lets a client write any owner_id (no owner row filter),
-    the stored owner is still the key's user, as it is for a session."""
+def test_the_owner_is_the_keys_user_not_the_clients_claim(monkeypatch, tmp_path):
+    """Where a rule has no owner row filter, a claim of another owner is
+    still refused -- not quietly rewritten to the key's user, which is what
+    this test used to pin: a 201 for a value the server had changed
+    (tests/test_create_owner_id.py). Left out, the owner is the key's user."""
     data = env(tmp_path, monkeypatch)
     save_permission_policy(data, {"access_mode": "role_based", "rules": [
         {"effect": "allow", "principal": "registered", "actions": ["create", "read"],
          "collection": "things", "reason": "anyone signed in"}]})
     _, token = object_api_keys.create_api_key("dan", "script", base_dir=data)
     status, _, payload = create(token, {"name": "x", "owner_id": "eve"})
+    assert status == 403, payload
+    assert payload["field"] == "owner_id"
+    status, _, payload = create(token, {"name": "x"})
     assert status == 201, payload
     assert payload["record"]["owner_id"] == "dan"

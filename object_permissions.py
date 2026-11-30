@@ -151,6 +151,16 @@ class PermissionRule:
     expires_at: str | None = None
     reason: str = ""
     package: str | None = None
+    # A create this rule allows may name ANOTHER user in owner_id: staff
+    # entering a record on behalf of a member, donor or patient. Without it a
+    # signed-in create may only own its row itself (see
+    # check_create_on_behalf). Valid only on an allow that covers create, for
+    # a role or a named user (rule_from_dict refuses the rest).
+    on_behalf: bool = False
+
+    def __post_init__(self) -> None:
+        if self.on_behalf is not False:
+            _check_on_behalf_rule(self)
 
     @classmethod
     def allow(
@@ -166,6 +176,7 @@ class PermissionRule:
         valid_from: str | None = None,
         expires_at: str | None = None,
         reason: str = "",
+        on_behalf: bool = False,
     ) -> "PermissionRule":
         return cls(
             effect="allow",
@@ -179,6 +190,7 @@ class PermissionRule:
             valid_from=valid_from,
             expires_at=expires_at,
             reason=reason,
+            on_behalf=on_behalf,
         )
 
     @classmethod
@@ -408,6 +420,12 @@ def rule_from_dict(payload: Mapping[str, Any]) -> PermissionRule:
     fields = _string_set(fields_payload, "rule.fields") if fields_payload is not None else None
     denied_fields = _string_set(payload.get("denied_fields", ()), "rule.denied_fields")
 
+    on_behalf = payload.get("on_behalf", False)
+    if not isinstance(on_behalf, bool):
+        # "yes" or 1 would read as a grant to a reviewer and as nothing (or
+        # everything) to a parser; only the JSON literal counts.
+        raise ValueError("Permission rule on_behalf must be true or false")
+
     return PermissionRule(
         effect=effect,
         actions=frozenset(actions),
@@ -421,7 +439,79 @@ def rule_from_dict(payload: Mapping[str, Any]) -> PermissionRule:
         expires_at=_optional_string(payload.get("expires_at")),
         reason=_optional_string(payload.get("reason")) or "",
         package=_optional_string(payload.get("package")),
+        on_behalf=on_behalf,
     )
+
+
+ON_BEHALF_PRINCIPAL_PREFIXES = ("role:", "user:")
+
+
+def _check_on_behalf_rule(rule: "PermissionRule") -> None:
+    """Refuse an `on_behalf` rule that would grant more than staff entry.
+
+    On-behalf creation hands somebody else a row: the owner fallback then
+    lets that person read, update and delete it, and every owner-scoped rule
+    counts it as theirs. So the grant is held to the narrowest shape that
+    still serves "a treasurer records a donation for a donor": an allow, on
+    one named collection, covering create, for a role or one named user.
+    `registered`, `public`, `account:` and `subscription:` are refused because
+    each is a population, not staff -- "any signed-in user may create rows
+    owned by anyone" is exactly the forgery the create path refuses. A rule
+    outside this shape is an invalid policy (fail closed), not a rule that
+    quietly grants nothing.
+    """
+    if rule.on_behalf is not True:
+        raise ValueError("Permission rule on_behalf must be true or false")
+    if rule.effect != "allow":
+        raise ValueError("Permission rule on_behalf is only valid on an allow rule")
+    if "create" not in rule.actions and "*" not in rule.actions:
+        raise ValueError("Permission rule on_behalf needs create among its actions")
+    if not rule.collection:
+        raise ValueError("Permission rule on_behalf must name a collection")
+    if not rule.principal.startswith(ON_BEHALF_PRINCIPAL_PREFIXES):
+        raise ValueError(
+            "Permission rule on_behalf is only valid for a role:<name> or user:<id> "
+            f"principal, not {rule.principal!r}: on-behalf creation is a staff grant"
+        )
+
+
+def check_create_on_behalf(
+    subject: PermissionSubject | None,
+    *,
+    policy: PermissionPolicy | None,
+    collection: str,
+    record: Mapping[str, Any],
+    now: datetime | None = None,
+) -> PermissionDecision:
+    """May this subject create `record`, whose owner_id names somebody else?
+
+    Asked by the record API after the ordinary create check has passed and
+    only when owner_id is not the caller. Allowed for an admin role, or when
+    an active allow rule with `on_behalf: true` covers create on this
+    collection for this subject and its row filter matches the record as
+    sent; an explicit deny that matches still refuses. Anything else is a
+    refusal: without a policy there is nobody to grant it (fail closed).
+    """
+    actor = subject or PermissionSubject.anonymous()
+    if policy is None:
+        return PermissionDecision.deny("no permission policy grants on-behalf creation")
+    roles = _subject_roles(actor, policy)
+    if _has_admin_role(roles, policy):
+        return PermissionDecision.allow("admin role")
+    checked_at = now or datetime.now(timezone.utc)
+    explicit_deny = _matching_rule(
+        policy.rules, actor, roles, CREATE,
+        collection=collection, object_id=None, record=record, effect="deny", now=checked_at,
+    )
+    if explicit_deny is not None:
+        return PermissionDecision.deny(explicit_deny.reason or "explicit deny")
+    grant = _matching_rule(
+        (rule for rule in policy.rules if rule.on_behalf), actor, roles, CREATE,
+        collection=collection, object_id=None, record=record, effect="allow", now=checked_at,
+    )
+    if grant is None:
+        return PermissionDecision.deny("no rule lets you create a record owned by someone else")
+    return PermissionDecision.allow(grant.reason or f"{grant.principal} on_behalf rule")
 
 
 def policy_from_dict(payload: Mapping[str, Any]) -> PermissionPolicy:
@@ -495,6 +585,10 @@ def rule_to_dict(rule: PermissionRule) -> dict[str, Any]:
         payload["expires_at"] = rule.expires_at
     if rule.package is not None:
         payload["package"] = rule.package
+    if rule.on_behalf:
+        # Only when set, so every rule written before the key existed keeps
+        # its exact dict -- and so its merge key (object_packages).
+        payload["on_behalf"] = True
 
     return payload
 

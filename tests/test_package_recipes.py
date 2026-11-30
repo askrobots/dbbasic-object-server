@@ -137,7 +137,9 @@ def test_recipe_a_a_role_reads_every_row_while_only_owners_write(tmp_path):
             assert (status, body["error"]) == (403, "no matching role rule"), (who, method)
 
         assert box.call("ann", "POST", RECORDS, {"title": "x", "owner_id": "ann"})[0] == 201
-        assert box.call("ann", "POST", RECORDS, {"title": "x"})[0] == 403
+        # Left out, owner_id is the caller's (stamped before the rule is asked).
+        status, body = box.call("ann", "POST", RECORDS, {"title": "x"})
+        assert (status, body["record"]["owner_id"]) == (201, "ann")
         assert box.call("ann", "POST", RECORDS, {"title": "x", "owner_id": "bob"})[0] == 403
 
 

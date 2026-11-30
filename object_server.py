@@ -9898,6 +9898,32 @@ async def _handle_collection_record_create(
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
 
+    # Ownership on create (docs/permissions-model.md, "Who owns a record you
+    # create"). For a person signed in (a session or one of their API keys)
+    # on a collection that declares owner_id:
+    #
+    # - owner_id omitted or blank: the row is the caller's, stamped HERE,
+    #   before the permission check, so a rule filtered on
+    #   `owner_id: $user_id` judges the row the caller will actually own.
+    #   Stamped after the check (as it was), the same create was refused
+    #   with "no matching role rule" -- the rule was asked about a row with
+    #   no owner -- while the docs told authors to send their own id.
+    # - owner_id names the caller: unchanged.
+    # - owner_id names somebody else: kept exactly as sent and refused,
+    #   unless an `on_behalf` rule (or an admin role) lets this caller enter
+    #   records for others -- below, after the ordinary check. It used to be
+    #   overwritten with the caller's id and answered 201, so a treasurer
+    #   recording a donor's donation was told it worked and the donor never
+    #   owned it. A server never silently changes a value the client sent.
+    #
+    # The admin token is not a person (_signed_in_user_id is None): seeding
+    # and migration set owner_id deliberately and it is kept as sent.
+    owner = _signed_in_user_id(headers)
+    owned_collection = bool(owner) and _collection_has_owner_field(collection)
+    sent_fields = list(record_payload.keys())
+    if owned_collection and str(record_payload.get("owner_id") or "").strip() == "":
+        record_payload = {**record_payload, "owner_id": owner}
+
     permission_check = await _authorize_collection_write(
         send,
         headers,
@@ -9909,11 +9935,46 @@ async def _handle_collection_record_create(
     )
     if permission_check is None:
         return
+    if owned_collection and str(record_payload.get("owner_id")) != owner:
+        try:
+            on_behalf = object_permissions.check_create_on_behalf(
+                permission_check["subject"],
+                policy=permission_check["policy"] if permission_check["enforced"] else None,
+                collection=collection,
+                record=record_payload,
+            )
+        except ValueError as exc:
+            await _send_json(
+                send,
+                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
+                status=500,
+            )
+            return
+        if not on_behalf.allowed:
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": (
+                        "owner_id names another user. A record you create is yours: "
+                        "leave owner_id out (or send your own id) to own it, or have "
+                        "your role granted create with \"on_behalf\": true to enter "
+                        "records for others. Nothing was written."
+                    ),
+                    "code": "forbidden",
+                    "field": "owner_id",
+                },
+                status=403,
+            )
+            return
     if permission_check["enforced"]:
         try:
             denied_fields = _schema_denied_write_fields(
                 collection,
-                record_payload.keys(),
+                # What the client sent: an owner_id stamped above is the
+                # server's write, and a schema that makes owner_id
+                # server-only (thread_comments) must not refuse it.
+                sent_fields,
                 subject=permission_check["subject"],
                 policy=permission_check["policy"],
                 record=record_payload,
@@ -9933,21 +9994,6 @@ async def _handle_collection_record_create(
                 status=403,
             )
             return
-
-    # Ownership is server-authoritative. For a signed-in create on a collection
-    # that declares an owner_id field, stamp it from the session rather than
-    # trusting the client -- a client could otherwise create a record owned by
-    # someone else, or (as raw-API and agent/MCP creates did) leave it empty,
-    # which silently breaks every owner-scoped rule and owner-gated transition
-    # on that record. Admin-token writes (no session) keep any explicit
-    # owner_id so seeding and migration can set ownership deliberately.
-    # A per-user API key (the agent and script path) is that user as much as
-    # a session is: it owns what it creates too. Before, only sessions were
-    # stamped, so a record an API key created kept whatever owner_id the
-    # client sent -- or none, leaving it outside its owner's own rules.
-    owner = _signed_in_user_id(headers)
-    if owner and _collection_has_owner_field(collection):
-        record_payload = {**record_payload, "owner_id": owner}
 
     if await _refuse_unreachable_relations(
         send,
