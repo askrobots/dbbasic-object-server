@@ -331,6 +331,48 @@ def to_move(lines: Iterable[Mapping[str, Any]], moved: Mapping[str, Decimal],
     return out
 
 
+# --- the waste log ------------------------------------------------------------------
+
+WASTE_DESTINATIONS = ("trash", "compost", "animal_feed", "donation", "rendering", "digester")
+
+
+def weight_cost(weight_grams: Any, cost_per_kg_cents: Any) -> int | None:
+    """grams x cost per kg / 1000, rounded half up, in whole cents. None when
+    there is no cost per kilo to estimate with -- unknown, not zero."""
+    from decimal import ROUND_HALF_UP
+    per_kg = text(cost_per_kg_cents)
+    if not per_kg:
+        return None
+    try:
+        grams = Decimal(text(weight_grams) or "0")
+        value = grams * Decimal(int(per_kg)) / Decimal(1000)
+    except (InvalidOperation, ValueError):
+        return None
+    return int(value.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def count_cost(quantity: Any, unit_cost_cents: Any) -> int | None:
+    from decimal import ROUND_HALF_UP
+    if not text(unit_cost_cents):
+        return None
+    return int((qty(quantity) * cents(unit_cost_cents)).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def licence_warning(*, needs_licence: Any, licence_number: Any, expires_on: Any, today: str) -> str:
+    """Record and warn, never decide: the sentence a waste row carries when
+    a licence is marked needed and none is given, or it has expired."""
+    if not truthy(needs_licence):
+        return ""
+    if not text(licence_number):
+        return ("Marked as needing a licence or registration, and none was recorded. Check "
+                "what this destination needs where you are before the waste goes.")
+    expires = text(expires_on)[:10]
+    if expires and expires < text(today)[:10]:
+        return (f"The licence recorded ({text(licence_number)}) expired on {expires}. Check it "
+                f"is renewed before the waste goes.")
+    return ""
+
+
 # --- corrections after payment cite the line, and never exceed it ----------------
 
 

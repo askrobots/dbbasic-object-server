@@ -1,0 +1,41 @@
+{
+  "name": "waste_logs",
+  "title": "Waste Log",
+  "version": 1,
+  "description": "What was thrown away, why, by whom, and where it went. Two ways to count it, because a kitchen has both: BY COUNT for a whole item off the shelf (three croissants, stale) -- a waste stock move goes with it, so the shelf is right -- and BY WEIGHT for what nobody counts (a bin of peelings, the day's coffee grounds), recorded per bin or category and turned into an ESTIMATED cost by the shop's cost per kilo (counter.waste_cost_per_kg_cents, or counter.waste_cost_per_kg_cents.<category>), stamped on the row at the moment it is recorded (docs/logic-decisions.md #1). Weight moves no stock: it is not an item the shelf counted. An estimate that cannot be made (no cost per kilo set) is left blank with a warning, never written as zero. DESTINATION says where it went (trash, compost, animal feed, donation, rendering, digester) and recipient_contact_id who took it. Some destinations need a licence or registration in some places (feeding food waste to animals is restricted or banned in many; rendering and digesters are licensed trades); this records needs_licence and the licence number and expiry the shop gives, and stamps licence_warning when a licence is marked needed but none is given or it has expired. It RECORDS AND WARNS; it never decides what is legal, because that depends on the place, the waste and the recipient, and a box that claimed to know would be claiming more than it can prove. Written only by action_counter_waste (the reason code is checked against correction_reasons; the person is the row's owner). Never edited or deleted afterwards. Corner Cup (a Haiku simulation of a counter cafe) had no waste log at all: waste was a stock move or nothing.",
+  "views": {
+    "list_mode": "table",
+    "list_fields": ["occurred_at", "mode", "product_id", "quantity", "category", "weight_grams", "estimated_cost_cents", "destination", "owner_id"],
+    "filter_fields": ["mode", "destination", "reason_code"]
+  },
+  "fields": [
+    {"name": "id"},
+    {"name": "mode", "type": "enum", "required": true, "default": "count", "label": "Counted by",
+     "enum": ["count", "weight"]},
+    {"name": "product_id", "type": "text", "label": "Item", "validation": {"max_length": 64}},
+    {"name": "quantity", "type": "number", "label": "How many"},
+    {"name": "category", "type": "text", "label": "Bin or category", "validation": {"max_length": 80}},
+    {"name": "weight_grams", "type": "integer", "label": "Weight (grams)", "validation": {"min": 0}},
+    {"name": "cost_per_kg_cents", "type": "integer", "read_only": true, "label": "Cost per kg used",
+     "description": "The setting's value when this was recorded, stamped so a later price change restates nothing."},
+    {"name": "estimated_cost_cents", "type": "integer", "read_only": true, "label": "Estimated cost (cents)",
+     "description": "By count: quantity x the unit cost stamped on the waste move. By weight: grams x cost per kg / 1000, rounded half up. Blank when it could not be estimated."},
+    {"name": "reason_code", "type": "text", "required": true, "label": "Reason code",
+     "validation": {"max_length": 64}},
+    {"name": "destination", "type": "enum", "required": true, "default": "trash", "label": "Went to",
+     "enum": ["trash", "compost", "animal_feed", "donation", "rendering", "digester"]},
+    {"name": "recipient_contact_id", "type": "relation", "label": "Taken by",
+     "relation": {"collection": "contacts", "display_field": "first_name", "requires": "read"}},
+    {"name": "needs_licence", "type": "boolean", "default": "false", "label": "Needs a licence"},
+    {"name": "licence_number", "type": "text", "label": "Licence or registration", "validation": {"max_length": 120}},
+    {"name": "licence_expires_on", "type": "date", "label": "Licence expires"},
+    {"name": "licence_warning", "type": "text", "read_only": true, "label": "Licence warning",
+     "validation": {"max_length": 300}},
+    {"name": "stock_move_id", "type": "text", "read_only": true, "label": "Waste move",
+     "validation": {"max_length": 64}},
+    {"name": "note", "type": "text", "label": "Note", "validation": {"max_length": 300}},
+    {"name": "occurred_at", "type": "datetime", "label": "When"},
+    {"name": "owner_id", "type": "text", "label": "Recorded by"},
+    {"name": "created_at", "type": "datetime", "read_only": true}
+  ]
+}

@@ -248,6 +248,7 @@ OPTED_OUT = {
     # Goodwill given and a remake's links are facts, not drafts.
     "goodwill": ("app-counter", {"update", "delete"}),
     "remakes": ("app-counter", {"update", "delete"}),
+    "waste_logs": ("app-counter", {"update", "delete"}),
     "expense_categories": ("app-finance", {"update", "delete"}),
     "fringe_benefits": ("app-finance", {"read", "update", "delete"}),
     "mileage_logs": ("app-finance", {"delete"}),

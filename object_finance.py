@@ -262,6 +262,16 @@ def find_journal_by_provenance(base_dir, generated_from):
     return None if row is _UNREADABLE else row
 
 
+UNREADABLE = _UNREADABLE
+
+
+def accounts_missing(base_dir, account_ids):
+    """Public name of _accounts_missing, for a caller that wants to say
+    BEFORE writing anything whether its journal could be booked
+    (app-counter's waste action). UNREADABLE when the chart cannot be read."""
+    return _accounts_missing(base_dir, account_ids)
+
+
 def _accounts_missing(base_dir, account_ids):
     """The account ids (in order, once each) the chart of accounts does not
     have; [] when all exist; _UNREADABLE when fin_accounts cannot be read.

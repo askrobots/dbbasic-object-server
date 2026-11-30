@@ -1,0 +1,194 @@
+"""action_counter_waste -- record what was thrown away, by count or by weight.
+
+POST {"mode": "count", "product_id": "croissant", "quantity": "3",
+      "reason_code": "quality", "destination": "compost", ...}
+POST {"mode": "weight", "category": "peelings", "weight_grams": "4200",
+      "reason_code": "quality", "destination": "animal_feed",
+      "recipient_contact_id": "...", "needs_licence": "true",
+      "licence_number": "...", "licence_expires_on": "2027-03-31"}
+
+See waste_logs.json for the shape and why it has two modes. By count, a
+`waste` stock move leaves shop.stock_location (required: without it nothing
+is written and the answer names it), costed at the moving weighted average,
+and the row's estimated cost is quantity x that cost. By weight, no stock
+moves; the estimate is grams x the cost per kilo in force now
+(counter.waste_cost_per_kg_cents.<category>, else
+counter.waste_cost_per_kg_cents), stamped on the row, or blank with a warning
+when none is set -- an unknown cost is not a zero one.
+
+Licences: recorded and warned about (object_corrections.licence_warning),
+never decided. The books: this writes at storage level, so the waste move's
+journal comes from system_stock_books through the change-log replay
+(docs/logic-decisions.md #9; reactions are off on a stock install). What
+this action can do at the counter is SAY when that journal will not happen
+-- books installed but the inventory accounts unset or missing from the
+chart -- and it does, in `books_warning`, instead of letting the move sit
+unbooked in silence (Corner Cup's empty journals).
+
+Staff (cashier and up); the row's owner is the person who recorded it.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date, datetime, timezone
+
+import object_access
+import object_collections
+import object_corrections
+import object_finance
+import object_ids
+import object_records
+import object_reservations
+import object_stock
+
+ACTOR = "action_counter_waste"
+PER_KG = "counter.waste_cost_per_kg_cents"
+
+
+def _base_dir():
+    return os.environ.get("DBBASIC_DATA_DIR", "data")
+
+
+def _settings(base):
+    try:
+        # access: box configuration
+        rows = object_records.read_collection_records("app_settings", base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return {}
+    return {object_corrections.text(r.get("key")): object_corrections.text(r.get("value")) for r in rows}
+
+
+def _books_warning(base, settings, reason):
+    try:
+        # access: only whether the books exist is read, nothing of them is returned
+        object_records.read_collection_records("fin_journals", base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return ""
+    except Exception:
+        return "The books could not be read, so whether this waste will be booked is unknown."
+    inventory = settings.get("inventory.journal.inventory_account", "")
+    loss = (settings.get(f"inventory.journal.{reason}_account", "")
+            or settings.get("inventory.journal.shrinkage_account", ""))
+    needed = [k for k, v in (("inventory.journal.inventory_account", inventory),
+                             ("inventory.journal.shrinkage_account", loss)) if not v]
+    if needed:
+        return (f"The books will not receive this waste: set {' and '.join(needed)} in "
+                f"app_settings to accounts in the chart of accounts.")
+    missing = object_finance.accounts_missing(base, [inventory, loss])
+    if missing is object_finance.UNREADABLE:
+        return "The chart of accounts could not be read, so whether this waste will be booked is unknown."
+    if missing:
+        return (f"The books will not receive this waste: the chart of accounts has no account "
+                f"{', '.join(repr(m) for m in missing)}.")
+    return ""
+
+
+def POST(request):
+    text = object_corrections.text
+    base = _base_dir()
+    access = object_access.Access(request.get("_identity"), base_dir=base)
+    if not access.signed_in:
+        return {"status": 401, "error": "Sign in to record waste."}
+    mode = text(request.get("mode") or "count")
+    if mode not in ("count", "weight"):
+        return {"status": 400, "error": "mode is count or weight."}
+    destination = text(request.get("destination") or "trash")
+    if destination not in object_corrections.WASTE_DESTINATIONS:
+        return {"status": 400, "error": ("destination is one of "
+                                         + ", ".join(object_corrections.WASTE_DESTINATIONS) + ".")}
+    # access: reason codes are shop configuration every staff role reads
+    reasons = object_records.read_collection_records("correction_reasons", base_dir=base)
+    reason, why = object_corrections.find_reason(reasons, request.get("reason_code"), "waste")
+    if reason is None:
+        return {"status": 422, "error": why}
+    recipient = text(request.get("recipient_contact_id"))
+    if recipient and access.get("contacts", recipient) is None:
+        return {"status": 404, "error": "No such contact to record as the recipient."}
+
+    settings = _settings(base)
+    today = date.today().isoformat()
+    log_id = object_ids.new_uuid4()
+    row = {"id": log_id, "mode": mode, "reason_code": text(reason.get("code")),
+           "destination": destination, "recipient_contact_id": recipient,
+           "needs_licence": "true" if object_corrections.truthy(request.get("needs_licence")) else "false",
+           "licence_number": text(request.get("licence_number"))[:120],
+           "licence_expires_on": text(request.get("licence_expires_on"))[:10],
+           "note": text(request.get("note"))[:300],
+           "occurred_at": (text(request.get("occurred_at"))
+                           or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
+           "owner_id": access.user_id}
+    row["licence_warning"] = object_corrections.licence_warning(
+        needs_licence=row["needs_licence"], licence_number=row["licence_number"],
+        expires_on=row["licence_expires_on"], today=today)
+    warnings = [row["licence_warning"]] if row["licence_warning"] else []
+    move = None
+    if mode == "count":
+        product_id = text(request.get("product_id"))
+        quantity = object_corrections.qty(request.get("quantity") or "1")
+        if not product_id or quantity <= 0:
+            return {"status": 400, "error": "By count: product_id and a quantity above zero."}
+        try:
+            # access: the item named is only checked for being stocked and costed; nothing of it is returned
+            product = object_records.get_collection_record("products", product_id, base_dir=base)
+        except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
+            return {"status": 404, "error": f"No product {product_id}."}
+        row.update({"product_id": product_id, "quantity": object_corrections.fmt_qty(quantity)})
+        if object_reservations.tracked(product):
+            shelf = settings.get("shop.stock_location", "")
+            if not shelf:
+                return {"status": 409, "error": ("shop.stock_location is not configured, so the "
+                                                 "waste cannot say which shelf it left. Set it in "
+                                                 "app_settings; nothing was recorded.")}
+            try:
+                cost = object_stock.average_cost_for_product(product_id, base_dir=base)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": 503, "error": f"The cost could not be read ({str(exc)[:120]}); "
+                                                f"nothing was recorded."}
+            cost = cost or object_corrections.cents(product.get("cost_cents")) or None
+            move = {"id": object_ids.new_uuid4(), "product_id": product_id,
+                    "from_location_id": shelf, "quantity": row["quantity"], "reason": "waste",
+                    "reference": f"waste_logs/{log_id}", "occurred_at": today,
+                    "owner_id": text(product.get("owner_id")) or access.user_id}
+            if cost:
+                move["unit_cost_cents"] = str(cost)
+            row["stock_move_id"] = move["id"]
+            estimate = object_corrections.count_cost(quantity, cost or "")
+        else:
+            estimate = object_corrections.count_cost(quantity, product.get("cost_cents"))
+        if estimate is None:
+            warnings.append("This item has no cost recorded, so the waste has no estimated cost.")
+    else:
+        category = text(request.get("category"))
+        grams = text(request.get("weight_grams"))
+        if not category or not grams.isdigit():
+            return {"status": 400, "error": "By weight: a category (bin) and weight_grams, a whole number."}
+        per_kg = settings.get(f"{PER_KG}.{category}", "") or settings.get(PER_KG, "")
+        row.update({"category": category[:80], "weight_grams": grams})
+        if per_kg:
+            row["cost_per_kg_cents"] = per_kg
+        estimate = object_corrections.weight_cost(grams, per_kg)
+        if estimate is None:
+            warnings.append(f"No cost per kilo is set ({PER_KG}), so this waste has no estimated "
+                            f"cost; it is recorded by weight only.")
+    if estimate is not None:
+        row["estimated_cost_cents"] = str(estimate)
+    books_warning = _books_warning(base, settings, "waste") if move else ""
+    actor = f"{ACTOR}:{access.user_id}"
+    try:
+        if move:
+            # access: system write after access check above (staff action; the waste of a stocked item)
+            object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor)
+        # access: system write after access check above (the caller's own waste record)
+        object_records.create_collection_record("waste_logs", row, base_dir=base, actor=actor,
+                                                preserve_read_only=True)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": getattr(exc, "status", None) or 409,
+                "error": (f"Nothing more was recorded: {str(exc)[:200]}"
+                          + (f" (the stock move {move['id']} was written)" if move else ""))}
+    out = {"status": 200, "ok": True, "waste_log_id": log_id,
+           "estimated_cost_cents": estimate, "stock_move_id": move["id"] if move else "",
+           "warnings": warnings}
+    if books_warning:
+        out["books_warning"] = books_warning
+    return out

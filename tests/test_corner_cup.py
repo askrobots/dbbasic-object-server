@@ -773,3 +773,87 @@ def test_a_refund_with_no_account_settings_says_which_settings_it_needs(books_ca
     assert result["needs_settings"] == ["payments.journal.cash_account",
                                         "payments.journal.revenue_account"]
     assert _rows(box, "fin_journals") == []
+
+
+# --- 8. the waste log ----------------------------------------------------------------
+
+
+def _waste(box, user="cara", **payload):
+    payload.setdefault("reason_code", "quality")
+    return box.call(user, "POST", "/objects/action_counter_waste", payload)
+
+
+def test_waste_by_count_moves_stock_and_says_who_why_and_what_it_cost(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    status, body = _waste(cafe, mode="count", product_id="soup", quantity="3",
+                          destination="compost", note="burnt pot")
+    assert status == 200, body
+    row = _get(cafe, "waste_logs", body["waste_log_id"])
+    assert row["owner_id"] == "cara" and row["reason_code"] == "quality"
+    assert row["estimated_cost_cents"] == "600" and row["destination"] == "compost"
+    move = _get(cafe, "stock_moves", row["stock_move_id"])
+    assert move["reason"] == "waste" and move["quantity"] == "3"
+    assert _on_hand(cafe, "soup") == 17
+
+
+def test_waste_by_weight_estimates_a_cost_per_kilo_and_moves_no_stock(cafe):
+    _setting(cafe, "counter.waste_cost_per_kg_cents", "400")
+    _setting(cafe, "counter.waste_cost_per_kg_cents.coffee_grounds", "50")
+    status, body = _waste(cafe, mode="weight", category="peelings", weight_grams="2250",
+                          destination="digester")
+    assert status == 200, body
+    row = _get(cafe, "waste_logs", body["waste_log_id"])
+    assert row["estimated_cost_cents"] == "900" and row["cost_per_kg_cents"] == "400"
+    assert not row.get("stock_move_id")
+    status, body = _waste(cafe, mode="weight", category="coffee_grounds", weight_grams="3000")
+    assert body["estimated_cost_cents"] == 150
+    assert [m for m in _rows(cafe, "stock_moves") if m["reason"] == "waste"] == []
+
+
+def test_weight_with_no_cost_per_kilo_is_recorded_without_pretending_it_cost_nothing(cafe):
+    status, body = _waste(cafe, mode="weight", category="peelings", weight_grams="1000")
+    assert status == 200, body
+    assert body["estimated_cost_cents"] is None and "counter.waste_cost_per_kg_cents" in body["warnings"][0]
+    assert not _get(cafe, "waste_logs", body["waste_log_id"]).get("estimated_cost_cents")
+
+
+def test_a_destination_needing_a_licence_is_recorded_and_warned_about_never_judged(cafe):
+    status, body = _waste(cafe, mode="weight", category="scraps", weight_grams="5000",
+                          destination="animal_feed", needs_licence="true")
+    assert status == 200, body
+    row = _get(cafe, "waste_logs", body["waste_log_id"])
+    assert row["needs_licence"] == "true" and "none was recorded" in row["licence_warning"]
+    status, body = _waste(cafe, mode="weight", category="scraps", weight_grams="5000",
+                          destination="rendering", needs_licence="true",
+                          licence_number="ABP-123", licence_expires_on="2020-01-31")
+    row = _get(cafe, "waste_logs", body["waste_log_id"])
+    assert row["licence_number"] == "ABP-123" and "expired on 2020-01-31" in row["licence_warning"]
+    status, body = _waste(cafe, mode="weight", category="scraps", weight_grams="5000",
+                          destination="rendering", needs_licence="true",
+                          licence_number="ABP-123", licence_expires_on="2099-01-31")
+    assert _get(cafe, "waste_logs", body["waste_log_id"])["licence_warning"] == ""
+
+
+def test_waste_needs_a_waste_reason_a_stock_location_and_staff(cafe):
+    status, body = _waste(cafe, mode="count", product_id="soup", reason_code="goodwill")
+    assert status == 422, body
+    status, body = _waste(cafe, mode="count", product_id="soup")
+    assert status == 409 and "shop.stock_location" in body["error"], body
+    assert _rows(cafe, "waste_logs") == []
+    status, body = _waste(cafe, user="cust", mode="weight", category="x", weight_grams="1")
+    assert status == 403, body
+    status, body = _waste(cafe, mode="weight", category="x", weight_grams="1", destination="river")
+    assert status == 400, body
+
+
+def test_waste_says_when_the_books_will_not_receive_it(books_cafe):
+    box = books_cafe
+    box.add_user("cara", roles=["cashier"])
+    _setting(box, "shop.stock_location", "shelf")
+    status, body = _waste(box, mode="count", product_id="soup", quantity="1")
+    assert status == 200, body
+    assert "inventory.journal.inventory_account" in body["books_warning"]
+    _setting(box, "inventory.journal.inventory_account", "1300")
+    _setting(box, "inventory.journal.shrinkage_account", "5200")
+    status, body = _waste(box, mode="count", product_id="soup", quantity="1")
+    assert "has no account" in body["books_warning"]
