@@ -379,3 +379,42 @@ def test_staff_authorize_and_a_guest_with_the_link_is_named_by_nobody(shipped_or
     assert rmas[0]["authorized_by"] == ""
     status, body = _authorize(box, "admin")
     assert status == 200, body
+
+
+# -- survey: app-payments: a customer cannot pay their own bill by saying so ---
+
+def test_a_customer_cannot_record_a_payment_against_their_own_invoice(paid_customer):
+    """The invoice checkout or the biller raises is the customer's, so the
+    pointer check passed and a 'received' cash payment from the customer
+    was 201: the status handler marks the invoice paid and app-shop ships."""
+    box = paid_customer
+    status, body = box.call("admin", "POST", "/collections/invoices/records",
+                            {"number": "INV-2", "customer_name": "Cust", "status": "sent",
+                             "total_cents": "7000", "owner_id": "cust"})
+    assert status == 201
+    invoice = body["record"]["id"]
+    status, body = box.call("cust", "POST", "/collections/payments/records",
+                            {"invoice_id": invoice, "amount_cents": "7000",
+                             "received_on": "2026-11-01", "method": "cash"})
+    assert status == 403, body
+    status, body = box.call("cust", "PUT", f"/collections/payments/records/{box.payment}",
+                            {"notes": "paid twice really"})
+    assert status == 403, body
+    status, body = box.call("cust", "GET", f"/collections/payments/records/{box.payment}")
+    assert status == 200 and body["record"]["amount_cents"] == "5000"
+
+
+def test_staff_record_and_bounce_a_customers_payment(paid_customer):
+    """The bounce was guarded on owner_id = $user_id, which refused staff on
+    a payment the customer owns."""
+    box = paid_customer
+    status, body = box.call("maria", "PUT", f"/collections/payments/records/{box.payment}",
+                            {"status": "bounced"})
+    assert status == 200 and body["record"]["status"] == "bounced", body
+    status, body = box.call("admin", "POST", "/collections/invoices/records",
+                            {"number": "INV-3", "customer_name": "Cust", "status": "sent",
+                             "total_cents": "3000", "owner_id": "cust"})
+    status, body = box.call("maria", "POST", "/collections/payments/records",
+                            {"invoice_id": body["record"]["id"], "amount_cents": "3000",
+                             "received_on": "2026-11-03", "method": "cash"})
+    assert status == 201, body

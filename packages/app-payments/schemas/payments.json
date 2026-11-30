@@ -1,45 +1,172 @@
 {
   "name": "payments",
   "title": "Payments",
-  "version": 5,
+  "version": 6,
   "storage": "append",
-  "description": "Money received against an invoice. Append-only (money moves, never mutates -- docs/logic-decisions.md #3): a bounced check is a status transition on the same movement, a correction is a refund record, never an edit to the amount. Rollups on invoices exclude bounced payments. v2: that paragraph was a description and not yet a fact -- the hook gated create only while the owner could PUT the amount and DELETE the row. hook_payments now refuses both for anybody who is not an admin (status and notes stay editable; an admin's edit passes the same ceiling), and amount_cents carries validation.min 1 so no writer, hooked or not, can store a payment of zero or less. v3 adds invoice_seq, unique per invoice: the order in which payments checked against the overpayment ceiling landed on their invoice. The ceiling is checked in a hook, before the write lock, so two payments submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number. Blank on payments no ceiling was checked for (the Stripe webhook, checkout, the allow policy), which are exempt. v4 retires it: the ceiling is a locked check (locked_checks.overpayment -> hook_payments.LOCKED_CHECK) that object_records calls inside the write lock for EVERY writer -- the webhook, checkout and an admin's edit included -- holding the ledger lock that writes to refunds, invoices, invoice_lines and app_settings also take, so neither another payment nor the invoice it measures can move under it. The unique constraint is gone; invoice_seq stays as a column (no data dropped), no longer stamped, and blanked when a client sends one. v5: invoice_id declares relation.requires update. The rules let a registered user create a payment whose owner_id is theirs, and nothing asked about the invoice, so anybody signed in could record a payment against anybody's invoice and move its paid and balance amounts. Over the API a payment now needs a writer the engine would let update the invoice it is against (its owner, an admin, a role granted it); the Stripe webhook and checkout write below the API and are unaffected.",
+  "description": "Money received against an invoice. Append-only (money moves, never mutates -- docs/logic-decisions.md #3): a bounced check is a status transition on the same movement, a correction is a refund record, never an edit to the amount. Rollups on invoices exclude bounced payments. v2: that paragraph was a description and not yet a fact -- the hook gated create only while the owner could PUT the amount and DELETE the row. hook_payments now refuses both for anybody who is not an admin (status and notes stay editable; an admin's edit passes the same ceiling), and amount_cents carries validation.min 1 so no writer, hooked or not, can store a payment of zero or less. v3 adds invoice_seq, unique per invoice: the order in which payments checked against the overpayment ceiling landed on their invoice. The ceiling is checked in a hook, before the write lock, so two payments submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number. Blank on payments no ceiling was checked for (the Stripe webhook, checkout, the allow policy), which are exempt. v4 retires it: the ceiling is a locked check (locked_checks.overpayment -> hook_payments.LOCKED_CHECK) that object_records calls inside the write lock for EVERY writer -- the webhook, checkout and an admin's edit included -- holding the ledger lock that writes to refunds, invoices, invoice_lines and app_settings also take, so neither another payment nor the invoice it measures can move under it. The unique constraint is gone; invoice_seq stays as a column (no data dropped), no longer stamped, and blanked when a client sends one. v5: invoice_id declares relation.requires update. The rules let a registered user create a payment whose owner_id is theirs, and nothing asked about the invoice, so anybody signed in could record a payment against anybody's invoice and move its paid and balance amounts. Over the API a payment now needs a writer the engine would let update the invoice it is against (its owner, an admin, a role granted it); the Stripe webhook and checkout write below the API and are unaffected. v6: the bounce is staff's. received -> bounced was guarded on owner_id = $user_id, and the owner of a payment the Stripe webhook or checkout records is the customer -- so the guard refused the staff who must bounce it, and was the only thing that would have let the customer do it. Who may write a payment is the permission rules now (role:manager, admins); the transition map keeps only which moves exist.",
   "fields": [
-    {"name": "id"},
-    {"name": "invoice_id", "subject": "relation", "required": true, "label": "Invoice",
-     "relation": {"collection": "invoices", "display_field": "number", "requires": "update"}},
-    {"name": "amount_cents", "type": "integer", "required": true, "label": "Amount (cents)",
-     "validation": {"min": 1},
-     "help": "A positive whole number of cents. Fixed once recorded: a correction is a refund, or a bounce and a new payment."},
-    {"name": "method", "type": "enum", "label": "Method", "default": "transfer",
-     "enum": ["cash", "check", "card", "transfer", "other"]},
-    {"name": "received_on", "type": "date", "required": true, "label": "Received"},
-    {"name": "reference", "type": "text", "label": "Reference",
-     "validation": {"max_length": 120}},
-    {"name": "notes", "type": "textarea", "label": "Notes"},
-    {"name": "status", "type": "enum", "default": "received", "label": "Status",
-     "enum": ["received", "bounced"],
-     "transitions": {"received": [{"to": "bounced", "when": {"owner_id": "$user_id"}}], "bounced": []}},
-    {"name": "refunded_cents", "type": "computed", "label": "Refunded (cents)",
-     "rollup": {"collection": "refunds", "fk_field": "payment_id", "op": "sum", "field": "amount_cents"}},
-    {"name": "invoice_seq", "type": "integer", "label": "Sequence on invoice",
-     "help": "Retired in v4: payments recorded under v3 carry the order they landed on their invoice; newer ones are blank. Nothing reads it, and nobody edits it."},
-    {"name": "owner_id", "type": "text"},
-    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+    {
+      "name": "id"
+    },
+    {
+      "name": "invoice_id",
+      "subject": "relation",
+      "required": true,
+      "label": "Invoice",
+      "relation": {
+        "collection": "invoices",
+        "display_field": "number",
+        "requires": "update"
+      }
+    },
+    {
+      "name": "amount_cents",
+      "type": "integer",
+      "required": true,
+      "label": "Amount (cents)",
+      "validation": {
+        "min": 1
+      },
+      "help": "A positive whole number of cents. Fixed once recorded: a correction is a refund, or a bounce and a new payment."
+    },
+    {
+      "name": "method",
+      "type": "enum",
+      "label": "Method",
+      "default": "transfer",
+      "enum": [
+        "cash",
+        "check",
+        "card",
+        "transfer",
+        "other"
+      ]
+    },
+    {
+      "name": "received_on",
+      "type": "date",
+      "required": true,
+      "label": "Received"
+    },
+    {
+      "name": "reference",
+      "type": "text",
+      "label": "Reference",
+      "validation": {
+        "max_length": 120
+      }
+    },
+    {
+      "name": "notes",
+      "type": "textarea",
+      "label": "Notes"
+    },
+    {
+      "name": "status",
+      "type": "enum",
+      "default": "received",
+      "label": "Status",
+      "enum": [
+        "received",
+        "bounced"
+      ],
+      "transitions": {
+        "received": [
+          "bounced"
+        ],
+        "bounced": []
+      }
+    },
+    {
+      "name": "refunded_cents",
+      "type": "computed",
+      "label": "Refunded (cents)",
+      "rollup": {
+        "collection": "refunds",
+        "fk_field": "payment_id",
+        "op": "sum",
+        "field": "amount_cents"
+      }
+    },
+    {
+      "name": "invoice_seq",
+      "type": "integer",
+      "label": "Sequence on invoice",
+      "help": "Retired in v4: payments recorded under v3 carry the order they landed on their invoice; newer ones are blank. Nothing reads it, and nobody edits it."
+    },
+    {
+      "name": "owner_id",
+      "type": "text"
+    },
+    {
+      "name": "created_at",
+      "type": "datetime",
+      "read_only": true,
+      "label": "Created"
+    }
   ],
-  "forms": {"default": {"fields": ["invoice_id", "amount_cents", "method", "received_on", "reference", "notes"]}},
-  "views": {"list_mode": "table",
-            "list_fields": ["invoice_id", "amount_cents", "method", "received_on", "status"],
-            "filter_fields": ["status", "method"],
-            "related": [{"collection": "refunds", "fk_field": "payment_id"}]},
-  "search": {"fields": ["reference", "notes"]},
+  "forms": {
+    "default": {
+      "fields": [
+        "invoice_id",
+        "amount_cents",
+        "method",
+        "received_on",
+        "reference",
+        "notes"
+      ]
+    }
+  },
+  "views": {
+    "list_mode": "table",
+    "list_fields": [
+      "invoice_id",
+      "amount_cents",
+      "method",
+      "received_on",
+      "status"
+    ],
+    "filter_fields": [
+      "status",
+      "method"
+    ],
+    "related": [
+      {
+        "collection": "refunds",
+        "fk_field": "payment_id"
+      }
+    ]
+  },
+  "search": {
+    "fields": [
+      "reference",
+      "notes"
+    ]
+  },
   "locked_checks": [
-    {"name": "overpayment",
-     "object": "hook_payments",
-     "function": "LOCKED_CHECK",
-     "reads": ["invoices", "invoice_lines", "refunds", "app_settings"],
-     "lock": "ledger",
-     "on": {"create": true, "update": ["amount_cents", "invoice_id", "status"], "delete": true}}
+    {
+      "name": "overpayment",
+      "object": "hook_payments",
+      "function": "LOCKED_CHECK",
+      "reads": [
+        "invoices",
+        "invoice_lines",
+        "refunds",
+        "app_settings"
+      ],
+      "lock": "ledger",
+      "on": {
+        "create": true,
+        "update": [
+          "amount_cents",
+          "invoice_id",
+          "status"
+        ],
+        "delete": true
+      }
+    }
   ],
-  "hooks": {"before_write": "hook_payments"}
+  "hooks": {
+    "before_write": "hook_payments"
+  }
 }

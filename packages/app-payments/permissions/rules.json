@@ -61,9 +61,7 @@
       ],
       "collection": "refunds",
       "reason": "replaced in app-payments 0.7.0 by the same opt-out covering update as well"
-    }
-  ],
-  "rules": [
+    },
     {
       "effect": "allow",
       "principal": "registered",
@@ -76,7 +74,40 @@
       "row_filter": {
         "owner_id": "$user_id"
       },
-      "reason": "signed-in users record and read the payments they recorded and may correct only what the hook allows. No delete: recorded money does not mutate, so removing a payment is an admin's repair, not an owner's edit"
+      "reason": "withdrawn in app-payments 0.8.0: an invoice raised by checkout or the subscription biller is owned by the customer it bills, and relation.requires: update on payments.invoice_id passes for that owner -- so the customer recorded a 'received' cash payment against their own invoice (201), system_invoice_status flipped it to paid, and app-shop's fulfillment shipped. Replaced by an owner-filtered read; payments are recorded by role:manager"
+    },
+    {
+      "effect": "deny",
+      "principal": "owner_fallback",
+      "actions": [
+        "delete"
+      ],
+      "collection": "payments",
+      "reason": "replaced in app-payments 0.8.0 by the same opt-out covering update as well"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:manager",
+      "actions": [
+        "read",
+        "update"
+      ],
+      "collection": "payments",
+      "reason": "replaced in app-payments 0.8.0 by the same grant with create"
+    }
+  ],
+  "rules": [
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "read"
+      ],
+      "collection": "payments",
+      "row_filter": {
+        "owner_id": "$user_id"
+      },
+      "reason": "a customer reads the payments recorded under them. READ ONLY since 0.8.0: the customer owns the invoice a checkout or the subscription biller raises, so a create grant here let them record a payment against their own bill and have it marked paid (and shipped) with no money having moved. Money arrives through the Stripe webhook and checkout (in process) or is recorded by staff"
     },
     {
       "effect": "allow",
@@ -94,11 +125,12 @@
       "effect": "allow",
       "principal": "role:manager",
       "actions": [
+        "create",
         "read",
         "update"
       ],
       "collection": "payments",
-      "reason": "staff read every payment and work them (bounce one, annotate it -- hook_payments lets nobody but an admin change what a payment records). It is also what refunds.payment_id's relation.requires: update asks of a refund's writer, so the staff who refund a customer's payment must hold it"
+      "reason": "staff record the money that arrives outside the card processor (cash, cheque, bank transfer), read every payment and work them -- bounce one, annotate it; hook_payments lets nobody but an admin change what a payment records, and its locked check caps every payment at the invoice's open balance. Update is also what refunds.payment_id's relation.requires asks of a refund's writer. No delete: money moves, it does not mutate"
     },
     {
       "effect": "allow",
@@ -133,10 +165,11 @@
       "effect": "deny",
       "principal": "owner_fallback",
       "actions": [
+        "update",
         "delete"
       ],
       "collection": "payments",
-      "reason": "a recorded payment is never deleted by the person who recorded it: money moves, it does not mutate. Record a refund, or mark it bounced. No rule grants delete; the engine's owner fallback did, to whoever the row's owner key names. This switches the fallback off for this action only: admins and in-process writers are unaffected"
+      "reason": "a recorded payment is neither edited nor deleted by the person it names as owner, who is usually the customer who paid: money moves, it does not mutate. Record a refund, or have staff mark it bounced. No rule grants a registered user update or delete; this switches the engine's owner fallback off for both. The manager grant still grants update; admins and in-process writers are unaffected"
     },
     {
       "effect": "deny",

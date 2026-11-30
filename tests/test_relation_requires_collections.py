@@ -290,7 +290,11 @@ def test_a_registered_user_cannot_point_a_row_at_a_record_she_may_not_act_on(liv
                 continue
             refused = refused_by_check(*answer, field_name, target, anns)
             assert refused != let_through, (where, answer)
-        if ann is not None:
+        # ann pointing at her OWN parent is let through -- where a signed-in
+        # owner may act on that parent at all. A payment is read-only to its
+        # owner since app-payments 0.8.0 (the owner is usually the customer
+        # who paid), so a dispute naming one is staff's to file.
+        if ann is not None and _registered_may(action, target):
             assert not refused_by_check(*ann, field_name, target, anns), (where, ann)
 
 
@@ -298,8 +302,9 @@ def test_every_collection_with_a_requirement_is_probed():
     """A requirement on a collection no registered user may write is real
     (an operator may grant one) but has nothing to probe here; the list is
     the shipped ones a registered user can reach."""
-    assert "payments" in PROBED and "stock_moves" in PROBED
-    # Refunds are staff-only since app-payments 0.7.0 (no registered create or
-    # update), so their pointer check is pinned in tests/test_relation_requires.py
-    # with a role granted create, rather than probed here.
-    assert "refunds" not in PROBED
+    assert "disputes" in PROBED and "stock_moves" in PROBED
+    # Refunds and payments are staff-only since app-payments 0.7.0 / 0.8.0 (no
+    # registered create or update), so their pointer checks are pinned in
+    # tests/test_relation_requires.py with a role granted create, rather than
+    # probed here.
+    assert "refunds" not in PROBED and "payments" not in PROBED

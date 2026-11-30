@@ -48,8 +48,9 @@ def box():
         # customer it bills), so the clerk who issues one holds role:manager.
         sandbox.add_user("ann", roles=["manager"])
         # Since app-payments 0.7.0 no plain registered user may file a refund
-        # at all (a payment's owner is the payer). mallory holds a role that
-        # files refunds of her own and nothing else, which is the shape the
+        # at all (a payment's owner is the payer), nor since 0.8.0 record a
+        # payment. mallory holds a role that files refunds and payments of
+        # her own and nothing else, which is the shape the
         # pointer check below has to hold against: a writer allowed to create
         # the row, pointing it at a payment she has nothing to do with.
         sandbox.add_user("mallory", roles=["clerk"])
@@ -66,6 +67,10 @@ def box():
         _grant(sandbox, {"effect": "allow", "principal": "role:clerk", "actions": ["create"],
                          "collection": "refunds", "row_filter": {"owner_id": "$user_id"},
                          "reason": "test: a clerk may file refunds of their own"})
+        # Likewise payments (staff-only since app-payments 0.8.0).
+        _grant(sandbox, {"effect": "allow", "principal": "role:clerk", "actions": ["create"],
+                         "collection": "payments", "row_filter": {"owner_id": "$user_id"},
+                         "reason": "test: a clerk may record payments of their own"})
         yield sandbox
 
 

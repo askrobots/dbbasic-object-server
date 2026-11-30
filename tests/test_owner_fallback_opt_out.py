@@ -234,7 +234,7 @@ OPTED_OUT = {
     "attention_counts": ("app-nav", {"update", "delete"}),
     "backorders": ("app-catalog", {"delete"}),
     "stock_moves": ("app-catalog", {"update", "delete"}),
-    "payments": ("app-payments", {"delete"}),
+    "payments": ("app-payments", {"update", "delete"}),
     "refunds": ("app-payments", {"update", "delete"}),
     "bank_lines": ("app-banking", {"delete"}),
     "bank_statement_imports": ("app-banking", {"update", "delete"}),
