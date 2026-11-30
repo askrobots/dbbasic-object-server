@@ -267,6 +267,18 @@ Everything after the `2026.11v3` tag.
   from the lines the way those reactions would, fills it in when it was never
   filled, and refuses to send a record whose total disagrees with its lines,
   showing both numbers and how to fix it. `8ef8d6f`
+- **A café that paid 60% of an invoice had no way to say so, and a
+  supplier's credit note reduced nobody's balance.** A payment to a supplier
+  is now recorded as an amount on each bill it pays (part of one bill, or
+  several bills at once), and the payment notice sent to the supplier says
+  exactly that; the supplier records exactly that once someone sees it in the
+  bank, and refuses a notice for more than is still owed. A credit note now
+  comes off the invoice it credits on both sides, and the supplier no longer
+  shows its own credit note as money the customer owes. After a 374.00
+  invoice, a 60% payment and an 18.50 credit, both companies' books say
+  131.10 is outstanding. A payment the supplier has been told about can no
+  longer be edited. A credit is not a payment, so how an invoice's status
+  reads after a refund is unchanged and still an open decision. `aaa1d39`
 
 ### Getting your data out
 
