@@ -187,6 +187,11 @@ Everything after the `2026.11v3` tag.
   order. A document that cannot be placed waits with the reason. What a
   partner can cause is a short list in a rules file: create those records,
   nothing else. `2764a6a`
+- **How to trade with another company's box, written down.** Installing,
+  naming the box, backing up its key, connecting, sending, confirming a
+  remittance, rotating a key, and exactly which bytes are signed, so another
+  implementation can check them. Email for partners without a box is not
+  built yet. `459b094`
 
 ### Getting your data out
 
