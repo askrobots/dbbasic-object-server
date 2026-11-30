@@ -146,6 +146,84 @@ _STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _UNIT_RE = re.compile(r"^[A-Z0-9]{1,3}$")
 
 
+# --- units of measure --------------------------------------------------------
+#
+# Every priced line says what its quantity counts, as a UN/ECE
+# Recommendation 20 code (UBL `@unitCode`, EN 16931 BT-130). Phase 0 sent
+# every line as C62 ("one"), so ten kilograms and ten bags of coffee arrived
+# as the same "10": the receiving box could not tell what it had been sold.
+# The codes below are the ones a small trading business meets; a document
+# may carry any code of the right shape (Rec 20 has some two thousand, and
+# a partner's engine may use one we do not list), but a box only ever MAKES
+# one from this table, so what it sends is a code it can name.
+#
+# Rec 20 revision 3 onwards includes the Rec 21 package codes with an "X"
+# prefix (XBG bag, XBX box): a bag of beans is a package, not a measure.
+UNIT_NAMES = {
+    "C62": "one", "H87": "piece", "EA": "each", "PR": "pair", "SET": "set",
+    "DZN": "dozen",
+    "KGM": "kilogram", "GRM": "gram", "TNE": "tonne", "LBR": "pound", "ONZ": "ounce",
+    "LTR": "litre", "MLT": "millilitre", "GLL": "US gallon",
+    "MTR": "metre", "CMT": "centimetre", "MMT": "millimetre", "MTK": "square metre",
+    "MTQ": "cubic metre",
+    "HUR": "hour", "MIN": "minute", "DAY": "day", "WEE": "week", "MON": "month",
+    "ANN": "year",
+    "XBG": "bag", "XBX": "box", "XCS": "case", "XBO": "bottle", "XCT": "carton",
+    "XPK": "package", "XPA": "packet", "XSA": "sack", "XCR": "crate", "XTN": "tin",
+    "XPX": "pallet",
+}
+# What people type in a product's free-text `unit` ("kg", "Bags", "each").
+_UNIT_WORDS = {
+    "one": "C62", "unit": "C62", "units": "C62", "count": "C62",
+    "piece": "H87", "pieces": "H87", "pc": "H87", "pcs": "H87",
+    "each": "EA", "ea": "EA", "item": "EA", "items": "EA",
+    "pair": "PR", "pairs": "PR", "set": "SET", "sets": "SET", "dozen": "DZN", "doz": "DZN",
+    "kg": "KGM", "kgs": "KGM", "kilo": "KGM", "kilos": "KGM", "kilogram": "KGM",
+    "kilograms": "KGM", "kilogramme": "KGM", "kilogrammes": "KGM",
+    "g": "GRM", "gr": "GRM", "gram": "GRM", "grams": "GRM", "gramme": "GRM",
+    "grammes": "GRM",
+    "t": "TNE", "tonne": "TNE", "tonnes": "TNE",
+    "lb": "LBR", "lbs": "LBR", "pound": "LBR", "pounds": "LBR",
+    "oz": "ONZ", "ounce": "ONZ", "ounces": "ONZ",
+    "l": "LTR", "lt": "LTR", "ltr": "LTR", "litre": "LTR", "litres": "LTR", "liter": "LTR",
+    "liters": "LTR",
+    "ml": "MLT", "millilitre": "MLT", "millilitres": "MLT", "milliliter": "MLT",
+    "milliliters": "MLT",
+    "gal": "GLL", "gallon": "GLL", "gallons": "GLL",
+    "m": "MTR", "metre": "MTR", "metres": "MTR", "meter": "MTR", "meters": "MTR",
+    "cm": "CMT", "mm": "MMT", "m2": "MTK", "sqm": "MTK", "m3": "MTQ",
+    "h": "HUR", "hr": "HUR", "hrs": "HUR", "hour": "HUR", "hours": "HUR",
+    "min": "MIN", "mins": "MIN", "minute": "MIN", "minutes": "MIN",
+    "day": "DAY", "days": "DAY", "week": "WEE", "weeks": "WEE",
+    "month": "MON", "months": "MON", "year": "ANN", "years": "ANN",
+    "bag": "XBG", "bags": "XBG", "box": "XBX", "boxes": "XBX", "case": "XCS",
+    "cases": "XCS", "bottle": "XBO", "bottles": "XBO", "carton": "XCT", "cartons": "XCT",
+    "package": "XPK", "packages": "XPK", "pack": "XPK", "packs": "XPK",
+    "packet": "XPA", "packets": "XPA", "sack": "XSA", "sacks": "XSA",
+    "crate": "XCR", "crates": "XCR", "tin": "XTN", "tins": "XTN", "can": "XTN",
+    "cans": "XTN", "pallet": "XPX", "pallets": "XPX",
+}
+DEFAULT_UNIT_CODE = "C62"
+
+
+def valid_unit_code(value: Any) -> bool:
+    """The shape of a Rec 20 code: one to three upper-case letters or digits."""
+    return isinstance(value, str) and bool(_UNIT_RE.match(value))
+
+
+def unit_code_for(text: Any) -> str | None:
+    """The Rec 20 code for what somebody typed as a unit ("kg", "Bags",
+    "KGM"), or None when it is not one this box can name. Never a guess:
+    an unknown unit is a question for a person, because sending "10" of the
+    wrong thing is the mistake units exist to prevent."""
+    raw = str(text if text is not None else "").strip()
+    if not raw:
+        return None
+    if raw.upper() in UNIT_NAMES:
+        return raw.upper()
+    return _UNIT_WORDS.get(raw.lower().rstrip("."))
+
+
 class ExchangeUnavailable(RuntimeError):
     """The `exchange` extra is not installed; the message says what to do."""
 

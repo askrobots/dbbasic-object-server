@@ -1,8 +1,8 @@
 {
   "name": "order_lines",
   "title": "Order Lines",
-  "version": 5,
-  "description": "Line items belonging to one order. line_total_cents and line_tax_cents are stamped by the order_totals handler on every create/update/delete. See objects/system/order_totals.py. A line also carries what was ASKED FOR on it (line_note) and what that instruction cost (modifier_cents), which is how a kitchen order works: a large latte is genuinely its own product with its own SKU, price and stock, and variants-as-products already handles that, but 'no onions' is not a product -- it has no SKU, it is an instruction on one line of one order, and modelling it as a product would put thousands of dead rows in the catalogue. 'Oat milk +60c' is the same instruction with a price delta, which is why the delta lives on the line rather than in the price book. The note is never money and the delta always is: the note prints on the kitchen ticket and touches no total, while the delta is inside line_total_cents everywhere that number is folded. v3 records whether a line was BACKORDERED -- sold with the shop's open agreement that the goods are not here yet. The shipment builder reads it so a parcel never claims to carry what the shelf does not hold. v4: relation.requires update on the order (a line is what the order bills and ships) and read on the product. A registered user's own line could be added to anybody's order. v5: a line of an order that RESERVES stock (orders.reserves_stock, an online order) is a HOLD on the shelf, and the locked check `stock_hold` (system_stock_hold.LOCKED_CHECK, lock `stock`) refuses one that would promise more than is available -- on hand less what other live online orders hold -- inside the write lock, for every writer, so two shoppers racing for the last unit cannot both have it. The arithmetic is object_reservations; see its module docstring for the owner's decision and why the hold is the line rather than a reservation ledger.",
+  "version": 6,
+  "description": "Line items belonging to one order. line_total_cents and line_tax_cents are stamped by the order_totals handler on every create/update/delete. See objects/system/order_totals.py. A line also carries what was ASKED FOR on it (line_note) and what that instruction cost (modifier_cents), which is how a kitchen order works: a large latte is genuinely its own product with its own SKU, price and stock, and variants-as-products already handles that, but 'no onions' is not a product -- it has no SKU, it is an instruction on one line of one order, and modelling it as a product would put thousands of dead rows in the catalogue. 'Oat milk +60c' is the same instruction with a price delta, which is why the delta lives on the line rather than in the price book. The note is never money and the delta always is: the note prints on the kitchen ticket and touches no total, while the delta is inside line_total_cents everywhere that number is folded. v3 records whether a line was BACKORDERED -- sold with the shop's open agreement that the goods are not here yet. The shipment builder reads it so a parcel never claims to carry what the shelf does not hold. v4: relation.requires update on the order (a line is what the order bills and ships) and read on the product. A registered user's own line could be added to anybody's order. v5: a line of an order that RESERVES stock (orders.reserves_stock, an online order) is a HOLD on the shelf, and the locked check `stock_hold` (system_stock_hold.LOCKED_CHECK, lock `stock`) refuses one that would promise more than is available -- on hand less what other live online orders hold -- inside the write lock, for every writer, so two shoppers racing for the last unit cannot both have it. The arithmetic is object_reservations; see its module docstring for the owner's decision and why the hold is the line rather than a reservation ledger. v6: unit_code says what the quantity counts (UN/ECE Rec 20: KGM, C62, XBG ...); a partner's box receives it with the line, so ten kilograms and ten bags arrive distinguishable (docs/box-to-box-exchange.md).",
   "locked_checks": [
     {
       "name": "stock_hold",
@@ -74,6 +74,15 @@
       "default": "1",
       "label": "Quantity",
       "help": "A count/measure, not money -- may be fractional. This is the one deliberate use of a float-shaped field in this package; every *_cents field stays integer. Same exception app-invoices' invoice_lines.quantity documents."
+    },
+    {
+      "name": "unit_code",
+      "type": "text",
+      "label": "Unit",
+      "help": "What the quantity counts, as a UN/ECE Recommendation 20 code: KGM kilogram, C62 one, H87 piece, LTR litre, XBG bag, XBX box, HUR hour. Blank means the product's unit (its free-text unit, coded when the line is sent to a partner's box), or C62 for a line with no product. Ten kilograms and ten bags are different orders; this is what says which.",
+      "validation": {
+        "pattern": "^[A-Z0-9]{1,3}$"
+      }
     },
     {
       "name": "unit_price_cents",
@@ -158,6 +167,7 @@
         "product_id",
         "description",
         "quantity",
+        "unit_code",
         "unit_price_cents",
         "line_note",
         "modifier_cents",
@@ -170,6 +180,7 @@
     "list_fields": [
       "description",
       "quantity",
+      "unit_code",
       "unit_price_cents",
       "line_total_cents"
     ]

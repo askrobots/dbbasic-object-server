@@ -868,6 +868,7 @@ def _document_lines(body: Mapping[str, Any], owner: str) -> list[dict[str, Any]]
     for line in body.get("lines") or []:
         row = {"description": _text(line.get("description"))[:300],
                "quantity": _decimal_text(line.get("quantity")),
+               "unit_code": _text(line.get("unit_code")) or ex.DEFAULT_UNIT_CODE,
                "unit_price_cents": str(int(line.get("unit_price_minor") or 0)),
                "tax_rate_bps": str(int(line.get("tax_rate_bps") or 0)),
                "owner_id": owner}
@@ -980,6 +981,7 @@ def _map_bill(base, inbox_row, envelope, partner, doc_type):
             "id": object_ids.new_uuid4(), "bill_id": bill["id"],
             "description": _text(line["description"])[:300],
             "quantity": _decimal_text(line["quantity"]),
+            "unit_code": _text(line.get("unit_code")) or ex.DEFAULT_UNIT_CODE,
             "unit_price_cents": str(line["unit_price_minor"]),
             "line_total_cents": str(line["line_extension_minor"]),
             "tax_rate_bps": str(int(line.get("tax_rate_bps") or 0)),
@@ -1157,26 +1159,120 @@ def _record_lines(base: str, collection: str, fk: str, parent_id: str) -> list[d
     return [row for row in _rows(collection, base) if _text(row.get(fk)) == parent_id]
 
 
-def _priced_body(record: Mapping[str, Any], lines: list[Mapping[str, Any]], *,
+def _line_unit(base: str, line: Mapping[str, Any]) -> str:
+    """The Rec 20 code a line is sent with: the line's own unit_code; else
+    its product's unit, as a code; else C62 ("one", a count), which is what
+    a free-text line with no unit has always meant. A product whose unit
+    names nothing this box can code is refused rather than sent as C62:
+    that silent "one" is how ten kilograms became ten of something."""
+    own = _text(line.get("unit_code"))
+    if own:
+        code = ex.unit_code_for(own) or (own if ex.valid_unit_code(own) else None)
+        if not code:
+            raise Refusal(409, "unknown_unit",
+                          f"The line {_text(line.get('description'))!r} has unit {own!r}, which "
+                          f"is not a UN/ECE Rec 20 code this box knows (KGM, C62, LTR, XBG ...).")
+        return code
+    product_id = _text(line.get("product_id"))
+    product = _get("products", product_id, base) if product_id else None
+    unit = _text((product or {}).get("unit"))
+    if not unit:
+        return ex.DEFAULT_UNIT_CODE
+    code = ex.unit_code_for(unit)
+    if not code:
+        raise Refusal(409, "unknown_unit",
+                      f"The line {_text(line.get('description'))!r} is for a product sold by "
+                      f"{unit!r}, which has no UN/ECE Rec 20 code here. Set the line's unit_code "
+                      f"(KGM kilogram, C62 one, LTR litre, XBG bag, ...) or the product's unit "
+                      f"to a known one, then send again.")
+    return code
+
+
+def _int_text(value: Any) -> int:
+    try:
+        return int(_text(value) or 0)
+    except ValueError:
+        return 0
+
+
+def line_derived_totals(record: Mapping[str, Any],
+                        lines: list[Mapping[str, Any]]) -> dict[str, int]:
+    """What the totals handlers (order_totals, invoice_totals) would stamp on
+    this record, by their rule exactly: subtotal is the lines; tax is the
+    lines' tax when any line states a rate, else the document's own stored
+    tax (tax computed once over the whole sale lives only there, and a fold
+    that cannot see it must not replace it -- AGENTS.md); total is the two."""
+    folded = object_lines.totals(lines)
+    states_rate = any(_int_text(line.get("tax_rate_bps")) for line in lines)
+    tax = folded["tax_cents"] if states_rate else _int_text(record.get("tax_cents"))
+    return {"subtotal_cents": folded["subtotal_cents"], "tax_cents": tax,
+            "total_cents": folded["subtotal_cents"] + tax}
+
+
+def _settle_totals(base: str, collection: str, record: dict[str, Any],
+                   lines: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Make the totals a document is sent with correct, whether or not the
+    totals handlers run on this box (they are reactions, off on a stock
+    install). The two-company simulation stamped every total by hand; a box
+    that did not would have sent an invoice for 0.
+
+    - The stored total agrees with the lines (the handlers ran, or somebody
+      kept it right): sent as it is.
+    - Nothing was ever stamped (total blank or 0): this writer stamps what
+      the handler would have (logic-decisions #9: a storage-level writer
+      performs its own reactions), then sends it. Nothing is lost: there
+      was no number to replace.
+    - A total that DISAGREES with the lines is refused, naming both: one of
+      them is wrong and only a person knows which (a line edited after the
+      total, or a total typed by hand). Sending either would put a number
+      in the other company's books that ours cannot reproduce.
+    """
+    if not lines:
+        raise Refusal(409, "no_lines", "This record has no lines, so there is nothing to send.")
+    derived = line_derived_totals(record, lines)
+    stored = _int_text(record.get("total_cents"))
+    if stored == derived["total_cents"]:
+        return record
+    if stored == 0 and _int_text(record.get("subtotal_cents")) == 0:
+        changes = {k: str(v) for k, v in derived.items()}
+        try:
+            updated = object_records.update_collection_record(collection, record["id"], changes,
+                                                              base_dir=base, actor=ACTOR)
+        except (object_records.RecordLockedError, object_records.InvalidRecordPayloadError,
+                object_records.CheckRefusedError) as exc:
+            raise Refusal(409, "totals_not_stamped",
+                          f"The totals could not be stamped before sending: {exc}") from exc
+        return {**record, **updated}
+    raise Refusal(409, "totals_disagree",
+                  f"This record's total is {stored} but its lines come to "
+                  f"{derived['total_cents']} ({_text(record.get('currency'))} minor units: lines "
+                  f"{derived['subtotal_cents']}, tax {derived['tax_cents']}). The totals handlers "
+                  f"are probably off (DBBASIC_ENABLE_EVENT_HANDLERS / "
+                  f"DBBASIC_ENABLE_CHANGE_DISPATCH), so the total was not recomputed when a line "
+                  f"changed. Correct the lines or set the total to {derived['total_cents']}, then "
+                  f"send again.", lines_total=derived["total_cents"], stored_total=stored)
+
+
+def _priced_body(base: str, record: Mapping[str, Any], lines: list[Mapping[str, Any]], *,
                  date_field: str) -> dict[str, Any]:
     out_lines = []
     for line in lines:
         amounts = object_lines.line_amounts(line)
+        # The net unit price (UBL PriceAmount): a per-unit modifier ("oat
+        # milk +60c") is part of what one unit costs, so quantity x price
+        # reproduces the line at the other end.
+        unit_price = _int_text(line.get("unit_price_cents")) + _int_text(line.get("modifier_cents"))
         entry = {"line_id": _text(line["id"]), "description": _text(line.get("description")),
-                 "quantity": _decimal_text(line.get("quantity") or "1"), "unit_code": "C62",
-                 "unit_price_minor": int(_text(line.get("unit_price_cents")) or 0),
+                 "quantity": _decimal_text(line.get("quantity") or "1"),
+                 "unit_code": _line_unit(base, line),
+                 "unit_price_minor": unit_price,
                  "line_extension_minor": amounts["line_total_cents"]}
         if _text(line.get("tax_rate_bps")):
-            entry["tax_rate_bps"] = int(_text(line["tax_rate_bps"]) or 0)
+            entry["tax_rate_bps"] = _int_text(line["tax_rate_bps"])
         out_lines.append(entry)
-    folded = object_lines.totals(lines)
-    lines_total = folded["subtotal_cents"]
-    tax = int(_text(record.get("tax_cents")) or 0)
-    payable = int(_text(record.get("total_cents")) or 0)
-    charge = payable - lines_total - tax
-    totals = {"line_extension_minor": lines_total, "tax_minor": tax, "payable_minor": payable}
-    if charge:
-        totals["charge_minor"] = charge
+    derived = line_derived_totals(record, lines)
+    totals = {"line_extension_minor": derived["subtotal_cents"], "tax_minor": derived["tax_cents"],
+              "payable_minor": derived["total_cents"]}
     body = {"number": _text(record.get("number")),
             "issue_date": _text(record.get(date_field)) or _now().date().isoformat(),
             "currency": _text(record.get("currency")) or "USD",
@@ -1212,7 +1308,8 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
     partner = ""
     if collection == "orders":
         lines = _record_lines(base, "order_lines", "order_id", rid)
-        body = _priced_body(record, lines, date_field="order_date")
+        record = _settle_totals(base, "orders", dict(record), lines)
+        body = _priced_body(base, record, lines, date_field="order_date")
         if _text(record.get("doc_type")) == "purchase":
             return "purchase_order", partner, body, refs
         origin = _inbox_for_record(base, "orders", rid)
@@ -1222,11 +1319,12 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
         body["response"] = _text(requested.get("response")) or "accepted"
         return "order_confirmation", partner, body, refs
     if collection == "invoices":
-        lines = _record_lines(base, "invoice_lines", "invoice_id", rid)
-        body = _priced_body(record, lines, date_field="issue_date")
-        doc_type = "credit_note" if _text(record.get("doc_type")) == "credit_note" else "invoice"
         if _text(record.get("doc_type")) == "quote":
             raise Refusal(409, "not_sendable", "A quote is not a document this exchange sends.")
+        lines = _record_lines(base, "invoice_lines", "invoice_id", rid)
+        record = _settle_totals(base, "invoices", dict(record), lines)
+        body = _priced_body(base, record, lines, date_field="issue_date")
+        doc_type = "credit_note" if _text(record.get("doc_type")) == "credit_note" else "invoice"
         order_id = _text(record.get("source_order_id"))
         origin = _inbox_for_record(base, "orders", order_id) if order_id else None
         if origin and _text(origin.get("document_type")) == "purchase_order":

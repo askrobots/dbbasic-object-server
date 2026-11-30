@@ -245,15 +245,23 @@ def test_a_confirmation_that_differs_from_the_order_is_shown_not_applied(trade):
     network, buyer, seller = trade
     po, _, po_doc = purchase_order(buyer, seller)
     sale_id = only(seller.records("exchange_inbox"), document_id=po_doc)["mapped_record_id"]
-    put(seller, "orders", sale_id, {"total_cents": 99999})
+    widget = [l for l in seller.records("order_lines")
+              if l["order_id"] == sale_id and l["description"] == "Widget"][0]
+    put(seller, "order_lines", widget["id"], {"quantity": 10})
+    # The totals handler is a reaction (off here); stamp what it would.
+    put(seller, "orders", sale_id, {"subtotal_cents": 19500, "total_cents": 19500})
     conf_doc = sent_and_delivered(seller, "orders", sale_id, response="amended")
     row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
     assert row["mapping_status"] == "needs_attention"
-    assert "amended" in row["mapping_reason"] and "99999" in row["mapping_reason"]
+    assert "amended" in row["mapping_reason"] and "19500" in row["mapping_reason"]
     assert get(buyer, "orders", po["id"])["total_cents"] == "23200", "our order is not rewritten"
 
 
-def test_an_order_whose_lines_do_not_add_up_is_flagged(trade):
+def test_an_order_whose_stored_total_disagrees_with_its_lines_is_not_sent(trade):
+    """The totals handlers are reactions, off on a stock box: a line edited
+    after the total leaves the total stale. Sending either number would put
+    one in the partner's books that ours cannot reproduce, so the send is
+    refused naming both, and nothing is queued."""
     network, buyer, seller = trade
     order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-ODD",
                                      "customer_name": "S", "currency": "EUR",
@@ -261,8 +269,46 @@ def test_an_order_whose_lines_do_not_add_up_is_flagged(trade):
     create(buyer, "order_lines", {"order_id": order["id"], "description": "Widget",
                                   "quantity": 1, "unit_price_cents": 100, "tax_rate_bps": 2000})
     put(buyer, "orders", order["id"], {"subtotal_cents": 100, "tax_cents": 0, "total_cents": 100})
+    status, body = buyer.send("orders", order["id"], partner=seller.domain)
+    assert status == 409 and body["code"] == "totals_disagree", body
+    assert "is 100" in body["error"] and "come to 120" in body["error"]
+    assert buyer.records("exchange_outbox") == []
+    put(buyer, "orders", order["id"], {"tax_cents": 20, "total_cents": 120})
     doc = sent_and_delivered(buyer, "orders", order["id"], partner=seller.domain)
     row = only(seller.records("exchange_inbox"), document_id=doc)
+    assert row["mapping_status"] == "mapped", row["mapping_reason"]
+
+
+def test_an_order_with_no_totals_stamped_is_totalled_on_send(trade):
+    """A box with the totals handlers off never stamps a total. Phase 0
+    would have sent such an order for 0; the sender now stamps what the
+    handler would have, so its own order and the partner's agree."""
+    network, buyer, seller = trade
+    order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-RAW",
+                                     "customer_name": "S", "currency": "EUR",
+                                     "order_date": "2026-12-01"})
+    create(buyer, "order_lines", {"order_id": order["id"], "description": "Widget",
+                                  "quantity": "2.5", "unit_price_cents": 400, "tax_rate_bps": 2000})
+    doc = sent_and_delivered(buyer, "orders", order["id"], partner=seller.domain)
+    assert get(buyer, "orders", order["id"])["total_cents"] == "1200"
+    row = only(seller.records("exchange_inbox"), document_id=doc)
+    assert row["mapping_status"] == "mapped", row["mapping_reason"]
+    assert get(seller, "orders", row["mapped_record_id"])["total_cents"] == "1200"
+
+
+def test_a_received_order_whose_lines_do_not_add_up_is_flagged(trade):
+    """Our sender refuses to send such a thing; another engine might not.
+    The receiver checks on its own and still makes the draft, flagged."""
+    from test_exchange_protocol import envelope_from, post, wire_from
+    network, buyer, seller = trade
+    envelope = envelope_from(buyer, seller.domain, body={
+        "number": "PO-ODD", "issue_date": "2026-12-01", "currency": "EUR",
+        "lines": [{"line_id": "1", "description": "Widget", "quantity": "1",
+                   "unit_price_minor": 100, "line_extension_minor": 100, "tax_rate_bps": 2000}],
+        "totals": {"line_extension_minor": 100, "tax_minor": 0, "payable_minor": 100}})
+    status, answer = post(network, seller, wire_from(buyer, envelope))
+    assert status == 200, answer
+    row = only(seller.records("exchange_inbox"), document_id=envelope["id"])
     assert row["mapping_status"] == "needs_attention" and "come to 120" in row["mapping_reason"]
     assert row["mapped_record_id"], "the draft order is still made, for a person to look at"
 

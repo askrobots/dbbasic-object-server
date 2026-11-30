@@ -1,8 +1,8 @@
 {
   "id": "app-bills",
   "name": "Supplier Bills",
-  "version": "0.1.0",
-  "description": "What the business owes its suppliers (the payable side; app-invoices is what customers owe). supplier_bills and their lines, typed in by hand or made by app-exchange from a partner's signed invoice or credit note. A bill is received, approved and paid by people: nothing pays one automatically, and a bill that came through the exchange is the supplier's document, frozen from creation, so a disagreement is a dispute or a credit note. Approved bills are frozen but for their payment. Marking a bill paid is what lets app-exchange send the supplier a remittance. Three-way match against the purchase order and goods receipt, and posting bills to the books, are not built yet (docs/box-to-box-exchange.md, phase 1).",
+  "version": "0.2.0",
+  "description": "What the business owes its suppliers (the payable side; app-invoices is what customers owe). supplier_bills and their lines, typed in by hand or made by app-exchange from a partner's signed invoice or credit note. A bill is received, approved and paid by people: nothing pays one automatically, and a bill that came through the exchange is the supplier's document, frozen from creation, so a disagreement is a dispute or a credit note. Approved bills are frozen but for their payment. Marking a bill paid is what lets app-exchange send the supplier a remittance. Three-way match against the purchase order and goods receipt, and posting bills to the books, are not built yet (docs/box-to-box-exchange.md, phase 1). 0.2.0: supplier_bill_lines.unit_code, the unit the supplier billed in.",
   "compatibility": {"dbbasic_object_server": ">=0.1.0"},
   "dependencies": ["app-views", "app-nav"],
   "objects": [],
