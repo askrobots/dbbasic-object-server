@@ -480,3 +480,136 @@ def test_a_refund_cannot_cite_an_item_of_another_sale_or_more_than_was_sold(cafe
                               "refunded_on": "2026-11-30", "order_line_id": soup["id"],
                               "quantity": "2"})
     assert status == 409 and "more than was sold" in body["error"], body
+
+
+# --- 5. counter and pickup sales move stock when handed over ------------------------
+
+
+def _on_hand(box, product_id):
+    import object_stock
+    return object_stock.total_quantity(product_id, base_dir=box.data_dir)
+
+
+def _sales(box):
+    return [m for m in _rows(box, "stock_moves") if m["reason"] == "sale"]
+
+
+def _hand_over(box, sale, user="cara"):
+    return box.call(user, "POST", "/objects/action_counter_hand_over",
+                    {"order_id": sale["order_id"]})
+
+
+def test_a_counter_sale_moves_stock_when_it_is_handed_over(cafe):
+    """Corner Cup sold soup all day and the shelf never went down: only a
+    shipment ever moved stock, and a counter sale has none."""
+    _setting(cafe, "shop.stock_location", "shelf")
+    _setting(cafe, "shop.customer_location", "cust")
+    sale = _paid_sale(cafe, ("soup", "2"), ("tea", "1"))
+    assert _on_hand(cafe, "soup") == 20
+    status, body = _hand_over(cafe, sale)
+    assert status == 200, body
+    assert len(body["moved"]) == 2
+    assert _on_hand(cafe, "soup") == 18 and _on_hand(cafe, "tea") == 19
+    order = _get(cafe, "orders", sale["order_id"])
+    assert order["status"] == "collected" and order["collected_at"]
+    move = next(m for m in _sales(cafe) if m["product_id"] == "soup")
+    assert move["unit_cost_cents"] == "200"
+    assert f"orders/{sale['order_id']}:line/" in move["reference"]
+    # Again: nothing more leaves.
+    status, body = _hand_over(cafe, sale)
+    assert status == 200 and body["moved"] == []
+    assert _on_hand(cafe, "soup") == 18
+
+
+def test_a_hand_over_refuses_without_a_stock_location_and_moves_nothing(cafe):
+    sale = _paid_sale(cafe, ("soup", "1"))
+    status, body = _hand_over(cafe, sale)
+    assert status == 409 and "shop.stock_location" in body["error"], body
+    assert _sales(cafe) == []
+    assert _get(cafe, "orders", sale["order_id"])["status"] != "collected"
+
+
+def test_an_unpaid_counter_sale_is_not_handed_over(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    sale = _sell(cafe, ("soup", "1"))
+    status, body = _hand_over(cafe, sale)
+    assert status == 409 and body["owed_cents"] == 650, body
+    assert _sales(cafe) == []
+
+
+def test_a_voided_item_is_not_handed_over(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    status, body = _void(cafe, _line_of(cafe, sale, "tea")["id"])
+    assert status == 200, body
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_pay",
+                             {"order_id": sale["order_id"]})
+    assert status == 200, body
+    status, body = _hand_over(cafe, sale)
+    assert status == 200, body
+    assert [m["product_id"] for m in _sales(cafe)] == ["soup"]
+
+
+def test_a_shipment_after_a_hand_over_does_not_take_the_goods_off_the_shelf_again(cafe):
+    """Two paths to the same fact (the goods left): the shipment handler
+    subtracts what a hand-over already moved for the line."""
+    import object_execution
+    import python_object_runtime
+    _setting(cafe, "shop.stock_location", "shelf")
+    sale = _paid_sale(cafe, ("soup", "2"))
+    assert _hand_over(cafe, sale)[0] == 200
+    soup = _line_of(cafe, sale, "soup")
+    _put(cafe, "shipments", id="late-parcel", order_id=sale["order_id"],
+         direction="outbound", status="open", service="ground", ship_to_name="Guest")
+    _put(cafe, "shipment_lines", id="late-parcel-1", shipment_id="late-parcel",
+         order_line_id=soup["id"], product_id="soup", description="Soup", quantity="2")
+    for step in ("packed", "shipped"):
+        object_records.update_collection_record("shipments", "late-parcel", {"status": step},
+                                                base_dir=cafe.data_dir)
+    outcome = object_execution.execute_object(
+        python_object_runtime.PythonObjectRuntime(),
+        object_execution.ObjectExecutionRequest(
+            "system_order_fulfillment", method="EVENT",
+            payload={"collection": "shipments", "record_id": "late-parcel",
+                     "action": "update"}))
+    assert outcome.ok, outcome
+    assert _on_hand(cafe, "soup") == 18
+    assert len(_sales(cafe)) == 1
+
+
+def test_a_counter_hand_over_is_what_releases_an_online_hold():
+    """The hold an online order keeps is its lines less what moved for
+    them; a hand-over move names the order line, so it counts."""
+    import object_reservations
+    from decimal import Decimal
+    moves = [{"reference": "orders/o1:line/l1 WEB-1", "quantity": "2"},
+             {"reference": "shipments/s1:line/sl1", "quantity": "1"}]
+    shipment_lines = [{"id": "sl1", "order_line_id": "l2", "quantity": "1"}]
+    assert object_reservations.moved_by_line(moves, shipment_lines) == {
+        "l1": Decimal("2"), "l2": Decimal("1")}
+
+
+def test_setting_an_order_collected_moves_its_goods_when_reactions_run(monkeypatch):
+    """The other door: a counter order marked collected over the API, with
+    event handlers on, moves through system_counter_stock (same marker, so
+    the hand-over and the reaction cannot both move it)."""
+    monkeypatch.setenv("DBBASIC_ENABLE_EVENT_HANDLERS", "true")
+    with Sandbox(PACKAGES) as box:
+        box.add_user("shop", roles=["manager"])
+        _setting(box, "shop.auto_fulfill", "false")
+        _setting(box, "shop.stock_location", "shelf")
+        _put(box, "locations", id="shelf", name="Shelf", location_type="warehouse")
+        _put(box, "products", id="soup", name="Soup", price_cents="650",
+             product_type="physical", is_active="true")
+        _put(box, "stock_moves", product_id="soup", to_location_id="shelf",
+             quantity="5", reason="purchase", unit_cost_cents="200")
+        sale = _sell(box, ("soup", "1"), method="counter")
+        _pay(box, sale["invoice_id"], user="shop")
+        for step in ("confirmed", "preparing", "ready", "collected"):
+            current = _get(box, "orders", sale["order_id"])["status"]
+            if current == step:
+                continue
+            status, body = box.call("shop", "PUT", f"/collections/orders/records/{sale['order_id']}",
+                                    {"status": step})
+            assert status == 200, (step, body)
+        assert _on_hand(box, "soup") == 4

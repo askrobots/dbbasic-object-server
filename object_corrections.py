@@ -300,6 +300,37 @@ def voided(line: Mapping[str, Any], *, when: str, reason_code: str, by: str,
     return {k: v for k, v in out.items() if k in have}
 
 
+# --- goods leave the shelf at the counter ------------------------------------------
+
+
+def counter_marker(order_id: str, line_id: str) -> str:
+    """The provenance a move carries when it takes an order line's goods off
+    the shelf with no shipment (a counter hand-over, a remake's waste).
+    object_reservations.moved_by_line reads it, so a hold becomes the move
+    and a shipment later finds the line already moved."""
+    return f"orders/{text(order_id)}:line/{text(line_id)}"
+
+
+COUNTER_METHODS = ("counter", "pickup")
+
+
+def to_move(lines: Iterable[Mapping[str, Any]], moved: Mapping[str, Decimal],
+            tracked: Mapping[str, bool]) -> list[tuple[dict, Decimal]]:
+    """[(line, quantity still to leave the shelf)] for a hand-over: each
+    line of a tracked product, less what has already moved for it (by a
+    shipment, an earlier hand-over or a remake's waste). Voided lines are
+    quantity zero and move nothing."""
+    out = []
+    for line in lines:
+        product_id = text(line.get("product_id"))
+        if not product_id or not tracked.get(product_id):
+            continue
+        rest = qty(line.get("quantity")) - moved.get(text(line.get("id")), Decimal("0"))
+        if rest > 0:
+            out.append((dict(line), rest))
+    return out
+
+
 # --- corrections after payment cite the line, and never exceed it ----------------
 
 

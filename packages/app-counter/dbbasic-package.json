@@ -1,8 +1,8 @@
 {
   "id": "app-counter",
   "name": "Counter",
-  "version": "0.2.0",
-  "description": "Counter service after the sale: voids, corrections, goodwill, remakes and waste, for a cafe or any shop that hands things over the counter. Built from what a Haiku simulation of a counter cafe (Corner Cup) found: paid lines edited in place on the order and the invoice separately, voids that left the invoice billing the item, refunds with no line and no reason code, and staff who all used the owner's login. The doctrine it applies: an issued or paid document is not edited in place, corrections are new records citing the line they correct (docs/logic-decisions.md #3), and a void is the one change an unpaid line takes, on both documents at once. 0.1.0: correction_reasons (the reason codes, as data a manager extends) and action_counter_void (a cashier takes an item off an unpaid sale with a reason; the order line and the invoice line billing it go to zero together and both documents' totals are restated by exactly that line). 0.2.0: corrections after payment cite the item. action_counter_correct records a line refund (refunds v6: order_line_id, quantity, reason_code, approved_by) or a credit note (an invoices row of doc_type credit_note naming the invoice it credits, its line citing the order line), priced as the line was; a cashier corrects up to counter.refund_approval_threshold_cents (unset is 0) and above it, or for a needs_manager reason, cites a counter_approvals row a shift lead, manager or owner gave, spent once. The ledger locked checks refuse more than was sold, refunds and credit notes together. action_counter_pay lets a cashier record a payment at the counter without the invoice update power a payments grant would need.",
+  "version": "0.3.0",
+  "description": "Counter service after the sale: voids, corrections, goodwill, remakes and waste, for a cafe or any shop that hands things over the counter. Built from what a Haiku simulation of a counter cafe (Corner Cup) found: paid lines edited in place on the order and the invoice separately, voids that left the invoice billing the item, refunds with no line and no reason code, and staff who all used the owner's login. The doctrine it applies: an issued or paid document is not edited in place, corrections are new records citing the line they correct (docs/logic-decisions.md #3), and a void is the one change an unpaid line takes, on both documents at once. 0.1.0: correction_reasons (the reason codes, as data a manager extends) and action_counter_void (a cashier takes an item off an unpaid sale with a reason; the order line and the invoice line billing it go to zero together and both documents' totals are restated by exactly that line). 0.2.0: corrections after payment cite the item. action_counter_correct records a line refund (refunds v6: order_line_id, quantity, reason_code, approved_by) or a credit note (an invoices row of doc_type credit_note naming the invoice it credits, its line citing the order line), priced as the line was; a cashier corrects up to counter.refund_approval_threshold_cents (unset is 0) and above it, or for a needs_manager reason, cites a counter_approvals row a shift lead, manager or owner gave, spent once. The ledger locked checks refuse more than was sold, refunds and credit notes together. action_counter_pay lets a cashier record a payment at the counter without the invoice update power a payments grant would need. 0.3.0: counter and pickup sales move stock when they are handed over. action_counter_hand_over runs system_counter_stock's MOVE (one sale move per line, from shop.stock_location, marked orders/{order}:line/{line}, for whatever has not already left by a shipment, an earlier hand-over or a remake's waste) and only then marks the order collected; system_counter_stock also HANDLES orders updated to collected. object_reservations reads the marker, so an online order's hold becomes the move, and app-shipping's order fulfillment subtracts it, so nothing leaves the shelf twice. Corner Cup's counter sales never moved stock without auto_fulfill, a stock location and a shipment.",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },
@@ -10,7 +10,8 @@
     "app-orders",
     "app-invoices",
     "app-payments",
-    "app-settings"
+    "app-settings",
+    "app-catalog"
   ],
   "objects": [
     {
@@ -24,6 +25,14 @@
     {
       "id": "action_counter_pay",
       "path": "objects/action/counter_pay.py"
+    },
+    {
+      "id": "system_counter_stock",
+      "path": "objects/system/counter_stock.py"
+    },
+    {
+      "id": "action_counter_hand_over",
+      "path": "objects/action/counter_hand_over.py"
     }
   ],
   "schemas": [

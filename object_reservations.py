@@ -99,6 +99,16 @@ STOCKED_TYPES = ("physical", "asset", "")
 # system_order_fulfillment's per-line provenance marker on a sale move.
 _MOVE_MARKER = re.compile(r"shipments/[^:\s]+:line/([^\s\]]+)")
 
+# app-counter's marker on a move that took an ORDER LINE's goods off the
+# shelf with no shipment: a counter or pickup hand-over, or the waste move
+# of a remade item (object_corrections.counter_marker). It names the order
+# line itself, so the move's own quantity is what moved for that line.
+# Corner Cup found counter sales never moved stock at all unless the shop
+# had auto_fulfill, shop.stock_location and a shipment; a hand-over is the
+# moment the goods leave, and the hold becomes this move the same way it
+# becomes a shipment's -- read off the move, never off the status.
+_COUNTER_MARKER = re.compile(r"(?<![\w/])orders/[^:\s]+:line/([^\s\]]+)")
+
 _TRUE = ("true", "1", "yes", "on")
 
 
@@ -203,12 +213,18 @@ def low_stock_threshold(base_dir: Path | str) -> int:
 
 
 def moved_by_line(moves: Iterable[dict], shipment_lines: Iterable[dict]) -> dict[str, Decimal]:
-    """{order_line_id: quantity whose sale move has been written}."""
+    """{order_line_id: quantity whose move off the shelf has been written}:
+    shipment lines whose sale move carries their marker, plus moves that
+    name the order line directly (a counter hand-over, a remake's waste)."""
     moved_lines = set()
-    for move in moves:
-        for match in _MOVE_MARKER.finditer(_text(move.get("reference"))):
-            moved_lines.add(match.group(1))
     out: dict[str, Decimal] = {}
+    for move in moves:
+        reference = _text(move.get("reference"))
+        for match in _MOVE_MARKER.finditer(reference):
+            moved_lines.add(match.group(1))
+        for match in _COUNTER_MARKER.finditer(reference):
+            key = match.group(1)
+            out[key] = out.get(key, Decimal("0")) + _qty(move.get("quantity"))
     for line in shipment_lines:
         if _text(line.get("id")) in moved_lines and _text(line.get("order_line_id")):
             key = _text(line.get("order_line_id"))

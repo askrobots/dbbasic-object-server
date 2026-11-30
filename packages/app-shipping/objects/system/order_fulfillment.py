@@ -279,6 +279,22 @@ def _move_stock(base, shipment, order, moves):
     warning = ""
     uncosted = []
     today = _text(shipment.get("shipped_on")) or date.today().isoformat()
+    # What has already left the shelf for each order line, by any path: an
+    # earlier shipment's moves and app-counter's hand-over or remake moves
+    # (object_reservations.moved_by_line, the fold the stock holds use). A
+    # counter sale handed over and THEN shipped by shop_fulfillment's auto
+    # path must not leave the shelf twice (the Corner Cup finding).
+    import object_reservations
+    already = object_reservations.moved_by_line(moves, _ledger("shipment_lines", base) or [])
+    ordered = {}
+    try:
+        for row in object_records.read_collection_records("order_lines", base_dir=base):
+            if _text(row.get("order_id")) == _text(order.get("id")):
+                ordered[_text(row.get("id"))] = _quantity(row.get("quantity"))
+    except object_collections.CollectionNotFoundError:
+        pass
+    except Exception as exc:
+        raise LedgerUnreadable(f"order_lines: {str(exc)[:160]}") from exc
     for line in _lines_of(base, shipment["id"]):
         product_id = _text(line.get("product_id"))
         if not product_id:
@@ -290,12 +306,19 @@ def _move_stock(base, shipment, order, moves):
             warning = ("shop.stock_location is not configured, so nothing "
                        "left the shelf; the shipment still stands")
             break
+        quantity = _quantity(_text(line.get("quantity")) or "1")
+        order_line_id = _text(line.get("order_line_id"))
+        if order_line_id in ordered:
+            left = ordered[order_line_id] - already.get(order_line_id, Decimal(0))
+            quantity = min(quantity, max(left, Decimal(0)))
+            if quantity <= 0:
+                continue                  # handed over at the counter already
         move = {
             "id": object_ids.new_uuid4(),
             "product_id": product_id,
             "from_location_id": from_location,
             "to_location_id": to_location,
-            "quantity": _text(line.get("quantity")) or "1",
+            "quantity": _number(quantity),
             "reason": "sale",
             "reference": f"{marker} {_text(order.get('number'))}".strip(),
             "occurred_at": today,
@@ -313,6 +336,8 @@ def _move_stock(base, shipment, order, moves):
         object_records.create_collection_record(
             "stock_moves", move, base_dir=base, actor=ACTOR)
         existing.append(marker)
+        if order_line_id:
+            already[order_line_id] = already.get(order_line_id, Decimal(0)) + quantity
         moved += 1
     if uncosted and not warning:
         warning = (f"{len(uncosted)} sale move(s) could not be costed: the "
