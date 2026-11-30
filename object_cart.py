@@ -26,7 +26,10 @@ be thousands of dead products nobody can sell. So a line carries
 instruction with a price delta, which is why the delta lives on the line
 rather than in the price book. The delta is money and goes through the
 same single fold as everything else; the note is not money and moves no
-total anywhere.
+total anywhere. What a delta COSTS is never the basket's to say: the
+product declares its extras and their prices (`declared_modifiers`), a
+line names the ones it carries, and the price is looked up -- the basket
+is public, and a price a request states is a price a stranger states.
 
 **Availability is decided at checkout, never at add.** Reserving stock
 when somebody drops a thing in a basket is how a shop shows "sold out"
@@ -41,6 +44,7 @@ callers restates; nothing else is allowed to add up its own version.
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
@@ -265,6 +269,221 @@ def checkout_totals(items: list[dict], *, tax_rate_bps: Any = 0,
     }
 
 
+# --- what a public basket may say about money ---------------------------------
+#
+# action_cart is a PUBLIC object, so every number a request can put on a line
+# is a number a stranger can put on a line. The rule these helpers enforce is
+# the one the cart_items schema always claimed and the cart never did: the
+# request may say WHICH extra and HOW MANY, never what anything costs.
+
+# A unit that is a count, not a measure. Blank is the ordinary case and means
+# "each": a latte is sold in lattes.
+COUNTED_UNITS = ("", "each", "ea", "item", "items", "unit", "units", "pc",
+                 "pcs", "piece", "pieces")
+
+
+def declared_modifiers(product: dict | None) -> dict[str, int]:
+    """The priced extras a product's seller has declared: {label: cents}.
+
+    products.modifiers is a small JSON object -- {"Oat milk": 60,
+    "Extra shot": 80, "No onions": 0}. Read here so the cart, the checkout
+    and the page agree about what an extra is and what it costs.
+
+    FAILS CLOSED. Unparseable JSON, a non-object, a negative or
+    non-integer price all declare NOTHING for that entry rather than
+    something: a mistyped brace must cost the shop an extra it cannot sell,
+    never sell one at a price nobody set. A blank label is dropped for the
+    same reason -- it cannot be chosen by name.
+    """
+    raw = _text((product or {}).get("modifiers"))
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    declared: dict[str, int] = {}
+    for label, cents in parsed.items():
+        name = _text(label)
+        if not name or isinstance(cents, bool):
+            continue
+        try:
+            amount = int(_text(cents))
+        except (TypeError, ValueError):
+            continue
+        if amount < 0:
+            continue
+        declared[name] = amount
+    return declared
+
+
+def chosen_modifiers(value: Any) -> list[str]:
+    """The extras a request names, as a list of labels in the order given.
+
+    A JSON list from an API client, or one comma-separated string from a
+    form post. Duplicates collapse: "oat milk, oat milk" is one lot of oat
+    milk, not a way to be charged twice.
+    """
+    if isinstance(value, (list, tuple)):
+        parts = [_text(part) for part in value]
+    else:
+        raw = _text(value)
+        if raw.startswith("["):
+            try:
+                loaded = json.loads(raw)
+            except (TypeError, ValueError):
+                loaded = None
+            if isinstance(loaded, list):
+                return chosen_modifiers(loaded)
+        parts = [_text(part) for part in raw.split(",")]
+    seen: list[str] = []
+    for part in parts:
+        if part and part.casefold() not in [s.casefold() for s in seen]:
+            seen.append(part)
+    return seen
+
+
+def price_modifiers(product: dict | None, names: list[str]) -> tuple[list[str], int, list[str]]:
+    """(labels as the seller spelled them, total cents, unknown names).
+
+    Matching is case-insensitive, and the label handed back is the
+    SELLER's spelling, so the kitchen ticket reads "Oat milk" whatever the
+    shopper typed. Any unknown name is returned rather than ignored: an
+    extra the shop does not offer is a refusal, not a free extra.
+    """
+    declared = declared_modifiers(product)
+    by_fold = {label.casefold(): label for label in declared}
+    labels, unknown, total = [], [], 0
+    for name in names:
+        label = by_fold.get(_text(name).casefold())
+        if label is None:
+            unknown.append(_text(name))
+            continue
+        labels.append(label)
+        total += declared[label]
+    return labels, total, unknown
+
+
+def note_names_a_priced_extra(note: Any, product: dict | None,
+                              chosen: list[str]) -> str:
+    """The priced extra a line note asks for by name without choosing it,
+    or "".
+
+    "oat milk" typed into the note of a latte whose seller charges 60c for
+    oat milk is the shopper getting it free: the cook reads the note, and
+    the note is never money. This catches the plain case -- a part of the
+    note (split on commas, semicolons and new lines) that IS a priced
+    extra's label, optionally after "with", "add", "plus" or "+" -- and
+    nothing cleverer. It is a guard against the obvious, not a parser:
+    "no oat milk" is an instruction and passes, and so would a paraphrase.
+    """
+    declared = {label.casefold(): cents
+                for label, cents in declared_modifiers(product).items()}
+    picked = {name.casefold() for name in chosen}
+    text = _text(note)
+    for separator in (";", "\n"):
+        text = text.replace(separator, ",")
+    for part in text.split(","):
+        phrase = part.strip().casefold()
+        for prefix in ("+", "with ", "add ", "plus ", "extra "):
+            if phrase.startswith(prefix) and phrase[len(prefix):].strip() in declared:
+                phrase = phrase[len(prefix):].strip()
+                break
+        if phrase and declared.get(phrase, 0) > 0 and phrase not in picked:
+            return next(label for label in declared_modifiers(product)
+                        if label.casefold() == phrase)
+    return ""
+
+
+def sold_by_measure(product: dict | None) -> bool:
+    """Does this product sell in fractions -- 1.5 kg, 2.5 hours?
+
+    Only when its seller gave it a unit that is a MEASURE. A blank unit,
+    or "each", is a count, and a count is whole: 0.001 of a 400c latte
+    rounds to a 0c line, and the kitchen still makes a whole latte.
+    """
+    return _text((product or {}).get("unit")).casefold() not in COUNTED_UNITS
+
+
+def quantity_problem(quantity: Any, product: dict | None,
+                     unit_price_cents: Any = None) -> str:
+    """Why this quantity cannot go on a line of this product, or "".
+
+    Finite and positive always. Whole unless the product is sold by
+    measure. And never so small that the line rounds to nothing while the
+    product has a price: a line that costs 0 is goods handed over free.
+    """
+    raw = _text(quantity)
+    try:
+        amount = Decimal(raw)
+    except (InvalidOperation, TypeError, ValueError):
+        return "The quantity must be a number."
+    if not amount.is_finite() or amount <= 0:
+        return "The quantity must be a number above zero."
+    name = _text((product or {}).get("name")) or "This"
+    if amount != amount.to_integral_value() and not sold_by_measure(product):
+        return f"{name} is sold in whole numbers, not {raw}."
+    price = _int((product or {}).get("price_cents")
+                 if unit_price_cents is None else unit_price_cents)
+    if price > 0 and line_total_cents(amount, price) <= 0:
+        return f"{raw} is too small a quantity of {name} to charge for."
+    return ""
+
+
+def line_money_problems(items: list[dict], products: dict[str, dict]
+                        ) -> tuple[list[dict], list[dict]]:
+    """(modifier price changes, lines that cannot be sold as they stand).
+
+    The basket stamps an extra's price when the line goes in, exactly as
+    it stamps the product's, and for the same reason: a price that moves
+    while somebody shops must be SHOWN, not quietly applied. So a line
+    whose extras now cost something else comes back as a change, in the
+    same shape price_changes uses, plus `kind: "modifier"`.
+
+    A line is refused outright when its money cannot be reproduced from
+    what the shop declares: an extra the product no longer offers, a
+    delta with no declared extra behind it (a basket written before
+    extras were declared, or one a client priced itself), or a quantity
+    quantity_problem refuses. Those are not disagreements to confirm --
+    there is no shop price to agree to -- so they land beside the
+    withdrawn products and the shopper removes the line.
+    """
+    changed, refused = [], []
+    for item in items:
+        product_id = _text(item.get("product_id"))
+        product = products.get(product_id)
+        if product is None or _num(item.get("quantity")) <= 0:
+            continue
+        description = _text(item.get("description")) or _text(product.get("name"))
+        problem = quantity_problem(item.get("quantity"), product)
+        if problem:
+            refused.append({"cart_item_id": _text(item.get("id")),
+                            "product_id": product_id, "description": description,
+                            "reason": problem})
+            continue
+        names = chosen_modifiers(item.get("modifiers"))
+        labels, live, unknown = price_modifiers(product, names)
+        stamped = _int(item.get("modifier_cents"))
+        if unknown:
+            refused.append({"cart_item_id": _text(item.get("id")),
+                            "product_id": product_id, "description": description,
+                            "reason": f"no longer offered: {', '.join(unknown)}"})
+        elif not names and stamped:
+            refused.append({"cart_item_id": _text(item.get("id")),
+                            "product_id": product_id, "description": description,
+                            "reason": "carries a price for an extra this shop "
+                                      "does not offer"})
+        elif stamped != live:
+            changed.append({"cart_item_id": _text(item.get("id")),
+                            "product_id": product_id, "description": description,
+                            "kind": "modifier", "modifiers": labels,
+                            "was_cents": stamped, "now_cents": live,
+                            "direction": "up" if live > stamped else "down"})
+    return changed, refused
+
+
 def price_changes(items: list[dict], products: dict[str, dict]) -> list[dict]:
     """Lines whose product now costs something else than when it went in.
 
@@ -386,7 +605,12 @@ def checkout_blockers(items: list[dict], products: dict[str, dict],
                              "description": _text(product.get("name")),
                              "reason": "no longer for sale"})
 
-    changes = price_changes(items, products)
+    # Extras and quantities are money too: a changed extra is a price
+    # change the shopper confirms, an unreproducible one is a line that
+    # cannot be sold (line_money_problems).
+    modifier_changed, unsellable = line_money_problems(items, products)
+    inactive.extend(unsellable)
+    changes = price_changes(items, products) + modifier_changed
     short = availability(items, on_hand, tracked=tracked)
     empty = not [i for i in items if _num(i.get("quantity")) > 0]
 

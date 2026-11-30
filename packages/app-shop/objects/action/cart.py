@@ -52,9 +52,30 @@ basket must not require an account), so anything the request can put into
 money is something a stranger can put into money, and "-500" would be a
 shopper pricing their own lunch. A genuine discount is a pricing decision
 that belongs in the price book or in a variant with its own price, never
-in a field the buyer fills in. When a modifier PICKER eventually exists,
-its prices must be looked up server-side from whatever lists them -- the
-request may say which modifier, never what it costs.
+in a field the buyer fills in.
+
+**The request says which extra, never what it costs.** The paragraph above
+used to end "when a modifier picker eventually exists, its prices must be
+looked up server-side", and until then the request's own `modifier_cents`
+was trusted as long as it was not negative -- so a latte with
+`line_note: "oat milk", modifier_cents: 0` went through checkout at the
+plain price, and the cook, who reads the note, made the oat latte. A café
+run found it. Now the product declares its extras and their prices
+(products.modifiers, {"Oat milk": 60}), the request names them
+(`modifiers: ["Oat milk"]`, or "Oat milk, Extra shot" from a form), and the
+line's modifier_cents is the sum this object looks up. A request that
+still sends modifier_cents is refused unless it is exactly that sum, so an
+older client that sent the right number keeps working and one that sent
+its own number is told the shop's. An unknown extra is refused with the
+list of real ones. A note that simply IS a priced extra's label ("oat
+milk", "+ extra shot") is refused too, because the note reaches the cook
+and is never money; it is a guard against the obvious case, not a parser.
+
+**A quantity is money as well.** 0.001 of a 400c latte rounded to a 0c
+line and checked out as a free order, with a whole latte on the ticket.
+A quantity must be finite and above zero, whole unless the product is
+sold by measure (a unit such as kg or hour, object_cart.sold_by_measure),
+and never so small that a priced line rounds to nothing.
 """
 
 import json
@@ -69,6 +90,9 @@ ACTOR = "action_cart"
 ACTIONS = ("get", "add", "set", "remove", "clear")
 
 INACTIVE = ("false", "0", "no", "off")
+
+# order_lines.line_note's max_length, which the extras and the note share.
+NOTE_LIMIT = 300
 
 
 def _base_dir():
@@ -154,15 +178,29 @@ def _modifier_cents(value):
         return None
 
 
-def _same_line(item, product_id, note, modifier):
+def _extras_key(labels):
+    return sorted(label.casefold() for label in labels)
+
+
+def _same_line(item, product_id, note, labels):
     """Is this basket line the same THING as what is being added?
 
-    Product, instruction and delta all three. Two burgers where one has no
+    Product, instruction and extras all three. Two burgers where one has no
     onions are two lines, because they are two things to make.
     """
     return (_text(item.get("product_id")) == product_id
             and _text(item.get("line_note")) == note
-            and _modifier_cents(item.get("modifier_cents")) == modifier)
+            and _extras_key(object_cart.chosen_modifiers(item.get("modifiers")))
+            == _extras_key(labels))
+
+
+def _offered(product):
+    """The extras a refusal names, so a "no" says what to send instead."""
+    declared = object_cart.declared_modifiers(product)
+    if not declared:
+        return "this product takes no priced extras"
+    return "this product offers " + ", ".join(
+        f"{label} ({cents / 100:.2f})" for label, cents in declared.items())
 
 
 def _find_cart(base, token):
@@ -188,6 +226,14 @@ def _items_of(base, cart_id):
 
 def _state(base, cart, items):
     summary = object_cart.totals(items)
+    # The extras each line carries, by name, beside the money they cost --
+    # only on lines that have any, so a basket without extras reads exactly
+    # as it always has.
+    extras = {_text(item.get("id")): object_cart.chosen_modifiers(item.get("modifiers"))
+              for item in items}
+    for line in summary["lines"]:
+        if extras.get(line["cart_item_id"]):
+            line["modifiers"] = extras[line["cart_item_id"]]
     return {"ok": True, "cart_id": cart["id"],
             "session_token": _text(cart.get("session_token")),
             "status": _text(cart.get("status")), **summary}
@@ -254,9 +300,7 @@ def POST(request):
                          "not one the basket asks for."}
 
     if action == "add":
-        # Product, instruction and delta: same three, same line.
-        existing = next((i for i in items
-                         if _same_line(i, product_id, note, modifier)), None)
+        existing = None          # found below, once the extras are priced
     elif cart_item_id:
         existing = next((i for i in items
                          if _text(i.get("id")) == cart_item_id), None)
@@ -320,9 +364,74 @@ def POST(request):
                 "product_id": product_id,
                 "options": choices}
 
-    wanted = object_cart._num(request.get("quantity"), 1)
+    asked_quantity = object_cart._num(request.get("quantity"), 1)
+    if not asked_quantity.is_finite():
+        return {"status": 400, "error": "The quantity must be a number."}
+    if action == "set" and asked_quantity <= 0:
+        # Setting a line to nothing removes it: nothing about its extras or
+        # its note can stop a shopper taking a thing OUT of a basket.
+        if existing:
+            # access: guest basket: found by its unguessable session_token; its items are the basket's own
+            object_records.delete_collection_record(
+                "cart_items", existing["id"], base_dir=base, actor=ACTOR)
+            items = [i for i in items if i["id"] != existing["id"]]
+        return _state(base, cart, items)
+
+    # THE EXTRAS, PRICED HERE. The request names them; what they cost is
+    # what the product declares (see the module docstring). On `set` an
+    # unstated list keeps the line's own.
+    if action == "add" or "modifiers" in request or existing is None:
+        names = object_cart.chosen_modifiers(request.get("modifiers"))
+    else:
+        names = object_cart.chosen_modifiers(existing.get("modifiers"))
+    labels, modifier_price, unknown = object_cart.price_modifiers(product, names)
+    if unknown:
+        return {"status": 400,
+                "error": f"{_text(product.get('name')) or product_id} has no extra "
+                         f"called {', '.join(unknown)}; {_offered(product)}.",
+                "modifiers": object_cart.declared_modifiers(product)}
+    if (_text(request.get("modifier_cents"))
+            and modifier != modifier_price):
+        return {"status": 400,
+                "error": f"An extra's price is the shop's, not the basket's: "
+                         f"name the extra in `modifiers` and it is priced for "
+                         f"you ({modifier_price} for what this line names; "
+                         f"{_offered(product)}).",
+                "modifier_cents": modifier_price,
+                "modifiers": object_cart.declared_modifiers(product)}
+    modifier = modifier_price
+    stated_note = (note if (action == "add" or "line_note" in request)
+                   else _text((existing or {}).get("line_note")))
+    asked = object_cart.note_names_a_priced_extra(stated_note, product, labels)
+    if asked:
+        cents = object_cart.declared_modifiers(product)[asked]
+        return {"status": 400,
+                "error": f"{asked} is an extra this shop charges "
+                         f"{cents / 100:.2f} for: choose it in `modifiers` "
+                         f"rather than writing it in the note.",
+                "modifiers": object_cart.declared_modifiers(product)}
+
+    if len("; ".join([*labels, stated_note] if stated_note else labels)) > NOTE_LIMIT:
+        # The extras and the note travel to the order line together
+        # (action_checkout's _kitchen_note), and order_lines.line_note holds
+        # 300 characters: refused here, where the shopper can shorten it,
+        # rather than at checkout with the order half written.
+        return {"status": 400,
+                "error": f"The extras and the note on this line come to more "
+                         f"than {NOTE_LIMIT} characters; shorten the note."}
+
+    if action == "add":
+        # Product, instruction and extras: same three, same line.
+        existing = next((i for i in items
+                         if _same_line(i, product_id, note, labels)), None)
+
+    wanted = asked_quantity
     if action == "add" and existing:
         wanted = object_cart._num(existing.get("quantity")) + wanted
+    if wanted > 0:
+        problem = object_cart.quantity_problem(wanted, product)
+        if problem:
+            return {"status": 400, "error": problem}
     if wanted <= 0:
         if existing:
             # access: guest basket: found by its unguessable session_token; its items are the basket's own
@@ -340,8 +449,9 @@ def POST(request):
         # shopper typed a minute ago.
         if "line_note" in request:
             changes["line_note"] = note
-        if "modifier_cents" in request:
+        if "modifier_cents" in request or "modifiers" in request:
             changes["modifier_cents"] = str(modifier)
+            changes["modifiers"] = json.dumps(labels) if labels else ""
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
         object_records.update_collection_record(
             "cart_items", existing["id"], changes,
@@ -362,6 +472,9 @@ def POST(request):
              # What was asked for on this line, and what asking cost.
              "line_note": note,
              "modifier_cents": str(modifier),
+             # Which extras, so checkout can re-price them and the cook is
+             # told what was paid for.
+             "modifiers": json.dumps(labels) if labels else "",
              "owner_id": _text(cart.get("owner_id"))},
             base_dir=base, actor=ACTOR)
         items.append(item)

@@ -266,7 +266,9 @@ def _shop(env, *settings):
     env.create("products", {
         "id": "p2", "name": "Loose tea (kg)", "sku": "P2",
         "product_type": "service", "price_cents": "333", "currency": "USD",
-        "is_active": "true", "owner_id": "shop"})
+        # Sold by the kilo: a basket takes a fractional quantity only of
+        # a product whose unit is a measure (object_cart.sold_by_measure).
+        "unit": "kg", "is_active": "true", "owner_id": "shop"})
 
 
 def _checkout(env, *, session="s1", product_id="p1", quantity="1", **payload):

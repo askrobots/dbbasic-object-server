@@ -90,12 +90,12 @@ def run(objects_root, object_id, method, payload):
 
 # --- fixtures shaped like a small café ---------------------------------------
 
-def product(data_dir, product_id, name, cents=1200):
+def product(data_dir, product_id, name, cents=1200, **fields):
     return object_records.create_collection_record(
         "products",
         {"id": product_id, "name": name, "sku": product_id.upper(),
          "product_type": "physical", "price_cents": str(cents),
-         "currency": "USD", "is_active": "true", "owner_id": "shop"},
+         "currency": "USD", "is_active": "true", "owner_id": "shop", **fields},
         base_dir=data_dir)
 
 
@@ -207,16 +207,19 @@ def test_a_modifier_reaches_the_basket_the_order_and_the_invoice(
     the invoice's own lines add up to the invoice.
     """
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
-    product(data_dir, "latte", "Latte", 400)
+    product(data_dir, "latte", "Latte", 400, modifiers='{"Oat milk": 60}')
     stock_in(data_dir, "latte", 20)
 
     # Two lattes with oat milk: 2 x (400 + 60), because two oat lattes are
-    # two lots of oat milk.
+    # two lots of oat milk. The extra is NAMED; its price is the product's.
+    # (A client that also states the right modifier_cents is still served.)
     basket = cart(objects_root, "add", product_id="latte", quantity="2",
-                  line_note="oat milk", modifier_cents="60")
+                  line_note="extra hot", modifiers=["oat milk"],
+                  modifier_cents="60")
     assert basket["subtotal_cents"] == 920
     assert basket["lines"][0]["modifier_cents"] == 60
-    assert basket["lines"][0]["line_note"] == "oat milk"
+    assert basket["lines"][0]["modifiers"] == ["Oat milk"]
+    assert basket["lines"][0]["line_note"] == "extra hot"
 
     preview = checkout(objects_root, preview="true")
     assert preview["total_cents"] == 920
@@ -232,6 +235,8 @@ def test_a_modifier_reaches_the_basket_the_order_and_the_invoice(
 
     line = rows(data_dir, "order_lines")[0]
     assert line["modifier_cents"] == "60"
+    # The cook is told what was paid for, ahead of what was typed.
+    assert line["line_note"] == "Oat milk; extra hot"
     assert line["unit_price_cents"] == "400"      # the catalogue price, kept
     assert line["line_total_cents"] == "920"      # with the delta inside it
 
@@ -241,6 +246,7 @@ def test_a_modifier_reaches_the_basket_the_order_and_the_invoice(
     # ordinary quantity x price document that multiplies out -- and so a
     # restatement by invoice_totals could never drop the delta.
     assert invoice_line["unit_price_cents"] == "460"
+    assert invoice_line["description"] == "Latte (Oat milk +0.60)"
     assert invoice_line["line_total_cents"] == "920"
     assert invoice["total_cents"] == "920"
     assert (sum(int(row["line_total_cents"]) for row in rows(data_dir, "invoice_lines"))
@@ -318,7 +324,8 @@ def test_the_shop_page_takes_a_note_and_shows_it_back(tmp_path, monkeypatch):
     bottom of a checkout cannot say which burger it meant.
     """
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
-    product(data_dir, "burger", "Burger", 900)
+    product(data_dir, "burger", "Burger", 900,
+            modifiers='{"Extra cheese": 150}')
     stock_in(data_dir, "burger", 20)
 
     body = run(objects_root, "site_shop", "GET",
@@ -329,11 +336,11 @@ def test_the_shop_page_takes_a_note_and_shows_it_back(tmp_path, monkeypatch):
     assert 'name="modifier_cents"' not in body
 
     cart(objects_root, "add", product_id="burger", quantity="1",
-         line_note="no onions", modifier_cents="150")
+         line_note="no onions", modifiers="Extra cheese")
     body = run(objects_root, "site_shop", "GET",
                {"_cookies": {"cart": TOKEN}})["body"]
     assert "no onions" in body
-    assert "+1.50 each" in body
+    assert "Extra cheese +1.50 each" in body
     # The Update button says WHICH line, now that two can share a product.
     assert 'name="cart_item_id"' in body
 

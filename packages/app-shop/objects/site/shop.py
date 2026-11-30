@@ -490,7 +490,9 @@ def _line_extras(line):
     if note:
         blocks += f'<span class="line-note">{_esc(note)}</span>'
     if modifier:
-        blocks += (f'<span class="line-modifier">+{_money(modifier)} each'
+        named = ', '.join(line.get('modifiers') or [])
+        blocks += (f'<span class="line-modifier">'
+                   f'{_esc(named + " ") if named else ""}+{_money(modifier)} each'
                    f'</span>')
     return blocks
 
@@ -778,6 +780,10 @@ def _handle(request):
             # action_cart to blank a note the shopper typed, which is
             # what "stated" versus "omitted" means over there.
             payload["line_note"] = form.get("line_note")
+            # The extras by NAME, if a form offers them; action_cart prices
+            # them from the product. Never a price from the page.
+            if form.get("modifiers"):
+                payload["modifiers"] = form.get("modifiers")
         if form.get("cart_item_id"):
             payload["cart_item_id"] = form.get("cart_item_id")
         result = _call("action_cart", payload)

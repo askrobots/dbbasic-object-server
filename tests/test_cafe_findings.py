@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+import object_records
 from scripts.try_package import Sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +29,7 @@ def _soon(hours=3):
 
 @pytest.fixture()
 def cafe():
-    with Sandbox(["app-shop", "app-pickup"]) as box:
+    with Sandbox(["app-shop", "app-pickup", "app-promotions"]) as box:
         box.add_user("alice")
         box.add_user("mallory")
         box.add_user("maria", roles=["manager"])
@@ -110,3 +111,145 @@ def test_the_withdrawn_slot_grant_is_retracted_so_an_upgrade_removes_it():
     for rule in fragment["rules"]:
         if rule.get("collection") == "pickup_slots" and rule["principal"] == "registered":
             assert rule["actions"] == ["read"]
+
+
+# -- 2. nothing a shopper sends sets a price ----------------------------------
+
+TOKEN = "cafe-basket-token-0123456789abcdef"
+
+
+def _cart(box, token=TOKEN, **payload):
+    return box.call("anon", "POST", "/objects/action_cart",
+                    {"session_token": token, "action": "add", **payload})
+
+
+def _checkout(box, token=TOKEN, **payload):
+    return box.call("anon", "POST", "/objects/action_checkout",
+                    {"session_token": token, **payload})
+
+
+def _rows(box, collection):
+    return object_records.read_collection_records(collection, base_dir=box.data_dir)
+
+
+def _declare_oat_milk(box):
+    status, _ = box.call("admin", "PUT", "/collections/products/records/latte",
+                         {"modifiers": '{"Oat milk": 60, "No foam": 0}'})
+    assert status == 200
+
+
+def test_oat_milk_written_into_the_note_at_no_charge_is_refused(cafe):
+    """The café run's order: a latte, note "oat milk", modifier_cents 0.
+    The cook reads the note; the till read the 0."""
+    _declare_oat_milk(cafe)
+    status, body = _cart(cafe, product_id="latte", line_note="oat milk",
+                         modifier_cents="0")
+    assert status == 400 and "Oat milk" in body["error"]
+    assert _rows(cafe, "cart_items") == []
+
+
+def test_a_price_the_request_states_is_refused_unless_it_is_the_shops(cafe):
+    """A delta for an extra nobody declared, or the wrong price for one
+    that is declared, is a stranger pricing their own lunch."""
+    status, _ = _cart(cafe, product_id="latte", modifier_cents="1",
+                      line_note="extra shot")
+    assert status == 400
+    _declare_oat_milk(cafe)
+    status, body = _cart(cafe, product_id="latte", modifiers=["Oat milk"],
+                         modifier_cents="0")
+    assert status == 400 and body["modifier_cents"] == 60
+    status, body = _cart(cafe, product_id="latte", modifiers=["Soy milk"])
+    assert status == 400 and "Oat milk" in body["error"]
+    assert _rows(cafe, "cart_items") == []
+
+
+def test_a_named_extra_is_priced_by_the_shop_and_charged_at_checkout(cafe):
+    _declare_oat_milk(cafe)
+    status, body = _cart(cafe, product_id="latte", modifiers="oat milk, no foam")
+    assert status == 200, body
+    line = body["lines"][0]
+    assert (line["modifier_cents"], line["line_total_cents"]) == (60, 460)
+    assert line["modifiers"] == ["Oat milk", "No foam"]
+    status, body = _checkout(cafe, preview="true")
+    assert status == 200 and body["total_cents"] == 460
+
+
+def test_a_line_priced_by_its_client_before_the_fix_cannot_be_checked_out(cafe):
+    """A basket line already in the store with a delta no declared extra
+    explains is refused at checkout, not charged as it stands."""
+    _cart(cafe, product_id="latte")
+    item = _rows(cafe, "cart_items")[0]
+    object_records.update_collection_record(
+        "cart_items", item["id"], {"modifier_cents": "1"}, base_dir=cafe.data_dir)
+    status, body = _checkout(cafe, customer_email="ada@example.test")
+    assert status == 409 and body["inactive"][0]["cart_item_id"] == item["id"]
+    assert _rows(cafe, "orders") == []
+
+
+def test_a_changed_extra_price_is_shown_and_confirmed_like_a_unit_price(cafe):
+    _declare_oat_milk(cafe)
+    _cart(cafe, product_id="latte", modifiers=["Oat milk"])
+    cafe.call("admin", "PUT", "/collections/products/records/latte",
+              {"modifiers": '{"Oat milk": 75}'})
+    status, body = _checkout(cafe, customer_email="ada@example.test")
+    assert status == 409
+    change = body["price_changes"][0]
+    assert (change["kind"], change["was_cents"], change["now_cents"]) == ("modifier", 60, 75)
+    status, body = _checkout(cafe, customer_email="ada@example.test",
+                             confirm_prices="true")
+    assert status == 200 and body["total_cents"] == 475
+
+
+@pytest.mark.parametrize("quantity", ["0.001", "1.5", "Infinity", "NaN"])
+def test_a_quantity_cannot_make_a_latte_cost_nothing(cafe, quantity):
+    """0.001 of a 400c latte rounded to a 0c line and a free order."""
+    status, body = _cart(cafe, product_id="latte", quantity=quantity)
+    assert status == 400, body
+    assert _rows(cafe, "cart_items") == []
+
+
+def test_a_public_checkout_cannot_choose_the_date_a_promotion_is_judged_on(cafe):
+    """`today` from the request redeemed a code that ended in 2020."""
+    status, _ = cafe.call("admin", "POST", "/collections/promotions/records",
+                          {"code": "SUMMER", "kind": "percent", "value": "50",
+                           "is_active": "true", "starts_on": "2020-06-01",
+                           "ends_on": "2020-08-31", "owner_id": "shop"})
+    assert status == 201
+    _cart(cafe, product_id="latte")
+    status, body = _checkout(cafe, preview="true", promo_code="SUMMER",
+                             today="2020-07-01")
+    assert status == 409 and "ended" in body["error"]
+
+
+def test_a_line_the_new_rules_would_refuse_can_still_be_taken_out(cafe):
+    """Setting a line to nothing removes it, whatever its note says: a
+    basket from before the fix must not trap a shopper's line."""
+    _cart(cafe, product_id="latte", line_note="oat milk")
+    _declare_oat_milk(cafe)
+    item = _rows(cafe, "cart_items")[0]
+    status, body = _cart(cafe, action="set", cart_item_id=item["id"], quantity="0")
+    assert status == 200 and body["lines"] == []
+
+
+def test_the_extras_and_the_note_must_fit_the_order_line(cafe):
+    """They travel to order_lines.line_note together (300 characters), so
+    an overlong pair is refused in the basket, not half-way through the
+    order."""
+    _declare_oat_milk(cafe)
+    status, body = _cart(cafe, product_id="latte", modifiers=["Oat milk"],
+                         line_note="x" * 295)
+    assert status == 400 and "300" in body["error"]
+
+
+def test_a_mistyped_extras_list_declares_nothing_rather_than_something():
+    """Bad JSON, a negative, a fraction or a boolean price sell no extra;
+    they never sell one at a price nobody set."""
+    import object_cart
+    assert object_cart.declared_modifiers({"modifiers": "{oat"}) == {}
+    assert object_cart.declared_modifiers({"modifiers": '["Oat milk"]'}) == {}
+    assert object_cart.declared_modifiers(
+        {"modifiers": '{"A": -5, "B": 0.5, "C": true, "": 9, "D": "70"}'}) == {"D": 70}
+    assert object_cart.note_names_a_priced_extra(
+        "no oat milk", {"modifiers": '{"Oat milk": 60}'}, []) == ""
+    assert object_cart.note_names_a_priced_extra(
+        "extra hot; + oat milk", {"modifiers": '{"Oat milk": 60}'}, []) == "Oat milk"

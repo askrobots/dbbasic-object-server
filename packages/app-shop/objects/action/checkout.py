@@ -126,6 +126,26 @@ that reaches one total and not another is the failure this whole file is
 arranged to prevent, which is why the delta is never a column sitting
 beside a total that ignores it.
 
+**What an extra costs is the shop's, here as in the basket.** A line's
+modifier_cents is stamped by action_cart from the prices the product
+declares (products.modifiers) for the extras the line names; this file
+re-checks it against the live list exactly as it re-checks the unit price
+(object_cart.line_money_problems, folded into checkout_blockers). A changed
+extra is a price change the shopper confirms; a delta with no declared
+extra behind it -- a basket priced by its client before that was refused
+-- is a line that cannot be sold. The extras' NAMES go on the order line's
+note and the invoice line's description, so the cook makes what was paid
+for and the payer can see what the difference was.
+
+**The clock is the server's.** `today` decides whether a promotion has
+started or ended; `now` (below) decides whether a collection time is too
+soon. Both used to be read from the request -- and this object is public,
+so `today: "2020-07-01"` redeemed a code that ended in 2020. They are
+honoured only from an in-process caller (no `_identity`, which the server
+sets on every HTTP execution and a client cannot remove), which is how the
+tests and the daemon pin a date; a request that came over HTTP gets the
+real one.
+
 There is deliberately no gift FLAG. The packing slip carries no prices by
 construction (site_packing_slip), so every parcel is already gift-safe,
 and a flag somebody forgets to tick is exactly how a present arrives with
@@ -302,19 +322,43 @@ def _has_field(base, collection, field):
     return any(f.get("name") == field for f in schema.get("fields") or [])
 
 
-def _invoice_description(line):
+def _invoice_description(line, extras=()):
     """The line as the payer should read it.
 
     A latte at 4.00 billed at 4.60 with nothing saying why is the kind of
     small unexplained difference that turns into a phone call, so a line
-    carrying a delta says so in its own description. Only when there IS
-    one: every existing invoice line reads exactly as it did.
+    carrying a delta says so in its own description -- and names the
+    extras it paid for when the line says which. Only when there IS one:
+    every existing invoice line reads exactly as it did.
     """
     description = _text(line.get("description"))
     modifier = int(line.get("modifier_cents") or 0)
     if not modifier:
         return description
-    return f"{description} (+{modifier / 100:.2f})"
+    named = ", ".join(extras)
+    return f"{description} ({named + ' ' if named else ''}+{modifier / 100:.2f})"
+
+
+def _kitchen_note(line, extras):
+    """What the cook reads on the order line: the extras that were paid
+    for, then whatever the shopper typed. The extras first, because they
+    are what the money says was ordered; a line with none reads exactly as
+    it did."""
+    note = _text(line.get("line_note"))
+    if not extras:
+        return note
+    return "; ".join([*extras, note] if note else extras)
+
+
+def _in_process(request):
+    """Is this call from server code rather than over HTTP?
+
+    The server puts `_identity` on every HTTP execution, overwriting
+    whatever the body said, so its absence means an in-process caller --
+    a test, the daemon, another object. Only those may pin the clock; see
+    the module docstring.
+    """
+    return "_identity" not in request
 
 
 def _tax_and_shipping_settings(base):
@@ -519,7 +563,8 @@ def _pickup_gate(base, request):
         return {**empty, "method": method}
 
     slot_id = _text(request.get("pickup_slot_id"))
-    now = _moment(request.get("now")) or datetime.now()
+    now = (_moment(request.get("now")) if _in_process(request) else None) \
+        or datetime.now()
     lead = max(0, _int(_setting(base, "pickup.lead_minutes", ""),
                        DEFAULT_LEAD_MINUTES))
     earliest = now + timedelta(minutes=lead)
@@ -1205,8 +1250,23 @@ def POST(request):
             product = products.get(_text(item.get("product_id")))
             if product:
                 item["unit_price_cents"] = str(product.get("price_cents") or 0)
+        # And the extras' live prices, where those are what moved.
+        live_extras = {change["cart_item_id"]: change["now_cents"]
+                       for change in blockers["price_changes"]
+                       if change.get("kind") == "modifier"}
+        for item in items:
+            if _text(item.get("id")) in live_extras:
+                item["modifier_cents"] = str(live_extras[_text(item.get("id"))])
 
-    today = _text(request.get("today")) or date.today().isoformat()
+    # Which extras each line carries, for the cook's note and the payer's
+    # invoice line (see the module docstring).
+    extras_of = {_text(item.get("id")): object_cart.chosen_modifiers(item.get("modifiers"))
+                 for item in items}
+
+    # The server's date unless an in-process caller pins one: `today`
+    # decides whether a promotion is in force (see the module docstring).
+    today = ((_text(request.get("today")) if _in_process(request) else "")
+             or date.today().isoformat())
     charges = _tax_and_shipping_settings(base)
     email = _text(request.get("customer_email"))
     # The sale before any code or card touches it. The promotion's minimum
@@ -1456,7 +1516,8 @@ def POST(request):
             "owner_id": _text(cart.get("owner_id")),
         }
         if "line_note" in line_extras:
-            order_line["line_note"] = _text(line.get("line_note"))
+            order_line["line_note"] = _kitchen_note(
+                line, extras_of.get(line["cart_item_id"]))
         if "modifier_cents" in line_extras:
             order_line["modifier_cents"] = str(line.get("modifier_cents") or 0)
         if marks_backorders and line["cart_item_id"] in backordered_items:
@@ -1612,7 +1673,8 @@ def POST(request):
                 {
                     "id": object_ids.new_uuid4(),
                     "invoice_id": invoice_id,
-                    "description": _invoice_description(line),
+                    "description": _invoice_description(
+                        line, extras_of.get(line["cart_item_id"]) or ()),
                     "quantity": line["quantity"],
                     "unit_price_cents": str(line["unit_price_cents"] + modifier),
                     "line_total_cents": str(line["line_total_cents"]),
