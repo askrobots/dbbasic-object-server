@@ -38,11 +38,13 @@ PACKAGES = ROOT / "packages"
 COLLECTION_SCHEMA = "dron-collection.schema.json"
 PACKAGE_SCHEMA = "dron-package.schema.json"
 PERMISSIONS_SCHEMA = "dron-permissions.schema.json"
+VIEW_SCHEMA = "dron-view.schema.json"
 SCHEMA_FILES = (
     "dron-common.schema.json",
     COLLECTION_SCHEMA,
     PACKAGE_SCHEMA,
     PERMISSIONS_SCHEMA,
+    VIEW_SCHEMA,
 )
 
 
@@ -419,6 +421,88 @@ def test_every_shipped_permission_file_is_valid_dron(path):
     _check_shipped(path, PERMISSIONS_SCHEMA)
 
 
+# --- seeded view records and site routes (seed/views.tsv, seed/site_routes.tsv) ---
+#
+# Seed files are rows, not rules, so they have no schema of their own; what DRON
+# describes is the JSON in a view's `blocks` column (dron/dron-view.schema.json)
+# and the columns around it. The row checks live here, in Python, because a TSV
+# row is a flat set of strings.
+
+VIEW_COLUMNS = {"id", "title", "route", "layout", "blocks", "owner_id", "is_public", "pinned", "created_at"}
+ROUTE_COLUMNS = {"id", "pattern", "object_id", "priority", "host"}
+
+
+def _tsv_rows(path: Path) -> list[dict[str, str]]:
+    import csv
+    import io
+    return list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8")), delimiter="\t"))
+
+
+def _view_rows():
+    return [(path, row) for path in _shipped("*/seed/views.tsv") for row in _tsv_rows(path)]
+
+
+def _view_row_problems(row: dict[str, str]) -> list[str]:
+    """Everything wrong with one seeded views row, as the schema and the loaders see it."""
+    import object_site_routes
+
+    problems = []
+    unknown = set(row) - VIEW_COLUMNS
+    if unknown:
+        problems.append(f"unknown column(s) {sorted(unknown)} (a column the views schema lacks is dropped)")
+    if not (row.get("id") or "").strip():
+        problems.append("no id")
+    if not (row.get("title") or "").strip():
+        problems.append("no title (the views schema requires one)")
+    if (row.get("layout") or "single") not in ("single", "two_column", "grid"):
+        problems.append(f"layout {row.get('layout')!r}")
+    route = row.get("route") or ""
+    if route and (not route.startswith("/") or not object_site_routes._parse_pattern(route)):
+        problems.append(f"route {route!r} is not a site-route pattern")
+    for column in ("is_public", "pinned"):
+        if (row.get(column) or "false") not in ("true", "false"):
+            problems.append(f"{column} {row.get(column)!r} is not true or false")
+    try:
+        blocks = json.loads(row.get("blocks") or "[]")
+    except ValueError as exc:
+        return problems + [f"blocks is not JSON: {exc}"]
+    return problems + schema_errors(blocks, VIEW_SCHEMA)
+
+
+@pytest.mark.parametrize("path,row", _view_rows(), ids=[f"{p.parent.parent.name}/{r['id']}" for p, r in _view_rows()])
+def test_every_shipped_view_record_is_valid_dron(path, row):
+    assert not _view_row_problems(row), f"{path.relative_to(PACKAGES)}: {row['id']}: {_view_row_problems(row)}"
+
+
+def test_the_view_block_schema_refuses_what_the_renderer_would_only_draw_as_a_placeholder():
+    ok = {"kind": "list", "collection": "notes", "search": True, "sort": "oldest", "where": {"direction": "inbound"}}
+    assert not schema_errors([ok], VIEW_SCHEMA)
+    for bad in (
+        {"kind": "table", "collection": "notes"},                          # no such kind
+        {"kind": "list"},                                                  # no collection
+        {"kind": "list", "collection": "notes", "serach": True},           # a misspelt option
+        {"kind": "list", "collection": "notes", "row_limit": "ten"},
+        {"kind": "list", "collection": "notes", "sort_dir": "up"},
+        {"kind": "related", "collection": "notes", "fk_field": "project_id"},   # no match
+        {"kind": "aggregate", "collection": "lines", "sums": []},
+        {"kind": "detail", "collection": "notes"},                          # no record_id
+    ):
+        assert schema_errors([bad], VIEW_SCHEMA), bad
+    assert schema_errors({"kind": "list", "collection": "notes"}, VIEW_SCHEMA), "blocks is a list"
+
+
+@pytest.mark.parametrize("path", _shipped("*/seed/site_routes.tsv"), ids=_ids(_shipped("*/seed/site_routes.tsv")))
+def test_every_shipped_site_route_row_is_well_formed(path):
+    import object_site_routes
+
+    for row in _tsv_rows(path):
+        assert not set(row) - ROUTE_COLUMNS, f"{row['id']}: unknown column(s) {sorted(set(row) - ROUTE_COLUMNS)}"
+        assert (row.get("id") or "").strip(), row
+        assert object_site_routes._parse_pattern(row["pattern"]), f"{row['id']}: pattern {row['pattern']!r}"
+        assert (row.get("object_id") or "").strip(), f"{row['id']}: no object_id"
+        assert (row.get("priority") or "0").lstrip("-").isdigit(), f"{row['id']}: priority {row.get('priority')!r}"
+
+
 def test_shipped_drift_is_listed_only_for_files_that_exist():
     for relative in KNOWN_SHIPPED_DRIFT:
         assert (PACKAGES / relative).is_file(), relative
@@ -570,6 +654,8 @@ AGREE = [
     ("collection: locked_when with an except list", "collection",
      put("locked_when", [{"when": {"status": ["posted"]}, "except": ["status", "note"], "allow_delete": True,
                           "message": "Posted entries are settled."}]), True, True),
+    ("collection: locked_when with a fields list", "collection",
+     put("locked_when", [{"when": {"status": "posted"}, "fields": ["note", "qty"], "message": "Posted notes are settled."}]), True, True),
     ("collection: locked_checks with every key", "collection",
      put("locked_checks", [{"name": "ceiling", "object": "hook_widgets", "function": "LOCKED_CHECK",
                             "reads": ["gadgets"], "lock": "ledger",
@@ -643,6 +729,10 @@ AGREE = [
     ("collection: locked_when with an empty when", "collection", put("locked_when", [{"when": {}}]), False, False),
     ("collection: locked_when with a number in when", "collection", put("locked_when", [{"when": {"status": 3}}]), False, False),
     ("collection: locked_when with an empty list in when", "collection", put("locked_when", [{"when": {"status": []}}]), False, False),
+    ("collection: locked_when with both except and fields", "collection",
+     put("locked_when", [{"when": {"status": "posted"}, "except": ["status"], "fields": ["note"]}]), False, False),
+    ("collection: locked_when with an empty fields list", "collection", put("locked_when", [{"when": {"status": "posted"}, "fields": []}]), False, False),
+    ("collection: locked_when with fields not a list", "collection", put("locked_when", [{"when": {"status": "posted"}, "fields": "note"}]), False, False),
     ("collection: locked_when allow_delete a string", "collection", put("locked_when", [{"when": {"status": "x"}, "allow_delete": "yes"}]), False, False),
     ("collection: locked_checks with no object", "collection", put("locked_checks", [{"reads": ["gadgets"]}]), False, False),
     ("collection: locked_checks calling POST", "collection", put("locked_checks", [{"object": "hook_x", "function": "post"}]), False, False),
@@ -848,6 +938,10 @@ LOADER_ONLY = [
      "needs the whole field list"),
     ("collection: required_when naming the field itself", "collection", set_field(3, validation={"required_when": {"note": "x"}}),
      "compares a key with the field it sits on"),
+    ("collection: locked_when fields naming a field the schema lacks", "collection",
+     put("locked_when", [{"when": {"status": "posted"}, "fields": ["nope"]}]), "needs the whole field list"),
+    ("collection: locked_when fields naming id", "collection",
+     put("locked_when", [{"when": {"status": "posted"}, "fields": ["id"]}]), "id is a field name the schema allows"),
     ("collection: bounds that leave no value", "collection", set_field(2, validation={"exclusive_min": 5, "max": 5}),
      "arithmetic across keys"),
     ("collection: unique naming a field twice", "collection", put("unique", [{"fields": ["note"], "scope": ["note"]}]),

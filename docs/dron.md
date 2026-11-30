@@ -15,7 +15,12 @@ A DRON application is a handful of JSON files:
 | Permissions | `packages/<id>/permissions/rules.json` | who may do what to which collection or object, for which rows and fields; which earlier rules are withdrawn |
 
 Seed data is TSV (first row the header, must include `id`); it is rows, not
-rules, and has no schema here.
+rules, and has no schema of its own. Two kinds of seed row are declarations in
+effect, because they are how an app's pages exist, and DRON covers them:
+`seed/views.tsv` (a page: a `route`, a `layout` and a JSON list of `blocks`,
+described by `dron/dron-view.schema.json`) and `seed/site_routes.tsv` (a URL
+pattern pointing at an object). See
+[package-authoring.md](package-authoring.md#seeded-views-and-site-routes).
 
 ## What is in it, and what is not
 
@@ -72,8 +77,9 @@ DRON is defined twice, and the two are held together by tests:
 
 1. **The JSON Schema** (draft 2020-12), in [`dron/`](../dron/):
    `dron-collection.schema.json`, `dron-package.schema.json`,
-   `dron-permissions.schema.json`, and `dron-common.schema.json` for the
-   shared names and the row-filter language. Every key carries a description
+   `dron-permissions.schema.json`, `dron-view.schema.json` (the `blocks` of a
+   seeded view record), and `dron-common.schema.json` for the shared names and
+   the row-filter language. Every key carries a description
    an author or a small model can act on, and the files refuse keys the
    engine would silently drop. This is what an editor reads
    ([package-authoring.md](package-authoring.md#editor-help-the-dron-schemas)).
@@ -85,8 +91,13 @@ DRON is defined twice, and the two are held together by tests:
    It is also the shape a second engine would be held to: install the same
    packages, replay the same session, give the same answers.
 
-`tests/test_dron_schema.py` is the stitching. It validates every shipped
-schema, manifest and rules file against the JSON Schema, and for a list of
+`tests/test_dron_schema.py` is the stitching (it runs with the standard
+library alone: it carries its own small JSON Schema validator, so no
+`jsonschema` package is needed, and it is the way to catch a misspelt key in a
+package of your own: `python -m pytest tests/test_dron_schema.py -k <package>`).
+It validates every shipped schema, manifest and rules file, every seeded view's
+`blocks` and every seeded site route against the JSON Schema or the checks
+beside it, and for a list of
 declarations it checks that the loader and the schema give the same verdict.
 Where they differ the difference is written down in that file, with which side
 is right and why, so a new disagreement fails the build. The schema cannot
@@ -114,8 +125,9 @@ was written). The main ones, each pinned in `tests/test_dron_schema.py`:
 
 - Unknown keys are dropped without a word (collection root, field, manifest
   sections and entries, permission rules). A misspelt `row_filter` in a rule
-  drops the filter and widens the rule. `docs/package-authoring.md` said
-  unknown manifest sections are rejected; the loader ignores them.
+  drops the filter and widens the rule. A misspelt manifest section ships
+  nothing and installs cleanly; `docs/package-authoring.md` says so now, and
+  names this test as the way to catch it.
 - Permission rules accept any action, any principal and any operator at load;
   a typo is a rule that never applies, or (an unknown operator) a request that
   fails later. `$userid` is read as a literal that never matches.
@@ -130,6 +142,10 @@ was written). The main ones, each pinned in `tests/test_dron_schema.py`:
   `maxlength` (the limit is `validation.max_length`) and `unit_prices.json`
   has a root `label`. They are listed in the test and left as they are,
   because correcting the first would start enforcing a length.
-- Not described yet: seeded view and route records (`seed/views.tsv`,
-  `seed/site_routes.tsv`), the deployment policy document (`access_mode`,
-  `roles`, `user_roles`), and the shape of object source files.
+- Not described yet: the deployment policy document (`access_mode`, `roles`,
+  `user_roles`), and the shape of object source files. (Seeded view and route
+  records are described; the view blocks by `dron-view.schema.json`, the route
+  and view columns by checks in `tests/test_dron_schema.py`.) The loader does
+  not check a seeded view's `blocks` at install: a bad block draws a
+  placeholder card at runtime, which is why the schema refuses what the
+  renderer only tolerates.

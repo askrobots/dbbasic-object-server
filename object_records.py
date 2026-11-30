@@ -2192,6 +2192,8 @@ def _check_record_locks(
       back unchanged is not a change (a form posts everything it shows).
       A field not sent cannot be an edit, whatever recomputation or
       canonicalization does to it.
+    - A rule is an allow-list (`except`: everything else is frozen) or a
+      deny-list (`fields`: only these are frozen), never both.
     - Computed and read-only fields are never frozen. A client cannot
       submit either; what changes them is the server (a rollup recomputed
       on a posted journal, a trusted writer's stamp), and that is not
@@ -2248,7 +2250,10 @@ def _check_record_locks(
     if not changed:
         return
     for rule in matching:
-        frozen = [name for name in changed if name not in rule["except"]]
+        if "fields" in rule:
+            frozen = [name for name in changed if name in rule["fields"]]
+        else:
+            frozen = [name for name in changed if name not in rule["except"]]
         if frozen:
             raise RecordLockedError(
                 rule.get("message")

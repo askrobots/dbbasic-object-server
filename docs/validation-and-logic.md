@@ -28,7 +28,7 @@ What is enforced today:
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |
 | Uniqueness | root-level `unique: [{fields, scope}]` | ✅ (inside the write lock, for every writer — see below) |
-| Frozen once settled | root-level `locked_when: [{when, except}]` | ✅ (update and delete, inside the write lock, for every writer — see below) |
+| Frozen once settled | root-level `locked_when: [{when, except}]` or `[{when, fields}]` | ✅ (update and delete, inside the write lock, for every writer — see below) |
 | Storable in TSV | (substrate) | ✅ (size, no NUL/control chars) |
 
 Referential integrity and enforced state transitions are the notable ones —
@@ -234,14 +234,35 @@ and no longer stamped.
 ```
 
 Each rule says: while the **stored** record has `when`, an update may change
-only the `except` fields, and the record cannot be deleted.
+only the `except` fields, and the record cannot be deleted. Or, written the
+other way round with `fields`, an update may change anything **but** the
+listed fields (below).
 
 | key | meaning |
 |---|---|
 | `when` | Required, at least one field. `{field: value}` or `{field: [values]}`; the rule applies when *every* named field holds one of its values (compared exactly, as stored). |
 | `except` | Optional, default `[]`. The fields an update may still change while the rule applies. Everything else is frozen — including fields added to the schema later, and fields the schema does not declare. |
+| `fields` | Optional, instead of `except`. The only fields the rule freezes while it applies; every other field, including ones added to the schema later, stays editable. A non-empty list of declared fields, never `id`. A rule that names both `except` and `fields` is refused when the schema loads, as is an empty list or a name the schema does not declare (a typo would leave the field editable, the unsafe direction). |
 | `allow_delete` | Optional, default `false`. `true` freezes the fields but still lets the record be deleted. |
 | `message` | Optional. The error text for a refusal, in place of the generated sentence. |
+
+Which form to use: `except` is the safe default for a record that is *money or
+evidence* (a new field is frozen until someone decides otherwise). `fields` is
+for a record that is mostly still alive once settled, where only a few fields
+are the settled fact:
+
+```json
+{"when": {"status": ["won", "lost"]},
+ "fields": ["title", "description", "amount_cents"],
+ "message": "A settled deal's title, description and amount are frozen."}
+```
+
+The two forms are judged the same way in everything below, inside the same
+lock, for every writer; only the question "is this field frozen?" differs.
+`allow_delete` is independent of the form and defaults to `false`: a settled
+record cannot be deleted whichever fields are frozen. A refusal is `409
+record_locked` with `fields` naming the frozen fields the write tried to
+change (`[]` for a delete), and a `message` becomes its `error`.
 
 How a write is judged:
 

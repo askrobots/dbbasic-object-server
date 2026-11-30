@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DRON view blocks",
+  "description": "The `blocks` column of a seeded `views` record (packages/*/seed/views.tsv): a JSON list of block descriptors the universal renderer (site_view_render) draws, top to bottom, in the record's layout. DRON (Data Rules Object Notation) 0.1. A block is data, never code: its kind picks a renderer, the other keys are that renderer's options. The renderer draws an unknown kind or an unknown key as a placeholder or ignores it; this schema refuses both so a typo is caught before it ships. Blocks only choose what a page ASKS for: every block reads through the records API as the viewer, so the permission rules still decide what appears. A view record is not described here beyond its columns (see docs/dron.md and docs/package-authoring.md).",
+  "type": "array",
+  "items": {
+    "oneOf": [
+      {"$ref": "#/$defs/listBlock"},
+      {"$ref": "#/$defs/formBlock"},
+      {"$ref": "#/$defs/detailBlock"},
+      {"$ref": "#/$defs/relatedBlock"},
+      {"$ref": "#/$defs/threadBlock"},
+      {"$ref": "#/$defs/countBlock"},
+      {"$ref": "#/$defs/aggregateBlock"},
+      {"$ref": "#/$defs/markdownBlock"},
+      {"$ref": "#/$defs/readerBlock"},
+      {"$ref": "#/$defs/objectBlock"}
+    ]
+  },
+  "$defs": {
+    "collection": {
+      "title": "Block collection",
+      "description": "The collection the block reads. The viewer must be allowed to read it, or the block draws an empty or denied state. Example: \"notes\".",
+      "$ref": "dron-common.schema.json#/$defs/collectionName"
+    },
+    "recordRef": {
+      "title": "Record reference",
+      "description": "A record id, or the token \"$record_id\", which the renderer resolves to the id captured by this view's own route (one {name} capture, e.g. /notes/{note_id}). A $record_id on a view whose route has no single capture draws a visible error in the block, never a crash.",
+      "type": "string",
+      "minLength": 1
+    },
+    "flag": {
+      "title": "Switch",
+      "description": "true or false.",
+      "type": "boolean"
+    },
+    "literalMap": {
+      "title": "Field to literal value",
+      "description": "{field: value} pairs. Values are literal strings, compared for equality as stored (a boolean field is \"true\" or \"false\"). There is no operator syntax here, only equality.",
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
+    "listBlock": {
+      "title": "list block",
+      "description": "A collection as a working list page: the schema's own list mode (table, board, tree, calendar, or rows), the filter bar from views.filter_fields, realtime updates and the 50-row cap. Table and board honour the schema's views.list_fields; the plain row list shows a title and a created date only, and takes its title and subtitle from title_field and subtitle_field here.",
+      "type": "object",
+      "required": ["kind", "collection"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"list\".", "const": "list"},
+        "collection": {"$ref": "#/$defs/collection"},
+        "title": {"description": "A heading above the list.", "$ref": "dron-common.schema.json#/$defs/nonBlankText"},
+        "search": {"description": "true adds a search box (text search over the collection's schema `search.fields`, through /api/search).", "$ref": "#/$defs/flag"},
+        "sort": {
+          "description": "true adds a Newest/Oldest select. The string \"oldest\" (or \"asc\") lists oldest first. Sorting is by created_at; use sort_by for another field.",
+          "anyOf": [{"type": "boolean"}, {"enum": ["oldest", "asc"]}]
+        },
+        "add": {"description": "true adds a button that opens the collection's generated create form. The viewer still needs create permission for the write to succeed.", "$ref": "#/$defs/flag"},
+        "add_label": {"description": "The add button's text. Default \"+ New <Singular>\".", "$ref": "dron-common.schema.json#/$defs/nonBlankText"},
+        "owner_scoped": {"description": "true asks only for the viewer's own rows (owner_id = the viewer). It is what the page asks for, not access control: the permission rules decide what comes back either way. Leave it off for a shared collection.", "$ref": "#/$defs/flag"},
+        "where": {"description": "A standing narrowing, applied by the server after the permission row filter: one field=value pair per entry. The filter bar's picks layer on top. Equality only, literal values (no $record_id). Example: {\"direction\": \"inbound\"}.", "$ref": "#/$defs/literalMap"},
+        "filters": {"description": "A client-side narrowing, equality only. Setting filters (or limit) swaps the real list generator for a bare list of titles: no table, no filter bar, no list_fields. Prefer where.", "$ref": "#/$defs/literalMap"},
+        "limit": {"description": "Keep only this many rows, after sorting. Like filters, it swaps in the bare list. Prefer row_limit.", "type": "integer", "minimum": 0},
+        "title_field": {"description": "The field the row list uses as each row's title, instead of the first of title, name, label, subject, body, text, content, message, description, email, id. Also the title in tree and calendar modes.", "$ref": "dron-common.schema.json#/$defs/fieldName"},
+        "subtitle_field": {"description": "A field shown under each row's title in the row list.", "$ref": "dron-common.schema.json#/$defs/fieldName"},
+        "subtitle_label": {"description": "Text put before the subtitle value, as \"<label>: <value>\".", "$ref": "dron-common.schema.json#/$defs/nonBlankText"},
+        "href_template": {"description": "Where a row title links, when that is not /<collection>/<id>: a path with {field} placeholders, each replaced by that field's value. Example: \"/journals/{id}\".", "type": "string", "minLength": 1},
+        "href_field": {"description": "A field holding a URL; the row title opens it in a new tab. Ignored when href_template is set.", "$ref": "dron-common.schema.json#/$defs/fieldName"},
+        "row_actions": {"description": "false removes the per-row edit and delete buttons and the detail link: a log, a report, a rollup target.", "type": "boolean"},
+        "link": {"description": "false removes the row's link to a detail page (a collection with none).", "type": "boolean"},
+        "row_limit": {"description": "How many rows to draw before the Show all toggle. Default 50.", "type": "integer", "minimum": 0},
+        "sort_by": {"description": "Sort the rows by this field instead of created_at (numbers compare as numbers). With sort_dir, a bounded top-N report.", "$ref": "dron-common.schema.json#/$defs/fieldName"},
+        "sort_dir": {"description": "asc or desc (default desc), for sort_by.", "enum": ["asc", "desc"]}
+      }
+    },
+    "formBlock": {
+      "title": "form block",
+      "description": "The collection's generated form (the fields in schema forms.default.fields). With record_id it edits that record; without, it creates, and resets after each save so another can be added.",
+      "type": "object",
+      "required": ["kind", "collection"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"form\".", "const": "form"},
+        "collection": {"$ref": "#/$defs/collection"},
+        "record_id": {"description": "Edit this record instead of creating one.", "$ref": "#/$defs/recordRef"},
+        "fixed": {"description": "Fields locked to a value and hidden from the form: {field: value}. Use \"$record_id\" to tie a child to the page's record. Example: {\"order_id\": \"$record_id\"}.", "type": "object", "additionalProperties": {"type": "string"}},
+        "title": {"description": "Accepted and shipped by existing views, but the renderer does not draw it today.", "$ref": "dron-common.schema.json#/$defs/nonBlankText"}
+      }
+    },
+    "detailBlock": {
+      "title": "detail block",
+      "description": "One record, composed read-only from the schema (views.detail_fields when declared, else every field the viewer may read), with the collection's capabilities (comments, attachments, sharing) mounted under it. Edit and Delete show to the record's owner unless switched off.",
+      "type": "object",
+      "required": ["kind", "collection", "record_id"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"detail\".", "const": "detail"},
+        "collection": {"$ref": "#/$defs/collection"},
+        "record_id": {"$ref": "#/$defs/recordRef"},
+        "editable": {"description": "false hides Edit. Default true (the owner sees it).", "type": "boolean"},
+        "deletable": {"description": "false hides Delete. Default true (the owner sees it).", "type": "boolean"},
+        "delete_redirect": {"description": "Where to go after a delete. Default /<collection>.", "type": "string", "minLength": 1},
+        "owner_field": {"description": "The field that names the owner, when it is not owner_id.", "$ref": "dron-common.schema.json#/$defs/fieldName"}
+      }
+    },
+    "relatedBlock": {
+      "title": "related block",
+      "description": "The child rows of the page's record: the target collection filtered server-side by a foreign key, drawn with the list generator. For true children with their own identity and lifecycle (comments, interactions, files), not for lines embedded in a document.",
+      "type": "object",
+      "required": ["kind", "collection", "fk_field", "match"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"related\".", "const": "related"},
+        "collection": {"$ref": "#/$defs/collection"},
+        "fk_field": {"description": "The child field that holds the parent's id.", "$ref": "dron-common.schema.json#/$defs/fieldName"},
+        "match": {"description": "The parent's id: \"$record_id\" for the page's record, or a literal id.", "$ref": "#/$defs/recordRef"},
+        "title": {"description": "A heading above the rows.", "$ref": "dron-common.schema.json#/$defs/nonBlankText"}
+      }
+    },
+    "threadBlock": {
+      "title": "thread block",
+      "description": "The comment thread of one record (the thread_comments widget).",
+      "type": "object",
+      "required": ["kind", "collection", "record_id"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"thread\".", "const": "thread"},
+        "collection": {"description": "The collection of the record the thread hangs on.", "$ref": "#/$defs/collection"},
+        "record_id": {"$ref": "#/$defs/recordRef"}
+      }
+    },
+    "countBlock": {
+      "title": "count block",
+      "description": "A number card: how many rows of the collection the viewer may read (up to the first 500) match the filters.",
+      "type": "object",
+      "required": ["kind", "collection"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"count\".", "const": "count"},
+        "collection": {"$ref": "#/$defs/collection"},
+        "filters": {"description": "Count only rows where every {field: value} holds (equality).", "$ref": "#/$defs/literalMap"},
+        "label": {"description": "The caption under the number. Default: the collection name.", "$ref": "dron-common.schema.json#/$defs/nonBlankText"},
+        "warn_over": {"description": "Draw the card in the warning colour when the count is above this number.", "type": "integer", "minimum": 0}
+      }
+    },
+    "aggregateBlock": {
+      "title": "aggregate block",
+      "description": "Totals of numeric fields over a set of rows (a journal's debits and credits): one card per sum, and optionally a Balanced / Not balanced badge. A field ending in _cents is shown in whole units.",
+      "type": "object",
+      "required": ["kind", "collection", "sums"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"aggregate\".", "const": "aggregate"},
+        "collection": {"$ref": "#/$defs/collection"},
+        "sums": {"description": "The fields to sum.", "type": "array", "minItems": 1, "items": {"$ref": "dron-common.schema.json#/$defs/fieldName"}},
+        "fk_field": {"description": "With match: sum only the rows whose fk_field equals match.", "$ref": "dron-common.schema.json#/$defs/fieldName"},
+        "match": {"description": "The parent's id for fk_field: \"$record_id\" or a literal id.", "$ref": "#/$defs/recordRef"},
+        "filters": {"description": "Sum only rows where every {field: value} holds. Used when fk_field and match are not both set.", "$ref": "#/$defs/literalMap"},
+        "balance": {"description": "Exactly two of the sums that must be equal; a badge shows whether they are. Example: [\"debit_cents\", \"credit_cents\"].", "type": "array", "minItems": 2, "items": {"$ref": "dron-common.schema.json#/$defs/fieldName"}},
+        "title": {"description": "A heading above the cards.", "$ref": "dron-common.schema.json#/$defs/nonBlankText"}
+      }
+    },
+    "markdownBlock": {
+      "title": "markdown block",
+      "description": "Static text in a safe subset of Markdown.",
+      "type": "object",
+      "required": ["kind", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"markdown\".", "const": "markdown"},
+        "text": {"description": "The Markdown source.", "type": "string"}
+      }
+    },
+    "readerBlock": {
+      "title": "reader block",
+      "description": "A fetched web page as title, text and links. Needs DBBASIC_ENABLE_READER and a signed-in viewer; otherwise it draws the refusal.",
+      "type": "object",
+      "required": ["kind", "url"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"reader\".", "const": "reader"},
+        "url": {"description": "The page to read.", "type": "string", "minLength": 1}
+      }
+    },
+    "objectBlock": {
+      "title": "object block",
+      "description": "A hand-written object drawn inline, so a generated page can keep one part that needs code. It runs through the ordinary execution path: permissions and audit apply, and it widens what a page can show, never what a viewer may see.",
+      "type": "object",
+      "required": ["kind", "object_id"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"description": "Always \"object\".", "const": "object"},
+        "object_id": {"description": "The installed object to run (GET). Example: \"site_my_panel\".", "$ref": "dron-common.schema.json#/$defs/collectionName"},
+        "title": {"description": "A heading above the object's output.", "$ref": "dron-common.schema.json#/$defs/nonBlankText"},
+        "params": {"description": "Query parameters passed to the object, {name: value}.", "type": "object", "additionalProperties": {"type": "string"}}
+      }
+    }
+  }
+}

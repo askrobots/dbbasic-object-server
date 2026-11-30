@@ -402,6 +402,90 @@ def test_a_locked_delete_over_http_is_a_409_and_admin_is_not_exempt(tmp_path, mo
     assert get(data_dir, "t1")["status"] == "billed"
 
 
+# --- the per-field form: `fields` freezes only what it names -------------------------
+
+ONLY_HOURS = [{"when": {"status": ["approved"]}, "fields": ["hours", "invoice_id"]}]
+
+
+def test_the_fields_form_is_kept_in_canonical_form_without_an_except_key():
+    schema = object_schemas.normalize_schema("entries", {
+        "name": "entries", "fields": FIELDS,
+        "locked_when": [{"when": {"status": "approved"}, "fields": ["hours", "notes", "hours"],
+                         "message": "Settled."}]})
+    assert schema["locked_when"] == [
+        {"when": {"status": ["approved"]}, "fields": ["hours", "notes"],
+         "allow_delete": False, "message": "Settled."}]
+    assert object_schemas.normalize_schema("entries", schema)["locked_when"] == schema["locked_when"]
+
+
+@pytest.mark.parametrize("locked_when", [
+    [{"when": {"status": "approved"}, "fields": ["hours"], "except": ["notes"]}],  # both: ambiguous
+    [{"when": {"status": "approved"}, "fields": ["hours"], "except": []}],         # still both
+    [{"when": {"status": "approved"}, "fields": []}],                              # freezes nothing
+    [{"when": {"status": "approved"}, "fields": "hours"}],
+    [{"when": {"status": "approved"}, "fields": ["not a name"]}],
+    [{"when": {"status": "approved"}, "fields": ["hourz"]}],                       # a typo leaves the field editable
+    [{"when": {"status": "approved"}, "fields": ["id"]}],
+], ids=lambda value: json.dumps(value))
+def test_a_malformed_fields_declaration_is_refused_not_ignored(locked_when):
+    with pytest.raises(ValueError):
+        object_schemas.normalize_schema(
+            "entries", {"name": "entries", "fields": FIELDS, "locked_when": locked_when})
+
+
+def test_with_fields_only_the_named_fields_are_frozen_and_new_ones_are_not(tmp_path, storage):
+    data_dir = stage(tmp_path, ONLY_HOURS, storage=storage)
+    create(data_dir, "t1", status="approved", hours="2", notes="a")
+    # Not named: free, including a field nobody thought of when the rule was written.
+    saved = update(data_dir, "t1", notes="b", owner_id="ann", status="billed")
+    assert (saved["notes"], saved["owner_id"], saved["status"]) == ("b", "ann", "billed")
+    # The rule is judged by the STORED row: billed no longer matches `approved`.
+    assert update(data_dir, "t1", hours="9")["hours"] == "9"
+
+
+def test_with_fields_a_named_field_is_refused_while_the_record_is_in_the_state(tmp_path, storage):
+    data_dir = stage(tmp_path, ONLY_HOURS, storage=storage)
+    create(data_dir, "t1", status="approved", hours="2")
+    with pytest.raises(object_records.RecordLockedError) as refused:
+        update(data_dir, "t1", hours="3", invoice_id="i1", notes="fine")
+    assert refused.value.fields == ["hours", "invoice_id"]
+    assert get(data_dir, "t1")["hours"] == "2"
+    assert not get(data_dir, "t1").get("notes")
+    # Sending a frozen field back unchanged is not a change.
+    assert update(data_dir, "t1", hours="2", notes="ok")["notes"] == "ok"
+
+
+def test_with_fields_the_record_still_cannot_be_deleted_unless_allowed(tmp_path, storage):
+    data_dir = stage(tmp_path, ONLY_HOURS, storage=storage)
+    create(data_dir, "t1", status="approved")
+    with pytest.raises(object_records.RecordLockedError) as refused:
+        delete(data_dir, "t1")
+    assert refused.value.action == "delete"
+    data_dir = stage(tmp_path / "again", [{**ONLY_HOURS[0], "allow_delete": True}], storage=storage)
+    create(data_dir, "t1", status="approved")
+    delete(data_dir, "t1")
+
+
+def test_a_fields_rule_and_an_except_rule_compose_each_only_restricting(tmp_path, storage):
+    data_dir = stage(tmp_path, [
+        {"when": {"status": "approved"}, "fields": ["hours"]},
+        {"when": {"status": "approved"}, "except": ["hours", "notes"]},
+    ], storage=storage)
+    create(data_dir, "t1", status="approved", hours="2")
+    assert update(data_dir, "t1", notes="n")["notes"] == "n"
+    for changes in ({"hours": "3"}, {"invoice_id": "i"}):
+        with pytest.raises(object_records.RecordLockedError):
+            update(data_dir, "t1", **changes)
+
+
+def test_a_fields_refusal_over_http_is_the_same_409(tmp_path, monkeypatch):
+    data_dir = http_site(tmp_path, monkeypatch, locked_when=ONLY_HOURS)
+    create(data_dir, "t1", status="approved", hours="2")
+    status, _, payload = put("t1", {"hours": "20", "notes": "x"})
+    assert (status, payload["code"], payload["fields"]) == (409, "record_locked", ["hours"])
+    assert put("t1", {"notes": "x"})[0] == 200
+
+
 # --- retention ---------------------------------------------------------------------
 
 

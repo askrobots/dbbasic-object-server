@@ -453,7 +453,9 @@ def _normalize_schema(
         if unique:
             normalized["unique"] = unique
     if "locked_when" in payload:
-        locked_when = _normalize_locked_when(payload["locked_when"], schema=schema)
+        locked_when = _normalize_locked_when(
+            payload["locked_when"], schema=schema, declared=[field["name"] for field in fields]
+        )
         if locked_when:
             normalized["locked_when"] = locked_when
     if "locked_checks" in payload:
@@ -609,10 +611,12 @@ def _normalize_unique(
     return normalized
 
 
-_LOCKED_WHEN_KEYS = frozenset({"when", "except", "allow_delete", "message"})
+_LOCKED_WHEN_KEYS = frozenset({"when", "except", "fields", "allow_delete", "message"})
 
 
-def _normalize_locked_when(value: Any, *, schema: str) -> list[dict[str, Any]]:
+def _normalize_locked_when(
+    value: Any, *, schema: str, declared: Iterable[str] | None = None
+) -> list[dict[str, Any]]:
     """Validate a root-level ``locked_when`` declaration; return its canonical form.
 
         "locked_when": [
@@ -641,10 +645,21 @@ def _normalize_locked_when(value: Any, *, schema: str) -> list[dict[str, Any]]:
     must name at least one field -- an always-true rule is not a state,
     and `{"when": {}}` is what a mistyped rule looks like.
 
-    Canonical form: ``when`` values are always lists; ``except`` and
-    ``allow_delete`` are always present.
+    The opposite form freezes only some fields: ``"fields": ["title",
+    "description"]`` means an update to a settled record may change anything
+    EXCEPT those. A rule names ``except`` (an allow-list: everything else is
+    frozen, new fields included) or ``fields`` (a deny-list: only these are
+    frozen, new fields stay editable), never both. ``fields`` must be a
+    non-empty list of declared fields (``declared``, when the caller knows
+    them): a misspelt name there would leave the field editable, the
+    dangerous direction, so it is refused rather than ignored.
+
+    Canonical form: ``when`` values are always lists; ``allow_delete`` is
+    always present; a rule carries ``except`` (always, default ``[]``) or,
+    when it was written with ``fields``, ``fields`` and no ``except``.
     """
     where = f"Schema locked_when rule in {schema}"
+    declared_names = None if declared is None else set(declared)
     if not isinstance(value, list):
         raise ValueError(f"{where} must be a list of objects")
 
@@ -676,21 +691,50 @@ def _normalize_locked_when(value: Any, *, schema: str) -> list[dict[str, Any]]:
                 )
             when[name] = list(values)
 
-        allowed = entry.get("except", [])
-        if not isinstance(allowed, list) or not all(
-            isinstance(name, str) and _FIELD_NAME_RE.fullmatch(name) for name in allowed
-        ):
-            raise ValueError(f"{where}: 'except' must be a list of field names")
-
+        if "fields" in entry and "except" in entry:
+            raise ValueError(
+                f"{where}: use 'except' (freeze everything but these) or 'fields' "
+                "(freeze only these), not both"
+            )
         allow_delete = entry.get("allow_delete", False)
         if not isinstance(allow_delete, bool):
             raise ValueError(f"{where}: 'allow_delete' must be true or false")
 
-        rule: dict[str, Any] = {
-            "when": when,
-            "except": list(allowed),
-            "allow_delete": allow_delete,
-        }
+        if "fields" in entry:
+            frozen = entry["fields"]
+            if (
+                not isinstance(frozen, list)
+                or not frozen
+                or not all(
+                    isinstance(name, str) and _FIELD_NAME_RE.fullmatch(name) for name in frozen
+                )
+            ):
+                raise ValueError(f"{where}: 'fields' must be a non-empty list of field names")
+            if "id" in frozen:
+                raise ValueError(f"{where}: 'fields' cannot name 'id'")
+            if declared_names is not None:
+                unknown = sorted({name for name in frozen if name not in declared_names})
+                if unknown:
+                    raise ValueError(
+                        f"{where}: 'fields' names {', '.join(unknown)}, "
+                        f"which is not a field of {schema}"
+                    )
+            rule: dict[str, Any] = {
+                "when": when,
+                "fields": list(dict.fromkeys(frozen)),
+                "allow_delete": allow_delete,
+            }
+        else:
+            allowed = entry.get("except", [])
+            if not isinstance(allowed, list) or not all(
+                isinstance(name, str) and _FIELD_NAME_RE.fullmatch(name) for name in allowed
+            ):
+                raise ValueError(f"{where}: 'except' must be a list of field names")
+            rule = {
+                "when": when,
+                "except": list(allowed),
+                "allow_delete": allow_delete,
+            }
         if entry.get("message") is not None:
             message = entry["message"]
             if not isinstance(message, str) or not message.strip():
