@@ -33,12 +33,31 @@ def test_every_recipe_block_the_page_promises_is_there():
     assert set(RECIPES) == {
         "deals-manifest", "deals-schema", "deals-rules", "deals-auditor-rule",
         "deals-attention", "deals-assignee-rule", "deals-locked-when",
-        "deals-nav", "deals-close-date",
+        "deals-nav", "deals-close-date-manifest", "deals-close-date-field",
+        "deals-close-date-checks", "deals-follow-up-field", "deals-follow-up-check-entry",
     }
-    assert set(PYTHON_RECIPES) == {"deals-close-check"}
+    assert set(PYTHON_RECIPES) == {"deals-close-check", "deals-follow-up-check", "upgrade-test"}
 
 
-def build(tmp_path, *, auditor=False, attention=False, locked=False, nav=False, close_check=False):
+def test_the_upgrade_test_recipe_runs_as_printed(tmp_path, monkeypatch):
+    """The page tells a newcomer to save this block as a pytest file and run it
+    from the repository root: run it exactly so."""
+    monkeypatch.chdir(ROOT)
+    namespace = {}
+    exec(compile(PYTHON_RECIPES["upgrade-test"], "upgrade-test", "exec"), namespace)
+    namespace["test_the_upgrade_keeps_old_rows_and_gives_new_rows_the_default"](tmp_path)
+
+
+def test_a_fragment_says_where_it_goes():
+    """The page promises that each fragment's sentence names its file and place."""
+    assert "**Append this object to the `rules` array** in `permissions/rules.json`" in DOC
+    assert "**Merge both keys into the top level of `dbbasic-package.json`**" in DOC
+    assert "**Merge that key into the top level of `schemas/deals.json`**" in DOC
+    assert "**1. `dbbasic-package.json`**" in DOC and "**2. `schemas/deals.json`**" in DOC
+
+
+def build(tmp_path, *, auditor=False, attention=False, locked=False, nav=False, close_check=False,
+          follow_up=False):
     """The deals package as the page assembles it, with the chosen recipes applied."""
     root = tmp_path / "packages"
     shutil.copytree(ROOT / "packages" / "app-nav", root / "app-nav")
@@ -59,13 +78,17 @@ def build(tmp_path, *, auditor=False, attention=False, locked=False, nav=False, 
         manifest.update(RECIPES["deals-nav"])
         for entry in manifest["attention"]:
             entry["nav_id"] = "deals"           # the page says: add this to both entries
-    if close_check:
-        recipe = RECIPES["deals-close-date"]
-        manifest.update(recipe["manifest"])
-        schema["fields"].extend(recipe["schema"]["fields"])
-        schema["locked_checks"] = recipe["schema"]["locked_checks"]
+    if close_check or follow_up:
+        manifest.update(RECIPES["deals-close-date-manifest"])              # merge into the top level
+        schema["fields"].append(RECIPES["deals-close-date-field"])         # append to `fields`
+        schema.update(json.loads(json.dumps(RECIPES["deals-close-date-checks"])))   # merge into the top level
+        source = PYTHON_RECIPES["deals-close-check"]
+        if follow_up:
+            schema["fields"].append(RECIPES["deals-follow-up-field"])
+            schema["locked_checks"].append(RECIPES["deals-follow-up-check-entry"])
+            source += "\n\n" + PYTHON_RECIPES["deals-follow-up-check"]
         (package / "objects" / "hook").mkdir(parents=True)
-        (package / "objects" / "hook" / "deals.py").write_text(PYTHON_RECIPES["deals-close-check"] + "\n")
+        (package / "objects" / "hook" / "deals.py").write_text(source + "\n")
     (package / "dbbasic-package.json").write_text(json.dumps(manifest))
     (package / "schemas" / "deals.json").write_text(json.dumps(schema))
     (package / "permissions" / "rules.json").write_text(json.dumps(rules))
@@ -136,6 +159,17 @@ def test_recipe_b_a_count_over_rows_i_own_or_am_assigned_is_two_entries(tmp_path
         assert attention_for(box, "ann") == {"deals_i_own": 2}
         assert attention_for(box, "bob") == {"deals_assigned_to_me": 2, "deals_i_own": 1}
         assert attention_for(box, "carol") == {}        # both queues are 0, and a zero is never shown
+
+
+def test_recipe_b_a_deal_owned_and_assigned_to_the_same_person_counts_once(tmp_path):
+    with Sandbox(["deals"], packages_dir=build(tmp_path, attention=True)) as box:
+        box.add_user("ann")
+        box.add_user("bob")
+        create(box, "bob", "Bob to himself", assigned_to="bob")
+        create(box, "ann", "Ann to bob", assigned_to="bob")
+        create(box, "bob", "Bob unassigned")
+        assert attention_for(box, "bob") == {"deals_assigned_to_me": 1, "deals_i_own": 2}   # 3 deals, 3 counted
+        assert attention_for(box, "ann") == {"deals_i_own": 1}
 
 
 def test_recipe_b_without_the_assignee_read_rule_the_assignee_sees_zero(tmp_path):
@@ -315,6 +349,62 @@ def test_recipe_e_a_check_can_read_the_record_and_the_clock(tmp_path):
         assert (status, body["code"]) == (409, "check_refused")
         assert box.call("ann", "PUT", f"{RECORDS}/{deal}", {"close_on": tomorrow})[0] == 200
         assert box.call("ann", "POST", RECORDS, {"title": "none", "owner_id": "ann"})[0] == 201
+
+
+def test_recipe_e_a_datetime_check_compares_aware_and_naive_values_in_utc(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    past, future = now - timedelta(hours=1), now + timedelta(hours=1)
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    with Sandbox(["deals"], packages_dir=build(tmp_path, follow_up=True)) as box:
+        box.add_user("ann")
+        for sent in (future.strftime(fmt) + "Z",                                   # what the form sends
+                     future.strftime(fmt),                                         # naive: read as UTC
+                     future.astimezone(timezone(timedelta(hours=2))).isoformat(),  # aware, +02:00
+                     future.isoformat().replace("+00:00", "Z")):                   # microseconds, Z
+            status, body = box.call("ann", "POST", RECORDS,
+                                    {"title": "ok", "owner_id": "ann", "follow_up_at": sent})
+            assert status == 201, (sent, body)
+        for sent in (past.strftime(fmt) + "Z", past.strftime(fmt),
+                     past.astimezone(timezone(timedelta(hours=-5))).isoformat()):
+            status, body = box.call("ann", "POST", RECORDS,
+                                    {"title": "late", "owner_id": "ann", "follow_up_at": sent})
+            assert (status, body["code"], body["check"]) == (409, "check_refused", "follow_up"), sent
+        assert box.call("ann", "POST", RECORDS, {"title": "x", "owner_id": "ann"})[0] == 201   # optional
+        assert box.call("ann", "POST", RECORDS,
+                        {"title": "x", "owner_id": "ann", "follow_up_at": "soon"})[0] == 400   # the platform's own check
+
+
+def test_recipe_e_a_stored_value_the_check_cannot_read_raises_so_the_write_fails_closed(tmp_path):
+    """The write validator keeps unparseable text out of the API, so an old row or an
+    import is how one reaches a check. The recipe lets the ValueError out; the platform
+    answers any exception from a check with 503 check_unavailable (tests/test_locked_checks.py,
+    the RAISES case)."""
+    root = build(tmp_path, follow_up=True)
+    hook = root / "deals" / "objects" / "hook" / "deals.py"
+    namespace = {}
+    exec(compile(hook.read_text(), str(hook), "exec"), namespace)
+    with pytest.raises(ValueError):
+        namespace["FOLLOW_UP_CHECK"]({"record": {"follow_up_at": "garbage"}})
+    assert namespace["FOLLOW_UP_CHECK"]({"record": {"follow_up_at": ""}}) is None
+
+
+def test_unique_is_case_sensitive_by_default_and_trims_edges_only(tmp_path):
+    """The page states this; ignore_case is the opt-in."""
+    for ignore_case in (False, True):
+        root = build(tmp_path / str(ignore_case))
+        path = root / "deals" / "schemas" / "deals.json"
+        schema = json.loads(path.read_text())
+        schema["unique"] = [{"fields": ["title"], **({"ignore_case": True} if ignore_case else {})}]
+        path.write_text(json.dumps(schema))
+        with Sandbox(["deals"], packages_dir=root) as box:
+            box.add_user("ann")
+            create(box, "ann", "Acme")
+            assert box.call("ann", "POST", RECORDS, {"title": "Acme ", "owner_id": "ann"})[0] == 409   # trimmed
+            assert box.call("ann", "POST", RECORDS, {"title": " Acme", "owner_id": "ann"})[0] == 409
+            assert box.call("ann", "POST", RECORDS, {"title": "Ac me", "owner_id": "ann"})[0] == 201   # inner space counts
+            lower = box.call("ann", "POST", RECORDS, {"title": "acme", "owner_id": "ann"})
+            assert lower[0] == (409 if ignore_case else 201)
 
 
 def test_a_required_field_must_be_in_every_create_payload_of_a_real_package():

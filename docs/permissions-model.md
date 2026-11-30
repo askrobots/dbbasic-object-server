@@ -1007,6 +1007,40 @@ When multiple principals match one subject, the most restrictive field access
 wins. Schema field permissions only refine fields after the broader policy has
 already allowed access to the row.
 
+### Field permissions on writes: what is checked, and the known limits
+
+**Known limits, pending the owner's rule-combining design.** This is what the
+engine does today, pinned by `tests/test_field_permission_semantics.py`; do
+not build on the corners below as if they were promises, and expect them to
+change together with that design.
+
+- **Only the keys a write submits are checked.** A `PUT` that sends `title`
+  is not stopped by a field it did not send, however restricted that field
+  is. A key that is sent is checked even when its value is unchanged or
+  blank (`{"secret": ""}` is refused where the field is `read`).
+- **Create is checked too**, against the keys of the new record, with
+  `owner` evaluated on the record being created. The refusal is `403` with
+  `"code": "forbidden"` and `"denied_fields": [...]`; nothing is written.
+- **The most restrictive access across ALL of a subject's matching
+  principals wins, in either direction.** A field set `{"owner": "edit",
+  "role:auditor": "read"}` is read-only for a person who is both the row's
+  owner and an auditor: holding the extra role takes edit rights away. There
+  is no "most specific wins" and no way to say "owner overrides role". Give
+  a person who must edit their own rows a role set that does not also appear
+  in the field's restricted list, or restrict by `default` and list who may
+  edit.
+- **An allow rule's `fields` and `denied_fields` apply to reads only.** They
+  remove keys from what a read returns (and from what can be filtered on);
+  they do not stop a write that sends those keys, and the answer to a create
+  echoes the record that was sent. To stop writes to a field, use the
+  field's schema `permissions`.
+- **Transition guards cannot reference roles.** A guarded move's `when` is
+  the row-filter language over the record's current values with the closed
+  set of subject variables (`$user_id`, `$account_id`, and the project and
+  shared-record sets). To let only a role make a move, put the move behind a
+  field permission on the field it changes, or a pre-write hook that gets the
+  caller.
+
 ## Subscription And Temporary Access
 
 Subscriptions can be broad:

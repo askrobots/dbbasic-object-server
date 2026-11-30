@@ -10,6 +10,9 @@ this page is the authoring workflow.
 
 | I want to... | Go to |
 |---|---|
+| upgrade a package without losing data, and test it | [Upgrading a package](#upgrading-a-package-data-backfill-and-an-upgrade-test) |
+| know what a field permission does on a write | [permissions-model.md](permissions-model.md#field-permissions-on-writes-what-is-checked-and-the-known-limits) |
+| start a new package that already works | [Start from a scaffold](#start-from-a-scaffold) (`scripts/new_package.py`) |
 | check a change as different people, with permissions enforced | [Try Your Change](#try-your-change) (`scripts/try_package.py`) |
 | see which rows and labels a page would list for someone | [Try Your Change](#try-your-change), `--rows` |
 | let a role read every row while only owners write | [Recipes](#a-role-reads-every-row-while-only-owners-write) |
@@ -17,6 +20,7 @@ this page is the authoring workflow.
 | freeze fields once a record is settled | [Recipes](#freeze-some-fields-once-a-record-is-settled) |
 | add a field and show it in a list | [Recipes](#add-a-field-and-show-it-in-a-list-page) |
 | make a value unique, required only in some state, or bounded | [Add a field](#add-a-field-and-show-it-in-a-list-page) links each rule |
+| compare a datetime with now in a check (aware or naive, UTC, unparseable values) | [Comparing a datetime with now](#comparing-a-datetime-with-now) |
 | refuse a write on the date, on another field, or on another collection | [What can't be declared](#what-cant-be-declared) |
 | change a page or route I already shipped | [Changing a seeded row in a new version](#changing-a-seeded-row-in-a-new-version) |
 | decide what to bump in `version` | [Which version to bump](#which-version-to-bump) |
@@ -334,6 +338,19 @@ install proceeds. A package must never fail because the navigation app is
 absent. The corollary is an ordering note for a fresh box: **install
 `app-nav` first**, or reinstall afterwards, since entries declared before
 the registry exists are skipped rather than queued.
+
+### Depend on app-nav
+
+**The rule: a package that declares `nav` or `attention` lists `"app-nav"` in
+`dependencies`.** The installer does not resolve dependencies (it records
+them), but `scripts/try_package.py` installs a package's dependencies first, so
+the declaration is what makes `app-nav` land first and the entries land at
+all, instead of being skipped; it also tells a reader what the package needs. `scripts/new_package.py`
+writes it. It is a "should", not a "must": nothing refuses a manifest without
+it, because install must never fail on the navigation app's absence. Most
+of the packages shipped before this rule was written do not declare it and
+rely on the box installing `app-nav` first (a gap the next version bump of
+each is the time to close, not a reason to copy it).
 
 ### The opt-out
 
@@ -707,9 +724,31 @@ the schema cannot judge on its own (a `required_when` naming a field the
 collection does not have, two nav entries with one id) is still refused by the
 loader at install; the test lists each such case.
 
+## Start From A Scaffold
+
+```sh
+python scripts/new_package.py app-tickets
+python scripts/try_package.py app-tickets --user ann --user bob --brief \
+  --call 'ann POST /collections/tickets/records {"title": "first", "owner_id": "ann"}' \
+  --call 'bob GET /collections/tickets/records' --rows 'ann /tickets'
+```
+
+`scripts/new_package.py <id>` (standard library, writes only the new
+directory, refuses to overwrite one) creates `packages/<id>/` with a working
+package: a manifest, one schema (collection name = the id without `app-`, dashes
+to underscores; `--collection` overrides), the owner rule from the recipes
+below, a seeded list page at `/<collection>` and a menu entry. It depends on
+`app-nav` and `app-views` because it ships both. It installs as it stands and
+passes `tests/test_dron_schema.py`'s checks, so every later edit starts from a
+package that works: change one thing, run `try_package.py`, repeat. Next steps
+are the [recipes](#recipes) (add a field, a role, a queue, a freeze), then the
+workflow below. Pass `--dir` to write somewhere other than `packages/`; give the
+same directory to `try_package.py --packages-dir`.
+
 ## Authoring Workflow
 
-1. Create the package directory and manifest.
+1. Create the package directory and manifest (or start from the
+   [scaffold](#start-from-a-scaffold)).
 2. Write the objects (see [`object-authoring.md`](object-authoring.md) for method shape, state, logs,
    `request["_identity"]`, and HTML form patterns).
 3. Write each schema JSON (`{"fields": [{"name": "id"}, ...]}` — see the
@@ -810,6 +849,86 @@ Patch for a fix nobody has to react to, minor for something added or changed
 that people can see, and the description for anything an operator must act on.
 Then reinstall with `allow_replace` (an install of a package that already has
 objects or schemas on disk is refused without it).
+
+## Upgrading A Package: Data, Backfill, And An Upgrade Test
+
+An upgrade is a reinstall of a higher version over the box's live data
+(`allow_replace`). What it does to each layer:
+
+| Layer | On upgrade |
+|---|---|
+| records | **untouched.** Data lives outside the package, keyed by collection |
+| the schema | replaced, or merged with the operator's local additions ([what `version` does](#what-a-schemas-version-does)) |
+| a newly added field | old rows read **empty** for it. **There is no data backfill on upgrade:** `migrations` is parsed and refused (a package that lists one does not install), so nothing rewrites old rows for you |
+| a `default` | fills **new writes** only, never an existing row |
+| seed rows | merged by id; a live row an operator changed is kept |
+
+The recommended pattern, since nothing migrates for you:
+
+1. **Make changes additive.** Add a field; do not rename, retype or remove one
+   (a rename is a new field plus a backfill, with the old one left in place).
+2. **Write every reader to cope with empty.** A page, a check or a handler that
+   reads the new field treats blank as "the default" (`row.get("priority") or
+   "normal"`); a `where` filter on the new field simply does not match old rows
+   (`?priority=normal` omits them), so a filter that must include old rows
+   waits for the backfill.
+3. **Backfill as a separate, repeatable step**, not inside the install: an
+   admin loop of `PUT /collections/<c>/records/<id>` with the new value for
+   each row that lacks one (it is idempotent: a second run finds nothing to
+   do), or a one-off script using `object_records.update_collection_record`.
+4. **Only then tighten:** make the field `required`, add `required_when`,
+   `unique` or a lock. A rule added on a field that old rows lack refuses
+   those rows' next write until they conform ([what happens to rows already
+   there](#add-a-field-and-show-it-in-a-list-page)).
+
+**Test the upgrade before you ship it.** Install the old version, write data
+as a real person, change the package's files to the new version, install it
+over the same data with `Sandbox.reinstall` and read the old data back. Save as
+a pytest file in your checkout and run it from the repository root; the data
+directory is a throwaway, nothing is left running. (`tests/test_package_recipes.py`
+runs this exact block.)
+
+<!-- recipe: upgrade-test -->
+```python
+import json
+import shutil
+
+from scripts import new_package
+from scripts.try_package import Sandbox
+
+
+def test_the_upgrade_keeps_old_rows_and_gives_new_rows_the_default(tmp_path):
+    root = tmp_path / "packages"
+    for name in ("app-nav", "app-views"):
+        shutil.copytree(f"packages/{name}", root / name)
+    new_package.create_package("app-tickets", packages_dir=root)        # version 1
+    records = "/collections/tickets/records"
+    with Sandbox(["app-tickets"], packages_dir=root) as box:
+        box.add_user("ann")
+        status, body = box.call("ann", "POST", records, {"title": "old", "owner_id": "ann"})
+        assert status == 201
+        old_id = body["record"]["id"]
+
+        schema_path = root / "app-tickets" / "schemas" / "tickets.json"   # ship version 2
+        schema = json.loads(schema_path.read_text())
+        schema["fields"].append({"name": "priority", "type": "enum", "default": "normal",
+                                 "enum": ["low", "normal", "high"]})
+        schema["version"] = 2
+        schema_path.write_text(json.dumps(schema))
+        box.reinstall("app-tickets")
+
+        old = box.call("ann", "GET", f"{records}/{old_id}")[1]["record"]
+        assert old["title"] == "old"                  # the row survived
+        assert not old.get("priority")                # and was not backfilled
+        status, body = box.call("ann", "POST", records, {"title": "new", "owner_id": "ann"})
+        assert body["record"]["priority"] == "normal"  # new writes get the default
+        assert box.call("ann", "GET", records)[1]["total"] == 2
+```
+
+Customisations an operator made (extra fields, edited objects, rules) survive
+an upgrade by the three-way rules in
+[upgrade-and-customization.md](upgrade-and-customization.md); test those with
+the same pattern, making the change between the two installs.
 
 ## Try Your Change
 
@@ -948,7 +1067,14 @@ Four things people ask for first, each as a small change to one package,
 `deals`, with what to expect. Create the three files, then run any recipe's
 commands with `scripts/try_package.py` above. (`tests/test_package_recipes.py`
 builds the package from these exact blocks and checks every result stated here,
-so they stay true.)
+so they stay true.) The first three blocks are whole files. Every later block
+is **a fragment, and the sentence above it says which file it goes in and
+where**: "append to `rules`" means add the object to that array, and "add these
+keys" means merge them into the file's top-level object beside the keys that
+are already there (a key you add that exists, such as `dependencies` or
+`objects`, replaces it). The blocks are valid JSON on their own and are not
+meant to be saved as a file. (Or start from the [scaffold](#start-from-a-scaffold),
+which writes the same shape under your own names.)
 
 `packages/deals/dbbasic-package.json`:
 
@@ -1011,8 +1137,8 @@ As it stands, `ann` sees and changes her own deals, and nobody else's.
 
 ### A role reads every row while only owners write
 
-Add a second rule to `rules.json`: the role's grant has **no `row_filter`**,
-and a grant with no filter is every row.
+**Append this object to the `rules` array** in `permissions/rules.json`: the
+role's grant has **no `row_filter`**, and a grant with no filter is every row.
 
 <!-- recipe: deals-auditor-rule -->
 ```json
@@ -1059,15 +1185,25 @@ sees 0, and a zero is never shown.
      "where": {"status": "open", "owner_id": "$user_id"},
      "label": "Open deals I own", "path": "/deals", "group": "Work"},
     {"id": "deals_assigned_to_me", "collection": "deals",
-     "where": {"status": "open", "assigned_to": "$user_id"},
+     "where": {"status": "open", "assigned_to": "$user_id",
+               "owner_id": {"op": "ne", "value": "$user_id"}},
      "label": "Open deals assigned to me", "path": "/deals", "group": "Work"}
   ]
 }
 ```
 
-(Both keys go into `dbbasic-package.json`. `app-nav` must be installed:
-it owns the registry the entries are written to, and without it they are
-skipped with a note.) And in `rules.json`:
+(**Merge both keys into the top level of `dbbasic-package.json`**, replacing
+its empty `"dependencies": []`. `app-nav` must be installed: it owns the
+registry the entries are written to, and without it they are skipped with a
+note. See [the `app-nav` rule](#depend-on-app-nav).)
+
+The second queue excludes rows the viewer owns (`"owner_id": {"op": "ne",
+"value": "$user_id"}`), so a deal that is both owned by and assigned to the
+same person is counted **once**, in "I own". Without that condition it would
+count in both queues and the badge would double-count it. (`ne` matches a deal
+with no owner at all, and the queue still needs one literal condition, here
+`status`.) And **append this object to the `rules` array** in
+`permissions/rules.json`:
 
 <!-- recipe: deals-assignee-rule -->
 ```json
@@ -1086,12 +1222,14 @@ are assigned to Bob, and Bob owning one:
 | `bob` | `deals_assigned_to_me` count `2`, `deals_i_own` count `1` |
 | `carol` (auditor, owns none) | nothing: both queues are 0 |
 
-A deal that is both owned and assigned to the same person counts in both
-queues: they are two numbers, not a union. If you need the union as one number,
-that is a provider object (`COUNT`), below.
+The two queues do not overlap, so the union "owned or assigned" is their sum
+with nothing counted twice (a deal Bob both owns and is assigned counts once,
+under "I own"). Reach for a provider object (`COUNT`), below, only when the
+rule is more than conditions can say.
 
-To put the number on the app list too, give the package a door and name it from
-both entries (`"nav_id": "deals"` in each of the two `attention` entries above):
+To put the number on the app list too, give the package a door: **merge this
+`nav` key into the top level of `dbbasic-package.json`**, and add
+`"nav_id": "deals"` to each of the two `attention` entries above:
 
 <!-- recipe: deals-nav -->
 ```json
@@ -1126,7 +1264,8 @@ ways to say which fields stay free, and a rule uses one of them:
 }
 ```
 
-(Add that key to `deals.json`.) With a `won` deal:
+(**Merge that key into the top level of `schemas/deals.json`**, beside
+`fields` and `forms`.) With a `won` deal:
 
 | Request | Answer |
 |---|---|
@@ -1168,7 +1307,11 @@ next two:
    [Seeded views and site routes](#seeded-views-and-site-routes)); the plain
    row list (`list_mode` absent, `cards` or `feed`) and the tree and calendar
    modes do not show `list_fields` at all, only a title and a date. To put a
-   field on a row list, name it as the list block's `subtitle_field`.
+   field on a row list, name it as the list block's `subtitle_field`. A row
+   with no value for that field draws no subtitle line (never a bare
+   "Pinned:"), and a field the schema types `boolean` reads Yes/No instead of
+   `true`/`false` (the list generator fetches the schema for this; with
+   `list_modes_enabled` turned off it does not, and values show as stored).
 4. `views.detail_fields`, if the schema declares one, for the detail page;
    `search.fields` to make it searchable text; `views.filter_fields` for a
    filter select (enums and booleans).
@@ -1202,6 +1345,14 @@ send it yet; add it as optional, backfill, then require it.
 **What happens to rows that are already there when you add a rule.** None
 is rewritten, and none is removed:
 
+- `unique` **compares exactly as stored, case included**: `"Acme"` and
+  `"acme"` are two keys unless the constraint says `"ignore_case": true`
+  (which folds the key fields, not `scope`). Values are **trimmed** first, so
+  `"Acme"` and `"Acme "` are one key: trimming is leading and trailing
+  whitespace only (Python `str.strip`), not whitespace inside the value.
+  A blank key field means the row has no key and is exempt. Tested in
+  `tests/test_package_recipes.py`; full rules in
+  [validation-and-logic.md](validation-and-logic.md#uniqueness--declared-in-the-schema-enforced-inside-the-write-lock).
 - `unique`: existing duplicates stay and stay editable; no further holder of
   the key is admitted. `object_records.find_unique_violations(collection,
   base_dir=...)` lists them; run it before you ship the declaration and merge
@@ -1234,23 +1385,36 @@ doing something wrong: it needs the tool in the right-hand column.
 A locked check is a function the schema names and the platform calls inside
 the write lock, for every writer (HTTP, MCP, handlers, the daemon, imports),
 and a refusal writes nothing. This one refuses a deal whose `close_on` is in
-the past. Add to `dbbasic-package.json`, and to `deals.json`:
+the past. Three files change.
 
-<!-- recipe: deals-close-date -->
+**1. `dbbasic-package.json`**: merge this key into the top level, replacing the
+empty `"objects": []`:
+
+<!-- recipe: deals-close-date-manifest -->
+```json
+{"objects": [{"id": "hook_deals", "path": "objects/hook/deals.py"}]}
+```
+
+**2. `schemas/deals.json`**: append this field object to the `fields` array:
+
+<!-- recipe: deals-close-date-field -->
+```json
+{"name": "close_on", "type": "date", "label": "Close on"}
+```
+
+and merge this key into the schema's top level (beside `fields`):
+
+<!-- recipe: deals-close-date-checks -->
 ```json
 {
-  "manifest": {"objects": [{"id": "hook_deals", "path": "objects/hook/deals.py"}]},
-  "schema": {
-    "fields": [{"name": "close_on", "type": "date", "label": "Close on"}],
-    "locked_checks": [
-      {"name": "close_date", "object": "hook_deals", "function": "LOCKED_CHECK",
-       "on": {"create": true, "update": ["close_on"], "delete": false}}
-    ]
-  }
+  "locked_checks": [
+    {"name": "close_date", "object": "hook_deals", "function": "LOCKED_CHECK",
+     "on": {"create": true, "update": ["close_on"], "delete": false}}
+  ]
 }
 ```
 
-and `packages/deals/objects/hook/deals.py`:
+**3. `packages/deals/objects/hook/deals.py`** (a new file):
 
 <!-- recipe: deals-close-check -->
 ```python
@@ -1263,6 +1427,74 @@ def LOCKED_CHECK(request):
         return {"error": "A deal cannot close in the past.", "status": 409}
     return None
 ```
+
+#### Comparing a datetime with now
+
+A `date` is a bare `YYYY-MM-DD` with no zone, compared above with the server's
+local date. A `datetime` field needs three decisions, and the platform's
+convention is **UTC**:
+
+- **What is stored is whatever the writer sent, if it parses.** The platform
+  validates with `datetime.fromisoformat` after turning a trailing `Z` into
+  `+00:00`, and stores the string as sent. So a stored value may be **aware**
+  (`2026-07-27T09:39:00Z`, `...+02:00`) or **naive** (`2026-07-27T09:39:00`, no
+  offset). The generated form sends UTC with a `Z` and **no fractional seconds**
+  (the browser's `datetime-local` answer, read as the viewer's wall clock, is
+  converted to UTC before it is sent); a server-filled `created_at` is UTC with
+  microseconds and a `Z`. An API client may send any of them.
+- **Comparing aware with naive raises `TypeError`.** Normalise first: read a
+  naive value as UTC (that is the platform's own rule: attention's
+  `older_than_days` does the same), convert an aware one to UTC, and compare
+  with `datetime.now(timezone.utc)`.
+- **A value you cannot parse is a check that cannot decide, so fail closed.**
+  Do not `return None` (allow) from an `except`. Let the exception out: the
+  platform turns any exception raised by a check into `503
+  check_unavailable` and writes nothing. Return `{"error": "...", "status":
+  503}` yourself if you want your own message.
+
+Add a second field and a second check. Append to `fields` in
+`schemas/deals.json`:
+
+<!-- recipe: deals-follow-up-field -->
+```json
+{"name": "follow_up_at", "type": "datetime", "label": "Follow up at"}
+```
+
+append to the `locked_checks` array you just added:
+
+<!-- recipe: deals-follow-up-check-entry -->
+```json
+{"name": "follow_up", "object": "hook_deals", "function": "FOLLOW_UP_CHECK",
+ "on": {"create": true, "update": ["follow_up_at"], "delete": false}}
+```
+
+and add this to `objects/hook/deals.py`, below `LOCKED_CHECK`:
+
+<!-- recipe: deals-follow-up-check -->
+```python
+from datetime import datetime, timezone
+
+
+def as_utc(text):
+    """A stored datetime as an aware UTC datetime. Raises ValueError if it is not one."""
+    when = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        return when.replace(tzinfo=timezone.utc)   # naive means UTC here
+    return when.astimezone(timezone.utc)
+
+
+def FOLLOW_UP_CHECK(request):
+    text = (request.get("record") or {}).get("follow_up_at", "")
+    if not text:
+        return None                                # the field is optional
+    if as_utc(text) <= datetime.now(timezone.utc):   # an unparseable value raises: 503
+        return {"error": "A follow-up must be in the future.", "status": 409}
+    return None
+```
+
+With that, `Z`, `+02:00` and offset-less values all compare correctly, a past
+one is `409 check_refused`, and a value `as_utc` cannot read is `503
+check_unavailable`, never a quiet allow.
 
 What to know, each verified in `object_records` and by
 `tests/test_package_recipes.py`:

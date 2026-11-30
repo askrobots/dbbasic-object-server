@@ -10,6 +10,30 @@ converged on the same handful of ideas. This document adapts them to DBBASIC
 so any future contributor — human or AI — builds *with* the upgrade system
 instead of fighting it.
 
+## Status: Read This First
+
+This page is the design doctrine. **What installs do today is written down in
+[`package-authoring.md`](package-authoring.md)** ("What Install Actually Does
+Today", "What A Schema's `version` Does", "Upgrading A Package"); where the
+two differ, that page is right. Checked against the code on 2026-11-30:
+
+| Idea below | Today |
+|---|---|
+| Rule 0 baselines | built: `data/package_baselines/<id>.json`, used for schemas, seed rows and permission rules |
+| Rule 1 reconcile | built for objects (pristine updated, customised kept, a real conflict parked as a reconcile record by `object_reconciles`), schemas (merged field by field) and permission rules (retracted when pristine) |
+| Rule 2 overlays | built: an existing object is rewritten where it lives, a new one goes to the base root; override roots shadow by id |
+| Rule 3 extra data | built: a field with `"store": "extra"`; **migrations are not built** |
+| Rule 4 hooks | `HANDLES` event handlers exist ([`event-hooks-decisions.md`](event-hooks-decisions.md)); page slots are not re-checked here |
+| Rule 5 flags | a `feature_flags` schema ships in `app-settings`; the shared helper and `user_prefs` are not re-checked here |
+
+**There is no data backfill on upgrade.** Records are never rewritten by an
+install; a field added later reads empty on old rows, and a `default` fills
+new writes only. `migrations` in a manifest are refused until run semantics
+exist. Until they do: keep changes additive, make readers cope with empty, and
+backfill as a separate, repeatable step you run yourself. The pattern and an
+upgrade test you can run are in
+[Upgrading A Package](package-authoring.md#upgrading-a-package-data-backfill-and-an-upgrade-test).
+
 ## The Three Layers (never entangle them)
 
 Every installed app is three independent layers:
@@ -140,8 +164,9 @@ new field (proven by the `created_at` rollout).
   fields with zero migration. TSV stays one column; the column holds JSON.
 - **Migrations** (the currently-stubbed manifest section) are for the rare
   non-additive change: a shipped script that backfills/transforms records,
-  run once, marker-tracked, restore-point-first. Until implemented, packages
-  must keep schema changes additive.
+  run once, marker-tracked, restore-point-first. **Not built** (install
+  refuses a package that lists one). Until it is, packages keep schema changes
+  additive and backfill by hand; see Status above.
 
 ## Rule 4: Hooks — Behavior Customization Without Forking
 
@@ -190,18 +215,16 @@ When touching packages or upgrade code:
    separate collection, separate namespace — never "edit the shipped thing."
 5. Data outside the package, keyed by collection, always.
 
-## Build Order
+## Build Order (the original plan; see Status for what is done)
 
-1. **Provenance stamps** (small; unblocks everything) — record baselines at
-   install, expose `customized: true/false` per object in package status.
-2. **Reconcile-on-upgrade** — the table above + pending-reconcile records +
-   CLI list; Scroll renders the reconcile inbox.
-3. **Override objects** — resolver-level shadowing; the conflict-free path.
-4. **Schema field-union + `extra` extension data.**
-5. **Event handler objects** (`HANDLES`), then page hooks.
-6. **user_prefs + feature_flags** collections and the shared flag helper.
+1. **Provenance stamps** — done.
+2. **Reconcile-on-upgrade** — done for objects, schemas and permission rules.
+3. **Override objects** — done.
+4. **Schema field-union + `extra` extension data** — done; migrations not.
+5. **Event handler objects** (`HANDLES`) — done; page hooks open.
+6. **user_prefs + feature_flags** — partly (see Status).
 
-Each phase is independently shippable and independently valuable; together
+Each phase was independently shippable and independently valuable; together
 they make "upgrade the app, keep your data and your customizations" a
 platform guarantee — the property that separated the systems that lasted
 (Salesforce, Odoo, Debian, WordPress) from the frameworks that made every
