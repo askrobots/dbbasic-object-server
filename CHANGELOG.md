@@ -22,6 +22,71 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Money rules the owner decided (2026-11-30)
+
+Seven decisions from the research into how small-business software gets
+money wrong, accepted by the owner and built. Where a decision left a
+question genuinely open, it is written down in docs/logic-decisions.md
+("Open: not settled by these decisions") and the system refuses rather
+than guesses.
+
+- **A refunded, bounced or deleted payment left an invoice saying "paid"
+  with the whole amount still owing.** Nobody chased it. An invoice's
+  status now follows the money: once sent, its total never changes; a
+  payment taken back reopens it and the overdue reminders start again; a
+  credit note settles it. It can also say what used to have no word: the
+  shop owes the customer (credit owed), the sale was refunded, or it was
+  credited away with nothing paid. A payment can no longer be taken for
+  money a credit note already cancelled. `7881747`
+- **"Refund this soup" left the soup owing on a bill the customer had
+  paid.** A refund at the counter is now a credit note (the soup is no
+  longer owed) plus the money back, so the bill reads paid for what was
+  kept, or refunded when everything came back. Taking an item off a bill
+  that has been sent but not paid no longer rewrites the bill: a credit
+  note takes it off, and the bill still shows what was charged. `88fefc3`
+- **Editing an item's description on a web order changed what the
+  customer owed.** With delivery taxed, an invoice of 23.00 became 20.90;
+  an order dropped its 6.00 postage, or put a 2.80 discount back on; the
+  same delivery charge was taxed 0.54 at checkout and 0.53 on the invoice.
+  Tax is now worked out once per tax rate across the whole sale, rounded
+  half up, and each item carries its share at the rate it was sold at; a
+  sent invoice is never recalculated; orders keep their postage and
+  discount. Taking an item off a sale whose tax was worked out over the
+  whole bill now takes off exactly that item's tax instead of refusing.
+  Tax collected goes to Sales Tax Payable instead of being counted as
+  income. `5014b15`
+- **Credit notes never reached the books.** A credited sale stayed in
+  income and its tax stayed owed to the tax office. A credit note now
+  reverses the income and the tax at the rate the sale was charged.
+  `e735830`
+- **A spreadsheet-style formula could store a fraction of a cent, or lose
+  the last digits of a very large amount.** Formulas now count in whole
+  numbers exactly, round a division half up, and offer round() and
+  floor(). `03bb296`
+- **Subscriptions billed each month after it was used, and usage made at
+  the end of one month could be charged against the next month's
+  allowance.** The monthly fee is now billed at the start of the month and
+  usage at the end, each in the month it happened. Usage that turns up
+  after its month was billed is shown, not quietly added or moved. On
+  accrual books a fee billed ahead sits as Deferred Revenue and is counted
+  as earned month by month. Cancelling runs to the end of the paid month;
+  staff can instead end it now with a credit for the unused days.
+  `ef8bb29`
+- **Any signed-in customer could keep a chart of accounts and post
+  journals, and read the journals booked for their own payments.** The
+  books now belong to the bookkeeper and the owner. The setup lists the
+  roles a business assigns: customer, manager (staff), cashier and
+  bookkeeper (both optional), and owner above them. `7f95a07`
+- **Selling scrap or getting a supplier rebate could only be booked as
+  income, and a swap of goods for services could not be booked at all.**
+  Both now reduce the cost of goods sold, and a swap is booked as a sale
+  (with its sales tax) and a purchase at fair value. `5266444`
+- **A new set of books said "not ready" for bank reconciliation, with no
+  account for interest earned.** The chart now has Interest Income and
+  Bank Fees, and setting up the accounts points the settings at them, and
+  at Sales Tax Payable, Deferred Revenue and the new accounts above, unless
+  the owner already chose. `37cd753`
+
 ### Milestone: two companies' own boxes traded with each other
 
 - **A supplier and a café exchanged a whole purchase cycle, box to box, with
