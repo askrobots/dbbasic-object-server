@@ -182,10 +182,17 @@ def test_the_return_form_still_opens_for_the_owner_an_admin_and_the_token(make_s
     site = make_site("app-returns")
     alice, boss, bob = site.user("alice"), _boss(site), site.user("bob")
     _seed_shipped_order(site)
-    for headers, query in ((alice, ""), (boss, ""), ([], "token=tok-alice-5"),
-                           (bob, "token=tok-alice-5")):     # a guest who has an account
+    for headers, query in ((alice, ""), (boss, ""), ([], "token=tok-alice-5")):
         page = site.call("/returns/so-5", headers=headers, html=True, query=query)
         assert page.status == 200 and "Carol Customer" in page.body.decode(), (headers, query)
+    # A signed-in account holding the link is NOT let in by it (app-returns
+    # 0.6.3): the token is a guest's credential, and a session acts as the
+    # person it names. It used to be ("a guest who has an account"), and any
+    # account with a buyer's forwarded link got an RMA authorized in its own
+    # name. The refusal says how the buyer gets in: signed out.
+    page = site.call("/returns/so-5", headers=bob, html=True, query="token=tok-alice-5")
+    assert page.status == 404 and "Carol Customer" not in page.body.decode()
+    assert "sign out" in page.body.decode()
     # And a stranger's refusal is the same page as a mistyped id.
     refused = site.call("/returns/so-5", headers=bob, html=True)
     missing = site.call("/returns/no-such-order", headers=bob, html=True)

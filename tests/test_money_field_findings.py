@@ -307,3 +307,75 @@ def test_the_withdrawn_promotion_grants_are_retracted():
             "collection": "promotions"} in retracted
     assert {"effect": "allow", "principal": "registered", "actions": ["read"],
             "collection": "promotion_redemptions"} in retracted
+
+
+# -- 5. app-returns: a buyer's link is a guest's credential -------------------
+
+TRACK_TOKEN = "track-me-token-abcdefghijklmnop"
+
+
+@pytest.fixture()
+def shipped_order():
+    with Sandbox(["app-shop", "app-returns", "app-shipping"]) as box:
+        box.add_user("mallory")
+        box.add_user("maria", roles=["manager"])
+        base = box.data_dir
+        # A guest checkout's order: owned by the shop, opened by its token.
+        object_records.create_collection_record(
+            "orders", {"id": "ord-1", "number": "SO-1", "customer_name": "Ada",
+                       "customer_email": "ada@example.test", "status": "shipped",
+                       "portal_token": TRACK_TOKEN, "owner_id": "shop"},
+            base_dir=base, preserve_read_only=True)
+        object_records.create_collection_record(
+            "order_lines", {"id": "line-1", "order_id": "ord-1", "description": "Mug",
+                            "quantity": "2", "unit_price_cents": "1200", "owner_id": "shop"},
+            base_dir=base)
+        object_records.create_collection_record(
+            "shipments", {"id": "shp-1", "order_id": "ord-1", "direction": "outbound",
+                          "status": "delivered", "owner_id": "shop"}, base_dir=base)
+        object_records.create_collection_record(
+            "shipment_lines", {"id": "sl-1", "shipment_id": "shp-1",
+                               "order_line_id": "line-1", "quantity": "2",
+                               "owner_id": "shop"}, base_dir=base)
+        yield box
+
+
+def _authorize(box, user, **extra):
+    return box.call(user, "POST", "/objects/action_authorize_return",
+                    {"order_id": "ord-1", "reason": "damaged",
+                     "lines": [{"order_line_id": "line-1", "quantity": "1"}], **extra})
+
+
+def _rmas(box):
+    return object_records.read_collection_records("return_authorizations",
+                                                  base_dir=box.data_dir)
+
+
+def test_a_signed_in_stranger_holding_the_buyers_link_cannot_authorize_a_return(shipped_order):
+    """mallory, signed in, with the buyer's tracking-link token: 200, an RMA
+    authorized, and authorized_by=mallory -- her name in the field that says
+    which human agreed to spend the shop's money."""
+    box = shipped_order
+    status, body = _authorize(box, "mallory", token=TRACK_TOKEN)
+    assert status == 404, body
+    assert _rmas(box) == []
+    # The page holds the same line, and says how the real buyer gets in.
+    status, page = box.call("mallory", "GET", f"/objects/site_return_form?order_id=ord-1&token={TRACK_TOKEN}")
+    assert "Mug" not in str(page) and "sign out" in str(page)
+
+
+def test_staff_authorize_and_a_guest_with_the_link_is_named_by_nobody(shipped_order):
+    """The guest path (the public form, signed out, with the link) still
+    authorizes, and leaves authorized_by blank rather than naming the
+    order's owner as if the shop had agreed; whoever may update the order
+    (here an admin) still authorizes signed in."""
+    box = shipped_order
+    status, page = box.call("anon", "POST", "/objects/site_return_form",
+                            {"order_id": "ord-1", "token": TRACK_TOKEN,
+                             "reason": "damaged", "qty_line-1": "1"})
+    assert status == 200, page
+    rmas = _rmas(box)
+    assert len(rmas) == 1 and rmas[0]["status"] == "authorized"
+    assert rmas[0]["authorized_by"] == ""
+    status, body = _authorize(box, "admin")
+    assert status == 200, body

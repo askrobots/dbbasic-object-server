@@ -196,13 +196,28 @@ def _may_raise_a_return(base, request, order):
     (bug-reports/2026-11-28-06-14-27). Checked before any other refusal,
     so the 409s below (with the order's lines and quantities in them) are
     only ever shown to somebody allowed to see them.
+
+    Returns (allowed, as_guest). **The token is a guest's credential, and
+    only a guest presents it.** It used to open the order for a signed-in
+    caller too, so any account holding a buyer's tracking link -- forwarded,
+    shoulder-surfed, pasted into a support chat -- got an RMA authorized,
+    and the row named THEM in authorized_by, the field that says which
+    human agreed to spend the shop's money (2026-11-30 simulation). A
+    session is a claim about who someone is; a signed-in caller acts as
+    that person, and that person must be one the orders API lets update
+    the order (its owner, staff, an admin). The buyer who has an account
+    and holds only the guest link opens it signed out. A guest is named
+    by nobody: authorized_by stays blank on that path, which is what the
+    schema says a blank means (a path that could not name an approver).
     """
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if access.can("update", "orders", order):
-        return True
+        return True, False
+    if access.signed_in:
+        return False, False
     token = _text(request.get("token"))
     stored = _text(order.get("portal_token"))
-    return bool(token and stored and hmac.compare_digest(stored, token))
+    return bool(token and stored and hmac.compare_digest(stored, token)), True
 
 
 def POST(request):
@@ -216,9 +231,11 @@ def POST(request):
                                                      base_dir=base)
     except Exception:
         return {"status": 404, "error": f"No such order: {order_id}"}
-    if not _may_raise_a_return(base, request, order):
+    allowed, as_guest = _may_raise_a_return(base, request, order)
+    if not allowed:
         # The same answer as a missing order, so a guessed id learns nothing.
         return {"status": 404, "error": f"No such order: {order_id}"}
+    request = dict(request, _as_guest=as_guest)
 
     # THE CLAIM, before what has shipped and what is already promised back
     # are read. The over-return cap below is read before anything is
@@ -338,7 +355,14 @@ def _authorize(base, request, order, order_id):
 
     owner = (_text(order.get("owner_id"))
              or _text((request.get("_identity") or {}).get("user_id")))
-    actor_user = _text((request.get("_identity") or {}).get("user_id")) or owner
+    # Who agreed to spend the shop's money. A guest holding the order's link
+    # is nobody's approval: blank, never the order's owner standing in for
+    # one (_may_raise_a_return; `_as_guest` is set there, over whatever a
+    # client sent).
+    if request.get("_as_guest"):
+        actor_user = ""
+    else:
+        actor_user = _text((request.get("_identity") or {}).get("user_id")) or owner
 
     today = _text(request.get("today")) or date.today().isoformat()
     try:

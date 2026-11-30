@@ -17,7 +17,7 @@
       "principal": "registered",
       "actions": ["execute"],
       "object_id": "action_authorize_return",
-      "reason": "granting a return is counter work, not owner-only work: anybody signed in can say yes, and everything they can say yes TO is bounded by what the order actually shipped -- the gate refuses more than was sent, with the numbers, whoever is asking"
+      "reason": "the execute grant only lets a signed-in caller ask; the object decides, and it says yes to whoever the orders API lets update the order (its owner, staff, an admin) -- a signed-in account is never let in by the order's guest token (0.6.3). Everything anyone can say yes TO is bounded by what the order actually shipped -- the gate refuses more than was sent, with the numbers, whoever is asking"
     },
     {
       "effect": "allow",

@@ -424,8 +424,15 @@ def _way_in(base, request):
     only gate, and it used to open any order by id for anybody with an
     account (bug-reports/2026-11-28-06-14-27). A signed-in caller who may
     not read the order gets the same "no order with that id" as a mistyped
-    id, unless they also hold the order's token (a guest who later made an
-    account), which opens it exactly as it would for anybody.
+    id -- EVEN WITH the order's token. The token used to open it for a
+    signed-in caller too ("a guest who later made an account"), and any
+    account holding a buyer's forwarded tracking link got an RMA authorized
+    with their own name in authorized_by (2026-11-30 simulation). The token
+    is a guest's credential; a session says who someone is, and that person
+    acts as themselves. action_authorize_return holds the same line, since
+    it is reachable without this page. The buyer with an account and only
+    the guest link opens it signed out -- the refusal says so, because it
+    is the one case where the visitor plainly holds the key.
     """
     order_id = _text(request.get("order_id"))
     identity = request.get("_identity") or {}
@@ -436,11 +443,16 @@ def _way_in(base, request):
         return order, "", None
 
     token = _text(request.get("token"))
-    if order is not None and _token_matches(order, token):
-        return order, token, None
     if access.signed_in:
+        if token:
+            return None, "", _not_found(
+                "You are signed in to an account that cannot see this order. "
+                "If this is your order's tracking link, sign out and open it "
+                "again: the link is for the buyer, not for an account.")
         return None, "", _not_found(
             "There is no order with that id. It may have been mistyped.")
+    if order is not None and _token_matches(order, token):
+        return order, token, None
     return None, "", _no_way_in(order_id)
 
 
