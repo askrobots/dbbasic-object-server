@@ -12652,6 +12652,24 @@ def _filterable_field_predicate(
     return is_filterable
 
 
+def _unknown_filter_field_message(collection: str, field_name: str, field_defs: dict[str, Any]) -> str:
+    """The 400 for a list-route query param that is not a field.
+
+    The usual cause is a caller who expected a text-search parameter
+    (`?search=ann`) and got a field filter: on this route every param but
+    limit / offset is `field=value` or `field.op=value`, and `q` / `sort`
+    are reserved and ignored. Say where search is, and what the fields are,
+    so nobody has to read the source to find out.
+    """
+    names = ", ".join(sorted(field_defs)[:40])
+    return (
+        f"Unknown filter field '{field_name}'. Every query parameter here other than "
+        "limit and offset is a filter, field=value or field.op=value (op: "
+        f"{', '.join(sorted(object_permissions.FILTER_OPERATORS))}); fields of {collection}: {names}. "
+        f"For text search use GET /api/search?q=...&collections={collection}."
+    )
+
+
 def _parse_collection_record_filters(
     query: dict[str, str],
     *,
@@ -12685,7 +12703,7 @@ def _parse_collection_record_filters(
                 raw_key, f"Unknown filter operator '{op}' on field '{field_name}'"
             )
         if field_defs and field_name not in field_defs:
-            raise FilterParamError(raw_key, f"Unknown filter field '{field_name}'")
+            raise FilterParamError(raw_key, _unknown_filter_field_message(collection, field_name, field_defs))
         if not is_filterable(field_name):
             raise FilterParamError(
                 raw_key, f"Field '{field_name}' is not filterable for this subject"

@@ -2210,6 +2210,22 @@ Response:
 }
 ```
 
+Narrowing the list. Every query parameter other than `limit` and `offset` is
+a **field filter**, applied after the permission row filter (so it can only
+narrow what the caller may already read): `?status=open` (equality), or
+`?amount_cents.gte=1000` with an operator suffix (`eq`, `ne`, `in`, `gte`,
+`lte`, `gt`, `lt`; `in` takes a comma-separated list, at most 50 values). An
+unknown field, an unknown operator, a field the caller may not read, or a value
+the field's type refuses is `400` with `"code": "invalid_filter"` and the
+offending name in `"param"`. In particular **there is no `?search=` parameter**:
+`GET /collections/contacts/records?search=ann` is refused as an unknown field,
+and the error says so. Text search is a separate route,
+`GET /api/search?q=ann&collections=contacts`, over the fields the schema lists
+under `search.fields`. `q` and `sort` are reserved names on the records route
+and are ignored (they are not errors and they do not search or sort). Filtering
+can be switched off with `DBBASIC_ENABLE_FILTERING=false`, in which case the
+parameters are ignored.
+
 Read one record:
 
 ```http
