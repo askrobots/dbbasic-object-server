@@ -1,7 +1,7 @@
 {
   "name": "forum_topics",
   "title": "Forum Topics",
-  "version": 2,
+  "version": 3,
   "description": "Discussion threads within a forum category. A faithful port of a private predecessor-system's forum topic model, not part of this repo: a views counter, moderation flags (is_pinned/is_locked/is_solved), and AI-summary fields carried but not generated -- see dbbasic-package.json's deferred list.",
   "fields": [
     {
@@ -107,7 +107,7 @@
     }
   },
   "views": {
-    "list_mode": "feed",
+    "list_mode": "table",
     "list_fields": [
       "title",
       "category_id",

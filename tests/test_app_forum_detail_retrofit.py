@@ -26,7 +26,7 @@ def _seed_rows(name):
 
 def test_manifest_drops_bespoke_topic_page_and_seeds_the_detail_view():
     package = object_packages.get_package("app-forum", root=PACKAGES_ROOT)
-    assert {obj["id"] for obj in package["objects"]} == {"site_forum"}
+    assert package["objects"] == []  # the landing page became a view in 0.3.0
     assert {entry["collection"] for entry in package["seed"]} == {
         "forum_categories", "forum_topics", "forum_replies", "views", "site_routes",
     }
@@ -38,7 +38,7 @@ def test_forum_topic_object_file_is_deleted():
 
 def test_topic_view_composes_detail_flat_related_and_fk_locked_form():
     rows = _seed_rows("views")
-    assert len(rows) == 1
+    assert [r["id"] for r in rows] == ["view_forum_topic", "view_forum"]
     view = rows[0]
     assert view["id"] == "view_forum_topic"
     assert view["route"] == "/forum/topics/{topic_id}"
@@ -64,9 +64,8 @@ def test_topic_view_composes_detail_flat_related_and_fk_locked_form():
 
 def test_permalink_route_points_to_view_render():
     rows = _seed_rows("site_routes")
-    assert len(rows) == 1
-    assert rows[0]["pattern"] == "/forum/topics/{topic_id}"
-    assert rows[0]["object_id"] == "site_view_render"
+    assert [r["pattern"] for r in rows] == ["/forum/topics/{topic_id}", "/forum"]
+    assert {r["object_id"] for r in rows} == {"site_view_render"}
 
 
 def test_ai_summary_is_conditionally_visible_via_visible_when():
@@ -90,7 +89,7 @@ def test_permissions_no_longer_reference_the_removed_object():
     payload = json.loads((APP_FORUM_DIR / "permissions" / "rules.json").read_text())
     object_ids = {rule.get("object_id") for rule in payload["rules"]}
     assert "site_forum_topic" not in object_ids
-    assert "site_forum" in object_ids
+    assert "site_forum" not in object_ids  # the landing page is a view too (0.3.0)
 
 
 def test_dry_run_is_safe(tmp_path):

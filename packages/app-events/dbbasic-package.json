@@ -1,21 +1,17 @@
 {
   "id": "app-events",
   "name": "Events",
-  "version": "0.1.0",
-  "description": "Calendar events: meetings, workshops, and gatherings with attendees, projects, and search.",
+  "version": "0.2.0",
+  "description": "Calendar events: meetings, workshops, and gatherings with attendees, projects, and search. 0.2.0 deletes the bespoke /calendar page object (a quick-add form around one generator call, no rule in it): the page is a seeded view over one `list` block, the month grid still comes from the events schema (views.list_mode calendar) and the Add panel is the schema's own form, so every field the quick-add strip lacked is now enterable too. The calendar lives at /calendar because /events is the server's built-in event-delivery API.",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },
   "dependencies": [
     "app-projects",
-    "app-contacts"
+    "app-contacts",
+    "app-views"
   ],
-  "objects": [
-    {
-      "id": "site_calendar",
-      "path": "objects/site/calendar.py"
-    }
-  ],
+  "objects": [],
   "schemas": [
     {
       "collection": "events",
@@ -31,6 +27,14 @@
     {
       "collection": "events",
       "path": "seed/events.tsv"
+    },
+    {
+      "collection": "views",
+      "path": "seed/views.tsv"
+    },
+    {
+      "collection": "site_routes",
+      "path": "seed/site_routes.tsv"
     }
   ],
   "migrations": [],

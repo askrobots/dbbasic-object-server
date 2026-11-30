@@ -44,9 +44,10 @@ def test_get_package_normalizes_app_forum_manifest():
     # permalink is now a seeded 59 detail view (site_view_render) composed of
     # detail + related(flat replies) + FK-locked form blocks -- see
     # tests/test_app_forum_detail_retrofit.py.
-    assert {obj["id"] for obj in package["objects"]} == {
-        "site_forum",
-    }
+    # site_forum (the landing page) went the same way in 0.3.0: /forum is a
+    # seeded view (tests/test_pages_converted_to_views.py), so the package
+    # ships no objects at all.
+    assert package["objects"] == []
     assert package["permissions"] == [{"path": "permissions/rules.json"}]
     assert {entry["collection"] for entry in package["seed"]} == {
         "forum_categories",
@@ -96,7 +97,7 @@ def test_install_app_forum_package_loads_schemas(tmp_path):
     assert categories_schema["name"] == "forum_categories"
     assert topics_schema["name"] == "forum_topics"
     assert replies_schema["name"] == "forum_replies"
-    assert (object_root / "site" / "forum.py").is_file()
+    assert not (object_root / "site" / "forum.py").exists()
     # forum_topic.py was removed in the Stage-6 retrofit (replaced by a
     # seeded detail view); it must no longer be installed.
     assert not (object_root / "site" / "forum_topic.py").exists()
@@ -105,8 +106,10 @@ def test_install_app_forum_package_loads_schemas(tmp_path):
 def test_schema_json_files_are_valid_and_versioned():
     # forum_topics/forum_replies went v1 -> v2 in the Stage-6 retrofit
     # (ai_summary gained visible_when; forum_replies' compose form went flat,
-    # dropping parent_id from forms.default). forum_categories is untouched.
-    expected_version = {"forum_categories": 1, "forum_topics": 2, "forum_replies": 2}
+    # dropping parent_id from forms.default). forum_topics went to v3 when the
+    # landing page became a view (list_mode feed -> table, so pinned/solved/
+    # views are columns). forum_categories is untouched.
+    expected_version = {"forum_categories": 1, "forum_topics": 3, "forum_replies": 2}
     for name in ("forum_categories", "forum_topics", "forum_replies"):
         payload = json.loads((APP_FORUM_DIR / "schemas" / f"{name}.json").read_text())
         assert payload["name"] == name
@@ -271,15 +274,13 @@ def test_others_cannot_write_someone_elses_category_topic_or_reply():
             assert decision.allowed is False, f"non-owner {action} should be denied on {collection}"
 
 
-def test_forum_pages_are_publicly_executable():
-    # The topic permalink is now a seeded detail view (site_view_render),
-    # not a bespoke site_forum_topic object -- only the landing page remains.
-    policy = _app_forum_policy()
-
-    decision = object_permissions.check_permission(
-        None, object_permissions.EXECUTE, policy=policy, object_id="site_forum"
-    )
-    assert decision.allowed is True
+def test_forum_pages_are_not_executable_objects_any_more():
+    # Both pages are seeded views (site_view_render): the package grants
+    # execute on no object, and the retired grants are in `retracted` so a
+    # box installed before the conversion loses them too.
+    payload = json.loads((APP_FORUM_DIR / "permissions" / "rules.json").read_text())
+    assert not [r for r in payload["rules"] if r.get("object_id")]
+    assert {r["object_id"] for r in payload["retracted"]} == {"site_forum", "site_forum_topic"}
 
 
 def test_seed_tsvs_have_no_data_rows_and_match_schema_field_order():

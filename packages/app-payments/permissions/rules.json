@@ -29,6 +29,15 @@
         "owner_id": "$user_id"
       },
       "reason": "signed-in users manage refunds they recorded"
+    },
+    {
+      "effect": "allow",
+      "principal": "public",
+      "actions": [
+        "execute"
+      ],
+      "object_id": "site_payments",
+      "reason": "the bespoke /payments page was deleted in 0.6.0 (the index is a seeded view through site_view_render, which carries its own public grant); no package ships this object, so the grant would make whatever is later created under the id runnable"
     }
   ],
   "rules": [
@@ -59,15 +68,6 @@
         "owner_id": "$user_id"
       },
       "reason": "signed-in users record and read the refunds they recorded and may correct only what the hook allows. No delete: recorded money does not mutate, so removing a refund is an admin's repair, not an owner's edit"
-    },
-    {
-      "effect": "allow",
-      "principal": "public",
-      "actions": [
-        "execute"
-      ],
-      "object_id": "site_payments",
-      "reason": "the payments page is a public static shell; data stays row-gated"
     },
     {
       "effect": "allow",

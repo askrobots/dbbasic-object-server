@@ -1,4 +1,15 @@
 {
+  "retracted": [
+    {
+      "effect": "allow",
+      "principal": "public",
+      "actions": [
+        "execute"
+      ],
+      "object_id": "site_calendar",
+      "reason": "the bespoke /calendar page was deleted in 0.2.0 (the calendar is a seeded view through site_view_render, which carries its own public grant); no package ships this object, so the grant would make whatever is later created under the id runnable"
+    }
+  ],
   "rules": [
     {
       "effect": "allow",
@@ -26,15 +37,6 @@
         "project_id": "$accessible_projects"
       },
       "reason": "events in projects shared with a user are readable"
-    },
-    {
-      "effect": "allow",
-      "principal": "public",
-      "actions": [
-        "execute"
-      ],
-      "object_id": "site_calendar",
-      "reason": "the calendar page is public; it shows a sign-in prompt to visitors"
     }
   ]
 }

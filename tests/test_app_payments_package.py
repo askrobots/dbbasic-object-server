@@ -189,7 +189,9 @@ def test_package_manifest_shape():
     assert package["id"] == "app-payments"
     assert {s["collection"] for s in package["schemas"]} == {"payments", "refunds"}
     assert {o["id"] for o in package["objects"]} == {
-        "site_payments", "hook_payments", "hook_refunds",
+        # site_payments was deleted in 0.6.0: /payments is a seeded view
+        # (tests/test_pages_converted_to_views.py).
+        "hook_payments", "hook_refunds",
         "system_books",  # journal composer (books spine)
         "system_invoice_status",  # event-driven paid/partial flips (slice 2)
         # 0.2.0: Stripe as a payment METHOD -- the webhook writes an ordinary

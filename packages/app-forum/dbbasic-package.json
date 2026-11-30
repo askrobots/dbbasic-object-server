@@ -1,18 +1,13 @@
 {
   "id": "app-forum",
   "name": "Forum",
-  "version": "0.2.0",
-  "description": "Discussion forum: categories/boards, topics, and FLAT replies -- a port of a private predecessor-system audit, not part of this repo. Public read on all three collections; owner writes their own categories/topics/replies (row_filter owner_id=$user_id). The topic permalink /forum/topics/{topic_id:uuid} is a seeded 59 detail view (site_view_render): a composed page of three generic block renderers -- an editable+deletable `detail` block (topic; ai_summary shows only when is_ai_summarized via the field's visible_when), a `related` block (flat replies by topic_id -- deliberately flat, not nested), and a `form` block with fixed:{topic_id:$record_id} (reply compose, FK locked to the page's topic). No bespoke per-topic page. Moderation is the flags themselves (is_pinned/is_locked/is_solved on a topic, is_solution on a reply), edited via the detail block's owner edit form. Deferred (fields carried, behavior not): AI topic summaries (no generation built here), topic view-count incrementing, cross-user moderation (needs a moderator-role rule this package does not define), and category slug auto-generation.",
+  "version": "0.3.0",
+  "description": "Discussion forum: categories/boards, topics, and FLAT replies -- a port of a private predecessor-system audit, not part of this repo. Public read on all three collections; owner writes their own categories/topics/replies (row_filter owner_id=$user_id). The topic permalink /forum/topics/{topic_id:uuid} is a seeded 59 detail view (site_view_render): a composed page of three generic block renderers -- an editable+deletable `detail` block (topic; ai_summary shows only when is_ai_summarized via the field's visible_when), a `related` block (flat replies by topic_id -- deliberately flat, not nested), and a `form` block with fixed:{topic_id:$record_id} (reply compose, FK locked to the page's topic). No bespoke per-topic page. Moderation is the flags themselves (is_pinned/is_locked/is_solved on a topic, is_solution on a reply), edited via the detail block's owner edit form. Deferred (fields carried, behavior not): AI topic summaries (no generation built here), topic view-count incrementing, cross-user moderation (needs a moderator-role rule this package does not define), and category slug auto-generation. 0.3.0 deletes the bespoke /forum landing page object too: it is a seeded view of two `list` blocks (categories; recent topics with search, sort and the topic permalink), each with an Add panel and owner-scoped row actions. forum_topics went to list_mode table (schema v3) so the pinned, solved and views facts the page used to fold into a subtitle are real columns.",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },
   "dependencies": ["app-views"],
-  "objects": [
-    {
-      "id": "site_forum",
-      "path": "objects/site/forum.py"
-    }
-  ],
+  "objects": [],
   "schemas": [
     {
       "collection": "forum_categories",
