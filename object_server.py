@@ -1611,8 +1611,14 @@ async def _handle_identity_user_api_keys(
             return
         try:
             meta, raw_token = object_api_keys.create_api_key(
-                user_id, payload.get("name"), base_dir=_data_dir()
+                user_id,
+                payload.get("name"),
+                base_dir=_data_dir(),
+                require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
             )
+        except object_identity.UserNotFoundError as exc:
+            await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+            return
         except object_api_keys.InvalidApiKeyError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
@@ -1782,6 +1788,11 @@ async def _handle_identity_user(
         await _handle_identity_user_password(send, method, target_user_id, body)
         return
 
+    target_user_id, _, action = user_id.partition("/")
+    if action in IDENTITY_USER_ADMIN_ACTIONS and target_user_id:
+        await _handle_identity_user_admin_action(send, method, target_user_id, action, body, headers)
+        return
+
     if "/" in user_id or not user_id:
         await _send_json(send, {"status": "error", "error": "Invalid user id"}, status=400)
         return
@@ -1800,6 +1811,97 @@ async def _handle_identity_user(
         return
 
     await _send_json(send, {"status": "ok", "user": user})
+
+
+IDENTITY_USER_ADMIN_ACTIONS = frozenset({"status", "roles", "offboard"})
+_IDENTITY_USER_ACTION_FIELDS = {
+    "status": {"status"},
+    "roles": {"roles"},
+    "offboard": {"clear_roles", "reason"},
+}
+
+
+async def _handle_identity_user_admin_action(
+    send,
+    method: str,
+    user_id: str,
+    action: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """Admin writes to one user: set status, set roles, offboard.
+
+    The caller has already passed the admin gate (_handle_identity_user).
+    These exist because there was no supported way to take access away: a
+    tester offboarding someone had to edit users.tsv in-process, and the
+    status they set did not even stop the user's keys (object_identity
+    change_user_status). Each writes one ops `auth` line naming the target,
+    the actor and what was revoked, so "who removed Bob, and when" has an
+    answer in GET /admin/ops?kind=auth.
+
+    Unknown body fields are refused rather than ignored: `{"role": [...]}`
+    silently doing nothing is how an offboarding is believed done and is not.
+    """
+    if method not in {"POST", "PUT"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    if "/" in user_id:
+        await _send_json(send, {"status": "error", "error": "Invalid user id"}, status=400)
+        return
+    try:
+        payload = _parse_json_body(body)
+        unsupported = sorted(set(payload) - _IDENTITY_USER_ACTION_FIELDS[action])
+        if unsupported:
+            raise object_identity.InvalidIdentityPayloadError(
+                f"Unsupported fields: {', '.join(unsupported)}"
+            )
+        if action == "status":
+            result = object_identity.change_user_status(
+                user_id, payload.get("status"), base_dir=_data_dir()
+            )
+            detail = f"status={result['user']['status']}"
+        elif action == "roles":
+            if "roles" not in payload:
+                raise object_identity.InvalidIdentityPayloadError("roles is required")
+            result = object_identity.set_user_roles(
+                user_id, payload.get("roles"), base_dir=_data_dir()
+            )
+            detail = f"roles={','.join(result['user']['roles'])}"
+        else:
+            clear_roles = payload.get("clear_roles", False)
+            if not isinstance(clear_roles, bool):
+                raise object_identity.InvalidIdentityPayloadError("clear_roles must be true or false")
+            reason = payload.get("reason")
+            if reason is not None and not isinstance(reason, str):
+                raise object_identity.InvalidIdentityPayloadError("reason must be a string")
+            result = object_identity.offboard_user(
+                user_id, clear_roles=clear_roles, base_dir=_data_dir()
+            )
+            detail = "status=disabled"
+            if result["roles_cleared"]:
+                detail += f" roles_cleared={','.join(result['roles_cleared'])}"
+            if reason and reason.strip():
+                detail += f" reason={' '.join(reason.split())[:200]}"
+    except object_identity.UserNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+    except (ValueError, OSError) as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+
+    actor_session = _current_identity_session(headers)
+    actor = actor_session.user_id if actor_session is not None else "admin_token"
+    counts = f"sessions_revoked={result.get('sessions_revoked', 0)}"
+    if "api_keys_revoked" in result:
+        counts += f" api_keys_revoked={result['api_keys_revoked']}"
+    _append_ops_auth_event(
+        event={"status": "user_status_set", "roles": "user_roles_set", "offboard": "user_offboarded"}[action],
+        identifier=result["user"]["user_id"],
+        user_id=actor,
+        method="admin_session" if actor_session is not None else "admin_token",
+        label=f"{detail} {counts}",
+    )
+    await _send_json(send, {"status": "ok", **result})
 
 
 async def _handle_identity_user_password(
@@ -7772,7 +7874,7 @@ def _webdav_identity(headers: dict[str, str]) -> tuple[dict[str, str], str] | No
         token = value.strip()
     if not token or not token.startswith(object_api_keys.TOKEN_PREFIX):
         return None
-    user_id = object_api_keys.resolve_api_key(token, base_dir=_data_dir())
+    user_id = _resolve_api_key_user(token)
     if not user_id:
         return None
     dav_headers = {k: v for k, v in headers.items() if k not in {"authorization", "cookie"}}
@@ -13193,6 +13295,30 @@ def _permission_subject(headers: dict[str, str]) -> object_permissions.Permissio
     return _permission_identity(headers)[0]
 
 
+def _resolve_session_token(token: str | None) -> object_identity.IdentitySession | None:
+    """The one door every session token goes through.
+
+    object_identity refuses a session whose user is not active; this adds the
+    operator's DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS, which also refuses one
+    naming a user id the registry has no row for (a deleted row must not
+    leave its sessions working).
+    """
+    return object_identity.resolve_session_token(
+        token,
+        base_dir=_data_dir(),
+        require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
+    )
+
+
+def _resolve_api_key_user(token: str | None) -> str | None:
+    """The one door every API key goes through; see _resolve_session_token."""
+    return object_api_keys.resolve_api_key(
+        token,
+        base_dir=_data_dir(),
+        require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
+    )
+
+
 def _subject_for_user(user_id: str) -> object_permissions.PermissionSubject:
     """Build a permission subject for a user id (used by the API-key auth path,
     which resolves only a user id and must reconstruct the same authority a
@@ -13226,7 +13352,7 @@ def _permission_identity(
     # so a session token never reaches this path and vice versa. Resolves to the
     # owning user's full authority (roles/account/project grants).
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
-        api_user_id = object_api_keys.resolve_api_key(token, base_dir=_data_dir())
+        api_user_id = _resolve_api_key_user(token)
         if api_user_id:
             return _subject_for_user(api_user_id), "api_key"
 
@@ -13234,7 +13360,7 @@ def _permission_identity(
     session_token = token or cookie_token
     if session_token:
         try:
-            session = object_identity.resolve_session_token(session_token, base_dir=_data_dir())
+            session = _resolve_session_token(session_token)
         except (OSError, ValueError):
             session = None
         if session is not None:
@@ -13245,6 +13371,12 @@ def _permission_identity(
         return object_permissions.PermissionSubject.anonymous(), "anonymous"
 
     user_id = _optional_header_text(headers, "x-dbbasic-user-id")
+    # A gateway may assert any user id, including one this registry knows and
+    # has disabled. The gateway's say-so does not outrank the registry's.
+    if user_id and object_identity.user_standing(user_id, base_dir=_data_dir()) == (
+        object_identity.STANDING_INACTIVE
+    ):
+        return object_permissions.PermissionSubject.anonymous(), "anonymous"
     account_id = _optional_header_text(headers, "x-dbbasic-account-id")
     subject = _with_shared_records(
         _with_accessible_projects(
@@ -13378,7 +13510,7 @@ def _signed_in_user_id(headers: dict[str, str]) -> str | None:
         return session.user_id
     token = _authorization_token(headers)
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
-        return object_api_keys.resolve_api_key(token, base_dir=_data_dir()) or None
+        return _resolve_api_key_user(token) or None
     return None
 
 
@@ -13392,7 +13524,7 @@ def _current_identity_session(headers: dict[str, str]) -> object_identity.Identi
         return None
 
     try:
-        return object_identity.resolve_session_token(token, base_dir=_data_dir())
+        return _resolve_session_token(token)
     except (OSError, ValueError):
         return None
 
@@ -13787,7 +13919,7 @@ def _admin_token_gate_error(
 
 def _admin_session_authorized(token: str) -> bool:
     try:
-        session = object_identity.resolve_session_token(token, base_dir=_data_dir())
+        session = _resolve_session_token(token)
     except (OSError, ValueError):
         return False
     if session is None:

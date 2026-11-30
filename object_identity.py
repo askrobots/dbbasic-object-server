@@ -33,6 +33,29 @@ DISABLED_STATUS = "disabled"
 # is_active()). object_signup moves it to "active" when the emailed link is used.
 PENDING_STATUS = "pending"
 ALLOWED_STATUSES = frozenset({ACTIVE_STATUS, DISABLED_STATUS, PENDING_STATUS})
+
+# What a credential's owner looks like to the resolvers (user_standing).
+#
+# A session or API key names a user id; whether it still authenticates depends
+# on that user's row in users.tsv, read on every request (stat-cached, so a
+# status change made by any process is seen on the next request).  This was
+# added after a disabled user's existing API key, a NEW key minted for them,
+# and their existing sessions all kept answering 200: status was checked only
+# when a session was minted, never when a credential was presented.
+#
+# Three answers, not two, because the registry deliberately allows sessions
+# for user ids it has never heard of (admin-minted gateway sessions; see
+# DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS, which callers pass as
+# require_known_user to refuse those too):
+#   active   - a parseable row whose status is exactly "active"
+#   inactive - any other row for that id: disabled, pending, a status this
+#              code does not know, an empty one, or a row that fails to parse
+#              (fail closed: a hand-edited "suspended" must not read as absent,
+#              because absent means "allowed" for ad hoc sessions)
+#   absent   - no row at all
+STANDING_ACTIVE = "active"
+STANDING_INACTIVE = "inactive"
+STANDING_ABSENT = "absent"
 ACCOUNT_FIELDS = (
     "account_id",
     "name",
@@ -80,6 +103,14 @@ _SESSION_CACHE_MAX_PATHS = 64
 # same-size rewrite inside the filesystem's timestamp granularity would be
 # indistinguishable by stat.  Comfortably above coarse (4-10 ms) granularities.
 _SESSION_CACHE_RACY_NS = 50_000_000
+
+# The same stat-signature scheme for users.tsv, holding only user_id ->
+# is-active.  Every authenticated request asks it (user_standing), so it must
+# not re-parse an unchanged file; it must also never answer from a parse of a
+# file that has since changed, here or in another process.
+_STANDING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, bool]]] = {}
+_STANDING_CACHE_LOCK = threading.Lock()
+_STANDING_CACHE_GENERATION = 0
 
 
 class SessionNotFoundError(LookupError):
@@ -343,24 +374,205 @@ def set_user_status(
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Change one user's status (and, when given, display name) and return its public payload."""
+    """Change one user's status (and, when given, display name) and return its public payload.
+
+    Moving a user to any status but active also revokes every session and API
+    key they hold (change_user_status says why).
+    """
+    return change_user_status(
+        user_id, status, display_name=display_name, base_dir=base_dir, now=now
+    )["user"]
+
+
+def change_user_status(
+    user_id: str,
+    status: str,
+    *,
+    display_name: str | None = None,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Change one user's status; return the user and what was revoked.
+
+    Leaving "active" revokes every session (marked revoked) and deletes every
+    API key the user holds.  Refusing them at resolution time (user_standing)
+    is what locks the user out, and it does so on its own -- also for a status
+    edited into users.tsv by hand or by another process.  Revocation is for
+    the day they are re-enabled: without it, re-enabling silently resurrects
+    every credential they had, including a key on a laptop that left with
+    them.  So re-enabling restores the person, not their old tokens; they sign
+    in again and mint new keys.  Revocation runs after the status write, so
+    there is no moment where the user is active with credentials half gone.
+    """
+    if not isinstance(status, str) or not status.strip():
+        raise InvalidIdentityPayloadError("status is required")
     new_status = _status(status)
+    found = _update_user(
+        user_id,
+        lambda user: replace(
+            user,
+            status=new_status,
+            display_name=user.display_name if display_name is None else display_name,
+        ),
+        base_dir=base_dir,
+        now=now,
+    )
+    sessions_revoked = api_keys_revoked = 0
+    if new_status != ACTIVE_STATUS:
+        sessions_revoked, api_keys_revoked = _revoke_user_credentials(
+            found.user_id, base_dir=base_dir, now=now
+        )
+    return {
+        "user": found.public_payload(),
+        "sessions_revoked": sessions_revoked,
+        "api_keys_revoked": api_keys_revoked,
+    }
+
+
+def set_user_roles(
+    user_id: str,
+    roles: Any,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Replace one user's roles; return the user and how many sessions were revoked.
+
+    API keys pick a role change up on the next request (the key path reads the
+    user record live).  Sessions do not: a session stamps its roles when it
+    is minted, so a session minted while the user was an admin would stay an
+    admin after the role was taken away.  Every session of this user holding
+    a role outside the new set is therefore revoked; sessions whose roles all
+    survive are left alone, so granting a role does not sign anyone out (they
+    see the new role at their next sign-in).
+    """
+    if not isinstance(roles, (list, tuple)):
+        raise InvalidIdentityPayloadError("roles must be a list of strings")
+    new_roles = _string_tuple(list(roles), "roles")
+    found = _update_user(
+        user_id, lambda user: replace(user, roles=new_roles), base_dir=base_dir, now=now
+    )
+    allowed = set(new_roles)
+    revoked = _revoke_sessions_where(
+        lambda session: session.user_id == found.user_id and not set(session.roles) <= allowed,
+        base_dir=base_dir,
+        now=now,
+    )
+    return {"user": found.public_payload(), "sessions_revoked": revoked}
+
+
+def offboard_user(
+    user_id: str,
+    *,
+    clear_roles: bool = False,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Disable a user and revoke every session and API key, in one step.
+
+    With clear_roles the user's roles are emptied in the same users.tsv write,
+    so a later re-enable starts from no authority rather than from whatever
+    the person held when they left.  Returns the user, the counts, and the
+    roles that were cleared (for the audit line).  Idempotent: offboarding an
+    already offboarded user revokes nothing and succeeds.
+
+    Not touched, deliberately: the password credential (disabled already
+    refuses password login, and re-enabling should not force a reset), the
+    user's own provider service keys (their secrets, not credentials to this
+    server), and roles granted through the permission policy's user_roles map
+    (policy, not identity -- an operator edits it on purpose).
+    """
+    cleared: tuple[str, ...] = ()
+
+    def disable(user: IdentityUser) -> IdentityUser:
+        nonlocal cleared
+        if clear_roles:
+            cleared = user.roles
+            return replace(user, status=DISABLED_STATUS, roles=())
+        return replace(user, status=DISABLED_STATUS)
+
+    found = _update_user(user_id, disable, base_dir=base_dir, now=now)
+    sessions_revoked, api_keys_revoked = _revoke_user_credentials(
+        found.user_id, base_dir=base_dir, now=now
+    )
+    return {
+        "user": found.public_payload(),
+        "sessions_revoked": sessions_revoked,
+        "api_keys_revoked": api_keys_revoked,
+        "roles_cleared": list(cleared),
+    }
+
+
+def user_standing(
+    user_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> str:
+    """Return STANDING_ACTIVE, STANDING_INACTIVE or STANDING_ABSENT for a user id.
+
+    See the STANDING_* constants.  Cheap enough to call on every request: the
+    parse is cached against users.tsv's stat signature.
+    """
+    if not isinstance(user_id, str) or not user_id.strip():
+        return STANDING_ABSENT
+    standings = _user_standings(users_path(base_dir))
+    active = standings.get(user_id.strip())
+    if active is None:
+        return STANDING_ABSENT
+    return STANDING_ACTIVE if active else STANDING_INACTIVE
+
+
+def credential_owner_allowed(
+    user_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    require_known_user: bool = False,
+) -> bool:
+    """True when a session or API key naming this user may authenticate."""
+    standing = user_standing(user_id, base_dir=base_dir)
+    if standing == STANDING_ACTIVE:
+        return True
+    return standing == STANDING_ABSENT and not require_known_user
+
+
+def _update_user(
+    user_id: str,
+    change: Any,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+) -> IdentityUser:
+    """Apply `change` to one user row under the users lock and write it back."""
+    normalized = _identity_id(user_id, "user_id")
     path = users_path(base_dir)
     updated_at = _format_timestamp(now or _now())
     with _file_lock(path):
         users = _read_users(path)
         found: IdentityUser | None = None
         for index, user in enumerate(users):
-            if user.user_id == user_id:
-                found = replace(user, status=new_status, updated_at=updated_at)
-                if display_name is not None:
-                    found = replace(found, display_name=display_name)
+            if user.user_id == normalized:
+                found = replace(change(user), updated_at=updated_at)
                 users[index] = found
                 break
         if found is None:
-            raise UserNotFoundError(f"User not found: {user_id}")
+            raise UserNotFoundError(f"User not found: {normalized}")
         _write_users(path, users)
-    return found.public_payload()
+    return found
+
+
+def _revoke_user_credentials(
+    user_id: str,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+) -> tuple[int, int]:
+    # Imported here: object_api_keys imports this module for hash_token and
+    # user_standing.
+    import object_api_keys
+
+    sessions_revoked = revoke_user_sessions(user_id, base_dir=base_dir, now=now)
+    api_keys_revoked = object_api_keys.revoke_user_api_keys(user_id, base_dir=base_dir)
+    return sessions_revoked, api_keys_revoked
 
 
 def create_session(
@@ -379,7 +591,11 @@ def create_session(
 
     if user is None and require_known_user:
         raise UserNotFoundError(f"User not found: {user_id}")
-    if user is not None and not user.is_active():
+    # The standing check also catches a row that exists but does not parse,
+    # which _lookup_user reports as no user at all.
+    if (user is not None and not user.is_active()) or user_standing(
+        user_id, base_dir=base_dir
+    ) == STANDING_INACTIVE:
         raise InvalidSessionPayloadError(f"User is not active: {user_id}")
     if account is not None and not account.is_active():
         raise InvalidSessionPayloadError(f"Account is not active: {account.account_id}")
@@ -482,6 +698,17 @@ def revoke_user_sessions(
     now: datetime | None = None,
 ) -> int:
     """Revoke every unrevoked session of one user; return how many."""
+    return _revoke_sessions_where(
+        lambda session: session.user_id == user_id, base_dir=base_dir, now=now
+    )
+
+
+def _revoke_sessions_where(
+    predicate: Any,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+) -> int:
     path = sessions_path(base_dir)
     revoked_at = _format_timestamp(now or _now())
     count = 0
@@ -489,7 +716,7 @@ def revoke_user_sessions(
         sessions = _read_sessions(path)
         updated: list[IdentitySession] = []
         for session in sessions:
-            if session.user_id == user_id and not session.revoked_at:
+            if not session.revoked_at and predicate(session):
                 session = replace(session, revoked_at=revoked_at)
                 count += 1
             updated.append(session)
@@ -503,8 +730,15 @@ def resolve_session_token(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
+    require_known_user: bool = False,
 ) -> IdentitySession | None:
-    """Return the active session matching a raw token, if any."""
+    """Return the active session matching a raw token, if any.
+
+    A live session whose user is no longer active (user_standing) is no
+    session: disabling a user must lock out the sessions they already hold,
+    not only refuse new ones.  With require_known_user, a session naming a
+    user with no row is refused too.
+    """
     if not token:
         return None
 
@@ -523,9 +757,13 @@ def resolve_session_token(
     session = snapshot.sessions[position]
     if not hmac.compare_digest(session.token_hash, token_hash):
         return None
-    if session.is_active(checked_at):
-        return session
-    return None
+    if not session.is_active(checked_at):
+        return None
+    if not credential_owner_allowed(
+        session.user_id, base_dir=base_dir, require_known_user=require_known_user
+    ):
+        return None
+    return session
 
 
 def hash_token(token: str) -> str:
@@ -723,6 +961,70 @@ def _read_users(path: Path) -> list[IdentityUser]:
     return users
 
 
+def _user_standings(path: Path) -> dict[str, bool]:
+    """user_id -> is-active for every row of users.tsv, cached by stat signature.
+
+    The same scheme as _sessions_snapshot: stat before parse, re-parse when
+    the signature moves, never cache a file young enough that a same-size
+    in-place rewrite could share its signature, and drop on our own writes.
+    """
+    cache_key = str(path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        _drop_standing_cache(cache_key)
+        return _parse_user_standings(path)
+    signature = (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
+    with _STANDING_CACHE_LOCK:
+        cached = _STANDING_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        generation = _STANDING_CACHE_GENERATION
+    parsed_at = time.time_ns()
+    standings = _parse_user_standings(path)
+    racy = parsed_at - info.st_mtime_ns < _SESSION_CACHE_RACY_NS
+    with _STANDING_CACHE_LOCK:
+        if generation == _STANDING_CACHE_GENERATION and not racy:
+            if cache_key not in _STANDING_CACHE and len(_STANDING_CACHE) >= _SESSION_CACHE_MAX_PATHS:
+                _STANDING_CACHE.clear()
+            _STANDING_CACHE[cache_key] = (signature, standings)
+        elif cache_key in _STANDING_CACHE:
+            del _STANDING_CACHE[cache_key]
+    return standings
+
+
+def _drop_standing_cache(cache_key: str) -> None:
+    global _STANDING_CACHE_GENERATION
+    with _STANDING_CACHE_LOCK:
+        _STANDING_CACHE_GENERATION += 1
+        _STANDING_CACHE.pop(cache_key, None)
+
+
+def _parse_user_standings(path: Path) -> dict[str, bool]:
+    """Read every row that names a user id, including rows _read_users skips.
+
+    A row that fails to parse is inactive, not missing, and an id that appears
+    twice is active only if every one of its rows is.
+    """
+    if not path.exists():
+        return {}
+    standings: dict[str, bool] = {}
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            if not row:
+                continue
+            raw_id = row.get("user_id")
+            user_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            if not user_id:
+                continue
+            try:
+                active = _user_from_row(row).is_active()
+            except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
+                active = False
+            standings[user_id] = standings.get(user_id, True) and active
+    return standings
+
+
 def _write_sessions(path: Path, sessions: Iterable[IdentitySession]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.tmp")
@@ -757,7 +1059,10 @@ def _write_users(path: Path, users: Iterable[IdentityUser]) -> None:
         writer.writeheader()
         for user in users:
             writer.writerow(_user_to_row(user))
-    temp_path.replace(path)
+    try:
+        temp_path.replace(path)
+    finally:
+        _drop_standing_cache(str(path))
 
 
 def _account_from_row(row: Mapping[str, str]) -> IdentityAccount:
@@ -787,7 +1092,7 @@ def _user_from_row(row: Mapping[str, str]) -> IdentityUser:
         account_id=_optional_identity_id(row.get("account_id"), "account_id"),
         email=_empty_to_none(row.get("email")),
         display_name=str(row.get("display_name", "")),
-        status=_status(row.get("status")),
+        status=_stored_status(row.get("status")),
         roles=_json_string_tuple(row.get("roles", "[]"), "roles"),
         subscriptions=_json_string_tuple(row.get("subscriptions", "[]"), "subscriptions"),
         created_at=created_at,
@@ -901,6 +1206,23 @@ def _status(value: Any) -> str:
     if status not in ALLOWED_STATUSES:
         raise InvalidIdentityPayloadError(f"status must be one of: {', '.join(sorted(ALLOWED_STATUSES))}")
     return status
+
+
+def _stored_status(value: Any) -> str:
+    """A user status as stored, kept verbatim even when this code does not know it.
+
+    Writes still go through _status, so only known statuses are ever written
+    here.  On read, a status nobody recognises (a hand edit, a newer version's
+    "suspended") used to make the row fail to parse and vanish -- and a user
+    who vanishes reads as "no such user", which ad hoc sessions treat as
+    allowed.  Kept verbatim instead, it lists, shows up in GET /identity/users,
+    can be corrected through the status route, and is_active() says no.  An
+    empty status is not quietly "active" either.
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    if len(text) > 64 or any(ord(char) < 32 for char in text):
+        return "invalid"
+    return text
 
 
 def _session_account(

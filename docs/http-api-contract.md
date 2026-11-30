@@ -592,8 +592,96 @@ GET /identity/accounts/acme
 GET /identity/users/u_7
 ```
 
-`status` can be `active` or `disabled`. Disabled accounts and users cannot mint
-new sessions.
+`status` can be `active`, `disabled` or `pending` (a self-registered user who
+has not confirmed their email). Disabled accounts and users cannot mint new
+sessions.
+
+A user who is not `active` also cannot *use* anything they already hold: every
+session token, session cookie and API key naming them stops authenticating on
+the next request (the request is treated as anonymous), and new API keys are
+refused with `400 User is not active`. This is checked when the credential is
+presented, against `users.tsv` as it is on disk now, so a status changed by
+another process or by hand takes effect immediately too. It fails closed: a
+status this server does not recognise (or none), and a user row that does not
+parse, count as not active — such a row is still listed, with its stored
+status, so it can be corrected through the status route below. A trusted
+`X-DBBASIC-User-Id` header naming a non-active user is ignored the same way.
+Credentials naming a user id with no row at all keep working (admin-minted
+gateway sessions for unregistered ids are allowed) unless
+`DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS=true`, which refuses them at presentation
+as well as at minting.
+
+### User Status, Roles And Offboarding
+
+Admin-gated writes to one user, with the same gate as the other
+`/identity/users` routes (the admin token, or an admin-role session when
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES=true`). `POST` and `PUT` are both accepted.
+Unknown body fields are rejected with `400`, unknown users return `404`, other
+methods `405`. Each success writes one `auth` line to the ops log
+(`GET /admin/ops?kind=auth&identifier={user_id}`): event `user_status_set`,
+`user_roles_set` or `user_offboarded`, the target as `identifier`, the acting
+admin as `user_id` and `auth_method` (`admin_token` or `admin_session`), and a
+`label` with what changed and what was revoked.
+
+```http
+PUT /identity/users/{user_id}/status
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"status": "disabled"}
+```
+
+```json
+{"status": "ok", "user": {"user_id": "u_7", "status": "disabled", "...": "..."},
+ "sessions_revoked": 2, "api_keys_revoked": 1}
+```
+
+Moving a user to any status other than `active` revokes every session they
+hold and deletes every API key. Refusal at presentation (above) is what locks
+them out; the revocation is so that re-enabling (`{"status": "active"}`, which
+revokes nothing) restores the person and not their old tokens — they sign in
+again and mint new keys.
+
+```http
+PUT /identity/users/{user_id}/roles
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"roles": ["member"]}
+```
+
+```json
+{"status": "ok", "user": {"user_id": "u_7", "roles": ["member"], "...": "..."},
+ "sessions_revoked": 1}
+```
+
+Replaces the user's roles. API keys see the change on the next request (they
+read the user record). Sessions stamp roles when they are minted, so every
+session of this user holding a role outside the new set is revoked; granting a
+role revokes nothing, and the new role appears at the next sign-in.
+
+```http
+POST /identity/users/{user_id}/offboard
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"clear_roles": true, "reason": "left the company"}
+```
+
+```json
+{"status": "ok", "user": {"user_id": "u_7", "status": "disabled", "roles": [], "...": "..."},
+ "sessions_revoked": 2, "api_keys_revoked": 1, "roles_cleared": ["staff"]}
+```
+
+One step: disable, revoke every session and API key, and with `clear_roles`
+(default `false`) empty the roles in the same write. `reason` (optional) is
+recorded in the ops line. Idempotent — a second call succeeds and revokes
+nothing. Not touched: the password credential (a disabled user cannot log in
+with it), the user's own provider service keys, and roles granted through the
+permission policy's `user_roles` map (edit the policy for those). These routes
+have no `/admin/identity/...` alias; the aliases stay read-only apart from
+passwords. The ops log is bounded (newest 5000 rows), so it is an operations
+trail, not a permanent audit record.
 
 ### User Passwords
 

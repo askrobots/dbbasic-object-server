@@ -118,11 +118,21 @@ def create_api_key(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
+    require_known_user: bool = False,
 ) -> tuple[dict[str, str], str]:
     """Mint a key for a user. Returns (safe metadata, RAW TOKEN). The raw token
-    is the ONLY time it exists -- it is never stored or recoverable."""
+    is the ONLY time it exists -- it is never stored or recoverable.
+
+    Refused for a user who is not active (object_identity.user_standing): a
+    disabled user was once handed a fresh, working key by the admin route.
+    With require_known_user, refused for a user id with no row too."""
     normalized_user_id = _required_text(user_id, "user_id")
     normalized_name = _required_name(name)
+    standing = object_identity.user_standing(normalized_user_id, base_dir=base_dir)
+    if standing == object_identity.STANDING_INACTIVE:
+        raise InvalidApiKeyError(f"User is not active: {normalized_user_id}")
+    if standing == object_identity.STANDING_ABSENT and require_known_user:
+        raise object_identity.UserNotFoundError(f"User not found: {normalized_user_id}")
     raw_token = TOKEN_PREFIX + secrets.token_urlsafe(_TOKEN_BYTES)
     key_id = secrets.token_hex(12)
     stamp = _format_timestamp(now or _now())
@@ -162,10 +172,34 @@ def revoke_api_key(user_id: str, key_id: str, *, base_dir: Path | str = DEFAULT_
     return True
 
 
-def resolve_api_key(token: str | None, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> str | None:
+def revoke_user_api_keys(user_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> int:
+    """Delete every key a user holds; return how many (offboarding, disable)."""
+    normalized_user_id = _required_text(user_id, "user_id")
+    path = api_keys_path(base_dir)
+    with _file_lock(path):
+        entries = _read_entries(path)
+        kept = [(m, h) for (m, h) in entries if m.user_id != normalized_user_id]
+        removed = len(entries) - len(kept)
+        if removed:
+            _write_entries(path, kept)
+    return removed
+
+
+def resolve_api_key(
+    token: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    require_known_user: bool = False,
+) -> str | None:
     """Return the user_id a raw API-key token authenticates as, or None. Rejects
     anything without the `dbk_` prefix immediately (so a session token never
     reaches this path). Constant-time hash comparison, same as sessions.
+
+    A key whose owner is not active resolves to nobody, checked on every call
+    against users.tsv (object_identity.credential_owner_allowed) -- so a
+    disable, here or in another process, stops the key on the next request
+    even before revocation deletes it. With require_known_user a key naming a
+    user id with no row resolves to nobody as well.
 
     Deliberately does NOT update last_used_at -- that would be a file write on
     every authenticated request. A future daemon/lazy update can add it."""
@@ -180,6 +214,10 @@ def resolve_api_key(token: str | None, *, base_dir: Path | str = DEFAULT_DATA_DI
         return None
     for meta, stored_hash in entries:
         if hmac.compare_digest(stored_hash, presented):
+            if not object_identity.credential_owner_allowed(
+                meta.user_id, base_dir=base_dir, require_known_user=require_known_user
+            ):
+                return None
             return meta.user_id
     return None
 
