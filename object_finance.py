@@ -62,6 +62,7 @@ whatever the ledger says right now.
 """
 from __future__ import annotations
 
+import datetime as _dt
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Any, Iterable
@@ -263,7 +264,7 @@ def find_journal_by_provenance(base_dir, generated_from):
 
 def compose_posted_journal(base_dir, *, generated_from, date, description,
                            lines, owner_id, entity_id="", kind="standard",
-                           actor="object_finance", post=True):
+                           actor="object_finance", post=True, if_closed="next_open"):
     """Compose one journal from line specs and post it when balanced.
 
     lines: iterable of {"account_id", "debit_cents", "credit_cents",
@@ -271,10 +272,37 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
     Returns {"ok": True, ...} shapes:
       already composed -> {"ok", "skipped", "journal_id", "posted"}
       nothing to book  -> {"ok", "skipped"}
-      composed         -> {"ok", "journal_id", "posted", maybe "note"}
-    and {"ok": False, "error"} only for unusable line amounts. post=False
-    composes but always leaves the draft (recurring templates without
-    auto_post).
+      composed         -> {"ok", "journal_id", "posted", maybe "note",
+                           maybe "redated"}
+    and {"ok": False, "error"} for unusable line amounts, or (if_closed=
+    "refuse") a date inside a closed period. post=False composes but
+    always leaves the draft (recurring templates without auto_post).
+
+    A date inside a closed period (fin_closed_periods) is never written.
+    Every composer used to write it anyway: they write below the HTTP hook
+    that holds the period lock, so a payment received on the 29th and
+    recorded after the month was closed posted into the closed month, and
+    nothing told anybody (bug report 2026-11-30-01-58-25-CST, composed
+    journals post into closed periods). The lock itself is now the schema's locked check
+    (hook_fin_journals.LOCKED_CHECK), so a write into a closed period is
+    refused whoever makes it; this function decides what a composer does
+    instead, before it gets that far:
+
+      if_closed="next_open" (the default): book on the first day after the
+        closed period(s) covering the natural date -- the ordinary practice
+        for a late-arriving fact in settled books, and the only answer for
+        a reaction nobody is watching (refusing would leave a payment that
+        really arrived off the books for good). The journal says so three
+        ways: occurred_on keeps the natural date, period_review is
+        "pending" (counted on the attention board until somebody marks it
+        reviewed), and the description names the closed period. The
+        result carries "redated".
+      if_closed="refuse": answer {"ok": False, "error", "closed_period"}
+        and write nothing -- for a person at the keyboard who can pick the
+        date (action_reverse_journal).
+
+    The period read is strict: closed periods that cannot be read raise
+    (as the locked check would at the write) rather than read as open.
     """
     normalized, debits, credits = [], 0, 0
     for spec in lines or []:
@@ -310,41 +338,57 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
         return {"ok": True, "skipped": "zero amount"}
 
     journal_id = object_ids.new_uuid4()
-    journal = {
-        "id": journal_id,
-        "date": date or "",
-        "description": description or "",
-        "status": "draft",
-        "generated_from": generated_from or "",
-        "kind": kind,
-        "owner_id": owner_id or "",
-    }
-    if entity_id:
-        journal["entity_id"] = entity_id
-    try:
-        object_records.create_collection_record(
-            "fin_journals", journal, base_dir=base_dir, actor=actor,
-            allow_computed_submission=False,
-        )
-    except object_records.UniqueConstraintError as exc:
-        # fin_journals declares generated_from unique, checked inside the
-        # write lock. The provenance scan above runs before it, so two
-        # callers that overlapped (two clicks on Reverse, a handler and a
-        # replay of the same event) both found nothing and both composed:
-        # four mirrors of one journal posted. The header is written before
-        # any line, so the one that loses here has written nothing; it is
-        # answered exactly as a later call would be.
-        if "generated_from" not in exc.fields:
-            raise
-        holder = {}
+    natural = str(date or "")
+    redated = None
+    # Two looks at most: the second only when a period was closed between
+    # the first look and the header write (the locked check refused it).
+    for attempt in (1, 2):
+        booked, passed = (next_open_date(natural, base_dir=base_dir,
+                                         owner_id=owner_id or "", entity_id=entity_id or "")
+                          if natural else ("", []))
+        if passed and if_closed == "refuse":
+            first = passed[0]
+            return {"ok": False,
+                    "error": (f"{natural[:10]} falls in a closed period ({first.get('start_date')} "
+                              f"to {first.get('end_date')}); nothing was booked."),
+                    "closed_period": {"id": first.get("id", ""),
+                                      "start_date": first.get("start_date", ""),
+                                      "end_date": first.get("end_date", "")}}
+        journal = {
+            "id": journal_id,
+            "date": booked if passed else natural,
+            "description": description or "",
+            "status": "draft",
+            "generated_from": generated_from or "",
+            "kind": kind,
+            "owner_id": owner_id or "",
+        }
+        redated = None
+        if passed:
+            redated = _redated(natural, booked, passed)
+            journal["description"] = _redated_description(description or "", redated)
+            journal["occurred_on"] = redated["occurred_on"]
+            journal["period_review"] = "pending"
+        if entity_id:
+            journal["entity_id"] = entity_id
         try:
-            holder = object_records.get_collection_record(
-                "fin_journals", exc.existing_id, base_dir=base_dir)
-        except Exception:
-            pass
-        return {"ok": True, "skipped": f"already composed: {generated_from}",
-                "journal_id": exc.existing_id,
-                "posted": holder.get("status") == "posted"}
+            object_records.create_collection_record(
+                "fin_journals", journal, base_dir=base_dir, actor=actor,
+                allow_computed_submission=False,
+                # occurred_on is read_only: no client sets it, a composer does.
+                preserve_read_only=bool(passed),
+            )
+        except object_records.CheckRefusedError as exc:
+            if (attempt == 2 or exc.check != PERIOD_CHECK
+                    or exc.code != "check_refused"):
+                raise
+            continue
+        except object_records.UniqueConstraintError as exc:
+            break_with = _already_composed(base_dir, generated_from, exc)
+            if break_with is None:
+                raise
+            return break_with
+        break
     for spec in normalized:
         line = {
             "id": object_ids.new_uuid4(),
@@ -365,15 +409,92 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
     # Balanced by construction; verify by RE-READING what actually landed
     # before posting (a failed line write must never post a lopsided entry).
     landed = journal_totals(journal_id, base_dir=base_dir)
+    extra = {"redated": redated} if redated else {}
     if (post and landed["is_balanced"] and landed["total_debits_cents"] > 0):
         object_records.update_collection_record(
             "fin_journals", journal_id, {"status": "posted"},
             base_dir=base_dir, actor=actor,
         )
-        return {"ok": True, "journal_id": journal_id, "posted": True}
+        return {"ok": True, "journal_id": journal_id, "posted": True, **extra}
     note = ("left draft: did not balance" if not landed["is_balanced"]
             else "left draft: post not requested")
-    return {"ok": True, "journal_id": journal_id, "posted": False, "note": note}
+    return {"ok": True, "journal_id": journal_id, "posted": False, "note": note, **extra}
+
+
+def _already_composed(base_dir, generated_from, exc):
+    """The answer for a header refused by the unique generated_from, or
+    None for any other unique key (which stays an error)."""
+    # fin_journals declares generated_from unique, checked inside the
+    # write lock. The provenance scan above runs before it, so two
+    # callers that overlapped (two clicks on Reverse, a handler and a
+    # replay of the same event) both found nothing and both composed:
+    # four mirrors of one journal posted. The header is written before
+    # any line, so the one that loses here has written nothing; it is
+    # answered exactly as a later call would be.
+    if "generated_from" not in exc.fields:
+        return None
+    holder = {}
+    try:
+        holder = object_records.get_collection_record(
+            "fin_journals", exc.existing_id, base_dir=base_dir)
+    except Exception:
+        pass
+    return {"ok": True, "skipped": f"already composed: {generated_from}",
+            "journal_id": exc.existing_id,
+            "posted": holder.get("status") == "posted"}
+
+
+# The name of hook_fin_journals' locked check (fin_journals.json
+# `locked_checks`), so a refusal from it is told apart from any other.
+PERIOD_CHECK = "closed_period"
+
+# description's schema max_length; a redated note must fit inside it.
+_DESCRIPTION_MAX = 300
+
+
+def next_open_date(date_text, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                   owner_id: str = "", entity_id: str = "") -> tuple[str, list[dict]]:
+    """(the first date on or after date_text no closed period covers, the
+    closed periods passed over to reach it -- empty when date_text is open).
+
+    "The next open period" is the day after the covering period ends, and
+    again after that if the next stretch is closed too (November closed,
+    then December: a late November payment lands on January 1). Each step
+    moves strictly forward, so it ends. Always strict: an unreadable
+    fin_closed_periods raises, because an answer of "open" from books it
+    cannot see is exactly the write the lock exists to stop.
+    """
+    current = str(date_text or "").strip()[:10]
+    passed: list[dict] = []
+    while current:
+        period = closed_period_for(current, base_dir=base_dir, owner_id=owner_id,
+                                   entity_id=entity_id, strict=True)
+        if period is None:
+            break
+        passed.append(period)
+        end = _dt.date.fromisoformat(str(period.get("end_date") or "")[:10])
+        current = (end + _dt.timedelta(days=1)).isoformat()
+    return current, passed
+
+
+def _redated(natural, booked, passed):
+    return {
+        "occurred_on": str(natural)[:10],
+        "date": booked,
+        "closed_periods": [{"id": p.get("id", ""), "start_date": p.get("start_date", ""),
+                            "end_date": p.get("end_date", ""), "reason": p.get("reason", "")}
+                           for p in passed],
+        "message": (f"{str(natural)[:10]} falls in the closed period "
+                    f"{passed[0].get('start_date')} to {passed[-1].get('end_date')}; "
+                    f"booked on {booked}, the first open day, and flagged for review."),
+    }
+
+
+def _redated_description(description, redated):
+    suffix = (f" [{redated['occurred_on']} fell in closed period "
+              f"{redated['closed_periods'][0]['start_date']} to "
+              f"{redated['closed_periods'][-1]['end_date']}]")
+    return description[:max(0, _DESCRIPTION_MAX - len(suffix))] + suffix
 
 
 def _date_in_range(date_value: Any, start: str, end: str) -> bool:

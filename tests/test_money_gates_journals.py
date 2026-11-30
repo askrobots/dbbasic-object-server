@@ -37,10 +37,14 @@ def refused(result, *, code, status=409):
 def test_the_schema_declares_posted_final_and_terminal():
     """`status` is deliberately NOT in `except`: with it there, the
     transitions map would decide whether posted can be left, and a later
-    edit to that map would quietly reopen every posted journal."""
+    edit to that map would quietly reopen every posted journal. The one
+    exception is period_review, the review flag a composer sets on a
+    journal it had to book after its period closed: marking it reviewed
+    changes nothing about the money, and it must be possible on the
+    posted journal it is about."""
     schema = json.loads((PACKAGES / "app-finance" / "schemas" / "fin_journals.json").read_text())
     assert schema["locked_when"] == [{
-        "when": {"status": ["posted"]}, "except": [],
+        "when": {"status": ["posted"]}, "except": ["period_review"],
         "message": schema["locked_when"][0]["message"]}]
     assert "reversing journal" in schema["locked_when"][0]["message"]
 

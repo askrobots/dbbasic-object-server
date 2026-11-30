@@ -50,10 +50,27 @@ fourth gate on who may write the provenance marker:
    back as it is.
 
 Rejection-only; never transforms. Ordinary edits to a draft journal in an
-open period pass untouched. Machine composers write at the storage level
-and bypass hooks by design -- the period gate is for human hands; a
-composer landing in a closed period is a case that should surface, not be
-silently swallowed here (tracked in the package description).
+open period pass untouched.
+
+Gate 2 is also LOCKED_CHECK below, and that is the one that holds. This
+hook runs only for HTTP writes, before the write lock; every composer
+(payments, expenses, stock, wallets, bank lines, counts, recurring
+entries) writes at the storage level, so until 2026-11-30 a period gate
+here was a gate for human hands only: an expense incurred on the 15th and
+approved after the month was closed posted into the closed month, and so
+did a payment received on the 29th and recorded late (bug report
+2026-11-30-01-58-25-CST). The docstring used to call that "a case that
+should surface"; it surfaced as a filed month that changed. fin_journals.
+json now declares the rule as `locked_checks.closed_period`, which
+object_records calls inside the write lock for every writer -- composers,
+materialize, imports, MCP, seeds -- holding the `fin_periods` lock that
+every write to fin_journal_lines and fin_closed_periods also takes, so a
+period closed while a journal is being written is decided against, not
+raced. The hook keeps its copy for the early answer (and so an HTTP write
+is refused with this module's message rather than the locked check's
+identical one). What a composer does INSTEAD of writing into a closed
+period is object_finance.compose_posted_journal's decision: the first
+open day after it, flagged period_review=pending.
 
 The period read is strict: if fin_closed_periods cannot be read the
 answer is a 503, not "nothing is closed". The lock on settled books must
@@ -64,6 +81,7 @@ import os
 
 import object_finance
 import object_records
+import object_schemas
 
 
 def _base_dir():
@@ -173,4 +191,61 @@ def BEFORE_WRITE(request):
             ),
             "status": 409,
         }
+    return None
+
+
+def _derived_fields(base):
+    """Fields no writer edits: computed rollups (debit/credit totals,
+    refreshed whenever a line moves) and read_only stamps. A change to
+    only these is the platform keeping a derived value current, not
+    somebody rewriting settled books -- the same exemption locked_when
+    makes. An unreadable schema exempts nothing (fail closed)."""
+    try:
+        schema = object_schemas.get_schema("fin_journals", base_dir=base)
+    except Exception:
+        return frozenset()
+    return frozenset(
+        field["name"] for field in schema.get("fields") or []
+        if field.get("type") == "computed" or field.get("read_only"))
+
+
+def LOCKED_CHECK(request):
+    """Gate 2, decided by object_records inside the write lock for every
+    writer (fin_journals.json `locked_checks.closed_period`; see the module
+    docstring). Reads only, and never asks who is writing: a closed period
+    binds the owner, an admin and a composer alike.
+
+    Each side of the write is judged by its OWN owner, entity and date --
+    the row on file (update, delete) and the row as it would be stored
+    (create, update) -- so moving a journal out of a closed period by
+    re-dating it, or by re-pointing its entity, is refused like moving one
+    in."""
+    action = request.get("action")
+    record = request.get("record") or {}
+    existing = request.get("existing") or {}
+    base = request.get("base_dir") or _base_dir()
+
+    sides = []
+    if action in ("update", "delete"):
+        sides.append(existing)
+    if action in ("create", "update"):
+        sides.append(record)
+    if action == "update":
+        derived = _derived_fields(base)
+        names = (set(existing) | set(record)) - derived - {"id"}
+        if all(str(existing.get(n) or "") == str(record.get(n) or "") for n in names):
+            return None
+
+    for row in sides:
+        date = row.get("date")
+        if not date:
+            continue
+        try:
+            period = object_finance.closed_period_for(
+                date, base_dir=base, owner_id=row.get("owner_id") or "",
+                entity_id=row.get("entity_id") or "", strict=True)
+        except Exception:
+            return dict(_PERIODS_UNREADABLE)
+        if period is not None:
+            return _period_error(period, date)
     return None

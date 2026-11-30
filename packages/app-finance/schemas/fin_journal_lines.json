@@ -1,9 +1,9 @@
 {
   "name": "fin_journal_lines",
   "title": "Journal Lines",
-  "version": 3,
+  "version": 4,
   "storage": "append",
-  "description": "Debit/credit rows belonging to one journal. A line is a debit OR a credit -- nothing in this schema enforces that split (a row could carry both debit_cents and credit_cents nonzero), matching the source's own JournalLine model, which also never enforced it at the field level (reconciled against a private predecessor-system audit, not part of this repo: 'JournalLine (debit-or-credit, ...)' is a naming/usage convention, not a guarded constraint). Totals are never stamped back onto fin_journals -- see object_finance.journal_totals for the computed fold and packages/app-finance/schemas/fin_journals.json's status field help for why no balance check exists at post.",
+  "description": "Debit/credit rows belonging to one journal. A line is a debit OR a credit -- nothing in this schema enforces that split (a row could carry both debit_cents and credit_cents nonzero), matching the source's own JournalLine model, which also never enforced it at the field level (reconciled against a private predecessor-system audit, not part of this repo: 'JournalLine (debit-or-credit, ...)' is a naming/usage convention, not a guarded constraint). Totals are never stamped back onto fin_journals -- see object_finance.journal_totals for the computed fold and packages/app-finance/schemas/fin_journals.json's status field help for why no balance check exists at post. v4: a line whose journal is dated inside a closed period cannot be added, edited, moved or removed by any writer -- locked_checks.closed_period (hook_fin_journal_lines.LOCKED_CHECK), inside the write lock, on the fin_periods lock every write to fin_journals and fin_closed_periods also takes. It had been the HTTP hook's rule only, which no composer reaches.",
   "fields": [
     {
       "name": "id"
@@ -91,6 +91,14 @@
       "memo"
     ]
   },
+  "locked_checks": [
+    {"name": "closed_period",
+     "object": "hook_fin_journal_lines",
+     "function": "LOCKED_CHECK",
+     "reads": ["fin_journals", "fin_closed_periods"],
+     "lock": "fin_periods",
+     "on": {"create": true, "update": true, "delete": true}}
+  ],
   "hooks": {
     "before_write": "hook_fin_journal_lines"
   }

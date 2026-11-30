@@ -99,8 +99,10 @@ def test_dates_outside_the_period_pass_including_the_boundaries(tmp_path, monkey
 
 def test_a_journal_dated_inside_cannot_be_edited_at_all(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
-    close_period(data_dir)
+    # Written before the close: once February is closed no writer can
+    # create a journal dated in it (the locked check), this one included.
     make_journal(data_dir, "j-old", date="2026-02-01")
+    close_period(data_dir)
     verdict = journal_hook("update",
                            existing={"id": "j-old", "date": "2026-02-01",
                                      "owner_id": "dan"},

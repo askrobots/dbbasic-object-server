@@ -20,6 +20,16 @@ import object_records
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 
 
+@pytest.fixture(autouse=True)
+def _objects_root(tmp_path, monkeypatch):
+    """Point object lookup at the root _install installs into. fin_journals
+    and fin_journal_lines declare a locked check (closed periods) that the
+    record layer runs on every write, from the installed hook object; a
+    deployment that installed the package into a root it does not search
+    could not write a journal at all, and these tests write journals."""
+    monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(tmp_path / "objects"))
+
+
 def _install(tmp_path):
     data_dir = tmp_path / "data"
     object_root = tmp_path / "objects"

@@ -43,7 +43,7 @@ flowchart TD
 | Aggregation over children | `rollup` (materialized, live) | same | `invoice.paid_cents = sum(payments)` |
 | Legal state moves, and who may move | `transitions` + `when` | `object_records` | `draft → posted`, owner only |
 | A value that may appear once (a key, a code, an idempotency marker) | schema `unique` | `object_records`, **inside the write lock**, every writer | one usage event per `event_id` per owner; a `generated_from` marker used once |
-| A sum that must not pass a ceiling, or any rule that reads other collections, under overlapping writes | schema `locked_checks`: a read-only function + the collections it `reads` + a named `lock` | `object_records`, **inside the write lock and the check lock**, every writer | payments ≤ invoice, refunds ≤ payment (`ledger` lock) |
+| A sum that must not pass a ceiling, or any rule that reads other collections, under overlapping writes | schema `locked_checks`: a read-only function + the collections it `reads` + a named `lock` | `object_records`, **inside the write lock and the check lock**, every writer | payments ≤ invoice, refunds ≤ payment (`ledger` lock); nothing written into a closed period (`fin_periods` lock) |
 | A record that is settled: frozen fields, no delete | schema `locked_when` | `object_records`, **inside the write lock**, every writer | approved time may change only `status`, `invoice_id`, `notes` |
 | Cross-record gate, computed gate, point-in-time stamp | **pre-write hook** | `hooks.before_write` → `object_server` write path | journal must balance; stamp `tax_rate` |
 | Time-driven state | daemon scheduled pass / `after_hours` auto-transition | `object_daemon` | `sent → overdue` when past due |

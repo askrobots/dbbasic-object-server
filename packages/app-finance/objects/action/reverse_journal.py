@@ -29,10 +29,16 @@ be closed or belong to a different set of books' calendar. Refusing names
 the closed period and asks for a date; the person correcting filed books
 picks the open period the correction belongs to.
 
-Not closed here: a period closed between this check and the write lands
-the mirror in it. Closing a period is a rare, deliberate admin act and the
-window is one request long; the lock that would close it (a schema rule
-against a date RANGE in another collection) does not exist.
+The unattended composers (payments, expenses, stock, ...) do take the
+"usual answer" -- the first open day, flagged for review -- because nobody
+is there to ask (object_finance.compose_posted_journal). This action is a
+person at the keyboard, so it asks: compose is called with
+if_closed="refuse".
+
+A period closed between this check and the write used to land the mirror
+in it. It no longer can: fin_journals' locked check (hook_fin_journals.
+LOCKED_CHECK) refuses the header inside the write lock, and compose, told
+to refuse, answers that as a refusal rather than moving the date.
 """
 
 import os
@@ -121,9 +127,12 @@ def POST(request):
         entity_id=journal.get("entity_id", ""),
         kind="reversing",
         actor=ACTOR,
+        if_closed="refuse",
     )
     if not composed.get("ok"):
-        return {"status": 409, "error": composed.get("error", "could not compose the mirror")}
+        return {"status": 409, "error": composed.get("error", "could not compose the mirror"),
+                **({"closed_period": composed["closed_period"]}
+                   if composed.get("closed_period") else {})}
     if composed.get("skipped"):
         return {"status": 409, "error": f"Already reversed ({composed.get('journal_id', 'unknown')})."}
     if composed.get("posted"):

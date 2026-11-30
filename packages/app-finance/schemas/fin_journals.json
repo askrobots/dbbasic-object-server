@@ -1,14 +1,14 @@
 {
   "name": "fin_journals",
   "title": "Journals",
-  "version": 10,
+  "version": 11,
   "unique": [
     {
       "fields": ["generated_from"],
       "message": "This has already been posted as a journal, so it was not posted again."
     }
   ],
-  "description": "Double-entry transaction headers; the actual debit/credit rows live in fin_journal_lines. Reconciled against a private predecessor-system audit, not part of this repo (its Journal model: '+lines; draft/posted; contact/project/document links; period_locked'). Whether a journal balances (total_debits_cents == total_credits_cents) is a COMPUTED property (see object_finance.journal_totals), never enforced here -- see the status field's help below for why, matching the source's own weak spot exactly (reconciled against a private predecessor-system audit, not part of this repo: 'posting is a bare status flip -- balance NOT enforced at post'). v2 adds generated_from (plan/vocabulary/61-materialize-spec.md, additive): a small optional JSON provenance stamp on a journal materialize generated (definition id, source row id, period), left blank on a hand-created journal. v8 makes generated_from unique (blank exempt), checked inside the write lock; object_finance.compose_posted_journal answers a refusal as already composed. Its scan-then-write had let two overlapping callers post two journals for one fact (four reversal mirrors of one journal). v9 makes posted FINAL: locked_when freezes every field of a posted journal and refuses its delete, inside the write lock and for every writer (docs/validation-and-logic.md). Until then nothing froze a posted journal -- its owner could re-date it into another month's figures or delete it and orphan its lines. status is deliberately not in the rule's `except`, so posted is terminal, which is what the transitions map already said. The correction for a posted journal is a reversing journal. v10 only rewords the unique message for the person refused (it had been a developer note).",
+  "description": "Double-entry transaction headers; the actual debit/credit rows live in fin_journal_lines. Reconciled against a private predecessor-system audit, not part of this repo (its Journal model: '+lines; draft/posted; contact/project/document links; period_locked'). Whether a journal balances (total_debits_cents == total_credits_cents) is a COMPUTED property (see object_finance.journal_totals), never enforced here -- see the status field's help below for why, matching the source's own weak spot exactly (reconciled against a private predecessor-system audit, not part of this repo: 'posting is a bare status flip -- balance NOT enforced at post'). v2 adds generated_from (plan/vocabulary/61-materialize-spec.md, additive): a small optional JSON provenance stamp on a journal materialize generated (definition id, source row id, period), left blank on a hand-created journal. v8 makes generated_from unique (blank exempt), checked inside the write lock; object_finance.compose_posted_journal answers a refusal as already composed. Its scan-then-write had let two overlapping callers post two journals for one fact (four reversal mirrors of one journal). v9 makes posted FINAL: locked_when freezes every field of a posted journal and refuses its delete, inside the write lock and for every writer (docs/validation-and-logic.md). Until then nothing froze a posted journal -- its owner could re-date it into another month's figures or delete it and orphan its lines. status is deliberately not in the rule's `except`, so posted is terminal, which is what the transitions map already said. The correction for a posted journal is a reversing journal. v10 only rewords the unique message for the person refused (it had been a developer note). v11 moves the closed-period rule into the write lock: locked_checks.closed_period (hook_fin_journals.LOCKED_CHECK) refuses creating, editing or deleting a journal dated inside a closed period, or moving one in or out, for EVERY writer. The rule had lived only in the HTTP hook, and every composer writes below it, so an expense approved and a payment recorded after November was closed each posted into November. Composers now book such a fact on the first open day after the period instead (object_finance.compose_posted_journal), keeping the real date in occurred_on (read_only) and setting period_review=pending, which the attention board counts until somebody marks it reviewed -- the one field a posted journal still lets change.",
   "fields": [
     {
       "name": "id"
@@ -91,6 +91,20 @@
       "help": "Provenance stamp (JSON: definition_id/source_id/period_start) set when this journal was created by a materialize_definitions row (plan/vocabulary/61-materialize-spec.md) rather than hand-entered. Blank for a hand-created journal. An ordinary (not schema read_only) field, same reasoning as app-orders' order_totals-stamped fields: object_materialize's write is a plain field submission through create_collection_record, no special escape hatch -- keeping this field read_only would need one. Omitted from forms.default so the generated form never renders it as an editable input."
     },
     {
+      "name": "occurred_on",
+      "type": "date",
+      "label": "Occurred On",
+      "read_only": true,
+      "help": "Set only when a composer could not use the date the fact happened on because it fell inside a closed period: that date, kept here, while the journal itself is dated the first open day after the period (object_finance.compose_posted_journal). Blank means the journal is dated when it happened."
+    },
+    {
+      "name": "period_review",
+      "type": "enum",
+      "label": "Period Review",
+      "enum": ["pending", "reviewed"],
+      "help": "pending: a composer booked this after the period it belongs to had been closed, so it sits in the next open period and the closed one does not include it. Counted on the attention board until somebody looks and marks it reviewed. Blank for every other journal. Editable on a posted journal (locked_when's except) because marking it reviewed changes nothing about the money."
+    },
+    {
       "name": "debit_total_cents",
       "type": "computed",
       "label": "Debits (cents)",
@@ -156,15 +170,24 @@
     ],
     "filter_fields": [
       "status",
-      "kind"
+      "kind",
+      "period_review"
     ]
   },
   "locked_when": [
     {
       "when": {"status": ["posted"]},
-      "except": [],
+      "except": ["period_review"],
       "message": "A posted journal is final: it cannot be edited or deleted. Correct it with a reversing journal."
     }
+  ],
+  "locked_checks": [
+    {"name": "closed_period",
+     "object": "hook_fin_journals",
+     "function": "LOCKED_CHECK",
+     "reads": ["fin_closed_periods"],
+     "lock": "fin_periods",
+     "on": {"create": true, "update": true, "delete": true}}
   ],
   "hooks": {
     "before_write": "hook_fin_journals"

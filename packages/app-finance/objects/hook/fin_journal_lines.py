@@ -34,10 +34,22 @@ an orphan settles nothing.
 Machine composers (object_finance.compose_posted_journal) write lines at
 the storage level and then post; they do not reach this hook.
 
-This rule is about ANOTHER collection, so it cannot be a `locked_when`
-rule and stays advisory against a concurrent writer: a line edit that
-overlaps the post is checked against the draft
-(docs/validation-and-logic.md).
+The closed-period half is also LOCKED_CHECK below
+(fin_journal_lines.json `locked_checks.closed_period`), which
+object_records calls inside the write lock for every writer, composers
+included, holding the `fin_periods` lock that writes to fin_journals and
+fin_closed_periods take too -- so neither the parent's date nor the
+period can move under it. Until 2026-11-30 the period rule lived only
+here, and the composers that write below this hook posted into closed
+months (bug report 2026-11-30-01-58-25-CST).
+
+The posted half stays advisory against a concurrent writer: a line edit
+that overlaps the post is checked against the draft
+(docs/validation-and-logic.md). It is not in the locked check because
+the composers write a draft's lines and then post, and nothing else at
+the storage level was found writing a posted journal's lines; a rule
+about another collection's state belongs in a locked check the day one
+is.
 
 Reads fail closed: a journal or the closed periods that cannot be read is
 a 503, not "not posted, not closed".
@@ -64,8 +76,9 @@ def _unreadable(what):
             "status": 503}
 
 
-def _settled(journal_id, base):
-    """A refusal when this journal's lines may no longer change."""
+def _settled(journal_id, base, *, periods_only=False):
+    """A refusal when this journal's lines may no longer change.
+    periods_only: the closed-period rule alone (LOCKED_CHECK)."""
     try:
         journal = object_records.get_collection_record("fin_journals", journal_id, base_dir=base)
     except _MISSING:
@@ -93,7 +106,7 @@ def _settled(journal_id, base):
             "status": 409,
         }
 
-    if str(journal.get("status") or "") == "posted":
+    if not periods_only and str(journal.get("status") or "") == "posted":
         return {
             "error": (f"Journal {journal_id} is posted, and a posted journal's lines are "
                       "final: it balanced when it was posted and must go on balancing. "
@@ -108,6 +121,11 @@ def BEFORE_WRITE(request):
     action = request.get("action")
     if action not in ("create", "update", "delete"):
         return None
+    return _judge(request, _base_dir(), periods_only=False)
+
+
+def _judge(request, base, *, periods_only):
+    action = request.get("action")
     record = request.get("record") or {}
     existing = request.get("existing") or {}
 
@@ -117,13 +135,25 @@ def BEFORE_WRITE(request):
     if action in ("create", "update"):
         journals.append(str(record.get("journal_id") or "").strip())
 
-    base = _base_dir()
     seen = set()
     for journal_id in journals:
         if not journal_id or journal_id in seen:
             continue  # required/relation validation owns a blank parent
         seen.add(journal_id)
-        refusal = _settled(journal_id, base)
+        refusal = _settled(journal_id, base, periods_only=periods_only)
         if refusal:
             return refusal
     return None
+
+
+def LOCKED_CHECK(request):
+    """The closed-period rule, decided by object_records inside the write
+    lock for every writer (see the module docstring). Same three cases as
+    the hook -- the journal a line joins, the one it is in, both on a move
+    -- read under the fin_periods lock. A parent that does not exist yet
+    is allowed: object_materialize writes a generated journal's lines
+    before its header (the header is its commit signal), and the header's
+    own locked check refuses it if it is dated in a closed period."""
+    if request.get("action") not in ("create", "update", "delete"):
+        return None
+    return _judge(request, request.get("base_dir") or _base_dir(), periods_only=True)

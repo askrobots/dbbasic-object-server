@@ -491,7 +491,16 @@ payment, and was there before.
 
 **Shipped:** `payments.overpayment` (`hook_payments.LOCKED_CHECK`) and
 `refunds.refundable` (`hook_refunds.LOCKED_CHECK`), both on the `ledger`
-lock. Tests: `tests/test_locked_checks.py` (the mechanism, on a toy
+lock; `fin_journals.closed_period` and `fin_journal_lines.closed_period`
+(`hook_fin_journals` / `hook_fin_journal_lines.LOCKED_CHECK`) on the
+`fin_periods` lock, reading `fin_closed_periods` -- nothing is written,
+edited, moved or deleted in a closed period by any writer. That rule had
+lived in the two hooks, and every journal composer writes below them, so
+a payment recorded after its month was closed posted into the closed
+month. What a composer does instead is `object_finance.
+compose_posted_journal`'s policy: the first open day after the period,
+with `occurred_on` and `period_review=pending` saying so
+(`tests/test_closed_period_composers.py`). Tests: `tests/test_locked_checks.py` (the mechanism, on a toy
 package: every writer, every failure mode, the lock order, six processes
 writing every covered collection in random order),
 `tests/test_money_gates_locked_ceilings.py` and
