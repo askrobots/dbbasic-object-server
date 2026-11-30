@@ -24,6 +24,8 @@ import threading
 import urllib.parse
 from typing import Any
 
+import pytest
+
 import object_exchange
 import object_server
 from scripts.try_package import Sandbox, _asgi
@@ -149,7 +151,14 @@ def no_sockets():
 def two_companies(packages_buyer, packages_seller=None, *, buyer="shop.example",
                   seller="supplier.example"):
     """A buyer's box and a seller's box, each set up for exchange, with an
-    `owner` (role owner) and a `clerk` user, not yet connected."""
+    `owner` (role owner) and a `clerk` user, not yet connected.
+
+    Skips the calling test when the `exchange` extra is not installed: every
+    box generates a signing key at setup, which needs `cryptography`. CI
+    installs the extra, but a plain `.[test]` install must still give a
+    green run, not a page of setup errors."""
+    if not object_exchange.available():
+        pytest.skip("needs the exchange extra: pip install -e '.[exchange]'")
     network = Network()
     with contextlib.ExitStack() as stack:
         stack.enter_context(no_sockets())

@@ -24,6 +24,12 @@ import object_exchange as ex
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Tests that generate or use a key need the `exchange` extra; without it they
+# skip (a `.[test]` install), while the refusal and import-rule tests below
+# run either way.
+needs_extra = pytest.mark.skipif(not ex.available(),
+                                 reason="needs the exchange extra: pip install -e '.[exchange]'")
+
 
 # --- canonical bytes ------------------------------------------------------------
 
@@ -47,6 +53,7 @@ def test_canonical_form_refuses_floats_and_non_ascii_keys():
 
 # --- keys ----------------------------------------------------------------------
 
+@needs_extra
 def test_private_key_file_is_0600_in_a_0700_directory_and_id_is_derived(tmp_path):
     key_id, public = ex.generate_key(tmp_path)
     path = tmp_path / "exchange" / "private" / f"{key_id[8:]}.key"
@@ -58,6 +65,7 @@ def test_private_key_file_is_0600_in_a_0700_directory_and_id_is_derived(tmp_path
     assert public.encode() not in path.read_bytes()
 
 
+@needs_extra
 def test_signature_verifies_and_any_change_breaks_it(tmp_path):
     key_id, public = ex.generate_key(tmp_path)
     message = ex.canonical({"x": 1})
@@ -72,6 +80,7 @@ def test_signature_verifies_and_any_change_breaks_it(tmp_path):
     assert not ex.verify(public, message, "garbage")
 
 
+@needs_extra
 def test_a_destroyed_private_key_signs_nothing(tmp_path):
     key_id, _ = ex.generate_key(tmp_path)
     ex.destroy_private_key(tmp_path, key_id)
@@ -80,6 +89,7 @@ def test_a_destroyed_private_key_signs_nothing(tmp_path):
         ex.sign(tmp_path, key_id, b"x")
 
 
+@needs_extra
 def test_no_backup_carries_a_private_key(tmp_path):
     """The private key is the most sensitive thing on the box; a runtime
     backup is copied off-box. The exchange directory is outside every

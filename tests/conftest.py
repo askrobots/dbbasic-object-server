@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -10,6 +11,34 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 PACKAGES = ROOT / "packages"
+
+
+# --- running as if an optional extra were not installed -----------------------
+#
+# DBBASIC_TEST_WITHOUT=cryptography (comma-separated top-level module names)
+# runs the suite as a plain `pip install -e ".[test]"` box would, with those
+# packages absent even though this environment has them: an import raises
+# exactly the ModuleNotFoundError an uninstalled package does. Tests that
+# need an extra must skip under it, not fail -- that is the check. (A None
+# in sys.modules is not a faithful stand-in: on 3.15 formatting that error
+# re-imports the package and crashes pytest's reporting.)
+
+class _Uninstalled:
+    def __init__(self, names):
+        self.names = names
+
+    def find_spec(self, name, path=None, target=None):
+        top = name.partition(".")[0]
+        if top in self.names:
+            raise ModuleNotFoundError(f"No module named {top!r}", name=top)
+        return None
+
+
+_WITHOUT = {name.strip() for name in os.environ.get("DBBASIC_TEST_WITHOUT", "").split(",") if name.strip()}
+if _WITHOUT:
+    for _name in [n for n in sys.modules if n.partition(".")[0] in _WITHOUT]:
+        del sys.modules[_name]
+    sys.meta_path.insert(0, _Uninstalled(_WITHOUT))
 
 
 _CURRENT = {"monkeypatch": None}

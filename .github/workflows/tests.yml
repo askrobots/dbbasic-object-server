@@ -29,6 +29,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]"
+          # `exchange` (cryptography) so the box-to-box exchange tests run
+          # rather than skip. Separate, so an interpreter with no
+          # cryptography wheel (a new free-threaded build, say) still runs
+          # everything else; the exchange tests skip cleanly without it,
+          # and the warning says they did.
+          python -m pip install -e ".[test,exchange]" \
+            || echo "::warning::exchange extra did not install on Python ${{ matrix.python-version }}; exchange tests will skip"
 
       - name: Run tests
         run: pytest
