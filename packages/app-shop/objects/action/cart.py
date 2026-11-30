@@ -1,7 +1,24 @@
 """action_cart -- the basket verbs: get, add, set, remove, clear.
 
-POST {session_token, action, product_id?, quantity?, line_note?,
-      modifier_cents?, cart_item_id?}
+POST {session_token?, action, product_id?, quantity?, line_note?,
+      modifiers?, modifier_cents?, cart_item_id?}
+
+**The server mints the session token.** A basket is found by its token
+and by nothing else, so the token is a bearer capability: whoever holds it
+reads the basket, edits it and checks it out, and a basket that has been
+checked out answers with its order's pay and tracking links. It used to be
+whatever the client sent -- "a" opened a basket on "a", and a second caller
+sending "a" read it. Now an `add` with no session_token opens a basket on
+`secrets.token_urlsafe(24)` and the response carries it (`session_token`)
+for the client to keep and send back. A request over HTTP (it carries
+`_identity`, which the server sets and a client cannot remove) is refused
+a token shorter than object_cart.MIN_SESSION_TOKEN_LENGTH or outside the
+URL-safe alphabet, and an `add` on a token no basket has ever carried, so
+a client cannot choose one; `get`, `remove` and `clear` on an unknown
+token answer with an empty basket, which reveals nothing. An in-process
+caller -- a test, another object -- is server code and may still name its
+own token. site_shop forwards its request's `_identity`, so the public
+page is held to the HTTP rule and takes the token this object mints.
 
 One object rather than five, because these are the same operation with a
 different argument and splitting them would mean five copies of "find or
@@ -80,6 +97,7 @@ and never so small that a priced line rounds to nothing.
 
 import json
 import os
+import secrets
 
 import object_cart
 import object_ids
@@ -215,6 +233,20 @@ def _find_cart(base, token):
     return None, ""
 
 
+def _token_known(base, token):
+    """Has any basket, open or long since checked out, carried this token?
+
+    The proof a token was minted here: this object is the only thing that
+    writes carts, and it opens one only on a token it minted (or that an
+    in-process caller named)."""
+    try:
+        # access: guest basket: found by its unguessable session_token; its items are the basket's own
+        rows = object_records.read_collection_records("carts", base_dir=base)
+    except Exception:
+        return False
+    return any(_text(row.get("session_token")) == token for row in rows)
+
+
 def _items_of(base, cart_id):
     try:
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
@@ -243,11 +275,24 @@ def POST(request):
     base = _base_dir()
     token = _text(request.get("session_token"))
     action = _text(request.get("action")) or "get"
-    if not token:
-        return {"status": 400, "error": "session_token is required"}
     if action not in ACTIONS:
         return {"status": 400,
                 "error": f"action must be one of {', '.join(ACTIONS)}"}
+    over_http = "_identity" in request
+    minted = False
+    if not token:
+        if action != "add":
+            # No basket yet, and nothing to look at: an empty basket, with
+            # no token, because none is minted until something goes in.
+            return {"ok": True, "cart_id": "", "session_token": "",
+                    "status": "open", "lines": [], "subtotal_cents": 0,
+                    "count": "0"}
+        token, minted = secrets.token_urlsafe(object_cart.SESSION_TOKEN_BYTES), True
+    elif over_http:
+        refused = object_cart.session_token_problem(token)
+        if refused:
+            return {"status": 400, "error": refused,
+                    "code": "unknown_session_token"}
 
     cart, problem = _find_cart(base, token)
     if problem:
@@ -259,6 +304,12 @@ def POST(request):
             # a perfectly good answer, not a 404.
             return {"ok": True, "cart_id": "", "session_token": token,
                     "status": "open", "lines": [], "subtotal_cents": 0, "count": "0"}
+        if over_http and not minted and not _token_known(base, token):
+            # A token no basket has carried was chosen by the client, not
+            # minted here -- see the module docstring.
+            return {"status": 404,
+                    "error": object_cart.session_token_problem(""),
+                    "code": "unknown_session_token"}
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
         cart = object_records.create_collection_record(
             "carts",

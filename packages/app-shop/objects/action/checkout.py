@@ -1186,6 +1186,13 @@ def POST(request):
     token = _text(request.get("session_token"))
     if not token:
         return {"status": 400, "error": "session_token is required"}
+    if not _in_process(request) and object_cart.session_token_problem(token):
+        # A short or hand-made token is one somebody could guess, and a
+        # guessed token on a checked-out basket would be answered with that
+        # order's pay and tracking links (_already_checked_out). The shop
+        # mints the token (action_cart); nothing it minted fails this.
+        return {"status": 404, "error": "No open basket for this session.",
+                "code": "unknown_session_token"}
 
     try:
         # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it

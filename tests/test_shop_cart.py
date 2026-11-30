@@ -705,11 +705,24 @@ def test_the_page_reuses_the_basket_the_cookie_names(tmp_path, monkeypatch):
 
 def test_a_shopper_with_no_cookie_is_given_one(tmp_path, monkeypatch):
     """Path-scoped, http-only, SameSite=Lax: it says WHICH basket, never
-    who, and it is useless anywhere but here."""
-    setup_env(tmp_path, monkeypatch, page=True)
-    result = page(_cookies={})
+    who, and it is useless anywhere but here. Given when the first thing
+    goes in the basket, carrying the token action_cart minted: a visitor
+    who only looks gets no cookie and writes no basket row."""
+    data_dir = setup_env(tmp_path, monkeypatch, page=True)
+    product(data_dir, "p1", "Mug", 1200, product_type="service")
+    assert "set_cookie" not in page(_cookies={})
+    result = object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            "site_shop", method="POST",
+            payload={"_cookies": {}, "do": "add", "product_id": "p1",
+                     "quantity": "1"}),
+        roots=[SHOP_OBJECTS]).result
     cookie = result["set_cookie"]
     assert cookie.startswith("cart=")
+    minted = cookie.split(";")[0][len("cart="):]
+    carts = object_records.read_collection_records("carts", base_dir=data_dir)
+    assert [c["session_token"] for c in carts] == [minted] and len(minted) >= 32
     assert "Path=/" in cookie and "HttpOnly" in cookie
     assert "SameSite=Lax" in cookie and "Max-Age=1209600" in cookie
     # The old key is gone: the server accepts `set_cookie` and nothing else.

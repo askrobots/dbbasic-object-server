@@ -484,6 +484,42 @@ def line_money_problems(items: list[dict], products: dict[str, dict]
     return changed, refused
 
 
+# --- the basket's token -------------------------------------------------------
+#
+# A basket is found by its session token and by nothing else, so the token
+# is a bearer capability: whoever holds it reads the basket and checks it
+# out (and a checked-out basket answers with its order's pay and tracking
+# links). It used to be whatever the client sent -- "a" opened a basket on
+# "a", and anybody who guessed it read it. The server mints it now.
+
+# secrets.token_urlsafe(24): 32 characters, 192 bits.
+SESSION_TOKEN_BYTES = 24
+# token_urlsafe(16) is 22 characters (128 bits): the shortest a token can be
+# and still have been minted at a strength nobody can guess. Baskets opened
+# by site_shop before this change carry token_urlsafe(18), 24 characters,
+# and keep working.
+MIN_SESSION_TOKEN_LENGTH = 22
+_TOKEN_ALPHABET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def session_token_problem(token: Any) -> str:
+    """Why this token cannot name a basket for a public caller, or "".
+
+    It must look like something the server minted: URL-safe base64 and at
+    least MIN_SESSION_TOKEN_LENGTH characters. That alone does not prove
+    the server minted it -- action_cart also refuses a token no basket has
+    ever carried -- but it does retire every short, guessable token a
+    client chose before the server minted them.
+    """
+    text = _text(token)
+    if len(text) < MIN_SESSION_TOKEN_LENGTH or not set(text) <= _TOKEN_ALPHABET:
+        return ("That session_token was not issued by this shop. Send the "
+                "first add without one: the shop mints the token and hands "
+                "it back to keep.")
+    return ""
+
+
 def price_changes(items: list[dict], products: dict[str, dict]) -> list[dict]:
     """Lines whose product now costs something else than when it went in.
 

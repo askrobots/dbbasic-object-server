@@ -115,17 +115,21 @@ def test_the_withdrawn_slot_grant_is_retracted_so_an_upgrade_removes_it():
 
 # -- 2. nothing a shopper sends sets a price ----------------------------------
 
-TOKEN = "cafe-basket-token-0123456789abcdef"
+def _cart(box, **payload):
+    """An anonymous shopper's basket call. The first add carries no token;
+    the shop mints one and every later call sends it back."""
+    body = {"action": "add", **payload}
+    if getattr(box, "basket", ""):
+        body["session_token"] = box.basket
+    status, answer = box.call("anon", "POST", "/objects/action_cart", body)
+    if isinstance(answer, dict) and answer.get("session_token"):
+        box.basket = answer["session_token"]
+    return status, answer
 
 
-def _cart(box, token=TOKEN, **payload):
-    return box.call("anon", "POST", "/objects/action_cart",
-                    {"session_token": token, "action": "add", **payload})
-
-
-def _checkout(box, token=TOKEN, **payload):
+def _checkout(box, **payload):
     return box.call("anon", "POST", "/objects/action_checkout",
-                    {"session_token": token, **payload})
+                    {"session_token": getattr(box, "basket", ""), **payload})
 
 
 def _rows(box, collection):
@@ -253,3 +257,76 @@ def test_a_mistyped_extras_list_declares_nothing_rather_than_something():
         "no oat milk", {"modifiers": '{"Oat milk": 60}'}, []) == ""
     assert object_cart.note_names_a_priced_extra(
         "extra hot; + oat milk", {"modifiers": '{"Oat milk": 60}'}, []) == "Oat milk"
+
+
+# -- 3. the shop mints the basket token ---------------------------------------
+
+def test_a_client_chosen_basket_token_is_refused_and_the_shop_mints_one(cafe):
+    """A basket opened on whatever token the request named, so the token
+    was whatever the client chose -- "a" included."""
+    for chosen in ("a", "my-chosen-token"):
+        status, body = cafe.call("anon", "POST", "/objects/action_cart",
+                                 {"session_token": chosen, "action": "add",
+                                  "product_id": "latte"})
+        assert status == 400 and body["code"] == "unknown_session_token"
+    long_but_chosen = "x" * 40
+    status, body = cafe.call("anon", "POST", "/objects/action_cart",
+                             {"session_token": long_but_chosen, "action": "add",
+                              "product_id": "latte"})
+    assert status == 404 and body["code"] == "unknown_session_token"
+    assert _rows(cafe, "carts") == []
+
+    status, body = cafe.call("anon", "POST", "/objects/action_cart",
+                             {"action": "add", "product_id": "latte"})
+    assert status == 200
+    minted = body["session_token"]
+    assert len(minted) >= 32
+    status, body = cafe.call("anon", "POST", "/objects/action_cart",
+                             {"session_token": minted, "action": "add",
+                              "product_id": "latte"})
+    assert status == 200 and body["lines"][0]["quantity"] == "2"
+
+
+def test_another_caller_cannot_read_a_basket_by_guessing_its_token(cafe):
+    _cart(cafe, product_id="latte")
+    status, body = cafe.call("mallory", "POST", "/objects/action_cart",
+                             {"session_token": "my-chosen-token", "action": "get"})
+    assert status == 400
+    status, body = cafe.call("mallory", "POST", "/objects/action_cart",
+                             {"session_token": "y" * 32, "action": "get"})
+    assert status == 200 and body["lines"] == [] and body["cart_id"] == ""
+    status, body = cafe.call("mallory", "POST", "/objects/action_cart",
+                             {"action": "get"})
+    assert status == 200 and body["lines"] == [] and body["session_token"] == ""
+
+
+def test_a_short_token_no_longer_reaches_its_checked_out_order(cafe):
+    """A basket opened on "a" before the fix and checked out answered a
+    repeat checkout on "a" with its order's pay and tracking links."""
+    object_records.create_collection_record(
+        "carts", {"id": "old", "session_token": "a", "status": "open",
+                  "owner_id": "shop"}, base_dir=cafe.data_dir)
+    object_records.create_collection_record(
+        "cart_items", {"id": "old-1", "cart_id": "old", "product_id": "latte",
+                       "description": "Latte", "quantity": "1",
+                       "unit_price_cents": "400", "owner_id": "shop"},
+        base_dir=cafe.data_dir)
+    status, body = cafe.call("anon", "POST", "/objects/action_checkout",
+                             {"session_token": "a",
+                              "customer_email": "ada@example.test"})
+    assert status == 404 and "pay_path" not in body
+    assert _rows(cafe, "orders") == []
+
+
+def test_the_shop_page_takes_its_token_from_the_cart_not_from_the_visitor(cafe):
+    """site_shop passed a cookie or form token straight through. It now
+    forwards _identity, so action_cart mints, and the page sets the cookie
+    from what it was handed."""
+    chosen = "z" * 30
+    status, body = cafe.call("anon", "POST", "/objects/site_shop",
+                             {"do": "add", "product_id": "latte",
+                              "session_token": chosen})
+    assert status == 200, body
+    tokens = {row["session_token"] for row in _rows(cafe, "carts")}
+    assert chosen not in tokens and len(tokens) == 1
+    assert len(next(iter(tokens))) >= 32

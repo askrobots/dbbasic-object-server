@@ -12,6 +12,16 @@ WHICH basket, never who. Nothing here reads or sets anything else: the
 server hands routed objects every cookie EXCEPT the identity session, and
 accepts exactly one response header back, `set_cookie`.
 
+**The token is action_cart's to mint, not this page's.** This page used to
+mint its own token for a visitor with no cookie and pass along whatever a
+cookie or a form said, which made the token whatever the client chose. It
+now forwards its request's `_identity` to action_cart and action_checkout,
+so they hold it to the public rule, sends the first add with no token, and
+sets the cookie from the token action_cart hands back. So a visitor who
+only looks gets no cookie and no basket row; one whose cookie names a
+basket this shop never opened is treated as a new visitor, and the cookie
+is replaced on their first add.
+
 A product also has a page of its own at /shop/{product_id} -- a grid of
 cards is a list of names and prices, and nobody buys a thing they cannot
 read about first. Its add-to-basket form posts to /shop, the same index
@@ -57,7 +67,6 @@ different front end, without the rules living in a template.
 import html
 import json
 import os
-import secrets
 import urllib.parse
 
 import object_execution
@@ -133,11 +142,16 @@ def _money(cents):
         return "0.00"
 
 
-def _call(object_id, payload):
+def _call(object_id, payload, request=None):
     """Run a sibling object in-process.
 
-    The page owns no rules of its own: it asks the objects that do.
+    The page owns no rules of its own: it asks the objects that do. It
+    forwards the visitor's `_identity` with the request, as an object that
+    relays a request must (object_access), so the sibling knows this came
+    over HTTP and holds it to the public rules.
     """
+    if request is not None and "_identity" in request:
+        payload = {**payload, "_identity": request["_identity"]}
     runtime = python_object_runtime.PythonObjectRuntime()
     result = object_execution.execute_object(
         runtime,
@@ -147,15 +161,16 @@ def _call(object_id, payload):
 
 
 def _token(request):
+    """The basket token the visitor holds, or "" for none yet.
+
+    Never minted here: action_cart mints it on the first add (see the
+    module docstring)."""
     cookies = request.get("_cookies") or {}
     token = str(cookies.get(COOKIE) or "").strip()
     if token:
         return token, False
     form = request.get("_form") or request
-    token = str(form.get("session_token") or "").strip()
-    if token:
-        return token, False
-    return secrets.token_urlsafe(18), True
+    return str(form.get("session_token") or "").strip(), False
 
 
 def _products(base):
@@ -419,7 +434,7 @@ def _availability(base, product):
     return f'<p class="stock">{"In stock" if state else "Out of stock"}</p>'
 
 
-def _preview(token):
+def _preview(token, request=None):
     """What this basket would actually cost, asked of action_checkout.
 
     The page owns no arithmetic: postage and tax are decided by the same
@@ -431,7 +446,8 @@ def _preview(token):
     already, and a basket that still shows its plain total is a better
     answer than one whose totals vanish.
     """
-    result = _call("action_checkout", {"session_token": token, "preview": "true"})
+    result = _call("action_checkout", {"session_token": token, "preview": "true"},
+                   request)
     if isinstance(result, dict) and result.get("preview"):
         return result
     return None
@@ -623,8 +639,12 @@ def _response(title, body, token, fresh, status=200):
         # Path-scoped, http-only, SameSite=Lax: it identifies a basket and is
         # useless anywhere else. `set_cookie` is the single response header
         # the server accepts from an object -- see _object_set_cookie_headers.
+        # A fresh EMPTY token expires the cookie: the basket was checked out
+        # or never existed, and the next add mints a new one.
         response["set_cookie"] = (
-            f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600")
+            f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
+            if token else
+            f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
     return response
 
 
@@ -786,7 +806,16 @@ def _handle(request):
                 payload["modifiers"] = form.get("modifiers")
         if form.get("cart_item_id"):
             payload["cart_item_id"] = form.get("cart_item_id")
-        result = _call("action_cart", payload)
+        if not token:
+            payload.pop("session_token")
+        result = _call("action_cart", payload, request)
+        if result.get("code") == "unknown_session_token" and do == "add":
+            # The cookie names a basket this shop never opened: start one.
+            payload.pop("session_token", None)
+            result = _call("action_cart", payload, request)
+        minted = str(result.get("session_token") or "")
+        if minted and minted != token:
+            token, fresh = minted, True
         notice = _notice(result)
     elif do == "checkout":
         result = _call("action_checkout", {
@@ -799,16 +828,18 @@ def _handle(request):
             "gift_message": form.get("gift_message"),
             # A second attempt after seeing the new prices IS the shopper
             # agreeing to them, which is why this is not a hidden default.
-            "confirm_prices": form.get("confirm_prices")})
+            "confirm_prices": form.get("confirm_prices")}, request)
         notice = _notice(result)
         if result.get("order_id"):
-            token, fresh = secrets.token_urlsafe(18), True   # a fresh basket
+            # A fresh basket: the cookie is expired, and the next add mints.
+            token, fresh = "", True
 
-    cart = _call("action_cart", {"session_token": token, "action": "get"})
+    cart = (_call("action_cart", {"session_token": token, "action": "get"}, request)
+            if token else {})
     cart = cart if isinstance(cart, dict) else {}
     # Only ask what it costs when there is something to cost. A preview
     # of an empty basket is a 404 the page would only throw away.
-    preview = _preview(token) if (cart.get("lines") or []) else None
+    preview = _preview(token, request) if (cart.get("lines") or []) else None
     return _render(token, cart, _products(base), notice, fresh, preview)
 
 
