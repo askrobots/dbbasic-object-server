@@ -148,6 +148,10 @@ Everything after the `2026.11v3` tag.
 
 ### Building on the platform
 
+- **This changelog.** Entries are grouped by the problem a business would
+  recognise, and `scripts/changelog_check.py` lists any commit since the last
+  release that the Unreleased section does not cite yet (a commit that only
+  edits the changelog is exempt). `e38b2b1`
 - **DRON, the declaration format, gets JSON Schemas.** They describe every key
   and refuse the ones the loaders silently drop; a test holds them to the
   loaders. `a958466`

@@ -47,8 +47,13 @@ def missing(repo: Path, changelog: Path) -> list[tuple[str, str]]:
     out = []
     for row in _git(repo, "log", "--format=%H %h %s", rng).splitlines():
         full, short, subject = row.split(" ", 2)
-        if not any(full.startswith(h) for h in found):
-            out.append((short, subject))
+        if any(full.startswith(h) for h in found):
+            continue
+        # A commit that only updates the changelog cannot cite its own hash.
+        touched = _git(repo, "show", "--format=", "--name-only", full).split()
+        if touched and all(p == changelog.name for p in touched):
+            continue
+        out.append((short, subject))
     return out
 
 
