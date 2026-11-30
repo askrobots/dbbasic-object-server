@@ -53,6 +53,7 @@ def _base_dir():
 
 def _setting(base, key, default=""):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and str(row.get("value") or "").strip():
                 return row["value"].strip()
@@ -63,6 +64,7 @@ def _setting(base, key, default=""):
 
 def _get(base, collection, record_id):
     try:
+        # access: the bank line's own account, after the line was read through Access above
         return object_records.get_collection_record(collection, record_id, base_dir=base)
     except Exception:
         return None

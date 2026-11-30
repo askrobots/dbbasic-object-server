@@ -64,6 +64,7 @@ def _text(value):
 def _settings(base):
     values = {}
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             key, value = _text(row.get("key")), _text(row.get("value"))
@@ -79,6 +80,7 @@ def _document_by_token(base, token):
     if not token:
         return None
     try:
+        # access: capability link: the sent document is found by its secret token
         rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         return None

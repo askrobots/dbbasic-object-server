@@ -86,6 +86,7 @@ def _base_dir():
 
 def _rows(base):
     try:
+        # access: open by design: the lookup answers only for a digest the caller supplies (the site_notary grant reason)
         return object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         return []
@@ -93,6 +94,7 @@ def _rows(base):
 
 def _public_submission_allowed(base):
     try:
+        # access: box configuration
         rows = object_records.read_collection_records(
             SETTINGS_COLLECTION, base_dir=base)
     except Exception:

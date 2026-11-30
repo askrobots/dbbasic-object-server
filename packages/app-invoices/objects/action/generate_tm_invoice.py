@@ -73,6 +73,7 @@ def _base_dir():
 
 def _setting(base, key, default):
     try:
+        # access: role-only object (execute grant role:manager)
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and str(row.get("value") or "").strip():
                 return row["value"].strip()
@@ -104,6 +105,7 @@ def _billable_entries(base, project_id, through):
     entry somebody had hand-edited.
     """
     try:
+        # access: role-only object (execute grant role:manager)
         rows = object_records.read_collection_records("time_logs", base_dir=base)
     except object_collections.CollectionNotFoundError:
         return None
@@ -138,6 +140,7 @@ def _billable_expenses(base, project_id, through):
     client never sees belongs.
     """
     try:
+        # access: role-only object (execute grant role:manager)
         rows = object_records.read_collection_records("expenses", base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
@@ -213,6 +216,7 @@ def _lookup(base, collection, record_id, field):
     if not record_id:
         return ""
     try:
+        # access: role-only object (execute grant role:manager)
         row = object_records.get_collection_record(collection, record_id, base_dir=base)
     except Exception:
         return ""
@@ -298,6 +302,7 @@ def POST(request):
     claim_error = claim_error or expense_error
     if not claimed_entries and not claimed_expenses:
         try:
+            # access: role-only object (execute grant role:manager)
             object_records.delete_collection_record(
                 "invoices", invoice_id, base_dir=base, actor=ACTOR)
         except Exception:
@@ -321,6 +326,7 @@ def POST(request):
         group = buckets[key]
         amount = sum(_int(e.get("amount_cents")) for e in group)
         seconds = sum(_int(e.get("duration_seconds")) for e in group)
+        # access: role-only object (execute grant role:manager)
         object_records.create_collection_record(
             "invoice_lines",
             {
@@ -341,6 +347,7 @@ def POST(request):
                           key=lambda e: (_text(e.get("incurred_on")),
                                          _text(e.get("id")))):
         amount = _int(expense.get("billable_amount_cents"))
+        # access: role-only object (execute grant role:manager)
         object_records.create_collection_record(
             "invoice_lines",
             {
@@ -355,6 +362,7 @@ def POST(request):
             base_dir=base, actor=ACTOR)
         lines += 1
 
+    # access: role-only object (execute grant role:manager)
     object_records.update_collection_record(
         "invoices", invoice_id,
         {"subtotal_cents": str(total_cents), "total_cents": str(total_cents),
@@ -393,6 +401,7 @@ def _claim_number(base, header, base_number):
     Returns the number, or None when every candidate is taken.
     """
     try:
+        # access: role-only object (execute grant role:manager)
         taken = {_text(r.get("number")) for r in
                  object_records.read_collection_records("invoices", base_dir=base)}
     except Exception:
@@ -402,6 +411,7 @@ def _claim_number(base, header, base_number):
         if number in taken:
             continue
         try:
+            # access: role-only object (execute grant role:manager)
             object_records.create_collection_record(
                 "invoices", {**header, "number": number, "number_key": number},
                 base_dir=base, actor=ACTOR, preserve_read_only=True)
@@ -417,6 +427,7 @@ def _claim_all(base, collection, rows, invoice_id):
     won = []
     for row in rows:
         try:
+            # access: role-only object (execute grant role:manager)
             object_records.update_collection_record(
                 collection, row["id"],
                 {"status": "billed", "invoice_id": invoice_id},

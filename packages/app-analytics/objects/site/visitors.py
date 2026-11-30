@@ -124,6 +124,7 @@ def _rows(collection, base):
     recorded".
     """
     try:
+        # access: the conversions caller filters the rows through Access.visible
         return object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return None
@@ -133,6 +134,7 @@ def _setting(base, key):
     """Duplicated on purpose, like every other package that reads
     app_settings -- see docs/logic-decisions.md #4."""
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             if row.get("key") == key and str(row.get("value") or "").strip():

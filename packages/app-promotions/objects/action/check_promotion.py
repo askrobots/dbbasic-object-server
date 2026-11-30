@@ -63,6 +63,7 @@ def POST(request):
         return {"status": 400, "error": "A promotion code is required."}
 
     try:
+        # access: open by design: answers only for a code the caller supplies; the redemption log is counted, never shown
         promotions = object_records.read_collection_records("promotions",
                                                             base_dir=base)
     except Exception:
@@ -73,6 +74,7 @@ def POST(request):
                 "problems": [f"There is no promotion with the code '{code}'."]}
 
     try:
+        # access: open by design: answers only for a code the caller supplies; the redemption log is counted, never shown
         redemptions = object_records.read_collection_records(
             "promotion_redemptions", base_dir=base)
     except Exception:

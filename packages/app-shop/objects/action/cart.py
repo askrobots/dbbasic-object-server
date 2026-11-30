@@ -86,6 +86,7 @@ def _shop_owner(base):
     to filter on; before anyone signs in, that somebody is the shop.
     """
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == "shop.owner_id" and _text(row.get("value")):
                 return _text(row["value"])
@@ -130,6 +131,7 @@ def _variants_of(base, product_id):
     refuses a real product.
     """
     try:
+        # access: storefront catalog: the shop page shows live products to anyone, by design
         rows = object_records.read_collection_records("products", base_dir=base)
     except Exception:
         return []
@@ -165,6 +167,7 @@ def _same_line(item, product_id, note, modifier):
 
 def _find_cart(base, token):
     try:
+        # access: guest basket: found by its unguessable session_token; its items are the basket's own
         rows = object_records.read_collection_records("carts", base_dir=base)
     except Exception:
         return None, "shop not installed (carts absent)"
@@ -176,6 +179,7 @@ def _find_cart(base, token):
 
 def _items_of(base, cart_id):
     try:
+        # access: guest basket: found by its unguessable session_token; its items are the basket's own
         rows = object_records.read_collection_records("cart_items", base_dir=base)
     except Exception:
         return []
@@ -209,6 +213,7 @@ def POST(request):
             # a perfectly good answer, not a 404.
             return {"ok": True, "cart_id": "", "session_token": token,
                     "status": "open", "lines": [], "subtotal_cents": 0, "count": "0"}
+        # access: guest basket: found by its unguessable session_token; its items are the basket's own
         cart = object_records.create_collection_record(
             "carts",
             {"id": object_ids.new_uuid4(), "session_token": token, "status": "open",
@@ -222,6 +227,7 @@ def POST(request):
 
     if action == "clear":
         for item in items:
+            # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", item["id"], base_dir=base, actor=ACTOR)
         return _state(base, cart, [])
@@ -266,12 +272,14 @@ def POST(request):
 
     if action == "remove":
         if existing:
+            # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
             items = [i for i in items if i["id"] != existing["id"]]
         return _state(base, cart, items)
 
     try:
+        # access: storefront catalog: the shop page shows live products to anyone, by design
         product = object_records.get_collection_record(
             "products", product_id, base_dir=base)
     except Exception:
@@ -317,6 +325,7 @@ def POST(request):
         wanted = object_cart._num(existing.get("quantity")) + wanted
     if wanted <= 0:
         if existing:
+            # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
             items = [i for i in items if i["id"] != existing["id"]]
@@ -333,6 +342,7 @@ def POST(request):
             changes["line_note"] = note
         if "modifier_cents" in request:
             changes["modifier_cents"] = str(modifier)
+        # access: guest basket: found by its unguessable session_token; its items are the basket's own
         object_records.update_collection_record(
             "cart_items", existing["id"], changes,
             base_dir=base, actor=ACTOR)
@@ -340,6 +350,7 @@ def POST(request):
             if item["id"] == existing["id"]:
                 item.update(changes)
     else:
+        # access: guest basket: found by its unguessable session_token; its items are the basket's own
         item = object_records.create_collection_record(
             "cart_items",
             {"id": object_ids.new_uuid4(), "cart_id": cart["id"],

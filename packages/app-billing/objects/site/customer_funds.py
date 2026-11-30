@@ -76,7 +76,9 @@ def _report(base):
     import object_finance
     import object_records
 
+    # access: admin-only object (execute is granted to role:admin only)
     wallets = object_records.read_collection_records("wallets", base_dir=base)
+    # access: admin-only object (execute is granted to role:admin only)
     entries = object_records.read_collection_records("wallet_entries", base_dir=base)
 
     balances = []
@@ -87,6 +89,7 @@ def _report(base):
             continue
 
     funds_account = ""
+    # access: admin-only object (execute is granted to role:admin only)
     for row in object_records.read_collection_records("app_settings", base_dir=base):
         if row.get("key") == "billing.journal.customer_funds_account":
             funds_account = str(row.get("value") or "").strip()

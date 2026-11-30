@@ -122,6 +122,7 @@ def GET(request):
     else:
         base = _base_dir()
         try:
+            # access: own rows only: kept to owner_id == the caller's user_id in this expression
             rows = object_records.read_collection_records("mail_accounts", base_dir=base)
         except (LookupError, OSError, ValueError):
             rows = None

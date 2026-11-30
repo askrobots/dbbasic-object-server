@@ -58,6 +58,7 @@ def POST(request):
 
     base = _base_dir()
     try:
+        # access: the journal must be the caller's own, or the caller an admin: checked on the next lines
         journal = object_records.get_collection_record("fin_journals", journal_id, base_dir=base)
     except Exception:
         return {"status": 404, "error": f"Journal not found: {journal_id}"}
@@ -93,6 +94,7 @@ def POST(request):
                 "closed_period": {"start_date": period.get("start_date", ""),
                                   "end_date": period.get("end_date", "")}}
 
+    # access: lines of the journal checked above
     lines = [
         l for l in object_records.read_collection_records("fin_journal_lines", base_dir=base)
         if l.get("journal_id") == journal_id

@@ -154,6 +154,7 @@ def _ask_the_gate(record):
 
 def _rows(collection, base):
     try:
+        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
         return object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return None
@@ -164,6 +165,7 @@ def _order_of(base, dispute):
     if not order_id:
         return {}
     try:
+        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
         return object_records.get_collection_record("orders", order_id,
                                                     base_dir=base)
     except Exception:
@@ -187,6 +189,7 @@ def _payment_for(base, dispute, order):
     payment_id = _text(dispute.get("payment_id"))
     if payment_id:
         try:
+            # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
             return object_records.get_collection_record("payments", payment_id,
                                                         base_dir=base)
         except Exception:
@@ -279,6 +282,7 @@ def _copy_lines(base, lines, from_order_id, to_order_id, owner):
         if _text(line.get("order_id")) != from_order_id:
             continue
         line_id = object_ids.new_uuid4()
+        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
         object_records.create_collection_record(
             "order_lines",
             {
@@ -459,6 +463,7 @@ def _history(base, collection):
     other failure -- a ceiling computed from an unread history is not a
     ceiling."""
     try:
+        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
         return object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
@@ -590,6 +595,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
             if isinstance(verdict, dict) and isinstance(verdict.get("record"),
                                                         dict):
                 candidate = verdict["record"]
+            # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
             object_records.create_collection_record("refunds", candidate,
                                                     base_dir=base, actor=ACTOR)
             refund_id = _text(candidate.get("id"))
@@ -613,6 +619,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
             replacement_id = object_ids.new_uuid4()
             number = (_text(request.get("number"))
                       or f"{_text(order.get('number'))}-R")
+            # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
             object_records.create_collection_record(
                 "orders",
                 {
@@ -692,6 +699,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   f"never becomes money."),
                         "missing_wallet": problem}
             entry_id = object_ids.new_uuid4()
+            # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
             object_records.create_collection_record(
                 "wallet_entries",
                 {

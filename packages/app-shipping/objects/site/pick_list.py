@@ -109,6 +109,7 @@ def _rows_for(base, identity):
         return []
 
     try:
+        # access: lines of the orders the caller may read (Access.visible above)
         order_lines = [line for line in object_records.read_collection_records(
             "order_lines", base_dir=base)
             if _text(line.get("order_id")) in open_orders]
@@ -116,6 +117,7 @@ def _rows_for(base, identity):
         return []
 
     try:
+        # access: what has shipped, folded per line of the orders the caller may read; nothing else is shown
         shipments = object_records.read_collection_records("shipments",
                                                            base_dir=base)
     except Exception:
@@ -123,6 +125,7 @@ def _rows_for(base, identity):
     counted = {row["id"] for row in shipments
                if _text(row.get("status")) not in NOT_DELIVERED_STATUSES}
     try:
+        # access: what has shipped, folded per line of the orders the caller may read; nothing else is shown
         shipment_lines = object_records.read_collection_records(
             "shipment_lines", base_dir=base)
     except Exception:
@@ -136,6 +139,7 @@ def _rows_for(base, identity):
         shipped[key] = shipped.get(key, Decimal(0)) + _quantity(line.get("quantity"))
 
     try:
+        # access: names the products on the lines of the orders the caller may read
         products = {row["id"]: row for row in
                     object_records.read_collection_records("products",
                                                            base_dir=base)}

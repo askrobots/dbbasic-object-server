@@ -111,6 +111,7 @@ def _now():
 
 def _setting(base, key):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             if _text(row.get("key")) == key:
@@ -146,6 +147,7 @@ def _wallet_for(base, owner_id):
     it, not a default.
     """
     try:
+        # access: the caller's own wallet: owner_id == the caller's user_id
         rows = object_records.read_collection_records("wallets", base_dir=base)
     except Exception:
         return None
@@ -323,6 +325,7 @@ def POST(request):
         "owner_id": user_id,
     }
     try:
+        # access: the caller's own run: owner_id is the caller; template and task were read through Access above
         stored = object_records.create_collection_record(
             RUNS, record, base_dir=base, actor=user_id)
     except Exception as exc:

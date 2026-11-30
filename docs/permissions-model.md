@@ -583,6 +583,57 @@ fallback: yes, for the row's owner. A collection that must be
 read-only to its owners says so with an `owner_fallback` rule
 ([Ownership](#ownership)); do not infer it from the absence of a grant.
 
+### The guard test: forgetting is a CI failure
+
+Most access bugs found in November 2026 were an object that read or changed
+someone's record through `object_records` and never asked. The platform
+remembers the other rules for people; this one it checks.
+`tests/test_object_access_guard.py` parses (with `ast`, not grep) every
+`packages/*/objects/site/*.py` and `packages/*/objects/action/*.py` and
+fails on any reference to a public `object_records` reader or writer
+(`read_collection_records`, `get_collection_record`, `create_`/`update_`/
+`delete_collection_record`, `read_collection_records_where` and the rest of
+the lists in the test) unless one of these holds:
+
+1. **The file asks `object_access` about that collection.** An `Access`
+   object's `.get(collection, id)`, `.can(action, collection, record)`,
+   `.visible(collection, rows)` or `.reads_every_row(collection)` appears in
+   the same file, with the same collection (a literal, a module constant, or
+   the same variable expression). Asking about `orders` does not cover
+   `order_lines`: each collection needs its own question or its own
+   exemption. The test checks that the file asks, not that the answer is
+   used; reading the diff for that is still a person's job.
+2. **The call carries an exemption comment** on its own line or on a comment
+   line directly above it:
+
+   ```python
+   # access: box configuration
+   rows = object_records.read_collection_records("app_settings", base_dir=base)
+   ```
+
+   The reason is a sentence a reviewer can check against the code around it
+   ("box configuration", "system write after the access check above",
+   "capability link: the invoice is found by its secret portal_token",
+   "public catalog", "the caller's own row: owner_id is the caller's
+   user_id"). Two reasons are checked against the rules files: `admin-only
+   object (...)` needs every `execute` grant for the object to be
+   `role:admin` (none at all also counts), and `role-only object (...)`
+   needs at least one grant, all of them `role:*`. `public ...` needs a
+   rule letting `public` read the collection, and covers reads only.
+
+A hand-written `owner_id == user_id` test is not an exemption for the
+reason in [Objects That Read Storage Directly](#objects-that-read-storage-directly):
+the ones that let a row with a blank owner through disagreed with the API
+for admins, roles and unowned rows, and were the bugs. Where the filter is
+strictly tighter than the engine (the caller's own rows and nothing else)
+say so in the comment; where it can pass a row the engine would refuse, use
+`object_access`.
+
+New public functions in `object_records` must be classified in the test
+(reads rows, writes rows, or neither), so the list the guard enforces
+cannot go stale. Objects under `objects/system`, `hook` and `webhook`, and
+helper modules at the repository root, are not scanned.
+
 ## Package Rules And Upgrades
 
 An installed package's rules sit in the same policy file as the operator's,

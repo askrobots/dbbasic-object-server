@@ -38,6 +38,7 @@ def _esc(value):
 
 def _safe_records(collection):
     try:
+        # access: URL map: route patterns only, no record content
         return object_records.read_collection_records(collection, base_dir=_base_dir())
     except Exception:
         return []

@@ -208,6 +208,7 @@ def _orders_for(base, identity):
         open_orders[row["id"]] = row
 
     try:
+        # access: lines of the orders the caller may read (Access.visible above)
         all_lines = object_records.read_collection_records("order_lines",
                                                            base_dir=base)
     except Exception:

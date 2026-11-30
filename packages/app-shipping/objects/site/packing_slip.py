@@ -84,6 +84,7 @@ def _settings(base):
     package that reads app_settings (docs/logic-decisions.md #4)."""
     values = {}
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             key, value = _text(row.get("key")), _text(row.get("value"))
@@ -147,6 +148,7 @@ def GET(request):
     order = order or {}
 
     try:
+        # access: lines of the shipment read through Access above
         lines = [row for row in object_records.read_collection_records(
             "shipment_lines", base_dir=base)
             if _text(row.get("shipment_id")) == shipment_id]

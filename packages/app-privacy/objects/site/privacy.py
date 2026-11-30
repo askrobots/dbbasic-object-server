@@ -216,6 +216,7 @@ def _settings(base):
     app_settings -- see docs/logic-decisions.md #4."""
     values = {}
     try:
+        # access: box configuration
         rows = object_records.read_collection_records(
             SETTINGS_COLLECTION, base_dir=base)
     except Exception:

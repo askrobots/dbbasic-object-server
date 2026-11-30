@@ -81,6 +81,7 @@ def GET(request):
         return _not_found()
     identity = request.get("_identity") or {}
     try:
+        # access: public pages (is_public) or the caller's own, kept by find_page
         rows = object_records.read_collection_records(COLLECTION, base_dir=_data_dir())
     except Exception:   # the collection is not installed yet: nothing is published
         return _not_found()

@@ -119,6 +119,7 @@ def _now():
 
 def _rows(collection, base):
     try:
+        # access: registry and settings rows are registered-readable by design; the wallet_entries caller filters through Access.visible
         return object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return []

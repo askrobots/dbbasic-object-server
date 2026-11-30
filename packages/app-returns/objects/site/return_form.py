@@ -177,6 +177,7 @@ def _returnable(base, order_id, order_lines):
     """Shipped minus already claimed, per order line -- the same fold
     action_authorize_return gates on."""
     try:
+        # access: children of the order the caller was let into (Access.can above, or the order's portal token)
         shipments = object_records.read_collection_records("shipments",
                                                            base_dir=base)
     except Exception:
@@ -190,6 +191,7 @@ def _returnable(base, order_id, order_lines):
                and _text(row.get("direction")) == "inbound"
                and _text(row.get("status")) not in RELEASED_INBOUND_STATUSES}
     try:
+        # access: children of the order the caller was let into (Access.can above, or the order's portal token)
         lines = object_records.read_collection_records("shipment_lines",
                                                        base_dir=base)
     except Exception:
@@ -212,6 +214,7 @@ def _returnable(base, order_id, order_lines):
 
 def _returns_for(base, order_id):
     try:
+        # access: children of the order the caller was let into (Access.can above, or the order's portal token)
         rows = object_records.read_collection_records("return_authorizations",
                                                       base_dir=base)
     except Exception:
@@ -297,6 +300,7 @@ def _token_matches(order, token):
 def _render(base, order, notice="", token=""):
     order_id = order["id"]
     try:
+        # access: children of the order the caller was let into (Access.can above, or the order's portal token)
         order_lines = [row for row in object_records.read_collection_records(
             "order_lines", base_dir=base)
             if _text(row.get("order_id")) == order_id]

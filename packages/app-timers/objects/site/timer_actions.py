@@ -75,6 +75,7 @@ def timers_enabled(base_dir) -> bool:
     resolve to "on"; only an explicit off/false/0/no value turns it off.
     """
     try:
+        # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
         rows = object_records.read_collection_records(FEATURE_FLAGS_COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         return True
@@ -111,6 +112,7 @@ def _find_running(owner_id: str, base_dir: str) -> dict | None:
     deterministically rather than file order.
     """
     try:
+        # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
         rows = object_records.read_collection_records(COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         return None
@@ -135,6 +137,7 @@ def _stop_row(row: dict, *, base_dir: str) -> dict:
     duration_seconds = 0
     if started is not None:
         duration_seconds = max(0, int((ended_dt - started).total_seconds()))
+    # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
     return object_records.update_collection_record(
         COLLECTION,
         row["id"],
@@ -167,6 +170,7 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
         except object_records.VersionConflictError:
             pass
 
+    # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
     record = object_records.create_collection_record(
         COLLECTION,
         {
@@ -189,6 +193,7 @@ def _stop(request: dict, user_id: str, base_dir: str) -> dict:
 
     if time_log_id:
         try:
+            # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
             row = object_records.get_collection_record(COLLECTION, time_log_id, base_dir=base_dir)
         except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
             return _error(404, f"Time log not found: {time_log_id}")

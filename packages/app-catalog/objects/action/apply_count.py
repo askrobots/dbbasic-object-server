@@ -55,6 +55,7 @@ def _base_dir():
 
 def _setting(base, key, default=""):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and row.get("value"):
                 return row["value"].strip()
@@ -146,6 +147,7 @@ def POST(request):
     if product.get("entity_id"):
         move["entity_id"] = product["entity_id"]
     try:
+        # access: system write after the access check above (update on the product, read on the location)
         object_records.create_collection_record("stock_moves", move, base_dir=base,
                                                 actor=ACTOR)
     except object_records.DuplicateRecordIdError:

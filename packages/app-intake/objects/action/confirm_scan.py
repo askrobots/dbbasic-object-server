@@ -200,6 +200,7 @@ def POST(request):
     expense["generated_from"] = f"scans/{scan_id}"
     linked_existing = False
     try:
+        # access: system write after the access check above (the scan was read for update through Access)
         object_records.create_collection_record(
             "expenses", expense, base_dir=base, actor=ACTOR,
             preserve_read_only=True)

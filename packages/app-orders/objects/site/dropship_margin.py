@@ -105,6 +105,7 @@ def _totals(base, order):
     if stamped:
         return stamped, "stamped"
     try:
+        # access: lines of the order read through Access above
         lines = object_records.read_collection_records("order_lines",
                                                        base_dir=base)
     except Exception:

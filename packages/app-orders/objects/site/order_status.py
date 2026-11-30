@@ -175,6 +175,7 @@ def _find_order_by_token(base, token):
     if not token:
         return None
     try:
+        # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         rows = object_records.read_collection_records("orders", base_dir=base)
     except Exception:
         return None
@@ -193,6 +194,7 @@ def _lines_for(base, order_id):
     trying to read is worse.
     """
     try:
+        # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         rows = object_records.read_collection_records("order_lines",
                                                       base_dir=base)
     except Exception:
@@ -210,6 +212,7 @@ def _shipments_for(base, order_id):
     orders, and its customers still deserve this page.
     """
     try:
+        # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         rows = object_records.read_collection_records("shipments",
                                                       base_dir=base)
     except Exception:
@@ -230,6 +233,7 @@ def _invoice_for(base, order):
     if not invoice_id:
         return None
     try:
+        # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         return object_records.get_collection_record("invoices", invoice_id,
                                                     base_dir=base)
     except Exception:
@@ -243,6 +247,7 @@ def _setting(base, key, default=""):
     #4 says to wait on.
     """
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             if row.get("key") == key and _text(row.get("value")):

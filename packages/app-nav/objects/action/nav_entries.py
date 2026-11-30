@@ -184,6 +184,7 @@ def _entries(request):
     identity = request.get("_identity") or {}
     surfaces = _visible_surfaces(identity)
     try:
+        # access: menu entries filtered by the surfaces the caller's identity may see
         rows = object_records.read_collection_records("nav_entries", base_dir=_base_dir())
     except Exception:
         # The registry is not installed yet. An empty menu is a real

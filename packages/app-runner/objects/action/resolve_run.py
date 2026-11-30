@@ -176,6 +176,7 @@ def _resolve(request, base, run, run_id, decision, user_id):
     # (money written, status not yet) the markers exist to survive. Refuse
     # and write nothing; the decision can simply be made again.
     try:
+        # access: ledger entries of the run read through Access above
         entries = object_records.read_collection_records("wallet_entries",
                                                          base_dir=base)
     except Exception as exc:

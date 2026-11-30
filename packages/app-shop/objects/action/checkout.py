@@ -269,6 +269,7 @@ def _truthy(value):
 
 def _setting(base, key, default):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and _text(row.get("value")):
                 return _text(row["value"])
@@ -341,10 +342,12 @@ def _pay_path_for_order(base, order_id):
     gets no link instead of an error.
     """
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         order = object_records.get_collection_record("orders", order_id, base_dir=base)
         invoice_id = _text(order.get("invoice_id"))
         if not invoice_id:
             return ""
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         invoice = object_records.get_collection_record("invoices", invoice_id,
                                                        base_dir=base)
         token = _text(invoice.get("portal_token"))
@@ -361,6 +364,7 @@ def _track_path_for_order(base, order_id):
     an order whose token cannot be read is still an order.
     """
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         order = object_records.get_collection_record("orders", order_id, base_dir=base)
         token = _text(order.get("portal_token"))
     except Exception:
@@ -372,6 +376,7 @@ def _products(base, product_ids):
     out = {}
     for product_id in product_ids:
         try:
+            # access: storefront catalog: products and pickup slots are shown to shoppers, by design
             row = object_records.get_collection_record(
                 "products", product_id, base_dir=base)
         except Exception:
@@ -520,6 +525,7 @@ def _pickup_gate(base, request):
     earliest = now + timedelta(minutes=lead)
 
     try:
+        # access: storefront catalog: products and pickup slots are shown to shoppers, by design
         slots = object_records.read_collection_records("pickup_slots",
                                                        base_dir=base)
     except Exception:
@@ -587,6 +593,7 @@ def _pickup_gate(base, request):
 
 def _rows(base, collection):
     try:
+        # access: gift card: found by its secret code, and only that wallet's own entries are summed
         return object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return None
@@ -803,6 +810,7 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
     amount_cents = amount
 
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         object_records.create_collection_record(
             "payments",
             {
@@ -827,6 +835,7 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
         # ledger is append-only and a mistaken charge is corrected by a
         # record that says so.
         try:
+            # access: spends the gift card the shopper presented by its secret code
             object_records.create_collection_record(
                 "wallet_entries",
                 {"id": object_ids.new_uuid4(),
@@ -870,6 +879,7 @@ def _record_backorders(base, lines, order_id, line_ids, email, today, cart):
     for line in lines:
         row_id = object_ids.new_uuid4()
         try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
                 "backorders",
                 {"id": row_id,
@@ -928,6 +938,7 @@ def _record_notify_interest(base, lines, products, email, today, cart):
         already.add(key)
         row_id = object_ids.new_uuid4()
         try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
                 "backorders",
                 {"id": row_id,
@@ -1038,6 +1049,7 @@ def _claim_the_cart(base, cart, order_id):
     checked_out_order_id are stamped at the end, as before.
     """
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         fresh = object_records.get_collection_record("carts", cart["id"],
                                                      base_dir=base)
     except Exception as exc:
@@ -1049,12 +1061,14 @@ def _claim_the_cart(base, cart, order_id):
     try:
         # preserve_read_only: checkout_claim is read_only so no API client
         # can claim (or unclaim) a basket; this is the writer that does.
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         claimed = object_records.update_collection_record(
             "carts", cart["id"], {"checkout_claim": order_id},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
             expected_rev=object_records.compute_record_rev(fresh))
     except object_records.VersionConflictError:
         try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             fresh = object_records.get_collection_record("carts", cart["id"],
                                                          base_dir=base)
         except Exception:
@@ -1073,11 +1087,13 @@ def _release_the_cart(base, claimed, order_id):
     an order that does not exist. Only our own claim, and only if nobody
     has changed the cart since; anything else is left for a human."""
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         current = object_records.get_collection_record("carts", claimed["id"],
                                                        base_dir=base)
         if (_text(current.get("checkout_claim")) != order_id
                 or _text(current.get("checked_out_order_id"))):
             return
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         object_records.update_collection_record(
             "carts", claimed["id"], {"checkout_claim": ""},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
@@ -1099,8 +1115,10 @@ def _count_the_slot(base, slot_id):
     """
     for _ in range(SLOT_COUNT_ATTEMPTS):
         try:
+            # access: storefront catalog: products and pickup slots are shown to shoppers, by design
             current = object_records.get_collection_record(
                 "pickup_slots", slot_id, base_dir=base)
+            # access: storefront catalog: products and pickup slots are shown to shoppers, by design
             object_records.update_collection_record(
                 "pickup_slots", slot_id,
                 {"orders_taken": str(_int(current.get("orders_taken"), 0) + 1)},
@@ -1125,6 +1143,7 @@ def POST(request):
         return {"status": 400, "error": "session_token is required"}
 
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         carts = object_records.read_collection_records("carts", base_dir=base)
     except Exception:
         return {"ok": True, "skipped": "shop not installed (carts absent)"}
@@ -1142,6 +1161,7 @@ def POST(request):
         return {"status": 404, "error": "No open basket for this session."}
 
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         all_items = object_records.read_collection_records("cart_items", base_dir=base)
     except Exception:
         all_items = []
@@ -1395,6 +1415,7 @@ def POST(request):
     # narrow escape hatch that flag exists for -- the same call the
     # invoice create below already makes.
     try:
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         object_records.create_collection_record(
             "orders", order_row, base_dir=base, actor=ACTOR,
             preserve_read_only=True)
@@ -1440,6 +1461,7 @@ def POST(request):
             order_line["modifier_cents"] = str(line.get("modifier_cents") or 0)
         if marks_backorders and line["cart_item_id"] in backordered_items:
             order_line["backordered"] = "true"
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         object_records.create_collection_record(
             "order_lines", order_line, base_dir=base, actor=ACTOR)
         line_ids[line["cart_item_id"]] = order_line["id"]
@@ -1462,6 +1484,7 @@ def POST(request):
     if promo["promo"] and summary["discount_cents"]:
         redemption_id = object_ids.new_uuid4()
         try:
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
                 "promotion_redemptions",
                 {
@@ -1497,6 +1520,7 @@ def POST(request):
     # the shopper typed them, and it is the only copy that survives a shop
     # whose orders schema has not caught up yet.
     stamp.update({field: value for field, value in notes.items() if value})
+    # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
     object_records.update_collection_record(
         "carts", cart["id"], stamp, base_dir=base, actor=ACTOR)
 
@@ -1531,6 +1555,7 @@ def POST(request):
         # mints when a token is absent, so a token that already exists is
         # something it tolerates rather than fights over.
         token = secrets.token_urlsafe(24)
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         object_records.create_collection_record(
             "invoices",
             {
@@ -1581,6 +1606,7 @@ def POST(request):
             # NOTE is not on the invoice at all: it is an instruction to
             # the kitchen, not a term of the sale.
             modifier = int(line.get("modifier_cents") or 0)
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
                 "invoice_lines",
                 {
@@ -1615,6 +1641,7 @@ def POST(request):
                 shipping_line["tax_rate_bps"] = str(charges["tax_rate_bps"])
                 shipping_line["line_tax_cents"] = str(object_cart.tax_cents(
                     summary["shipping_cents"], charges["tax_rate_bps"]))
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
                 "invoice_lines", shipping_line, base_dir=base, actor=ACTOR)
 
@@ -1631,6 +1658,7 @@ def POST(request):
             #
             # It names the CODE, because "Discount -6.00" invites the
             # phone call that "Discount (SPRING20) -6.00" answers.
+            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
                 "invoice_lines",
                 {
@@ -1648,6 +1676,7 @@ def POST(request):
         # The stamp is the join system_shop_fulfillment walks backwards:
         # a payment knows its invoice, and this is the only thing that says
         # which order that invoice was for.
+        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         object_records.update_collection_record(
             "orders", order_id, {"invoice_id": invoice_id},
             base_dir=base, actor=ACTOR)

@@ -177,6 +177,7 @@ def GET(request):
     # The order is the unit of access: its lines are part of it, and a
     # ticket missing a line is a dish nobody makes.
     try:
+        # access: lines of the order read through Access above
         lines = [row for row in object_records.read_collection_records(
             "order_lines", base_dir=base)
             if _text(row.get("order_id")) == order_id]

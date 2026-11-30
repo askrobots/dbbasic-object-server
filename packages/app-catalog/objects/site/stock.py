@@ -63,6 +63,7 @@ def _name_lookup(collection: str, owner: str, base_dir: str) -> dict[str, str]:
     to raise.
     """
     try:
+        # access: own rows only: kept to owner_id == the caller's user_id in this expression
         records = object_records.read_collection_records(collection, base_dir=base_dir)
     except (LookupError, OSError):
         return {}

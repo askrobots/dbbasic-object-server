@@ -85,6 +85,7 @@ def POST(request):
     # as a success, and keep the bytes of a re-snapped receipt from being
     # written a second time before the create is refused.
     try:
+        # access: the caller's own scan: owner_id is the caller's user_id
         for row in object_records.read_collection_records("scans", base_dir=base):
             if (row.get("content_sha256") == digest
                     and _text(row.get("owner_id")) == owner):
@@ -104,6 +105,7 @@ def POST(request):
         return {"status": 500, "error": f"Could not store the document: {str(exc)[:120]}"}
 
     is_text = _text(request.get("text")) and not raw
+    # access: the caller's own scan: owner_id is the caller's user_id
     object_records.create_collection_record(
         "scans",
         {

@@ -719,6 +719,7 @@ def _data_dir():
 
 def _views_records(base_dir):
     try:
+        # access: route resolution only: reads each view's route, never returns a view; the browser fetches it through the records API
         return object_records.read_collection_records("views", base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         return []

@@ -1,0 +1,588 @@
+"""Guard: a page or action must not touch records without asking who is asking.
+
+Most access bugs found in November 2026 were an object under
+``packages/*/objects/site`` or ``objects/action`` that read or changed a
+record straight through ``object_records`` and never asked the permission
+engine. ``object_records`` gives the raw row: no rule, no row filter, no
+owner check. The generic collection API asks the engine about every row; an
+object that reads storage directly is the only gate in front of what it shows
+or changes. The platform remembers the other rules for people; this is the
+one a person has to remember, so forgetting it fails here.
+
+THE RULE (the file is parsed with ``ast``; nothing is matched by text except
+the exemption comment):
+
+Every reference to a public ``object_records`` reader or writer in a package's
+site or action object -- ``read_collection_records``, ``get_collection_record``,
+``create_/update_/delete_collection_record``, ``read_collection_records_where``
+and the rest of READERS / WRITERS below, through ``object_records.x``, an
+alias of the module, or ``from object_records import x`` -- must be one of:
+
+1. DECIDED THROUGH object_access. The file asks the permission engine about
+   THAT collection, through an ``Access`` (a name assigned from
+   ``object_access.Access(...)``, a parameter called ``access`` or annotated
+   as one; a plain dict's ``.get`` is not an ask): ``.get(collection, id)``,
+   ``.can(action, collection, record)``, ``.visible(collection, rows)`` or
+   ``.reads_every_row(collection)`` somewhere in the same file. The
+   collection is the call's first argument, compared as a string literal
+   (module-level ``NAME = "literal"`` constants are resolved) or, when it is
+   a variable, as the same expression text. Asking about ``orders`` does not
+   cover a read of ``order_lines``: each collection the object touches needs
+   its own question, or its own exemption. The test checks that the file
+   asks, not that the answer is used or that it comes first; reading the
+   diff for that is still a person's job.
+
+2. EXEMPT, with a comment on the call's line or on a comment line directly
+   above it (for a call that spans lines: anywhere from the line above the
+   statement to the end of the first argument)::
+
+       # access: <reason>
+
+   The reason is a plain sentence a reviewer can check against the code
+   around it. Reasons that name a fact the repository can state are CHECKED,
+   so they cannot rot into a lie:
+
+   - ``# access: admin-only object (execute grant role:admin)`` -- the
+     object's id (from its package manifest) must have no ``execute`` allow
+     rule across ``packages/*/permissions/rules.json`` for anyone but
+     ``role:admin``. With no grant at all the engine refuses everybody but
+     an admin, which is also admin-only. A page the engine refuses to
+     everybody else decides who may reach it for every call in it.
+   - ``# access: role-only object (execute grant role:manager)`` -- at
+     least one ``execute`` allow rule, and every one of them for a
+     ``role:*`` principal (never ``registered`` or ``public``).
+   - ``# access: public <what>`` (``public catalog``) -- the collection must
+     be a literal and some rule must allow ``public`` to read it. Reads only.
+
+   Other reasons are accepted as free text of at least two words, for
+   example ``box configuration`` (an ``app_settings`` read), ``system write
+   after access check above`` (the record being written was just read through
+   Access, or the caller was refused earlier), ``caller's own row, keyed by
+   identity``, or ``in-process job, no request subject``. A reviewer is
+   expected to refuse a reason the code around it does not back. A
+   hand-written ``owner_id == user_id`` filter is exempt only where it is
+   strictly tighter than the engine (the caller's own rows and nothing
+   else); the ones that let a blank-owner row through were the bugs, and use
+   ``Access`` now (docs/permissions-model.md, "The guard test").
+
+Not scanned: ``objects/system``, ``hook`` and ``webhook`` objects (they run
+for the platform or an event, not for a person's request), and helper
+modules at the repository root that read records for a caller (object_stock,
+object_wallet, object_cart ...). A helper that takes the request's caller is
+the helper's contract to document; an object that calls one still needs to
+decide access for the collection it passes.
+
+``test_every_public_record_function_is_classified`` fails when somebody adds
+a public function to ``object_records`` without saying whether it reads rows,
+writes rows or does neither, so the list this guard polices cannot go stale.
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import re
+import warnings
+from pathlib import Path
+
+import pytest
+
+import object_records
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGES = ROOT / "packages"
+
+# Public object_records functions that return or change rows of a collection
+# (or reveal whether a collection has any). Every one of them skips the
+# permission engine.
+READERS = frozenset({
+    "list_collection_records",
+    "read_collection_records",
+    "read_collection_records_where",
+    "read_collection_records_for_plan",
+    "read_collection_records_and_candidates",
+    "collection_records_payload",
+    "get_collection_record",
+    "list_append_collection_stats",
+    "collection_has_records",
+})
+WRITERS = frozenset({
+    "create_collection_record",
+    "update_collection_record",
+    "delete_collection_record",
+    "compact_collection",
+    "prune_collection_records",
+    "append_collection_stats",
+})
+# Public functions that neither read nor write a caller's rows: id and
+# payload helpers, pure row filters, file locations, a lock-state probe, the
+# names of collections.
+NEUTRAL = frozenset({
+    "compute_record_rev",
+    "validate_record_id",
+    "normalize_record_payload",
+    "filter_records",
+    "normalize_filter_value",
+    "candidate_positions",
+    "find_unique_violations",
+    "collection_records_file",
+    "iter_record_collections",
+    "append_compact_min_rows",
+    "in_locked_check",
+    "recompute_computed_fields",
+    "committed_prefix_len",
+})
+RECORD_IO = READERS | WRITERS
+
+# The Access methods that decide one collection, and where the collection
+# sits among their positional arguments.
+ASK = {"get": 0, "visible": 0, "reads_every_row": 0, "can": 1}
+
+EXEMPT_RE = re.compile(r"#\s*access:\s*(?P<reason>\S.*?)\s*$")
+MIN_REASON_WORDS = 2
+
+HOW_TO_FIX = (
+    "Ask the permission engine for this collection:\n"
+    "    access = object_access.Access(request.get(\"_identity\"), base_dir=base)\n"
+    "    record = access.get(\"<collection>\", record_id)   # None: missing OR refused\n"
+    "    rows = access.visible(\"<collection>\", rows)       # what the API would list\n"
+    "    if not access.can(\"update\", \"<collection>\", record): ...  # before a write\n"
+    "or, if the call is legitimately outside a person's access, say why on the same\n"
+    "line or the line above:\n"
+    "    # access: <reason a reviewer can check against the code around it>\n"
+    "(for example 'box configuration', 'system write after access check above',\n"
+    "'admin-only object (execute grant role:admin)', 'public catalog'). "
+    "See tests/test_object_access_guard.py and docs/permissions-model.md "
+    "(\"The guard test\")."
+)
+
+
+def _object_files():
+    files = sorted(PACKAGES.glob("*/objects/site/*.py"))
+    files += sorted(PACKAGES.glob("*/objects/action/*.py"))
+    return [path for path in files if path.name != "__init__.py"]
+
+
+def _rel(path: Path) -> str:
+    return str(path.relative_to(ROOT))
+
+
+def _constants(tree: ast.Module) -> dict[str, str]:
+    """Module-level NAME = "literal" assignments."""
+    found: dict[str, str] = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            found[node.targets[0].id] = node.value.value
+    return found
+
+
+def _collection_key(node: ast.AST | None, constants: dict[str, str]) -> tuple[str, bool]:
+    """(key, is_literal) for a collection argument."""
+    if node is None:
+        return "<no collection argument>", False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value, True
+    if isinstance(node, ast.Name) and node.id in constants:
+        return constants[node.id], True
+    return ast.unparse(node), False
+
+
+class _Scan:
+    """What one object file does with object_records and object_access."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.source = path.read_text(encoding="utf-8")
+        self.lines = self.source.splitlines()
+        with warnings.catch_warnings():
+            # A shipped object with a regex in a plain string would warn here.
+            warnings.simplefilter("ignore", SyntaxWarning)
+            self.tree = ast.parse(self.source)
+        self.constants = _constants(self.tree)
+        self.module_names: set[str] = set()      # names bound to object_records
+        self.function_names: dict[str, str] = {}  # local name -> record function
+        self.access_module_names: set[str] = set()
+        self.access_names: set[str] = set()       # names holding an Access
+        self.asked: set[str] = set()              # collection keys asked of Access
+        self.sites: list[dict] = []
+        self._imports()
+        self._access_values()
+        self._asked()
+        self._sites()
+
+    def _imports(self):
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "object_records":
+                        self.module_names.add(alias.asname or alias.name)
+                    if alias.name == "object_access":
+                        self.access_module_names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "object_records":
+                    for alias in node.names:
+                        if alias.name in RECORD_IO:
+                            self.function_names[alias.asname or alias.name] = alias.name
+                if node.module == "object_access":
+                    for alias in node.names:
+                        if alias.name == "Access":
+                            self.access_module_names.add("<from>")
+
+    def _is_access_ctor(self, node: ast.AST | None) -> bool:
+        return (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "Access"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.access_module_names) or (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "Access" and "<from>" in self.access_module_names)
+
+    def _access_values(self):
+        """Names that hold an Access: assigned from one, or a parameter that
+        is named ``access`` or annotated as one."""
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                value = node.value
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if self._is_access_ctor(value):
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            self.access_names.add(target.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = node.args
+                for arg in args.posonlyargs + args.args + args.kwonlyargs:
+                    annotated = arg.annotation is not None and "Access" in ast.unparse(arg.annotation)
+                    if annotated or arg.arg == "access":
+                        self.access_names.add(arg.arg)
+
+    def _is_access(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.access_names
+        return self._is_access_ctor(node)
+
+    def _asked(self):
+        for node in ast.walk(self.tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ASK and self._is_access(node.func.value)):
+                continue
+            index = ASK[node.func.attr]
+            if len(node.args) > index:
+                key, _literal = _collection_key(node.args[index], self.constants)
+                self.asked.add(key)
+
+    def _is_record_io(self, node: ast.AST) -> str | None:
+        if (isinstance(node, ast.Attribute) and node.attr in RECORD_IO
+                and isinstance(node.value, ast.Name) and node.value.id in self.module_names):
+            return node.attr
+        if isinstance(node, ast.Name) and node.id in self.function_names:
+            return self.function_names[node.id]
+        return None
+
+    def _sites(self):
+        parents: dict[int, ast.AST] = {}
+        for parent in ast.walk(self.tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[id(child)] = parent
+        for node in sorted(ast.walk(self.tree), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0))):
+            function = self._is_record_io(node)
+            if function is None:
+                continue
+            parent = parents.get(id(node))
+            call = parent if isinstance(parent, ast.Call) and parent.func is node else None
+            # A bare reference (passed around, aliased) is a use too: it has no
+            # argument to resolve, so it can only be exempted or refused.
+            first = None
+            if call is not None:
+                first = call.args[0] if call.args else next(
+                    (kw.value for kw in call.keywords if kw.arg in ("collection", "name")), None)
+            key, literal = _collection_key(first, self.constants) if call is not None else (
+                "<referenced, not called>", False)
+            statement = node
+            while id(statement) in parents and not isinstance(statement, ast.stmt):
+                statement = parents[id(statement)]
+            top = getattr(statement, "lineno", node.lineno)
+            end = max(node.lineno, getattr(first, "end_lineno", None) or node.lineno)
+            self.sites.append({
+                "function": function, "line": node.lineno, "key": key, "literal": literal,
+                "writes": function in WRITERS,
+                "window": (top, node.lineno, end),
+            })
+
+    def exemption(self, site) -> str | None:
+        top, line, end = site["window"]
+        # The line above counts only when it is a comment line of its own: a
+        # trailing comment on the previous statement belongs to that statement.
+        above = self.lines[top - 2] if top >= 2 else ""
+        candidates = ([above] if above.lstrip().startswith("#") else []) + [
+            self.lines[number - 1] for number in range(top, end + 1)
+            if 0 < number <= len(self.lines)]
+        for text in candidates:
+            match = EXEMPT_RE.search(text)
+            if match:
+                return match.group("reason")
+        return None
+
+
+# ---------------------------------------------------------------- manifests
+
+def _manifest_objects() -> dict[str, str]:
+    """repo-relative object path -> object id, from every package manifest."""
+    found = {}
+    for manifest in sorted(PACKAGES.glob("*/dbbasic-package.json")):
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        for entry in data.get("objects", []):
+            found[_rel(manifest.parent / entry["path"])] = entry["id"]
+    return found
+
+
+def _all_rules() -> list[dict]:
+    rules = []
+    for rules_file in sorted(PACKAGES.glob("*/permissions/*.json")):
+        data = json.loads(rules_file.read_text(encoding="utf-8"))
+        rules.extend(rule for rule in data.get("rules", []) if isinstance(rule, dict))
+    return rules
+
+
+def _execute_grants(path: Path, objects: dict[str, str], rules: list[dict]):
+    """(object id, the principals of every rule that lets someone execute it)."""
+    object_id = objects.get(_rel(path))
+    if object_id is None:
+        return None, []
+    return object_id, [
+        str(rule.get("principal")) for rule in rules
+        if rule.get("effect") == "allow" and rule.get("object_id") == object_id
+        and "execute" in (rule.get("actions") or [])]
+
+
+def _admin_only_problem(path: Path, objects: dict[str, str], rules: list[dict]) -> str | None:
+    object_id, principals = _execute_grants(path, objects, rules)
+    if object_id is None:
+        return f"{_rel(path)} is not listed in its package manifest, so its grants cannot be read"
+    others = sorted(set(principals) - {"role:admin"})
+    if others:
+        return f"{object_id} is also executable by {', '.join(others)}, so it is not admin-only"
+    return None
+
+
+def _role_only_problem(path: Path, objects: dict[str, str], rules: list[dict]) -> str | None:
+    object_id, principals = _execute_grants(path, objects, rules)
+    if object_id is None:
+        return f"{_rel(path)} is not listed in its package manifest, so its grants cannot be read"
+    if not principals:
+        return f"no rule grants execute on {object_id}; name the role that may run it"
+    open_to = sorted(p for p in set(principals) if not p.startswith("role:"))
+    if open_to:
+        return f"{object_id} is also executable by {', '.join(open_to)}, so it is not role-only"
+    return None
+
+
+def _public_read_problem(site, rules: list[dict]) -> str | None:
+    if site["writes"]:
+        return "'public' covers reads; a write needs its own reason"
+    if not site["literal"]:
+        return "the collection is not a literal here, so what is public cannot be checked"
+    for rule in rules:
+        if (rule.get("effect") == "allow" and rule.get("principal") == "public"
+                and rule.get("collection") == site["key"] and "read" in (rule.get("actions") or [])):
+            return None
+    return f"no rule allows public to read {site['key']!r}"
+
+
+def _check_reason(reason: str, site, scan: _Scan, objects, rules) -> str | None:
+    """None when the exemption stands, otherwise why it does not."""
+    lowered = reason.lower()
+    if lowered.startswith("admin-only"):
+        return _admin_only_problem(scan.path, objects, rules)
+    if lowered.startswith("role-only"):
+        return _role_only_problem(scan.path, objects, rules)
+    if lowered.startswith("public"):
+        return _public_read_problem(site, rules)
+    if len(reason.split()) < MIN_REASON_WORDS:
+        return "give a reason a reviewer can check, in at least two words"
+    return None
+
+
+# -------------------------------------------------------------------- tests
+
+def _violations() -> list[str]:
+    objects = _manifest_objects()
+    rules = _all_rules()
+    problems = []
+    for path in _object_files():
+        scan = _Scan(path)
+        for site in scan.sites:
+            reason = scan.exemption(site)
+            where = f"{_rel(path)}:{site['line']}"
+            what = f"object_records.{site['function']}({site['key']})"
+            if reason is not None:
+                bad = _check_reason(reason, site, scan, objects, rules)
+                if bad:
+                    problems.append(f"{where}  {what}\n    '# access: {reason}' does not hold: {bad}")
+                continue
+            if site["literal"] and site["key"] in scan.asked:
+                continue
+            if not site["literal"] and site["key"] in scan.asked:
+                continue
+            if scan.asked:
+                asked = ", ".join(sorted(repr(key) for key in scan.asked))
+                detail = (f"this file asks object_access about {asked} but not about "
+                          f"{site['key']!r}")
+            else:
+                detail = "this file never asks object_access"
+            problems.append(f"{where}  {what}\n    {detail}")
+    return problems
+
+
+def test_objects_that_touch_records_decide_access_or_say_why():
+    problems = _violations()
+    assert not problems, (
+        f"{len(problems)} direct record call(s) in a page or action neither ask the "
+        f"permission engine nor say why they need not:\n\n"
+        + "\n".join(problems) + "\n\n" + HOW_TO_FIX)
+
+
+def test_every_public_record_function_is_classified():
+    public = {
+        name for name, value in vars(object_records).items()
+        if inspect.isfunction(value) and not name.startswith("_")
+        and value.__module__ == object_records.__name__
+    }
+    unclassified = sorted(public - RECORD_IO - NEUTRAL)
+    assert not unclassified, (
+        "object_records gained public function(s) the access guard has not classified: "
+        f"{unclassified}. Add each to READERS or WRITERS (it reads or changes a "
+        "collection's rows) or to NEUTRAL (it does neither) in tests/test_object_access_guard.py.")
+    stale = sorted((RECORD_IO | NEUTRAL) - public)
+    assert not stale, f"the guard names object_records functions that no longer exist: {stale}"
+
+
+# The guard itself, on code that is wrong and code that is right.
+
+def _scan_source(tmp_path, source: str, name="probe.py"):
+    path = tmp_path / name
+    path.write_text(source, encoding="utf-8")
+    return _Scan(path)
+
+
+def _unexplained(scan: _Scan) -> list[dict]:
+    return [s for s in scan.sites
+            if scan.exemption(s) is None and not (s["key"] in scan.asked)]
+
+
+def test_the_guard_flags_a_read_with_no_access_question(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base):\n"
+        "    return object_records.get_collection_record('orders', 'o1', base_dir=base)\n"))
+    assert [s["key"] for s in _unexplained(scan)] == ["orders"]
+
+
+def test_the_guard_flags_every_spelling_of_the_import(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records as r\n"
+        "from object_records import update_collection_record as put\n"
+        "def run(base):\n"
+        "    r.read_collection_records('orders', base_dir=base)\n"
+        "    put('orders', 'o1', {}, base_dir=base)\n"
+        "    fn = r.delete_collection_record\n"))
+    assert [s["function"] for s in scan.sites] == [
+        "read_collection_records", "update_collection_record", "delete_collection_record"]
+    assert len(_unexplained(scan)) == 3
+
+
+def test_asking_about_one_collection_does_not_cover_another(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_access, object_records\n"
+        "def run(request, base):\n"
+        "    access = object_access.Access(request.get('_identity'), base_dir=base)\n"
+        "    order = access.get('orders', 'o1')\n"
+        "    object_records.get_collection_record('orders', 'o1', base_dir=base)\n"
+        "    object_records.read_collection_records('order_lines', base_dir=base)\n"))
+    assert [s["key"] for s in _unexplained(scan)] == ["order_lines"]
+
+
+def test_a_dict_get_is_not_an_access_question(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_access, object_records\n"
+        "def run(row, base):\n"
+        "    row.get('orders')\n"
+        "    object_records.read_collection_records('orders', base_dir=base)\n"))
+    assert [s["key"] for s in _unexplained(scan)] == ["orders"]
+
+
+def test_constants_and_each_ask_method_are_resolved(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_access, object_records\n"
+        "RUNS = 'template_runs'\n"
+        "def run(request, base, access):\n"
+        "    mine = object_access.Access(None, base_dir=base)\n"
+        "    mine.can('update', RUNS, {})\n"
+        "    access.visible('wallets', [])\n"
+        "    access.reads_every_row(collection)\n"
+        "    object_records.update_collection_record(RUNS, 'r1', {}, base_dir=base)\n"
+        "    object_records.read_collection_records('wallets', base_dir=base)\n"
+        "    object_records.read_collection_records(collection, base_dir=base)\n"))
+    assert _unexplained(scan) == []
+
+
+def test_an_exemption_comment_covers_its_own_line_or_the_line_above(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base):\n"
+        "    # access: box configuration\n"
+        "    a = object_records.read_collection_records('app_settings', base_dir=base)\n"
+        "    b = object_records.read_collection_records('app_settings', base_dir=base)  # access: box configuration\n"
+        "    c = object_records.read_collection_records('app_settings', base_dir=base)\n"
+        "    d = object_records.read_collection_records(\n"
+        "        'app_settings',  # access: box configuration\n"
+        "        base_dir=base)\n"))
+    assert [s["line"] for s in _unexplained(scan)] == [6]
+
+
+def test_an_exemption_must_give_a_reason(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base):\n"
+        "    object_records.read_collection_records('x', base_dir=base)  # access: ok\n"))
+    [site] = scan.sites
+    reason = scan.exemption(site)
+    assert _check_reason(reason, site, scan, {}, []) is not None
+    assert _check_reason("system write after access check above", site, scan, {}, []) is None
+
+
+def test_admin_only_and_public_reasons_are_checked_against_the_rules(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base):\n"
+        "    object_records.read_collection_records('products', base_dir=base)\n"
+        "    object_records.update_collection_record('products', 'p', {}, base_dir=base)\n"))
+    read, write = scan.sites
+    rules = [
+        {"effect": "allow", "principal": "public", "actions": ["read"], "collection": "products"},
+        {"effect": "allow", "principal": "role:admin", "actions": ["execute"], "object_id": "site_probe"},
+    ]
+    assert _check_reason("public catalog", read, scan, {}, rules) is None
+    assert _check_reason("public catalog", read, scan, {}, []) is not None
+    assert _check_reason("public catalog", write, scan, {}, rules) is not None
+    scan.path = ROOT / "probe.py"
+    objects = {_rel(scan.path): "site_probe"}
+    admin_only = "admin-only object (execute grant role:admin)"
+    assert _check_reason(admin_only, read, scan, objects, rules) is None
+    assert _check_reason(admin_only, read, scan, objects, rules[:1]) is None   # no grant: admin only
+    # A role-only claim needs a grant, and only role grants.
+    assert _check_reason("role-only object (role:manager)", read, scan, objects, rules[:1]) is not None
+    manager = {"effect": "allow", "principal": "role:manager", "actions": ["execute"],
+               "object_id": "site_probe"}
+    assert _check_reason("role-only object (role:manager)", read, scan, objects, rules + [manager]) is None
+    rules.append({"effect": "allow", "principal": "registered", "actions": ["execute"],
+                  "object_id": "site_probe"})
+    assert _check_reason(admin_only, read, scan, objects, rules) is not None
+    assert _check_reason("role-only object (role:manager)", read, scan, objects, rules + [manager]) is not None
+    assert _check_reason("admin-only object", read, scan, {}, rules) is not None   # not in a manifest
+
+
+def test_the_failure_message_says_what_to_do():
+    assert "object_access.Access" in HOW_TO_FIX and "# access: <reason" in HOW_TO_FIX

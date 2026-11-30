@@ -93,6 +93,7 @@ def _settings(base):
     """
     values = {}
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             key, value = _text(row.get("key")), _text(row.get("value"))
@@ -138,6 +139,7 @@ def _lines_for(base, spec, record_id):
 def _existing_document(base, source, to):
     """The document already sent for this (source, recipient), or None."""
     try:
+        # access: lines and sent-document rows of the record read through Access above
         rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         return None
@@ -160,6 +162,7 @@ def _already_queued(base, marker):
     a message sent twice is already in somebody's inbox.
     """
     try:
+        # access: checks whether this document's email is already queued; the rows are never shown
         rows = object_records.read_collection_records(
             object_email.OUTBOX_COLLECTION, base_dir=base)
     except Exception:
@@ -281,6 +284,7 @@ def POST(request):
     else:
         token = secrets.token_urlsafe(32)
         try:
+            # access: lines and sent-document rows of the record read through Access above
             created = object_records.create_collection_record(
                 COLLECTION,
                 {"kind": kind, "source": source, "token": token,

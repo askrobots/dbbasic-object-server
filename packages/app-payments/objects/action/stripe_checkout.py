@@ -38,6 +38,7 @@ def _base_dir():
 
 def _setting(base, key, default=""):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and str(row.get("value") or "").strip():
                 return row["value"].strip()
@@ -48,6 +49,7 @@ def _setting(base, key, default=""):
 
 def _invoice_by_token(base, token):
     try:
+        # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         rows = object_records.read_collection_records("invoices", base_dir=base)
     except Exception:
         return None
@@ -90,6 +92,7 @@ def _history(base, collection):
     "nothing received", so an invoice paid in full with its payments
     unreadable was offered a checkout for the whole total again."""
     try:
+        # access: payments and refunds of the invoice found by its secret portal token
         return object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []

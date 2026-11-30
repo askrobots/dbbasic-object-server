@@ -135,6 +135,7 @@ def _received_by_line(base, order_id):
     lines it was folded from -- one read of the collections, used by both
     tables on the page."""
     try:
+        # access: children of the purchase order read through Access above
         receipts = [row for row in object_records.read_collection_records(
             "receipts", base_dir=base)
             if _text(row.get("order_id")) == order_id
@@ -143,6 +144,7 @@ def _received_by_line(base, order_id):
         receipts = []
     counted = {row["id"]: row for row in receipts}
     try:
+        # access: children of the purchase order read through Access above
         lines = [row for row in object_records.read_collection_records(
             "receipt_lines", base_dir=base)
             if _text(row.get("receipt_id")) in counted]
@@ -245,6 +247,7 @@ def GET(request):
             "going out.")
 
     try:
+        # access: children of the purchase order read through Access above
         order_lines = [row for row in object_records.read_collection_records(
             "order_lines", base_dir=base)
             if _text(row.get("order_id")) == order_id]

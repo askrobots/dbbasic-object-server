@@ -150,6 +150,7 @@ def _setting(base, key, default=""):
     """Duplicated on purpose, same as every other package that reads
     app_settings (docs/logic-decisions.md #4)."""
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             if row.get("key") == key and _text(row.get("value")):
@@ -196,6 +197,7 @@ def _rma_for(base, shipment_id):
     authorization may say `declined`.
     """
     try:
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         rows = object_records.read_collection_records("return_authorizations",
                                                       base_dir=base)
     except object_collections.CollectionNotFoundError:
@@ -212,6 +214,7 @@ def _lines_of(base, shipment_id):
     """What came back in this parcel. Unreadable raises: read as empty,
     every line the request named was refused as unknown."""
     try:
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         rows = object_records.read_collection_records("shipment_lines",
                                                       base_dir=base)
     except object_collections.CollectionNotFoundError:
@@ -228,6 +231,7 @@ def _order_line(base, order_line_id):
     if not order_line_id:
         return {}
     try:
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         return object_records.get_collection_record("order_lines",
                                                     order_line_id,
                                                     base_dir=base)
@@ -253,6 +257,7 @@ def _payment_for(base, order):
     if not invoice_id:
         return None
     try:
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         payments = object_records.read_collection_records("payments",
                                                           base_dir=base)
     except object_collections.CollectionNotFoundError:
@@ -520,6 +525,7 @@ def _disposition(base, request, shipment, shipment_id):
     # with its moves silently missing -- the outcome this action exists to
     # refuse, because a dispositioned parcel never comes back.
     try:
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         moves = object_records.read_collection_records("stock_moves",
                                                        base_dir=base)
         stock_installed = True
@@ -557,6 +563,7 @@ def _disposition(base, request, shipment, shipment_id):
     refund_amount = 0
     if refund_mode != "none" and not any(blockers.values()):
         try:
+            # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
             order = object_records.get_collection_record(
                 "orders", _text(shipment.get("order_id")), base_dir=base)
         except Exception:
@@ -682,6 +689,7 @@ def _disposition(base, request, shipment, shipment_id):
             move["reason"] = "damage" if reason_of_return == "damaged" else "waste"
         if note:
             move["reference"] = f"{move['reference']} {note}"[:300]
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         object_records.create_collection_record("stock_moves", move,
                                                 base_dir=base, actor=ACTOR)
         existing.append(marker)
@@ -695,6 +703,7 @@ def _disposition(base, request, shipment, shipment_id):
     refund_id = ""
     refund_ref = ""
     if refund_record is not None:
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         object_records.create_collection_record("refunds", refund_record,
                                                 base_dir=base, actor=ACTOR)
         refund_id = _text(refund_record.get("id"))
@@ -712,6 +721,7 @@ def _disposition(base, request, shipment, shipment_id):
         patch = {"status": "closed"}
         if refund_ref:
             patch["refund_ref"] = refund_ref
+        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         object_records.update_collection_record(
             "return_authorizations", return_id, patch,
             base_dir=base, actor=ACTOR)

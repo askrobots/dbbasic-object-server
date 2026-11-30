@@ -160,6 +160,7 @@ def _token(request):
 
 def _products(base):
     try:
+        # access: storefront catalog: the shop page shows live products to anyone, by design
         rows = object_records.read_collection_records("products", base_dir=base)
     except Exception:
         return []

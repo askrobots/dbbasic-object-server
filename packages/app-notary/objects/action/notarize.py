@@ -87,6 +87,7 @@ def _public_submission_allowed(base):
     open write endpoint on a public server.
     """
     try:
+        # access: box configuration
         rows = object_records.read_collection_records(
             SETTINGS_COLLECTION, base_dir=base)
     except Exception:
@@ -125,6 +126,7 @@ def POST(request):
     algorithm = object_notary.normalize_algorithm(algorithm)
 
     try:
+        # access: open by design: an append-only digest ledger; the submission gate is in this object (the action_notarize grant reason)
         rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         # The log cannot be read, so a first-seen row cannot be found, so a
@@ -153,6 +155,7 @@ def POST(request):
     source = object_notary.normalize_label(request.get("source"))
 
     try:
+        # access: open by design: an append-only digest ledger; the submission gate is in this object (the action_notarize grant reason)
         stored = object_records.create_collection_record(
             COLLECTION,
             {

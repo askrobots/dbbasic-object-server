@@ -81,6 +81,7 @@ def POST(request):
 
     base_dir = _data_dir()
     try:
+        # access: the entity must be the caller's own: owner_id == user_id is checked on the next lines
         entity = object_records.get_collection_record(ENTITIES_COLLECTION, entity_id, base_dir=base_dir)
     except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
         return _error(404, f"Entity not found: {entity_id}")
@@ -95,6 +96,7 @@ def POST(request):
     # Idempotent: match the predecessor's get_or_create-by-name. Only this
     # entity's existing accounts count -- two entities may share account names.
     try:
+        # access: accounts of the caller's own entity, after the owner check above
         all_accounts = object_records.read_collection_records(ACCOUNTS_COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         all_accounts = []
@@ -105,6 +107,7 @@ def POST(request):
         if name in have:
             skipped += 1
             continue
+        # access: accounts of the caller's own entity, after the owner check above
         object_records.create_collection_record(
             ACCOUNTS_COLLECTION,
             {"name": name, "code": code, "account_type": account_type,

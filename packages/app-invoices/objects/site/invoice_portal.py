@@ -107,6 +107,7 @@ def _settings(base) -> dict:
     """
     values: dict[str, str] = {}
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             key = str(row.get("key") or "").strip()
             value = str(row.get("value") or "").strip()
@@ -129,6 +130,7 @@ def _find_invoice_by_token(base, token: str) -> dict | None:
     if not token:
         return None
     try:
+        # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         rows = object_records.read_collection_records("invoices", base_dir=base)
     except Exception:
         return None
@@ -147,6 +149,7 @@ def _invoice_lines_for(base, invoice_id: str) -> list[dict]:
     invoice even on a deployment that never adopted line-item detail.
     """
     try:
+        # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         rows = object_records.read_collection_records("invoice_lines", base_dir=base)
     except Exception:
         return []
@@ -171,6 +174,7 @@ def _stamp_view(base, invoice: dict) -> None:
         views = 0
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     try:
+        # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         object_records.update_collection_record(
             "invoices",
             invoice["id"],

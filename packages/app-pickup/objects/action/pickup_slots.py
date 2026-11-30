@@ -71,6 +71,7 @@ def _int(value, default=0):
 
 def _setting(base, key, default):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             if row.get("key") == key and _text(row.get("value")):
@@ -160,6 +161,7 @@ def _bookable(request):
     limit = max(1, min(limit or DEFAULT_LIMIT, MAX_LIMIT))
 
     try:
+        # access: storefront catalog: bookable slots are shown to shoppers, by design
         rows = object_records.read_collection_records("pickup_slots",
                                                       base_dir=base)
     except Exception:

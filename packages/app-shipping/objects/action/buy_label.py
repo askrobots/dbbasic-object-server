@@ -88,6 +88,7 @@ def _setting(base, key, default=""):
     """Duplicated on purpose, same as every other package that reads
     app_settings (docs/logic-decisions.md #4)."""
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             if row.get("key") == key and _text(row.get("value")):
@@ -190,6 +191,7 @@ def _store_label(base, shipment, outcome):
         return "", "", f"the label could not be stored: {str(exc)[:160]}"
 
     try:
+        # access: label file stored for the shipment read through Access above
         object_records.create_collection_record(
             "files",
             {

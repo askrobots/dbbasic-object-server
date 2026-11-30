@@ -55,6 +55,7 @@ def POST(request):
 
     base = _base_dir()
     try:
+        # access: owner-or-admin check on the invoice, on the next lines
         invoice = object_records.get_collection_record("invoices", invoice_id, base_dir=base)
     except Exception:
         return {"status": 404, "error": f"Invoice not found: {invoice_id}"}
@@ -70,6 +71,7 @@ def POST(request):
         }
 
     token = secrets.token_urlsafe(32)
+    # access: owner-or-admin check on the invoice, on the next lines
     object_records.update_collection_record(
         "invoices",
         invoice_id,

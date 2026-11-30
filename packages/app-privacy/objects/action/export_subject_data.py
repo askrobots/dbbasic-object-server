@@ -144,6 +144,7 @@ def _rows(collection, base):
     differently: "this server does not record shipments" is not "this
     person has no shipments"."""
     try:
+        # access: admin-only object (execute grant role:admin)
         return object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return None

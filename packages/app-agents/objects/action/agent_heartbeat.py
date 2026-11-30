@@ -62,6 +62,7 @@ def _now():
 
 def _existing(base, agent_id):
     try:
+        # access: the caller's own row: agent_id comes from _identity, never from the body
         rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         return None
@@ -95,6 +96,7 @@ def POST(request):
     existing = _existing(base, agent_id)
     if existing is not None:
         try:
+            # access: the caller's own row: agent_id comes from _identity, never from the body
             stored = object_records.update_collection_record(
                 COLLECTION, existing["id"], beat, base_dir=base, actor=agent_id)
         except Exception as exc:
@@ -111,6 +113,7 @@ def POST(request):
             **beat,
         }
         try:
+            # access: the caller's own row: agent_id comes from _identity, never from the body
             stored = object_records.create_collection_record(
                 COLLECTION, record, base_dir=base, actor=agent_id)
         except Exception as exc:

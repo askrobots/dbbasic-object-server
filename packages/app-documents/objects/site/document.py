@@ -88,6 +88,7 @@ def _text(value):
 def _settings(base):
     values = {}
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings",
                                                           base_dir=base):
             key, value = _text(row.get("key")), _text(row.get("value"))
@@ -105,6 +106,7 @@ def _find_by_token(base, token):
     if not token:
         return None
     try:
+        # access: capability link: reached only through the sent document's secret token
         rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         return None
@@ -125,6 +127,7 @@ def _stamp_opened(base, row):
         return
     try:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        # access: capability link: reached only through the sent document's secret token
         object_records.update_collection_record(
             COLLECTION, row["id"], {"opened_at": now},
             base_dir=base, actor=ACTOR)
@@ -142,6 +145,7 @@ def _source_record(base, source):
     if not _text(collection) or not _text(record_id):
         return None
     try:
+        # access: capability link: reached only through the sent document's secret token
         record = object_records.get_collection_record(_text(collection),
                                                       _text(record_id),
                                                       base_dir=base)
@@ -191,6 +195,7 @@ def _live_model(base, row, settings):
     lines = []
     if spec.get("lines_collection"):
         try:
+            # access: capability link: reached only through the sent document's secret token
             rows = object_records.read_collection_records(
                 spec["lines_collection"], base_dir=base)
             lines = [line for line in rows

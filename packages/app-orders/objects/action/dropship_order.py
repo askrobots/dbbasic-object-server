@@ -133,6 +133,7 @@ def _number(value):
 
 def _rows(collection, base):
     try:
+        # access: history of the order read through Access above
         return object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return None
@@ -153,6 +154,7 @@ def _history(collection, base):
     ledger let an order whose goods had already left be drop-shipped, and
     the same units were bought a second time."""
     try:
+        # access: history of the order read through Access above
         return object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
@@ -393,6 +395,7 @@ def _dropship(base, request, access, order, order_id):
             unpriced.append(_text(line.get("id")))
         quantity = _quantity(line.get("quantity")) or Decimal(1)
         line_id = object_ids.new_uuid4()
+        # access: system write for the order read through Access above
         object_records.create_collection_record(
             "order_lines",
             {

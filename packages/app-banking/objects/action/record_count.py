@@ -75,6 +75,7 @@ def _base_dir():
 
 def _setting(base, key, default=""):
     try:
+        # access: box configuration
         for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and str(row.get("value") or "").strip():
                 return row["value"].strip()
@@ -98,12 +99,14 @@ def _book_state(base, fin_account_id, as_of):
     against the same books from both booking the variance."""
     if not fin_account_id:
         return None, ""
+    # access: folds the book account of the value account read through Access above
     posted = {j.get("id") for j in
               object_records.read_collection_records("fin_journals", base_dir=base)
               if j.get("status") == "posted"
               and (not as_of or (j.get("date") or "") <= as_of)}
     debits = credits = 0
     folded = []
+    # access: folds the book account of the value account read through Access above
     for line in object_records.read_collection_records("fin_journal_lines", base_dir=base):
         if line.get("journal_id") not in posted or line.get("account_id") != fin_account_id:
             continue
@@ -119,6 +122,7 @@ def _release_basis(base, count_id):
     """A count whose variance was NOT booked gives up its claim on the
     books, so the recount that books it is not refused as a duplicate."""
     try:
+        # access: system write for the account read through Access above
         object_records.update_collection_record(
             "value_account_counts", count_id, {"book_basis": ""},
             base_dir=base, actor=ACTOR, preserve_read_only=True)
@@ -206,6 +210,7 @@ def POST(request):
         record["entity_id"] = account["entity_id"]
     # The evidence first: if this write fails, nothing has been booked.
     try:
+        # access: system write for the account read through Access above
         object_records.create_collection_record(
             "value_account_counts", record, base_dir=base, actor=ACTOR,
             preserve_read_only=True)
@@ -259,6 +264,7 @@ def POST(request):
                               f"{journal.get('error') or journal.get('skipped')}.")}
         if journal_id:
             try:
+                # access: system write for the account read through Access above
                 object_records.update_collection_record(
                     "value_account_counts", count_id, {"journal_id": journal_id},
                     base_dir=base, actor=ACTOR)

@@ -81,6 +81,7 @@ def _text(value):
 
 def _settings(base):
     try:
+        # access: box configuration
         rows = object_records.read_collection_records(SETTINGS_COLLECTION,
                                                       base_dir=base)
     except Exception:
@@ -122,6 +123,7 @@ def report(*, base=None):
         settings.get(ENDPOINTS_KEY, ""))
 
     try:
+        # access: chain verdicts and row counts only, no row is shown; registered-readable by design (the site_ledger_integrity grant reason)
         anchor_rows = object_records.read_collection_records(ANCHORS,
                                                              base_dir=base)
     except Exception:
@@ -144,6 +146,7 @@ def report(*, base=None):
         except Exception:
             fields = []
         try:
+            # access: chain verdicts and row counts only, no row is shown; registered-readable by design (the site_ledger_integrity grant reason)
             live = object_records.read_collection_records(collection, base_dir=base)
         except Exception:
             live = []

@@ -87,6 +87,7 @@ def _currency_for(base, account):
     if not denomination_id:
         return "USD"
     try:
+        # access: the currency code of the caller's own account, never shown as a record
         row = object_records.get_collection_record(
             "denominations", denomination_id, base_dir=base)
     except Exception:
@@ -95,11 +96,13 @@ def _currency_for(base, account):
 
 
 def _my_accounts(base, user_id):
+    # access: own rows only: kept to owner_id == the caller's user_id in this expression
     return [a for a in object_records.read_collection_records("value_accounts", base_dir=base)
             if a.get("owner_id") == user_id]
 
 
 def _my_lines(base, user_id, bank_account_id):
+    # access: own rows only: kept to owner_id == the caller's user_id in this expression
     return [l for l in object_records.read_collection_records("bank_lines", base_dir=base)
             if l.get("bank_account_id") == bank_account_id and l.get("owner_id") == user_id]
 
