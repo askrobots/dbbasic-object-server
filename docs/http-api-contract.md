@@ -1894,8 +1894,29 @@ copied.
 
 ## Backups
 
-Runtime backups are tar/gzip archives of the whole data directory. They
-contain everything — records, identity, credentials, service keys — so
+Runtime backups are tar/gzip archives of the object source and the
+runtime data directory. Exactly what is in one:
+
+- **Included:** object source; every collection's records and schema;
+  record/source/schema/package/file change logs and versions; object
+  `files/`; **`user_files/`** (the bytes behind every `files` record);
+  **`permissions/`** (the policy); and, from `identity/`, **`users.tsv` and
+  `accounts.tsv`** (who the users and accounts are, their status and roles).
+- **Deliberately not included:** `identity/credentials.tsv` (password
+  hashes), `identity/sessions.tsv` and `identity/api_keys.tsv` (token
+  hashes) and `identity/service_keys.tsv` (third-party provider secrets),
+  plus deployment secrets, caches, rate-limit state and dot-files. A backup
+  is downloadable and sits beside the data it protects, so it must not be a
+  second copy of every secret. The cost: a box restored from a backup
+  knows its users and roles but nobody can sign in until credentials are
+  re-issued (password reset, new API keys, service keys re-entered).
+- **Verify tells you if it is complete.** `object_backup.py verify` (and
+  `verify_runtime_backup`) lists `missing_file_bytes`: `files` records
+  whose bytes are not in the archive (a backup taken before `user_files/`
+  was included, or with the bytes already lost). The archive is still `ok`
+  (restorable) but the CLI exits 2 and each one is a warning.
+
+The archive holds personal data and business records, so
 the surface is **strictly admin-gated** (admin token or admin-role
 session; never public):
 

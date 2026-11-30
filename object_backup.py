@@ -12,7 +12,7 @@ import json
 import os
 import re
 import tarfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -37,9 +37,26 @@ RUNTIME_DATA_DIRS = (
     "reconciles",
     "file_changes",
     "files",
+    "user_files",
+    "permissions",
     "schemas",
     "collections",
 )
+# Individual files (not whole directories) that ride along. The identity
+# directory also holds credentials.tsv (password hashes), sessions.tsv and
+# api_keys.tsv (token hashes) and service_keys.tsv (third-party provider
+# secrets); a backup archive is downloadable and is stored beside the data
+# it protects, so those stay out and ONLY the registry of people is kept:
+# who the users and accounts are, their status and roles. A restored box
+# therefore knows its users but nobody can sign in until credentials are
+# re-issued (a password reset / new keys) -- documented in
+# docs/http-api-contract.md "Backups".
+RUNTIME_DATA_FILES = (
+    "identity/users.tsv",
+    "identity/accounts.tsv",
+)
+USER_FILES_RECORDS_MEMBER = "data/collections/files/records.tsv"
+USER_FILES_PREFIX = "data/user_files/"
 SKIP_PARTS = {"__pycache__", ".git", ".venv", "node_modules"}
 SKIP_SUFFIXES = (".pyc", ".pyo", ".tmp", ".lock")
 RESTORE_POINT_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
@@ -78,6 +95,10 @@ class BackupVerification:
     errors: list[str]
     warnings: list[str]
     manifest: dict[str, Any] | None
+    # `files` records in the archive whose bytes are not in it, as
+    # "files/<id> (owner <owner>)". The archive can be sound (ok) and still
+    # restore to records that answer 404 "File bytes missing".
+    missing_file_bytes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -122,6 +143,13 @@ def create_runtime_backup(
     for source_path, archive_root in _runtime_sources(objects_path, data_path):
         if not source_path.exists():
             continue
+        if archive_root.as_posix().removeprefix("data/") in RUNTIME_DATA_FILES:
+            if source_path.is_file():
+                entries.append(archive_root.as_posix())
+                members.append((source_path, archive_root))
+                file_count += 1
+                byte_count += source_path.stat().st_size
+            continue
         if not source_path.is_dir():
             warnings.append(f"skipped non-directory source: {archive_root.as_posix()}")
             continue
@@ -145,6 +173,8 @@ def create_runtime_backup(
         "bytes": byte_count,
         "notes": [
             "deployment secrets are not included",
+            "identity: users.tsv and accounts.tsv only; credentials, sessions, "
+            "api keys and service keys are not included",
             "systemd service files are not included",
             "git history and virtualenvs are not included",
         ],
@@ -198,6 +228,8 @@ def verify_runtime_backup(backup_path: Path | str) -> BackupVerification:
     entries: set[str] = set()
     file_count = 0
     byte_count = 0
+    file_names: set[str] = set()
+    missing_file_bytes: list[str] = []
 
     try:
         with tarfile.open(path, "r:*") as archive:
@@ -212,8 +244,16 @@ def verify_runtime_backup(backup_path: Path | str) -> BackupVerification:
                 if member.isfile():
                     file_count += 1
                     byte_count += member.size
+                    file_names.add(member.name)
+            if USER_FILES_RECORDS_MEMBER in file_names:
+                missing_file_bytes = _missing_file_bytes(
+                    archive.extractfile(USER_FILES_RECORDS_MEMBER), file_names)
     except (tarfile.TarError, OSError) as exc:
         errors.append(f"cannot read backup archive: {exc}")
+    warnings.extend(
+        f"file record {name} has no bytes in this backup; a restore would "
+        f"answer 404 \"File bytes missing\" for it"
+        for name in missing_file_bytes)
 
     format_version = None
     if manifest is not None:
@@ -236,7 +276,27 @@ def verify_runtime_backup(backup_path: Path | str) -> BackupVerification:
         errors=errors,
         warnings=warnings,
         manifest=manifest,
+        missing_file_bytes=missing_file_bytes,
     )
+
+
+def _missing_file_bytes(handle: Any, file_names: set[str]) -> list[str]:
+    """`files` records (from the archived records.tsv) with no
+    data/user_files/<owner>/<id> member in the archive."""
+    if handle is None:
+        return []
+    import object_backup_index
+
+    try:
+        rows = object_backup_index._parse_tsv_by_id(handle.read())
+    except Exception:  # noqa: BLE001 -- an unparseable table is reported by its own checks
+        return []
+    missing = []
+    for record_id, row in sorted(rows.items()):
+        owner = str(row.get("owner_id") or "")
+        if f"{USER_FILES_PREFIX}{owner}/{record_id}" not in file_names:
+            missing.append(f"files/{record_id} (owner {owner})")
+    return missing
 
 
 def read_backup_member(backup_path: Path | str, member_name: str) -> bytes | None:
@@ -411,6 +471,8 @@ def _runtime_sources(objects_dir: Path, data_dir: Path) -> list[tuple[Path, Pure
     sources = [(objects_dir, PurePosixPath("objects"))]
     for name in RUNTIME_DATA_DIRS:
         sources.append((data_dir / name, PurePosixPath("data") / name))
+    for name in RUNTIME_DATA_FILES:
+        sources.append((data_dir / name, PurePosixPath("data") / name))
     return sources
 
 
@@ -543,7 +605,12 @@ def _validate_member(member: tarfile.TarInfo) -> list[str]:
     elif parts[0] == "data":
         if len(parts) == 1:
             pass
-        elif parts[1] not in RUNTIME_DATA_DIRS:
+        elif parts[1] in RUNTIME_DATA_DIRS:
+            pass
+        elif "/".join(parts[1:]) in RUNTIME_DATA_FILES or (
+                member.isdir() and "/".join(parts[1:]) == "identity"):
+            pass
+        else:
             errors.append(f"archive member uses unsupported data directory: {member.name}")
     else:
         errors.append(f"archive member is outside runtime backup roots: {member.name}")
@@ -583,7 +650,8 @@ def _member_destination(name: str, objects_dir: Path, data_dir: Path) -> Path:
     if parts[0] == "data":
         if len(parts) == 1:
             destination = data_dir
-        elif parts[1] in RUNTIME_DATA_DIRS:
+        elif parts[1] in RUNTIME_DATA_DIRS or "/".join(parts[1:]) in RUNTIME_DATA_FILES \
+                or parts[1:] == ("identity",):
             destination = data_dir.joinpath(*parts[1:])
         else:
             raise BackupRestoreError(f"unsupported data directory in backup: {name}")
@@ -666,7 +734,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "verify":
             result = verify_runtime_backup(args.backup)
             _print_result(result.to_dict(), json_output=args.json)
-            return 0 if result.ok else 1
+            if not result.ok:
+                return 1
+            # Sound but incomplete: file records whose bytes are not in it.
+            return 2 if result.missing_file_bytes else 0
         if args.command == "restore":
             select = [f"data/collections/{name}" for name in args.collection] + list(args.only)
             if args.preview:
