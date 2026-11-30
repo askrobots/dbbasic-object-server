@@ -205,10 +205,26 @@ INTENDED: dict[str, tuple[int, int, str, str]] = {
 # m28 (a package install takes a restore-point backup): the archive now also
 # carries permissions/policy.json and identity/users.tsv + accounts.tsv
 # (docs/http-api-contract.md "Backups"), so the restore point holds three
-# more files.
+# more files. Stated as "three more", not as two absolute counts: the
+# archive also holds every shipped package's files, so the absolute number
+# moves whenever a package is added (435 when this was written, 468 once
+# app-exchange and app-bills shipped), and pinning it made the replay fail on
+# a change it was never about.
+BACKUP_FILES = re.compile(r'"files": (\d+),')
+
+
+def _three_more_backup_files(body: str) -> str | None:
+    """The baseline body with each backup file count raised by three, or
+    None unless the count appears exactly three times (once per place the
+    answer names the backup)."""
+    if len(BACKUP_FILES.findall(body)) != 3:
+        return None
+    return BACKUP_FILES.sub(lambda m: f'"files": {int(m.group(1)) + 3},', body)
+
+
 INTENDED_EDITS: dict[str, list[tuple]] = {
     "m28 install package :: POST /packages/hello-world/install": [
-        ('"files": 435,', '"files": 438,', 3),  # the backup, named three times in the answer
+        (_three_more_backup_files,),  # the backup, named three times in the answer
     ],
     _M06 + "order-after :: GET /collections/orders/records/o1_0": [
         ('"subtotal_cents": "10000"', '"subtotal_cents": "11000"'),
@@ -241,7 +257,13 @@ def _intended(a: tuple, b: tuple) -> bool:
         return (a[1], b[1], a[3], b[3]) == INTENDED[label]
     if label in INTENDED_EDITS:
         body = a[3]
-        for old_text, new_text, *times in INTENDED_EDITS[label]:
+        for edit in INTENDED_EDITS[label]:
+            if callable(edit[0]):
+                body = edit[0](body)
+                if body is None:
+                    return False
+                continue
+            old_text, new_text, *times = edit
             if body.count(old_text) != (times[0] if times else 1):
                 return False
             body = body.replace(old_text, new_text)
