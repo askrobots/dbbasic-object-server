@@ -1,17 +1,22 @@
 # Box-to-box exchange of business documents
 
-**Status: phase 0 is built** (packages `app-exchange` and `app-bills`, root
-modules `object_exchange` and `object_exchange_box`). Two companies' boxes can
+**Status: phase 0 is built, and phase 1's fixes for what the two-company
+simulation found** (packages `app-exchange` and `app-bills`, root modules
+`object_exchange` and `object_exchange_box`). Two companies' boxes can
 become trading partners and send each other signed purchase orders, order
 confirmations, invoices, credit notes, remittances and goods receipts; each
 document is verified, stored verbatim, answered with a signed receipt and
-turned into the right local record. What is built, how to use it and where
+turned into the right local record. Since phase 1 a remittance can pay part
+of a bill or several bills, credit notes reduce both sides' balances, every
+line carries its unit, confirmations are compared and resolved line by line,
+disconnecting and refusing are signed notices the other side records, and
+one check says what a box needs to trade. What is built, how to use it and where
 it differs from the proposal come first; the proposal follows, unchanged
 except where it now says what was decided. Email fallback, the Peppol bridge,
 statements, despatch advice, three-way match and a directory are **not
 built** (see "What is left").
 
-## What is built (phase 0)
+## What is built (phase 0, as phase 1 left it)
 
 | Piece | Where | What it does |
 |---|---|---|
@@ -29,10 +34,10 @@ What each document becomes:
 | Type | Sent from | At the receiver |
 |---|---|---|
 | `purchase_order` | an `orders` row with `doc_type: purchase` (name the partner) | a **draft** sale order and its lines, owned by whoever accepted the partner; totals stamped by the mapper; lines that do not add up to the stated total are flagged |
-| `order_confirmation` | the sale order made from that purchase order (`response`: accepted, rejected, amended) | checked against our purchase order; differences (answer, total, currency) are shown as attention, never applied to our order |
+| `order_confirmation` | the sale order made from that purchase order (`response` derived from its lines; `rejected` answers every line rejected) | compared with our purchase order line by line; differences are attention until a person accepts (our order changed to match, recorded) or rejects them (`action_exchange_resolve`) |
 | `invoice` | an `invoices` row whose source order came from the partner's purchase order (or name the partner) | a supplier bill in `received`, linked to our purchase order; **never paid automatically** |
-| `credit_note` | an `invoices` row with `doc_type: credit_note` (`credits_invoice_id` names the invoice it credits) | a supplier bill of type credit note, pointing at the bill it credits |
-| `remittance` | a supplier bill a person marked `paid` | `awaiting_confirmation`: a claim, not money. A person who sees it in the bank confirms it (`action_exchange_confirm_remittance`), which records the payment under the payments collection's own rules (its overpayment check included) |
+| `credit_note` | an `invoices` row with `doc_type: credit_note` (`credits_invoice_id` names the invoice it credits); sending applies it there (`invoice_credits`) | a supplier bill of type credit note, applied to the bill it credits (`supplier_bill_credits`), or on account |
+| `remittance` | a `supplier_payments` row (app-bills): one transfer, its lines saying how much went to each bill | `awaiting_confirmation`: a claim, not money, marked as a part payment when it is one. A person who sees it in the bank confirms it (`action_exchange_confirm_remittance`), which records exactly those amounts under the payments collection's own rules, and refuses an amount above what the invoice owes after payments and credits |
 | `receipt` | an `app-receiving` receipt that is `received` | recorded against the sale order it answers |
 
 The inbound checks, in order: body size (512 KiB) and shape; the sender is a
@@ -43,6 +48,35 @@ both verify; the stamp names this envelope (by SHA-256) and is within the
 clock window (`DBBASIC_EXCHANGE_CLOCK_WINDOW_SECONDS`, default 300); the
 recipient is this box; the document is well formed; its type is one this
 partner may send and this box accepts; and (sender, document id) is new.
+
+## What phase 1 added (found by the two-company simulation)
+
+Each row is a gap the BeanCo / Brewly simulation found on phase 0, and each
+is proven end to end on both boxes in `tests/test_exchange_phase1.py`.
+
+| Gap | What is built |
+|---|---|
+| A 60% payment could not be said | **Supplier payments** (app-bills): `supplier_payments` is one transfer (date, reference, currency) spread over bills by `supplier_payment_lines`, each any amount. A bill's `paid_cents`, `credited_cents` and `outstanding_cents` are derived from those rows. Sending a payment (`collection: supplier_payments`) makes a remittance whose `settles[]` says exactly what was paid on each bill, possibly several bills of one supplier; then the payment is frozen (`remitted`). The seller records exactly those amounts once a person confirms them against the bank, and refuses an amount above what the invoice still owes after payments **and credits**. |
+| A credit note reduced nobody's balance; the seller showed it as due | **Credits that net.** At the buyer a received credit note is applied in the same act that records it (`supplier_bill_credits`): to the bill it credits, or on account. At the seller, sending a credit note applies it as it says (`invoice_credits`, app-invoices). `invoices.balance_due_cents` is now total less paid less credits applied to it less what of the credit note itself was applied, so a credited invoice owes less and an applied credit note owes nothing. Invoice 374.00, 60% paid, 18.50 credited: both boxes say 131.10. Payment-driven invoice status is unchanged (a credit is not a payment). |
+| 10 kg and 10 bags arrived alike | **Units.** `order_lines`, `invoice_lines` and `supplier_bill_lines` carry `unit_code` (UN/ECE Rec 20). A sent line uses the line's code, else its product's free-text unit coded (`kg` → KGM, `bags` → XBG), else C62; a unit nobody can code is refused. Quantities are decimal strings. |
+| A confirmation was compared on its total; nothing resolved a difference | **Line-level confirmations.** The seller's confirmation answers each of the buyer's lines (`ref_line_id`, `line_status` accepted/changed/rejected/added; rejected lines are sent with quantity 0) and its `response` is derived from the lines. The buyer compares quantity, unit and price line by line and lists every difference as attention. `action_exchange_resolve` accepts (the purchase order is changed to match, each write in the change log under that person's name, totals restamped) or rejects. |
+| Disconnecting or refusing told the other side nothing | **Notices.** Disconnecting sends a signed `connection_end`; the other box records the partner `disconnected` by `them`, with the reason, and stops sending. A document refused **after** the sender is proven (a type not taken, malformed, an id reused) is answered with a signed refusal receipt; a person can refuse any received document later (`action_exchange_resolve` decision `refuse`), which sends a signed `document_refusal`. Either way the sender keeps the signed refusal on its outbox row (`refused`, attention "Documents a partner refused") and the record it was made from says "Refused by <partner>: <reason>" (`exchange_status`). |
+| Setup needed someone who knew the internals | **The readiness check** (`action_exchange_admin` `op=check`): trading name, signing key and where its backup is (`op=record_key_backup`), daemon and scheduler, totals reactions, who holds owner and manager, partners waiting, packages missing; each with its fix in plain words. **Totals on send:** a record never totalled is totalled the way the totals reactions would before it is sent; a stored total that disagrees with its lines is refused naming both. |
+
+What is signed, added in phase 1:
+
+- A **refusal receipt** is a receipt with `"status": "refused"` and two more
+  keys, `code` (the refusal's stable code) and `reason`, signed by the
+  refusing box; it comes back in the refusal's answer as `refusal`. Only a
+  box that has verified the sender signs one; a stranger still gets the
+  same unsigned `not_a_partner` as before.
+- `connection_end` and `document_refusal` are control envelopes, signed and
+  delivered like any document and never stored in the inbox.
+  `document_refusal`'s body is `{document_id, envelope_sha256, code, reason}`
+  and names the refused document by its id and the hash of its envelope.
+- A confirmation line may carry `ref_line_id` (the buyer's line it answers)
+  and `line_status`; any line may carry `unit_code`. Unknown keys inside a
+  line are still allowed, so a phase 0 box reads a phase 1 document.
 
 ### The envelope
 
@@ -88,6 +122,7 @@ is a mapping of these names, not a redesign):
 | `totals.tax_minor` | tax total | `cac:TaxTotal/cbc:TaxAmount` (BT-110) |
 | `totals.payable_minor` | amount due | `cbc:PayableAmount` (BT-115) |
 | `body.response` (confirmation) | accepted, rejected, amended | `cbc:OrderResponseCode` |
+| `lines[].ref_line_id`, `lines[].line_status` (confirmation) | the buyer's line this answers; accepted, changed, rejected, added | `cac:OrderLineReference/cbc:LineID`, `cbc:LineStatusCode` |
 | `body.paid_minor`, `paid_on`, `payment_reference`, `settles[]` (remittance) | amount paid, date, structured reference (ISO 11649 `RF...`), and the invoices settled with their amounts | `cbc:PaidAmount`, `cbc:PaidDate`, `cbc:PaymentID`, `cac:InvoiceDocumentReference` |
 | `body.received_on`, `lines[].quantity_received`, `quantity_rejected` (receipt) | goods received | `cbc:ReceivedQuantity`, `cbc:RejectedQuantity` |
 
@@ -156,7 +191,11 @@ What goes on the wire is:
    `trading_partners` and sends `{"op": "accept", "partner_id": "..."}`.
    Narrow what crosses with `{"op": "set_types", "partner_id": "...",
    "receive_types": ["order_confirmation", "invoice", "credit_note"]}`.
-6. Send a record: `POST /objects/action_exchange_send {"collection": "orders",
+6. Check the box: `{"op": "check"}` answers ready or not, with one finding
+   and one fix per thing (key backup, daemon, totals reactions, roles,
+   partners, packages). After backing up the key, say where:
+   `{"op": "record_key_backup", "where": "1Password, vault Ops"}`.
+7. Send a record: `POST /objects/action_exchange_send {"collection": "orders",
    "record_id": "...", "partner": "supplier.example"}`. The caller must be
    staff (an admin, the `owner` role or `role:manager`; a plain registered
    user is a customer) and allowed to update the record. Give the people who
@@ -164,17 +203,30 @@ What goes on the wire is:
    are theirs. The daemon delivers within three minutes
    (the daemon needs the `scheduler` extra for its cron schedules); see the
    result in `exchange_outbox` or on `/exchange`.
-7. Look at what arrived on `/exchange`. Supplier invoices are on `/bills`,
-   waiting to be approved; mark one `paid` (with `paid_on`) when you pay it,
-   then send it (`collection: supplier_bills`) to tell the supplier. At the
+   A line's unit is its `unit_code`, or its product's `unit` coded; a
+   record never totalled is totalled on send, and one whose total disagrees
+   with its lines is refused with both numbers.
+8. Look at what arrived on `/exchange`. Supplier invoices are on `/bills`,
+   waiting to be approved. To pay, record a `supplier_payments` row (date,
+   reference, currency, supplier) and one `supplier_payment_lines` row per
+   bill with the amount paid on it (any amount; several bills at once), then
+   send the payment (`collection: supplier_payments`). A bill's
+   `outstanding_cents` is what is left after payments and credits. At the
    supplier, a remittance waits under "Remittances to confirm against the
    bank" until somebody confirms it:
    `POST /objects/action_exchange_confirm_remittance {"inbox_id": "..."}`
    (staff who may record a payment: `role:manager` or an admin).
-8. Rotate the key when needed: `{"op": "rotate_key"}`. Partners pin the new
+9. A credit note: an `invoices` row with `doc_type: credit_note` and
+   `credits_invoice_id`; sending it applies it to that invoice on both boxes.
+10. A confirmation that differs from your order is attention, listing each
+   line. Decide: `POST /objects/action_exchange_resolve {"inbox_id": "...",
+   "decision": "accept"}` (or `"reject"`). To refuse any received document:
+   `{"decision": "refuse", "note": "why"}`; the sender is told.
+11. Rotate the key when needed: `{"op": "rotate_key"}`. Partners pin the new
    key from the vouch carried on your next delivery; what the old key signed
-   still verifies.
-9. End a relationship: `{"op": "disconnect", "partner_id": "..."}`.
+   still verifies. Record the new key's backup again.
+12. End a relationship: `{"op": "disconnect", "partner_id": "...", "reason":
+   "..."}`; the partner's box is told and shows you disconnected.
 
 ## How phase 0 differs from the proposal below
 
@@ -244,28 +296,37 @@ the bank match was a person's confirmation.
 
 ## What is left
 
-- **Found by the two-company simulation** (phase 1 first):
-  - a bill has no paid amount and a remittance always pays the whole bill,
-    so a 60% payment cannot be expressed;
-  - a credit note reduces neither side's balance, and the seller shows it as
-    a positive balance due;
-  - every line travels as unit `C62` (one), so 10 kg and 10 bags arrive
-    alike; order lines have no unit field;
-  - a confirmation is compared on its response and total, not line by line,
-    and a flagged difference has no action to resolve it;
-  - disconnecting or refusing tells the other side nothing: it still shows
-    the partner connected and the refused invoice open;
-  - setup needs someone who knows the internals: totals stamped by hand on a
-    stock box, the manager role to issue invoices, the private key backed up
-    by hand, the daemon running for anything to be delivered.
+- **From the simulation, still open:**
+  - whether an invoice fully credited (or fully refunded) should read
+    `paid`: an owner decision (strict-xfail M3/M4 in
+    tests/test_findings_handlers.py). Credits do not touch payments or the
+    payment-driven status; the daily aging pass, which reads
+    `balance_due_cents`, now stops dunning an invoice credits have cleared
+    and moves an overdue one to partial;
+  - the payments hook's overpayment ceiling knows refunds, not credit notes;
+    the exchange's confirm checks the balance after credits, a payment typed
+    by hand does not;
+  - a credit note made by hand and never sent has no `invoice_credits` row
+    and still reads its total as a balance due until someone applies it (the
+    formula language cannot branch on `doc_type`, so the application row is
+    what zeroes it);
+  - rejecting an amended confirmation is recorded here and not sent to the
+    seller; a counter-offer is a new purchase order;
+  - with the totals reactions off a seller who edits lines must restamp the
+    total before sending (the send refuses and says so); the check
+    recommends turning change dispatch on;
+  - the readiness check is an action that answers JSON; a page for it is
+    not built.
 - **Email fallback** (phase 3): not built. A partner without a box gets
   nothing from the exchange.
-- **Phase 1**: despatch advice; three-way match of a bill against the
-  purchase order and goods receipt before approval (`locked_checks`); posting
-  supplier bills to the books; mapping declared in package manifests rather
-  than code; linking a partner to a local contact or organization; the order
-  totals and other reactions running through the change dispatcher instead of
-  the mapper stamping them; per-partner rate limits.
+- **Phase 1, rest**: despatch advice; three-way match of a bill against the
+  purchase order and goods receipt before approval (`locked_checks`);
+  posting supplier bills and payments to the books; mapping declared in
+  package manifests rather than code; linking a partner to a local contact
+  or organization; the order totals and other reactions running through the
+  change dispatcher instead of the mapper stamping them; per-partner rate
+  limits; a disconnect notice is sent once, so a partner that was down at
+  that moment is not told later (it is refused all the same).
 - **Phase 2 and 3**: `statement`, the Peppol bridge, an opt-in directory,
   the change log's hash chain that would make document hashes there
   tamper-evident.
