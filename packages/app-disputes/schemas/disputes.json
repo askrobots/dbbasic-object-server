@@ -1,8 +1,8 @@
 {
   "name": "disputes",
   "title": "Disputes",
-  "version": 2,
-  "description": "A customer saying something went wrong, and what we did about it. The whole reason this collection exists rather than a `notes` field on the order is the OUTCOME: a dispute's ending is always a linked compensating record -- a refund, a replacement order, a wallet credit -- never an edit to the history it is arguing with (docs/logic-decisions.md #3). The parcel that left on the 3rd still left on the 3rd even when the customer says it never arrived; what changes is that a new document now says we gave the money back. kind tells the five arguments apart because they route to different people and different evidence: a shipment argument is with a carrier, a delivery argument is about a parcel the tracking says arrived, a payment argument is with a processor and has a chargeback clock on it, a product argument is with whoever bought the stock, and `other` is the honest bucket rather than a taxonomy nobody fills in truthfully. order_id/shipment_id/payment_id are all OPTIONAL relations on purpose -- a dispute references whichever thing it is about, and requiring all three would make the common case (a customer emails about an order before anybody has found the parcel) unrecordable, which is exactly when it needs recording. The load-bearing rule is enforced by hook_disputes, not by convention: a dispute may not reach `resolved` unless it NAMES its resolution, and for refund/replacement/credit that name has to resolve to a real record in the collection the kind implies. `no_action` is a legitimate ending -- some claims are simply not ours to compensate -- but it has to carry a reason in resolution_note, because a closed dispute with nothing behind it and nothing said is how a customer gets told 'it's sorted' when nothing happened, which is the failure this whole collection exists to make impossible. Deliberately NOT here, named so it reads as a decision: a review-freeze flag. plan/fulfillment-logistics-spec.md's merchandising notes never called for reviews and no reviews system exists on this server, so the field would be a column of blanks; when reviews land, a disputed order's review window should be frozen while the argument is open, and this collection is where that read comes from. v2 adds resolution_claim, the compare-and-set action_resolve_dispute takes before it composes a compensation, because two overlapping resolutions of one dispute refunded twice.",
+  "version": 3,
+  "description": "A customer saying something went wrong, and what we did about it. The whole reason this collection exists rather than a `notes` field on the order is the OUTCOME: a dispute's ending is always a linked compensating record -- a refund, a replacement order, a wallet credit -- never an edit to the history it is arguing with (docs/logic-decisions.md #3). The parcel that left on the 3rd still left on the 3rd even when the customer says it never arrived; what changes is that a new document now says we gave the money back. kind tells the five arguments apart because they route to different people and different evidence: a shipment argument is with a carrier, a delivery argument is about a parcel the tracking says arrived, a payment argument is with a processor and has a chargeback clock on it, a product argument is with whoever bought the stock, and `other` is the honest bucket rather than a taxonomy nobody fills in truthfully. order_id/shipment_id/payment_id are all OPTIONAL relations on purpose -- a dispute references whichever thing it is about, and requiring all three would make the common case (a customer emails about an order before anybody has found the parcel) unrecordable, which is exactly when it needs recording. The load-bearing rule is enforced by hook_disputes, not by convention: a dispute may not reach `resolved` unless it NAMES its resolution, and for refund/replacement/credit that name has to resolve to a real record in the collection the kind implies. `no_action` is a legitimate ending -- some claims are simply not ours to compensate -- but it has to carry a reason in resolution_note, because a closed dispute with nothing behind it and nothing said is how a customer gets told 'it's sorted' when nothing happened, which is the failure this whole collection exists to make impossible. Deliberately NOT here, named so it reads as a decision: a review-freeze flag. plan/fulfillment-logistics-spec.md's merchandising notes never called for reviews and no reviews system exists on this server, so the field would be a column of blanks; when reviews land, a disputed order's review window should be frozen while the argument is open, and this collection is where that read comes from. v2 adds resolution_claim, the compare-and-set action_resolve_dispute takes before it composes a compensation, because two overlapping resolutions of one dispute refunded twice. v3: relation.requires update on the order, shipment and payment a dispute is about. A dispute is how money goes back (action_resolve_dispute refunds or credits against what it names), and a registered user's own dispute could name anybody's payment.",
   "hooks": {
     "before_write": "hook_disputes"
   },
@@ -23,8 +23,8 @@
       "type": "relation",
       "relation": {
         "collection": "orders",
-        "display_field": "number"
-      },
+        "display_field": "number",
+     "requires": "update"},
       "label": "Order",
       "help": "Optional, like all three references. A dispute points at whichever thing it is about, and the common case -- a customer emails about 'my order' before anybody has worked out which parcel or which payment they mean -- has an order and nothing else. Requiring more would make the moment a dispute most needs recording the moment it cannot be."
     },
@@ -33,8 +33,8 @@
       "type": "relation",
       "relation": {
         "collection": "shipments",
-        "display_field": "tracking_number"
-      },
+        "display_field": "tracking_number",
+     "requires": "update"},
       "label": "Shipment",
       "help": "The parcel being argued about, when there is one. Set for shipment and delivery disputes; blank for a payment argument, which is about money that never had a box."
     },
@@ -43,8 +43,8 @@
       "type": "relation",
       "relation": {
         "collection": "payments",
-        "display_field": "reference"
-      },
+        "display_field": "reference",
+     "requires": "update"},
       "label": "Payment",
       "help": "The money being argued about, when the argument is about money. Also what a refund resolution refunds AGAINST: money can only go back the way it came, so a payment dispute that names its payment lets action_resolve_dispute ask app-payments' ceiling directly instead of guessing which of several payments on an invoice the customer means."
     },

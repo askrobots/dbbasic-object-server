@@ -1,9 +1,9 @@
 {
   "name": "bank_lines",
   "title": "Bank Lines",
-  "version": 4,
+  "version": 5,
   "storage": "append",
-  "description": "Imported statement lines -- the independent third-party record the books are checked against, and the reason bank reconciliation is the #1 practical anti-fraud control. Append-only and never hand-edited: `raw` keeps the original row verbatim forever and the parsed fields are a VIEW of it, so nobody can quietly 'fix up' the evidence to agree with the books. amount_cents is signed (money into the account positive, out negative). Everything an operator DOES with a line -- matching it, resolving it as a fee or a transfer -- is a separate attributed update, so who reconciled what and when is structural, which matters because reconciliation performed invisibly by the same hands that move money is the classic fraud hole. hooks.before_write rejects duplicates within an account (external_id when the bank gives one, else line_hash). v2 declares both dedup keys unique per bank account -- external_id, and line_hash -- enforced inside the write lock (docs/validation-and-logic.md), which is the same rule the hook and both importers already apply by reading first. Reading first is not enough: two overlapping posts of one line each found nothing and both landed, and an importer whose read failed re-imported lines already on file. A line with no external_id (most CSV exports) is exempt from that key and held by its line_hash.",
+  "description": "Imported statement lines -- the independent third-party record the books are checked against, and the reason bank reconciliation is the #1 practical anti-fraud control. Append-only and never hand-edited: `raw` keeps the original row verbatim forever and the parsed fields are a VIEW of it, so nobody can quietly 'fix up' the evidence to agree with the books. amount_cents is signed (money into the account positive, out negative). Everything an operator DOES with a line -- matching it, resolving it as a fee or a transfer -- is a separate attributed update, so who reconciled what and when is structural, which matters because reconciliation performed invisibly by the same hands that move money is the classic fraud hole. hooks.before_write rejects duplicates within an account (external_id when the bank gives one, else line_hash). v2 declares both dedup keys unique per bank account -- external_id, and line_hash -- enforced inside the write lock (docs/validation-and-logic.md), which is the same rule the hook and both importers already apply by reading first. Reading first is not enough: two overlapping posts of one line each found nothing and both landed, and an importer whose read failed re-imported lines already on file. A line with no external_id (most CSV exports) is exempt from that key and held by its line_hash. v5: relation.requires on every pointer: update on the account and the entity whose books the line lands in, read on the import (imports are not updatable, even by their owner).",
   "unique": [
     {"fields": ["external_id"], "scope": ["bank_account_id"],
      "message": "A statement line with this bank transaction id is already on file for this bank account. Bank lines are append-only evidence: re-importing a statement never duplicates it."},
@@ -20,9 +20,9 @@
   "fields": [
     {"name": "id"},
     {"name": "import_id", "label": "Import",
-     "relation": {"collection": "bank_statement_imports", "display_field": "period_end"}},
+     "relation": {"collection": "bank_statement_imports", "display_field": "period_end", "requires": "read"}},
     {"name": "bank_account_id", "required": true, "label": "Bank Account",
-     "relation": {"collection": "value_accounts", "display_field": "name"}},
+     "relation": {"collection": "value_accounts", "display_field": "name", "requires": "update"}},
     {"name": "posted_on", "type": "date", "required": true, "label": "Posted"},
     {"name": "amount_cents", "type": "integer", "required": true, "label": "Amount (cents)",
      "help": "Signed: positive is money into the account, negative is money out. Integer cents, never a float."},
@@ -53,7 +53,7 @@
      "help": "What the matcher proposed and why (tier + candidates). Derived and non-authoritative -- a human confirmation is what writes matched_to."},
     {"name": "owner_id", "type": "text", "label": "Owner"},
     {"name": "entity_id", "type": "text", "label": "Entity",
-     "relation": {"collection": "entities", "display_field": "name"}},
+     "relation": {"collection": "entities", "display_field": "name", "requires": "update"}},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Imported"}
   ],
   "search": {"fields": ["description", "external_id"]},

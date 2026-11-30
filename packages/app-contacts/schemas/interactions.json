@@ -1,8 +1,8 @@
 {
   "name": "interactions",
   "title": "Interactions",
-  "version": 3,
-  "description": "Calls, emails, meetings, notes, and tasks logged against a contact.",
+  "version": 4,
+  "description": "Calls, emails, meetings, notes, and tasks logged against a contact. v4: contact_id declares relation.requires read.",
   "fields": [
     {
       "name": "id"
@@ -13,8 +13,8 @@
       "label": "Contact",
       "relation": {
         "collection": "contacts",
-        "display_field": "first_name"
-      }
+        "display_field": "first_name",
+     "requires": "read"}
     },
     {
       "name": "kind",

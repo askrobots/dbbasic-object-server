@@ -1,9 +1,9 @@
 {
   "name": "forum_replies",
   "title": "Forum Replies",
-  "version": 2,
+  "version": 3,
   "storage": "classic",
-  "description": "Replies to a forum topic, with a self-referencing parent_id for threaded/nested replies -- a faithful port of the source model. \"storage\": \"classic\" (the default, spelled out here deliberately) rather than \"append\": unlike app-thread's thread_comments, forum replies are expected to be edited by their author after posting, which append-mode's docs/append-only-storage-design.md treats as a rewrite anyway -- classic storage matches that reality directly.",
+  "description": "Replies to a forum topic, with a self-referencing parent_id for threaded/nested replies -- a faithful port of the source model. \"storage\": \"classic\" (the default, spelled out here deliberately) rather than \"append\": unlike app-thread's thread_comments, forum replies are expected to be edited by their author after posting, which append-mode's docs/append-only-storage-design.md treats as a rewrite anyway -- classic storage matches that reality directly. v3: relation.requires read: a reply is to a topic (and a reply) its writer can see. Topics are public, so anyone signed in still replies.",
   "fields": [
     {
       "name": "id"
@@ -14,8 +14,8 @@
       "required": true,
       "relation": {
         "collection": "forum_topics",
-        "display_field": "title"
-      },
+        "display_field": "title",
+     "requires": "read"},
       "label": "Topic"
     },
     {
@@ -23,8 +23,8 @@
       "type": "relation",
       "relation": {
         "collection": "forum_replies",
-        "display_field": "content"
-      },
+        "display_field": "content",
+     "requires": "read"},
       "label": "In reply to",
       "help": "Self-referencing parent for threaded/nested replies. Blank for a top-level reply to the topic itself."
     },

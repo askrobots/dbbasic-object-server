@@ -1,13 +1,13 @@
 {
   "name": "bank_import_profiles",
   "title": "Import Profiles",
-  "version": 1,
-  "description": "How to read one bank's export: column_map as DATA, not code. Every bank's CSV is different, so the FIRST import from a new bank is a configuration job -- paste a sample, let AI propose the mapping, confirm it, save it here. Every import after that runs the saved profile deterministically. The anti-pattern this exists to refuse: AI re-reading statements every month, which is nondeterministic and unauditable -- exactly what a fraud control must never be. AI configures; code executes.",
+  "version": 2,
+  "description": "How to read one bank's export: column_map as DATA, not code. Every bank's CSV is different, so the FIRST import from a new bank is a configuration job -- paste a sample, let AI propose the mapping, confirm it, save it here. Every import after that runs the saved profile deterministically. The anti-pattern this exists to refuse: AI re-reading statements every month, which is nondeterministic and unauditable -- exactly what a fraud control must never be. AI configures; code executes. v2: bank_account_id declares relation.requires update: a profile maps imports into an account, so only someone the API would let update that account may point one at it (docs/permissions-model.md, 'Pointing at a record you may not act on').",
   "fields": [
     {"name": "id"},
     {"name": "name", "type": "text", "required": true, "label": "Name"},
     {"name": "bank_account_id", "required": true, "label": "Bank Account",
-     "relation": {"collection": "value_accounts", "display_field": "name"}},
+     "relation": {"collection": "value_accounts", "display_field": "name", "requires": "update"}},
     {"name": "source_format", "type": "enum", "default": "csv", "label": "Format",
      "enum": ["csv", "ofx", "camt053", "mt940"],
      "help": "v1 ships csv; ofx (FITID + balances) is the next importer. The canonical landing shape (bank_lines) is the same for all of them."},

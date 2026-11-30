@@ -1,9 +1,9 @@
 {
   "name": "usage_events",
   "title": "Usage Events",
-  "version": 3,
+  "version": 4,
   "storage": "append",
-  "description": "One measured thing happened: tokens consumed, a task run, a gigabyte-hour held. Append-only, because a bill must be reconstructable from the facts that produced it -- a customer disputing an invoice is entitled to the line items behind it, and a mutable usage table cannot answer that. event_id is a CALLER-supplied idempotency key and the most important field here: retries are the number one corruption source in metering, and a client that resends after a timeout must not be charged twice for one call. cost_minor stamps what the usage cost US at the moment it happened, which is what makes margin a fold over stored facts instead of a spreadsheet somebody maintains separately -- a billing system that knows revenue but not cost cannot answer which customer loses money. Rating never reads this collection: it reads the period summaries folded from it (object_billing), which is the boundary that lets the write side change later without touching pricing. v2 declares event_id unique per owner, enforced inside the write lock (docs/validation-and-logic.md): the hook's own look-before-write check runs before the lock, and two overlapping retries of one event both passed it and both landed.",
+  "description": "One measured thing happened: tokens consumed, a task run, a gigabyte-hour held. Append-only, because a bill must be reconstructable from the facts that produced it -- a customer disputing an invoice is entitled to the line items behind it, and a mutable usage table cannot answer that. event_id is a CALLER-supplied idempotency key and the most important field here: retries are the number one corruption source in metering, and a client that resends after a timeout must not be charged twice for one call. cost_minor stamps what the usage cost US at the moment it happened, which is what makes margin a fold over stored facts instead of a spreadsheet somebody maintains separately -- a billing system that knows revenue but not cost cannot answer which customer loses money. Rating never reads this collection: it reads the period summaries folded from it (object_billing), which is the boundary that lets the write side change later without touching pricing. v2 declares event_id unique per owner, enforced inside the write lock (docs/validation-and-logic.md): the hook's own look-before-write check runs before the lock, and two overlapping retries of one event both passed it and both landed. v4: subscription_id declares relation.requires update: usage is billed to the subscription it names.",
   "unique": [
     {"fields": ["event_id"], "scope": ["owner_id"],
      "message": "This usage event was already recorded. A retried request must not be billed twice -- that is what the event key is for."}
@@ -13,7 +13,7 @@
     {"name": "event_id", "type": "text", "required": true, "label": "Event Key",
      "help": "Caller-supplied idempotency key, unique per owner. Resending the same key records nothing -- a timeout retry must never bill twice."},
     {"name": "subscription_id", "label": "Subscription",
-     "relation": {"collection": "subscriptions", "display_field": "customer_name"}},
+     "relation": {"collection": "subscriptions", "display_field": "customer_name", "requires": "update"}},
     {"name": "metric", "type": "text", "required": true, "label": "Metric",
      "help": "What was measured, matching a key in the plan's prices (ai.tokens, storage.gb_hours, tasks.run)."},
     {"name": "quantity", "type": "number", "required": true, "label": "Quantity",

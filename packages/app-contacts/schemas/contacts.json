@@ -1,8 +1,8 @@
 {
   "name": "contacts",
   "title": "Contacts",
-  "version": 7,
-  "description": "People: the core CRM record.",
+  "version": 8,
+  "description": "People: the core CRM record. v8: relation.requires read on the organization and project a contact is filed under.",
   "fields": [
     {
       "name": "id"
@@ -60,16 +60,16 @@
       "label": "Organization",
       "relation": {
         "collection": "organizations",
-        "display_field": "name"
-      }
+        "display_field": "name",
+     "requires": "read"}
     },
     {
       "name": "project_id",
       "label": "Project",
       "relation": {
         "collection": "projects",
-        "display_field": "name"
-      }
+        "display_field": "name",
+     "requires": "read"}
     },
     {
       "name": "lead_status",

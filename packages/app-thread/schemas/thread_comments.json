@@ -1,9 +1,9 @@
 {
   "name": "thread_comments",
   "title": "Comments",
-  "version": 3,
+  "version": 4,
   "storage": "append",
-  "description": "Generic discussion: one comment shape attachable to a record in any collection via parent_collection/parent_id. This is the thread block's data shape landed early -- no widget, config records, or moderation surfaces yet; the schema matches the full design so no re-migration is ever needed.",
+  "description": "Generic discussion: one comment shape attachable to a record in any collection via parent_collection/parent_id. This is the thread block's data shape landed early -- no widget, config records, or moderation surfaces yet; the schema matches the full design so no re-migration is ever needed. v4: reply_to_id declares relation.requires read.",
   "fields": [
     {
       "name": "id"
@@ -26,8 +26,8 @@
       "label": "In reply to",
       "relation": {
         "collection": "thread_comments",
-        "display_field": "body"
-      }
+        "display_field": "body",
+     "requires": "read"}
     },
     {
       "name": "body",

@@ -1,8 +1,8 @@
 {
   "id": "app-collab",
   "name": "Collaboration",
-  "version": "0.2.0",
-  "description": "The coordination layer: task comments, a shared project feed for humans and agents, and notification records. No pages \u2014 generated UIs, the shell, and MCP are the interfaces.",
+  "version": "0.2.1",
+  "description": "The coordination layer: task comments, a shared project feed for humans and agents, and notification records. No pages \u2014 generated UIs, the shell, and MCP are the interfaces. 0.2.1: a row a registered user writes could point at anybody's record, because the rules asked only that the new row be the writer's own. Every pointer a non-admin can write now declares relation.requires (feed_posts.project_id read, feed_posts.in_reply_to read, task_comments.task_id read, task_comments.project_id read), so over the API a row points only at a record its writer may see, or, where it moves money, stock or state of what it points at, may update; a record they may not see is answered like a missing one (docs/permissions-model.md, 'Pointing at a record you may not act on').",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },

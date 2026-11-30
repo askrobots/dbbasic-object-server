@@ -1,8 +1,8 @@
 {
   "name": "fin_accounts",
   "title": "Chart of Accounts",
-  "version": 3,
-  "description": "Double-entry chart of accounts: the 5 real account types (asset/liability/equity/income/expense), optionally arranged into a parent/child hierarchy via parent_id. Reconciled against a private predecessor-system audit, not part of this repo (its Account model: 'COA hierarchy, 5 types'). No account seeding/entity-mode behavior is built here (the source's Entity model seeds a starter chart of accounts per books-mode; this package carries plain accounts only -- see dbbasic-package.json's Deferred list).",
+  "version": 4,
+  "description": "Double-entry chart of accounts: the 5 real account types (asset/liability/equity/income/expense), optionally arranged into a parent/child hierarchy via parent_id. Reconciled against a private predecessor-system audit, not part of this repo (its Account model: 'COA hierarchy, 5 types'). No account seeding/entity-mode behavior is built here (the source's Entity model seeds a starter chart of accounts per books-mode; this package carries plain accounts only -- see dbbasic-package.json's Deferred list). v4: relation.requires update on the parent account and the entity.",
   "fields": [
     {
       "name": "id"
@@ -46,8 +46,8 @@
       "label": "Parent Account",
       "relation": {
         "collection": "fin_accounts",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "update"},
       "help": "Optional self-relation for a parent/child chart-of-accounts hierarchy (e.g. \"Bank Accounts\" under \"Assets\"). Nothing in this package enforces a parent's account_type matches its children's, or guards against a cycle -- the source's own Account model did not enforce either (reconciled against a private predecessor-system audit, not part of this repo), so neither is added here."
     },
     {
@@ -76,8 +76,8 @@
       "label": "Entity",
       "relation": {
         "collection": "entities",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "update"},
       "help": "The set of books this belongs to (65 multi-entity). Optional during rollout; backfilled to the owner's default entity, set by the entity switcher on new writes."
     },
     {

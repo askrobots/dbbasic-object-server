@@ -1,9 +1,9 @@
 {
   "name": "shipment_lines",
   "title": "Shipment Lines",
-  "version": 3,
+  "version": 4,
   "hooks": {"before_write": "hook_shipment_lines"},
-  "description": "What was actually in the box. This is the collection partial fulfillment is derived FROM: cumulative shipped quantity per order line is a fold over these rows, and orders.status (partial/shipped/delivered) is a read of that fold, never a hand-maintained flag. The gate that makes the fold trustworthy lives in hook_shipment_lines: cumulative quantity across every shipment of one order line may never exceed the quantity ordered, refused with all three numbers rather than a shrug. description is STAMPED from the order line at creation so a packing slip printed next year still says what the packer put in the box, even if the product has since been renamed (docs/logic-decisions.md #1).",
+  "description": "What was actually in the box. This is the collection partial fulfillment is derived FROM: cumulative shipped quantity per order line is a fold over these rows, and orders.status (partial/shipped/delivered) is a read of that fold, never a hand-maintained flag. The gate that makes the fold trustworthy lives in hook_shipment_lines: cumulative quantity across every shipment of one order line may never exceed the quantity ordered, refused with all three numbers rather than a shrug. description is STAMPED from the order line at creation so a packing slip printed next year still says what the packer put in the box, even if the product has since been renamed (docs/logic-decisions.md #1). v4: relation.requires update on the shipment, the order line shipped and the product.",
   "fields": [
     {
       "name": "id"
@@ -14,8 +14,8 @@
       "required": true,
       "relation": {
         "collection": "shipments",
-        "display_field": "id"
-      },
+        "display_field": "id",
+     "requires": "update"},
       "label": "Shipment",
       "help": "Set once at creation and not intended to change after -- not schema read_only for the same reason order_lines.order_id is not: a required, client-submitted-at-creation field cannot also be read_only on this platform."
     },
@@ -25,8 +25,8 @@
       "required": true,
       "relation": {
         "collection": "order_lines",
-        "display_field": "description"
-      },
+        "display_field": "description",
+     "requires": "update"},
       "label": "Order Line",
       "help": "Which order line this quantity satisfies. Required, and not merely a cross-reference: without it the over-shipping gate has nothing to count against, and 'we shipped three of something' is not an answer to 'did the customer get what they ordered?'. Plain text rather than a declared relation, so this package can be installed alongside an app-orders that is not there yet -- the hook does the real check and says so in words."
     },
@@ -35,8 +35,8 @@
       "label": "Product",
       "relation": {
         "collection": "products",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "update"},
       "help": "Optional cross-reference to app-catalog's products, mirroring order_lines.product_id. It is what the sale stock move is composed against; a line with no product moves no stock, which is correct for a service or a free-text line that never sat on a shelf."
     },
     {

@@ -1,8 +1,8 @@
 {
   "id": "app-events",
   "name": "Events",
-  "version": "0.2.0",
-  "description": "Calendar events: meetings, workshops, and gatherings with attendees, projects, and search. 0.2.0 deletes the bespoke /calendar page object (a quick-add form around one generator call, no rule in it): the page is a seeded view over one `list` block, the month grid still comes from the events schema (views.list_mode calendar) and the Add panel is the schema's own form, so every field the quick-add strip lacked is now enterable too. The calendar lives at /calendar because /events is the server's built-in event-delivery API.",
+  "version": "0.2.1",
+  "description": "Calendar events: meetings, workshops, and gatherings with attendees, projects, and search. 0.2.0 deletes the bespoke /calendar page object (a quick-add form around one generator call, no rule in it): the page is a seeded view over one `list` block, the month grid still comes from the events schema (views.list_mode calendar) and the Add panel is the schema's own form, so every field the quick-add strip lacked is now enterable too. The calendar lives at /calendar because /events is the server's built-in event-delivery API. 0.2.1: a row a registered user writes could point at anybody's record, because the rules asked only that the new row be the writer's own. Every pointer a non-admin can write now declares relation.requires (events.project_id read), so over the API a row points only at a record its writer may see, or, where it moves money, stock or state of what it points at, may update; a record they may not see is answered like a missing one (docs/permissions-model.md, 'Pointing at a record you may not act on').",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },

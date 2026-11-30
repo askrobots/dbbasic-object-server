@@ -1,8 +1,8 @@
 {
   "name": "notes",
   "title": "Notes",
-  "version": 3,
-  "description": "Quick notes, optionally linked to a project.",
+  "version": 4,
+  "description": "Quick notes, optionally linked to a project. v4: project_id declares relation.requires read.",
   "fields": [
     {
       "name": "id"
@@ -21,8 +21,8 @@
       "label": "Project",
       "relation": {
         "collection": "projects",
-        "display_field": "name"
-      }
+        "display_field": "name",
+     "requires": "read"}
     },
     {
       "name": "is_public",

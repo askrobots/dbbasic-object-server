@@ -1,8 +1,8 @@
 {
   "name": "feed_posts",
   "title": "Feed",
-  "version": 2,
-  "description": "The shared coordination feed for humans and agents: statuses, questions, answers, releases.",
+  "version": 3,
+  "description": "The shared coordination feed for humans and agents: statuses, questions, answers, releases. v3: relation.requires read: a post is filed under a project, and replies to a post, its writer can see.",
   "fields": [
     {
       "name": "id"
@@ -36,16 +36,16 @@
       "label": "Project",
       "relation": {
         "collection": "projects",
-        "display_field": "name"
-      }
+        "display_field": "name",
+     "requires": "read"}
     },
     {
       "name": "in_reply_to",
       "label": "In Reply To",
       "relation": {
         "collection": "feed_posts",
-        "display_field": "body"
-      }
+        "display_field": "body",
+     "requires": "read"}
     },
     {
       "name": "owner_id",

@@ -1,8 +1,8 @@
 {
   "name": "invoice_lines",
   "title": "Invoice Lines",
-  "version": 1,
-  "description": "Line items belonging to one invoice/quote/credit note. line_total_cents and line_tax_cents are stamped by the invoice_totals handler on every create/update/delete. See plan/vocabulary/20-invoice-spec.md.",
+  "version": 2,
+  "description": "Line items belonging to one invoice/quote/credit note. line_total_cents and line_tax_cents are stamped by the invoice_totals handler on every create/update/delete. See plan/vocabulary/20-invoice-spec.md. v2: invoice_id declares relation.requires update. A registered user's own line could be added to anybody's invoice, changing what that customer is billed.",
   "fields": [
     {
       "name": "id"
@@ -13,8 +13,8 @@
       "required": true,
       "relation": {
         "collection": "invoices",
-        "display_field": "number"
-      },
+        "display_field": "number",
+     "requires": "update"},
       "label": "Invoice",
       "help": "Set once at creation and not intended to change after. Not schema read_only -- see dbbasic-package.json's description for why (a required, client-submitted-at-creation field cannot also be read_only on this platform: the server rejects any client submission of a read_only field, even the first one)."
     },

@@ -1,8 +1,8 @@
 {
   "name": "profile_comments",
   "title": "Profile Comments",
-  "version": 1,
-  "description": "Moderated guestbook comments on a public profile. A faithful port of the source system's ProfileComment model: author_name/author_email/author_url plus a pending/approved/rejected moderation status and the submitter's ip_address. v1 posture (see permissions/rules.json and dbbasic-package.json): guestbook posting is signed-in only, not anonymous -- the source's anonymous-submission path needs the anti-abuse stack in plan/vocabulary/02-public-write-hardening-spec.md (rate limits, honeypot, timing token), which this package does not build. The author_name/author_email/author_url fields are carried from the source's anonymous-guestbook shape even though v1 has no anonymous path, so no migration is needed when that path lands.",
+  "version": 2,
+  "description": "Moderated guestbook comments on a public profile. A faithful port of the source system's ProfileComment model: author_name/author_email/author_url plus a pending/approved/rejected moderation status and the submitter's ip_address. v1 posture (see permissions/rules.json and dbbasic-package.json): guestbook posting is signed-in only, not anonymous -- the source's anonymous-submission path needs the anti-abuse stack in plan/vocabulary/02-public-write-hardening-spec.md (rate limits, honeypot, timing token), which this package does not build. The author_name/author_email/author_url fields are carried from the source's anonymous-guestbook shape even though v1 has no anonymous path, so no migration is needed when that path lands. v2: profile_id declares relation.requires read (profiles are public).",
   "fields": [
     {
       "name": "id"
@@ -11,7 +11,7 @@
       "name": "profile_id",
       "type": "relation",
       "required": true,
-      "relation": {"collection": "profiles", "display_field": "display_name"},
+      "relation": {"collection": "profiles", "display_field": "display_name", "requires": "read"},
       "label": "Profile"
     },
     {

@@ -1,8 +1,8 @@
 {
   "name": "files",
   "title": "Files",
-  "version": 3,
-  "description": "File metadata; bytes live outside collections and are served by /api/files/{id} under this record's visibility.",
+  "version": 4,
+  "description": "File metadata; bytes live outside collections and are served by /api/files/{id} under this record's visibility. v4: relation.requires read on the project and task a file is attached to.",
   "fields": [
     {
       "name": "id"
@@ -50,16 +50,16 @@
       "label": "Project",
       "relation": {
         "collection": "projects",
-        "display_field": "name"
-      }
+        "display_field": "name",
+     "requires": "read"}
     },
     {
       "name": "task_id",
       "label": "Task",
       "relation": {
         "collection": "tasks",
-        "display_field": "title"
-      },
+        "display_field": "title",
+     "requires": "read"},
       "help": "Optional attachment link into app-tasks' tasks collection -- a soft reference only, like tasks.json's own template_id -> templates (no install-order dependency declared). Lets a task detail page compose its attached files via a plain 59 `related` block ({\"collection\": \"files\", \"fk_field\": \"task_id\"}) -- files have independent identity/lifecycle (uploaded, downloaded, shared on their own), so this is a true related child, not document-composition."
     },
     {

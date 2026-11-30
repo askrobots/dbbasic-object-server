@@ -1,8 +1,8 @@
 {
   "name": "expenses",
   "title": "Expenses",
-  "version": 3,
-  "description": "Money the business spent, and sometimes money a client owes back. An expense is an accounting fact first and a billable item second, which is why it lives with the books rather than with the invoices: an unbillable expense still costs the company and still belongs in the ledger. It walks the same approval ladder as time (draft -> submitted -> approved -> billed) and for the same reason -- somebody other than the spender says yes before it becomes either a journal entry or a line on a client's bill. paid_by is the field most expense systems get wrong by omitting: a card the company holds and a card an employee holds produce DIFFERENT journals (credit the clearing account, or credit a liability owed back to the person), and guessing from the amount is not a strategy. markup_bps is in basis points to match invoice_lines' tax_rate_bps; it is stamped at approval alongside the billable amount, so re-running a bill can never apply this quarter's markup policy to last quarter's approved costs (docs/logic-decisions.md #1). Approved expenses are frozen: a mistaken one is corrected by a compensating entry or a credit, never by editing the record of what was spent (#5, #8).",
+  "version": 4,
+  "description": "Money the business spent, and sometimes money a client owes back. An expense is an accounting fact first and a billable item second, which is why it lives with the books rather than with the invoices: an unbillable expense still costs the company and still belongs in the ledger. It walks the same approval ladder as time (draft -> submitted -> approved -> billed) and for the same reason -- somebody other than the spender says yes before it becomes either a journal entry or a line on a client's bill. paid_by is the field most expense systems get wrong by omitting: a card the company holds and a card an employee holds produce DIFFERENT journals (credit the clearing account, or credit a liability owed back to the person), and guessing from the amount is not a strategy. markup_bps is in basis points to match invoice_lines' tax_rate_bps; it is stamped at approval alongside the billable amount, so re-running a bill can never apply this quarter's markup policy to last quarter's approved costs (docs/logic-decisions.md #1). Approved expenses are frozen: a mistaken one is corrected by a compensating entry or a credit, never by editing the record of what was spent (#5, #8). v4: relation.requires: update on the ledger account, the invoice it is rebilled on and the entity, read on the project.",
   "fields": [
     {"name": "id"},
     {"name": "description", "type": "text", "required": true, "label": "Description",
@@ -14,10 +14,10 @@
      "help": "What it cost, in integer minor units (docs/logic-decisions.md #10). The cost, not the price to the client."},
     {"name": "currency", "type": "text", "default": "USD", "label": "Currency"},
     {"name": "project_id", "label": "Project",
-     "relation": {"collection": "projects", "display_field": "name"},
+     "relation": {"collection": "projects", "display_field": "name", "requires": "read"},
      "help": "What the spend was for. Required in practice to bill it: an expense with no project has no invoice to land on."},
     {"name": "account_id", "label": "Expense Account",
-     "relation": {"collection": "fin_accounts", "display_field": "name"},
+     "relation": {"collection": "fin_accounts", "display_field": "name", "requires": "update"},
      "help": "Which account to debit. Falls back to the expenses.journal.expense_account setting, so a business that has not built out a chart of accounts still gets a balanced entry."},
     {"name": "paid_by", "type": "enum", "default": "company", "label": "Paid By",
      "enum": ["company", "personal"],
@@ -40,7 +40,7 @@
      },
      "help": "Only the person who spent the money may submit it, and somebody else approves it. Approval is what composes the journal and what makes it billable. billed is terminal -- a disputed expense is a credit on the invoice, not a rewind."},
     {"name": "invoice_id", "label": "Invoice",
-     "relation": {"collection": "invoices", "display_field": "number"},
+     "relation": {"collection": "invoices", "display_field": "number", "requires": "update"},
      "help": "Stamped when billed. An expense already carrying one is never billed again."},
     {"name": "receipt_ref", "type": "text", "label": "Receipt",
      "help": "Where the evidence lives -- a file id, a scan id, a vendor reference. Becomes a relation to scanned documents when document intake lands; kept as free text until then rather than declaring a relation to a collection that does not exist yet."},
@@ -51,7 +51,7 @@
     {"name": "notes", "type": "textarea", "label": "Notes"},
     {"name": "owner_id", "type": "text", "label": "Owner"},
     {"name": "entity_id", "type": "text", "label": "Entity",
-     "relation": {"collection": "entities", "display_field": "name"}},
+     "relation": {"collection": "entities", "display_field": "name", "requires": "update"}},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
   ],
   "unique": [

@@ -1,8 +1,8 @@
 {
   "name": "events",
   "title": "Events",
-  "version": 3,
-  "description": "Calendar events with attendees drawn from contacts.",
+  "version": 4,
+  "description": "Calendar events with attendees drawn from contacts. v4: project_id declares relation.requires read.",
   "fields": [
     {
       "name": "id"
@@ -72,8 +72,8 @@
       "label": "Project",
       "relation": {
         "collection": "projects",
-        "display_field": "name"
-      }
+        "display_field": "name",
+     "requires": "read"}
     },
     {
       "name": "created_at",

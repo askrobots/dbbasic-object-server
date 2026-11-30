@@ -589,6 +589,13 @@ project grants and roles included. Admins pass, as they pass every rule.
   `object_records` and never reach it. An action that writes a child of a
   record it was handed asks `object_access` about that record itself (below).
 
+`tests/test_relation_requires_guard.py` fails when a shipped collection that a
+non-admin principal may create or update has a relation with no `requires`
+and no stated reason (its `EXEMPT`) for going without, and when a writable
+child that a parent rolls up requires less than `update` on it.
+`tests/test_relation_requires_collections.py` probes every declared pointer
+over HTTP as a registered user who owns nothing involved.
+
 ## Objects That Read Storage Directly
 
 A page or action that reads records with `object_records` gets the raw row:

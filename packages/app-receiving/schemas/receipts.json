@@ -1,8 +1,8 @@
 {
   "name": "receipts",
   "title": "Receipts",
-  "version": 1,
-  "description": "What actually turned up on the dock. A receipt is the counterpart of a shipment, pointed the other way: a purchase order says what was ORDERED from a supplier, a receipt says what arrived, and the difference between the two is the discrepancy -- the short delivery, the broken carton, the substituted size -- that has to stay VISIBLE rather than being silently reconciled away by whoever is holding the clipboard. Every system that folds the two facts into one 'received' tick on the PO loses the only evidence a shop has when it argues with a supplier about an invoice, and it loses it at exactly the moment the goods stop being countable. The quantities on receipt_lines are the facts; the purchase order's status is a READ of them (partial when some of what was ordered has arrived, received when all of it has), derived by system_receipt_posting and never hand-typed, the same doctrine app-shipping's shipment lines established for the sales side (docs/logic-decisions.md #1). Each received quantity composes one `purchase` stock move, idempotent by a per-line provenance marker, so a replayed event never puts the same carton on the shelf twice. supplier_reference is THEIR number -- the packing slip or delivery note in the driver's hand -- kept because reconciling a supplier invoice three weeks later is done against that number and nothing else we hold.",
+  "version": 2,
+  "description": "What actually turned up on the dock. A receipt is the counterpart of a shipment, pointed the other way: a purchase order says what was ORDERED from a supplier, a receipt says what arrived, and the difference between the two is the discrepancy -- the short delivery, the broken carton, the substituted size -- that has to stay VISIBLE rather than being silently reconciled away by whoever is holding the clipboard. Every system that folds the two facts into one 'received' tick on the PO loses the only evidence a shop has when it argues with a supplier about an invoice, and it loses it at exactly the moment the goods stop being countable. The quantities on receipt_lines are the facts; the purchase order's status is a READ of them (partial when some of what was ordered has arrived, received when all of it has), derived by system_receipt_posting and never hand-typed, the same doctrine app-shipping's shipment lines established for the sales side (docs/logic-decisions.md #1). Each received quantity composes one `purchase` stock move, idempotent by a per-line provenance marker, so a replayed event never puts the same carton on the shelf twice. supplier_reference is THEIR number -- the packing slip or delivery note in the driver's hand -- kept because reconciling a supplier invoice three weeks later is done against that number and nothing else we hold. v2: relation.requires update on the purchase order received against and the entity.",
   "fields": [
     {
       "name": "id"
@@ -13,8 +13,8 @@
       "required": true,
       "relation": {
         "collection": "orders",
-        "display_field": "number"
-      },
+        "display_field": "number",
+     "requires": "update"},
       "label": "Purchase Order",
       "help": "The PURCHASE order (orders.doc_type = purchase) these goods arrived against, and the provenance link the derived PO status walks back along. A sales order here would be nonsense in the direction goods travel, which is why action_receive_goods refuses one in words. Set once at creation and not intended to change after -- not schema read_only for the same reason order_lines.order_id is not: a required, client-submitted-at-creation field cannot also be read_only on this platform."
     },
@@ -62,8 +62,8 @@
       "label": "Entity",
       "relation": {
         "collection": "entities",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "update"},
       "help": "The set of books this belongs to (65 multi-entity). Optional during rollout, same posture as stock_moves.entity_id and shipments.entity_id."
     },
     {

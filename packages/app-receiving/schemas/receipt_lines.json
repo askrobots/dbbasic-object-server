@@ -1,9 +1,9 @@
 {
   "name": "receipt_lines",
   "title": "Receipt Lines",
-  "version": 2,
+  "version": 3,
   "hooks": {"before_write": "hook_receipt_lines"},
-  "description": "Expected against received against rejected, per ordered thing. This is the collection the discrepancy IS: three columns rather than one, because 'we received 8' is not an answer to 'the supplier billed us for 10'. quantity_expected is what the purchase order line said, stamped here so the sheet still reads correctly after somebody amends the PO; quantity_received is what went onto the shelf and is what composes the `purchase` stock move; quantity_rejected is what physically arrived and is going straight back. The gate that makes the fold trustworthy lives in hook_receipt_lines: cumulative quantity_received across every receipt of one order line may never exceed the quantity ordered, refused with all three numbers rather than a shrug, exactly as hook_shipment_lines does on the sales side. description is STAMPED from the order line at creation so a receiving sheet printed next year still says what the dock actually counted, even if the product has since been renamed (docs/logic-decisions.md #1).",
+  "description": "Expected against received against rejected, per ordered thing. This is the collection the discrepancy IS: three columns rather than one, because 'we received 8' is not an answer to 'the supplier billed us for 10'. quantity_expected is what the purchase order line said, stamped here so the sheet still reads correctly after somebody amends the PO; quantity_received is what went onto the shelf and is what composes the `purchase` stock move; quantity_rejected is what physically arrived and is going straight back. The gate that makes the fold trustworthy lives in hook_receipt_lines: cumulative quantity_received across every receipt of one order line may never exceed the quantity ordered, refused with all three numbers rather than a shrug, exactly as hook_shipment_lines does on the sales side. description is STAMPED from the order line at creation so a receiving sheet printed next year still says what the dock actually counted, even if the product has since been renamed (docs/logic-decisions.md #1). v3: relation.requires update on the receipt, the purchase order line received against and the product whose stock it is.",
   "fields": [
     {
       "name": "id"
@@ -14,8 +14,8 @@
       "required": true,
       "relation": {
         "collection": "receipts",
-        "display_field": "id"
-      },
+        "display_field": "id",
+     "requires": "update"},
       "label": "Receipt",
       "help": "Set once at creation and not intended to change after -- not schema read_only for the same reason order_lines.order_id is not: a required, client-submitted-at-creation field cannot also be read_only on this platform."
     },
@@ -25,8 +25,8 @@
       "required": true,
       "relation": {
         "collection": "order_lines",
-        "display_field": "description"
-      },
+        "display_field": "description",
+     "requires": "update"},
       "label": "Order Line",
       "help": "Which purchase order line these goods satisfy. Required, and not merely a cross-reference: without it the over-receiving gate has nothing to count against, and 'eight of something turned up' is not an answer to 'did the supplier send what we ordered?'. Plain text rather than a declared relation, so this package can be installed alongside an app-orders that is not there yet -- the same reasoning shipment_lines.order_line_id carries, and the hook does the real check and says so in words."
     },
@@ -35,8 +35,8 @@
       "label": "Product",
       "relation": {
         "collection": "products",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "update"},
       "help": "Optional cross-reference to app-catalog's products, mirroring order_lines.product_id. It is what the purchase stock move is composed against; a line with no product moves no stock, which is correct for a service, a delivery charge, or a free-text line that never sat on a shelf."
     },
     {

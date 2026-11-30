@@ -1,8 +1,8 @@
 {
   "id": "app-thread",
   "name": "Thread",
-  "version": "0.1.0",
-  "description": "Generic comments: the thread_comments collection (attachable to a record in any collection via parent_collection/parent_id) plus window.dbbasicThread, the comment widget a collection mounts by declaring capabilities.comments. Replaces per-app comment tables.",
+  "version": "0.1.1",
+  "description": "Generic comments: the thread_comments collection (attachable to a record in any collection via parent_collection/parent_id) plus window.dbbasicThread, the comment widget a collection mounts by declaring capabilities.comments. Replaces per-app comment tables. 0.1.1: a row a registered user writes could point at anybody's record, because the rules asked only that the new row be the writer's own. Every pointer a non-admin can write now declares relation.requires (thread_comments.reply_to_id read), so over the API a row points only at a record its writer may see, or, where it moves money, stock or state of what it points at, may update; a record they may not see is answered like a missing one (docs/permissions-model.md, 'Pointing at a record you may not act on').",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },

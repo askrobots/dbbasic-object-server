@@ -1,8 +1,8 @@
 {
   "id": "app-files",
   "name": "Files",
-  "version": "0.1.0",
-  "description": "User file storage: upload, share, and download files whose visibility is governed by their metadata records. Requires DBBASIC_ENABLE_USER_FILES=true.",
+  "version": "0.1.1",
+  "description": "User file storage: upload, share, and download files whose visibility is governed by their metadata records. Requires DBBASIC_ENABLE_USER_FILES=true. 0.1.1: a row a registered user writes could point at anybody's record, because the rules asked only that the new row be the writer's own. Every pointer a non-admin can write now declares relation.requires (files.project_id read, files.task_id read), so over the API a row points only at a record its writer may see, or, where it moves money, stock or state of what it points at, may update; a record they may not see is answered like a missing one (docs/permissions-model.md, 'Pointing at a record you may not act on').",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },

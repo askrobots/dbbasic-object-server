@@ -1,8 +1,8 @@
 {
   "name": "time_logs",
   "title": "Time Logs",
-  "version": 5,
-  "description": "Work time against tasks. A running timer is a row with is_running true and no ended_at. Server-enforced by /timers/start, /timers/stop, /timers/running (62 - Timer, plan/vocabulary/62-timer-spec.md) -- see packages/app-timers/objects/site/timer_actions.py. v4 makes an entry billable: consulting hours are a usage metric with an APPROVAL GATE, and that gate is the only structural difference between time-and-materials billing and metered cloud billing -- both then run the same meter -> rate -> line -> invoice spine. status walks draft -> submitted -> approved -> billed, and the rate is STAMPED at approval from rate_cards (docs/logic-decisions.md #1), so a rate change next quarter can never reprice work somebody already approved. An approved or billed entry is frozen: correcting it is a compensating entry or a credit on the invoice, never an edit to the evidence of what happened (#5, #8). v5 moves that freeze into the schema: locked_when on approved/billed lets an update change only status, invoice_id and notes and refuses a delete, inside the write lock and for every writer (docs/validation-and-logic.md). The hook carried the same allow-list but never ran on delete, so the person who logged an approved, rated entry could delete it -- and the manager's approval with it.",
+  "version": 6,
+  "description": "Work time against tasks. A running timer is a row with is_running true and no ended_at. Server-enforced by /timers/start, /timers/stop, /timers/running (62 - Timer, plan/vocabulary/62-timer-spec.md) -- see packages/app-timers/objects/site/timer_actions.py. v4 makes an entry billable: consulting hours are a usage metric with an APPROVAL GATE, and that gate is the only structural difference between time-and-materials billing and metered cloud billing -- both then run the same meter -> rate -> line -> invoice spine. status walks draft -> submitted -> approved -> billed, and the rate is STAMPED at approval from rate_cards (docs/logic-decisions.md #1), so a rate change next quarter can never reprice work somebody already approved. An approved or billed entry is frozen: correcting it is a compensating entry or a credit on the invoice, never an edit to the evidence of what happened (#5, #8). v5 moves that freeze into the schema: locked_when on approved/billed lets an update change only status, invoice_id and notes and refuses a delete, inside the write lock and for every writer (docs/validation-and-logic.md). The hook carried the same allow-list but never ran on delete, so the person who logged an approved, rated entry could delete it -- and the manager's approval with it. v6: relation.requires: read on the task, project and rate card time is logged against, update on the invoice it is billed on.",
   "locked_when": [
     {
       "when": {"status": ["approved", "billed"]},
@@ -19,16 +19,16 @@
       "label": "Task",
       "relation": {
         "collection": "tasks",
-        "display_field": "title"
-      }
+        "display_field": "title",
+     "requires": "read"}
     },
     {
       "name": "project_id",
       "label": "Project",
       "relation": {
         "collection": "projects",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "read"},
       "help": "What the hours are billed against. Also half of the rate-card lookup: a rate scoped to this project beats the house default."
     },
     {
@@ -92,13 +92,13 @@
     {
       "name": "rate_card_id",
       "label": "Rate Card",
-      "relation": {"collection": "rate_cards", "display_field": "label"},
+      "relation": {"collection": "rate_cards", "display_field": "label", "requires": "read"},
       "help": "Which card was chosen. Keeps 'why am I being charged this?' answerable years later."
     },
     {
       "name": "invoice_id",
       "label": "Invoice",
-      "relation": {"collection": "invoices", "display_field": "number"},
+      "relation": {"collection": "invoices", "display_field": "number", "requires": "update"},
       "help": "Stamped when the entry is billed. An entry already carrying one is never billed again -- that is what makes re-running the generator safe."
     },
     {

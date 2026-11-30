@@ -1,8 +1,8 @@
 {
   "name": "forum_topics",
   "title": "Forum Topics",
-  "version": 3,
-  "description": "Discussion threads within a forum category. A faithful port of a private predecessor-system's forum topic model, not part of this repo: a views counter, moderation flags (is_pinned/is_locked/is_solved), and AI-summary fields carried but not generated -- see dbbasic-package.json's deferred list.",
+  "version": 4,
+  "description": "Discussion threads within a forum category. A faithful port of a private predecessor-system's forum topic model, not part of this repo: a views counter, moderation flags (is_pinned/is_locked/is_solved), and AI-summary fields carried but not generated -- see dbbasic-package.json's deferred list. v4: category_id declares relation.requires read (categories are public).",
   "fields": [
     {
       "name": "id"
@@ -13,8 +13,8 @@
       "required": true,
       "relation": {
         "collection": "forum_categories",
-        "display_field": "name"
-      },
+        "display_field": "name",
+     "requires": "read"},
       "label": "Category"
     },
     {

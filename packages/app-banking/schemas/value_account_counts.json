@@ -1,13 +1,13 @@
 {
   "name": "value_account_counts",
   "title": "Counts",
-  "version": 2,
+  "version": 3,
   "storage": "append",
-  "description": "Someone counted what was actually there. This is the reconciliation evidence for accounts nobody sends a statement for -- a till, a petty-cash box, a safe -- and it is append-only for the same reason imported bank lines are: a count is an observation made at a moment by a named person, not a figure to revise later (docs/logic-decisions.md #8). The book balance is STAMPED onto the count at the time it was taken, so the variance stays meaningful forever even as later entries move the balance (#1). What makes this different from every other reconciliation in the system is honesty about its own weakness: a count is SELF-CERTIFICATION -- the person counting the till is usually the person who could take from it, which is the oldest fraud pattern there is and precisely what an independent statement protects against. So the count records who counted AND who witnessed, the account can require a witness before a count is accepted (value_accounts.requires_second_attestor), and the assurance a witnessed count carries is rated above an unwitnessed one but still below an independent statement (object_money.assurance_for). A variance composes a real journal -- cash over/short is an expense a business genuinely incurs, and pretending the drawer always balances is how a slow leak stays invisible for years.",
+  "description": "Someone counted what was actually there. This is the reconciliation evidence for accounts nobody sends a statement for -- a till, a petty-cash box, a safe -- and it is append-only for the same reason imported bank lines are: a count is an observation made at a moment by a named person, not a figure to revise later (docs/logic-decisions.md #8). The book balance is STAMPED onto the count at the time it was taken, so the variance stays meaningful forever even as later entries move the balance (#1). What makes this different from every other reconciliation in the system is honesty about its own weakness: a count is SELF-CERTIFICATION -- the person counting the till is usually the person who could take from it, which is the oldest fraud pattern there is and precisely what an independent statement protects against. So the count records who counted AND who witnessed, the account can require a witness before a count is accepted (value_accounts.requires_second_attestor), and the assurance a witnessed count carries is rated above an unwitnessed one but still below an independent statement (object_money.assurance_for). A variance composes a real journal -- cash over/short is an expense a business genuinely incurs, and pretending the drawer always balances is how a slow leak stays invisible for years. v3: relation.requires update on the account counted, the journal it posted and the entity: a count against somebody else's account was a registered user's own row.",
   "fields": [
     {"name": "id"},
     {"name": "value_account_id", "required": true, "label": "Account",
-     "relation": {"collection": "value_accounts", "display_field": "name"}},
+     "relation": {"collection": "value_accounts", "display_field": "name", "requires": "update"}},
     {"name": "counted_on", "type": "date", "required": true, "label": "Counted"},
     {"name": "counted_minor", "type": "integer", "required": true, "label": "Counted Amount",
      "help": "What was actually there, in the account denomination's smallest unit (object_money.py)."},
@@ -19,14 +19,14 @@
     {"name": "witnessed_by", "type": "text", "label": "Witnessed By",
      "help": "The second person who attested. Empty means the count is self-certified, which the reconciliation view rates lower -- and which an account may refuse outright."},
     {"name": "journal_id", "label": "Variance Journal",
-     "relation": {"collection": "fin_journals", "display_field": "description"},
+     "relation": {"collection": "fin_journals", "display_field": "description", "requires": "update"},
      "help": "The over/short entry this count composed, when there was a variance to book."},
     {"name": "book_basis", "type": "text", "read_only": true, "label": "Book Basis",
      "help": "A fingerprint of the posted ledger lines the variance was computed against, stamped only when the count booked a variance. Unique per account, so two counts taken against the SAME books -- a double click, two people at one drawer -- cannot both book the same shortage (v2, 2026-11-28). The second is refused and asked to count again; once the first count's journal lands the books have moved and the fingerprint with them."},
     {"name": "notes", "type": "textarea", "label": "Notes"},
     {"name": "owner_id", "type": "text", "label": "Owner"},
     {"name": "entity_id", "type": "text", "label": "Entity",
-     "relation": {"collection": "entities", "display_field": "name"}},
+     "relation": {"collection": "entities", "display_field": "name", "requires": "update"}},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Recorded"}
   ],
   "unique": [

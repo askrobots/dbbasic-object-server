@@ -1,8 +1,8 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 7,
-  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md.",
+  "version": 8,
+  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read.",
   "fields": [
     {
       "name": "id"
@@ -31,8 +31,8 @@
       "label": "Customer (contact)",
       "relation": {
         "collection": "contacts",
-        "display_field": "first_name"
-      },
+        "display_field": "first_name",
+     "requires": "read"},
       "help": "Optional cross-reference only. The snapshot fields below are what every surface renders -- editing the contact later never rewrites an already-issued document."
     },
     {

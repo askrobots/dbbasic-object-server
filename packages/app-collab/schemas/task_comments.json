@@ -1,8 +1,8 @@
 {
   "name": "task_comments",
   "title": "Task Comments",
-  "version": 1,
-  "description": "Discussion on tasks. project_id is copied from the task so project sharing governs comment visibility.",
+  "version": 2,
+  "description": "Discussion on tasks. project_id is copied from the task so project sharing governs comment visibility. v2: relation.requires read: a comment is on a task, in a project, its writer can see.",
   "fields": [
     {
       "name": "id"
@@ -11,7 +11,7 @@
       "name": "task_id",
       "required": true,
       "label": "Task",
-      "relation": {"collection": "tasks", "display_field": "title"}
+      "relation": {"collection": "tasks", "display_field": "title", "requires": "read"}
     },
     {
       "name": "body",
@@ -23,7 +23,7 @@
     {
       "name": "project_id",
       "label": "Project",
-      "relation": {"collection": "projects", "display_field": "name"}
+      "relation": {"collection": "projects", "display_field": "name", "requires": "read"}
     },
     {
       "name": "owner_id",

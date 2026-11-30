@@ -1,8 +1,8 @@
 {
   "name": "return_authorizations",
   "title": "Return Authorizations",
-  "version": 1,
-  "description": "The paperwork that says a customer MAY send something back, and what happened when they did. A return does not un-ship anything: the outbound shipment is a fact about what left the building on a particular day, in a particular box, and it stays true forever no matter what comes back afterwards (docs/logic-decisions.md #3). So an RMA is its own document REFERENCING the original rather than an edit to it, and the goods coming back are their own shipment with direction=inbound -- the same noun with the sign reversed, which is why the parcel itself has no collection here. What this row adds on top of that shipment is the thing a shipment cannot say: WHO granted the return, WHY the customer asked, WHEN the offer stops being good, and WHICH refund (if any) was issued when somebody finally looked in the box. expires_on is the field that keeps the whole process auditable: an RMA is an offer with a deadline, and goods trickling back six months later against an order everybody has forgotten -- with no line still open to match them to and no refund anybody can justify -- is exactly how a returns process turns into a drawer of unexplained parcels. refund_ref points at 'refunds/{id}' when money went back, and stays blank when it did not, because a restocking-fee-only return, a replacement instead of a refund, and a goodwill restock are all normal outcomes rather than failures worth flagging. The money itself is NOT recomputed here: refunds already exist, already cap themselves at what a payment can give back, and action_disposition_return defers to that gate rather than growing a second opinion about the same ceiling.",
+  "version": 2,
+  "description": "The paperwork that says a customer MAY send something back, and what happened when they did. A return does not un-ship anything: the outbound shipment is a fact about what left the building on a particular day, in a particular box, and it stays true forever no matter what comes back afterwards (docs/logic-decisions.md #3). So an RMA is its own document REFERENCING the original rather than an edit to it, and the goods coming back are their own shipment with direction=inbound -- the same noun with the sign reversed, which is why the parcel itself has no collection here. What this row adds on top of that shipment is the thing a shipment cannot say: WHO granted the return, WHY the customer asked, WHEN the offer stops being good, and WHICH refund (if any) was issued when somebody finally looked in the box. expires_on is the field that keeps the whole process auditable: an RMA is an offer with a deadline, and goods trickling back six months later against an order everybody has forgotten -- with no line still open to match them to and no refund anybody can justify -- is exactly how a returns process turns into a drawer of unexplained parcels. refund_ref points at 'refunds/{id}' when money went back, and stays blank when it did not, because a restocking-fee-only return, a replacement instead of a refund, and a goodwill restock are all normal outcomes rather than failures worth flagging. The money itself is NOT recomputed here: refunds already exist, already cap themselves at what a payment can give back, and action_disposition_return defers to that gate rather than growing a second opinion about the same ceiling. v2: relation.requires update on the order and shipment a return is raised against (its disposition refunds the order's payment).",
   "fields": [
     {
       "name": "id"
@@ -13,8 +13,8 @@
       "required": true,
       "relation": {
         "collection": "orders",
-        "display_field": "number"
-      },
+        "display_field": "number",
+     "requires": "update"},
       "label": "Order",
       "help": "The original sale this return is against, and the provenance link the refund arithmetic walks back along -- what a returned line is worth is what the customer actually paid for it on this order, not what the catalog charges today. Set once at creation and not intended to change after; not schema read_only for the same reason order_lines.order_id is not (a required, client-submitted-at-creation field cannot also be read_only on this platform)."
     },
@@ -23,8 +23,8 @@
       "type": "relation",
       "relation": {
         "collection": "shipments",
-        "display_field": "id"
-      },
+        "display_field": "id",
+     "requires": "update"},
       "label": "Inbound Shipment",
       "help": "The INBOUND shipment this RMA is carried by -- the parcel coming back, raised in `authorized` by action_authorize_return and carrying one shipment line per returned order line. Not required, so a return can be recorded for something that will never be posted (a customer keeping a damaged item we refund anyway), but every RMA the actions raise has one: the lines live there, not here, because they are the same lines a shipment has always had and a second lines collection would only be able to disagree with the first."
     },
