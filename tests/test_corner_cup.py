@@ -346,3 +346,137 @@ def test_a_customer_cannot_void(cafe):
     sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
     status, body = _void(cafe, _line_of(cafe, sale, "tea")["id"], user="cust")
     assert status == 403, body
+
+
+# --- 4. after payment, a correction is a new record citing the item ------------------
+
+
+def _correct(box, line_id, user="cara", **payload):
+    payload.setdefault("quantity", "1")
+    payload.setdefault("reason_code", "wrong_item_by_staff")
+    return box.call(user, "POST", "/objects/action_counter_correct",
+                    {"order_line_id": line_id, **payload})
+
+
+def _paid_sale(box, *items):
+    sale = _sell(box, *items)
+    status, body = box.call("cara", "POST", "/objects/action_counter_pay",
+                            {"order_id": sale["order_id"], "method": "cash"})
+    assert status == 200, body
+    return sale
+
+
+def test_a_cashier_takes_payment_at_the_counter(cafe):
+    """Corner Cup's cashiers had no way to record the money they took
+    except the owner's login. The action takes the open balance and the
+    ledger still refuses a second payment over it."""
+    sale = _sell(cafe, ("soup", "1"))
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_pay",
+                             {"order_id": sale["order_id"], "method": "cash"})
+    assert status == 200 and body["amount_cents"] == 650, body
+    assert _get(cafe, "invoices", sale["invoice_id"])["balance_due_cents"] == "0"
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_pay",
+                             {"invoice_id": sale["invoice_id"], "amount_cents": "100"})
+    assert status == 409, body
+    status, body = cafe.call("cust", "POST", "/objects/action_counter_pay",
+                             {"invoice_id": sale["invoice_id"]})
+    assert status == 403, body
+
+
+def test_a_paid_item_is_refunded_by_a_line_refund_that_cites_it(cafe):
+    """The soup-for-salad case done right: the charge stays as it was, the
+    refund names the item, how many, why and who approved it."""
+    _setting(cafe, "counter.refund_approval_threshold_cents", "1000")
+    sale = _paid_sale(cafe, ("soup", "1"), ("tea", "1"))
+    soup = _line_of(cafe, sale, "soup")
+    status, body = _correct(cafe, soup["id"], note="made salad by mistake")
+    assert status == 200, body
+    refund = _get(cafe, "refunds", body["refund_id"])
+    assert refund["order_line_id"] == soup["id"] and refund["quantity"] == "1"
+    assert refund["amount_cents"] == "650" and refund["reason_code"] == "wrong_item_by_staff"
+    assert refund["invoice_line_id"]
+    assert _get(cafe, "invoice_lines", refund["invoice_line_id"])["order_line_id"] == soup["id"]
+    # The sale itself is untouched: what was charged stays true.
+    assert _get(cafe, "order_lines", soup["id"])["unit_price_cents"] == "650"
+    assert _get(cafe, "invoices", sale["invoice_id"])["total_cents"] == "950"
+    # The same soup cannot be given back twice, by refund or credit note.
+    status, body = _correct(cafe, soup["id"])
+    assert status == 409 and "already corrected" in body["error"], body
+    status, body = _correct(cafe, soup["id"], settle="credit_note")
+    assert status == 409, body
+
+
+def test_a_cashier_needs_a_managers_approval_above_the_threshold(cafe):
+    _setting(cafe, "counter.refund_approval_threshold_cents", "500")
+    sale = _paid_sale(cafe, ("soup", "1"))
+    soup = _line_of(cafe, sale, "soup")
+    status, body = _correct(cafe, soup["id"])
+    assert status == 403 and body["approval_required"] is True, body
+    assert _rows(cafe, "refunds") == []
+    # A cashier cannot approve themselves.
+    status, body = cafe.call("cara", "POST", "/collections/counter_approvals/records",
+                             {"kind": "refund", "order_line_id": soup["id"],
+                              "max_amount_cents": "650"})
+    assert status == 403, body
+    status, approval = cafe.call("lee", "POST", "/collections/counter_approvals/records",
+                                 {"kind": "refund", "order_line_id": soup["id"],
+                                  "max_amount_cents": "650", "reason_code": "quality"})
+    assert status == 201, approval
+    approval_id = approval["record"]["id"] if "record" in approval else approval["id"]
+    status, body = _correct(cafe, soup["id"], approval_id=approval_id, reason_code="quality")
+    assert status == 200, body
+    assert body["approved_by"] == "lee"
+    refund = _get(cafe, "refunds", body["refund_id"])
+    assert refund["approved_by"] == "lee" and refund["approval_id"] == approval_id
+    assert _get(cafe, "counter_approvals", approval_id)["used_for"] == f"refunds/{refund['id']}"
+
+
+def test_a_manager_corrects_without_asking_anybody_and_is_named_the_approver(cafe):
+    sale = _paid_sale(cafe, ("soup", "1"))
+    status, body = _correct(cafe, _line_of(cafe, sale, "soup")["id"], user="mo")
+    assert status == 200, body
+    assert _get(cafe, "refunds", body["refund_id"])["approved_by"] == "mo"
+
+
+def test_a_credit_note_names_the_invoice_and_the_item_it_credits(cafe):
+    sale = _paid_sale(cafe, ("tea", "2"))
+    tea = _line_of(cafe, sale, "tea")
+    status, body = _correct(cafe, tea["id"], user="mo", settle="credit_note",
+                            reason_code="quality")
+    assert status == 200, body
+    note = _get(cafe, "invoices", body["credit_note_id"])
+    assert note["doc_type"] == "credit_note" and note["credits_invoice_id"] == sale["invoice_id"]
+    assert note["total_cents"] == "300" and note["reason_code"] == "quality"
+    [credit_line] = _lines(cafe, "invoice_lines", "invoice_id", note["id"])
+    assert credit_line["order_line_id"] == tea["id"] and credit_line["line_total_cents"] == "300"
+    # One tea left to correct, and no more.
+    status, body = _correct(cafe, tea["id"], user="mo", quantity="2")
+    assert status == 409, body
+    status, body = _correct(cafe, tea["id"], user="mo", quantity="1")
+    assert status == 200, body
+
+
+def test_an_unpaid_item_is_voided_not_corrected(cafe):
+    sale = _sell(cafe, ("soup", "1"))
+    status, body = _correct(cafe, _line_of(cafe, sale, "soup")["id"], user="mo")
+    assert status == 409 and "void" in body["error"], body
+
+
+def test_a_refund_cannot_cite_an_item_of_another_sale_or_more_than_was_sold(cafe):
+    """The ceiling is the ledger's locked check, so it holds for a
+    manager's refund over the plain records API too."""
+    first = _paid_sale(cafe, ("soup", "1"))
+    second = _paid_sale(cafe, ("tea", "1"))
+    payment = next(p for p in _rows(cafe, "payments") if p["invoice_id"] == first["invoice_id"])
+    tea = _line_of(cafe, second, "tea")
+    status, body = cafe.call("mo", "POST", "/collections/refunds/records",
+                             {"payment_id": payment["id"], "amount_cents": "300",
+                              "refunded_on": "2026-11-30", "order_line_id": tea["id"],
+                              "quantity": "1"})
+    assert status == 409 and "not on the order" in body["error"], body
+    soup = _line_of(cafe, first, "soup")
+    status, body = cafe.call("mo", "POST", "/collections/refunds/records",
+                             {"payment_id": payment["id"], "amount_cents": "300",
+                              "refunded_on": "2026-11-30", "order_line_id": soup["id"],
+                              "quantity": "2"})
+    assert status == 409 and "more than was sold" in body["error"], body

@@ -1932,6 +1932,7 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
                               f"is in {credited.get('currency')}.")
             partner = partner or _text(sent["partner_domain"])
             refs.append({"id": _text(sent["document_id"]), "type": "invoice"})
+            _cite_credited_lines(base, body, lines, credits)
         return doc_type, partner, body, refs
     if collection == "supplier_bills":
         raise Refusal(409, "send_the_payment",
@@ -1958,6 +1959,22 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
             refs.append({"id": _text(sent["document_id"]), "type": "purchase_order"})
         return "receipt", partner, body, refs
     raise Refusal(400, "not_sendable", f"Nothing is sent from {collection} records.")
+
+
+def _cite_credited_lines(base: str, body: dict[str, Any], lines: list[Mapping[str, Any]],
+                         credited_invoice_id: str) -> None:
+    """A credit-note line that says which line of the credited invoice it
+    gives back (invoice_lines.credits_line_id: app-counter stamps it, staff
+    may set it on a hand-made one) is sent with ref_line_id naming that line
+    -- its line_id in the invoice document the customer's box already holds.
+    A line naming no line, or a line of some other invoice, is sent without
+    one rather than pointing at something the other box never received."""
+    credited = {_text(l["id"]) for l in _record_lines(base, "invoice_lines", "invoice_id",
+                                                       credited_invoice_id)}
+    for entry, line in zip(body["lines"], lines):
+        ref = _text(line.get("credits_line_id"))
+        if ref and ref in credited and ex.valid_id(ref):
+            entry["ref_line_id"] = ref
 
 
 def _compose_remittance(base: str, payment: Mapping[str, Any]

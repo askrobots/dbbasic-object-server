@@ -218,6 +218,15 @@ What goes on the wire is:
    (staff who may record a payment: `role:manager` or an admin).
 9. A credit note: an `invoices` row with `doc_type: credit_note` and
    `credits_invoice_id`; sending it applies it to that invoice on both boxes.
+   There is one credit-note model. A credit note issued at the counter
+   (`action_counter_correct`, settle `credit_note`: it cites the order line,
+   carries a reason code and an approval, and never credits more than was
+   sold) is the same kind of row, already applied by its own
+   `invoice_credits` row (source `counter`), and is sent the same way. A
+   credit-note line that names the credited invoice's line
+   (`invoice_lines.credits_line_id`, stamped by the counter, settable by
+   staff) is sent with `ref_line_id` naming it. A line of an invoice that
+   was sent is not voided at the counter: it is credited.
 10. A confirmation that differs from your order is attention, listing each
    line. Decide: `POST /objects/action_exchange_resolve {"inbox_id": "...",
    "decision": "accept"}` (or `"reject"`). To refuse any received document:
@@ -309,7 +318,9 @@ the bank match was a person's confirmation.
   - a credit note made by hand and never sent has no `invoice_credits` row
     and still reads its total as a balance due until someone applies it (the
     formula language cannot branch on `doc_type`, so the application row is
-    what zeroes it);
+    what zeroes it). One issued at the counter (app-counter's
+    `action_counter_correct`) is applied in the act that issues it (source
+    `counter`), so it nets at once; sending it later applies nothing twice;
   - rejecting an amended confirmation is recorded here and not sent to the
     seller; a counter-offer is a new purchase order;
   - with the totals reactions off a seller who edits lines must restamp the

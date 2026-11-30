@@ -62,7 +62,10 @@ def test_the_ceilings_are_locked_checks_and_the_sequences_are_retired():
     (refundable,) = refunds["locked_checks"]
     assert (refundable["object"], refundable["function"], refundable["lock"]) == (
         "hook_refunds", "LOCKED_CHECK", "ledger")
-    assert refundable["reads"] == ["payments"]
+    # payments for the headroom; the rest since refunds v6 for the line a
+    # refund cites (on the bill's order, never more than was sold).
+    assert refundable["reads"] == ["payments", "order_lines", "orders", "invoices",
+                                   "invoice_lines"]
     # The v3 sequence columns stay (no data dropped); nothing constrains them.
     for schema, name in ((payments, "invoice_seq"), (refunds, "payment_seq")):
         assert "unique" not in schema

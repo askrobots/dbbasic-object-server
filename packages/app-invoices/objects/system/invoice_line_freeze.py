@@ -34,6 +34,29 @@ def _invoice(invoice_id, base):
         return None
 
 
+def _rows(collection, base):
+    try:
+        return object_records.read_collection_records(collection, base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        return []
+
+
+def _credit_ceiling(record, base):
+    """A credit-note line citing an order line must not, with the refunds
+    and other credit-note lines citing it, correct more than was sold: a
+    refund and a credit note for the same soup are one correction made
+    twice. Raises on an unreadable collection (the caller answers 503)."""
+    line_id = object_corrections.text(record.get("order_line_id"))
+    if not line_id:
+        return None
+    line = next((row for row in _rows("order_lines", base)
+                 if object_corrections.text(row.get("id")) == line_id), None)
+    already = object_corrections.corrected_quantity(
+        line_id, refunds=_rows("refunds", base), invoices=_rows("invoices", base),
+        invoice_lines=_rows("invoice_lines", base))
+    return object_corrections.ceiling_refusal(line, record.get("quantity"), already)
+
+
 def LOCKED_CHECK(request):
     action = request.get("action")
     record = request.get("record") or {}
@@ -51,6 +74,9 @@ def LOCKED_CHECK(request):
         worst = None
         for invoice_id in sorted(i for i in invoice_ids if i):
             invoice = _invoice(invoice_id, base)
+            if invoice and text(invoice.get("doc_type")) == "credit_note" and action == "create":
+                worst = worst or _credit_ceiling(record, base)
+                continue
             if not object_corrections.is_bill(invoice):
                 continue
             refusal = object_corrections.line_refusal(

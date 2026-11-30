@@ -298,3 +298,80 @@ def voided(line: Mapping[str, Any], *, when: str, reason_code: str, by: str,
         if field in have and text(line.get(field)) not in ("",):
             out[field] = "0"
     return {k: v for k, v in out.items() if k in have}
+
+
+# --- corrections after payment cite the line, and never exceed it ----------------
+
+
+def corrected_quantity(order_line_id: str, *, refunds: Iterable[Mapping[str, Any]],
+                       invoices: Iterable[Mapping[str, Any]],
+                       invoice_lines: Iterable[Mapping[str, Any]],
+                       exclude_refund_id: str = "",
+                       exclude_invoice_line_id: str = "") -> Decimal:
+    """How much of an order line has already been corrected: the quantity
+    of refunds citing it plus the quantity on credit-note lines citing it
+    (credit notes not voided). A refund and a credit note for the same unit
+    are the same correction made twice."""
+    order_line_id = text(order_line_id)
+    total = Decimal("0")
+    for row in refunds:
+        if (text(row.get("order_line_id")) == order_line_id
+                and text(row.get("id")) != text(exclude_refund_id)):
+            total += qty(row.get("quantity"))
+    credit_notes = {text(inv.get("id")) for inv in invoices
+                    if text(inv.get("doc_type")) == "credit_note"
+                    and text(inv.get("status")).lower() != "void"}
+    for row in invoice_lines:
+        if (text(row.get("order_line_id")) == order_line_id
+                and text(row.get("invoice_id")) in credit_notes
+                and text(row.get("id")) != text(exclude_invoice_line_id)):
+            total += qty(row.get("quantity"))
+    return total
+
+
+def ceiling_refusal(order_line: Mapping[str, Any] | None, wanted: Any, already: Decimal) -> str | None:
+    """A correction of `wanted` units of a line that already had `already`
+    corrected: refused when it is not a positive quantity or would correct
+    more than was sold."""
+    if order_line is None:
+        return "The order line this correction cites does not exist."
+    want = qty(wanted)
+    if want <= 0:
+        return "A correction that cites a line says how many of it (a quantity above zero)."
+    sold = qty(order_line.get("quantity"))
+    if already + want > sold:
+        return (f"{text(order_line.get('description')) or 'This line'} sold "
+                f"{fmt_qty(sold)}; {fmt_qty(already)} already corrected, so "
+                f"{fmt_qty(want)} more would correct more than was sold.")
+    return None
+
+
+def correction_amount(order_line: Mapping[str, Any], quantity: Any) -> int:
+    """What `quantity` units of a line were charged, priced the way the
+    line was (object_lines.line_amounts: modifier, line discount, the
+    line's own tax), the same rule app-returns refunds by. Tax the
+    document computed over the whole bill is not apportioned here: that is
+    the owner's open tax-basis decision, so a line correction gives back
+    the line's net plus only the tax the line itself states."""
+    import object_lines
+    amounts = object_lines.line_amounts({**dict(order_line), "quantity": text(quantity)})
+    return amounts["line_total_cents"] + amounts["line_tax_cents"]
+
+
+def approval_refusal(approval: Mapping[str, Any] | None, *, kind: str, order_line_id: str,
+                     amount: int, caller: str) -> str | None:
+    """Does this counter_approvals row approve this correction?"""
+    if approval is None:
+        return "That approval does not exist."
+    if text(approval.get("used_at")):
+        return "That approval has already been used."
+    if text(approval.get("kind")) not in (kind, "correction"):
+        return f"That approval is for a {text(approval.get('kind'))}, not a {kind.replace('_', ' ')}."
+    if text(approval.get("order_line_id")) and text(approval.get("order_line_id")) != text(order_line_id):
+        return "That approval is for a different item."
+    if cents(approval.get("max_amount_cents")) < amount:
+        return (f"That approval covers up to {cents(approval.get('max_amount_cents'))}; this "
+                f"correction is {amount}.")
+    if text(approval.get("owner_id")) == text(caller):
+        return "An approval is given by somebody other than the person asking for it."
+    return None

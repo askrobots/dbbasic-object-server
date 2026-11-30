@@ -1,8 +1,8 @@
 {
   "name": "invoice_lines",
   "title": "Invoice Lines",
-  "version": 5,
-  "description": "Line items belonging to one invoice/quote/credit note. line_total_cents and line_tax_cents are stamped by the invoice_totals handler on every create/update/delete. See plan/vocabulary/20-invoice-spec.md. v2: invoice_id declares relation.requires update. A registered user's own line could be added to anybody's invoice, changing what that customer is billed. v3: what a line charges is staff's to set. A line on a customer-owned invoice (checkout, the subscription biller) is owned by that customer, and v2 let them PUT unit_price_cents=0 and have the totals handler restate the bill. invoice_id and every quantity, price, rate and stamped amount are field permissions {edit: role:manager, role:admin; default: read}; the totals handler writes in process and is untouched. v4: unit_code (UN/ECE Rec 20), staff-only like quantity, sent with the line to a partner's box. v5 freezes a billed line: the locked check settled_line (system_invoice_line_freeze, lock ledger, rule shared with order_lines in object_corrections) refuses any priced change or delete once money has been received, and anything but a void once the invoice is issued; lines may still be added to an issued unpaid invoice, never to a paid one. order_line_id links a line to the order line it bills. unit_code (what the quantity counts) is a term of the sale and freezes with the quantity; partner_line_id is a reference and does not.",
+  "version": 6,
+  "description": "Line items belonging to one invoice/quote/credit note. line_total_cents and line_tax_cents are stamped by the invoice_totals handler on every create/update/delete. See plan/vocabulary/20-invoice-spec.md. v2: invoice_id declares relation.requires update. A registered user's own line could be added to anybody's invoice, changing what that customer is billed. v3: what a line charges is staff's to set. A line on a customer-owned invoice (checkout, the subscription biller) is owned by that customer, and v2 let them PUT unit_price_cents=0 and have the totals handler restate the bill. invoice_id and every quantity, price, rate and stamped amount are field permissions {edit: role:manager, role:admin; default: read}; the totals handler writes in process and is untouched. v4: unit_code (UN/ECE Rec 20), staff-only like quantity, sent with the line to a partner's box. v5 freezes a billed line: the locked check settled_line (system_invoice_line_freeze, lock ledger, rule shared with order_lines in object_corrections) refuses any priced change or delete once money has been received, and anything but a void once the invoice is issued; lines may still be added to an issued unpaid invoice, never to a paid one. order_line_id links a line to the order line it bills. unit_code (what the quantity counts) is a term of the sale and freezes with the quantity; partner_line_id is a reference and does not. v6: credits_line_id, on a credit note's line the credited invoice's line (one credit-note model: the counter's and the exchange's credit notes cite the same way).",
   "fields": [
     {
       "name": "id"
@@ -158,6 +158,22 @@
       "description": "The order line this invoice line bills (stamped by app-shop's checkout). It is how a void removes a line from the order and its invoice together, and how a correction cites what it corrects; before it existed the two documents were linked only by matching descriptions, and drifted."
     },
     {
+      "name": "credits_line_id",
+      "type": "text",
+      "label": "Credits line",
+      "validation": {
+        "max_length": 64
+      },
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:admin"
+        ],
+        "default": "read"
+      },
+      "description": "On a credit note's line: the line of the credited invoice (invoices.credits_invoice_id) it gives back. app-counter's action_counter_correct stamps it with order_line_id; on a hand-made credit note staff may set it. Sending the credit note through the exchange carries it as the line's ref_line_id, so the customer's box knows which line of the invoice it already holds is credited."
+    },
+    {
       "name": "voided_at",
       "type": "datetime",
       "read_only": true,
@@ -225,7 +241,9 @@
       "function": "LOCKED_CHECK",
       "reads": [
         "invoices",
-        "payments"
+        "payments",
+        "refunds",
+        "order_lines"
       ],
       "lock": "ledger",
       "on": {

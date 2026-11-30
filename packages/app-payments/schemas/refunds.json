@@ -1,9 +1,9 @@
 {
   "name": "refunds",
   "title": "Refunds",
-  "version": 5,
+  "version": 6,
   "storage": "append",
-  "description": "A refund is a new compensating record pointing at its payment -- never an edit (docs/logic-decisions.md #3). invoice_id is STAMPED by the hook from the payment (stamp doctrine #1) so invoices can roll refunds up directly; the hook also enforces refund <= payment minus prior refunds. v2: the hook gated create only while the owner could PUT and DELETE, so a refund could be raised past its payment, edited negative, re-pointed at another invoice, or deleted and issued again. hook_refunds now refuses an edit of anything but `reason`, and any delete, for anybody who is not an admin (an admin's edit passes the same gate as a create), and amount_cents carries validation.min 1 so no writer can store a refund of zero or less. v3 adds payment_seq, unique per payment: the order in which refunds landed on their payment. The refundable amount is checked in a hook, before the write lock, so two refunds submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number. v4 retires it: refund <= payment minus the other refunds, not against a bounced payment, and invoice_id equal to the payment's, are a locked check (locked_checks.refundable -> hook_refunds.LOCKED_CHECK) that object_records calls inside the write lock for EVERY writer, holding the ledger lock every write to payments also takes -- so a refund written below the hook, an admin's edit, and a payment bounced or lowered while a refund is in flight are all decided against the ledger as it is when the refund lands. The unique constraint is gone; payment_seq stays as a column (no data dropped), no longer stamped, and blanked when a client sends one. v5: payment_id declares relation.requires update. A registered user's refund needed only its own owner_id to be theirs, so anybody signed in could refund anybody's payment up to its full headroom (the ceiling held; whose payment it was did not). Over the API a refund now needs a writer the engine would let update the payment it refunds -- the person who recorded the payment, an admin, or a role granted it. invoice_id is not checked separately: the hook stamps it from the payment and the locked check refuses any other value.",
+  "description": "A refund is a new compensating record pointing at its payment -- never an edit (docs/logic-decisions.md #3). invoice_id is STAMPED by the hook from the payment (stamp doctrine #1) so invoices can roll refunds up directly; the hook also enforces refund <= payment minus prior refunds. v2: the hook gated create only while the owner could PUT and DELETE, so a refund could be raised past its payment, edited negative, re-pointed at another invoice, or deleted and issued again. hook_refunds now refuses an edit of anything but `reason`, and any delete, for anybody who is not an admin (an admin's edit passes the same gate as a create), and amount_cents carries validation.min 1 so no writer can store a refund of zero or less. v3 adds payment_seq, unique per payment: the order in which refunds landed on their payment. The refundable amount is checked in a hook, before the write lock, so two refunds submitted at once each passed without seeing the other; the hook now stamps the next number from the same read it summed, and the constraint (inside the lock) refuses whichever write no longer holds the next number. v4 retires it: refund <= payment minus the other refunds, not against a bounced payment, and invoice_id equal to the payment's, are a locked check (locked_checks.refundable -> hook_refunds.LOCKED_CHECK) that object_records calls inside the write lock for EVERY writer, holding the ledger lock every write to payments also takes -- so a refund written below the hook, an admin's edit, and a payment bounced or lowered while a refund is in flight are all decided against the ledger as it is when the refund lands. The unique constraint is gone; payment_seq stays as a column (no data dropped), no longer stamped, and blanked when a client sends one. v5: payment_id declares relation.requires update. A registered user's refund needed only its own owner_id to be theirs, so anybody signed in could refund anybody's payment up to its full headroom (the ceiling held; whose payment it was did not). Over the API a refund now needs a writer the engine would let update the payment it refunds -- the person who recorded the payment, an admin, or a role granted it. invoice_id is not checked separately: the hook stamps it from the payment and the locked check refuses any other value. v6 cites what it corrects (Corner Cup, a Haiku simulation of a counter cafe, found refunds carrying no line, only reason text): order_line_id, invoice_line_id and quantity say which item and how many; reason_code is a correction_reasons code; approval_id and approved_by say who allowed it; goodwill_id names the goodwill record a kindness pays out. The locked check also refuses a cited line that is not on the refunded invoice's order and a quantity that would correct more of the line than was sold (refunds and credit-note lines counted together). Like every refund field they are frozen after the write.",
   "fields": [
     {"name": "id"},
     {"name": "payment_id", "subject": "relation", "required": true, "label": "Payment",
@@ -17,6 +17,20 @@
     {"name": "refunded_on", "type": "date", "required": true, "label": "Refunded"},
     {"name": "payment_seq", "type": "integer", "label": "Sequence on payment",
      "help": "Retired in v4: refunds recorded under v3 carry the order they landed on their payment; newer ones are blank. Nothing reads it, and nobody edits it."},
+    {"name": "order_line_id", "type": "text", "label": "Order line", "validation": {"max_length": 64},
+     "help": "The order line this refund corrects (a line refund). Refused when the line is not on the refunded invoice's order, or when this quantity, with the refunds and credit notes already citing the line, would correct more than was sold. Blank for a refund that corrects no line (goodwill, a whole bill)."},
+    {"name": "invoice_line_id", "type": "text", "label": "Invoice line", "validation": {"max_length": 64},
+     "help": "The invoice line that billed it, when there is one."},
+    {"name": "quantity", "type": "number", "label": "Quantity",
+     "help": "How many of the line this refund gives back. Required with order_line_id."},
+    {"name": "reason_code", "type": "text", "label": "Reason code", "validation": {"max_length": 64},
+     "help": "A correction_reasons code (app-counter): wrong_item_by_staff, quality, goodwill... `reason` stays the free text."},
+    {"name": "approval_id", "type": "text", "label": "Approval", "validation": {"max_length": 64},
+     "help": "The counter_approvals row a manager gave for this refund, when the person refunding needed one."},
+    {"name": "approved_by", "type": "text", "label": "Approved by", "validation": {"max_length": 120},
+     "help": "Who approved it: the manager who gave the approval, or the manager who refunded."},
+    {"name": "goodwill_id", "type": "text", "label": "Goodwill", "validation": {"max_length": 64},
+     "help": "The goodwill record this refund pays out, when the money back is a kindness and the charge was right (app-counter)."},
     {"name": "owner_id", "type": "text"},
     {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
   ],
@@ -26,9 +40,9 @@
     {"name": "refundable",
      "object": "hook_refunds",
      "function": "LOCKED_CHECK",
-     "reads": ["payments"],
+     "reads": ["payments", "order_lines", "orders", "invoices", "invoice_lines"],
      "lock": "ledger",
-     "on": {"create": true, "update": ["amount_cents", "invoice_id", "payment_id"], "delete": false}}
+     "on": {"create": true, "update": ["amount_cents", "invoice_id", "payment_id", "order_line_id", "quantity"], "delete": false}}
   ],
   "hooks": {"before_write": "hook_refunds"}
 }

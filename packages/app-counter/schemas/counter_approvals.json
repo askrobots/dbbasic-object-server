@@ -1,0 +1,30 @@
+{
+  "name": "counter_approvals",
+  "title": "Counter Approvals",
+  "version": 1,
+  "description": "A manager's yes to a correction a cashier may not make alone: a refund or credit note above the store threshold (counter.refund_approval_threshold_cents), one citing a reason code marked needs_manager, goodwill, a remake. The approver is the row's owner -- the server stamps owner_id with whoever created it and refuses a create that names somebody else -- and only shift leads, managers and the owner may create one, so the row existing is the approval. It is single use: the action that spends it stamps used_at and used_for with a compare-and-set, so one yes cannot pay out twice. Nobody edits or deletes an approval afterwards (the owner fallback is off); a mistaken one is simply never used. Corner Cup (a Haiku simulation of a counter cafe) found refunds and post-payment edits with no approval at all.",
+  "views": {
+    "list_mode": "table",
+    "list_fields": ["created_at", "kind", "max_amount_cents", "reason_code", "owner_id", "used_at"]
+  },
+  "forms": {
+    "default": {"fields": ["kind", "order_line_id", "max_amount_cents", "reason_code", "note"]}
+  },
+  "fields": [
+    {"name": "id"},
+    {"name": "kind", "type": "enum", "required": true, "default": "correction", "label": "Approves",
+     "enum": ["correction", "refund", "credit_note", "goodwill", "remake"],
+     "description": "What it approves; correction covers a refund or a credit note."},
+    {"name": "order_line_id", "type": "text", "label": "Order line", "validation": {"max_length": 64},
+     "description": "The item it approves a correction of. Blank approves any item (goodwill on a visit)."},
+    {"name": "max_amount_cents", "type": "integer", "required": true, "default": "0", "label": "Up to (cents)",
+     "validation": {"min": 0}},
+    {"name": "reason_code", "type": "text", "label": "Reason code", "validation": {"max_length": 64}},
+    {"name": "note", "type": "text", "label": "Note", "validation": {"max_length": 300}},
+    {"name": "used_at", "type": "datetime", "read_only": true, "label": "Used at"},
+    {"name": "used_for", "type": "text", "read_only": true, "label": "Used for",
+     "validation": {"max_length": 200}},
+    {"name": "owner_id", "type": "text", "label": "Approved by"},
+    {"name": "created_at", "type": "datetime", "read_only": true}
+  ]
+}

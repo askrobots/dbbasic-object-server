@@ -300,4 +300,51 @@ def LOCKED_CHECK(request):
         return {"error": (f"A refund's invoice is its payment's invoice ({invoice_id or 'none'}), "
                           f"not {_stored(record.get('invoice_id')) or 'blank'}. Nothing was "
                           "recorded."), "status": 409}
+    return _line_ceiling(action, record, existing, invoice_id, base)
+
+
+def _line_ceiling(action, record, existing, invoice_id, base):
+    """A refund that cites an order line (refunds v6, the Corner Cup
+    finding: refunds carried no line, only reason text) must cite a line
+    of the order its invoice bills, and with the refunds and credit notes
+    already citing that line must not correct more than was sold. Decided
+    here, inside the ledger lock, so two cashiers refunding the same soup
+    at once cannot both give it back."""
+    line_id = _stored(record.get("order_line_id")).strip()
+    if not line_id:
+        return None
+    if action == "update" and line_id == _stored(existing.get("order_line_id")).strip() \
+            and _stored(record.get("quantity")) == _stored(existing.get("quantity")):
+        return None
+    import object_collections
+    import object_corrections
+
+    def rows(collection):
+        try:
+            return object_records.read_collection_records(collection, base_dir=base)
+        except object_collections.CollectionNotFoundError:
+            return []
+
+    try:
+        line = next((row for row in rows("order_lines") if _stored(row.get("id")) == line_id), None)
+        invoices = rows("invoices")
+        invoice = next((row for row in invoices if _stored(row.get("id")) == invoice_id), None)
+        order = next((row for row in rows("orders")
+                      if line and _stored(row.get("id")) == _stored(line.get("order_id"))), None)
+        already = object_corrections.corrected_quantity(
+            line_id, refunds=rows("refunds"), invoices=invoices,
+            invoice_lines=rows("invoice_lines"), exclude_refund_id=_stored(existing.get("id")))
+    except Exception:
+        return _unreadable("The order line this refund cites")
+    if line is None:
+        return {"error": f"Order line {line_id} does not exist. Nothing was recorded.",
+                "status": 409}
+    bills = {_stored(b.get("id")) for b in object_corrections.bills_for_order(order, [invoice] if invoice else [])}
+    if invoice_id not in bills:
+        return {"error": (f"Order line {line_id} is not on the order invoice {invoice_id or 'none'} "
+                          f"bills, so this refund cannot cite it. Nothing was recorded."),
+                "status": 409}
+    refusal = object_corrections.ceiling_refusal(line, record.get("quantity"), already)
+    if refusal:
+        return {"error": refusal + " Nothing was recorded.", "status": 409}
     return None
