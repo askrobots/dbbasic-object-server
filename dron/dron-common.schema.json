@@ -1,0 +1,432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DRON common definitions",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it: collections and their fields, validation, state machines, permissions, and the queues that need a person. These are the definitions the other DRON schemas share: names, the $-variables, and the row-filter language that permission rules, transition guards and attention counts all use. DRON 0.1.",
+  "$defs": {
+    "fieldName": {
+      "title": "Field name",
+      "description": "A field (column) name: a letter or underscore, then letters, digits and underscores, at most 64 characters. Example: \"owner_id\".",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+    },
+    "collectionName": {
+      "title": "Collection or object name",
+      "description": "The name of a collection, or of an installed object: letters, digits and underscores, 1 to 64 characters. Example: \"time_logs\".",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]{1,64}$"
+    },
+    "packageId": {
+      "title": "Package id",
+      "description": "A package identifier: starts with a lowercase letter, then lowercase letters, digits, underscores and hyphens, at most 64 characters. Example: \"app-invoices\".",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "slug": {
+      "title": "Registry id",
+      "description": "An id that becomes a record id in a registry (a schedule, a nav entry, an attention source): starts with a lowercase letter, then lowercase letters, digits and underscores. Example: \"scans_to_confirm\".",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "relativePath": {
+      "title": "Package-relative path",
+      "description": "A path inside the package directory. It must not be absolute and must not contain a '..' segment. Example: \"schemas/invoices.json\".",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/]",
+      "not": {
+        "pattern": "(^|/)\\.\\.(/|$)"
+      }
+    },
+    "nonBlankText": {
+      "title": "Non-blank text",
+      "description": "Text with at least one character that is not whitespace.",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "variable": {
+      "title": "$-variable",
+      "description": "A name the engine fills in per viewer when it evaluates a rule. $user_id and $account_id are the viewer's ids; $accessible_projects, $owned_projects and $writable_projects are sets of project ids; $shared_records and $writable_shared_records are the ids of this collection's records shared with the viewer. A $-variable that resolves to nothing (an anonymous viewer has no $user_id) matches no row. Any other string starting with $ is NOT a variable: the engine reads it as a literal that never matches, which is why DRON refuses it.",
+      "enum": [
+        "$user_id",
+        "$account_id",
+        "$accessible_projects",
+        "$owned_projects",
+        "$writable_projects",
+        "$shared_records",
+        "$writable_shared_records"
+      ]
+    },
+    "filterString": {
+      "title": "Literal or $-variable",
+      "description": "A string compared exactly with the stored text of a field: either a literal (\"approved\", \"true\", or \"\" for blank) or one of the $-variables. A literal may not start with $. Booleans are stored as the strings \"true\" and \"false\".",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^(?!\\$)"
+        },
+        {
+          "$ref": "#/$defs/variable"
+        }
+      ]
+    },
+    "filterScalar": {
+      "title": "Row-filter operand",
+      "description": "What a row-filter condition compares a field against: a string literal, a $-variable, or a number (compared as its text, so 5 means \"5\"). A boolean is not an operand: write \"true\" or \"false\".",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/filterString"
+        },
+        {
+          "type": "number"
+        }
+      ]
+    },
+    "filterCondition": {
+      "title": "Row-filter condition",
+      "description": "One comparison on one field: {\"op\": ..., \"value\": ...}. eq: equal. ne: not equal (a missing field counts as not equal). in: the field is one of a list of values, or one of a set-valued $-variable. gte, lte, gt, lt: ordered comparison, numeric when both sides are numbers, then as ISO dates, else as text. Example: {\"op\": \"gte\", \"value\": \"2026-01-01\"}.",
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "description": "The comparison.",
+          "enum": [
+            "eq",
+            "ne",
+            "in",
+            "gte",
+            "lte",
+            "gt",
+            "lt"
+          ]
+        },
+        "value": {
+          "description": "What to compare with. For in, a non-empty list of strings or numbers, or a set-valued $-variable such as \"$accessible_projects\". For the other ops, one string, number or $-variable (ne also allows null)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "in"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/variable"
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/$defs/filterScalar"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "enum": [
+                  "eq",
+                  "gte",
+                  "lte",
+                  "gt",
+                  "lt"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "$ref": "#/$defs/filterScalar"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "ne"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/filterScalar"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "rowFilter": {
+      "title": "Row filter",
+      "description": "A condition on the rows a rule covers: {field: test, ...}. A row matches when EVERY field's test holds. A test is a literal or $-variable (equality), one {\"op\", \"value\"} condition, or a list of conditions that must all hold (a range on one field). A field the row does not have never matches an equality test. Examples: {\"owner_id\": \"$user_id\"}; {\"status\": {\"op\": \"in\", \"value\": [\"open\", \"assigned\"]}}; {\"due\": [{\"op\": \"gte\", \"value\": \"2026-01-01\"}, {\"op\": \"lt\", \"value\": \"2027-01-01\"}]}.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/fieldName"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/filterScalar"
+          },
+          {
+            "$ref": "#/$defs/filterCondition"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/filterCondition"
+            }
+          }
+        ]
+      }
+    },
+    "guard": {
+      "title": "Transition guard",
+      "description": "The condition on a guarded state move: {field: literal-or-$variable, ...}, every pair must match the record's stored values for the move to be allowed. Only equality; values are non-empty strings. Example: {\"owner_id\": \"$user_id\"} means only the record's owner may make this move.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "allOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "$ref": "#/$defs/filterString"
+          }
+        ]
+      }
+    },
+    "stateWhen": {
+      "title": "State condition",
+      "description": "A condition on stored field values: {field: value} or {field: [values]}. It holds when EVERY named field holds one of its listed values, compared exactly as stored. Names at least one field. Example: {\"status\": [\"approved\", \"billed\"]}.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/fieldName"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "fieldAccess": {
+      "title": "Field access level",
+      "description": "How much of a field a viewer gets: edit (see and write), read (see only), hidden (removed from reads, not writable). The engine also accepts synonyms; DRON uses these three.",
+      "enum": [
+        "edit",
+        "read",
+        "hidden"
+      ]
+    },
+    "attentionOperand": {
+      "title": "Attention operand",
+      "description": "A value an attention condition compares with: a string literal or $-variable, or an integer (compared as its text).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/filterString"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "attentionCondition": {
+      "title": "Attention condition",
+      "description": "One comparison in an attention count: the row-filter conditions (eq, ne, in, gte, lte, gt, lt) plus older_than_days, which holds when a date or datetime field is at least that many whole days old. in takes a non-empty list of strings. older_than_days takes a whole number of days, or {\"setting\": \"some.key\", \"default\": 10} to let the operator tune the threshold in app_settings. Example: {\"op\": \"older_than_days\", \"value\": 7}.",
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "enum": [
+            "eq",
+            "ne",
+            "in",
+            "gte",
+            "lte",
+            "gt",
+            "lt",
+            "older_than_days"
+          ],
+          "description": "The comparison: eq, ne, in, gte, lte, gt, lt as in a row filter, or older_than_days."
+        },
+        "value": {
+          "description": "What to compare with. For in, a non-empty list of strings. For older_than_days, a whole number of days or {\"setting\", \"default\"}. For the others, a string, $-variable or integer."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "in"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/filterString"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gte",
+                  "lte",
+                  "gt",
+                  "lt"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "$ref": "#/$defs/attentionOperand"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "older_than_days"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "setting",
+                      "default"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "setting": {
+                        "description": "The app_settings key holding the threshold, two or more lowercase dotted parts. Example: \"carrier.stuck_days\".",
+                        "type": "string",
+                        "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)+$"
+                      },
+                      "default": {
+                        "description": "Whole days used when the setting is absent or not a whole number of days.",
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "attentionWhere": {
+      "title": "Attention where",
+      "description": "Which rows of a collection count: the row-filter language, with one extra operator (older_than_days). {field: test, ...}, every test must hold. A test is a literal or $-variable (equality), one condition, or a list of conditions. A bare list is not membership: write {\"op\": \"in\", \"value\": [...]}. Example: {\"status\": \"submitted\", \"owner_id\": \"$user_id\"}.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/fieldName"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/filterString"
+          },
+          {
+            "$ref": "#/$defs/attentionCondition"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/attentionCondition"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

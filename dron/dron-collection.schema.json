@@ -1,0 +1,930 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DRON collection",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. A DRON collection is one table of records: its fields and types, what a valid record looks like, which states a record may move between, what freezes it, what must be unique, and how it is listed, searched and shown. It states facts about data; it has no loops, functions or wiring. This file validates one packages/<id>/schemas/<collection>.json. DRON 0.1.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Optional pointer to this file so an editor can offer completion and flag mistakes. The engine ignores it.",
+      "type": "string"
+    },
+    "name": {
+      "description": "The collection's name. It must equal the file name without .json (schemas/time_logs.json declares \"time_logs\"). Letters, digits and underscores, 1 to 64 characters. If both name and collection are absent the file name is used.",
+      "$ref": "dron-common.schema.json#/$defs/collectionName"
+    },
+    "collection": {
+      "description": "Alternative spelling of name, read only when name is absent. Prefer name.",
+      "$ref": "dron-common.schema.json#/$defs/collectionName"
+    },
+    "title": {
+      "description": "Human title shown in lists and menus. Default: the name with underscores as spaces, title-cased. Example: \"Time Logs\".",
+      "type": "string"
+    },
+    "version": {
+      "description": "Integer, at least 1, that you raise each time the schema changes meaning. Default 1. The engine keeps every version so a change can be rolled back.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "description": {
+      "description": "What this collection is for and why its rules are what they are. Prose for people and agents; not interpreted. Record here the reasoning behind a gate, not a restatement of it.",
+      "type": "string"
+    },
+    "storage": {
+      "description": "How the engine writes records to disk. \"classic\" (default) rewrites the collection file on each write. \"append\" only ever adds rows and reads the last row per id, which suits ledgers and logs that must never be rewritten.",
+      "enum": [
+        "classic",
+        "append"
+      ]
+    },
+    "fields": {
+      "description": "The collection's fields, in display order. Every record has an id; declare {\"name\": \"id\"} first by convention. A field not declared here can still be stored but is unchecked.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/field"
+      }
+    },
+    "unique": {
+      "description": "Uniqueness constraints, enforced inside the write lock for every writer. Each entry says no two records may hold the same values for its fields (within the same scope values, if a scope is given). Blank key values are exempt. Example: [{\"fields\": [\"code\"], \"ignore_case\": true}].",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/uniqueConstraint"
+      }
+    },
+    "locked_when": {
+      "description": "Freeze rules, enforced inside the write lock for every writer, admins included. While the STORED record matches an entry's when, an update may change only the fields in except, and the record cannot be deleted (unless allow_delete). Example: freeze a posted journal.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lockedWhen"
+      }
+    },
+    "locked_checks": {
+      "description": "Decisions that need other collections (a payment may not exceed its invoice), made by a read-only function of an installed object, called inside the write lock. The function is code; this entry only declares that it must be consulted, over which collections, and on which writes.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lockedCheck"
+      }
+    },
+    "hooks": {
+      "description": "Wires code into the write path. DRON records that a hook exists; what it does is not part of DRON.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "before_write": {
+          "description": "Name of an installed object whose BEFORE_WRITE function runs, after permission checks and before the write, on every public create, update and delete. It may reject or transform the record. Advisory only: it runs before the write lock, so it cannot close a race (use unique, locked_when or locked_checks for that).",
+          "$ref": "dron-common.schema.json#/$defs/collectionName"
+        }
+      }
+    },
+    "forms": {
+      "description": "Layouts of the generated record form, by name. \"default\" is the one the standard form uses. Fields left out of a form are not offered (but are still validated if sent).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/form"
+      }
+    },
+    "views": {
+      "description": "How the generated list, detail and filter bar present this collection.",
+      "$ref": "#/$defs/views"
+    },
+    "search": {
+      "description": "Opts the collection into global search. Collections without it never appear in search results. Search runs inside the permission engine.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "description": "The fields searched. Example: [\"title\", \"content\"].",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "result_fields": {
+          "description": "The fields each hit returns. Default: id plus views.list_fields.",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "description": "Generic behaviours the platform grows on this collection's detail page from one flag each.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "comments": {
+          "description": "true adds a comment thread to each record.",
+          "type": "boolean"
+        },
+        "attachments": {
+          "description": "true adds an attachments list to each record.",
+          "type": "boolean"
+        },
+        "shareable": {
+          "description": "true lets a record's owner share it with other users.",
+          "type": "boolean"
+        }
+      }
+    },
+    "blocks": {
+      "description": "Opts the collection into a platform block.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "feed": {
+          "description": "Makes the collection a source of the activity feed.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "owner_field",
+            "time_field"
+          ],
+          "properties": {
+            "owner_field": {
+              "description": "Field naming the author. A viewer's feed holds records whose author they follow.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            },
+            "time_field": {
+              "description": "Field holding when the item happened; the feed sorts on it.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            },
+            "visibility_field": {
+              "description": "Optional field that must hold visibility_true_value for a record to appear.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            },
+            "visibility_true_value": {
+              "description": "The stored text of visibility_field that means visible. Booleans are stored as \"true\". Example: \"true\".",
+              "type": "string"
+            },
+            "summary_fields": {
+              "description": "Fields joined into the feed line. Default: views.list_fields.",
+              "type": "array",
+              "items": {
+                "$ref": "dron-common.schema.json#/$defs/fieldName"
+              }
+            },
+            "link_field": {
+              "description": "Field holding the id the feed item links to. Default \"id\".",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            }
+          }
+        }
+      }
+    },
+    "flow": {
+      "description": "Names which field owns the transitions map, with who/what annotations on top of it. Passed through to the flow page and the board; the engine's own state checks read the field-level transitions.",
+      "type": "object"
+    },
+    "ui": {
+      "description": "Free presentation hints for a front end. Not interpreted by the engine.",
+      "type": "object"
+    },
+    "layout": {
+      "description": "Saved form layout written by a visual editor. Not interpreted by the engine.",
+      "type": "object"
+    },
+    "table": {
+      "description": "Saved table layout written by a visual editor. Not interpreted by the engine.",
+      "type": "object"
+    },
+    "diagram": {
+      "description": "Saved diagram placement written by a visual editor. Not interpreted by the engine.",
+      "type": "object"
+    },
+    "validation": {
+      "description": "Reserved for collection-level validation declarations. Kept and passed through, not interpreted by DRON 0.1.",
+      "type": "object"
+    },
+    "permissions": {
+      "description": "Reserved collection-level permission metadata, kept and passed through. Who may do what is declared in permissions/rules.json (see dron-permissions.schema.json), not here.",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "field": {
+      "title": "DRON field",
+      "description": "One column of the collection: what it is called, what type it holds, and the rules a value must meet.",
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The field's name: a letter or underscore, then letters, digits and underscores, at most 64 characters. \"_op\" is reserved by the engine. Example: \"amount_cents\".",
+          "$ref": "dron-common.schema.json#/$defs/fieldName",
+          "not": {
+            "const": "_op"
+          }
+        },
+        "type": {
+          "description": "What the field holds; values are stored as text and checked against the type on every write. text (default), textarea (multi-line text), integer (alias int), number (decimals; aliases float, currency), boolean (alias bool; stored as \"true\" or \"false\"), date (YYYY-MM-DD), datetime (ISO-8601; alias timestamp), enum (one of the listed values), computed (the server fills it from a formula or rollup; a client may not write it), relation (a pointer, with the relation key). Money is an integer in the smallest unit (cents), never a decimal.",
+          "enum": [
+            "text",
+            "textarea",
+            "integer",
+            "int",
+            "number",
+            "float",
+            "currency",
+            "boolean",
+            "bool",
+            "date",
+            "datetime",
+            "timestamp",
+            "enum",
+            "computed",
+            "relation"
+          ]
+        },
+        "required": {
+          "description": "true makes a blank value invalid on create and update. Not applied to computed or read-only fields. Default false.",
+          "type": "boolean"
+        },
+        "label": {
+          "description": "Name shown to people in forms, tables and filters. Example: \"Due date\".",
+          "type": "string"
+        },
+        "help": {
+          "description": "One or two sentences shown beside the field saying what to enter and why it matters.",
+          "type": "string"
+        },
+        "placeholder": {
+          "description": "Greyed hint shown in an empty form input.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Longer prose about the field for people and agents; not interpreted.",
+          "type": "string"
+        },
+        "default": {
+          "description": "The value used when a create does not submit the field. Stored as text, so write \"false\" for a boolean and \"0\" for a number (a bare JSON number or boolean is accepted and stored as its text).",
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        "enum": {
+          "description": "For type enum: the allowed values. A write of any other value is refused. Example: [\"draft\", \"submitted\", \"approved\"].",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          }
+        },
+        "read_only": {
+          "description": "true means a client may not write the field; the server or a trusted writer stamps it. Use for timestamps and values a person must not edit. Computed fields are read-only already.",
+          "type": "boolean"
+        },
+        "relation": {
+          "description": "Makes the field a validated pointer to a record of another collection: a write must name an id that exists there. No joins, no cascades. A bare string is shorthand for {\"collection\": ...}.",
+          "oneOf": [
+            {
+              "$ref": "dron-common.schema.json#/$defs/collectionName"
+            },
+            {
+              "type": "object",
+              "required": [
+                "collection"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "collection": {
+                  "description": "The collection the id must exist in. Example: \"projects\".",
+                  "$ref": "dron-common.schema.json#/$defs/collectionName"
+                },
+                "display_field": {
+                  "description": "Which field of the target record pickers and lists show instead of the raw id. Example: \"name\".",
+                  "$ref": "dron-common.schema.json#/$defs/fieldName"
+                }
+              }
+            }
+          ]
+        },
+        "validation": {
+          "description": "Declared limits on a value, enforced on every write by every writer.",
+          "$ref": "#/$defs/validation"
+        },
+        "transitions": {
+          "description": "Makes the field a state machine. Maps each current value to the values it may move to; a value not listed as a key is terminal. An entry is a plain string (anyone who may update the record) or {\"to\", \"when\"} (only when every when pair matches the stored record for the viewer). Example: {\"draft\": [\"submitted\"], \"submitted\": [{\"to\": \"approved\", \"when\": {\"owner_id\": \"$user_id\"}}], \"approved\": []}.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "description": "A move any updater may make.",
+                  "type": "string"
+                },
+                {
+                  "description": "A guarded move.",
+                  "type": "object",
+                  "required": [
+                    "to"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "to": {
+                      "description": "The value this move sets. Non-empty.",
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "when": {
+                      "description": "Conditions on the stored record that must all hold for the move. Equality only. Example: {\"assigned_to\": \"$user_id\"}.",
+                      "$ref": "dron-common.schema.json#/$defs/guard"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "visible_when": {
+          "description": "Show this field in forms only while another field holds a given value. Display only: it does not validate. Example: {\"field\": \"product_type\", \"equals\": \"asset\"}.",
+          "type": "object",
+          "required": [
+            "field"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "description": "The field to look at.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            },
+            "equals": {
+              "description": "The stored text that makes this field visible.",
+              "type": "string"
+            },
+            "in": {
+              "description": "A list of stored values, any of which makes this field visible.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "permissions": {
+          "description": "Per-field access levels that refine, never widen, what the collection's permission rules already allow. Keys are principals (\"owner\", \"role:moderator\", \"public\", \"registered\", \"user:42\") or a bare role name, mapped to edit, read or hidden; \"default\" applies when none match. When several match, the most restrictive wins. A bare access string applies to everyone. Example: {\"owner\": \"read\", \"role:moderator\": \"edit\", \"default\": \"hidden\"}.",
+          "oneOf": [
+            {
+              "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "default": {
+                  "description": "Access for a viewer matched by no other key.",
+                  "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+                },
+                "roles": {
+                  "description": "Role name to access. Example: {\"sales\": \"hidden\"}.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+                  }
+                }
+              },
+              "additionalProperties": {
+                "description": "A principal mapped to an access level, or an access level (edit, read, hidden) mapped to a list of principals.",
+                "anyOf": [
+                  {
+                    "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "store": {
+          "description": "\"extra\" keeps the value inside the record's JSON extra column instead of its own column. Such a field cannot appear in unique.",
+          "const": "extra"
+        },
+        "ui": {
+          "description": "Free presentation hints for a front end. Not interpreted by the engine.",
+          "type": "object"
+        },
+        "layout": {
+          "description": "Saved form placement written by a visual editor. Not interpreted by the engine.",
+          "type": "object"
+        },
+        "formula": {
+          "description": "For type computed: a small arithmetic expression over this record's other fields, stored on every write of the record. Grammar: numbers, \"strings\", field names, + - * / and parentheses; + adds two numbers or joins text. A broken formula stores blank and never fails the write. This is DRON 0.1's single expression form; money must not be derived by formula (a fold must not replace a value it cannot reproduce). Example: \"first_name + \\\" \\\" + last_name\".",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "rollup": {
+          "description": "For type computed: a number summarising child records, stored on the parent and refreshed whenever a child is created, changed or deleted. Example: {\"collection\": \"fin_journal_lines\", \"fk_field\": \"journal_id\", \"op\": \"sum\", \"field\": \"debit_cents\"}.",
+          "type": "object",
+          "required": [
+            "collection",
+            "fk_field",
+            "op"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "collection": {
+              "description": "The child collection to aggregate.",
+              "$ref": "dron-common.schema.json#/$defs/collectionName"
+            },
+            "fk_field": {
+              "description": "The child field holding this record's id.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            },
+            "op": {
+              "description": "sum, min, max or avg of the child field; count of the children. An empty sum is \"0\"; an empty min, max or avg is blank.",
+              "enum": [
+                "sum",
+                "count",
+                "min",
+                "max",
+                "avg"
+              ]
+            },
+            "field": {
+              "description": "The child field aggregated. Required for every op except count; a sum without it silently reads 0.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            },
+            "where": {
+              "description": "Only children whose fields equal these stored texts are counted. Equality only. Example: {\"status\": \"received\"}.",
+              "type": "object",
+              "propertyNames": {
+                "$ref": "dron-common.schema.json#/$defs/fieldName"
+              },
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "op": {
+                "not": {
+                  "const": "count"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "field"
+            ]
+          }
+        }
+      },
+      "allOf": [
+        {
+          "description": "formula and rollup only act on a computed field; on any other type they are silently ignored.",
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "formula"
+                ]
+              },
+              {
+                "required": [
+                  "rollup"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "computed"
+              }
+            }
+          }
+        },
+        {
+          "description": "A field cannot be both a formula and a rollup.",
+          "not": {
+            "required": [
+              "formula",
+              "rollup"
+            ]
+          }
+        },
+        {
+          "description": "exclusive_min and exclusive_max need a numeric field; on a text field every write would be refused.",
+          "if": {
+            "required": [
+              "validation"
+            ],
+            "properties": {
+              "validation": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "exclusive_min"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "exclusive_max"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "integer",
+                  "int",
+                  "number",
+                  "float",
+                  "currency"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "description": "required_when on a computed or read-only field can never be satisfied, since nobody can supply the value.",
+          "if": {
+            "required": [
+              "validation"
+            ],
+            "properties": {
+              "validation": {
+                "required": [
+                  "required_when"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "type": {
+                "not": {
+                  "const": "computed"
+                }
+              },
+              "read_only": {
+                "not": {
+                  "const": true
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "validation": {
+      "title": "DRON field validation",
+      "description": "Limits a stored value must meet. Checked on every write (web form, API, agent, import, daemon); the form's own checks are only a convenience. A blank value skips every limit except required and required_when. Limits that need other fields to exist (required_when naming a real field, bounds that leave no value) are checked when the schema loads.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_length": {
+          "description": "Fewest characters. Example: 3.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_length": {
+          "description": "Most characters. Example: 200.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "pattern": {
+          "description": "A regular expression the WHOLE value must match (full match, not a search, so anchors are optional). Example for a URL: \"^https?://\\\\S+$\".",
+          "type": "string",
+          "format": "regex"
+        },
+        "min": {
+          "description": "Inclusive lower bound, numeric fields. min: 1 admits 1 and refuses 0. For whole-number counts. Example: 1.",
+          "$ref": "#/$defs/numericBound"
+        },
+        "max": {
+          "description": "Inclusive upper bound, numeric fields.",
+          "$ref": "#/$defs/numericBound"
+        },
+        "exclusive_min": {
+          "description": "Strict lower bound: the value must be greater than this, compared exactly (decimal, not float). exclusive_min: 0 says \"greater than zero\" and admits 0.0000001. Numeric fields only. Example: 0.",
+          "$ref": "#/$defs/numericBound"
+        },
+        "exclusive_max": {
+          "description": "Strict upper bound: the value must be less than this. Numeric fields only.",
+          "$ref": "#/$defs/numericBound"
+        },
+        "required_when": {
+          "description": "The field must be non-blank while the record matches EVERY condition: {field: value} or {field: [values]}. Judged on the record as it will be stored, so the write that sets the condition must also set this field. Cannot name this field, an undeclared field, or sit on a computed or read-only field. Example: {\"match_status\": [\"matched\"]} on matched_to.",
+          "$ref": "dron-common.schema.json#/$defs/stateWhen"
+        }
+      }
+    },
+    "uniqueConstraint": {
+      "title": "DRON unique constraint",
+      "description": "No two records may hold the same values for fields, within the same values for scope. Values are compared trimmed; a blank key means the record has no key and is exempt. A field may appear only once across fields and scope; id, computed fields and store=extra fields are refused.",
+      "type": "object",
+      "required": [
+        "fields"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "description": "The key: one or more field names that together must be unique. Example: [\"event_id\"].",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName",
+            "not": {
+              "const": "id"
+            }
+          }
+        },
+        "scope": {
+          "description": "Fields the key is unique within (\"per owner\", \"per bank account\"). Default none: unique across the whole collection. Example: [\"owner_id\"].",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName",
+            "not": {
+              "const": "id"
+            }
+          }
+        },
+        "ignore_case": {
+          "description": "true compares the fields without regard to letter case. Default false.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "What the person refused reads, instead of the generated sentence. Write it for them, not for a developer. Example: \"That code is already in use.\"",
+          "$ref": "dron-common.schema.json#/$defs/nonBlankText"
+        }
+      }
+    },
+    "lockedWhen": {
+      "title": "DRON locked_when rule",
+      "description": "While the stored record matches when, an update may change only the except fields and the record cannot be deleted. Judged by the stored record, not by what the write would produce. Creates are never blocked. Every matching rule applies, and each only restricts.",
+      "type": "object",
+      "required": [
+        "when"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "description": "The state that freezes the record: {field: value} or {field: [values]}, every named field holding one of its values. Names at least one field. Example: {\"status\": [\"approved\", \"billed\"]}.",
+          "$ref": "dron-common.schema.json#/$defs/stateWhen"
+        },
+        "except": {
+          "description": "Fields an update may still change while frozen. Everything else, including fields added later, is frozen. Put the state field here so its transitions can move the record out of the state; leave it out and the state is terminal. Example: [\"status\", \"invoice_id\", \"notes\"].",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "allow_delete": {
+          "description": "true freezes the fields but still lets the record be deleted. Default false.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "What the person refused reads. Say what is settled and what to do instead. Example: \"Approved time is settled. Correct it with a new entry.\"",
+          "$ref": "dron-common.schema.json#/$defs/nonBlankText"
+        }
+      }
+    },
+    "lockedCheck": {
+      "title": "DRON locked check",
+      "description": "Before any write that on selects, call a read-only function of an installed object while holding lock, with every collection in reads held still. Refuse the write unless it allows.",
+      "type": "object",
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "object": {
+          "description": "Id of the installed object that ships the check function. Example: \"hook_payments\".",
+          "$ref": "dron-common.schema.json#/$defs/collectionName"
+        },
+        "name": {
+          "description": "A name for this check, unique within the collection. Letters, digits and underscores. Default: the object id.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]{1,64}$"
+        },
+        "function": {
+          "description": "The function to call. Default \"LOCKED_CHECK\". It may not be a request verb or the hook (GET, POST, PUT, PATCH, DELETE, COUNT, BEFORE_WRITE): a check is its own read-only function.",
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
+          "not": {
+            "pattern": "^([gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]|[cC][oO][uU][nN][tT]|[bB][eE][fF][oO][rR][eE]_[wW][rR][iI][tT][eE])$"
+          }
+        },
+        "reads": {
+          "description": "Every collection the function reads. This decides which other writers must take the same lock, so a missing collection leaves an input unlocked; a misspelling is an error. Example: [\"invoices\", \"refunds\"].",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/collectionName"
+          }
+        },
+        "lock": {
+          "description": "Name of the lock to hold; writers of different collections sharing a lock exclude each other. Lowercase letters, digits and underscores. Default: this collection's name.",
+          "type": "string",
+          "pattern": "^[a-z0-9_]{1,64}$"
+        },
+        "on": {
+          "description": "Which writes consult the check. Each key defaults to true. update may be true (any change), false, or a non-empty list of the fields whose change triggers the check. Selecting no write at all is refused. Example: {\"create\": true, \"update\": [\"amount_cents\"], \"delete\": true}.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": {
+              "type": "boolean",
+              "description": "true (default) consults the check before every create."
+            },
+            "delete": {
+              "type": "boolean",
+              "description": "true (default) consults the check before every delete."
+            },
+            "update": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "$ref": "dron-common.schema.json#/$defs/fieldName"
+                  }
+                }
+              ],
+              "description": "true (default): before every update. A list of field names: only before an update that changes one of them. false: never."
+            }
+          },
+          "not": {
+            "required": [
+              "create",
+              "update",
+              "delete"
+            ],
+            "properties": {
+              "create": {
+                "const": false
+              },
+              "update": {
+                "const": false
+              },
+              "delete": {
+                "const": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "form": {
+      "title": "DRON form layout",
+      "description": "One named layout of the generated record form.",
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "fields": {
+          "description": "Field names in the order the form shows them. Leave out server-stamped fields. Example: [\"title\", \"due_date\"].",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        }
+      }
+    },
+    "views": {
+      "title": "DRON views",
+      "description": "Presentation of lists and detail pages, derived from the schema so no page code is needed.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "list_mode": {
+          "description": "How the generated list renders. table: sortable columns over list_fields. board: kanban grouped by an enum field, drag to transition (transitions still gate it). tree: nests a self-relation. calendar: buckets by a date field. cards or feed: the plain rich-row list. Absent means cards.",
+          "enum": [
+            "table",
+            "board",
+            "tree",
+            "calendar",
+            "cards",
+            "feed"
+          ]
+        },
+        "list_fields": {
+          "description": "Columns of a table, card fields of a board, or summary fields of a row list. Relation fields show the target's display_field.",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "detail_fields": {
+          "description": "Fields shown on the record's detail page, in order. Default: all fields.",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "filter_fields": {
+          "description": "Fields offered as a filter bar above the list (enum as a select, boolean as Yes/No). A pick narrows the fetch on the server, after permissions. Example: [\"status\"].",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "board": {
+          "description": "Board settings.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "group_field": {
+              "description": "The enum field whose values become the columns. Default: the first enum field with transitions.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            }
+          }
+        },
+        "tree": {
+          "description": "Tree settings.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "parent_field": {
+              "description": "The self-relation naming each record's parent. Default \"parent_id\".",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            }
+          }
+        },
+        "calendar": {
+          "description": "Calendar settings.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date_field": {
+              "description": "The date or datetime field a record is placed by. Records without one appear under Undated.",
+              "$ref": "dron-common.schema.json#/$defs/fieldName"
+            }
+          }
+        },
+        "related": {
+          "description": "Child collections listed on a record's detail page. Example: [{\"collection\": \"interactions\", \"fk_field\": \"contact_id\"}].",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "collection",
+              "fk_field"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "collection": {
+                "description": "The child collection.",
+                "$ref": "dron-common.schema.json#/$defs/collectionName"
+              },
+              "fk_field": {
+                "description": "The child field that holds this record's id.",
+                "$ref": "dron-common.schema.json#/$defs/fieldName"
+              }
+            }
+          }
+        }
+      }
+    },
+    "numericBound": {
+      "title": "Numeric bound",
+      "description": "A finite number, or text that reads as one (\"0\", \"2.5\", \"1e3\"). The comparison is exact (decimal), not float.",
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "pattern": "^\\s*[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][+-]?[0-9]+)?\\s*$"
+        }
+      ]
+    }
+  }
+}

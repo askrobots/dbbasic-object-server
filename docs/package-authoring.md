@@ -67,7 +67,11 @@ Rules the server enforces:
   validated with the same rules as the rest of the server.
 - All paths are package-relative. Absolute paths, null bytes, and `..`
   traversal are rejected at parse time.
-- Unknown manifest sections are rejected rather than ignored.
+- Unknown manifest sections are meant to be rejected rather than ignored.
+  (The loader does not yet: it skips a section or a key it does not know, so
+  a misspelt `schedule` ships nothing and says nothing. The DRON package
+  schema, [below](#editor-help-the-dron-schemas), does refuse them, and CI
+  validates every shipped manifest against it.)
 
 ## What Install Actually Does Today
 
@@ -600,6 +604,56 @@ blocking that would be a false blocker.
 If the `attention_sources` collection does not exist (app-nav is not
 installed) the entries are reported as `skipped` with a reason and the
 install proceeds, exactly as `nav` entries are.
+
+## Editor Help: The DRON Schemas
+
+Everything a package declares (schemas, manifest, permission rules) is
+described by JSON Schema files in [`dron/`](../dron/), the formal side of
+[DRON](dron.md). Point an editor at them and it completes keys, shows each
+key's description on hover, and underlines the mistakes the server would
+silently ignore (a misspelt `row_filter`, `maxlength` for
+`validation.max_length`, `"surface": "private"`).
+
+| File | Schema |
+|---|---|
+| `packages/*/schemas/*.json` | `dron/dron-collection.schema.json` |
+| `packages/*/dbbasic-package.json` | `dron/dron-package.schema.json` |
+| `packages/*/permissions/*.json` | `dron/dron-permissions.schema.json` |
+
+**VS Code, no change to any package file.** In `.vscode/settings.json`:
+
+```json
+{
+  "json.schemas": [
+    {"fileMatch": ["packages/*/schemas/*.json"],
+     "url": "./dron/dron-collection.schema.json"},
+    {"fileMatch": ["packages/*/dbbasic-package.json"],
+     "url": "./dron/dron-package.schema.json"},
+    {"fileMatch": ["packages/*/permissions/*.json"],
+     "url": "./dron/dron-permissions.schema.json"}
+  ]
+}
+```
+
+**Or per file**, a `$schema` key at the top of the file, relative to it:
+
+```json
+{"$schema": "../../../dron/dron-collection.schema.json", "name": "invoices"}
+```
+
+The loaders ignore a `$schema` key (a collection's is dropped when the schema
+is normalized, the manifest's and a rules file's are never read), and the DRON
+schemas allow it, so adding one never breaks an install
+(`tests/test_dron_schema.py` proves it through the real loaders). The
+shipped packages do not carry one: it would change every file's content hash
+and restore-point baseline for no change in behaviour, so they rely on the
+editor mapping above.
+
+`tests/test_dron_schema.py` validates every shipped file against these
+schemas, so a file that an editor flags is a file CI flags. A fragment that
+the schema cannot judge on its own (a `required_when` naming a field the
+collection does not have, two nav entries with one id) is still refused by the
+loader at install; the test lists each such case.
 
 ## Authoring Workflow
 

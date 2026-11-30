@@ -1,0 +1,956 @@
+"""DRON's JSON Schema and the loaders that read the same files must not drift.
+
+DRON (Data Rules Object Notation) is the name for the declarations a package
+makes: collection schemas, the manifest and permission rules. dron/*.schema.json
+is its machine-readable definition (docs/dron.md). Two failures are possible:
+
+  - a shipped file the schema refuses (the schema is wrong, or the file is), and
+  - the schema and the loaders disagreeing about a declaration, so that an
+    editor says "fine" to something the server refuses, or the reverse.
+
+Both are caught here. Part 1 is a small validator for the subset of JSON
+Schema 2020-12 the DRON files use, written with the standard library only (no
+jsonschema package is installed or needed); it refuses a keyword it does not
+implement, so a schema can never lean on something this file silently ignores.
+Part 2 validates every shipped file. Part 3 feeds the same declarations to the
+loader and to the schema and compares the answers. Every disagreement is
+LISTED, with the reason one side is right, so a new disagreement fails the
+test and a fixed one has to be taken off the list.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import urllib.parse
+from pathlib import Path
+
+import pytest
+
+import object_packages
+import object_schemas
+
+ROOT = Path(__file__).resolve().parents[1]
+DRON_DIR = ROOT / "dron"
+PACKAGES = ROOT / "packages"
+
+COLLECTION_SCHEMA = "dron-collection.schema.json"
+PACKAGE_SCHEMA = "dron-package.schema.json"
+PERMISSIONS_SCHEMA = "dron-permissions.schema.json"
+SCHEMA_FILES = (
+    "dron-common.schema.json",
+    COLLECTION_SCHEMA,
+    PACKAGE_SCHEMA,
+    PERMISSIONS_SCHEMA,
+)
+
+
+# --------------------------------------------------------------------------
+# Part 1: a small JSON Schema (2020-12 subset) validator
+# --------------------------------------------------------------------------
+
+ANNOTATIONS = frozenset({"$schema", "$comment", "title", "description", "examples", "default"})
+# keyword -> how its value holds subschemas
+SCHEMA_VALUED = frozenset({"additionalProperties", "propertyNames", "items", "not", "if", "then", "else"})
+SCHEMA_MAP = frozenset({"properties", "$defs"})
+SCHEMA_LIST = frozenset({"allOf", "anyOf", "oneOf"})
+PLAIN = frozenset({
+    "$ref", "type", "enum", "const", "required", "minProperties", "minItems",
+    "uniqueItems", "minLength", "maxLength", "pattern", "minimum", "maximum", "format",
+})
+SUPPORTED = ANNOTATIONS | SCHEMA_VALUED | SCHEMA_MAP | SCHEMA_LIST | PLAIN
+
+
+class SchemaError(Exception):
+    """The schema itself uses something this validator does not implement."""
+
+
+class Validator:
+    """Validate JSON data against the DRON schema files in one directory."""
+
+    def __init__(self, directory: Path = DRON_DIR) -> None:
+        self.directory = directory
+        self._documents: dict[str, dict] = {}
+
+    def document(self, name: str) -> dict:
+        if name not in self._documents:
+            self._documents[name] = json.loads((self.directory / name).read_text(encoding="utf-8"))
+        return self._documents[name]
+
+    def errors(self, instance, schema_file: str) -> list[str]:
+        root = self.document(schema_file)
+        return self._errors(instance, root, (schema_file, root), "$")
+
+    # -- references --------------------------------------------------------
+
+    def _resolve(self, ref: str, context: tuple[str, dict]):
+        file_part, _, pointer = ref.partition("#")
+        name, root = context
+        if file_part:
+            name = urllib.parse.unquote(file_part)
+            root = self.document(name)
+        node = root
+        for token in [part for part in pointer.split("/") if part]:
+            token = urllib.parse.unquote(token).replace("~1", "/").replace("~0", "~")
+            if not isinstance(node, dict) or token not in node:
+                raise SchemaError(f"unresolvable $ref {ref!r} in {context[0]}")
+            node = node[token]
+        return node, (name, root)
+
+    # -- evaluation --------------------------------------------------------
+
+    def _errors(self, instance, schema, context, path: str) -> list[str]:
+        if schema is True:
+            return []
+        if schema is False:
+            return [f"{path}: nothing is allowed here"]
+        if not isinstance(schema, dict):
+            raise SchemaError(f"a schema must be an object or boolean, got {schema!r}")
+        unknown = set(schema) - SUPPORTED
+        if unknown:
+            raise SchemaError(f"unsupported keyword(s) {sorted(unknown)} in {context[0]}")
+
+        errors: list[str] = []
+
+        if "$ref" in schema:
+            target, target_context = self._resolve(schema["$ref"], context)
+            errors += self._errors(instance, target, target_context, path)
+
+        if "type" in schema:
+            wanted = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+            if not any(_is_type(instance, name) for name in wanted):
+                errors.append(f"{path}: expected {' or '.join(wanted)}, got {_type_name(instance)}")
+                return errors  # the keywords below assume the type
+
+        if "enum" in schema and not any(_equal(instance, option) for option in schema["enum"]):
+            errors.append(f"{path}: {instance!r} is not one of {schema['enum']}")
+        if "const" in schema and not _equal(instance, schema["const"]):
+            errors.append(f"{path}: must be {schema['const']!r}")
+
+        if isinstance(instance, str):
+            if "minLength" in schema and len(instance) < schema["minLength"]:
+                errors.append(f"{path}: shorter than {schema['minLength']} characters")
+            if "maxLength" in schema and len(instance) > schema["maxLength"]:
+                errors.append(f"{path}: longer than {schema['maxLength']} characters")
+            if "pattern" in schema and not re.search(schema["pattern"], instance):
+                errors.append(f"{path}: {instance!r} does not match {schema['pattern']}")
+            if schema.get("format") == "regex":
+                try:
+                    re.compile(instance)
+                except re.error:
+                    errors.append(f"{path}: not a valid regular expression")
+            elif "format" in schema:
+                raise SchemaError(f"unsupported format {schema['format']!r}")
+
+        if _is_number(instance):
+            if "minimum" in schema and instance < schema["minimum"]:
+                errors.append(f"{path}: below the minimum {schema['minimum']}")
+            if "maximum" in schema and instance > schema["maximum"]:
+                errors.append(f"{path}: above the maximum {schema['maximum']}")
+
+        if isinstance(instance, list):
+            if "minItems" in schema and len(instance) < schema["minItems"]:
+                errors.append(f"{path}: fewer than {schema['minItems']} items")
+            if schema.get("uniqueItems"):
+                for index, item in enumerate(instance):
+                    if any(_equal(item, earlier) for earlier in instance[:index]):
+                        errors.append(f"{path}: item {index} repeats an earlier item")
+                        break
+            if "items" in schema:
+                for index, item in enumerate(instance):
+                    errors += self._errors(item, schema["items"], context, f"{path}[{index}]")
+
+        if isinstance(instance, dict):
+            if "minProperties" in schema and len(instance) < schema["minProperties"]:
+                errors.append(f"{path}: fewer than {schema['minProperties']} properties")
+            for name in schema.get("required", []):
+                if name not in instance:
+                    errors.append(f"{path}: missing required property {name!r}")
+            properties = schema.get("properties", {})
+            for name, value in instance.items():
+                if "propertyNames" in schema:
+                    errors += self._errors(name, schema["propertyNames"], context, f"{path}.<{name}>")
+                if name in properties:
+                    errors += self._errors(value, properties[name], context, f"{path}.{name}")
+                elif "additionalProperties" in schema:
+                    extra = schema["additionalProperties"]
+                    if extra is False:
+                        errors.append(f"{path}: unknown property {name!r}")
+                    else:
+                        errors += self._errors(value, extra, context, f"{path}.{name}")
+
+        for sub in schema.get("allOf", []):
+            errors += self._errors(instance, sub, context, path)
+        if "anyOf" in schema:
+            if not any(not self._errors(instance, sub, context, path) for sub in schema["anyOf"]):
+                errors.append(f"{path}: matches none of the allowed shapes")
+        if "oneOf" in schema:
+            matching = sum(1 for sub in schema["oneOf"] if not self._errors(instance, sub, context, path))
+            if matching != 1:
+                errors.append(f"{path}: must match exactly one allowed shape, matches {matching}")
+        if "not" in schema and not self._errors(instance, schema["not"], context, path):
+            errors.append(f"{path}: this value is not allowed")
+        if "if" in schema:
+            if not self._errors(instance, schema["if"], context, path):
+                if "then" in schema:
+                    errors += self._errors(instance, schema["then"], context, path)
+            elif "else" in schema:
+                errors += self._errors(instance, schema["else"], context, path)
+        return errors
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_type(value, name: str) -> bool:
+    if name == "string":
+        return isinstance(value, str)
+    if name == "number":
+        return _is_number(value)
+    if name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool) or (
+            isinstance(value, float) and value.is_integer())
+    if name == "boolean":
+        return isinstance(value, bool)
+    if name == "null":
+        return value is None
+    if name == "array":
+        return isinstance(value, list)
+    if name == "object":
+        return isinstance(value, dict)
+    raise SchemaError(f"unknown type {name!r}")
+
+
+def _type_name(value) -> str:
+    for name in ("null", "boolean", "string", "integer", "number", "array", "object"):
+        if _is_type(value, name):
+            return name
+    return type(value).__name__
+
+
+def _equal(left, right) -> bool:
+    """JSON equality: true is not 1, 1 is 1.0."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_equal(left[k], right[k]) for k in left)
+    return left == right
+
+
+VALIDATOR = Validator()
+
+
+def schema_errors(instance, schema_file: str) -> list[str]:
+    return VALIDATOR.errors(instance, schema_file)
+
+
+# --- the validator must itself be trustworthy -----------------------------
+
+def _scratch(schema: dict, instance) -> list[str]:
+    validator = Validator()
+    validator._documents["scratch.json"] = schema
+    return validator.errors(instance, "scratch.json")
+
+
+@pytest.mark.parametrize("schema,instance,valid", [
+    ({"type": "string"}, "a", True),
+    ({"type": "string"}, 1, False),
+    ({"type": "integer"}, True, False),
+    ({"type": "integer"}, 3.0, True),
+    ({"type": "number"}, True, False),
+    ({"type": ["string", "null"]}, None, True),
+    ({"enum": [1, "a"]}, True, False),
+    ({"enum": [1, "a"]}, "a", True),
+    ({"const": True}, 1, False),
+    ({"required": ["a"]}, {}, False),
+    ({"additionalProperties": False, "properties": {"a": {}}}, {"a": 1, "b": 2}, False),
+    ({"additionalProperties": {"type": "integer"}}, {"a": "x"}, False),
+    ({"propertyNames": {"pattern": "^[a-z]+$"}}, {"A": 1}, False),
+    ({"items": {"type": "integer"}}, [1, "x"], False),
+    ({"uniqueItems": True}, [1, True], True),
+    ({"uniqueItems": True}, [1, 1.0], False),
+    ({"minItems": 1}, [], False),
+    ({"minProperties": 1}, {}, False),
+    ({"pattern": "^a"}, "ba", False),
+    ({"pattern": "a"}, "ba", True),
+    ({"minLength": 2}, "a", False),
+    ({"minimum": 1}, 0, False),
+    ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, [], False),
+    ({"oneOf": [{"type": "integer"}, {"type": "number"}]}, 1, False),
+    ({"not": {"const": "x"}}, "x", False),
+    ({"if": {"required": ["a"]}, "then": {"required": ["b"]}}, {"a": 1}, False),
+    ({"if": {"required": ["a"]}, "then": {"required": ["b"]}}, {}, True),
+    ({"if": {"required": ["a"]}, "else": {"required": ["b"]}}, {}, False),
+    ({"allOf": [{"type": "object"}, {"required": ["a"]}]}, {}, False),
+    ({"$ref": "#/$defs/n", "$defs": {"n": {"type": "integer"}}}, "x", False),
+    ({"format": "regex"}, "(", False),
+])
+def test_the_mini_validator_decides_like_json_schema(schema, instance, valid):
+    assert (not _scratch(schema, instance)) is valid
+
+
+def test_the_mini_validator_refuses_a_keyword_it_does_not_implement():
+    with pytest.raises(SchemaError):
+        _scratch({"patternProperties": {"^a": {}}}, {"a": 1})
+
+
+CONSTRAINT_ONLY = frozenset({"if", "then", "else", "not", "allOf"})
+
+
+def _walk_schemas(node, trail="#", *, definitions_only=False):
+    """Yield (location, schema) for every subschema reachable in a schema file.
+    definitions_only skips the branches that only constrain (if/then/else, not,
+    allOf): the keys inside them are not keys an author writes."""
+    if not isinstance(node, dict):
+        return
+    yield trail, node
+    for keyword in SCHEMA_VALUED:
+        if definitions_only and keyword in CONSTRAINT_ONLY:
+            continue
+        if isinstance(node.get(keyword), dict):
+            yield from _walk_schemas(node[keyword], f"{trail}/{keyword}", definitions_only=definitions_only)
+    for keyword in SCHEMA_MAP:
+        for name, sub in (node.get(keyword) or {}).items():
+            yield from _walk_schemas(sub, f"{trail}/{keyword}/{name}", definitions_only=definitions_only)
+    for keyword in SCHEMA_LIST:
+        if definitions_only and keyword in CONSTRAINT_ONLY:
+            continue
+        for index, sub in enumerate(node.get(keyword) or []):
+            yield from _walk_schemas(sub, f"{trail}/{keyword}/{index}", definitions_only=definitions_only)
+
+
+@pytest.mark.parametrize("name", SCHEMA_FILES)
+def test_each_dron_schema_uses_only_what_the_validator_implements_and_resolves(name):
+    document = VALIDATOR.document(name)
+    assert document["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    for location, node in _walk_schemas(document):
+        unknown = set(node) - SUPPORTED
+        assert not unknown, f"{name} {location} uses unsupported keyword(s) {sorted(unknown)}"
+        if "$ref" in node:
+            VALIDATOR._resolve(node["$ref"], (name, document))
+        if "pattern" in node:
+            re.compile(node["pattern"])
+
+
+@pytest.mark.parametrize("name", SCHEMA_FILES)
+def test_each_dron_schema_is_titled_and_says_what_dron_is(name):
+    document = VALIDATOR.document(name)
+    assert document["title"].startswith("DRON")
+    assert "Data Rules Object Notation" in document["description"]
+    assert "0.1" in document["description"]
+
+
+def _described(node, document_name):
+    if "description" in node:
+        return True
+    if "$ref" in node:
+        target, _ = VALIDATOR._resolve(node["$ref"], (document_name, VALIDATOR.document(document_name)))
+        return _described(target, document_name) if "$ref" in target else "description" in target
+    return False
+
+
+@pytest.mark.parametrize("name", SCHEMA_FILES)
+def test_every_key_a_dron_schema_defines_has_a_description_to_act_on(name):
+    """A key with no description is a key an author has to guess at."""
+    document = VALIDATOR.document(name)
+    missing = []
+    for location, node in _walk_schemas(document, definitions_only=True):
+        for key, sub in (node.get("properties") or {}).items():
+            if isinstance(sub, dict) and not _described(sub, name):
+                missing.append(f"{location}/properties/{key}")
+    assert not missing, f"keys with no description: {missing}"
+
+
+# --------------------------------------------------------------------------
+# Part 2: every shipped declaration validates
+# --------------------------------------------------------------------------
+
+def _shipped(pattern: str):
+    return sorted(PACKAGES.glob(pattern))
+
+
+def _ids(paths):
+    return [str(path.relative_to(PACKAGES)) for path in paths]
+
+
+# Shipped declarations the schema refuses TODAY, each with what is wrong. Each
+# is a key the loader silently drops, so it does nothing: nothing here changes
+# what the server does, and fixing the file would (it would start enforcing
+# what the author evidently meant), so these are reported, not edited. The
+# test pins this list exactly: a new violation fails, and so does a fixed one
+# still listed.
+KNOWN_SHIPPED_DRIFT: dict[str, str] = {
+    "app-finance/schemas/denominations.json": "maxlength",
+    "app-settings/schemas/unit_prices.json": "label",
+}
+
+
+def _drift_for(relative: str, errors: list[str]) -> bool:
+    expected = KNOWN_SHIPPED_DRIFT.get(relative)
+    return bool(expected) and all(expected in error for error in errors)
+
+
+def _check_shipped(path: Path, schema_file: str):
+    relative = str(path.relative_to(PACKAGES))
+    errors = schema_errors(json.loads(path.read_text(encoding="utf-8")), schema_file)
+    if relative in KNOWN_SHIPPED_DRIFT:
+        assert errors, f"{relative} now validates: take it off KNOWN_SHIPPED_DRIFT"
+        assert _drift_for(relative, errors), f"{relative}: {errors}"
+    else:
+        assert not errors, f"{relative} is not valid DRON:\n  " + "\n  ".join(errors)
+
+
+@pytest.mark.parametrize("path", _shipped("*/schemas/*.json"), ids=_ids(_shipped("*/schemas/*.json")))
+def test_every_shipped_collection_schema_is_valid_dron(path):
+    _check_shipped(path, COLLECTION_SCHEMA)
+
+
+@pytest.mark.parametrize("path", _shipped("*/dbbasic-package.json"), ids=_ids(_shipped("*/dbbasic-package.json")))
+def test_every_shipped_manifest_is_valid_dron(path):
+    _check_shipped(path, PACKAGE_SCHEMA)
+
+
+@pytest.mark.parametrize("path", _shipped("*/permissions/*.json"), ids=_ids(_shipped("*/permissions/*.json")))
+def test_every_shipped_permission_file_is_valid_dron(path):
+    _check_shipped(path, PERMISSIONS_SCHEMA)
+
+
+def test_shipped_drift_is_listed_only_for_files_that_exist():
+    for relative in KNOWN_SHIPPED_DRIFT:
+        assert (PACKAGES / relative).is_file(), relative
+
+
+def test_the_manifests_name_the_files_the_package_really_ships():
+    """The schema checks a path's shape; this checks it points at something."""
+    problems = []
+    for manifest in _shipped("*/dbbasic-package.json"):
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        for section in ("objects", "schemas", "permissions", "seed"):
+            for entry in payload.get(section, []):
+                if not (manifest.parent / entry["path"]).is_file():
+                    problems.append(f"{manifest.parent.name}: {section} {entry['path']}")
+    assert not problems, problems
+
+
+# --------------------------------------------------------------------------
+# Part 3: the loader and the schema, side by side
+# --------------------------------------------------------------------------
+
+def collection_loader_refuses(payload) -> str | None:
+    try:
+        object_schemas.normalize_schema("widgets", payload)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def package_loader_refuses(payload, package_id: str = "widgets") -> str | None:
+    try:
+        object_packages._normalize_manifest(package_id, payload)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def permissions_loader_refuses(payload) -> str | None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        (folder / "rules.json").write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            object_packages._load_permission_fragment(folder, {"path": "rules.json"}, package_id="widgets")
+        except (ValueError, RuntimeError) as exc:
+            return str(exc)
+    return None
+
+
+KINDS = {
+    "collection": (collection_loader_refuses, COLLECTION_SCHEMA),
+    "package": (package_loader_refuses, PACKAGE_SCHEMA),
+    "permissions": (permissions_loader_refuses, PERMISSIONS_SCHEMA),
+}
+
+# What both accept, from which the cases below are edited.
+COLLECTION = {
+    "name": "widgets",
+    "title": "Widgets",
+    "version": 1,
+    "fields": [
+        {"name": "id"},
+        {"name": "status", "type": "enum", "enum": ["draft", "posted"]},
+        {"name": "qty", "type": "integer"},
+        {"name": "note", "type": "text"},
+    ],
+}
+PACKAGE = {
+    "id": "widgets",
+    "name": "Widgets",
+    "version": "0.1.0",
+    "compatibility": {"dbbasic_object_server": ">=0.1.0"},
+    "objects": [{"id": "site_widgets", "path": "objects/site/widgets.py"}],
+    "schemas": [{"collection": "widgets", "path": "schemas/widgets.json"}],
+    "permissions": [{"path": "permissions/rules.json"}],
+    "seed": [{"collection": "widgets", "path": "seed/widgets.tsv"}],
+}
+PERMISSIONS = {
+    "rules": [
+        {"effect": "allow", "principal": "registered", "actions": ["read"],
+         "collection": "widgets", "row_filter": {"owner_id": "$user_id"}, "reason": "own rows"},
+    ],
+}
+BASE = {"collection": COLLECTION, "package": PACKAGE, "permissions": PERMISSIONS}
+
+
+def edit(kind: str, change):
+    """The base declaration of a kind with `change(payload)` applied."""
+    payload = copy.deepcopy(BASE[kind])
+    result = change(payload)
+    return payload if result is None else result
+
+
+def set_field(index: int, **keys):
+    def apply(payload):
+        payload["fields"][index].update(keys)
+    return apply
+
+
+def add_field(**field):
+    def apply(payload):
+        payload["fields"].append(field)
+    return apply
+
+
+def put(path: str, value):
+    """Set payload[a][b]... = value; a numeric part indexes a list."""
+    def apply(payload):
+        node = payload
+        parts = path.split(".")
+        for part in parts[:-1]:
+            node = node[int(part)] if isinstance(node, list) else node[part]
+        last = parts[-1]
+        if isinstance(node, list):
+            node[int(last)] = value
+        else:
+            node[last] = value
+    return apply
+
+
+def drop(path: str):
+    def apply(payload):
+        node = payload
+        parts = path.split(".")
+        for part in parts[:-1]:
+            node = node[int(part)] if isinstance(node, list) else node[part]
+        del node[parts[-1]]
+    return apply
+
+
+def several(*changes):
+    def apply(payload):
+        for change in changes:
+            change(payload)
+    return apply
+
+
+# (id, kind, change, loader_accepts, schema_accepts)
+# Cases where both sides give the same answer.
+AGREE = [
+    # --- accepted by both -------------------------------------------------
+    ("collection: the base", "collection", lambda p: None, True, True),
+    ("collection: a $schema pointer is tolerated", "collection", put("$schema", "../../dron/dron-collection.schema.json"), True, True),
+    ("collection: the `collection` spelling of name", "collection", lambda p: {**{k: v for k, v in p.items() if k != "name"}, "collection": "widgets"}, True, True),
+    ("collection: append storage", "collection", put("storage", "append"), True, True),
+    ("collection: unique with scope, case and message", "collection",
+     put("unique", [{"fields": ["note"], "scope": ["status"], "ignore_case": True, "message": "Already used."}]), True, True),
+    ("collection: locked_when with an except list", "collection",
+     put("locked_when", [{"when": {"status": ["posted"]}, "except": ["status", "note"], "allow_delete": True,
+                          "message": "Posted entries are settled."}]), True, True),
+    ("collection: locked_checks with every key", "collection",
+     put("locked_checks", [{"name": "ceiling", "object": "hook_widgets", "function": "LOCKED_CHECK",
+                            "reads": ["gadgets"], "lock": "ledger",
+                            "on": {"create": True, "update": ["qty"], "delete": False}}]), True, True),
+    ("collection: guarded transitions", "collection",
+     set_field(1, transitions={"draft": ["posted", {"to": "draft", "when": {"owner_id": "$user_id"}}], "posted": []}), True, True),
+    ("collection: strict bound on a number", "collection", set_field(2, validation={"exclusive_min": 0, "max": 100}), True, True),
+    ("collection: required_when naming another field", "collection",
+     set_field(3, validation={"required_when": {"status": ["posted"]}}), True, True),
+    ("collection: a rollup", "collection",
+     add_field(name="total", type="computed",
+               rollup={"collection": "gadgets", "fk_field": "widget_id", "op": "sum", "field": "cents", "where": {"status": "ok"}}), True, True),
+    ("collection: a count rollup needs no field", "collection",
+     add_field(name="n", type="computed", rollup={"collection": "gadgets", "fk_field": "widget_id", "op": "count"}), True, True),
+    ("collection: a formula", "collection", add_field(name="both", type="computed", formula="note + \" \" + note"), True, True),
+    ("collection: field permissions", "collection",
+     set_field(3, permissions={"owner": "read", "role:moderator": "edit", "default": "hidden"}), True, True),
+    ("collection: views, forms, search, capabilities", "collection",
+     lambda p: p.update(views={"list_mode": "board", "list_fields": ["status"], "board": {"group_field": "status"},
+                              "related": [{"collection": "gadgets", "fk_field": "widget_id"}]},
+                       forms={"default": {"fields": ["note"]}}, search={"fields": ["note"]},
+                       capabilities={"comments": True}, hooks={"before_write": "hook_widgets"}), True, True),
+    ("package: the base", "package", lambda p: None, True, True),
+    ("package: a $schema pointer is tolerated", "package", put("$schema", "../../dron/dron-package.schema.json"), True, True),
+    ("package: dependencies as ids and objects", "package", put("dependencies", ["app-nav", {"id": "app-views", "version": ">=1"}]), True, True),
+    ("package: a schedule", "package",
+     put("schedules", [{"id": "nightly", "object_id": "system_widgets", "schedule": "10 6 * * *", "method": "POST", "payload": {"a": 1}}]), True, True),
+    ("package: a one-time schedule", "package",
+     put("schedules", [{"id": "once", "object_id": "system_widgets", "type": "onetime", "schedule": "2030-01-01T00:00:00Z"}]), True, True),
+    ("package: a nav entry", "package",
+     put("nav", [{"id": "widgets", "label": "Widgets", "path": "/widgets", "blurb": "Widgets.", "surface": "public", "group": "Work", "order": 5}]), True, True),
+    ("package: a declared attention count with detail", "package",
+     put("attention", [{"id": "to_post", "collection": "widgets", "where": {"status": "draft", "created_at": {"op": "older_than_days", "value": {"setting": "a.b", "default": 3}}},
+                       "detail": [{"op": "count", "text": "{value} old"}, {"op": "sum", "field": "qty", "format": "cents", "text": "{value} owed", "show_zero": True}],
+                       "label": "Widgets to post", "path": "/widgets", "nav_id": "widgets", "group": "Work", "severity": "warning"}]), True, True),
+    ("package: a code provider attention count", "package",
+     put("attention", [{"id": "to_pick", "object_id": "system_pick", "reads": ["orders"], "label": "To pick", "path": "/orders"}]), True, True),
+    ("package: nav_optional", "package", put("nav_optional", True), True, True),
+    ("package: a connector", "package", put("connectors", [{"collection": "widgets", "module": "objects/x.py", "entry": "reconcile"}]), True, True),
+    ("permissions: the base", "permissions", lambda p: None, True, True),
+    ("permissions: a deny with a range filter and a retracted rule", "permissions",
+     lambda p: p.update(retracted=[{"effect": "allow", "principal": "public", "actions": ["read"], "collection": "widgets", "reason": "withdrawn"}],
+                        rules=[{"effect": "deny", "principal": "role:x", "actions": ["delete", "update"], "collection": "widgets",
+                                "row_filter": {"status": {"op": "in", "value": ["posted"]},
+                                               "created_at": [{"op": "gte", "value": "2026-01-01"}, {"op": "lt", "value": "2027-01-01"}]},
+                                "fields": ["id"], "denied_fields": ["note"], "valid_from": "2026-01-01T00:00:00Z", "expires_at": "2027-01-01", "reason": "x"}]), True, True),
+    ("permissions: owner_fallback deny", "permissions",
+     put("rules", [{"effect": "deny", "principal": "owner_fallback", "actions": ["update", "delete"], "collection": "widgets", "reason": "ledger"}]), True, True),
+    ("permissions: an object rule with a wildcard", "permissions",
+     put("rules", [{"effect": "allow", "principal": "user:42", "actions": ["*"], "object_id": "site_widgets", "reason": "x"}]), True, True),
+    ("permissions: set-valued variables", "permissions",
+     put("rules.0.row_filter", {"project_id": "$accessible_projects", "id": {"op": "in", "value": "$shared_records"}}), True, True),
+    # --- refused by both -------------------------------------------------
+    ("collection: not an object", "collection", lambda p: [], False, False),
+    ("collection: name does not match... a bad name", "collection", put("name", "bad name"), False, False),
+    ("collection: fields not a list", "collection", put("fields", {}), False, False),
+    ("collection: title not a string", "collection", put("title", 5), False, False),
+    ("collection: version 0", "collection", put("version", 0), False, False),
+    ("collection: version true", "collection", put("version", True), False, False),
+    ("collection: unknown storage", "collection", put("storage", "wal"), False, False),
+    ("collection: a field with a bad name", "collection", add_field(name="1abc"), False, False),
+    ("collection: the reserved field _op", "collection", add_field(name="_op"), False, False),
+    ("collection: a field with no name", "collection", add_field(type="text"), False, False),
+    ("collection: unique as bare names", "collection", put("unique", ["note"]), False, False),
+    ("collection: unique with a misspelt key", "collection", put("unique", [{"fields": ["note"], "ignore_cas": True}]), False, False),
+    ("collection: unique naming no field", "collection", put("unique", [{"fields": []}]), False, False),
+    ("collection: unique on id", "collection", put("unique", [{"fields": ["id"]}]), False, False),
+    ("collection: unique ignore_case not a bool", "collection", put("unique", [{"fields": ["note"], "ignore_case": "yes"}]), False, False),
+    ("collection: unique with a blank message", "collection", put("unique", [{"fields": ["note"], "message": "  "}]), False, False),
+    ("collection: locked_when with an unknown key", "collection", put("locked_when", [{"when": {"status": "posted"}, "unless": []}]), False, False),
+    ("collection: locked_when with an empty when", "collection", put("locked_when", [{"when": {}}]), False, False),
+    ("collection: locked_when with a number in when", "collection", put("locked_when", [{"when": {"status": 3}}]), False, False),
+    ("collection: locked_when with an empty list in when", "collection", put("locked_when", [{"when": {"status": []}}]), False, False),
+    ("collection: locked_when allow_delete a string", "collection", put("locked_when", [{"when": {"status": "x"}, "allow_delete": "yes"}]), False, False),
+    ("collection: locked_checks with no object", "collection", put("locked_checks", [{"reads": ["gadgets"]}]), False, False),
+    ("collection: locked_checks calling POST", "collection", put("locked_checks", [{"object": "hook_x", "function": "post"}]), False, False),
+    ("collection: locked_checks with an unknown key", "collection", put("locked_checks", [{"object": "hook_x", "when": 1}]), False, False),
+    ("collection: locked_checks with an unknown on key", "collection", put("locked_checks", [{"object": "hook_x", "on": {"read": True}}]), False, False),
+    ("collection: locked_checks selecting no write", "collection",
+     put("locked_checks", [{"object": "hook_x", "on": {"create": False, "update": False, "delete": False}}]), False, False),
+    ("collection: locked_checks with an empty update list", "collection", put("locked_checks", [{"object": "hook_x", "on": {"update": []}}]), False, False),
+    ("collection: locked_checks with an upper-case lock", "collection", put("locked_checks", [{"object": "hook_x", "lock": "Ledger"}]), False, False),
+    ("collection: a transition entry with no to", "collection", set_field(1, transitions={"draft": [{"when": {"a": "b"}}]}), False, False),
+    ("collection: a transition entry with an extra key", "collection", set_field(1, transitions={"draft": [{"to": "posted", "also": 1}]}), False, False),
+    ("collection: a transition guard with a number", "collection", set_field(1, transitions={"draft": [{"to": "posted", "when": {"a": 1}}]}), False, False),
+    ("collection: an empty transition guard", "collection", set_field(1, transitions={"draft": [{"to": "posted", "when": {}}]}), False, False),
+    ("collection: transitions not a map", "collection", set_field(1, transitions=["a"]), False, False),
+    ("collection: an exclusive bound on a text field", "collection", set_field(3, validation={"exclusive_min": 0}), False, False),
+    ("collection: an exclusive bound that is not a number", "collection", set_field(2, validation={"exclusive_min": "abc"}), False, False),
+    ("collection: required_when empty", "collection", set_field(3, validation={"required_when": {}}), False, False),
+    ("collection: required_when with a number", "collection", set_field(3, validation={"required_when": {"status": 1}}), False, False),
+    ("collection: required_when on a read-only field", "collection",
+     set_field(3, read_only=True, validation={"required_when": {"status": "posted"}}), False, False),
+    ("collection: required_when on a computed field", "collection",
+     add_field(name="c", type="computed", validation={"required_when": {"status": "posted"}}), False, False),
+    # --- package --------------------------------------------------------
+    ("package: not an object", "package", lambda p: [], False, False),
+    ("package: no id", "package", drop("id"), False, False),
+    ("package: an upper-case id", "package", put("id", "Widgets"), False, False),
+    ("package: no name", "package", drop("name"), False, False),
+    ("package: a blank name", "package", put("name", "   "), False, False),
+    ("package: no version", "package", drop("version"), False, False),
+    ("package: a bad version", "package", put("version", "!!"), False, False),
+    ("package: compatibility not an object", "package", put("compatibility", []), False, False),
+    ("package: dependencies not a list", "package", put("dependencies", "app-nav"), False, False),
+    ("package: a bad dependency id", "package", put("dependencies", ["App Nav"]), False, False),
+    ("package: an object with no path", "package", put("objects", [{"id": "site_x"}]), False, False),
+    ("package: an object with a bad id", "package", put("objects", [{"id": "site-x", "path": "a.py"}]), False, False),
+    ("package: an absolute path", "package", put("schemas", [{"collection": "widgets", "path": "/etc/passwd"}]), False, False),
+    ("package: a path that climbs out", "package", put("seed", [{"collection": "widgets", "path": "../x.tsv"}]), False, False),
+    ("package: a bad collection name", "package", put("schemas", [{"collection": "a b", "path": "a.json"}]), False, False),
+    ("package: a permissions entry with no path", "package", put("permissions", [{}]), False, False),
+    ("package: a migration with a bad id", "package", put("migrations", [{"id": "-x", "path": "a.py"}]), False, False),
+    ("package: a connector with a bad entry", "package", put("connectors", [{"collection": "widgets", "module": "a.py", "entry": "not valid"}]), False, False),
+    ("package: a schedule with a bad id", "package", put("schedules", [{"id": "Nightly", "object_id": "x", "schedule": "10 6 * * *"}]), False, False),
+    ("package: a schedule type weekly", "package", put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "type": "weekly"}]), False, False),
+    ("package: a schedule method PATCH", "package", put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "method": "PATCH"}]), False, False),
+    ("package: a schedule payload that is a list", "package", put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "payload": []}]), False, False),
+    ("package: a cron with three fields", "package", put("schedules", [{"id": "n", "object_id": "x", "schedule": "* * *"}]), False, False),
+    ("package: a one-time schedule that is not a timestamp", "package", put("schedules", [{"id": "n", "object_id": "x", "type": "onetime", "schedule": "tomorrow"}]), False, False),
+    ("package: a schedule with no schedule", "package", put("schedules", [{"id": "n", "object_id": "x"}]), False, False),
+    ("package: a nav path without a slash", "package", put("nav", [{"id": "n", "label": "N", "path": "widgets"}]), False, False),
+    ("package: a nav path with a space", "package", put("nav", [{"id": "n", "label": "N", "path": "/a b"}]), False, False),
+    ("package: a nav surface that is not one", "package", put("nav", [{"id": "n", "label": "N", "path": "/n", "surface": "private"}]), False, False),
+    ("package: a nav order that is a string", "package", put("nav", [{"id": "n", "label": "N", "path": "/n", "order": "5"}]), False, False),
+    ("package: a nav order that is a bool", "package", put("nav", [{"id": "n", "label": "N", "path": "/n", "order": True}]), False, False),
+    ("package: a nav entry with no label", "package", put("nav", [{"id": "n", "path": "/n"}]), False, False),
+    ("package: attention naming neither source", "package", put("attention", [{"id": "a", "label": "A", "path": "/a"}]), False, False),
+    ("package: attention naming both sources", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "object_id": "x", "collection": "widgets", "where": {"status": "x"}}]), False, False),
+    ("package: a declared count with no where", "package", put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets"}]), False, False),
+    ("package: where without a collection", "package", put("attention", [{"id": "a", "label": "A", "path": "/a", "object_id": "x", "where": {"status": "x"}}]), False, False),
+    ("package: detail without a collection", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "object_id": "x", "detail": {"op": "count", "text": "t"}}]), False, False),
+    ("package: reads on a declared count", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "x"}, "reads": ["widgets"]}]), False, False),
+    ("package: a bad attention severity", "package", put("attention", [{"id": "a", "label": "A", "path": "/a", "object_id": "x", "severity": "high"}]), False, False),
+    ("package: attention reads not a list", "package", put("attention", [{"id": "a", "label": "A", "path": "/a", "object_id": "x", "reads": "orders"}]), False, False),
+    ("package: a bare list in where", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": ["a", "b"]}}]), False, False),
+    ("package: an unknown op in where", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": {"op": "like", "value": "a"}}}]), False, False),
+    ("package: a condition with an extra key", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": {"op": "eq", "value": "a", "x": 1}}}]), False, False),
+    ("package: older_than_days that is negative", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a", "d": {"op": "older_than_days", "value": -1}}}]), False, False),
+    ("package: older_than_days setting with no default", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a", "d": {"op": "older_than_days", "value": {"setting": "a.b"}}}}]), False, False),
+    ("package: a detail part with an unknown key", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "t", "x": 1}}]), False, False),
+    ("package: a count detail with a field", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "t", "field": "qty"}}]), False, False),
+    ("package: a sum detail with no field", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "sum", "text": "t"}}]), False, False),
+    ("package: a detail text with another placeholder", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "{n} old"}}]), False, False),
+    ("package: a cents format on a count", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "t", "format": "cents"}}]), False, False),
+    ("package: show_zero not a bool", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "t", "show_zero": "yes"}}]), False, False),
+    # --- permissions ------------------------------------------------------
+    ("permissions: not an object", "permissions", lambda p: 5, False, False),
+    ("permissions: no rules key", "permissions", lambda p: {}, False, False),
+    ("permissions: rules not a list", "permissions", put("rules", {}), False, False),
+    ("permissions: retracted not a list", "permissions", put("retracted", {}), False, False),
+    ("permissions: a rule that is not an object", "permissions", put("rules", ["allow"]), False, False),
+    ("permissions: no effect", "permissions", drop("rules.0.effect"), False, False),
+    ("permissions: effect permit", "permissions", put("rules.0.effect", "permit"), False, False),
+    ("permissions: no principal", "permissions", drop("rules.0.principal"), False, False),
+    ("permissions: no actions", "permissions", drop("rules.0.actions"), False, False),
+    ("permissions: empty actions", "permissions", put("rules.0.actions", []), False, False),
+    ("permissions: actions a string", "permissions", put("rules.0.actions", "read"), False, False),
+    ("permissions: owner_fallback as an allow", "permissions", put("rules.0.principal", "owner_fallback"), False, False),
+    ("permissions: row_filter a list", "permissions", put("rules.0.row_filter", []), False, False),
+    ("permissions: fields a string", "permissions", put("rules.0.fields", "id"), False, False),
+    ("permissions: denied_fields with a blank", "permissions", put("rules.0.denied_fields", [""]), False, False),
+    ("permissions: reason a list", "permissions", put("rules.0.reason", ["x"]), False, False),
+    ("permissions: an empty principal", "permissions", put("rules.0.principal", ""), False, False),
+]
+
+# Cases where the loader accepts and the schema refuses (SCHEMA_STRICTER) and
+# where the loader refuses and the schema cannot (LOADER_ONLY). Each carries
+# which side is right and why, and what to do about it.
+SCHEMA_STRICTER = [
+    # collection
+    ("collection: a key the loader drops", "collection", put("colour", "red"),
+     "the loader keeps only the keys it knows and silently drops the rest, so a typo does nothing; DRON refuses it"),
+    ("collection: a field key the loader drops", "collection", set_field(3, maxlength=10),
+     "maxlength is not a key; the length limit is validation.max_length. shipped denominations.json makes this mistake"),
+    ("collection: an unknown field type", "collection", set_field(3, type="money"),
+     "the loader treats an unknown type as text, which stores money as unchecked text"),
+    ("collection: a field type in capitals", "collection", set_field(3, type="INTEGER"),
+     "the engine lower-cases types; DRON spells them lower-case only"),
+    ("collection: required given as a string", "collection", set_field(3, required="no"),
+     "the loader reads any truthy value as required, so the string \"no\" makes the field required"),
+    ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}),
+     "the loader leaves min to the first write, which then refuses every value of the field"),
+    ("collection: the regex alias", "collection", set_field(3, validation={"regex": "a+"}),
+     "the engine honours regex as a synonym of pattern; DRON defines one spelling"),
+    ("collection: the required alias in validation", "collection", set_field(3, validation={"required": True}),
+     "the engine honours validation.required; DRON says required on the field"),
+    ("collection: the readonly alias", "collection", set_field(3, readonly=True),
+     "read_only, readonly and readOnly all work; DRON defines read_only"),
+    ("collection: the computed flag", "collection", set_field(3, computed=True),
+     "a truthy computed key makes a field computed; DRON says type: computed"),
+    ("collection: a version given as a string", "collection", put("version", "3"),
+     "the loader int()s it (and truncates 2.7 to 2)"),
+    ("collection: enum as {values: [...]}", "collection", set_field(1, enum={"values": ["a"]}),
+     "the engine reads an object with values as well as a list; DRON defines the list"),
+    ("collection: an unknown permission level", "collection", set_field(3, permissions={"default": "maybe"}),
+     "load never reads field permissions; the first request touching the field fails instead"),
+    ("collection: a relation object with no collection", "collection", set_field(1, relation={"display_field": "name"}),
+     "refused only when a record is written"),
+    ("collection: a guard variable that is not one", "collection",
+     set_field(1, transitions={"draft": [{"to": "posted", "when": {"owner_id": "$userid"}}]}),
+     "an unknown $name is read as a literal and the move can then never happen"),
+    ("collection: a formula on a field that is not computed", "collection",
+     set_field(3, formula="qty + 1"), "the formula is ignored unless the field is type computed"),
+    ("collection: a sum rollup with no field", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "sum"}),
+     "such a rollup silently reads 0 forever"),
+    ("collection: a rollup op that is not one", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "median", "field": "c"}),
+     "the engine skips a rollup with an unknown op, so the field never computes"),
+    ("collection: a hook name that is not an object id", "collection", put("hooks", {"before_write": "bad name!"}),
+     "the hook then never resolves"),
+    ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}),
+     "the list falls back to rows with a notice"),
+    ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}),
+     "the string is truthy or not depending on the reader"),
+    ("collection: a views key that does nothing", "collection", put("views", {"columns": ["note"]}),
+     "views keys other than the documented ones are never read"),
+    # package
+    ("package: a section nobody reads", "package", put("widgets", []),
+     "docs/package-authoring.md says unknown manifest sections are rejected; the loader ignores them (a typo such as \"schedule\" ships nothing)"),
+    ("package: an unknown key in an entry", "package", put("objects", [{"id": "site_x", "path": "a.py", "kind": "page"}]),
+     "entries are read key by key; the loader ignores the rest"),
+    ("package: nav_optional given as a string", "package", put("nav_optional", "yes"),
+     "the loader bool()s it, so even \"no\" means true"),
+    ("package: a description that is a number", "package", put("description", 5),
+     "the loader turns a non-string description into nothing without a word"),
+    ("package: a schedule type in capitals", "package",
+     put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "type": "CRON"}]),
+     "the loader lower-cases it; DRON spells it lower-case"),
+    ("package: a nav surface in capitals", "package",
+     put("nav", [{"id": "n", "label": "N", "path": "/n", "surface": "Public"}]), "same: lower-cased by the loader"),
+    # permissions
+    ("permissions: a rule key nobody reads", "permissions", put("rules.0.because", "x"),
+     "rule_from_dict ignores keys it does not know, so a misspelt row_filter drops the filter and WIDENS the rule"),
+    ("permissions: an action that is not one", "permissions", put("rules.0.actions", ["frobnicate"]),
+     "the loader accepts any string; an unknown action grants nothing and reads as if it did"),
+    ("permissions: a principal that is not one", "permissions", put("rules.0.principal", "admin"),
+     "an unrecognised principal matches nobody, so the rule silently never applies (it means role:admin)"),
+    ("permissions: an effect in capitals", "permissions", put("rules.0.effect", "ALLOW"),
+     "the loader lower-cases it; DRON spells it lower-case"),
+    ("permissions: a boolean filter value", "permissions", put("rules.0.row_filter", {"is_public": True}),
+     "stored booleans are the text \"true\"; the loader compares against \"True\" and never matches"),
+    ("permissions: a null equality", "permissions", put("rules.0.row_filter", {"owner_id": {"op": "eq", "value": None}}),
+     "an equality with null matches no row"),
+    ("permissions: a condition with no value", "permissions", put("rules.0.row_filter", {"owner_id": {"op": "eq"}}),
+     "the same: compares with nothing and matches no row"),
+    ("permissions: an operator that is not one", "permissions", put("rules.0.row_filter", {"a": {"op": "like", "value": "x"}}),
+     "the loader accepts it and the first request evaluating the rule raises"),
+    ("permissions: a variable that is not one", "permissions", put("rules.0.row_filter", {"owner_id": "$userid"}),
+     "read as a literal that never matches, so the rows are silently hidden (or, in a deny, silently shown)"),
+    ("permissions: an expiry that is not a date", "permissions", put("rules.0.expires_at", "tomorrow"),
+     "an unparseable bound makes the rule never apply"),
+    ("permissions: a numeric collection", "permissions", put("rules.0.collection", 5),
+     "the loader str()s numbers"),
+    ("permissions: a bare list file", "permissions", lambda p: p["rules"],
+     "the loader accepts a bare list of rules; DRON has one shape (an object with rules)"),
+]
+
+LOADER_ONLY = [
+    ("collection: required_when naming a field the schema lacks", "collection", set_field(3, validation={"required_when": {"nope": "x"}}),
+     "needs the whole field list"),
+    ("collection: required_when naming the field itself", "collection", set_field(3, validation={"required_when": {"note": "x"}}),
+     "compares a key with the field it sits on"),
+    ("collection: bounds that leave no value", "collection", set_field(2, validation={"exclusive_min": 5, "max": 5}),
+     "arithmetic across keys"),
+    ("collection: unique naming a field twice", "collection", put("unique", [{"fields": ["note"], "scope": ["note"]}]),
+     "duplicates across two arrays"),
+    ("collection: unique on a computed field", "collection",
+     lambda p: (p["fields"].append({"name": "c", "type": "computed"}), p.update(unique=[{"fields": ["c"]}]))[1],
+     "needs the field list"),
+    ("collection: unique on an extra-stored field", "collection",
+     lambda p: (p["fields"].append({"name": "x", "store": "extra"}), p.update(unique=[{"fields": ["x"]}]))[1],
+     "needs the field list"),
+    ("collection: two locked checks with one name", "collection",
+     put("locked_checks", [{"object": "hook_x"}, {"object": "hook_x"}]), "duplicates across entries"),
+    ("package: a manifest id that is not its directory's", "package", lambda p: p, "needs the directory name"),
+    ("package: a duplicate nav id", "package",
+     put("nav", [{"id": "n", "label": "N", "path": "/n"}, {"id": "n", "label": "M", "path": "/m"}]), "duplicates across entries"),
+    ("package: a duplicate schedule id", "package",
+     put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *"}, {"id": "n", "object_id": "x", "schedule": "10 6 * * *"}]),
+     "duplicates across entries"),
+    ("package: a duplicate attention id", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "object_id": "x"}, {"id": "a", "label": "A", "path": "/a", "object_id": "x"}]),
+     "duplicates across entries"),
+    ("package: a declared count with no literal equality", "package",
+     put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"qty": {"op": "gt", "value": 1}}}]),
+     "'at least one property is a literal' is not expressible over an object's values"),
+]
+
+
+def _loader_for(kind):
+    return KINDS[kind][0]
+
+
+def _case_params(cases):
+    return [pytest.param(*case, id=case[0]) for case in cases]
+
+
+def _payload(kind, change):
+    return edit(kind, change)
+
+
+@pytest.mark.parametrize("label,kind,change,loader_accepts,schema_accepts", _case_params(AGREE))
+def test_the_loader_and_the_schema_agree(label, kind, change, loader_accepts, schema_accepts):
+    payload = _payload(kind, change)
+    loader, schema_file = KINDS[kind]
+    refusal = loader(copy.deepcopy(payload))
+    errors = schema_errors(payload, schema_file)
+    assert (refusal is None) is loader_accepts, f"loader: {refusal!r}"
+    assert (not errors) is schema_accepts, f"schema errors: {errors}"
+
+
+@pytest.mark.parametrize("label,kind,change,why", _case_params(SCHEMA_STRICTER))
+def test_where_the_loader_is_laxer_than_the_schema_the_schema_is_right(label, kind, change, why):
+    payload = _payload(kind, change)
+    loader, schema_file = KINDS[kind]
+    assert loader(copy.deepcopy(payload)) is None, "the loader now refuses this: move it to AGREE"
+    assert schema_errors(payload, schema_file), "the schema now accepts this: it is no longer stricter"
+
+
+@pytest.mark.parametrize("label,kind,change,why", _case_params(LOADER_ONLY))
+def test_what_only_the_loader_can_see_is_listed(label, kind, change, why):
+    payload = _payload(kind, change)
+    loader, schema_file = KINDS[kind]
+    if label == "package: a manifest id that is not its directory's":
+        assert package_loader_refuses(payload, package_id="other") is not None
+        assert not schema_errors(payload, schema_file)
+        return
+    assert loader(copy.deepcopy(payload)) is not None, "the loader accepts this now: move it to AGREE"
+    assert not schema_errors(payload, schema_file), "the schema refuses this now: move it to AGREE"
+
+
+# --- the editor mechanism ---------------------------------------------------
+
+def test_a_dollar_schema_key_is_tolerated_by_every_loader_for_every_shipped_file_kind():
+    """Pointing an editor at the schema must never break an install. Tried on
+    one real file of each kind, through the real loaders."""
+    schema_path = next(PACKAGES.glob("app-notes/schemas/*.json"))
+    manifest = PACKAGES / "app-notes" / "dbbasic-package.json"
+    rules = next(PACKAGES.glob("app-notes/permissions/*.json"))
+
+    collection = json.loads(schema_path.read_text())
+    collection["$schema"] = "../../../dron/dron-collection.schema.json"
+    normalized = object_schemas.normalize_schema(schema_path.stem, collection)
+    assert "$schema" not in normalized, "normalization drops the key; the file on disk is unchanged"
+
+    package = json.loads(manifest.read_text())
+    package["$schema"] = "../../dron/dron-package.schema.json"
+    assert package_loader_refuses(package, package_id="app-notes") is None
+
+    permissions = json.loads(rules.read_text())
+    permissions["$schema"] = "../../../dron/dron-permissions.schema.json"
+    assert permissions_loader_refuses(permissions) is None
+
+    for payload, schema_file in ((collection, COLLECTION_SCHEMA), (package, PACKAGE_SCHEMA),
+                                 (permissions, PERMISSIONS_SCHEMA)):
+        assert not schema_errors(payload, schema_file)
+
+
+def test_the_documented_editor_mappings_match_the_files_on_disk():
+    """docs/package-authoring.md tells an editor which schema covers which
+    file; the globs it prints must select the files this test validates."""
+    text = (ROOT / "docs" / "package-authoring.md").read_text(encoding="utf-8")
+    for needle in ("dron/dron-collection.schema.json", "dron/dron-package.schema.json",
+                   "dron/dron-permissions.schema.json"):
+        assert needle in text
+    for glob in ("packages/*/schemas/*.json", "packages/*/dbbasic-package.json",
+                 "packages/*/permissions/*.json"):
+        assert glob in text

@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DRON permissions",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. This file validates a package's permission rules: who (a principal) may do what (actions) to which collection or object, optionally only for some rows and some fields. It validates one packages/<id>/permissions/rules.json. Explicit denies are checked before allows; a request matching no rule falls back to the row's owner. DRON 0.1.",
+  "type": "object",
+  "required": [
+    "rules"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Optional pointer to this file so an editor can offer completion and flag mistakes. The engine ignores it.",
+      "type": "string"
+    },
+    "rules": {
+      "description": "The rules this package ships. On install they are merged into the deployment's policy, tagged with the package id, skipping any rule that is already there. Changing or deleting a rule here withdraws the old one on the next upgrade of a box that recorded it; for older boxes also list the old rule in retracted.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    },
+    "retracted": {
+      "description": "Rules this package once shipped and no longer does, in the same shape as rules, so every older install finds out and removes them. When you delete or tighten a shipped rule, copy the old rule here in the same commit and give a reason saying why it was withdrawn. A rule may not be in both rules and retracted (the install is refused). Only a rule tagged as this package's and identical to the entry is removed.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "title": "DRON permission rule",
+      "description": "One allow or deny. A rule applies when the viewer matches principal, the request is one of actions, and it concerns the named collection or object (a rule naming neither applies to everything, which is almost never what you want). A rule with a row_filter applies only to rows matching it.",
+      "type": "object",
+      "required": [
+        "effect",
+        "principal",
+        "actions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "effect": {
+          "description": "allow grants the actions; deny refuses them and beats any allow. Example: \"allow\".",
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "principal": {
+          "description": "Who the rule is about: public (anyone, signed in or not), registered (any signed-in user), owner (whoever the row's owner_id, user_id or created_by names), role:<name> (holders of a role), user:<id>, account:<id>, subscription:<plan>, or owner_fallback (a DENY-only marker that switches the owner fallback off for these actions and resource, so owners cannot update or delete rows the rules leave unmentioned). Example: \"role:manager\".",
+          "type": "string",
+          "pattern": "^(public|registered|owner|owner_fallback|(role|user|account|subscription):.+)$"
+        },
+        "actions": {
+          "description": "What the rule covers. read, create, update, delete: records. execute: run an object or page. source, state, logs, files, versions: an object's internals. share: share a record. admin: administer. \"*\": every action. Example: [\"read\", \"update\"].",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "read",
+              "create",
+              "update",
+              "delete",
+              "execute",
+              "source",
+              "state",
+              "logs",
+              "files",
+              "versions",
+              "share",
+              "admin",
+              "*"
+            ]
+          }
+        },
+        "collection": {
+          "description": "The collection the rule is about. Omit it only for a rule about objects. Example: \"invoices\".",
+          "$ref": "dron-common.schema.json#/$defs/collectionName"
+        },
+        "object_id": {
+          "description": "The object (page, action, system pass) the rule is about, with execute and the other object actions. Example: \"site_invoices\".",
+          "$ref": "dron-common.schema.json#/$defs/collectionName"
+        },
+        "row_filter": {
+          "description": "Limits the rule to rows matching this filter. An allow with a filter grants only those rows; a deny with a filter hides only those rows (a list stays allowed, the matching rows vanish). Example: {\"owner_id\": \"$user_id\"} gives each viewer their own rows.",
+          "$ref": "dron-common.schema.json#/$defs/rowFilter"
+        },
+        "fields": {
+          "description": "Allow-list: the viewer sees only these fields of a covered row. Omit for all fields. Example: [\"id\", \"status\"].",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "denied_fields": {
+          "description": "Fields hidden from the viewer on a covered row, even if fields would show them. Example: [\"internal_notes\"].",
+          "type": "array",
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/fieldName"
+          }
+        },
+        "valid_from": {
+          "description": "ISO-8601 timestamp before which the rule is inactive. An unparseable value makes the rule never apply. Example: \"2026-01-01T00:00:00Z\".",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}"
+        },
+        "expires_at": {
+          "description": "ISO-8601 timestamp from which the rule is inactive. An unparseable value makes the rule never apply.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}"
+        },
+        "reason": {
+          "description": "Why the rule exists, in a sentence a reviewer can judge. Shown in audit and in explanations of a refusal. Every shipped rule carries one; for a retracted rule it says why the rule was withdrawn.",
+          "type": "string"
+        },
+        "package": {
+          "description": "Provenance tag the installer writes (the shipping package's id). You do not set it; it is overwritten on install.",
+          "$ref": "dron-common.schema.json#/$defs/packageId"
+        }
+      },
+      "allOf": [
+        {
+          "description": "owner_fallback only switches the fallback off, so it is valid on a deny alone; on an allow it would read as a grant and grant nothing.",
+          "if": {
+            "properties": {
+              "principal": {
+                "const": "owner_fallback"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "effect": {
+                "const": "deny"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

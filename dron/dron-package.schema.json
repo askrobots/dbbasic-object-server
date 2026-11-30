@@ -1,0 +1,573 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DRON package manifest",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. The package manifest is its table of contents: which collection schemas, permission rules and seed data make up one app, what it depends on, which recurring passes it needs, which doors it puts in the site menu, and which queues of work wait on a person. It names things; it does not run them. This file validates one packages/<id>/dbbasic-package.json. DRON 0.1.",
+  "type": "object",
+  "required": [
+    "id",
+    "name",
+    "version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Optional pointer to this file so an editor can offer completion and flag mistakes. The engine ignores it.",
+      "type": "string"
+    },
+    "id": {
+      "description": "The package's identifier. It must equal the package directory's name. Lowercase letters, digits, underscores and hyphens, starting with a letter, at most 64 characters. Example: \"app-invoices\".",
+      "$ref": "dron-common.schema.json#/$defs/packageId"
+    },
+    "name": {
+      "description": "Human name of the app. Example: \"Invoices\".",
+      "$ref": "dron-common.schema.json#/$defs/nonBlankText"
+    },
+    "version": {
+      "description": "Package version. Letters, digits, dots, underscores, plus and hyphens, starting with a letter or digit, at most 64 characters. Bump it on ANY content change so install changelogs and restore points stay meaningful. Example: \"0.4.1\".",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+    },
+    "description": {
+      "description": "One or two sentences on what the app is for.",
+      "type": "string"
+    },
+    "compatibility": {
+      "description": "Which engine versions the package works with, as {engine: version-range}. Recorded, not enforced. Example: {\"dbbasic_object_server\": \">=0.1.0\"}.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "dependencies": {
+      "description": "Other packages this one needs. Declared, not resolved: the installer does not install them for you. Each entry is a package id, or {\"id\", \"version\"}.",
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "dron-common.schema.json#/$defs/packageId"
+          },
+          {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "dron-common.schema.json#/$defs/packageId"
+              },
+              "version": {
+                "description": "The version or range wanted.",
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "objects": {
+      "description": "The code objects the package ships (pages, actions, hooks, system passes). Code is outside DRON's data and rules; an entry only names it. Example: [{\"id\": \"site_invoices\", \"path\": \"objects/site/invoices.py\"}].",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "The object id the engine runs it as: letters, digits and underscores, 1 to 64 characters.",
+            "$ref": "dron-common.schema.json#/$defs/collectionName"
+          },
+          "path": {
+            "description": "Package-relative path of the source file.",
+            "$ref": "dron-common.schema.json#/$defs/relativePath"
+          }
+        }
+      }
+    },
+    "schemas": {
+      "description": "The collection schemas the package ships, each a DRON collection (see dron-collection.schema.json). Installing writes them into the data directory; an existing schema is replaced only when the installer is told it may.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "collection",
+          "path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection's name. It should equal the name inside the file.",
+            "$ref": "dron-common.schema.json#/$defs/collectionName"
+          },
+          "path": {
+            "description": "Package-relative path of the schema file. Example: \"schemas/invoices.json\".",
+            "$ref": "dron-common.schema.json#/$defs/relativePath"
+          }
+        }
+      }
+    },
+    "permissions": {
+      "description": "The permission-rule files the package ships (see dron-permissions.schema.json). Installing merges their rules into the deployment's policy, tagged with this package, and withdraws rules the package used to ship and no longer does.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Package-relative path of the rules file. Example: \"permissions/rules.json\".",
+            "$ref": "dron-common.schema.json#/$defs/relativePath"
+          }
+        }
+      }
+    },
+    "seed": {
+      "description": "Starting records, one TSV file per collection (first row is the header and must include id). Install-once: written only when the collection has no records yet, so an upgrade never overwrites live data.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "collection",
+          "path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection the rows go into.",
+            "$ref": "dron-common.schema.json#/$defs/collectionName"
+          },
+          "path": {
+            "description": "Package-relative path of the TSV file. Example: \"seed/invoices.tsv\".",
+            "$ref": "dron-common.schema.json#/$defs/relativePath"
+          }
+        }
+      }
+    },
+    "migrations": {
+      "description": "Data migrations. Accepted and reported in a dry run, but install refuses a package that ships any until run semantics exist, so leave this empty.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Migration id: letters, digits, underscores and hyphens, starting with a letter or digit.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "path": {
+            "$ref": "dron-common.schema.json#/$defs/relativePath"
+          }
+        }
+      }
+    },
+    "connectors": {
+      "description": "Declares that a collection is reconciled against an external system by a module inside this package.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "collection",
+          "module"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection kept in step with the outside system.",
+            "$ref": "dron-common.schema.json#/$defs/collectionName"
+          },
+          "module": {
+            "description": "Package-relative path of the connector module.",
+            "$ref": "dron-common.schema.json#/$defs/relativePath"
+          },
+          "entry": {
+            "description": "Name of the function in the module to call. A Python identifier. Default \"reconcile\".",
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        }
+      }
+    },
+    "schedules": {
+      "description": "Recurring or one-time passes the app needs. If the app needs something to run on a clock, declare it here: a schedule that exists only on a running server is invisible to review and lost on a rebuild. Run history and an operator's pause survive reinstalls.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/schedule"
+      }
+    },
+    "nav": {
+      "description": "The doors the app puts on the site: one entry per page a person opens from the menu. Each becomes a row in the shared navigation registry. An operator may hide an entry without editing the package.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nav"
+      }
+    },
+    "nav_optional": {
+      "description": "true says this app deliberately has no menu entry (it serves only a widget, a fragment or a per-record document), so \"no front page\" is a reviewable claim rather than an omission. Default false.",
+      "type": "boolean"
+    },
+    "attention": {
+      "description": "Queues of work that wait on a person (receipts to confirm, invoices past due). Each is a count the home page shows only when it is above zero, linking to where the work is done. Write a declared count (collection + where) whenever the queue is rows of one collection in a waiting state; name a code provider (object_id) only when the number needs arithmetic or other collections.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/attention"
+      }
+    }
+  },
+  "$defs": {
+    "schedule": {
+      "title": "DRON schedule",
+      "description": "One recurring or one-time pass: call an object on a clock.",
+      "type": "object",
+      "required": [
+        "id",
+        "object_id",
+        "schedule"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Identifier, unique within the package. Lowercase letters, digits and underscores, starting with a letter. Example: \"invoices_overdue_nightly\".",
+          "$ref": "dron-common.schema.json#/$defs/slug"
+        },
+        "object_id": {
+          "description": "The object to call. It must be shipped by this package or provided by the server.",
+          "$ref": "dron-common.schema.json#/$defs/collectionName"
+        },
+        "schedule": {
+          "description": "For type cron: a cron expression of 5 or 6 space-separated fields. For type onetime: an ISO-8601 timestamp. A string that can never fire is refused at install. Example: \"10 6 * * *\" (06:10 every day).",
+          "type": "string",
+          "pattern": "\\S",
+          "not": {
+            "pattern": "[\\t\\n]"
+          }
+        },
+        "type": {
+          "description": "cron (default) repeats; onetime runs once at the timestamp.",
+          "enum": [
+            "cron",
+            "onetime"
+          ]
+        },
+        "method": {
+          "description": "Which function of the object to call. Default POST. Remember an object that only defines EVENT is never called by the scheduler: define the method named here.",
+          "enum": [
+            "POST",
+            "GET",
+            "PUT",
+            "DELETE"
+          ]
+        },
+        "payload": {
+          "description": "Fixed arguments passed to the call.",
+          "type": "object"
+        },
+        "description": {
+          "description": "What the pass does, in a sentence.",
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "onetime"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "schedule": {
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "schedule": {
+                "pattern": "^\\s*\\S+(\\s+\\S+){4,5}\\s*$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "nav": {
+      "title": "DRON nav entry",
+      "description": "One door: a page the menu and the home grid link to.",
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Identifier, unique across every installed package. Lowercase letters, digits and underscores, starting with a letter. Example: \"invoices\".",
+          "$ref": "dron-common.schema.json#/$defs/slug"
+        },
+        "label": {
+          "description": "The menu text. Example: \"Invoices\".",
+          "$ref": "dron-common.schema.json#/$defs/nonBlankText"
+        },
+        "path": {
+          "description": "The URL the entry opens. Starts with / and holds no whitespace. Whether anything serves it is not checked. Example: \"/invoices\".",
+          "type": "string",
+          "pattern": "^/\\S*$"
+        },
+        "blurb": {
+          "description": "One honest line in the present tense saying what the app does, shown under the label. No marketing.",
+          "type": "string"
+        },
+        "surface": {
+          "description": "Who the MENU shows it to: public (everyone), member (signed-in users, the default), operator (admins), hidden (nobody). This governs the menu only; permissions decide who may open the page.",
+          "enum": [
+            "public",
+            "member",
+            "operator",
+            "hidden"
+          ]
+        },
+        "group": {
+          "description": "The menu heading. Free text, default \"Apps\". House groups: Work, Publishing, Money, Commerce, Warehouse, System.",
+          "type": "string"
+        },
+        "order": {
+          "description": "Integer sort key, default 100. Packages band it by group (Work 0s, Publishing 200s, Money 300s, Commerce 400s, Warehouse 500s, System 600s) so group order falls out of the same number.",
+          "type": "integer"
+        }
+      }
+    },
+    "attention": {
+      "title": "DRON attention source",
+      "description": "One queue of work waiting on a person. Name exactly one source of the number: a declared count (collection with where, and optionally detail) or a code provider (object_id, optionally reads).",
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Identifier, unique across every installed package. Lowercase letters, digits and underscores, starting with a letter. Example: \"scans_to_confirm\".",
+          "$ref": "dron-common.schema.json#/$defs/slug"
+        },
+        "label": {
+          "description": "What a person calls the queue, in their words: \"Receipts to confirm\", not \"scans.status=extracted\".",
+          "$ref": "dron-common.schema.json#/$defs/nonBlankText"
+        },
+        "path": {
+          "description": "Where the count clicks through to. Starts with / and holds no whitespace. A number that cannot be acted on in one click does not belong on a home page. Example: \"/scans\".",
+          "type": "string",
+          "pattern": "^/\\S*$"
+        },
+        "nav_id": {
+          "description": "The nav entry this count decorates, so the app list reads \"Invoices - 5 overdue\". Omit when the package ships no door.",
+          "$ref": "dron-common.schema.json#/$defs/slug"
+        },
+        "group": {
+          "description": "Heading on the home band. Free text, default \"Apps\"; use the nav house groups.",
+          "type": "string"
+        },
+        "severity": {
+          "description": "normal (default): work waiting. warning: work already late (an overdue invoice). urgent: something broken. The first sort key on the home band.",
+          "enum": [
+            "normal",
+            "warning",
+            "urgent"
+          ]
+        },
+        "collection": {
+          "description": "A declared count: the collection whose rows are counted, for each viewer, over the rows they may read. Lowercase letters, digits and underscores, starting with a letter. Use instead of object_id.",
+          "$ref": "dron-common.schema.json#/$defs/slug"
+        },
+        "where": {
+          "description": "Which rows count (declared count only; required with collection). The row-filter language plus older_than_days. It needs at least one literal equality (a value, or op eq or in) so rows are found by index; a where made only of ne and ranges is refused at install. Example: {\"status\": \"extracted\"}; \"my own rows\" is {\"owner_id\": \"$user_id\"}.",
+          "$ref": "dron-common.schema.json#/$defs/attentionWhere"
+        },
+        "detail": {
+          "description": "Optional sentence under the number (declared count only): one part, or a list of parts joined with \", \". A part whose value is 0 is left out unless show_zero. Example: {\"op\": \"count\", \"where\": {\"created_at\": {\"op\": \"older_than_days\", \"value\": 7}}, \"text\": \"{value} over a week old\"}.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/detailPart"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/detailPart"
+              }
+            }
+          ]
+        },
+        "object_id": {
+          "description": "A code provider: the object whose COUNT function returns {\"count\": int, \"detail\"?: str}. Use only when the number needs another collection, arithmetic between fields, or a comparison the row-filter language lacks. It must be shipped by this package or provided by the server. Use instead of collection.",
+          "$ref": "dron-common.schema.json#/$defs/collectionName"
+        },
+        "reads": {
+          "description": "Provider only. The collections the provider folds its number from. The number is computed with no viewer, so it is shown only to a viewer who may read EVERY row of each listed collection; without reads only admins see it. Example: [\"orders\", \"shipments\"].",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "dron-common.schema.json#/$defs/slug"
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "collection"
+        ]
+      },
+      "then": {
+        "required": [
+          "where"
+        ],
+        "allOf": [
+          {
+            "description": "A count is either declared or provided, never both.",
+            "not": {
+              "required": [
+                "object_id"
+              ]
+            }
+          },
+          {
+            "description": "reads is for a provider; a declared count is counted per viewer over the rows they may read.",
+            "not": {
+              "required": [
+                "reads"
+              ]
+            }
+          }
+        ]
+      },
+      "else": {
+        "required": [
+          "object_id"
+        ],
+        "allOf": [
+          {
+            "description": "where needs a collection to read.",
+            "not": {
+              "required": [
+                "where"
+              ]
+            }
+          },
+          {
+            "description": "detail needs a collection to read.",
+            "not": {
+              "required": [
+                "detail"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "detailPart": {
+      "title": "DRON attention detail part",
+      "description": "One clause of the sentence under an attention count. op count: the counted rows, or those also matching where. op sum: an integer field summed (an unparseable cell adds 0). op max_age_days: the age in days of the oldest dated row.",
+      "type": "object",
+      "required": [
+        "op",
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "enum": [
+            "count",
+            "sum",
+            "max_age_days"
+          ],
+          "description": "count: rows counted. sum: an integer field added up. max_age_days: the age in days of the oldest dated row."
+        },
+        "text": {
+          "description": "The sentence, at most 200 characters. {value} is replaced by the number and is the only placeholder allowed; a text without it is a fixed sentence shown exactly when the part would have been. Example: \"{value} over a week old\".",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^(?=.*\\S)(?:[^{}]|\\{value\\})*$"
+        },
+        "field": {
+          "description": "The field summed or aged. Required for sum and max_age_days; not allowed for count.",
+          "$ref": "dron-common.schema.json#/$defs/fieldName"
+        },
+        "where": {
+          "description": "Further narrows the counted rows for this part. Unlike the count's own where it needs no literal equality.",
+          "$ref": "dron-common.schema.json#/$defs/attentionWhere"
+        },
+        "format": {
+          "description": "How a sum is written: integer (default), cents (1,234.56), dollars ($1234.56), hours (seconds as hours, one decimal). Only a sum takes a format other than integer.",
+          "enum": [
+            "integer",
+            "cents",
+            "dollars",
+            "hours"
+          ]
+        },
+        "show_zero": {
+          "description": "true shows the part even when its value is 0. Default false.",
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "count"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "field"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "field"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "not": {
+                  "const": "sum"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "format": {
+                "const": "integer"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

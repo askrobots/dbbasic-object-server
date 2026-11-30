@@ -76,6 +76,9 @@ flowchart TB
   schema+rules+page pattern every app repeats.
 - [package-authoring.md](package-authoring.md) — manifest, layout, install
   semantics, dry-run workflow, and rules for generated packages.
+- [dron.md](dron.md) — DRON 0.1, the portable description of an app's data and
+  rules (collections, manifest, permissions), with the JSON Schema files in
+  `dron/` that define it and the tests that keep them true to the loaders.
 - [upgrade-and-customization.md](upgrade-and-customization.md) — the
   data-preserving upgrade system: baselines, three-way reconcile, overrides,
   feature flags.
