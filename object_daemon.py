@@ -1791,7 +1791,7 @@ def process_attention(*, base_dir: Path | str = "data") -> dict | None:
         return None
 
     computed_at = datetime.now(timezone.utc).isoformat()
-    counted = failed = muted = 0
+    counted = failed = muted = skipped_declared = 0
 
     for source in sources:
         source_id = _attention_text(source.get("id"))
@@ -1799,8 +1799,18 @@ def process_attention(*, base_dir: Path | str = "data") -> dict | None:
             continue
         live = existing.get(source_id)
 
-        if _attention_text(source.get("operator_muted")).lower() in _TRUE_TEXT:
-            muted += 1
+        # A declared count (`collection` + `where`, object_attention) is
+        # counted for each viewer when it is shown, over the rows that
+        # viewer may read, and never here: a number computed with no
+        # viewer is exactly what it replaced. A row left by the provider it
+        # replaced is removed like a muted one, because attention_counts is
+        # readable by every signed-in user and that global number is not.
+        declared = bool(_attention_text(source.get("collection")))
+        if declared:
+            skipped_declared += 1
+        if declared or _attention_text(source.get("operator_muted")).lower() in _TRUE_TEXT:
+            if not declared:
+                muted += 1
             if live is not None:
                 try:
                     object_records.delete_collection_record(
@@ -1855,7 +1865,11 @@ def process_attention(*, base_dir: Path | str = "data") -> dict | None:
         log(f"Attention: counted {counted} queue(s)"
             + (f", {failed} provider(s) failed" if failed else "")
             + (f", {muted} muted" if muted else ""))
-    return {"sources": len(sources), "counted": counted, "failed": failed, "muted": muted}
+    summary = {"sources": len(sources), "counted": counted, "failed": failed, "muted": muted}
+    if skipped_declared:
+        # Counted per viewer when shown (object_attention), not here.
+        summary["declared"] = skipped_declared
+    return summary
 
 
 def _connector_package_roots() -> list[str]:

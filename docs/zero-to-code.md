@@ -29,6 +29,9 @@ Most business rules are not code and never should be:
 - legal state moves and who may make them → **`transitions` + `when`**
 - same-record derivations → **`formula` fields**
 - sums over children → **`rollup` fields**
+- "how many of these are waiting for somebody" on the home page → an
+  **`attention` declaration** (`collection` + `where`, counted per viewer
+  through the permission rules; [`package-authoring.md`](package-authoring.md#declared-counts-collection--where))
 
 Every surface enforces these because they live on the shared write path,
 not in a page. A large fraction of real apps end here.

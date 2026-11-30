@@ -2,7 +2,7 @@
   "name": "attention_sources",
   "title": "Attention sources",
   "version": 1,
-  "description": "What each installed app says 'needs a human' means in its own domain. This server is built almost entirely out of gates and derived states, and every one of them ends in a pile of things a machine deliberately refused to decide: scans sitting at `extracted` waiting to be confirmed into expenses, time entries `submitted` waiting for an approver who is not the person who logged them, invoices past their due date, bank lines nothing matched. It has been computing those piles all along and throwing them away at the end of each pass -- system_scan_processor returns a field literally named `needing_a_human` and no surface has ever read it. The arithmetic was never the missing part; a place to declare that the arithmetic MEANS something was, and that declaration can only honestly live in the package that owns the domain, because nobody else knows that `extracted` is a waiting room and `confirmed` is not. So a package declares its queues in its manifest and install writes them here, exactly as it declares its schedules and its doors. The daemon executes each row's object with method COUNT on a schedule and writes the answers to attention_counts; the home page and the app list read that small table. The package owns object_id/label/path/nav_id/group/severity and restates them on every install; the operator owns operator_muted, which an install never writes.",
+  "description": "What each installed app says 'needs a human' means in its own domain. This server is built almost entirely out of gates and derived states, and every one of them ends in a pile of things a machine deliberately refused to decide: scans sitting at `extracted` waiting to be confirmed into expenses, time entries `submitted` waiting for an approver who is not the person who logged them, invoices past their due date, bank lines nothing matched. It has been computing those piles all along and throwing them away at the end of each pass -- system_scan_processor returns a field literally named `needing_a_human` and no surface has ever read it. The arithmetic was never the missing part; a place to declare that the arithmetic MEANS something was, and that declaration can only honestly live in the package that owns the domain, because nobody else knows that `extracted` is a waiting room and `confirmed` is not. So a package declares its queues in its manifest and install writes them here, exactly as it declares its schedules and its doors. The daemon executes each row's object with method COUNT on a schedule and writes the answers to attention_counts; the home page and the app list read that small table. A row may instead DECLARE its count (`collection` + `where` + optional `detail`, the permission row-filter language): object_attention counts those for each viewer over the rows the viewer may read, and the daemon never runs them. The package owns object_id/label/path/nav_id/group/severity and restates them on every install; the operator owns operator_muted, which an install never writes.",
   "fields": [
     {
       "name": "id"
@@ -16,10 +16,30 @@
     {
       "name": "object_id",
       "type": "text",
-      "required": true,
       "label": "Provider",
-      "validation": {"min_length": 1, "max_length": 128},
-      "help": "The object the rollup pass executes with method COUNT, expecting {count, detail?}. A distinct verb rather than GET or POST so the same object can also answer a human -- a provider is allowed to be a page too."
+      "validation": {"max_length": 128},
+      "help": "The object the rollup pass executes with method COUNT, expecting {count, detail?}. A distinct verb rather than GET or POST so the same object can also answer a human -- a provider is allowed to be a page too. Empty for a declared count (`collection`); install refuses an entry that names both or neither."
+    },
+    {
+      "name": "collection",
+      "type": "text",
+      "label": "Counts collection",
+      "validation": {"max_length": 64},
+      "help": "A declared count: the collection whose rows matching `where` are the queue. Counted by object_attention for each viewer over the rows that viewer may read, never by the rollup pass -- see docs/package-authoring.md 'Declared counts'."
+    },
+    {
+      "name": "where",
+      "type": "text",
+      "label": "Where",
+      "validation": {"max_length": 2000},
+      "help": "The declared count's filter, canonical JSON in the permission row-filter vocabulary (plus older_than_days). Written by install from the package manifest."
+    },
+    {
+      "name": "detail",
+      "type": "text",
+      "label": "Detail",
+      "validation": {"max_length": 2000},
+      "help": "The declared count's second sentence, canonical JSON: a part or list of parts (count / sum / max_age_days). Written by install from the package manifest."
     },
     {
       "name": "label",

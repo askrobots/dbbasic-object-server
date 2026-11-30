@@ -339,11 +339,28 @@ So it is declared, third use of the pattern that already fixed cron
 ]
 ```
 
+Or, when the queue is "rows of one collection in a waiting state" (it
+usually is), declare the count instead of writing a provider — see
+[Declared counts](#declared-counts-collection--where):
+
+```json
+"attention": [
+  {"id": "scans_to_confirm", "collection": "scans",
+   "where": {"status": "extracted"},
+   "detail": {"op": "count",
+              "where": {"created_at": {"op": "older_than_days", "value": 7}},
+              "text": "{value} over a week old"},
+   "label": "Receipts to confirm", "path": "/scans",
+   "nav_id": "scans", "group": "Money", "severity": "normal"}
+]
+```
+
 - `id` becomes the `attention_sources` record id, so `[a-z][a-z0-9_]*`,
   and it must be unique across every installed package.
-- `object_id` names the provider (below). Required, and checked: a
-  counter aimed at an object neither this package nor the server provides
-  **blocks the install**, exactly as a schedule does. A counter pointing
+- `object_id` names the provider (below), or `collection` names the
+  collection a declared count reads — exactly one of the two. Checked: a
+  counter aimed at an object (or a collection) neither this package nor
+  the server provides **blocks the install**, exactly as a schedule does. A counter pointing
   at nothing reads zero forever, and a queue that reads zero forever is
   indistinguishable from a queue that is empty — the silent failure this
   whole section exists to end.
@@ -363,6 +380,72 @@ So it is declared, third use of the pattern that already fixed cron
   `warning` is work that is already late (an overdue invoice); `urgent`
   is something broken (a scheduler pass that failed). Three steps,
   because a scale with more is a scale nobody calibrates.
+
+### Declared counts (`collection` + `where`)
+
+Ten of the first sixteen providers were the same fifteen lines: read one
+collection, keep the rows in the waiting state, return `len()` and a
+sentence. A declaration says that instead, and `object_attention.count`
+is the one function that evaluates every declaration.
+
+- **`where` is the permission row-filter language**, the same one a
+  rule's `row_filter` uses and `object_permissions.record_matches_filter`
+  decides — not a second one. Each value is a literal (`eq`), a
+  `$`-variable, one `{"op", "value"}` condition (`eq`, `ne`, `in`, `gte`,
+  `lte`, `gt`, `lt`), or a list of conditions ANDed. Membership is
+  `{"op": "in", "value": ["unmatched", ""]}`; a bare list is refused,
+  because in a row filter it is not membership. "Not one of these" is a
+  list of `ne` conditions.
+- **One operator is added**, for attention only: `{"op":
+  "older_than_days", "value": 7}`. A `YYYY-MM-DD` value is aged in
+  calendar days against the server's local date; any other value is an ISO
+  datetime (`Z` accepted, naive read as UTC) aged in elapsed whole days. An
+  empty or unparseable value is never older than anything.
+- **At least one literal equality is required** (`"status": "submitted"`,
+  or `in`). The rows are fetched through the records cache's field index on
+  it, so counting costs the queue, not the collection. A `where` made only
+  of `ne` / ranges is refused at install.
+- **"My own rows" is `$user_id`** — `{"status": "draft", "owner_id":
+  "$user_id"}` — resolved for the viewer. There is no separate scope switch.
+
+`detail` is optional: one part, or a list of parts joined with ", ".
+
+| Part | Value |
+|---|---|
+| `{"op": "count", "where"?: {...}, "text": "{value} over a week old"}` | the counted rows, or those also matching `where` |
+| `{"op": "sum", "field": "amount_cents", "format"?: ..., "text": ...}` | an integer field summed; an unparseable cell adds 0 |
+| `{"op": "max_age_days", "field": "requested_on", "text": "oldest {value} days"}` | the oldest dated row's age; undated and future rows add nothing |
+
+A part whose value is 0 is left out unless it says `"show_zero": true`; a
+`max_age_days` with no dated rows is always left out. `format` (sums only):
+`integer` (default), `cents` (`1,234.56`), `dollars` (`$1234.56`), `hours`
+(seconds as hours, one decimal). Integer arithmetic throughout.
+
+**Counted for the viewer, through the permission engine.** A declared
+count is the number of matching rows *the person looking* may read
+(`object_access.Access.visible`, the same per-row question the record API
+asks), and the detail is computed over the same rows. An admin sees the
+whole queue; a manager whose rule grants the collection sees the rows that
+rule grants; a member with an owner-filtered read sees their own; someone
+with no grant sees nothing. It fails closed wherever `object_access` does:
+no identity, an unreadable policy, project/share grants (not resolved).
+A code provider's number, by contrast, is computed with no viewer and shown
+to every signed-in user who can see its door — which is why a queue that
+can be declared should be.
+
+Declared counts are therefore **not rolled up**: the daemon skips them,
+and removes any number a replaced provider left in `attention_counts`.
+That table is readable by every signed-in user, and a global count is
+exactly what a per-viewer one must not leak. The index read is what keeps
+this inside the rule below: the cost of a home render is each queue's
+candidate rows, not a fold over the collection. (A collection over
+`DBBASIC_RECORDS_CACHE_MAX_ROWS` has no index and is read whole, exactly as
+every API list of it already is.)
+
+Write a provider instead when the number needs another collection (a
+quantity still owed across order and receipt lines), arithmetic between
+fields, a threshold read from settings, or a comparison the row-filter
+language does not have.
 
 ### The COUNT contract
 
@@ -388,7 +471,7 @@ fails should raise; see below for what happens then.
 
 ### Counts are a rollup, not a live fold
 
-`object_daemon.process_attention` executes every declared provider on an
+`object_daemon.process_attention` executes every code provider on an
 interval (`DBBASIC_ATTENTION_INTERVAL_SECONDS`, default 300) and writes
 the answers to the `attention_counts` collection. The home page and the
 app list read that one small table.
@@ -440,7 +523,7 @@ The same three properties `nav` has:
   all and its stored count is removed, so it costs nothing and shows
   nothing.
 - **Unchanged means unwritten.** Every package-owned field —
-  `object_id`, `label`, `path`, `nav_id`, `group`, `severity` — is
+  `object_id`, `collection`, `where`, `detail`, `label`, `path`, `nav_id`, `group`, `severity` — is
   compared before anything is written.
 - **Removing an entry does not delete the row.** Deregistering never
   destroys.

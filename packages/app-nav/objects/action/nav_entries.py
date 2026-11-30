@@ -32,10 +32,12 @@ It also carries the ATTENTION counts, because they are the cheapest half
 of a home screen and belong on a list people already look at: an entry
 whose queue is non-empty comes back with `count`, `detail` and
 `severity`, so the app list reads "Invoices - 5 overdue" with no second
-surface to maintain. The numbers are read from `attention_counts`, the
-small table the daemon's rollup writes; nothing here folds a business
-collection, which is the rule that keeps this object's cost flat as
-packages are installed.
+surface to maintain. A code provider's number is read from
+`attention_counts`, the small table the daemon's rollup writes; a
+declared count (`collection` + `where`) is counted for this caller by
+object_attention, through the field index and the permission engine, so
+it reads the queue and never folds the collection -- which is the rule
+that keeps this object's cost flat as packages are installed.
 
 **Zero contributes nothing.** A row whose count is zero is dropped
 entirely rather than returned as a zero, because an empty queue is not
@@ -44,6 +46,7 @@ news, and a surface that is handed zeros will eventually render them.
 
 import os
 
+import object_attention
 import object_records
 
 ACTOR = "action_nav_entries"
@@ -120,8 +123,11 @@ def _attention_rows(identity):
     if not _text((identity or {}).get("user_id")):
         return []
     try:
-        rows = object_records.read_collection_records(
-            "attention_counts", base_dir=_base_dir())
+        # The rolled-up rows of code providers, plus every declared count
+        # (`collection` + `where`) counted for THIS caller over the rows
+        # the permission engine lets them read -- object_attention says
+        # why those are not rolled up.
+        rows = object_attention.rows_for(identity, base_dir=_base_dir())
     except Exception:
         # The rollup is not installed, or has never run. No counts is a
         # real answer and exactly what "nothing needs you" looks like.

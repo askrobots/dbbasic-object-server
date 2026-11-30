@@ -18,6 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+import object_attention
 import object_collections
 import object_namespace
 import object_package_baselines
@@ -94,11 +95,14 @@ _NAV_OPERATOR_FIELDS = ("operator_hidden",)
 # declaration ships with the app.
 ATTENTION_COLLECTION = "attention_sources"
 _ATTENTION_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_ATTENTION_COLLECTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _ATTENTION_SEVERITIES = ("normal", "warning", "urgent")
 _ATTENTION_DEFAULT_GROUP = "Apps"
 _ATTENTION_DEFAULT_SEVERITY = "normal"
 # What the package OWNS: reinstalling restates every one of these.
-_ATTENTION_PACKAGE_FIELDS = ("object_id", "label", "path", "nav_id", "group", "severity")
+_ATTENTION_PACKAGE_FIELDS = ("object_id", "collection", "where", "detail",
+                             "label", "path", "nav_id", "group", "severity")
+_ATTENTION_DECLARED_FIELDS = ("collection", "where", "detail")
 # What the OPERATOR owns. A deployment that does not care about a queue
 # silences it here rather than by editing somebody else's manifest, and an
 # install never writes this column -- same posture as nav's
@@ -255,7 +259,7 @@ def dry_run_package(
     installable_object_ids = {entry["id"] for entry in package["objects"]}
     roots_for_lookup = list(object_roots) if object_roots is not None else get_object_roots()
     for entry in package["schedules"] + package["attention"]:
-        if entry["object_id"] in installable_object_ids:
+        if not entry["object_id"] or entry["object_id"] in installable_object_ids:
             continue
         if resolve_object_id(entry["object_id"], roots_for_lookup) is not None:
             installable_object_ids.add(entry["object_id"])
@@ -283,12 +287,19 @@ def dry_run_package(
     # "nothing declared yet" rather than an error, because a package must
     # not fail to install because the home screen is not installed.
     registered_attention = _load_attention_sources(base, roots=object_roots) or {}
+    # A declared count is aimed at a collection the way a provider is aimed
+    # at an object, and it is asked the same question: will it exist once
+    # this install is done -- this package's own schemas, or one already
+    # installed here.
+    installable_collections = {entry["collection"] for entry in package["schemas"]}
     attention = [
         _attention_change(
             entry,
             existing=registered_attention,
             package_id=package_id,
             installable_object_ids=installable_object_ids,
+            installable_collections=installable_collections,
+            base_dir=base,
             warnings=warnings,
         )
         for entry in package["attention"]
@@ -1533,7 +1544,11 @@ def _normalize_attention(payload: Any, *, package_id: str) -> list[dict[str, Any
     `extracted` is a waiting room and `confirmed` is not.
 
     `object_id` names the provider, an object exposing `COUNT(request) ->
-    {"count": int, "detail"?: str}`. `path` is validated for shape only,
+    {"count": int, "detail"?: str}`. Or, instead of `object_id`, the entry
+    declares the count -- `collection`, `where`, optional `detail` -- and
+    object_attention counts it for each viewer, through the permission
+    engine; that is the form for "rows of one collection in a waiting
+    state", which ten providers were. `path` is validated for shape only,
     exactly as `nav` paths are: whether anything answers it is a routing
     question this module deliberately does not pretend to answer.
     `nav_id` is the door this count decorates, so the app list can read
@@ -1555,10 +1570,13 @@ def _normalize_attention(payload: Any, *, package_id: str) -> list[dict[str, Any
                 f"Duplicate package attention id: {attention_id}")
         seen.add(attention_id)
 
-        object_id = _required_text(mapping, "object_id", package_id=package_id)
-        if not validate_object_id(object_id):
-            raise InvalidPackageManifestError(
-                f"Invalid package attention object_id: {object_id}")
+        declared = _normalize_attention_declaration(mapping, attention_id)
+        if declared is None:
+            object_id = _required_text(mapping, "object_id", package_id=package_id)
+            if not validate_object_id(object_id):
+                raise InvalidPackageManifestError(
+                    f"Invalid package attention object_id: {object_id}")
+            declared = {"object_id": object_id, "collection": "", "where": "", "detail": ""}
 
         label = _required_text(mapping, "label", package_id=package_id)
         path = _required_text(mapping, "path", package_id=package_id)
@@ -1588,7 +1606,7 @@ def _normalize_attention(payload: Any, *, package_id: str) -> list[dict[str, Any
 
         normalized.append({
             "id": attention_id,
-            "object_id": object_id,
+            **declared,
             "label": label,
             "path": path,
             "nav_id": nav_id,
@@ -1596,6 +1614,44 @@ def _normalize_attention(payload: Any, *, package_id: str) -> list[dict[str, Any
             "severity": severity,
         })
     return normalized
+
+
+def _normalize_attention_declaration(
+    mapping: Mapping[str, Any], attention_id: str,
+) -> dict[str, str] | None:
+    """The `collection` + `where` (+ `detail`) form of an attention entry,
+    validated and stored as canonical JSON text; None for a provider entry.
+
+    Exactly one of `object_id` and `collection`: an entry naming both
+    would have two definitions of one number, and whichever the daemon or
+    the page happened to prefer would silently win. The vocabulary and its
+    reasons are object_attention's.
+    """
+    collection = _optional_text(mapping.get("collection"))
+    if not collection:
+        for key in ("where", "detail"):
+            if key in mapping:
+                raise InvalidPackageManifestError(
+                    f"Package attention {key} needs a collection: {attention_id}")
+        return None
+    if _optional_text(mapping.get("object_id")):
+        raise InvalidPackageManifestError(
+            f"Package attention names both object_id and collection: {attention_id}")
+    if not _ATTENTION_COLLECTION_RE.fullmatch(collection):
+        raise InvalidPackageManifestError(
+            f"Invalid package attention collection: {attention_id}")
+    try:
+        where = object_attention.parse_where(mapping.get("where"))
+        detail = object_attention.parse_detail(mapping.get("detail"))
+    except object_attention.InvalidDeclarationError as exc:
+        raise InvalidPackageManifestError(
+            f"Package attention {attention_id}: {exc}") from exc
+    return {
+        "object_id": "",
+        "collection": collection,
+        "where": object_attention.canonical_json(where),
+        "detail": object_attention.canonical_json(detail),
+    }
 
 
 def _load_attention_sources(
@@ -1629,6 +1685,8 @@ def _attention_change(
     existing: Mapping[str, Mapping[str, str]],
     package_id: str,
     installable_object_ids: set[str],
+    installable_collections: set[str],
+    base_dir: Path,
     warnings: list[str],
 ) -> dict[str, Any]:
     live = existing.get(entry["id"])
@@ -1643,7 +1701,16 @@ def _attention_change(
     else:
         action = "update"
 
-    if entry["object_id"] not in installable_object_ids:
+    if entry["collection"]:
+        if (entry["collection"] not in installable_collections
+                and not (base_dir / "schemas" / f"{entry['collection']}.json").is_file()):
+            # Same failure, same answer: a count of a collection that will
+            # not exist reads zero forever.
+            warnings.append(
+                f"Attention source {entry['id']} counts a collection this install "
+                f"will not provide: {entry['collection']}"
+            )
+    elif entry["object_id"] not in installable_object_ids:
         # A counter aimed at an object that will not exist reads as zero
         # forever, and a queue that reads zero forever is indistinguishable
         # from a queue that is empty. That silent failure is the entire
@@ -1667,12 +1734,10 @@ def _attention_change(
 
     return {
         "id": entry["id"],
-        "object_id": entry["object_id"],
-        "label": entry["label"],
-        "path": entry["path"],
-        "nav_id": entry["nav_id"],
-        "group": entry["group"],
-        "severity": entry["severity"],
+        # The declaration's three keys only when there is a declaration, so
+        # a provider entry's plan reads exactly as it always has.
+        **{field: entry[field] for field in _ATTENTION_PACKAGE_FIELDS
+           if entry[field] or field not in _ATTENTION_DECLARED_FIELDS},
         "exists": live is not None,
         "action": action,
     }
@@ -1723,15 +1788,12 @@ def _apply_attention(
     applied = []
     for entry, plan in zip(entries, plans, strict=True):
         live = existing.get(entry["id"])
-        row = {
-            "package": package_id,
-            "object_id": entry["object_id"],
-            "label": entry["label"],
-            "path": entry["path"],
-            "nav_id": entry["nav_id"],
-            "group": entry["group"],
-            "severity": entry["severity"],
-        }
+        # A provider entry writes no declaration columns, unless it is
+        # replacing a declaration that has to be cleared.
+        row = {"package": package_id,
+               **{field: entry[field] for field in _ATTENTION_PACKAGE_FIELDS
+                  if entry[field] or field not in _ATTENTION_DECLARED_FIELDS
+                  or str((live or {}).get(field) or "")}}
         if live is None:
             object_records.create_collection_record(
                 ATTENTION_COLLECTION,
