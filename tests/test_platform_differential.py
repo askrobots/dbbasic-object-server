@@ -53,7 +53,12 @@ pytestmark = pytest.mark.conformance
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = Path(__file__).resolve().parent / "differential_driver.py"
 BASELINE_ENV = "DBBASIC_DIFFERENTIAL_BASELINE"
-DEFAULT_BASELINE = "c145348"
+# Was c145348 (before the caches), which proved every cache against a tree that
+# re-read everything; it passed against that baseline up to ba041f3. From
+# 504814f, package manifests may declare attention counts (collection + where),
+# which c145348's package loader refuses, so the session cannot install there.
+# 504814f is the first tree that loads today's packages.
+DEFAULT_BASELINE = "504814f"
 
 # An instant: ISO-8601 with or without fraction and zone, or the compact
 # form backup file names use (20261129T040600910545Z). Each thing masked is a
