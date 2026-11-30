@@ -343,6 +343,71 @@ def test_timing_items_carry_forward_without_a_journal(tmp_path, monkeypatch):
     assert journals(data_dir) == []
 
 
+def run_as(user, payload):
+    return object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            "action_resolve_bank_line", method="POST",
+            payload={"_identity": {"user_id": user}, **payload}),
+        roots=[BANKING_OBJECTS]).result
+
+
+def test_a_line_nobody_owns_is_resolved_by_an_admin_only(tmp_path, monkeypatch):
+    """The check used to be "has an owner who is not me", so any signed-in
+    user could resolve, and post a journal for, a bank line with NO owner;
+    the bank_lines API shows it to nobody but an admin."""
+    data_dir = setup_env(tmp_path, monkeypatch,
+                         settings=(("reconcile.journal.fees_account", FEES),))
+    make_line(data_dir, "L1", amount=-2500, desc="FEE", owner_id="")
+    refused = run_as("mallory", {"line_id": "L1", "kind": "fee"})
+    assert refused["status"] == 404
+    assert journals(data_dir) == []
+    assert line(data_dir, "L1")["match_status"] == "unmatched"
+
+    admin = object_execution.execute_object(
+        RUNTIME,
+        object_execution.ObjectExecutionRequest(
+            "action_resolve_bank_line", method="POST",
+            payload={"_identity": {"user_id": "ops", "roles": ["admin"]},
+                     "line_id": "L1", "kind": "timing"}),
+        roots=[BANKING_OBJECTS]).result
+    assert admin["status"] == 200
+
+
+def test_nsf_cannot_bounce_a_payment_the_caller_may_not_update(tmp_path, monkeypatch):
+    """payment_id came straight from the request and the payment was read
+    and bounced with no check, so a user with any bank line of their own
+    could mark anybody's payment bounced and post its reversal. Likewise a
+    transfer's counterpart account must be the caller's."""
+    data_dir = setup_env(tmp_path, monkeypatch, settings=(
+        ("payments.accounting_basis", "cash"),
+        ("payments.journal.cash_account", CASH),
+        ("payments.journal.revenue_account", REV)))
+    make_invoice(data_dir)
+    make_payment(data_dir, "p1", cents=150000, reference="INV-1001")   # dan's
+    object_records.create_collection_record(
+        "value_accounts", {"id": "bank-m", "name": "Mallory's", "fin_account_id": CASH,
+                           "owner_id": "mallory"}, base_dir=data_dir)
+    object_records.create_collection_record(
+        "bank_lines", {"id": "LM", "bank_account_id": "bank-m", "posted_on": "2026-07-02",
+                       "amount_cents": "-150000", "description": "NSF", "raw": "raw",
+                       "line_hash": "h-LM", "match_status": "unmatched",
+                       "owner_id": "mallory"}, base_dir=data_dir)
+
+    result = run_as("mallory", {"line_id": "LM", "kind": "nsf", "payment_id": "p1"})
+    assert result["status"] == 400
+    payment = object_records.get_collection_record("payments", "p1", base_dir=data_dir)
+    assert payment["status"] == "received"
+    assert journals(data_dir) == []
+    assert line(data_dir, "LM")["match_status"] == "unmatched"
+
+    # A transfer into somebody else's account is refused the same way.
+    transfer = run_as("mallory", {"line_id": "LM", "kind": "transfer",
+                                  "counterpart_bank_account_id": ACCOUNT})
+    assert transfer["status"] == 400
+    assert journals(data_dir) == []
+
+
 def test_resolution_refusals(tmp_path, monkeypatch):
     data_dir = setup_env(tmp_path, monkeypatch)
     make_line(data_dir, "L1", amount=-2500, desc="FEE")

@@ -37,6 +37,7 @@ dispatches handlers from the change log rather than a third workaround
 
 import os
 
+import object_access
 import object_finance
 import object_records
 
@@ -79,7 +80,6 @@ def _compose(base, *, marker, date, description, debit, credit, amount, owner_id
 def POST(request):
     identity = request.get("_identity") or {}
     user_id = identity.get("user_id") or ""
-    is_admin = "admin" in (identity.get("roles") or [])
     if not user_id:
         return {"status": 403, "error": "Sign in to resolve a bank line."}
 
@@ -91,11 +91,16 @@ def POST(request):
                          f"{', '.join(JOURNAL_KINDS + NOTE_KINDS)}."}
 
     base = _base_dir()
-    line = _get(base, "bank_lines", line_id)
+    # Every record this resolution reads or changes -- the line, the payment
+    # an NSF bounces, the account a transfer moves money to -- is asked of
+    # the permission engine (the same answer the collections' APIs give), not
+    # "has an owner who is not me", which let anybody resolve a line that had
+    # no owner, and let a caller bounce any payment by naming its id. A
+    # refused record reads exactly like a missing one.
+    access = object_access.Access(identity, base_dir=base)
+    line = access.get("bank_lines", line_id, action=object_access.UPDATE)
     if line is None:
         return {"status": 404, "error": f"Bank line not found: {line_id}"}
-    if line.get("owner_id") and line["owner_id"] != user_id and not is_admin:
-        return {"status": 403, "error": "That bank line belongs to someone else."}
     if line.get("match_status") == "resolved":
         return {"status": 409,
                 "error": f"This line is already resolved as {line.get('resolved_as') or 'other'}."}
@@ -141,13 +146,12 @@ def POST(request):
 
         elif kind == "transfer":
             other_id = str(request.get("counterpart_bank_account_id") or "").strip()
-            counterpart = _get(base, "value_accounts", other_id) if other_id else None
+            counterpart = (access.get("value_accounts", other_id, action=object_access.UPDATE)
+                           if other_id else None)
             if counterpart is None or not counterpart.get("fin_account_id"):
                 return {"status": 400,
                         "error": ("transfer needs counterpart_bank_account_id naming another "
                                   "of your bank accounts that has a book account set.")}
-            if counterpart.get("owner_id") and counterpart["owner_id"] != user_id and not is_admin:
-                return {"status": 403, "error": "That counterpart account belongs to someone else."}
             other_cash = counterpart["fin_account_id"]
             incoming = int(line.get("amount_cents") or 0) > 0
             journal = _compose(
@@ -160,7 +164,8 @@ def POST(request):
         else:  # nsf
             payment_id = str(request.get("payment_id")
                              or (line.get("matched_to") or "").split("/")[-1] or "").strip()
-            payment = _get(base, "payments", payment_id) if payment_id else None
+            payment = (access.get("payments", payment_id, action=object_access.UPDATE)
+                       if payment_id else None)
             if payment is None:
                 return {"status": 400,
                         "error": ("nsf needs payment_id (or a line already matched to a "
