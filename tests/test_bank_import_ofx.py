@@ -173,5 +173,18 @@ def test_refusals(tmp_path, monkeypatch):
         roots=[BANKING_OBJECTS]).result
     assert anon["status"] == 403
     assert run({"bank_account_id": "nope", "content": JULY})["status"] == 404
+    object_records.create_collection_record(
+        "value_accounts", {"id": "bank-pat", "name": "Pat's", "owner_id": "pat"},
+        base_dir=tmp_path / "data")
+    object_records.create_collection_record(
+        "value_accounts", {"id": "bank-nobody", "name": "Nobody's"},
+        base_dir=tmp_path / "data")
+    for account in ("bank-pat", "bank-nobody"):
+        # Asked of the permission engine: someone else's account, and one
+        # with NO owner (which the API shows to nobody but an admin), read
+        # exactly like a missing one.
+        assert run({"bank_account_id": account, "content": JULY})["status"] == 404
+    assert object_records.read_collection_records(
+        "bank_lines", base_dir=tmp_path / "data") == []
     assert run({"bank_account_id": ACCOUNT, "content": "not an ofx file"})["status"] == 422
     assert run({"bank_account_id": ACCOUNT})["status"] == 400

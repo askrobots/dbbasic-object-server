@@ -30,6 +30,7 @@ comfortable lie the flags exist to prevent.
 import json
 import os
 
+import object_access
 import object_banking
 import object_ofx
 import object_records
@@ -53,14 +54,14 @@ def POST(request):
         return {"status": 400, "error": "bank_account_id and content are required."}
 
     base = _base_dir()
-    try:
-        account = object_records.get_collection_record(
-            "value_accounts", bank_account_id, base_dir=base)
-    except Exception:
+    # The account is the unit of access: asked of the permission engine (the
+    # same answer the value_accounts API gives), not "has an owner who is not
+    # me", which let anybody act on an account that had no owner. A refused
+    # account reads exactly like a missing one.
+    access = object_access.Access(identity, base_dir=base)
+    account = access.get("value_accounts", bank_account_id, action=object_access.UPDATE)
+    if account is None:
         return {"status": 404, "error": f"Bank account not found: {bank_account_id}"}
-    if account.get("owner_id") and account["owner_id"] != user_id \
-            and "admin" not in (identity.get("roles") or []):
-        return {"status": 403, "error": "That bank account belongs to someone else."}
 
     digest = object_banking.file_hash(content)
     try:
