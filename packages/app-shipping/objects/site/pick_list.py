@@ -26,17 +26,20 @@ confident wrong answer. Grouping by product is the honest half of that
 idea and is most of its value.
 
 Requires a signed-in identity, the same gate site_stock uses (and the same
-shape: a sign-in prompt, not a 403). Orders are included when they belong
-to the signed-in user OR carry no owner at all -- guest web checkout
-leaves owner_id blank by design (a shopper is not required to have an
-account), so filtering strictly by owner would show an empty warehouse to
-the one person who has parcels to send.
+shape: a sign-in prompt, not a 403). The orders folded are the ones the
+permission engine (object_access) lets the caller read, the same rows the
+orders API would list. An order that carries no owner at all used to be
+included for every signed-in account, so a stranger was shown another
+shop's order numbers, products and quantities; guest checkout stamps the
+shop's owner (shop.owner_id) on the basket, and the orders API shows an
+unowned order to nobody but an admin.
 """
 
 import html
 import os
 from decimal import Decimal, InvalidOperation
 
+import object_access
 import object_records
 
 # What a picker is asked to pick against: an order that has been committed
@@ -85,7 +88,7 @@ _STYLE = """
 """
 
 
-def _rows_for(base, user_id):
+def _rows_for(base, identity):
     """Fold orders x order lines x shipment lines into one row per product.
 
     Full scans of four collections: the right cost at this scale (a shop
@@ -96,11 +99,11 @@ def _rows_for(base, user_id):
         orders = object_records.read_collection_records("orders", base_dir=base)
     except Exception:
         return []
+    orders = object_access.Access(identity, base_dir=base).visible("orders", orders)
     open_orders = {
         order["id"]: order for order in orders
         if _text(order.get("status")) in PICKABLE_ORDER_STATUSES
         and _text(order.get("doc_type") or "sale") == "sale"
-        and _text(order.get("owner_id")) in ("", user_id)
     }
     if not open_orders:
         return []
@@ -184,7 +187,7 @@ def GET(request):
                 '<p class="hint"><a href="/login?next=/pick-list">Sign in</a> '
                 'to see what is waiting to be picked.</p>')
     else:
-        rows = _rows_for(_base_dir(), user_id)
+        rows = _rows_for(_base_dir(), identity)
         table_rows = "".join(
             "<tr>"
             f"<td>{_esc(row['name'])}</td>"

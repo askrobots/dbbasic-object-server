@@ -675,6 +675,34 @@ def test_what_is_already_on_a_shipment_leaves_the_pick_list(tmp_path, monkeypatc
     assert "Nothing is waiting to be picked" in pick_list(objects_root)["body"]
 
 
+def test_the_pick_list_folds_only_the_orders_the_caller_may_read(
+        tmp_path, monkeypatch):
+    """The page reads storage directly, so it asks the permission engine
+    what the orders API would answer. An order with NO owner used to be
+    folded in for every signed-in account (its number and quantities on
+    another person's pick list); the orders API shows it to nobody but an
+    admin, and a second user's order is theirs alone."""
+    data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
+    product(data_dir, "p2", "Secret Teapot")
+    product(data_dir, "p3", "Nobody Kettle")
+    order(data_dir, "ord-eve", number="SO-EVE", owner="eve")
+    order_line(data_dir, "line-eve", order_id="ord-eve", product_id="p2",
+               description="Secret Teapot")
+    order(data_dir, "ord-nobody", number="SO-NOBODY", owner="")
+    order_line(data_dir, "line-nobody", order_id="ord-nobody", product_id="p3",
+               description="Nobody Kettle")
+
+    mine = pick_list(objects_root, user_id="shop")["body"]
+    assert "SO-0001" in mine and "Enamel Mug" in mine
+    for hidden in ("SO-EVE", "Secret Teapot", "SO-NOBODY", "Nobody Kettle"):
+        assert hidden not in mine, f"shop was shown {hidden}"
+
+    admin = run(objects_root, "site_pick_list", "GET",
+                {"_identity": {"user_id": "ops", "roles": ["admin"]}})["body"]
+    for shown in ("SO-0001", "SO-EVE", "SO-NOBODY"):
+        assert shown in admin
+
+
 def test_the_pick_list_asks_a_stranger_to_sign_in(tmp_path, monkeypatch):
     _, objects_root = stocked_shop(tmp_path, monkeypatch)
     body = pick_list(objects_root, user_id="")["body"]
