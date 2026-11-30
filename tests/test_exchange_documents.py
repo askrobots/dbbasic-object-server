@@ -1,0 +1,264 @@
+"""Box-to-box exchange, the documents: what each one becomes on the other box.
+
+The two-company simulation that motivated the exchange closed a purchase cycle
+with every cross-company step retyped. This replays that cycle between two
+boxes in one process (tests/exchange_harness.py) with nothing retyped: the
+shop's purchase order becomes the supplier's draft sale order, the supplier's
+confirmation is checked against the shop's order, its invoice becomes the
+shop's supplier bill (never paid by anything but a person), the shop's
+remittance waits at the supplier until somebody confirms the money against
+the bank, a credit note points at the bill it credits, and the shop's goods
+receipt lands against the supplier's order. Then what goes wrong: totals that
+do not add up, a package that is not installed, and the limits of the
+partner principal.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import object_access
+import object_packages
+from exchange_harness import connect, two_companies
+
+PACKAGES = ["app-orders", "app-invoices", "app-payments", "app-bills", "app-receiving"]
+
+
+def create(box, collection, record, user="owner"):
+    status, body = box.call(user, "POST", f"/collections/{collection}/records", record)
+    assert status == 201, (collection, status, body)
+    return body["record"]
+
+
+def put(box, collection, record_id, changes, user="owner", expect=200):
+    status, body = box.call(user, "PUT", f"/collections/{collection}/records/{record_id}", changes)
+    assert status == expect, (collection, status, body)
+    return body
+
+
+def get(box, collection, record_id):
+    status, body = box.call("admin", "GET", f"/collections/{collection}/records/{record_id}")
+    assert status == 200, body
+    return body.get("record", body)
+
+
+def only(rows, **where):
+    found = [r for r in rows if all(r.get(k) == v for k, v in where.items())]
+    assert len(found) == 1, (where, rows)
+    return found[0]
+
+
+def sent_and_delivered(sender, collection, record_id, **extra):
+    status, body = sender.send(collection, record_id, **extra)
+    assert status == 200, body
+    result = sender.deliver()
+    assert result["delivered"] == 1, (result, sender.records("exchange_outbox"))
+    return body["document_id"]
+
+
+def purchase_order(buyer, seller):
+    order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-1042",
+                                     "customer_name": "Supplier Ltd", "currency": "EUR",
+                                     "order_date": "2026-12-01"})
+    lines = [create(buyer, "order_lines", {"order_id": order["id"], "description": "Widget",
+                                           "quantity": 12, "unit_price_cents": 1850}),
+             create(buyer, "order_lines", {"order_id": order["id"], "description": "Gasket",
+                                           "quantity": "2.5", "unit_price_cents": 400})]
+    put(buyer, "orders", order["id"], {"subtotal_cents": 23200, "total_cents": 23200})
+    doc = sent_and_delivered(buyer, "orders", order["id"], partner=seller.domain)
+    return order, lines, doc
+
+
+@pytest.fixture
+def trade():
+    with two_companies(PACKAGES) as (network, buyer, seller):
+        connect(buyer, seller)
+        yield network, buyer, seller
+
+
+def test_the_purchase_cycle_crosses_with_nothing_retyped(trade):
+    network, buyer, seller = trade
+
+    # 1. The shop's purchase order becomes the supplier's draft sale order.
+    po, po_lines, po_doc = purchase_order(buyer, seller)
+    received = only(seller.records("exchange_inbox"), document_id=po_doc)
+    assert received["mapping_status"] == "mapped", received["mapping_reason"]
+    sale = get(seller, "orders", received["mapped_record_id"])
+    assert (sale["doc_type"], sale["status"], sale["number"], sale["currency"]) == \
+        ("sale", "draft", "PO-1042", "EUR")
+    assert sale["customer_name"] == "Buyer Ltd" and sale["owner_id"] == "owner"
+    assert sale["total_cents"] == "23200", "the writer stamped the totals itself"
+    sale_lines = [l for l in seller.records("order_lines") if l["order_id"] == sale["id"]]
+    assert sorted((l["description"], l["quantity"], l["unit_price_cents"]) for l in sale_lines) == \
+        [("Gasket", "2.5", "400"), ("Widget", "12", "1850")]
+
+    # 2. The supplier confirms; the shop checks it against its own order.
+    conf_doc = sent_and_delivered(seller, "orders", sale["id"], response="accepted")
+    confirmation = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    assert confirmation["mapping_status"] == "mapped", confirmation["mapping_reason"]
+    assert confirmation["mapped_record_id"] == po["id"]
+    assert "as ordered" in confirmation["mapping_reason"]
+
+    # 3. The supplier invoices; the shop gets a supplier bill, waiting for a person.
+    invoice = create(seller, "invoices", {"number": "INV-77", "customer_name": "Buyer Ltd",
+                                          "currency": "EUR", "issue_date": "2026-12-03",
+                                          "due_date": "2027-01-02", "source_order_id": sale["id"]})
+    for line in sale_lines:
+        create(seller, "invoice_lines", {"invoice_id": invoice["id"], "description": line["description"],
+                                         "quantity": line["quantity"],
+                                         "unit_price_cents": line["unit_price_cents"]})
+    put(seller, "invoices", invoice["id"], {"subtotal_cents": 23200, "total_cents": 23200,
+                                            "status": "sent"})
+    inv_doc = sent_and_delivered(seller, "invoices", invoice["id"])
+    arrived = only(buyer.records("exchange_inbox"), document_id=inv_doc)
+    assert arrived["mapping_status"] == "mapped", arrived["mapping_reason"]
+    bill = get(buyer, "supplier_bills", arrived["mapped_record_id"])
+    assert (bill["status"], bill["total_cents"], bill["currency"], bill["number"]) == \
+        ("received", "23200", "EUR", "INV-77")
+    assert bill["purchase_order_id"] == po["id"] and bill["supplier_domain"] == seller.domain
+    assert bill["source"] == "exchange" and bill["due_date"] == "2027-01-02"
+    assert len([l for l in buyer.records("supplier_bill_lines") if l["bill_id"] == bill["id"]]) == 2
+    # Never paid automatically: no payment anywhere, and the bill waits.
+    assert buyer.records("payments") == []
+    # The supplier's document is not edited, even by its owner.
+    put(buyer, "supplier_bills", bill["id"], {"total_cents": 1}, expect=409)
+
+    # 4. A person approves and pays; the shop tells the supplier.
+    put(buyer, "supplier_bills", bill["id"], {"status": "approved"})
+    put(buyer, "supplier_bills", bill["id"], {"status": "paid", "paid_on": "2026-12-20",
+                                              "payment_reference": "RF18539007547034"})
+    rem_doc = sent_and_delivered(buyer, "supplier_bills", bill["id"])
+
+    # 5. At the supplier the remittance is pending until the bank shows it.
+    remittance = only(seller.records("exchange_inbox"), document_id=rem_doc)
+    assert remittance["mapping_status"] == "awaiting_confirmation", remittance["mapping_reason"]
+    assert "RF18539007547034" in remittance["mapping_reason"]
+    assert seller.records("payments") == [], "a remittance is a claim, not money"
+    assert get(seller, "invoices", invoice["id"])["balance_due_cents"] == "23200"
+    status, body = seller.call("clerk", "POST", "/objects/action_exchange_confirm_remittance",
+                               {"inbox_id": remittance["id"]})
+    assert status == 404, "only someone who may change the invoice records its payment"
+    status, body = seller.call("owner", "POST", "/objects/action_exchange_confirm_remittance",
+                               {"inbox_id": remittance["id"], "received_on": "2026-12-21"})
+    assert status == 200, body
+    [payment] = seller.records("payments")
+    assert (payment["invoice_id"], payment["amount_cents"], payment["status"],
+            payment["received_on"]) == (invoice["id"], "23200", "received", "2026-12-21")
+    assert get(seller, "invoices", invoice["id"])["balance_due_cents"] == "0"
+    status, body = seller.call("owner", "POST", "/objects/action_exchange_confirm_remittance",
+                               {"inbox_id": remittance["id"]})
+    assert status == 409 and len(seller.records("payments")) == 1
+
+    # 6. A credit note points at the bill it credits.
+    credit = create(seller, "invoices", {"doc_type": "credit_note", "number": "CN-5",
+                                         "customer_name": "Buyer Ltd", "currency": "EUR",
+                                         "issue_date": "2026-12-22"})
+    create(seller, "invoice_lines", {"invoice_id": credit["id"], "description": "Damaged gasket",
+                                     "quantity": 1, "unit_price_cents": 400})
+    put(seller, "invoices", credit["id"], {"subtotal_cents": 400, "total_cents": 400})
+    cn_doc = sent_and_delivered(seller, "invoices", credit["id"],
+                                credits_invoice_id=invoice["id"])
+    arrived = only(buyer.records("exchange_inbox"), document_id=cn_doc)
+    assert arrived["mapping_status"] == "mapped", arrived["mapping_reason"]
+    credit_bill = get(buyer, "supplier_bills", arrived["mapped_record_id"])
+    assert (credit_bill["doc_type"], credit_bill["credited_bill_id"], credit_bill["total_cents"]) == \
+        ("credit_note", bill["id"], "400")
+
+    # 7. The shop's goods receipt lands against the supplier's order.
+    receipt = create(buyer, "receipts", {"order_id": po["id"], "received_on": "2026-12-10"})
+    for line in po_lines:
+        create(buyer, "receipt_lines", {"receipt_id": receipt["id"], "order_line_id": line["id"],
+                                        "description": line["description"],
+                                        "quantity_expected": line["quantity"],
+                                        "quantity_received": line["quantity"]})
+    put(buyer, "receipts", receipt["id"], {"status": "received"})
+    rcpt_doc = sent_and_delivered(buyer, "receipts", receipt["id"])
+    landed = only(seller.records("exchange_inbox"), document_id=rcpt_doc)
+    assert landed["mapping_status"] == "mapped", landed["mapping_reason"]
+    assert landed["mapped_record_id"] == sale["id"] and "Widget: 12 received" in landed["mapping_reason"]
+
+    # Every document both sides hold has the same id and a verified receipt.
+    for box in (buyer, seller):
+        assert all(r["status"] == "delivered" and r["receipt_verified"] == "true"
+                   for r in box.records("exchange_outbox"))
+
+
+def test_a_confirmation_that_differs_from_the_order_is_shown_not_applied(trade):
+    network, buyer, seller = trade
+    po, _, po_doc = purchase_order(buyer, seller)
+    sale_id = only(seller.records("exchange_inbox"), document_id=po_doc)["mapped_record_id"]
+    put(seller, "orders", sale_id, {"total_cents": 99999})
+    conf_doc = sent_and_delivered(seller, "orders", sale_id, response="amended")
+    row = only(buyer.records("exchange_inbox"), document_id=conf_doc)
+    assert row["mapping_status"] == "needs_attention"
+    assert "amended" in row["mapping_reason"] and "99999" in row["mapping_reason"]
+    assert get(buyer, "orders", po["id"])["total_cents"] == "23200", "our order is not rewritten"
+
+
+def test_an_order_whose_lines_do_not_add_up_is_flagged(trade):
+    network, buyer, seller = trade
+    order = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-ODD",
+                                     "customer_name": "S", "currency": "EUR",
+                                     "order_date": "2026-12-01"})
+    create(buyer, "order_lines", {"order_id": order["id"], "description": "Widget",
+                                  "quantity": 1, "unit_price_cents": 100, "tax_rate_bps": 2000})
+    put(buyer, "orders", order["id"], {"subtotal_cents": 100, "tax_cents": 0, "total_cents": 100})
+    doc = sent_and_delivered(buyer, "orders", order["id"], partner=seller.domain)
+    row = only(seller.records("exchange_inbox"), document_id=doc)
+    assert row["mapping_status"] == "needs_attention" and "come to 120" in row["mapping_reason"]
+    assert row["mapped_record_id"], "the draft order is still made, for a person to look at"
+
+
+def test_a_document_nothing_can_map_waits_and_maps_once_the_package_arrives():
+    with two_companies(["app-orders"], PACKAGES) as (network, buyer, seller):
+        connect(buyer, seller)
+        invoice = create(seller, "invoices", {"number": "INV-1", "customer_name": "Buyer Ltd",
+                                              "currency": "EUR", "issue_date": "2026-12-03"})
+        create(seller, "invoice_lines", {"invoice_id": invoice["id"], "description": "Widget",
+                                         "quantity": 1, "unit_price_cents": 500})
+        put(seller, "invoices", invoice["id"], {"subtotal_cents": 500, "total_cents": 500})
+        doc = sent_and_delivered(seller, "invoices", invoice["id"], partner=buyer.domain)
+        row = only(buyer.records("exchange_inbox"), document_id=doc)
+        assert row["mapping_status"] == "needs_attention"
+        assert "supplier_bills" in row["mapping_reason"], row["mapping_reason"]
+        status, counts = buyer.call("owner", "GET", "/collections/exchange_inbox/records"
+                                                    "?mapping_status=needs_attention")
+        assert status == 200 and len(counts["records"]) == 1
+        with buyer.active():
+            object_packages.install_package("app-bills", root=buyer.sandbox.packages_dir,
+                                            base_dir=buyer.data_dir,
+                                            object_roots=[buyer.sandbox.objects_dir])
+        status, body = buyer.admin("remap", inbox_id=row["id"])
+        assert status == 200 and body["mapping_status"] == "mapped", body
+        status, body = buyer.admin("remap", inbox_id=row["id"])
+        assert status == 409, "a mapped document is never mapped twice"
+        assert len(buyer.records("supplier_bills")) == 1
+
+
+def test_the_partner_principal_can_create_what_documents_become_and_nothing_else(trade):
+    """What a partner can cause on our box is declared in app-exchange's
+    rules: create orders and their lines, supplier bills and their lines.
+    Not read anything, not touch invoices or payments, not update."""
+    network, buyer, seller = trade
+    with seller.active():
+        access = object_access.Access({"user_id": "exchange-partner:shop.example",
+                                       "roles": ["exchange_partner"]}, base_dir=seller.data_dir)
+        row = {"id": "x", "owner_id": "owner"}
+        for collection in ("orders", "order_lines", "supplier_bills", "supplier_bill_lines"):
+            assert access.can("create", collection, row), collection
+            assert not access.can("read", collection, row), collection
+            assert not access.can("update", collection, row), collection
+            assert not access.can("delete", collection, row), collection
+        for collection in ("invoices", "payments", "trading_partners", "exchange_inbox",
+                           "fin_journals", "contacts"):
+            assert not access.can("create", collection, row), collection
+
+
+def test_rules_declare_exactly_the_partner_principal_grants():
+    rules = json.loads(open("packages/app-exchange/permissions/rules.json").read())["rules"]
+    partner = sorted((r["collection"], tuple(r["actions"])) for r in rules
+                     if r["principal"] == "role:exchange_partner")
+    assert partner == [("order_lines", ("create",)), ("orders", ("create",)),
+                       ("supplier_bill_lines", ("create",)), ("supplier_bills", ("create",))]

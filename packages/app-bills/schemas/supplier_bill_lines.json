@@ -1,0 +1,27 @@
+{
+  "name": "supplier_bill_lines",
+  "title": "Supplier Bill Lines",
+  "version": 1,
+  "description": "The lines of a supplier bill, as the supplier wrote them. Not recomputed: a bill is the supplier's statement of what it charges, and a fold that restated its total from its lines would replace a number it cannot reproduce (AGENTS.md). Where the lines and the total disagree the exchange says so on the received document and leaves both as they are. Lines that came through the exchange (source = exchange) are frozen from creation like their bill.",
+  "fields": [
+    {"name": "id"},
+    {"name": "bill_id", "type": "relation", "required": true, "label": "Bill",
+     "relation": {"collection": "supplier_bills", "display_field": "number", "requires": "update"}},
+    {"name": "description", "type": "text", "required": true, "label": "Description",
+     "validation": {"min_length": 1, "max_length": 300}},
+    {"name": "quantity", "type": "number", "default": "1", "label": "Quantity"},
+    {"name": "unit_price_cents", "type": "integer", "required": true, "label": "Unit Price"},
+    {"name": "line_total_cents", "type": "integer", "default": "0", "label": "Line Total"},
+    {"name": "tax_rate_bps", "type": "integer", "label": "Tax Rate (bps)"},
+    {"name": "source", "type": "enum", "default": "manual", "enum": ["manual", "exchange"],
+     "label": "Source"},
+    {"name": "owner_id", "type": "text"},
+    {"name": "created_at", "type": "datetime", "read_only": true, "label": "Created"}
+  ],
+  "locked_when": [
+    {"when": {"source": "exchange"}, "except": [],
+     "message": "This line is the supplier's signed document."}
+  ],
+  "views": {"list_mode": "table",
+            "list_fields": ["description", "quantity", "unit_price_cents", "line_total_cents"]}
+}

@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "supplier_bills", "row_filter": {"owner_id": "$user_id"},
+     "reason": "people keep the bills their suppliers send them in their own books, as with invoices; an approved, paid or exchanged bill cannot be deleted or rewritten (locked_when)"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"],
+     "collection": "supplier_bill_lines", "row_filter": {"owner_id": "$user_id"},
+     "reason": "the lines of a person's own supplier bills; bill_id requires update on the bill, and exchanged lines are frozen"}
+  ]
+}

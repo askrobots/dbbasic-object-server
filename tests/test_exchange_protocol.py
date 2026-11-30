@@ -250,6 +250,8 @@ def test_a_resend_stores_nothing_and_gets_the_same_receipt(connected):
     assert again["receipt"] == json.loads(row["receipt"])["receipt"]
     assert again["signature"] == json.loads(row["receipt"])["signature"]
     assert len(seller.records("exchange_inbox")) == 1
+    assert len(seller.records("orders")) == 1, "one purchase order, one draft sale order"
+    assert len(seller.records("order_lines")) == 1
 
 
 def test_the_same_id_on_a_different_document_is_refused(connected):

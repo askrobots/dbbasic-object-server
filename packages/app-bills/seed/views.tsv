@@ -1,0 +1,2 @@
+id	title	route	layout	blocks	owner_id	is_public	pinned	created_at
+view_supplier_bills	Bills	/bills	single	"[{""kind"": ""list"", ""collection"": ""supplier_bills"", ""search"": true, ""sort"": true, ""add"": true, ""owner_scoped"": true, ""title_field"": ""supplier_name"", ""subtitle_field"": ""number"", ""add_label"": ""+ New Bill"", ""link"": false}]"		true	false	2026-12-01T00:00:00

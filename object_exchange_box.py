@@ -29,6 +29,13 @@ dependency itself (everything signed goes through object_exchange).
   delivery, the vouches its keys carry (the old key signing the new one); a
   new key is pinned only when a key we already pinned vouched for it. A key
   nobody vouched for is refused, and the partner must reconnect.
+- **The partner principal.** Turning a document into records (`_map_*`)
+  runs as a synthetic subject, `exchange-partner:<domain>` with the single
+  role `exchange_partner`, asked through object_access like any other
+  writer. app-exchange's rules grant that role create on exactly the
+  collections a document becomes (orders and order_lines, supplier_bills
+  and supplier_bill_lines) and nothing else, so what a partner can cause on
+  our box is declared in a rules file a reviewer can read, not decided here.
 
 ## The inbound checks, in order
 
@@ -54,8 +61,8 @@ dispatcher that is off on a stock install. It never changes the receipt:
 the receipt means "stored and verified", not "accepted by the business".
 A document that cannot be mapped stays in the inbox with the reason and
 `mapping_status = needs_attention`, which the package declares as an
-attention queue. No document type has a mapper yet, so every document
-received lands there, verified and stored, for a person.
+attention queue. An invoice becomes a supplier bill in `received`; nothing
+here, or anywhere in the exchange, pays one.
 
 ## Delivery
 
@@ -83,6 +90,7 @@ import object_exchange as ex
 import object_ids
 import object_lines
 import object_records
+import object_schemas
 
 ACTOR = "exchange"
 PARTNER_ROLE = "exchange_partner"
@@ -142,11 +150,15 @@ def _rows(collection: str, base: str) -> list[dict[str, Any]]:
 
 
 def _installed(collection: str, base: str) -> bool:
+    """A package declared it. Not "the name is known": a permission rule
+    naming a collection makes the name known (app-exchange's own rules name
+    supplier_bills), and writing to a collection nobody declared would make
+    rows no schema validates."""
     try:
-        object_records.read_collection_records(collection, base_dir=base)
-    except object_collections.CollectionNotFoundError:
+        schema = object_schemas.get_schema(collection, base_dir=base)
+    except (object_schemas.SchemaNotFoundError, object_collections.CollectionNotFoundError):
         return False
-    return True
+    return schema.get("source") != "derived" and bool(schema.get("fields"))
 
 
 def _get(collection: str, record_id: str, base: str) -> dict[str, Any] | None:
@@ -752,6 +764,12 @@ def _store(base: str, me: Mapping[str, Any], partner: Mapping[str, Any], raw: st
 
 # --- mapping (reactions after the write) ------------------------------------------------
 
+def _partner_access(base: str, partner: Mapping[str, Any]) -> object_access.Access:
+    return object_access.Access(
+        {"user_id": f"exchange-partner:{partner['domain']}", "roles": [PARTNER_ROLE]},
+        base_dir=base)
+
+
 def _decimal_text(value: Any) -> str:
     try:
         number = Decimal(_text(value) or "0")
@@ -796,7 +814,253 @@ def map_document(base: str, inbox_row: Mapping[str, Any], envelope: Mapping[str,
     return _set_mapping(base, inbox_row["id"], status, reason, collection, record_id)
 
 
-_MAPPERS: dict = {}
+def _require_installed(base: str, *collections: str) -> None:
+    missing = [c for c in collections if not _installed(c, base)]
+    if missing:
+        raise _Unmappable(f"Not installed on this box: {', '.join(missing)}.")
+
+
+def _create_as_partner(base: str, access: object_access.Access, collection: str,
+                       record: dict[str, Any]) -> dict[str, Any]:
+    if not access.can("create", collection, record):
+        raise _Unmappable(f"The partner principal may not create {collection} "
+                          f"(app-exchange's rules decide what a document may become).")
+    return object_records.create_collection_record(collection, record, base_dir=base,
+                                                   actor=f"exchange:{access.user_id}")
+
+
+def _ref(envelope: Mapping[str, Any], doc_type: str) -> str:
+    for ref in envelope.get("refs") or []:
+        if isinstance(ref, Mapping) and ref.get("type") == doc_type:
+            return _text(ref.get("id"))
+    return ""
+
+
+def _outbox_source(base: str, document_id: str, partner_domain: str) -> dict[str, Any] | None:
+    """The outbox row of a document WE sent this partner, by document id."""
+    for row in _rows("exchange_outbox", base):
+        if _text(row.get("document_id")) == document_id \
+                and _text(row.get("partner_domain")) == partner_domain:
+            return row
+    return None
+
+
+def _lines_total(lines: list[Mapping[str, Any]]) -> int:
+    return sum(int(line.get("line_extension_minor") or 0) for line in lines)
+
+
+def _document_lines(body: Mapping[str, Any], owner: str) -> list[dict[str, Any]]:
+    out = []
+    for line in body.get("lines") or []:
+        row = {"description": _text(line.get("description"))[:300],
+               "quantity": _decimal_text(line.get("quantity")),
+               "unit_price_cents": str(int(line.get("unit_price_minor") or 0)),
+               "tax_rate_bps": str(int(line.get("tax_rate_bps") or 0)),
+               "owner_id": owner}
+        amounts = object_lines.line_amounts(row)
+        row["line_total_cents"] = str(amounts["line_total_cents"])
+        row["line_tax_cents"] = str(amounts["line_tax_cents"])
+        out.append(row)
+    return out
+
+
+def _map_purchase_order(base, inbox_row, envelope, partner):
+    _require_installed(base, "orders", "order_lines")
+    body = envelope["body"]
+    access = _partner_access(base, partner)
+    owner = _text(partner.get("local_owner_id"))
+    order = {"id": object_ids.new_uuid4(), "doc_type": "sale",
+             "number": _text(body["number"])[:100],
+             "customer_name": (_text(partner.get("company_name")) or _text(partner["domain"]))[:200],
+             "currency": body["currency"], "status": "draft",
+             "order_date": body["issue_date"],
+             "notes": (f"Received from {partner['domain']} as purchase order {body['number']} "
+                       f"(exchange document {envelope['id']})."),
+             "owner_id": owner}
+    lines = _document_lines(body, owner)
+    if not access.can("create", "order_lines", {**lines[0], "order_id": order["id"]}):
+        raise _Unmappable("The partner principal may not create order_lines.")
+    _create_as_partner(base, access, "orders", order)
+    for line in lines:
+        _create_as_partner(base, access, "order_lines", {"id": object_ids.new_uuid4(),
+                                                          "order_id": order["id"], **line})
+    # This writer stamps the totals itself (logic-decisions #9): the
+    # change dispatcher that would run order_totals is off on a stock box.
+    totals = object_lines.totals(lines)
+    object_records.update_collection_record(
+        "orders", order["id"],
+        {"subtotal_cents": str(totals["subtotal_cents"]), "tax_cents": str(totals["tax_cents"]),
+         "total_cents": str(totals["total_cents"])}, base_dir=base, actor=ACTOR)
+    stated = body["totals"]
+    if totals["total_cents"] != stated["payable_minor"]:
+        return (NEEDS_ATTENTION,
+                f"Draft order created, but its lines come to {totals['total_cents']} and the "
+                f"purchase order says {stated['payable_minor']} ({body['currency']} minor units).",
+                "orders", order["id"])
+    return MAPPED, f"Draft sale order for {partner['domain']}'s {body['number']}.", "orders", order["id"]
+
+
+def _map_order_confirmation(base, inbox_row, envelope, partner):
+    body = envelope["body"]
+    po_doc = _ref(envelope, "purchase_order")
+    sent = _outbox_source(base, po_doc, _text(partner["domain"])) if po_doc else None
+    if not sent:
+        raise _Unmappable("This confirmation refers to no purchase order this box sent.")
+    order = _get("orders", _text(sent.get("source_record_id")), base)
+    if not order:
+        raise _Unmappable("The purchase order it confirms is no longer on this box.")
+    differences = []
+    if body.get("response") != "accepted":
+        differences.append(f"the seller's answer is {body.get('response')}")
+    if int(_text(order.get("total_cents")) or 0) != body["totals"]["payable_minor"]:
+        differences.append(f"the confirmed total is {body['totals']['payable_minor']}, "
+                           f"our order says {order.get('total_cents')}")
+    if body.get("currency") != _text(order.get("currency")):
+        differences.append(f"currency {body.get('currency')} vs ours {order.get('currency')}")
+    if differences:
+        return (NEEDS_ATTENTION, "Confirmed with differences: " + "; ".join(differences) + ".",
+                "orders", order["id"])
+    return (MAPPED, f"{partner['domain']} confirmed purchase order {order.get('number')} "
+                    f"as ordered (their number {body['number']}).", "orders", order["id"])
+
+
+def _map_bill(base, inbox_row, envelope, partner, doc_type):
+    _require_installed(base, "supplier_bills", "supplier_bill_lines")
+    body = envelope["body"]
+    access = _partner_access(base, partner)
+    owner = _text(partner.get("local_owner_id"))
+    po_id = ""
+    po_doc = _ref(envelope, "purchase_order")
+    if po_doc:
+        sent = _outbox_source(base, po_doc, _text(partner["domain"]))
+        po_id = _text(sent.get("source_record_id")) if sent else ""
+    credited = ""
+    if doc_type == "credit_note":
+        invoice_doc = _ref(envelope, "invoice")
+        if invoice_doc:
+            earlier = _inbox_row(base, _text(partner["domain"]), invoice_doc)
+            if earlier and _text(earlier.get("mapped_collection")) == "supplier_bills":
+                credited = _text(earlier.get("mapped_record_id"))
+    totals = body["totals"]
+    bill = {"id": object_ids.new_uuid4(), "doc_type": doc_type,
+            "number": _text(body["number"])[:100],
+            "supplier_name": (_text(partner.get("company_name")) or partner["domain"])[:200],
+            "supplier_domain": partner["domain"], "currency": body["currency"],
+            "issue_date": body["issue_date"], "due_date": _text(body.get("due_date")),
+            "subtotal_cents": str(totals["line_extension_minor"]),
+            "charge_cents": str(int(totals.get("charge_minor") or 0)),
+            "tax_cents": str(totals["tax_minor"]), "total_cents": str(totals["payable_minor"]),
+            "status": "received", "source": "exchange",
+            "exchange_document_id": envelope["id"], "purchase_order_id": po_id,
+            "credited_bill_id": credited, "owner_id": owner,
+            "notes": f"Received from {partner['domain']} (exchange document {envelope['id']})."}
+    _create_as_partner(base, access, "supplier_bills", bill)
+    for line in body["lines"]:
+        _create_as_partner(base, access, "supplier_bill_lines", {
+            "id": object_ids.new_uuid4(), "bill_id": bill["id"],
+            "description": _text(line["description"])[:300],
+            "quantity": _decimal_text(line["quantity"]),
+            "unit_price_cents": str(line["unit_price_minor"]),
+            "line_total_cents": str(line["line_extension_minor"]),
+            "tax_rate_bps": str(int(line.get("tax_rate_bps") or 0)),
+            "source": "exchange", "owner_id": owner})
+    problems = []
+    if _lines_total(body["lines"]) != totals["line_extension_minor"]:
+        problems.append(f"its lines add up to {_lines_total(body['lines'])}, its total says "
+                        f"{totals['line_extension_minor']}")
+    expected = totals["line_extension_minor"] + int(totals.get("charge_minor") or 0) \
+        + totals["tax_minor"]
+    if expected != totals["payable_minor"]:
+        problems.append(f"lines, charges and tax come to {expected}, payable says "
+                        f"{totals['payable_minor']}")
+    if po_doc and not po_id:
+        problems.append("it names a purchase order this box never sent")
+    word = "credit note" if doc_type == "credit_note" else "bill"
+    if problems:
+        return (NEEDS_ATTENTION, f"Supplier {word} recorded as received, but " + "; ".join(problems)
+                + ". It was not changed: it is the supplier's document.", "supplier_bills", bill["id"])
+    return (MAPPED, f"Supplier {word} {body['number']} from {partner['domain']}, waiting for a "
+                    f"person to approve it. Nothing pays it automatically.", "supplier_bills",
+            bill["id"])
+
+
+def _map_invoice(base, inbox_row, envelope, partner):
+    return _map_bill(base, inbox_row, envelope, partner, "invoice")
+
+
+def _map_credit_note(base, inbox_row, envelope, partner):
+    return _map_bill(base, inbox_row, envelope, partner, "credit_note")
+
+
+def _settled_invoices(base: str, envelope: Mapping[str, Any],
+                      partner: Mapping[str, Any]) -> list[tuple[dict[str, Any], int]]:
+    out = []
+    for item in envelope["body"]["settles"]:
+        sent = _outbox_source(base, _text(item["document_id"]), _text(partner["domain"]))
+        if not sent or _text(sent.get("source_collection")) != "invoices":
+            raise _Unmappable(f"The remittance settles {item['document_id']}, which is not an "
+                              f"invoice this box sent {partner['domain']}.")
+        invoice = _get("invoices", _text(sent.get("source_record_id")), base)
+        if not invoice:
+            raise _Unmappable(f"The invoice sent as {item['document_id']} is no longer here.")
+        if _text(invoice.get("currency")) != envelope["body"]["currency"]:
+            raise _Unmappable(f"The remittance is in {envelope['body']['currency']}; invoice "
+                              f"{invoice.get('number')} is in {invoice.get('currency')}.")
+        out.append((invoice, int(item["amount_minor"])))
+    return out
+
+
+def _map_remittance(base, inbox_row, envelope, partner):
+    """A remittance is the payer SAYING it paid; the bank statement is the
+    proof (docs/box-to-box-exchange.md "Payments"). So it records nothing as
+    received: it waits, as attention, for a person to confirm it against the
+    bank, and confirm_remittance then records the payment under the
+    payments collection's own rules (its overpayment check included)."""
+    _require_installed(base, "invoices", "payments")
+    settled = _settled_invoices(base, envelope, partner)
+    body = envelope["body"]
+    numbers = ", ".join(f"{inv.get('number')} ({amount})" for inv, amount in settled)
+    return (AWAITING_CONFIRMATION,
+            f"{partner['domain']} says it paid {body['paid_minor']} {body['currency']} on "
+            f"{body['paid_on']} (reference {body.get('payment_reference') or 'none'}) for "
+            f"{numbers}. Pending: confirm it against the bank statement to record the payment.",
+            "invoices", settled[0][0]["id"])
+
+
+def _map_receipt(base, inbox_row, envelope, partner):
+    _require_installed(base, "orders")
+    order = None
+    for doc_type in ("order_confirmation", "purchase_order"):
+        ref = _ref(envelope, doc_type)
+        if not ref:
+            continue
+        if doc_type == "order_confirmation":
+            sent = _outbox_source(base, ref, _text(partner["domain"]))
+            order = _get("orders", _text(sent.get("source_record_id")), base) if sent else None
+        else:
+            earlier = _inbox_row(base, _text(partner["domain"]), ref)
+            if earlier and _text(earlier.get("mapped_collection")) == "orders":
+                order = _get("orders", _text(earlier.get("mapped_record_id")), base)
+        if order:
+            break
+    if not order:
+        raise _Unmappable("This goods receipt refers to no order of ours.")
+    lines = envelope["body"]["lines"]
+    summary = "; ".join(f"{l['description']}: {l['quantity_received']} received"
+                        + (f", {l['quantity_rejected']} rejected" if l.get("quantity_rejected")
+                           not in (None, "", "0") else "") for l in lines)
+    return (MAPPED, f"{partner['domain']} received the goods on "
+                    f"{envelope['body']['received_on']}: {summary}.", "orders", order["id"])
+
+
+_MAPPERS = {
+    "purchase_order": _map_purchase_order,
+    "order_confirmation": _map_order_confirmation,
+    "invoice": _map_invoice,
+    "credit_note": _map_credit_note,
+    "remittance": _map_remittance,
+    "receipt": _map_receipt,
+}
 
 
 def remap(base: str, inbox_id: str) -> dict[str, Any]:
@@ -810,6 +1074,48 @@ def remap(base: str, inbox_id: str) -> dict[str, Any]:
         raise Refusal(409, "not_retryable",
                       "Only a document that needs attention and made no record is retried.")
     return {"ok": True, **map_document(base, row)}
+
+
+def confirm_remittance(base: str, inbox_id: str, identity_: Mapping[str, Any] | None, *,
+                       received_on: str = "") -> dict[str, Any]:
+    row = _get("exchange_inbox", inbox_id, base)
+    if not row or _text(row.get("document_type")) != "remittance":
+        raise Refusal(404, "no_document", "No such remittance.")
+    if _text(row.get("mapping_status")) != AWAITING_CONFIRMATION:
+        raise Refusal(409, "not_pending", "This remittance is not waiting for confirmation.")
+    access = object_access.Access(identity_, base_dir=base)
+    partner = _get("trading_partners", _text(row.get("partner_id")), base) or {}
+    envelope = _json(row.get("raw_body"), {}).get("envelope") or {}
+    try:
+        settled = _settled_invoices(base, envelope, partner)
+    except _Unmappable as exc:
+        raise Refusal(409, "unmappable", str(exc)) from exc
+    for invoice, _ in settled:
+        if access.get("invoices", invoice["id"], action="update") is None:
+            raise Refusal(404, "no_invoice", "No such invoice.")
+    reference = f"exchange {envelope['id']}"[:120]
+    existing = {(_text(p.get("invoice_id")), _text(p.get("reference")))
+                for p in _rows("payments", base)}
+    created = []
+    for invoice, amount in settled:
+        if (invoice["id"], reference) in existing:
+            continue
+        try:
+            payment = object_records.create_collection_record("payments", {
+                "id": object_ids.new_uuid4(), "invoice_id": invoice["id"],
+                "amount_cents": str(amount), "method": "transfer",
+                "received_on": _text(received_on) or envelope["body"]["paid_on"],
+                "reference": reference, "status": "received",
+                "notes": f"Remittance from {row.get('sender')}, confirmed by {access.user_id}.",
+                "owner_id": _text(invoice.get("owner_id"))}, base_dir=base,
+                actor=f"exchange:{access.user_id}")
+        except (object_records.CheckRefusedError, object_records.InvalidRecordPayloadError) as exc:
+            raise Refusal(409, "payment_refused", f"The payment was refused: {exc}") from exc
+        created.append(payment["id"])
+    _set_mapping(base, inbox_id, MAPPED,
+                 f"Confirmed against the bank by {access.user_id}; payments recorded.",
+                 "invoices", settled[0][0]["id"])
+    return {"ok": True, "payments": created}
 
 
 # --- outbound ----------------------------------------------------------------------------

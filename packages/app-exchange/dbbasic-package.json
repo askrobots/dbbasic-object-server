@@ -1,8 +1,8 @@
 {
   "id": "app-exchange",
   "name": "Exchange",
-  "version": "0.1.0",
-  "description": "Box-to-box exchange of signed business documents, phase 0 (docs/box-to-box-exchange.md). A box is its domain: it publishes a signed profile at /.well-known/dbbasic (site_exchange_profile: company name, endpoint, Ed25519 public keys active and retired, accepted document types) and receives at POST /webhooks/exchange (webhook_exchange, the core raw-body route, so what is kept is the bytes that arrived). Trading partners are explicit and mutual: one owner asks, the other's owner accepts after checking that the request was signed with the key the requester's domain publishes, both pin each other's keys, either can disconnect and the next document is refused. A delivered document is checked in order (connected partner, pinned keys, both signatures, delivery stamp inside the clock window, addressed to us, well formed, a type this partner may send, a new (sender, id)), stored verbatim and frozen in exchange_inbox, and answered with a signed receipt; a resend stores nothing and gets the first receipt back. Sending (action_exchange_send) writes a signed envelope into exchange_outbox; the daemon's pass (system_exchange_deliver, every three minutes) delivers it with retries and backoff and keeps the partner's receipt once it verifies. The private key is a 0600 file outside every backup; cryptography is the optional `exchange` extra and without it everything here refuses, naming it. Operator actions (setup, key rotation, connect, accept, disconnect, document types per direction, requeue) are action_exchange_admin, for admins and the owner role. Email fallback is not built (phase 3).",
+  "version": "0.2.0",
+  "description": "Box-to-box exchange of signed business documents, phase 0 (docs/box-to-box-exchange.md). A box is its domain: it publishes a signed profile at /.well-known/dbbasic (site_exchange_profile: company name, endpoint, Ed25519 public keys active and retired, accepted document types) and receives at POST /webhooks/exchange (webhook_exchange, the core raw-body route, so what is kept is the bytes that arrived). Trading partners are explicit and mutual: one owner asks, the other's owner accepts after checking that the request was signed with the key the requester's domain publishes, both pin each other's keys, either can disconnect and the next document is refused. A delivered document is checked in order (connected partner, pinned keys, both signatures, delivery stamp inside the clock window, addressed to us, well formed, a type this partner may send, a new (sender, id)), stored verbatim and frozen in exchange_inbox, and answered with a signed receipt; a resend stores nothing and gets the first receipt back. Sending (action_exchange_send) writes a signed envelope into exchange_outbox; the daemon's pass (system_exchange_deliver, every three minutes) delivers it with retries and backoff and keeps the partner's receipt once it verifies. The private key is a 0600 file outside every backup; cryptography is the optional `exchange` extra and without it everything here refuses, naming it. Operator actions (setup, key rotation, connect, accept, disconnect, document types per direction, requeue) are action_exchange_admin, for admins and the owner role. Email fallback is not built (phase 3). 0.2.0 turns documents into records, as a narrow partner principal (role exchange_partner, which the rules let create orders, order_lines, supplier_bills and supplier_bill_lines and nothing else): a purchase order becomes a draft sale order with its lines and stamped totals; an order confirmation is checked against the purchase order it answers and differences are shown, never applied; an invoice or credit note becomes a supplier bill (app-bills) in `received`, never paid by anything but a person, linked to our purchase order or to the bill it credits; a remittance waits as awaiting_confirmation until a person confirms it against the bank (action_exchange_confirm_remittance), which records the payment under the payments collection's own rules; a goods receipt is recorded against the order it answers. A document that cannot be mapped (a package not installed, a reference we do not know, totals that do not add up) stays in the inbox with the reason, counted as attention, and op=remap retries one that made no record.",
   "compatibility": {"dbbasic_object_server": ">=0.1.0"},
   "dependencies": ["app-views", "app-nav"],
   "objects": [
@@ -10,6 +10,7 @@
     {"id": "webhook_exchange", "path": "objects/webhook/exchange.py"},
     {"id": "action_exchange_admin", "path": "objects/action/exchange_admin.py"},
     {"id": "action_exchange_send", "path": "objects/action/exchange_send.py"},
+    {"id": "action_exchange_confirm_remittance", "path": "objects/action/exchange_confirm_remittance.py"},
     {"id": "system_exchange_deliver", "path": "objects/system/exchange_deliver.py"}
   ],
   "schemas": [
@@ -42,6 +43,10 @@
      "where": {"mapping_status": "needs_attention"},
      "label": "Received documents to look at", "path": "/exchange", "nav_id": "exchange",
      "group": "Commerce", "severity": "normal"},
+    {"id": "remittances_to_confirm", "collection": "exchange_inbox",
+     "where": {"mapping_status": "awaiting_confirmation"},
+     "label": "Remittances to confirm against the bank", "path": "/exchange", "nav_id": "exchange",
+     "group": "Money", "severity": "normal"},
     {"id": "exchange_undelivered", "collection": "exchange_outbox", "where": {"status": "dead"},
      "label": "Documents not delivered", "path": "/exchange", "nav_id": "exchange",
      "group": "Commerce", "severity": "normal"}
