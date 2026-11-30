@@ -169,6 +169,14 @@ Everything after the `2026.11v3` tag.
   what to install. The canonical bytes a signature covers are fixed and
   written down, the private key file is readable by the server alone, and no
   backup contains it. `a8667f5`
+- **Every order and invoice that crossed to another company was retyped.**
+  With app-exchange two companies' boxes become trading partners (one owner
+  asks, the other accepts, either can end it) and send each other signed
+  documents. A document is accepted only from a connected partner, signed
+  with a key that partner's domain published, addressed to this box and not
+  a replay; it is kept exactly as it arrived and answered with a signed
+  receipt, and sending it again stores nothing twice. A partner that is down
+  is retried with growing gaps; a refusal is shown, not retried. `39dc9ca`
 
 ### Getting your data out
 
@@ -187,7 +195,7 @@ Everything after the `2026.11v3` tag.
 - **This changelog.** Entries are grouped by the problem a business would
   recognise, and `scripts/changelog_check.py` lists any commit since the last
   release that the Unreleased section does not cite yet (a commit that only
-  edits the changelog is exempt). `e38b2b1`
+  edits the changelog is exempt). `e38b2b1` `57056b6`
 - **DRON, the declaration format, gets JSON Schemas.** They describe every key
   and refuse the ones the loaders silently drop; a test holds them to the
   loaders. `a958466`
