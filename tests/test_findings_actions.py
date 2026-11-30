@@ -309,14 +309,10 @@ def a_return(tmp_path, monkeypatch, **kwargs):
 def test_full_refund_of_a_discounted_line_is_what_was_paid(tmp_path, monkeypatch):
     """3 mugs at 1200 with a 20% line discount: the customer paid 2880 (960
     each). Returning one mug must refund 960, not 1200."""
-    data_dir, root = tr.shop_with_a_return(tmp_path, monkeypatch)
-    object_records.update_collection_record(
-        "order_lines", "line-1",
-        {"discount_bps": "2000", "line_total_cents": "2880"},
-        base_dir=data_dir, actor="test")
-    object_records.update_collection_record(
-        "payments", "pay-1", {"amount_cents": "2880"},
-        base_dir=data_dir, actor="test")
+    data_dir, root = tr.shop_with_a_return(
+        tmp_path, monkeypatch,
+        line_fields={"discount_bps": "2000", "line_total_cents": "2880"},
+        paid_cents=2880)
     created = tr.authorized_return(root)
     tr.receive(data_dir, created["shipment_id"])
 
@@ -330,20 +326,10 @@ def test_full_refund_of_a_line_with_a_modifier_includes_the_modifier(
         tmp_path, monkeypatch):
     """A latte at 1200 with oat milk +60 is sold at 1260. Refunding the
     return gives back 1260 (or the customer is short-changed 60)."""
-    data_dir, root = tr.shop_with_a_return(tmp_path, monkeypatch)
-    object_records.update_collection_record(
-        "order_lines", "line-1",
-        {"modifier_cents": "60", "line_total_cents": "3780"},
-        base_dir=data_dir, actor="test")
-    # The invoice says the sale is now 3780 before the payment does: a
-    # payment is checked against its invoice by every writer (the ledger's
-    # locked check), this storage-level one included.
-    object_records.update_collection_record(
-        "invoices", "inv-1", {"total_cents": "3780"},
-        base_dir=data_dir, actor="test")
-    object_records.update_collection_record(
-        "payments", "pay-1", {"amount_cents": "3780"},
-        base_dir=data_dir, actor="test")
+    data_dir, root = tr.shop_with_a_return(
+        tmp_path, monkeypatch,
+        line_fields={"modifier_cents": "60", "line_total_cents": "3780"},
+        paid_cents=3780)
     created = tr.authorized_return(root)
     tr.receive(data_dir, created["shipment_id"])
 

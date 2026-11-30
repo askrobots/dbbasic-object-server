@@ -943,9 +943,11 @@ def test_a_shop_that_configures_nothing_bills_exactly_as_it_did(
     # line_tax_cents is the schema's own default of "0" and was there
     # before any of this; tax_rate_bps has no default and stays empty,
     # which is what "this line was never taxed" looks like on disk.
+    # order_line_id is the link to the order line it bills (invoice_lines
+    # v4), which is not money and changes nothing the customer is billed.
     assert populated == {"id", "invoice_id", "description", "quantity",
                          "unit_price_cents", "line_total_cents", "owner_id",
-                         "created_at", "line_tax_cents"}
+                         "created_at", "line_tax_cents", "order_line_id"}
     assert lines[0]["line_tax_cents"] == "0"
     assert lines[0]["tax_rate_bps"] == ""
     invoice = invoices(data_dir)[0]

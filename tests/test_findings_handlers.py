@@ -424,7 +424,12 @@ def test_d1_the_shop_cart_regression_payload_returns_before_the_fold(env):
     assert _money(env.get("invoices", invoice_id)) == (2000, 116, 2116)
     goods = next(line for line in _invoice_lines(env, invoice_id)
                  if line["description"] == "Mug")
-    env.update("invoice_lines", goods["id"], {"unit_price_cents": "1500"})
+    # A line added rather than one repriced: an issued line's price changes
+    # only by a void now (object_corrections), and adding 100 moves the
+    # fold exactly as repricing the mug from 1400 to 1500 used to.
+    env.create("invoice_lines", {"invoice_id": invoice_id, "description": "Gift wrap",
+                                 "quantity": "1", "unit_price_cents": "100",
+                                 "owner_id": "shop"})
 
     as_test_shop_cart_sends_it = env.run(
         "system_invoice_totals", "EVENT",

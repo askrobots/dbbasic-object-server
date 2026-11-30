@@ -1862,20 +1862,29 @@ def POST(request):
             # NOTE is not on the invoice at all: it is an instruction to
             # the kitchen, not a term of the sale.
             modifier = int(line.get("modifier_cents") or 0)
+            invoice_line = {
+                "id": object_ids.new_uuid4(),
+                "invoice_id": invoice_id,
+                "description": _invoice_description(
+                    line, extras_of.get(line["cart_item_id"]) or ()),
+                "quantity": line["quantity"],
+                "unit_price_cents": str(line["unit_price_cents"] + modifier),
+                "line_total_cents": str(line["line_total_cents"]),
+                "owner_id": _text(cart.get("owner_id")),
+            }
+            # The order line this bills. Without it the two documents of
+            # one sale were linked only by a matching description, so a
+            # void or a correction on one could not find the other and
+            # they drifted (Corner Cup: a soup edited into a salad on the
+            # order and, separately, on the invoice). read_only: no client
+            # sets it, this writer does.
+            if line_ids.get(line["cart_item_id"]) and _has_field(
+                    base, "invoice_lines", "order_line_id"):
+                invoice_line["order_line_id"] = line_ids[line["cart_item_id"]]
             # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             object_records.create_collection_record(
-                "invoice_lines",
-                {
-                    "id": object_ids.new_uuid4(),
-                    "invoice_id": invoice_id,
-                    "description": _invoice_description(
-                        line, extras_of.get(line["cart_item_id"]) or ()),
-                    "quantity": line["quantity"],
-                    "unit_price_cents": str(line["unit_price_cents"] + modifier),
-                    "line_total_cents": str(line["line_total_cents"]),
-                    "owner_id": _text(cart.get("owner_id")),
-                },
-                base_dir=base, actor=ACTOR)
+                "invoice_lines", invoice_line,
+                base_dir=base, actor=ACTOR, preserve_read_only=True)
 
         if summary["shipping_cents"]:
             # Postage as its own line, only when there is postage to

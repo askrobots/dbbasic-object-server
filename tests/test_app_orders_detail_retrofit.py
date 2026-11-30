@@ -50,6 +50,9 @@ def test_manifest_drops_bespoke_order_view_page_and_seeds_the_detail_view():
         # 0.13.0: the locked check that makes an online order's line a
         # hold on the shelf (order_lines.json `stock_hold`).
         "system_stock_hold",
+        # 0.15.0: the locked check that freezes a billed or paid line
+        # (order_lines.json `settled_line`).
+        "system_line_freeze",
     }
     assert {entry["collection"] for entry in package["seed"]} == {
         "orders", "order_lines", "views", "site_routes",

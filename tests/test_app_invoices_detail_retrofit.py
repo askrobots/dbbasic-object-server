@@ -36,6 +36,8 @@ def test_manifest_drops_bespoke_invoice_view_page_and_seeds_the_detail_view():
     assert {obj["id"] for obj in package["objects"]} == {
         "system_invoice_totals",
         "system_invoice_aging",  # aging + dunning runner (payments slice 2)
+        # 0.17.0: the locked check that freezes a billed or paid line.
+        "system_invoice_line_freeze",
         # 0.5.0 portal: /pay/{token}, the regenerate verb, and the handler
         # that mints a token when an invoice leaves draft.
         "site_invoice_portal", "action_regenerate_portal_link",

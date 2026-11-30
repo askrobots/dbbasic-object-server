@@ -135,3 +135,118 @@ def test_a_customer_still_sees_only_their_own_orders(cafe):
         status, body = cafe.call("cust", "GET", f"/collections/{collection}/records")
         assert status == 200, body
         assert body["records"] == [], collection
+
+
+# --- 2. a sold line is not rewritten in place -----------------------------------------
+
+
+def _sale_lines(box, sale):
+    order_line = _lines(box, "order_lines", "order_id", sale["order_id"])[0]
+    invoice_line = _lines(box, "invoice_lines", "invoice_id", sale["invoice_id"])[0]
+    return order_line, invoice_line
+
+
+def test_checkout_links_each_invoice_line_to_the_order_line_it_bills(cafe):
+    sale = _sell(cafe, ("soup", "1"), ("tea", "2"))
+    order_lines = {row["id"]: row for row in _lines(cafe, "order_lines", "order_id", sale["order_id"])}
+    invoice_lines = _lines(cafe, "invoice_lines", "invoice_id", sale["invoice_id"])
+    assert sorted(row["order_line_id"] for row in invoice_lines) == sorted(order_lines)
+
+
+def test_a_paid_order_line_cannot_be_edited_into_another_item(cafe):
+    """Corner Cup turned a paid soup into a salad by editing the order line
+    and, separately, the invoice line; the invoice read paid with 150 due.
+    The shop's own login, a manager and an admin are all refused."""
+    cafe.add_user("shop", roles=["manager"])
+    sale = _sell(cafe, ("soup", "1"))
+    _pay(cafe, sale["invoice_id"])
+    order_line, invoice_line = _sale_lines(cafe, sale)
+    for user in ("shop", "mo", "admin"):
+        status, body = cafe.call(user, "PUT", f"/collections/order_lines/records/{order_line['id']}",
+                                 {"description": "Salad", "product_id": "salad",
+                                  "unit_price_cents": "500"})
+        assert status in ((403, 409) if user == "mo" else (409,)), (user, body)
+        if status == 409:
+            assert body["code"] == "check_refused" and "paid" in body["error"]
+        status, body = cafe.call(user, "PUT", f"/collections/invoice_lines/records/{invoice_line['id']}",
+                                 {"description": "Salad", "unit_price_cents": "500"})
+        assert status in (403, 409), (user, body)
+    status, body = cafe.call("admin", "PUT", f"/collections/invoice_lines/records/{invoice_line['id']}",
+                             {"description": "Salad", "unit_price_cents": "500"})
+    assert status == 409, body
+    for collection, row in (("order_lines", order_line), ("invoice_lines", invoice_line)):
+        status, body = cafe.call("admin", "DELETE", f"/collections/{collection}/records/{row['id']}")
+        assert status == 409, (collection, body)
+    invoice = _get(cafe, "invoices", sale["invoice_id"])
+    assert invoice["total_cents"] == "650" and invoice["balance_due_cents"] == "0"
+    assert _get(cafe, "order_lines", order_line["id"])["description"] == "Soup"
+
+
+def test_a_paid_order_takes_no_new_priced_line_but_a_kitchen_note_still_changes(cafe):
+    sale = _sell(cafe, ("soup", "1"))
+    _pay(cafe, sale["invoice_id"])
+    order_line, _ = _sale_lines(cafe, sale)
+    with pytest.raises(object_records.CheckRefusedError):
+        _put(cafe, "order_lines", order_id=sale["order_id"], description="Cookie",
+             quantity="1", unit_price_cents="250")
+    with pytest.raises(object_records.CheckRefusedError):
+        _put(cafe, "invoice_lines", invoice_id=sale["invoice_id"], description="Cookie",
+             quantity="1", unit_price_cents="250")
+    # A zero-priced line (a remake's ticket line) changes nobody's money.
+    _put(cafe, "order_lines", order_id=sale["order_id"], description="Soup (remake)",
+         quantity="1", unit_price_cents="0")
+    object_records.update_collection_record(
+        "order_lines", order_line["id"], {"line_note": "no croutons"}, base_dir=cafe.data_dir)
+
+
+def test_a_paid_line_keeps_its_unit_but_a_partner_reference_still_changes(cafe):
+    """unit_code (app-exchange's units on lines) says what the quantity
+    counts: ten kilograms and ten bags are different sales, so once money
+    has arrived it freezes with the quantity. A partner's id for the line is
+    a reference, not a term of the sale, and stays writable."""
+    sale = _sell(cafe, ("soup", "1"))
+    _pay(cafe, sale["invoice_id"])
+    order_line, invoice_line = _sale_lines(cafe, sale)
+    for collection, row in (("order_lines", order_line), ("invoice_lines", invoice_line)):
+        with pytest.raises(object_records.CheckRefusedError):
+            object_records.update_collection_record(collection, row["id"], {"unit_code": "KGM"},
+                                                    base_dir=cafe.data_dir)
+    object_records.update_collection_record("order_lines", order_line["id"],
+                                            {"partner_line_id": "their-7"},
+                                            base_dir=cafe.data_dir)
+
+
+def test_an_invoiced_unpaid_line_is_not_deleted_out_from_under_its_invoice(cafe):
+    """Deleting a line of an unpaid order left the invoice billing it."""
+    cafe.add_user("shop", roles=["manager"])
+    sale = _sell(cafe, ("soup", "1"), ("tea", "1"))
+    order_line, _ = _sale_lines(cafe, sale)
+    status, body = cafe.call("shop", "DELETE", f"/collections/order_lines/records/{order_line['id']}")
+    assert status == 409, body
+    assert "void" in body["error"]
+    status, body = cafe.call("shop", "PUT", f"/collections/order_lines/records/{order_line['id']}",
+                             {"quantity": "3"})
+    assert status == 409, body
+    assert len(_lines(cafe, "order_lines", "order_id", sale["order_id"])) == 2
+
+
+def test_an_order_nobody_has_invoiced_is_still_edited_freely(cafe):
+    order = _put(cafe, "orders", number="PO-1", customer_name="Mill", doc_type="purchase")
+    line = _put(cafe, "order_lines", order_id=order["id"], description="Flour",
+                quantity="1", unit_price_cents="900")
+    object_records.update_collection_record("order_lines", line["id"], {"quantity": "2"},
+                                            base_dir=cafe.data_dir)
+    object_records.delete_collection_record("order_lines", line["id"], base_dir=cafe.data_dir)
+
+
+def test_the_line_freeze_checks_are_declared_on_both_line_schemas():
+    """A check object no schema names never runs (AGENTS.md: wired by the
+    schema, not by its name)."""
+    import json
+    for path, obj in (("packages/app-orders/schemas/order_lines.json", "system_line_freeze"),
+                      ("packages/app-invoices/schemas/invoice_lines.json",
+                       "system_invoice_line_freeze")):
+        schema = json.loads((ROOT / path).read_text())
+        checks = {c["object"]: c for c in schema["locked_checks"]}
+        assert checks[obj]["lock"] == "ledger"
+        assert checks[obj]["on"]["delete"] is True

@@ -188,10 +188,9 @@ def test_two_entries_naming_the_same_line_and_disposition_are_one_move(
 def test_a_partial_return_of_a_discounted_line_refunds_the_discounted_units(
         tmp_path, monkeypatch):
     """Two of three 20%-off mugs back: 2 x 960, priced by object_lines."""
-    data_dir, root = tr.shop_with_a_return(tmp_path, monkeypatch)
-    object_records.update_collection_record(
-        "order_lines", "line-1", {"discount_bps": "2000", "line_total_cents": "2880"},
-        base_dir=data_dir, actor="test")
+    data_dir, root = tr.shop_with_a_return(
+        tmp_path, monkeypatch,
+        line_fields={"discount_bps": "2000", "line_total_cents": "2880"})
     created = tr.authorized_return(root, lines=[
         {"order_line_id": "line-1", "quantity": "2"}])
     tr.receive(data_dir, created["shipment_id"])

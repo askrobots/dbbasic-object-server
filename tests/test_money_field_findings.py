@@ -96,10 +96,14 @@ def test_billing_staff_still_move_a_customers_invoice(billing_desk):
                             f"/collections/invoices/records/{box.invoice}",
                             {"status": "paid"})
     assert status == 200 and body["record"]["status"] == "paid", body
+    # Repricing a line of an issued bill in place is no longer anyone's
+    # (object_corrections, the Corner Cup finding): the line is voided with
+    # a reason and the right one added, or a paid bill is corrected by a
+    # new record citing the line.
     status, body = box.call("maria", "PUT",
                             f"/collections/invoice_lines/records/{box.line}",
                             {"unit_price_cents": "4500"})
-    assert status == 200, body
+    assert status == 409 and body["check"] == "settled_line", body
 
 
 def test_the_withdrawn_invoice_grants_are_retracted():

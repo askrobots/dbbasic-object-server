@@ -132,17 +132,18 @@ def order(data_dir, order_id="ord-1", *, status="confirmed", number="SO-0001",
 
 
 def order_line(data_dir, line_id, order_id="ord-1", *, product_id="p1",
-               description="Enamel Mug", quantity="3", cents=1200, tax_bps=0):
+               description="Enamel Mug", quantity="3", cents=1200, tax_bps=0,
+               **extra):
     total = int(float(quantity) * cents)
+    record = {"id": line_id, "order_id": order_id, "product_id": product_id,
+              "description": description, "quantity": str(quantity),
+              "unit_price_cents": str(cents), "line_total_cents": str(total),
+              "tax_rate_bps": str(tax_bps),
+              "line_tax_cents": str(total * tax_bps // 10000),
+              "owner_id": "shop"}
+    record.update({k: str(v) for k, v in extra.items()})
     return object_records.create_collection_record(
-        "order_lines",
-        {"id": line_id, "order_id": order_id, "product_id": product_id,
-         "description": description, "quantity": str(quantity),
-         "unit_price_cents": str(cents), "line_total_cents": str(total),
-         "tax_rate_bps": str(tax_bps),
-         "line_tax_cents": str(total * tax_bps // 10000),
-         "owner_id": "shop"},
-        base_dir=data_dir)
+        "order_lines", record, base_dir=data_dir)
 
 
 def stock_in(data_dir, product_id, quantity, *, to="loc-shelf"):
@@ -276,8 +277,13 @@ def receive(data_dir, shipment_id):
 
 def shop_with_a_return(tmp_path, monkeypatch, *, quantity="3",
                        order_status="delivered", settings=None, tax_bps=0,
-                       cents=1200):
-    """A shop that sold three mugs, sent them, and got paid."""
+                       cents=1200, line_fields=None, paid_cents=None):
+    """A shop that sold three mugs, sent them, and got paid.
+
+    line_fields: extra order-line fields (a discount, a modifier), and
+    paid_cents what the customer paid for them. Both are set BEFORE the
+    payment: a paid line is frozen (object_corrections), so a test cannot
+    reshape the sale after the money arrived any more than a cashier can."""
     if settings is None:
         settings = [("shop.stock_location", "loc-shelf"),
                     ("shop.customer_location", "loc-customer")]
@@ -288,7 +294,7 @@ def shop_with_a_return(tmp_path, monkeypatch, *, quantity="3",
     stock_in(data_dir, "p1", 20)
     order(data_dir, status="shipped")
     order_line(data_dir, "line-1", quantity=quantity, cents=cents,
-               tax_bps=tax_bps)
+               tax_bps=tax_bps, **(line_fields or {}))
     outbound_shipment(data_dir, lines=(("line-1", quantity),),
                       status=order_status)
     # The sale move the outbound shipment composed: the goods are with the
@@ -301,7 +307,7 @@ def shop_with_a_return(tmp_path, monkeypatch, *, quantity="3",
          "reference": "shipments/ship-out:line/ship-out-line-0",
          "occurred_at": "2026-07-03", "owner_id": "shop"},
         base_dir=data_dir)
-    paid(data_dir, cents=int(float(quantity) * cents))
+    paid(data_dir, cents=paid_cents or int(float(quantity) * cents))
     return data_dir, objects_root
 
 
