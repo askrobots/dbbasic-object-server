@@ -165,7 +165,10 @@ def two_companies(packages_buyer, packages_seller=None, *, buyer="shop.example",
                     os.environ.pop(name_, None)
                 else:
                     os.environ[name_] = value
-            box.add_user("owner", roles=["owner"])
+            # The business's owner is also its staff: invoice money,
+            # payments and order status are role:manager's (app-invoices
+            # 0.15.0, app-payments 0.8.0), and the owner runs the books.
+            box.add_user("owner", roles=["owner", "manager"])
             box.add_user("clerk")
             status, body = box.admin("setup", domain=domain,
                                      company_name=f"{name.title()} Ltd")

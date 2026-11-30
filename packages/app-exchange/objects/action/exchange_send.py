@@ -17,8 +17,10 @@ the daemon delivers it (system_exchange_deliver). What a record becomes:
 - a receipts row (app-receiving) that is received -> receipt (to the
   supplier of its purchase order).
 
-The caller must be allowed to UPDATE the record (object_access), because
-sending it commits the business to it. One document per record and type:
+Sending commits the business, so the caller must be staff (an admin, the
+owner role or role:manager; a plain registered user is a customer, who owns
+the orders and invoices checkout raises for them) AND allowed to UPDATE the
+record (object_access). One document per record and type:
 a second send is refused naming the first. The partner must be connected
 and the type switched on for sending to them.
 """

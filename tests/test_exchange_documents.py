@@ -139,7 +139,7 @@ def test_the_purchase_cycle_crosses_with_nothing_retyped(trade):
     assert get(seller, "invoices", invoice["id"])["balance_due_cents"] == "23200"
     status, body = seller.call("clerk", "POST", "/objects/action_exchange_confirm_remittance",
                                {"inbox_id": remittance["id"]})
-    assert status == 404, "only someone who may change the invoice records its payment"
+    assert status == 403, "recording a payment is staff's"
     status, body = seller.call("owner", "POST", "/objects/action_exchange_confirm_remittance",
                                {"inbox_id": remittance["id"], "received_on": "2026-12-21"})
     assert status == 200, body
@@ -183,6 +183,62 @@ def test_the_purchase_cycle_crosses_with_nothing_retyped(trade):
     for box in (buyer, seller):
         assert all(r["status"] == "delivered" and r["receipt_verified"] == "true"
                    for r in box.records("exchange_outbox"))
+
+
+def test_a_mapped_purchase_order_is_a_back_office_draft_that_holds_no_stock(trade):
+    """Online checkout's orders reserve stock (orders.reserves_stock,
+    object_reservations); a partner's purchase order is a draft a person
+    has not confirmed, so it must hold nothing on the shelf."""
+    import object_reservations
+    network, buyer, seller = trade
+    _, _, po_doc = purchase_order(buyer, seller)
+    sale = get(seller, "orders", only(seller.records("exchange_inbox"),
+                                      document_id=po_doc)["mapped_record_id"])
+    assert sale["reserves_stock"] == "false"
+    assert not object_reservations.reserves(sale)
+
+
+def test_the_customer_who_owns_an_invoice_cannot_confirm_a_remittance_for_it(trade):
+    """Checkout and the biller raise invoices OWNED BY the customer, who may
+    still update them (field-limited). Confirming a remittance records a
+    payment, which is staff's: the customer is refused and nothing is
+    written, as app-payments refuses them a payment directly."""
+    network, buyer, seller = trade
+    _, _, po_doc = purchase_order(buyer, seller)
+    sale_id = only(seller.records("exchange_inbox"), document_id=po_doc)["mapped_record_id"]
+    invoice = create(seller, "invoices", {"number": "INV-C", "customer_name": "Buyer Ltd",
+                                          "currency": "EUR", "issue_date": "2026-12-03",
+                                          "source_order_id": sale_id, "owner_id": "clerk"},
+                     user="admin")
+    create(seller, "invoice_lines", {"invoice_id": invoice["id"], "description": "Widget",
+                                     "quantity": 1, "unit_price_cents": 500, "owner_id": "clerk"},
+           user="admin")
+    put(seller, "invoices", invoice["id"], {"subtotal_cents": 500, "total_cents": 500})
+    status, body = seller.send("invoices", invoice["id"], user="clerk")
+    assert status == 403, "a customer does not send documents in the business's name"
+    inv_doc = sent_and_delivered(seller, "invoices", invoice["id"])
+    bill_id = only(buyer.records("exchange_inbox"), document_id=inv_doc)["mapped_record_id"]
+    put(buyer, "supplier_bills", bill_id, {"status": "approved"})
+    put(buyer, "supplier_bills", bill_id, {"status": "paid", "paid_on": "2026-12-20"})
+    rem_doc = sent_and_delivered(buyer, "supplier_bills", bill_id)
+    remittance = only(seller.records("exchange_inbox"), document_id=rem_doc)
+    status, body = seller.call("clerk", "POST", "/objects/action_exchange_confirm_remittance",
+                               {"inbox_id": remittance["id"]})
+    assert status == 403, body
+    # The object asks the policy too, so a grant of the action to the wrong
+    # people (or a call from inside the box) still records nothing.
+    import object_exchange_box as xbox
+    with seller.active():
+        with pytest.raises(xbox.Refusal) as refused:
+            xbox.confirm_remittance(str(seller.data_dir), remittance["id"],
+                                    {"user_id": "clerk", "roles": []})
+    assert refused.value.status == 403
+    assert seller.records("payments") == []
+    assert only(seller.records("exchange_inbox"),
+                document_id=rem_doc)["mapping_status"] == "awaiting_confirmation"
+    status, body = seller.call("owner", "POST", "/objects/action_exchange_confirm_remittance",
+                               {"inbox_id": remittance["id"]})
+    assert status == 200 and len(seller.records("payments")) == 1, body
 
 
 def test_a_confirmation_that_differs_from_the_order_is_shown_not_applied(trade):

@@ -406,11 +406,18 @@ def test_a_partner_that_does_not_answer_is_retried_with_backoff(connected):
     assert row["status"] == "delivered" and len(seller.records("exchange_inbox")) == 1
 
 
-def test_a_record_is_sent_once_and_only_by_someone_who_may_change_it(connected):
+def test_a_record_is_sent_once_and_only_by_staff_who_may_change_it(connected):
+    """Sending commits the business, so it is staff's (admins, the owner
+    role, role:manager); and staff send only what they may update."""
     network, buyer, seller = connected
     order = purchase_order(buyer)
     status, body = buyer.send("orders", order["id"], user="clerk", partner=seller.domain)
-    assert status == 404, "the clerk may not change the owner's order"
+    assert status == 403, "a plain registered user is a customer, not staff"
+    mine = create(buyer, "orders", {"doc_type": "purchase", "number": "PO-C",
+                                    "customer_name": "S"}, user="clerk")
+    status, body = buyer.send("orders", mine["id"], user="clerk", partner=seller.domain)
+    assert status == 403, "not even an order the customer owns"
+    assert buyer.records("exchange_outbox") == []
     assert buyer.send("orders", order["id"], partner=seller.domain)[0] == 200
     status, body = buyer.send("orders", order["id"], partner=seller.domain)
     assert status == 409 and body["code"] == "already_sent"

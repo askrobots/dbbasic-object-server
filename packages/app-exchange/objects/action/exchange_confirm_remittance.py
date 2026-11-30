@@ -9,7 +9,10 @@ remittances_to_confirm). A person who has seen the money arrive confirms it
 here, and the payment is recorded then: one payments row per invoice it
 settles, under the payments collection's own rules (its locked overpayment
 check refuses a payment that would take an invoice past what it is worth).
-The caller must be allowed to update each invoice. A second confirmation is
+The caller must be allowed to update each invoice AND to create the payment
+(app-payments gives that to role:manager; the customer who owns an invoice
+may not record money received on it), asked of the policy for every payment
+before anything is written. A second confirmation is
 refused, and the payment's reference names the document, so nothing is
 recorded twice.
 """

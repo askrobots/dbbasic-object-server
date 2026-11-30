@@ -1,4 +1,10 @@
 {
+  "retracted": [
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_exchange_send",
+     "reason": "0.2.0 let any signed-in user run it; a plain registered user is a customer, who owns the orders and invoices checkout raises for them, and must not send documents in the business's name (0.2.1)"},
+    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_exchange_confirm_remittance",
+     "reason": "0.2.0 let any signed-in user run it; confirming records a payment, which is staff's since app-payments 0.8.0 (0.2.1)"}
+  ],
   "rules": [
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "webhook_exchange",
      "reason": "the exchange endpoint: another company's server delivers here with no session; authenticity is the document's signature against keys pinned for a connected partner (object_exchange_box.inbound), checked before anything is stored"},
@@ -6,10 +12,12 @@
      "reason": "the public profile at /.well-known/dbbasic: domain, company, endpoint and PUBLIC keys, which partners must be able to fetch before they trust us; it carries no secret"},
     {"effect": "allow", "principal": "role:owner", "actions": ["execute"], "object_id": "action_exchange_admin",
      "reason": "the business's owner manages trading partners and keys (admins always may); the object checks the role again because every write it makes is a trusted storage-level write"},
-    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_exchange_send",
-     "reason": "sending an order, confirmation, invoice, remittance or receipt to a connected partner; the object asks object_access for update on the record being sent, so a person sends only what they could change"},
-    {"effect": "allow", "principal": "registered", "actions": ["execute"], "object_id": "action_exchange_confirm_remittance",
-     "reason": "recording a partner's remittance as a payment once the money is seen in the bank; the object asks object_access for update on every invoice it pays"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["execute"], "object_id": "action_exchange_send",
+     "reason": "staff send an order, confirmation, invoice, remittance or receipt to a connected partner; the object checks the staff role again and asks object_access for update on the record being sent, so staff send only what they could change"},
+    {"effect": "allow", "principal": "role:owner", "actions": ["execute"], "object_id": "action_exchange_send",
+     "reason": "the business's owner sends documents in its name, under the same object checks as staff"},
+    {"effect": "allow", "principal": "role:manager", "actions": ["execute"], "object_id": "action_exchange_confirm_remittance",
+     "reason": "staff record a partner's remittance as a payment once the money is seen in the bank; the object asks object_access for update on every invoice and for create on every payment before writing any"},
     {"effect": "allow", "principal": "role:exchange_partner", "actions": ["create"], "collection": "orders",
      "reason": "a partner's purchase order becomes a DRAFT sale order in the receiving owner's books; the exchange asks this as the synthetic subject exchange-partner:<domain>, so what a partner can cause here is this list and nothing more. No read, update or delete: the partner principal cannot see or change anything that exists. Do not give this role to a person"},
     {"effect": "allow", "principal": "role:exchange_partner", "actions": ["create"], "collection": "order_lines",

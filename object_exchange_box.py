@@ -184,6 +184,19 @@ def is_manager(access: object_access.Access) -> bool:
     return access.is_admin or MANAGER_ROLE in access.subject.roles
 
 
+STAFF_ROLE = "manager"
+
+
+def is_staff(access: object_access.Access) -> bool:
+    """Admins, the owner role, and role:manager, the platform's staff role
+    (the one app-invoices and app-payments give invoice money, order status
+    and payments to). A plain registered user is a customer: checkout and the
+    subscription biller raise orders and invoices OWNED BY the customer, so
+    "may update this record" alone would let a customer send their own
+    invoice to a partner box in the business's name."""
+    return is_manager(access) or STAFF_ROLE in access.subject.roles
+
+
 def require_manager(identity: Mapping[str, Any] | None, base: str) -> object_access.Access:
     access = object_access.Access(identity, base_dir=base)
     if not is_manager(access):
@@ -821,12 +834,13 @@ def _require_installed(base: str, *collections: str) -> None:
 
 
 def _create_as_partner(base: str, access: object_access.Access, collection: str,
-                       record: dict[str, Any]) -> dict[str, Any]:
+                       record: dict[str, Any], *, server_stamps: bool = False) -> dict[str, Any]:
     if not access.can("create", collection, record):
         raise _Unmappable(f"The partner principal may not create {collection} "
                           f"(app-exchange's rules decide what a document may become).")
     return object_records.create_collection_record(collection, record, base_dir=base,
-                                                   actor=f"exchange:{access.user_id}")
+                                                   actor=f"exchange:{access.user_id}",
+                                                   preserve_read_only=server_stamps)
 
 
 def _ref(envelope: Mapping[str, Any], doc_type: str) -> str:
@@ -876,11 +890,17 @@ def _map_purchase_order(base, inbox_row, envelope, partner):
              "order_date": body["issue_date"],
              "notes": (f"Received from {partner['domain']} as purchase order {body['number']} "
                        f"(exchange document {envelope['id']})."),
-             "owner_id": owner}
+             "owner_id": owner,
+             # A partner's purchase order is a back-office draft nobody has
+             # confirmed: it must hold nothing on the shelf. Only checkout's
+             # online orders reserve (object_reservations); stamped false
+             # here explicitly rather than left to a default, so the stock
+             # hold check and the storefront's "only N left" never count it.
+             "reserves_stock": "false"}
     lines = _document_lines(body, owner)
     if not access.can("create", "order_lines", {**lines[0], "order_id": order["id"]}):
         raise _Unmappable("The partner principal may not create order_lines.")
-    _create_as_partner(base, access, "orders", order)
+    _create_as_partner(base, access, "orders", order, server_stamps=True)
     for line in lines:
         _create_as_partner(base, access, "order_lines", {"id": object_ids.new_uuid4(),
                                                           "order_id": order["id"], **line})
@@ -1096,19 +1116,32 @@ def confirm_remittance(base: str, inbox_id: str, identity_: Mapping[str, Any] | 
     reference = f"exchange {envelope['id']}"[:120]
     existing = {(_text(p.get("invoice_id")), _text(p.get("reference")))
                 for p in _rows("payments", base)}
-    created = []
+    payments = []
     for invoice, amount in settled:
         if (invoice["id"], reference) in existing:
             continue
+        payments.append({
+            "id": object_ids.new_uuid4(), "invoice_id": invoice["id"],
+            "amount_cents": str(amount), "method": "transfer",
+            "received_on": _text(received_on) or envelope["body"]["paid_on"],
+            "reference": reference, "status": "received",
+            "notes": f"Remittance from {row.get('sender')}, confirmed by {access.user_id}.",
+            "owner_id": _text(invoice.get("owner_id"))})
+    # Recording a payment is staff's (app-payments 0.8.0: registered users
+    # only read their own; role:manager creates). The customer who owns an
+    # invoice may still update it, so the invoice check above would let them
+    # record "money received" on their own bill -- the hole that release
+    # closed. Asked of the policy for every payment, before anything is
+    # written: a refusal writes nothing.
+    for payment in payments:
+        if not access.can("create", "payments", payment):
+            raise Refusal(403, "not_allowed",
+                          "Recording a payment is for staff; this account may not.")
+    created = []
+    for payment in payments:
         try:
-            payment = object_records.create_collection_record("payments", {
-                "id": object_ids.new_uuid4(), "invoice_id": invoice["id"],
-                "amount_cents": str(amount), "method": "transfer",
-                "received_on": _text(received_on) or envelope["body"]["paid_on"],
-                "reference": reference, "status": "received",
-                "notes": f"Remittance from {row.get('sender')}, confirmed by {access.user_id}.",
-                "owner_id": _text(invoice.get("owner_id"))}, base_dir=base,
-                actor=f"exchange:{access.user_id}")
+            object_records.create_collection_record("payments", payment, base_dir=base,
+                                                    actor=f"exchange:{access.user_id}")
         except (object_records.CheckRefusedError, object_records.InvalidRecordPayloadError) as exc:
             raise Refusal(409, "payment_refused", f"The payment was refused: {exc}") from exc
         created.append(payment["id"])
@@ -1241,10 +1274,14 @@ def _compose(base: str, collection: str, record: Mapping[str, Any],
 
 def send(base: str, identity_: Mapping[str, Any] | None, *, collection: str, record_id: str,
          partner_domain: str = "", requested: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Make the signed document for one business record and queue it."""
+    """Make the signed document for one business record and queue it.
+    Staff only (is_staff), and only a record they may update."""
     me = require_identity(base)
     ex._ed25519()
     access = object_access.Access(identity_, base_dir=base)
+    if not is_staff(access):
+        raise Refusal(403, "not_allowed",
+                      "Sending a document to a trading partner is for staff.")
     collection, record_id = _text(collection), _text(record_id)
     try:
         record = access.get(collection, record_id, action="update")

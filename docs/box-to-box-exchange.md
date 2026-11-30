@@ -158,7 +158,10 @@ What goes on the wire is:
    "receive_types": ["order_confirmation", "invoice", "credit_note"]}`.
 6. Send a record: `POST /objects/action_exchange_send {"collection": "orders",
    "record_id": "...", "partner": "supplier.example"}`. The caller must be
-   allowed to update the record. The daemon delivers within three minutes
+   staff (an admin, the `owner` role or `role:manager`; a plain registered
+   user is a customer) and allowed to update the record. Give the people who
+   run the books `role:manager`: invoice money, payments and order status
+   are theirs. The daemon delivers within three minutes
    (the daemon needs the `scheduler` extra for its cron schedules); see the
    result in `exchange_outbox` or on `/exchange`.
 7. Look at what arrived on `/exchange`. Supplier invoices are on `/bills`,
@@ -166,7 +169,8 @@ What goes on the wire is:
    then send it (`collection: supplier_bills`) to tell the supplier. At the
    supplier, a remittance waits under "Remittances to confirm against the
    bank" until somebody confirms it:
-   `POST /objects/action_exchange_confirm_remittance {"inbox_id": "..."}`.
+   `POST /objects/action_exchange_confirm_remittance {"inbox_id": "..."}`
+   (staff who may record a payment: `role:manager` or an admin).
 8. Rotate the key when needed: `{"op": "rotate_key"}`. Partners pin the new
    key from the vouch carried on your next delivery; what the old key signed
    still verifies.
