@@ -245,6 +245,9 @@ OPTED_OUT = {
     "correction_reasons": ("app-counter", {"update", "delete"}),
     # A manager's approval is given once; the approver does not edit it.
     "counter_approvals": ("app-counter", {"update", "delete"}),
+    # Goodwill given and a remake's links are facts, not drafts.
+    "goodwill": ("app-counter", {"update", "delete"}),
+    "remakes": ("app-counter", {"update", "delete"}),
     "expense_categories": ("app-finance", {"update", "delete"}),
     "fringe_benefits": ("app-finance", {"read", "update", "delete"}),
     "mileage_logs": ("app-finance", {"delete"}),

@@ -1,0 +1,37 @@
+{
+  "name": "goodwill",
+  "title": "Goodwill",
+  "version": 1,
+  "description": "Something given to a customer whose charge was right: a free coffee next time, a voucher, money back as a kindness. SEPARATE FROM REFUNDS on purpose. Corner Cup (a Haiku simulation of a counter cafe) could only express 'we gave her something' by refunding or editing the sale, which says the charge was wrong when it was not, and the complaint history then reads as a pricing mistake. A goodwill row records the value, the reason code, who approved it (the row's owner: only a shift lead, manager or owner may create one, and the server stamps the creator), and the words the customer was given. charge_was_correct defaults to true; the sale it is about is left exactly as charged. When the goodwill is money back, a refund cites it (refunds.goodwill_id, reason_code goodwill) and the ledger refuses refunds citing it beyond value_cents. Never edited or deleted afterwards (owner fallback off): a mistake is a further record. hook_goodwill checks the reason code against correction_reasons and fills the customer wording from it when none is typed.",
+  "hooks": {"before_write": "hook_goodwill"},
+  "views": {
+    "list_mode": "table",
+    "list_fields": ["created_at", "customer_email", "form", "value_cents", "reason_code", "owner_id"],
+    "filter_fields": ["form", "reason_code"]
+  },
+  "forms": {
+    "default": {"fields": ["order_id", "order_line_id", "customer_email", "form", "value_cents", "reason_code", "customer_wording", "charge_was_correct", "note"]}
+  },
+  "fields": [
+    {"name": "id"},
+    {"name": "order_id", "type": "relation", "label": "Order",
+     "relation": {"collection": "orders", "display_field": "number", "requires": "read"}},
+    {"name": "order_line_id", "type": "text", "label": "Item", "validation": {"max_length": 64}},
+    {"name": "customer_id", "subject": "relation", "label": "Customer",
+     "relation": {"collection": "contacts", "display_field": "first_name", "requires": "read"}},
+    {"name": "customer_email", "subject": "email", "type": "text", "label": "Customer email",
+     "validation": {"max_length": 254}},
+    {"name": "form", "type": "enum", "required": true, "default": "free_item", "label": "Given as",
+     "enum": ["free_item", "voucher", "money_back", "discount_next_visit", "other"]},
+    {"name": "value_cents", "type": "integer", "required": true, "label": "Value (cents)",
+     "validation": {"min": 0}},
+    {"name": "reason_code", "type": "text", "required": true, "label": "Reason code",
+     "validation": {"max_length": 64}},
+    {"name": "charge_was_correct", "type": "boolean", "default": "true", "label": "Charge was correct"},
+    {"name": "customer_wording", "type": "text", "label": "What the customer was told",
+     "validation": {"max_length": 300}},
+    {"name": "note", "type": "textarea", "label": "Note"},
+    {"name": "owner_id", "type": "text", "label": "Approved by"},
+    {"name": "created_at", "type": "datetime", "read_only": true}
+  ]
+}

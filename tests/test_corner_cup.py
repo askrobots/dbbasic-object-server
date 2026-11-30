@@ -613,3 +613,90 @@ def test_setting_an_order_collected_moves_its_goods_when_reactions_run(monkeypat
                                     {"status": step})
             assert status == 200, (step, body)
         assert _on_hand(box, "soup") == 4
+
+
+# --- 6. goodwill is not a refund; a remake links three records -----------------------
+
+
+def _goodwill(box, user="lee", **row):
+    row.setdefault("form", "free_item")
+    row.setdefault("value_cents", "300")
+    row.setdefault("reason_code", "goodwill")
+    status, body = box.call(user, "POST", "/collections/goodwill/records", row)
+    return status, (body.get("record", body) if isinstance(body, dict) else body)
+
+
+def test_goodwill_records_a_kindness_without_saying_the_charge_was_wrong(cafe):
+    """'Charged correctly, goodwill given' had no shape except a refund or
+    an edit of the sale, both of which say the price was a mistake."""
+    sale = _paid_sale(cafe, ("soup", "1"))
+    status, given = _goodwill(cafe, order_id=sale["order_id"], customer_email="guest@example.test",
+                              note="waited twenty minutes")
+    assert status == 201, given
+    assert given["owner_id"] == "lee" and given["charge_was_correct"] == "true"
+    assert given["customer_wording"] == "This one is on us."
+    # The sale is exactly as charged and nothing was refunded.
+    assert _get(cafe, "invoices", sale["invoice_id"])["total_cents"] == "650"
+    assert _rows(cafe, "refunds") == []
+    # A cashier cannot give goodwill; a reason not for goodwill is refused.
+    assert _goodwill(cafe, user="cara")[0] == 403
+    status, body = _goodwill(cafe, reason_code="wrong_item_by_staff")
+    assert status == 422, body
+    # Not rewritten afterwards by the manager who gave it.
+    status, body = cafe.call("lee", "PUT", f"/collections/goodwill/records/{given['id']}",
+                             {"value_cents": "3000"})
+    assert status in (403, 404), body
+
+
+def test_goodwill_paid_as_money_is_a_refund_capped_by_its_value(cafe):
+    sale = _paid_sale(cafe, ("soup", "1"))
+    status, given = _goodwill(cafe, user="mo", form="money_back", value_cents="200",
+                              order_id=sale["order_id"])
+    assert status == 201, given
+    payment = next(p for p in _rows(cafe, "payments") if p["invoice_id"] == sale["invoice_id"])
+    refund = {"payment_id": payment["id"], "refunded_on": "2026-11-30",
+              "reason_code": "goodwill", "goodwill_id": given["id"]}
+    status, body = cafe.call("mo", "POST", "/collections/refunds/records",
+                             {**refund, "amount_cents": "150"})
+    assert status == 201, body
+    status, body = cafe.call("mo", "POST", "/collections/refunds/records",
+                             {**refund, "amount_cents": "100"})
+    assert status == 409 and "approved for 200" in body["error"], body
+
+
+def test_a_remake_links_the_original_line_a_waste_move_and_a_zero_priced_ticket_line(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    sale = _paid_sale(cafe, ("soup", "1"))
+    soup = _line_of(cafe, sale, "soup")
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_remake",
+                             {"order_line_id": soup["id"], "reason_code": "quality",
+                              "note": "too salty"})
+    assert status == 200, body
+    remake = _get(cafe, "remakes", body["remake_id"])
+    ticket = _get(cafe, "order_lines", remake["remake_line_id"])
+    waste = _get(cafe, "stock_moves", remake["waste_move_id"])
+    assert remake["original_line_id"] == soup["id"] and remake["owner_id"] == "cara"
+    assert ticket["unit_price_cents"] == "0" and ticket["remake_of_line_id"] == soup["id"]
+    assert waste["reason"] == "waste" and waste["quantity"] == "1"
+    assert waste["unit_cost_cents"] == "200"
+    # The bill is untouched, and the shelf goes down by exactly the two
+    # soups the kitchen used once the order is handed over.
+    assert _get(cafe, "invoices", sale["invoice_id"])["total_cents"] == "650"
+    assert _on_hand(cafe, "soup") == 19
+    assert _hand_over(cafe, sale)[0] == 200
+    assert _on_hand(cafe, "soup") == 18
+
+
+def test_a_remake_after_the_hand_over_wastes_the_new_unit_not_a_third(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    sale = _paid_sale(cafe, ("soup", "1"))
+    assert _hand_over(cafe, sale)[0] == 200
+    assert _on_hand(cafe, "soup") == 19
+    soup = _line_of(cafe, sale, "soup")
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_remake",
+                             {"order_line_id": soup["id"], "reason_code": "quality"})
+    assert status == 200, body
+    assert body["waste_counts_for_line"] == body["remake_line_id"]
+    assert _on_hand(cafe, "soup") == 18
+    assert _hand_over(cafe, sale)[1].get("moved") == []
+    assert _on_hand(cafe, "soup") == 18

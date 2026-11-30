@@ -40,9 +40,9 @@
     {"name": "refundable",
      "object": "hook_refunds",
      "function": "LOCKED_CHECK",
-     "reads": ["payments", "order_lines", "orders", "invoices", "invoice_lines"],
+     "reads": ["payments", "order_lines", "orders", "invoices", "invoice_lines", "goodwill"],
      "lock": "ledger",
-     "on": {"create": true, "update": ["amount_cents", "invoice_id", "payment_id", "order_line_id", "quantity"], "delete": false}}
+     "on": {"create": true, "update": ["amount_cents", "invoice_id", "payment_id", "order_line_id", "quantity", "goodwill_id"], "delete": false}}
   ],
   "hooks": {"before_write": "hook_refunds"}
 }

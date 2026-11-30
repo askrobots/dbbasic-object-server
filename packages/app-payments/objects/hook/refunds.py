@@ -300,7 +300,37 @@ def LOCKED_CHECK(request):
         return {"error": (f"A refund's invoice is its payment's invoice ({invoice_id or 'none'}), "
                           f"not {_stored(record.get('invoice_id')) or 'blank'}. Nothing was "
                           "recorded."), "status": 409}
-    return _line_ceiling(action, record, existing, invoice_id, base)
+    return (_line_ceiling(action, record, existing, invoice_id, base)
+            or _goodwill_ceiling(record, existing, base))
+
+
+def _goodwill_ceiling(record, existing, base):
+    """A refund that pays out goodwill (refunds.goodwill_id, app-counter)
+    cites a goodwill record that exists, and the refunds citing it never
+    add up to more than the value a manager approved."""
+    goodwill_id = _stored(record.get("goodwill_id")).strip()
+    if not goodwill_id:
+        return None
+    import object_collections
+    try:
+        try:
+            granted = object_records.get_collection_record("goodwill", goodwill_id, base_dir=base)
+        except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError):
+            granted = None
+        given = sum(int(_stored(r.get("amount_cents")) or 0)
+                    for r in object_records.read_collection_records("refunds", base_dir=base)
+                    if _stored(r.get("goodwill_id")) == goodwill_id
+                    and _stored(r.get("id")) != _stored(existing.get("id")))
+    except Exception:
+        return _unreadable("The goodwill this refund pays out")
+    if granted is None:
+        return {"error": f"Goodwill {goodwill_id} does not exist. Nothing was recorded.",
+                "status": 409}
+    value = int(_stored(granted.get("value_cents")) or 0)
+    if given + int(_stored(record.get("amount_cents")) or 0) > value:
+        return {"error": (f"That goodwill was approved for {value}; {given} has already been paid "
+                          f"out against it. Nothing was recorded."), "status": 409}
+    return None
 
 
 def _line_ceiling(action, record, existing, invoice_id, base):
