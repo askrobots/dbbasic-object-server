@@ -1,7 +1,7 @@
 {
   "name": "receipt_lines",
   "title": "Receipt Lines",
-  "version": 1,
+  "version": 2,
   "hooks": {"before_write": "hook_receipt_lines"},
   "description": "Expected against received against rejected, per ordered thing. This is the collection the discrepancy IS: three columns rather than one, because 'we received 8' is not an answer to 'the supplier billed us for 10'. quantity_expected is what the purchase order line said, stamped here so the sheet still reads correctly after somebody amends the PO; quantity_received is what went onto the shelf and is what composes the `purchase` stock move; quantity_rejected is what physically arrived and is going straight back. The gate that makes the fold trustworthy lives in hook_receipt_lines: cumulative quantity_received across every receipt of one order line may never exceed the quantity ordered, refused with all three numbers rather than a shrug, exactly as hook_shipment_lines does on the sales side. description is STAMPED from the order line at creation so a receiving sheet printed next year still says what the dock actually counted, even if the product has since been renamed (docs/logic-decisions.md #1).",
   "fields": [
@@ -23,6 +23,10 @@
       "name": "order_line_id",
       "type": "text",
       "required": true,
+      "relation": {
+        "collection": "order_lines",
+        "display_field": "description"
+      },
       "label": "Order Line",
       "help": "Which purchase order line these goods satisfy. Required, and not merely a cross-reference: without it the over-receiving gate has nothing to count against, and 'eight of something turned up' is not an answer to 'did the supplier send what we ordered?'. Plain text rather than a declared relation, so this package can be installed alongside an app-orders that is not there yet -- the same reasoning shipment_lines.order_line_id carries, and the hook does the real check and says so in words."
     },
@@ -53,6 +57,7 @@
       "name": "quantity_received",
       "type": "number",
       "default": "0",
+      "validation": {"min": 0},
       "label": "Received",
       "help": "What went onto the shelf. This is the number the `purchase` stock move is composed for and the number the PO's derived status is folded from; the over-receiving gate counts cumulative values of THIS field across every receipt against one order line. Zero is allowed and sometimes correct (the pallet arrived empty of this item), but a zero line must carry a rejected quantity or a discrepancy note -- see hook_receipt_lines."
     },
@@ -60,6 +65,7 @@
       "name": "quantity_rejected",
       "type": "number",
       "default": "0",
+      "validation": {"min": 0},
       "label": "Rejected",
       "help": "Goods that PHYSICALLY ARRIVED and are being sent back -- damaged, wrong size, past date. They are NOT a short delivery, and conflating the two is how a supplier gets paid for what they never delivered: a short delivery means the goods were never sent and must never be invoiced, while a rejection means they were sent, we hold the evidence, and the argument is about credit. Rejected quantities compose NO stock move, because they never entered stock (system_receipt_posting)."
     },

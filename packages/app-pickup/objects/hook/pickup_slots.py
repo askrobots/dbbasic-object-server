@@ -1,16 +1,12 @@
-"""Pre-write hook for pickup_slots: a window cannot hold minus one order,
-and it cannot already hold more than it can.
+"""Pre-write hook for pickup_slots: a window cannot already hold more than
+it can.
 
-Two gates, both of them things the schema has no way to say. `capacity`
-and `orders_taken` are ordinary integers as far as validation is
-concerned, and integers are perfectly happy to be -3 or to be four in a
-window that holds two.
-
-**Capacity may not be negative.** Zero is legal and means something
-useful -- "this window exists and is full", which is a different sentence
-from is_open=false's "we are not open then". Minus one is not a smaller
-version of that; it is a number no surface can act on, and the picker
-that reads it would quietly decide the window has places left.
+One gate, the one the schema has no way to say: a comparison between two
+fields. `capacity` and `orders_taken` are integers, and the schema declares
+each `validation.min` 0 -- so neither can be negative, for every writer,
+which is what this hook used to check by hand. (Zero capacity is legal and
+means something useful -- "this window exists and is full", a different
+sentence from is_open=false's "we are not open then".)
 
 **orders_taken may not exceed capacity, and the refusal carries both
 numbers.** A gate that only says "no" leaves whoever is fixing the slot
@@ -61,26 +57,9 @@ def BEFORE_WRITE(request):
     record = request.get("record") or {}
 
     capacity = _int(record.get("capacity"), 0)
-    if capacity is None:
-        return None
-    if capacity < 0:
-        return {"error": (f"A slot's capacity cannot be negative (got "
-                          f"{capacity}). Zero is the way to say this window "
-                          f"is full, and is_open=false is the way to say the "
-                          f"shop is shut then -- a negative capacity is "
-                          f"neither, and every surface that reads it would "
-                          f"have to guess which one was meant."),
-                "status": 400}
-
     taken = _int(record.get("orders_taken"), 0)
-    if taken is None:
-        return None
-    if taken < 0:
-        return {"error": (f"A slot cannot have taken a negative number of "
-                          f"orders (got {taken}). Nothing booked is what zero "
-                          f"means; a correction is a new number, never a "
-                          f"negative one."),
-                "status": 400}
+    if capacity is None or taken is None:
+        return None  # schema validation owns the type error
 
     if taken > capacity:
         starts_at = _text(record.get("starts_at"))

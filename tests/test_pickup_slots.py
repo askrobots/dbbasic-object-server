@@ -22,6 +22,8 @@ import pathlib
 import shutil
 from datetime import datetime, timedelta
 
+import pytest
+
 from conftest import stage_collection
 
 import object_execution
@@ -510,18 +512,24 @@ def test_the_hook_refuses_more_orders_than_the_slot_can_hold_with_the_numbers(
     assert "orders taken 5" in refused["error"]
 
 
-def test_the_hook_refuses_a_negative_capacity_and_allows_zero(
+def test_a_negative_capacity_is_refused_by_the_schema_and_zero_is_allowed(
         tmp_path, monkeypatch):
     """Zero is a real statement -- this window exists and is full -- and
-    is a different one from is_open=false."""
-    _data_dir, objects_root = setup_env(tmp_path, monkeypatch)
-    refused = hook(objects_root, {"id": "s1", "starts_at": at(60),
-                                  "capacity": "-1", "orders_taken": "0"})
-    assert refused["status"] == 400
-    assert "-1" in refused["error"]
+    is a different one from is_open=false. Negative is `validation.min` 0 on
+    the field now (every writer), not a hook refusal."""
+    data_dir, objects_root = setup_env(tmp_path, monkeypatch)
+    for field in ("capacity", "orders_taken"):
+        record = {"id": "s1", "starts_at": at(60), "capacity": "5", "orders_taken": "0"}
+        record[field] = "-1"
+        with pytest.raises(object_records.InvalidRecordPayloadError, match="below min"):
+            object_records.create_collection_record("pickup_slots", record,
+                                                    base_dir=data_dir)
 
     assert hook(objects_root, {"id": "s2", "starts_at": at(60),
                                "capacity": "0", "orders_taken": "0"}) is None
+    object_records.create_collection_record(
+        "pickup_slots", {"id": "s2", "starts_at": at(60), "capacity": "0",
+                         "orders_taken": "0"}, base_dir=data_dir)
 
 
 # --- the band and the customer's page -------------------------------------------------

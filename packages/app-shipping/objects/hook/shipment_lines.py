@@ -1,7 +1,9 @@
 """Pre-write hook for shipment_lines: you cannot ship what was not ordered,
 and you cannot add to a box that has already gone.
 
-Three gates, all of them things the schema has no way to say.
+Three gates, all of them things the schema has no way to say. (The order
+line has to exist: that is a `relation` on `order_line_id` now, held for
+every writer.)
 
 **Cumulative, not per-line.** The interesting failure is never one line
 claiming five of an order line that ordered three -- it is the second
@@ -155,12 +157,12 @@ def BEFORE_WRITE(request):
     try:
         order_line = object_records.get_collection_record(
             "order_lines", order_line_id, base_dir=base)
+    except _MISSING:
+        return None                 # the field's relation validation refuses it
     except Exception:
-        return {"error": (f"No such order line: {order_line_id or '(blank)'}. "
-                          f"A shipment line has to say which ordered thing it "
-                          f"satisfies, or nothing can tell whether the "
-                          f"customer got what they paid for."),
-                "status": 400}
+        return {"error": (f"Order line {order_line_id} could not be read, so "
+                          f"nothing can say how much was ordered. Nothing "
+                          f"was changed."), "status": 503}
 
     ordered = _quantity(order_line.get("quantity")) or Decimal(0)
 

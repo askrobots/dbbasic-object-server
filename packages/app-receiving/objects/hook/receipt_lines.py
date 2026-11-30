@@ -1,7 +1,11 @@
 """Pre-write hook for receipt_lines: you cannot receive what was not
 ordered, and you cannot add to a delivery that has already been signed for.
 
-Four gates, all of them things the schema has no way to say.
+Three gates, all of them things the schema has no way to say. (Two it used
+to carry are declared now: quantities are never negative --
+`validation.min` 0 on `quantity_received` and `quantity_rejected` -- and the
+order line has to exist -- a `relation` on `order_line_id`; both hold for
+every writer, the storage-level ones included.)
 
 **Cumulative, not per-line.** The interesting failure is never one line
 claiming ten of an order line that ordered eight -- it is the second
@@ -35,11 +39,6 @@ passed -- and was then freely editable there: nine received units left
 the record of a signed-for delivery. An update is now checked against
 BOTH parents, and a delete (which no rule grants a signed-in user today,
 but an admin has) against the one the line is on.
-
-**Quantities must not be negative.** A negative receipt line would be a
-correction pretending to be a fact (docs/logic-decisions.md #3); the
-correction for over-counting a pallet is an adjustment move, which says
-what it is.
 
 **A line that received nothing must SAY why.** quantity_received of zero
 with no rejected quantity and no discrepancy note is indistinguishable
@@ -144,13 +143,6 @@ def BEFORE_WRITE(request):
     rejected = _quantity(record.get("quantity_rejected"))
     if received is None or rejected is None:
         return None                 # schema validation owns the type error
-    if received < 0 or rejected < 0:
-        return {"error": ("A receipt line cannot receive or reject a negative "
-                          "quantity. Nothing arrived is what a zero means, and "
-                          "a miscount is corrected by an adjustment move, "
-                          "never by a negative row."),
-                "status": 400}
-
     if received == 0 and rejected == 0 and not _text(
             record.get("discrepancy_note")):
         return {"error": ("This line received nothing and says nothing about "
@@ -177,12 +169,12 @@ def BEFORE_WRITE(request):
     try:
         order_line = object_records.get_collection_record(
             "order_lines", order_line_id, base_dir=base)
+    except _MISSING:
+        return None                 # the field's relation validation refuses it
     except Exception:
-        return {"error": (f"No such order line: {order_line_id or '(blank)'}. "
-                          f"A receipt line has to say which ordered thing "
-                          f"turned up, or nothing can tell whether the "
-                          f"supplier sent what we bought."),
-                "status": 400}
+        return {"error": (f"Order line {order_line_id} could not be read, so "
+                          f"nothing can say how much was ordered. Nothing "
+                          f"was changed."), "status": 503}
 
     ordered = _quantity(order_line.get("quantity")) or Decimal(0)
 

@@ -296,13 +296,16 @@ def test_a_receipt_line_cannot_be_negative(tmp_path, monkeypatch):
     data_dir, objects_root = stocked_shop(tmp_path, monkeypatch)
     open_receipt(data_dir)
 
-    refused = hook(objects_root, {"id": object_ids.new_uuid4(),
-                                  "receipt_id": "rec-open",
-                                  "order_line_id": "po-line-1",
-                                  "quantity_received": "-1",
-                                  "quantity_rejected": "0"})
-    assert refused["status"] == 400
-    assert "negative" in refused["error"]
+    # `validation.min` 0 on quantity_received / quantity_rejected: the
+    # schema refuses it for every writer, so no hook has to.
+    for field in ("quantity_received", "quantity_rejected"):
+        line = {"id": object_ids.new_uuid4(), "receipt_id": "rec-open",
+                "order_line_id": "po-line-1", "quantity_received": "1",
+                "quantity_rejected": "0"}
+        line[field] = "-1"
+        with pytest.raises(object_records.InvalidRecordPayloadError, match="below min"):
+            object_records.create_collection_record("receipt_lines", line,
+                                                    base_dir=data_dir)
 
 
 def test_lines_of_a_cancelled_receipt_do_not_consume_the_order(
