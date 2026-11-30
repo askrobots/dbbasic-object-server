@@ -62,7 +62,12 @@ BASELINE_ENV = "DBBASIC_DIFFERENTIAL_BASELINE"
 # (older_than_days {"setting", "default"}) and app-mail-sync's detail is a
 # fixed sentence, both of which 504814f's loader refuses; 143d5c1 added them,
 # and against 504814f it differed in none of its 2,290 responses.
-DEFAULT_BASELINE = "143d5c1"
+# Moved to 3cc9672 after three intended behaviour changes landed together:
+# a create without owner_id is now stamped with the caller (was 403), and
+# installing app-nav registers nav entries / attention sources of packages
+# installed before it (25 responses changed, all from those two; recorded in
+# the commit messages of db9b96c and 4992704). 143d5c1 passed up to 9f84876.
+DEFAULT_BASELINE = "3cc9672"
 
 # An instant: ISO-8601 with or without fraction and zone, or the compact
 # form backup file names use (20261129T040600910545Z). Each thing masked is a
