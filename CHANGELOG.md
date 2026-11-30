@@ -279,6 +279,14 @@ Everything after the `2026.11v3` tag.
   131.10 is outstanding. A payment the supplier has been told about can no
   longer be edited. A credit is not a payment, so how an invoice's status
   reads after a refund is unchanged and still an open decision. `aaa1d39`
+- **A supplier's amended confirmation showed only that the total was
+  different, and nothing could be done about it but retyping.** The
+  confirmation now answers each line of the order: as ordered, changed, not
+  supplied, or added. The buyer sees every difference line by line (8 kg
+  instead of 10, bags at 40c instead of 35c, no oat milk, a sample added)
+  and a manager accepts it, which changes the buyer's order to match with
+  each change recorded under their name, or rejects it, which leaves the
+  order alone. A supplier cannot call a changed order "accepted". `459d714`
 
 ### Getting your data out
 
