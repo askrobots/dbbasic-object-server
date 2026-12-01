@@ -69,7 +69,159 @@ Loaded object modules receive `_logger`, `_state_manager` (`get`, `set`,
 exposes `obj.file_manager`. See "Runtime Helpers" in
 [object-authoring.md](object-authoring.md) for `_files` and `_runtime`; they are
 injected by `PythonObject`, so they behave identically in-process, in warm pool
-workers and in spawned children.
+workers and in spawned children. User-namespace objects get proxies with the
+same names and return shapes instead; see "User Object Isolation" below.
+
+## User Object Isolation
+
+Any object whose id starts `u_<digits>_` (or whose source lives under
+`users/<uid>/`) is **user code**. User code never runs in the server process,
+the admin warm pool (`DBBASIC_WORKER_POOL_SIZE`) or the spawn-per-request
+path. Every one of those entry points -- HTTP, `execute_object`, the daemon,
+change dispatch, hooks, `_runtime.load_object` from a system object -- hands it
+to `object_sandbox`, and `PythonObject` itself refuses a user object as a last
+line, so a call site that forgets to route fails closed. Admin, system and
+package objects are untouched: same paths, same speed.
+
+### The wall
+
+Each user-object request runs in a fresh worker process
+(`python -I -B object_sandbox.py --worker`) that serves that one request and is
+then killed with its whole process group. A worker that held user code is
+never reused, not even for the same user. Before any user code is read the
+worker, in this order:
+
+1. **Starts with a scrubbed environment**: `PATH`, `LANG`, `LC_*`, `TZ` (and the
+   interpreter's `PYTHONHASHSEED`/`PYTHONDONTWRITEBYTECODE`, ignored under
+   `-I`). No `DBBASIC_*`, no tokens, no provider keys.
+2. **Points fds 0/1/2 at `/dev/null`** and keeps the protocol on private pipe
+   fds, so `print()` cannot corrupt the stream or write to the server log.
+3. **Sets rlimits**: `RLIMIT_CPU`, `RLIMIT_AS` (memory), `RLIMIT_FSIZE=0`,
+   `RLIMIT_NOFILE` (small), `RLIMIT_CORE=0`, `RLIMIT_NPROC=0`. `NPROC=0` makes
+   `fork`/`clone` fail for a non-root uid (the kernel compares the uid's
+   process count, always >= 1, with the limit), which is why the worker refuses
+   to boot as root. Threads count as processes, so user code cannot start
+   threads either.
+4. **Applies Landlock** (`landlock_create_ruleset`/`add_rule`/`restrict_self`
+   via ctypes, after `PR_SET_NO_NEW_PRIVS`). The ruleset handles *every*
+   filesystem, network and scope right the kernel accepts -- discovered by
+   asking the kernel bit by bit, so a newer kernel's new right is denied
+   without a code change -- and grants only `READ_FILE`/`READ_DIR` beneath the
+   interpreter's own `sys.path` directories (stdlib, `lib-dynload`,
+   `site-packages`) and `/usr/share/zoneinfo`, minus anything overlapping the
+   repo, data, objects, packages or working directory (an editable install
+   puts the repo on `sys.path`; it is dropped). Execute is denied everywhere;
+   TCP bind and connect are denied on every port; abstract UNIX sockets and
+   signals cannot leave the domain.
+
+The parent reads the object's source and sends it over the pipe, so the
+sandbox never needs the objects directory. Stdlib modules whose C extension
+links a system library (`hashlib`, `bz2`, `lzma`, `uuid`, ...) are imported
+before the wall; other pure-Python stdlib imports work normally afterwards.
+
+### Helpers are proxies
+
+Inside the worker `_state_manager`, `_logger`, `_files` and `_runtime` are
+proxies with the in-process method names and return shapes. Every call is
+one length-prefixed JSON message; the parent validates it (helper and method
+from a fixed allow-list, argument shapes, object handle), performs it with the
+ordinary `object_state` / `object_logs` / `object_runtime_helpers` code bound
+to **that object's id**, and replies. Exceptions come back with their class
+name and nearest builtin base, so `except ValueError`, `except
+FileNotFoundError` and `except PermissionError` behave as in-process.
+
+Differences from in-process helpers, all deliberate:
+
+- `_runtime.load_object` applies the same rule as in-process (own namespace or
+  system objects; another user's id is `CompositionDeniedError`, even when it
+  does not exist). A loaded object in the **same namespace** exposes
+  `execute`, `state_manager`, `file_manager` and `logger`; its `execute` runs
+  in another fresh sandboxed worker. A loaded **system** object exposes only
+  `execute` and `object_id`; its `state_manager`/`file_manager`/`logger` raise
+  `PermissionError` (in-process code could write any object's state that way).
+- A system object called from user code runs on the normal, non-sandboxed path
+  in the server process, with the **identity of the request that started the
+  chain**: the parent replaces whatever `_identity` the user code put in the
+  payload. That object is trusted code acting for that user; what it does with
+  the payload is its responsibility, exactly as for an HTTP caller.
+- `_files.files_dir` raises `PermissionError` (a path the sandbox cannot open is
+  useless); `put`/`get`/`delete`/`list`/`exists` work.
+- `_state_manager.update(..., after_set=...)` raises `TypeError` (a callback
+  cannot cross the pipe); `update(set_items)` works.
+- Results and payloads must be JSON-shaped (`bytes` are carried); a result that
+  is not becomes an `ObjectWorkerError`, as on the warm pool.
+
+The parent is protected from its worker: a message over the size limit (the
+length prefix is checked before reading the body), malformed JSON, an unknown
+helper, method or handle, a malformed result, or more helper calls than the
+budget allows kills the worker and returns `ObjectSandboxProtocolError`. A
+wall-clock timeout kills it and returns `ObjectExecutionTimeoutError` (504).
+Results keep the `ObjectExecutionResult` shape, so HTTP responses for user
+objects are the same as for any other object.
+
+### Fail closed
+
+User objects need Linux with **Landlock ABI >= 6** (Linux >= 6.12) and a
+non-root server. ABI 4 (Linux 6.7) added TCP control, but until ABI 6 a
+sandboxed process can still `kill()` any process of its uid -- the server
+included -- so 6 is the floor. Without it (macOS, older kernels, a container
+runtime whose seccomp profile hides the Landlock syscalls) or as root, user
+objects are refused with `UserCodeIsolationUnavailableError` (**HTTP 503**),
+logged once per reason on stderr. Admin and system objects keep working.
+
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev` runs user objects through the same
+worker, scrubbed environment and proxies **without** Landlock or strict
+rlimits. It is for development machines (macOS has no Landlock) and must never
+be set on a server that accepts code from users. The test suite sets it
+automatically where the kernel has no Landlock.
+
+### Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DBBASIC_USER_CODE_ISOLATION` | (unset: `landlock`) | `unsafe-dev` runs without the wall (development only) |
+| `DBBASIC_USER_CODE_POOL_SIZE` | 2 | already-sandboxed spare workers kept booted |
+| `DBBASIC_USER_CODE_TIMEOUT_SECONDS` | 30 | wall clock per request when `DBBASIC_OBJECT_TIMEOUT_SECONDS` is 0 |
+| `DBBASIC_USER_CODE_CPU_SECONDS` | 10 | `RLIMIT_CPU` |
+| `DBBASIC_USER_CODE_MEMORY_MB` | 512 | `RLIMIT_AS` |
+| `DBBASIC_USER_CODE_MAX_OPEN_FILES` | 32 | `RLIMIT_NOFILE` |
+| `DBBASIC_USER_CODE_MAX_MESSAGE_BYTES` | 8 MiB | largest single pipe message (request, helper call, result) |
+| `DBBASIC_USER_CODE_MAX_HELPER_CALLS` | 10000 | helper calls per execution |
+
+### Cost
+
+Measured in Linux Docker (Landlock ABI 10), 200 sequential `GET`s of a trivial
+object through the ASGI app: a system object on the warm pool took 0.67 ms
+median; the same object as `u_7_*` took ~25 ms median with the default 2
+spares, ~9 ms with 4 and ~7.6 ms with 8, and ~62 ms with no spares (a cold
+worker boot: interpreter start, preloads, rlimits, Landlock). With a booted
+spare waiting the sandboxed request itself costs ~5 ms. Sequential load is
+bounded by how fast spares boot (~45-60 ms each), so busy servers want a larger
+pool.
+
+### What user code can and cannot do
+
+Can: compute in Python, import the standard library and installed packages,
+use its own state, logs and files, call its own namespace's objects and call
+system objects (which act with the requester's identity).
+
+Cannot: read environment secrets, read or list any file outside the Python
+installation (no `/etc/passwd`, data directory, other users' state or source,
+server code, its own source file), write any file, create processes or
+threads, execute programs, open TCP connections or listen, signal processes
+outside its sandbox, connect to abstract UNIX sockets, or outlive its request.
+
+### What this does not cover
+
+- **UDP and other socket families** are mediated only when the running kernel's
+  Landlock has rights for them (the ABI 10 kernel tested here does; earlier
+  ones do not). On such a kernel user code can send UDP datagrams.
+- **CPU, cache and timing side channels** between processes on the same host.
+- **Kernel bugs**, including in Landlock itself.
+- **Resource exhaustion inside the limits**: up to the CPU, memory and
+  timeout limits per request, times the server's concurrent-execution limit.
+- **Anything a system object does** when user code calls it.
+- Pathname UNIX sockets on kernels whose Landlock has no right for them.
 
 ## Storage Boundary
 

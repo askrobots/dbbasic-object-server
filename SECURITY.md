@@ -97,4 +97,14 @@ rollback routes are disabled by default and require both
 `DBBASIC_ENABLE_SOURCE_WRITES=true` and an admin token when enabled. This is a
 temporary development gate, not the final authorization system.
 
+User-namespace objects (`u_<uid>_*`) never run in the server process: each
+request runs in a fresh worker behind Landlock (Linux, ABI >= 6), rlimits and a
+scrubbed environment, and on a host without that wall they are refused (HTTP
+503) unless `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` is set for development.
+The model, what it stops and what it does not (UDP on kernels whose Landlock
+cannot mediate it, side channels, kernel bugs, what a called system object
+does) are in [docs/runtime-contract.md "User Object Isolation"](docs/runtime-contract.md#user-object-isolation).
+Source writes remain admin-only; this isolation is the prerequisite for
+opening them to users, not the decision to.
+
 Do not assume this repository is production-ready until the runtime, permissions, execution boundaries, and deployment process are documented and tested.

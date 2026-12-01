@@ -22,6 +22,19 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Code written by users runs behind a wall (2026-12-01)
+
+- **An object could read the server's admin token, other customers' data and
+  files, run programs and reach the network.** Only admins could write object
+  code, so this was safe so far. It had to change before customers write their
+  own, because on the old askrobots server a test object did exactly those
+  things. Now each run of a customer's object gets its own short-lived
+  process. That process cannot see secrets, files, other customers' data or
+  the network, and reaches its own saved data only by asking the server. On a
+  server whose Linux is too old to build that wall (Linux 6.12 or newer is
+  needed), customer objects are refused with a clear message instead of
+  running unprotected. `f23d321`
+
 ### Money rules the owner decided (2026-11-30)
 
 Seven decisions from the research into how small-business software gets

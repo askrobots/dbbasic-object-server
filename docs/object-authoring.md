@@ -88,6 +88,11 @@ pool workers and spawned processes. A non-numeric existing value raises
 `data/logs/{object_id}/log.tsv`. The active log is plain TSV. Rotated logs are
 gzip-compressed by default and can still be read by the server.
 
+User-namespace objects (`u_<uid>_*`) get these same helpers as proxies
+across a sandbox boundary, with a few deliberate differences (`files_dir`,
+`update(after_set=...)`, and loaded *system* objects expose only `execute`);
+see [runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation).
+
 ### `_files`: per-object file storage
 
 ```python

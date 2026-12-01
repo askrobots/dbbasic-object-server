@@ -199,6 +199,29 @@ Heavy OCR and machine-learning stacks (tesseract, paddle, easyocr, opencv)
 are deliberately left out: run them as their own service and call it from an
 object.
 
+## Kernel Requirements for User Code
+
+User-namespace objects (`u_<uid>_*`) run only behind a Landlock sandbox
+([runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation)).
+That needs **Linux >= 6.12 (Landlock ABI >= 6)**, Landlock enabled in the
+kernel's LSM list, and a non-root service user. ABI 4 (Linux 6.7) adds TCP
+control but still lets a sandboxed process signal the server, so it is not
+enough. On a host that does not qualify, user objects return HTTP 503 and the
+log says why; admin, system and package objects are unaffected. A container shares the host's kernel, so this is a property of the
+Docker host (or VM under Docker Desktop/OrbStack), and the container runtime's
+seccomp profile must allow the `landlock_*` syscalls (recent Docker defaults
+do). Check from inside the running container:
+
+```bash
+docker compose exec object-server python object_sandbox.py --status
+```
+
+The image already runs as the non-root `dbbasic` user.
+
+If a host cannot meet this, do not enable user code on it. Never set
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
+without the wall and exists for development machines (macOS).
+
 ## See Also
 
 For everything not specific to Docker -- write gates, package installs,

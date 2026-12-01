@@ -25,6 +25,15 @@ one framework shape:
 - users or accounts an owner shared with
 - per-row and per-field restrictions
 
+Permissions decide who may *call* an object. What the object's code may then
+*do* is a separate boundary: user-namespace objects (`u_<uid>_*`) run in a
+Landlock-sandboxed worker that cannot read secrets, files, other users' data
+or the network, and reaches its own state, logs and files only through
+proxies the server checks. See
+[runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation).
+A system object that user code calls runs with the identity of the original
+request, never one the user code supplied.
+
 ## Decision Shape
 
 The core API is:

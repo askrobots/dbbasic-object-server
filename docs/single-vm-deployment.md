@@ -952,6 +952,25 @@ With that shape, outside users can only run the explicitly proxied objects. They
 cannot list every object, read source, write source, roll back source, or create
 new runnable code through the public hostname.
 
+## Kernel Requirements for User Code
+
+User-namespace objects (`u_<uid>_*`) run only behind a Landlock sandbox
+([runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation)).
+That needs **Linux >= 6.12 (Landlock ABI >= 6)**, Landlock enabled in the
+kernel's LSM list, and a non-root service user. ABI 4 (Linux 6.7) adds TCP
+control but still lets a sandboxed process signal the server, so it is not
+enough. On a host that does not qualify, user objects return HTTP 503 and the
+log says why; admin, system and package objects are unaffected. Check a host
+with:
+
+```bash
+python object_sandbox.py --status   # exit 0: user objects can run here
+```
+
+If a host cannot meet this, do not enable user code on it. Never set
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
+without the wall and exists for development machines (macOS).
+
 ## Backup
 
 The portable runtime backup set is:
@@ -1018,7 +1037,8 @@ This deployment shape is for staging and dogfooding.
 
 Known limits:
 
-- the current direct Python loader is not a production sandbox
+- the direct Python loader runs admin/system/package objects unsandboxed;
+  user-namespace objects run sandboxed (see "Kernel Requirements for User Code")
 - source writes still use an explicit admin gate and are disabled until
   `DBBASIC_ENABLE_SOURCE_WRITES=true`
 - admin-token gates can optionally accept active admin-role DBBASIC sessions
