@@ -5,6 +5,8 @@
 # What it does (idempotent — safe to re-run):
 #   - installs python3, venv, pip, git
 #   - creates the `dbbasic` service user and the standard directory layout
+#   - creates the `dbbasic-sandbox` user that user objects run as, and a small
+#     root launcher unit that starts them (dbbasic-sandbox-launcher.service)
 #   - clones (or reuses) the server under /opt/dbbasic-object-server
 #   - builds a virtualenv and installs the server
 #   - writes /etc/dbbasic-object-server.env with a freshly generated admin
@@ -42,7 +44,11 @@ STATE_DIR="${DBBASIC_STATE_DIR:-/var/lib/dbbasic-object-server}"
 ENV_FILE="${DBBASIC_ENV_FILE:-/etc/dbbasic-object-server.env}"
 UNIT_FILE="/etc/systemd/system/dbbasic-object-server.service"
 DAEMON_UNIT_FILE="/etc/systemd/system/dbbasic-object-daemon.service"
+LAUNCHER_UNIT_FILE="/etc/systemd/system/dbbasic-sandbox-launcher.service"
+LAUNCHER_COPY="/usr/local/lib/dbbasic/object_sandbox_launcher.py"
+LAUNCHER_SOCKET="/run/dbbasic-sandbox/launcher.sock"
 SERVICE_USER="dbbasic"
+SANDBOX_USER="dbbasic-sandbox"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m warn:\033[0m %s\n' "$*"; }
@@ -60,10 +66,18 @@ say "Creating service user and directory layout"
 if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --system --home "${STATE_DIR}" --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
+# User objects run as this second user: it owns nothing and is in no group,
+# so it cannot chmod, utime or even stat the server's files.
+if ! id "${SANDBOX_USER}" >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "${SANDBOX_USER}"
+fi
 mkdir -p "${CODE_DIR}" "${STATE_DIR}/objects" "${STATE_DIR}/data"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${CODE_DIR}" "${STATE_DIR}"
 chmod 755 "${CODE_DIR}"
-chmod 750 "${STATE_DIR}" "${STATE_DIR}/objects" "${STATE_DIR}/data"
+chmod 750 "${STATE_DIR}"
+# 0700 (0750 before the sandbox user existed): re-running the installer
+# closes an existing install's directories too.
+chmod 700 "${STATE_DIR}/objects" "${STATE_DIR}/data"
 
 say "Fetching server code into ${CODE_DIR}"
 if [[ -d "${CODE_DIR}/.git" ]]; then
@@ -149,12 +163,60 @@ fi
 chown root:"${SERVICE_USER}" "${ENV_FILE}"
 chmod 640 "${ENV_FILE}"
 
+say "Installing the sandbox launcher (${LAUNCHER_COPY}, root-owned)"
+# Root runs a root-owned copy with the system interpreter (-I -S: no
+# environment, no site-packages), never the file in the checkout, which the
+# service user can edit. The worker it starts may come from the checkout:
+# it runs as ${SANDBOX_USER}, which has less than ${SERVICE_USER} already has.
+install -D -o root -g root -m 0644 "${CODE_DIR}/object_sandbox_launcher.py" "${LAUNCHER_COPY}"
+cat > "${LAUNCHER_UNIT_FILE}" <<EOF
+[Unit]
+Description=DBBASIC sandbox launcher (starts user-object workers as ${SANDBOX_USER})
+Before=dbbasic-object-server.service dbbasic-object-daemon.service
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 -I -S ${LAUNCHER_COPY} --socket ${LAUNCHER_SOCKET} --server-user ${SERVICE_USER} --sandbox-user ${SANDBOX_USER} --python ${CODE_DIR}/.venv/bin/python --worker ${CODE_DIR}/object_sandbox.py
+RuntimeDirectory=dbbasic-sandbox
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+# Workers inherit everything below. What the launcher itself needs: switch
+# uid/gid, kill its workers, give its socket directory to the server's
+# group, and create a network namespace per worker.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_SYS_ADMIN
+NoNewPrivileges=true
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=net
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 say "Installing systemd unit"
 cat > "${UNIT_FILE}" <<EOF
 [Unit]
 Description=DBBASIC Object Server
-After=network-online.target
-Wants=network-online.target
+After=network-online.target dbbasic-sandbox-launcher.service
+Wants=network-online.target dbbasic-sandbox-launcher.service
 
 [Service]
 User=${SERVICE_USER}
@@ -181,8 +243,8 @@ EOF
 cat > "${DAEMON_UNIT_FILE}" <<EOF
 [Unit]
 Description=DBBASIC Object Server daemon (scheduler, queue, background passes)
-After=network-online.target dbbasic-object-server.service
-Wants=network-online.target
+After=network-online.target dbbasic-object-server.service dbbasic-sandbox-launcher.service
+Wants=network-online.target dbbasic-sandbox-launcher.service
 
 [Service]
 User=${SERVICE_USER}
@@ -202,13 +264,18 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable -q dbbasic-object-server dbbasic-object-daemon
+systemctl enable -q dbbasic-sandbox-launcher dbbasic-object-server dbbasic-object-daemon
 # restart, not start: a second run has new code (another release, or a newer main) to load
+systemctl restart dbbasic-sandbox-launcher
 systemctl restart dbbasic-object-server dbbasic-object-daemon
 
 say "Running filesystem checks"
 set -a; . "${ENV_FILE}"; set +a
 ( cd "${CODE_DIR}" && .venv/bin/python -m deployment_checks ) || warn "deployment_checks reported issues (see above)"
+
+say "User-object isolation (object_sandbox.py --status)"
+( cd "${CODE_DIR}" && sudo -u "${SERVICE_USER}" .venv/bin/python object_sandbox.py --status ) \
+  || warn "user objects (u_<id>_*) will be refused on this host; the status above says why"
 
 say "Health check"
 sleep 2

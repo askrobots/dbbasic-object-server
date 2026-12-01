@@ -123,6 +123,10 @@ Use separate paths for server code, object source, and runtime data:
 - `/var/lib/dbbasic-object-server/objects` contains live object source files.
 - `/var/lib/dbbasic-object-server/data` contains state, logs, and versions.
 
+`objects` and `data` are mode 0700, owned by `dbbasic`: user objects run as a
+second user, `dbbasic-sandbox`, which must not be able to traverse, `stat` or
+`chmod` anything in them (see "Kernel Requirements for User Code").
+
 Keeping objects and data outside the checkout lets the server be upgraded
 without mixing application data into git history.
 
@@ -284,8 +288,9 @@ and list theirs plus system objects; they are never admin. See
 
 Letting them *write* code is a separate switch,
 `DBBASIC_ENABLE_USER_SOURCE_WRITES=true`. The server refuses user writes
-(403) unless user objects can run sandboxed on this host (Landlock ABI >= 6,
-not root; `python object_sandbox.py --status`), because without that wall a
+(403) unless user objects can run sandboxed on this host (the sandbox
+launcher running, Landlock ABI >= 4, not root; `python object_sandbox.py
+--status`), because without that wall a
 user write would be arbitrary Python running with the server's privileges.
 `DBBASIC_ENABLE_SOURCE_WRITES` does not imply it and it does not imply
 `DBBASIC_ENABLE_SOURCE_WRITES`.
@@ -1020,18 +1025,61 @@ new runnable code through the public hostname.
 
 ## Kernel Requirements for User Code
 
-User-namespace objects (`u_<uid>_*`) run only behind a Landlock sandbox
+User-namespace objects (`u_<uid>_*`) run as a separate OS user behind a
+Landlock sandbox
 ([runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation)).
-That needs **Linux >= 6.12 (Landlock ABI >= 6)**, Landlock enabled in the
-kernel's LSM list, and a non-root service user. ABI 4 (Linux 6.7) adds TCP
-control but still lets a sandboxed process signal the server, so it is not
-enough. On a host that does not qualify, user objects return HTTP 503 and the
-log says why; admin, system and package objects are unaffected. Check a host
-with:
+That needs **Linux >= 6.7 (Landlock ABI >= 4)** with Landlock enabled in the
+kernel's LSM list -- Ubuntu 24.04's 6.8 kernel qualifies -- a non-root service
+user, and the sandbox launcher unit below. Without the launcher user objects
+are refused whatever the kernel: as the server's own uid, user code could
+`chmod` and `stat` other customers' files. On a host that does not qualify,
+user objects return HTTP 503 and the log says why; admin, system and package
+objects are unaffected. Check a host with:
 
 ```bash
-python object_sandbox.py --status   # exit 0: user objects can run here
+cd /opt/dbbasic-object-server
+sudo -u dbbasic .venv/bin/python object_sandbox.py --status   # exit 0: user objects can run here
 ```
+
+### The sandbox launcher unit
+
+`scripts/install.sh` creates the `dbbasic-sandbox` user (its own group, no
+home, no shell, owns nothing) and `dbbasic-sandbox-launcher.service`, which
+runs a root-owned copy of the launcher with the system interpreter:
+
+```ini
+[Service]
+User=root
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/dbbasic/object_sandbox_launcher.py --socket /run/dbbasic-sandbox/launcher.sock --server-user dbbasic --sandbox-user dbbasic-sandbox --python /opt/dbbasic-object-server/.venv/bin/python --worker /opt/dbbasic-object-server/object_sandbox.py
+RuntimeDirectory=dbbasic-sandbox
+RuntimeDirectoryMode=0750
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_SYS_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=net
+# ... and the usual Protect*/Restrict* hardening; see scripts/install.sh
+```
+
+Workers inherit all of it: a read-only filesystem, no `/home`, a private
+`/tmp`, no other users' processes in `/proc`, a private network with only
+loopback, and no IP sockets at all. With `CAP_SYS_ADMIN` the launcher also
+gives each worker its own empty network namespace. The server and daemon
+units list it in `Wants=`/`After=` and reach it through
+`/run/dbbasic-sandbox/launcher.sock` (directory `root:dbbasic` 0750); the
+launcher answers only the `dbbasic` uid.
+
+The root-owned copy is refreshed each time `scripts/install.sh` runs, so an
+upgrade is: re-run the installer (or copy the file and `systemctl restart
+dbbasic-sandbox-launcher`). Never point the unit at the checkout's copy: the
+checkout is owned by `dbbasic`, and root must not run a file the server can
+edit.
 
 If a host cannot meet this, do not enable user code on it. Never set
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
