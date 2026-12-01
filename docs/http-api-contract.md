@@ -3542,11 +3542,11 @@ ignored for non-admin callers: versions record the user id.
 User source writes (create, `PUT ?source=true`, rollback,
 `DELETE ?destroy=true`) need `DBBASIC_ENABLE_USER_SOURCE_WRITES=true`, a
 switch separate from the operator's `DBBASIC_ENABLE_SOURCE_WRITES`. With it
-off the answer is `403` naming the variable. **Enable it only once user
-objects run sandboxed** (a separate change); until then a user write puts
-untrusted Python on the box. The server has a marked check point
-(`_user_code_isolation_error` in `object_server.py`) where that isolation
-will be required.
+off the answer is `403` naming the variable. With it on, a user write is
+still refused (`403`, giving the reason) unless user objects can run
+sandboxed on this host (`object_sandbox.isolation_status()`: Landlock ABI >= 6
+and not running as root, or the development-only
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev`).
 
 **Owner rule (fail closed).** A user object `u_<id>_<name>` is read (source,
 state, logs, metadata, files, versions), executed, updated, rolled back and

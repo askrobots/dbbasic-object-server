@@ -107,8 +107,8 @@ from python_object_runtime import MethodNotSupportedError, PythonObjectRuntime
 SOURCE_WRITES_ENV = "DBBASIC_ENABLE_SOURCE_WRITES"
 # Non-admin users writing source into their own u_<id>_ namespace. Separate
 # from SOURCE_WRITES_ENV (the operator's switch) on purpose: user code is
-# untrusted code. Enable ONLY once user objects run sandboxed -- see
-# _user_code_isolation_error.
+# untrusted code. Refused anyway where user objects can't run sandboxed --
+# see _user_code_isolation_error.
 USER_SOURCE_WRITES_ENV = "DBBASIC_ENABLE_USER_SOURCE_WRITES"
 FILE_WRITES_ENV = "DBBASIC_ENABLE_FILE_WRITES"
 ADMIN_TOKEN_ENV = "DBBASIC_ADMIN_TOKEN"
@@ -12940,20 +12940,20 @@ async def _send_foreign_user_object_not_found(send, object_id: str) -> None:
 
 
 def _user_code_isolation_error() -> str | None:
-    """CHECK POINT (user objects run sandboxed): None when user code may be
-    written by its users.
+    """None when users may write their own objects' code; otherwise why not.
 
     User source writes hand a non-operator the ability to put Python on this
-    box. That must only be switched on once user objects execute in an
-    isolated sandbox -- a separate change ("user objects run sandboxed",
-    object_worker_pool / python_object_runtime / object_execution). When
-    that change lands it should expose a predicate saying user objects are
-    isolated, and this function must return an error sentence whenever that
-    predicate is False. Until then the operator's
-    DBBASIC_ENABLE_USER_SOURCE_WRITES (default off) is the only gate, and
-    the docs say loudly not to set it before isolation exists.
+    box, so they are allowed only where user objects really run sandboxed
+    (object_sandbox: Landlock ABI >= 6, not root). On a host that does not
+    qualify the write is refused here, not just when the object later runs.
+    DBBASIC_USER_CODE_ISOLATION=unsafe-dev (development machines only) counts
+    as available, as it does for running user objects.
     """
-    return None
+    status = object_sandbox.isolation_status()
+    if status.get("available"):
+        return None
+    reason = status.get("reason") or "user objects cannot run sandboxed on this host"
+    return f"User source writes need user objects to run sandboxed: {reason}."
 
 
 def _user_source_write_gate_error(

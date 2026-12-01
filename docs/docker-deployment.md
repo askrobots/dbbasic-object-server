@@ -183,9 +183,10 @@ their own tokens:
   means off. It must be a trusted internal service: every caller's token is
   forwarded to it. Verified users are never admin.
 - `DBBASIC_ENABLE_USER_SOURCE_WRITES` -- default `false`. Lets those users
-  create and change their own `u_<id>_` objects. **Only set it once user
-  objects run sandboxed** (a separate change); until then it hands every
-  account holder arbitrary code execution in the container.
+  create and change their own `u_<id>_` objects. Writes are refused (403)
+  unless user objects can run sandboxed on this host (see "Kernel
+  Requirements for User Code" above), so the flag alone never hands account
+  holders code execution in the container.
 
 Details: [`single-vm-deployment.md`](single-vm-deployment.md#user-objects-and-external-identity)
 and [`permissions-model.md`](permissions-model.md#identity-sources).

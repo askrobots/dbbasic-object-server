@@ -401,6 +401,22 @@ def test_user_writes_flag_off_refuses_create_and_update(box, monkeypatch):
     assert object_server.USER_SOURCE_WRITES_ENV in payload["error"]
 
 
+def test_user_writes_refused_where_user_objects_cannot_run_sandboxed(box, monkeypatch):
+    # The flag alone is not enough: the host must be able to sandbox user code.
+    import object_sandbox
+
+    monkeypatch.setenv(object_server.USER_SOURCE_WRITES_ENV, "true")
+    monkeypatch.setattr(object_sandbox, "isolation_status", lambda: {
+        "mode": "landlock", "available": False, "landlock_abi": 4,
+        "reason": "user objects need Landlock ABI >= 6 (Linux >= 6.12); this host has Landlock ABI 4",
+    })
+    status, _, payload = _create("hello", HELLO, "tok-user-1")
+    assert status == 403
+    assert "sandboxed" in payload["error"]
+    assert "Landlock ABI >= 6" in payload["error"]
+    assert not (box / "users" / "1").exists()
+
+
 def test_admin_create_and_source_gate_unchanged(box, monkeypatch):
     status, _, payload = request(
         "/objects", method="POST",

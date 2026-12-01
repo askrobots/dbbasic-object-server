@@ -283,10 +283,10 @@ and list theirs plus system objects; they are never admin. See
 [`permissions-model.md`](permissions-model.md#identity-sources).
 
 Letting them *write* code is a separate switch,
-`DBBASIC_ENABLE_USER_SOURCE_WRITES=true`. **Do not set it until user
-objects run sandboxed** (a separate change). Without that isolation a user
-write is arbitrary Python running with the server's privileges, which is
-the operator's power handed to every account holder.
+`DBBASIC_ENABLE_USER_SOURCE_WRITES=true`. The server refuses user writes
+(403) unless user objects can run sandboxed on this host (Landlock ABI >= 6,
+not root; `python object_sandbox.py --status`), because without that wall a
+user write would be arbitrary Python running with the server's privileges.
 `DBBASIC_ENABLE_SOURCE_WRITES` does not imply it and it does not imply
 `DBBASIC_ENABLE_SOURCE_WRITES`.
 
