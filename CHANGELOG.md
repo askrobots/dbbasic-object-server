@@ -49,7 +49,7 @@ got into anyone else's data; these are the rough edges they found.
 - **A customer's error message exposed how the server is built.** When a
   customer's own object failed, the message listed the server's internal files
   and folders. It now shows only the customer's own lines, with their own line
-  numbers, and the error itself. `b2c9d4b`
+  numbers, and the error itself. `b2c9d4b` `efa116e`
 - **Customers could not see what they had scheduled.** An owner can now ask
   their object for its schedules: what runs, how often, when next, when last,
   how many times, and the last error if one was recorded. Other customers get
