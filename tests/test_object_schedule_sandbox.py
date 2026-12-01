@@ -110,7 +110,7 @@ def test_user_object_cannot_schedule_another_object(isolation, tmp_path, monkeyp
     result = run_object("in_process", root, "u_1_sneaky", "GET")
 
     assert result.ok, result.error
-    assert result.result["refused"].startswith("PermissionError: an object may only schedule its own")
+    assert result.result["refused"].startswith("ScheduleError: an object may only schedule its own")
     assert tasks(data_dir) == {}
 
 
@@ -157,3 +157,43 @@ def test_daemon_runs_a_user_objects_scheduled_method_in_the_sandbox(isolation, t
 
     assert object_state.get_object_state("u_1_ticker", data_dir)["ticks"] == 1
     assert tasks(data_dir)["task_obj.u_1_ticker.tick"]["run_count"] == 1
+
+
+def test_every_refusal_is_a_schedule_error_and_a_value_error(isolation, tmp_path, monkeypatch):
+    data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_1_ticker", textwrap.dedent('''
+        def tick():
+            return 1
+
+        def GET(request):
+            kind = request.get("case")
+            calls = {
+                "interval": lambda: _schedule(1, "tick"),
+                "missing": lambda: _schedule(60, "nope"),
+                "verb": lambda: _schedule(60, "GET"),
+                "badname": lambda: _unschedule("../x"),
+            }
+            try:
+                calls[kind]()
+            except ValueError as exc:
+                return {"type": type(exc).__name__, "value_error": True}
+            return {"type": None}
+    '''))
+    for case in ("interval", "missing", "verb", "badname"):
+        result = run_object("in_process", root, "u_1_ticker", "GET", {"case": case})
+        assert result.ok, result.error
+        assert result.result == {"type": "ScheduleError", "value_error": True}, case
+    assert tasks(data_dir) == {}
+
+
+@pytest.mark.parametrize(
+    "verb", ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+)
+def test_http_verb_names_cannot_be_scheduled(tmp_path, monkeypatch, verb):
+    data_dir, _ = configure(monkeypatch, tmp_path)
+    with pytest.raises(object_schedule.ScheduleError, match="HTTP method name"):
+        object_schedule.schedule("tools_weather", verb, 60, base_dir=data_dir)
+    with pytest.raises(object_schedule.ScheduleError):
+        object_schedule.unschedule("tools_weather", verb, base_dir=data_dir)
+    assert tasks(data_dir) == {}
+    assert object_schedule.ScheduleError.__mro__[1] is ValueError

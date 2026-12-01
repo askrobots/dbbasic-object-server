@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import object_state
-from object_sandbox import SCHEDULED_METHOD_RE
+from object_sandbox import HTTP_VERB_NAMES, SCHEDULED_METHOD_RE, ScheduleError
 from object_versions import DEFAULT_DATA_DIR
 
 SCHEDULER_OBJECT_ID = "scheduler"
@@ -69,10 +69,6 @@ USER_MAX_TASKS_ENV = "DBBASIC_SCHEDULE_USER_MAX_TASKS"
 DEFAULT_MIN_INTERVAL_SECONDS = 5
 DEFAULT_USER_MIN_INTERVAL_SECONDS = 60
 DEFAULT_USER_MAX_TASKS = 10
-
-
-class ScheduleError(ValueError):
-    """A _schedule/_unschedule call the scheduler refuses."""
 
 
 def _env_int(name: str, default: int, minimum: int) -> int:
@@ -112,6 +108,11 @@ def _clean_method(method_name: Any) -> str:
         raise ScheduleError(
             f"method_name must name a public function of the object (letters, digits, "
             f"underscores, not starting with '_'), got {method_name!r}"
+        )
+    if method_name in HTTP_VERB_NAMES:
+        raise ScheduleError(
+            f"{method_name!r} is an HTTP method name, not a function to schedule; "
+            "give the scheduled function its own name (for example 'refresh')"
         )
     return method_name
 

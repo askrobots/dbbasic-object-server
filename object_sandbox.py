@@ -443,9 +443,19 @@ class CompositionDepthError(CompositionError):
     pass
 
 
+class ScheduleError(ValueError):
+    """A _schedule/_unschedule call the scheduler refuses (a ValueError, so
+    ``except ValueError`` in ported objects still catches it)."""
+
+
+# Names an object answers HTTP with. Scheduling one would make the daemon
+# call the request handler with no request: refused, whatever the case.
+HTTP_VERB_NAMES = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+
+
 _MIRRORED = {
     cls.__name__: cls
-    for cls in (CompositionError, CompositionDeniedError, CompositionNotFoundError, CompositionDepthError)
+    for cls in (ScheduleError, CompositionError, CompositionDeniedError, CompositionNotFoundError, CompositionDepthError)
 }
 _BUILTIN_ERRORS = {
     "ValueError", "TypeError", "KeyError", "LookupError", "IndexError",
@@ -606,7 +616,7 @@ def _schedule_helpers(channel, module):
 
     def _schedule(interval_seconds, method_name):
         if isinstance(method_name, str) and not callable(getattr(module, method_name, None)):
-            raise ValueError(f"this object has no function {method_name!r} to schedule")
+            raise ScheduleError(f"this object has no function {method_name!r} to schedule")
         return proxy.schedule(interval_seconds, method_name)
 
     def _unschedule(method_name=None):
@@ -1469,16 +1479,16 @@ class _Session:
         import object_schedule
 
         if target is not self.targets[0]:
-            raise PermissionError("an object may only schedule its own methods")
+            raise ScheduleError("an object may only schedule its own methods")
         if kwargs:
-            raise TypeError(f"{op}() takes positional arguments only")
+            raise ScheduleError(f"{op}() takes positional arguments only")
         if op == "schedule":
             if len(args) != 2:
-                raise TypeError("_schedule(interval_seconds, method_name) takes two arguments")
+                raise ScheduleError("_schedule(interval_seconds, method_name) takes two arguments")
             row = object_schedule.schedule(target.object_id, args[1], args[0], base_dir=self.base_dir)
             return {key: row.get(key) for key in ("id", "method", "interval_seconds", "next_run", "status")}
         if len(args) > 1:
-            raise TypeError("_unschedule(method_name=None) takes at most one argument")
+            raise ScheduleError("_unschedule(method_name=None) takes at most one argument")
         return object_schedule.unschedule(target.object_id, args[0] if args else None, base_dir=self.base_dir)
 
     def _load(self, caller: _Target, object_id: Any) -> dict[str, Any]:
