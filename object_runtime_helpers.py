@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import object_files
+import object_user_access
 from object_namespace import parse_user_object_id, resolve_object_id, validate_object_id
 from object_versions import DEFAULT_DATA_DIR
 
@@ -165,8 +166,9 @@ class ObjectComposer:
     """``_runtime``: lets one object load another (composition).
 
     Rule (fail closed): a user-namespace object (``u_<uid>_...``) may load
-    objects in its own namespace or non-user (system/package) objects, never
-    ``u_<other>_*``. Non-user objects may load anything. Loading never skips
+    objects in its own namespace or non-user (system/package) objects that
+    opt in with a module-level ``USER_CALLABLE = True`` (object_user_access),
+    never ``u_<other>_*`` and never an object that has not opted in. Non-user objects may load anything. Loading never skips
     the callee's own checks: ``execute`` on the result counts toward the depth
     limit, and a locked check may not run objects at all.
     """
@@ -227,5 +229,11 @@ class ObjectComposer:
             raise CompositionDeniedError(
                 f"Object {self.caller_object_id} may not load {object_id}: "
                 "it belongs to another user's namespace."
+            )
+        if caller_ns is not None and resolved_ns is None and not object_user_access.is_user_callable(path):
+            raise CompositionDeniedError(
+                f"Object {self.caller_object_id} may not load {object_id}: it is a system "
+                f"object that does not allow user code to call it (its source must set "
+                f"{object_user_access.USER_CALLABLE} = True to opt in)."
             )
         return path

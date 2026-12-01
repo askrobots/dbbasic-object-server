@@ -38,9 +38,9 @@ def GET(request):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_user_object_may_load_own_namespace_and_system_objects(mode, monkeypatch, tmp_path):
+def test_user_object_may_load_own_namespace_and_opted_in_system_objects(mode, monkeypatch, tmp_path):
     _, root = configure(monkeypatch, tmp_path)
-    write_object(root, "tools_callee", CALLEE)
+    write_object(root, "tools_callee", "USER_CALLABLE = True\n" + CALLEE)
     write_object(root, "u_7_helper", CALLEE)
     write_object(root, "u_7_main", """
 def GET(request):

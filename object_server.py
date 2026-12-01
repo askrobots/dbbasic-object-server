@@ -94,6 +94,7 @@ import object_worker_pool
 import object_sandbox
 import object_schedule
 import object_namespace
+import object_user_access
 from object_namespace import (
     get_base_object_roots,
     get_object_roots,
@@ -7609,9 +7610,20 @@ def _payload_with_identity(
 
 def _list_objects_payload(owner_user_id: str | None = None) -> dict[str, Any]:
     """Every object, or (owner_user_id given) that user's plus system ones."""
-    objects = [_object_source_payload(source) for source in iter_object_sources()]
+    sources = iter_object_sources()
     if owner_user_id is not None:
-        objects = [obj for obj in objects if obj["owner"] in {"system", owner_user_id}]
+        # A customer sees their own objects plus the system ones that said
+        # they may be listed (LISTED = True); never the rest of the box.
+        sources = [
+            source
+            for source in sources
+            if _object_owner(source.object_id) == owner_user_id
+            or (
+                _object_owner(source.object_id) == "system"
+                and object_user_access.is_listed(source.path)
+            )
+        ]
+    objects = [_object_source_payload(source) for source in sources]
     return {
         "status": "ok",
         "objects": objects,

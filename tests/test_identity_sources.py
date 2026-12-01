@@ -522,7 +522,7 @@ def test_user_round_trip_create_run_state_update_versions_destroy(box):
     assert status == 200
     rows = {obj["object_id"]: obj for obj in listing["objects"]}
     assert rows["u_1_hello"] == {"object_id": "u_1_hello", "path": "users/1/hello.py", "owner": "1"}
-    assert rows["system_ping"]["owner"] == "system"
+    assert "system_ping" not in rows  # system objects are unlisted unless they say LISTED = True
 
     status, _, payload = request(
         "/objects/u_1_hello", method="DELETE", query_string="destroy=true", headers=tok("tok-user-1"),

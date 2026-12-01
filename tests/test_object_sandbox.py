@@ -130,7 +130,7 @@ def GET(request):
 '''
 
 HELPER = "def GET(request):\n    return {'helper': True}\n"
-WHOAMI = "def GET(request):\n    return {'identity': request.get('_identity')}\n"
+WHOAMI = "USER_CALLABLE = True\ndef GET(request):\n    return {'identity': request.get('_identity')}\n"
 
 
 def _stage_probe(tmp_path, monkeypatch, root, data_dir):
