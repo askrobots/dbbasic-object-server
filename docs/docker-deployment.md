@@ -173,6 +173,16 @@ UI) rather than relying on the generated value. That gives you a token you
 control and can rotate deliberately, and it is required if you ever need to
 recreate the data volume from a backup.
 
+## Performance Defaults
+
+The image is built on `python:3.14-slim`, and `.env.example` sets
+`DBBASIC_WORKER_POOL_SIZE=4` with `DBBASIC_OBJECT_TIMEOUT_SECONDS=5`. Without
+the pool every object call starts a fresh Python interpreter (about 9 req/s on
+an Apple Silicon Mac in Docker); with four warm workers a trivial object GET
+measured roughly 1,700 req/s on Python 3.12 and 2,000 req/s on 3.14. Isolation
+and the timeout are unchanged. Set the pool to `0` to turn it off; see
+[`traffic-limits.md`](traffic-limits.md#warm-worker-pool).
+
 ## See Also
 
 For everything not specific to Docker -- write gates, package installs,

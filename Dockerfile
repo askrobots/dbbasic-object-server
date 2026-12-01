@@ -4,7 +4,7 @@
 # (scripts/install.sh, docs/single-vm-deployment.md). See
 # docs/docker-deployment.md for the full story, especially what ships baked
 # into this image versus what must live on a mounted volume.
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 # curl is added deliberately, only so the HEALTHCHECK below can make a plain
 # HTTP call to /health without pulling in a Python HTTP client at build time.
