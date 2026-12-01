@@ -55,7 +55,11 @@ IDENTITY_VERIFY_URL_ENV = "DBBASIC_IDENTITY_VERIFY_URL"
 
 HTTP_VERIFY_TIMEOUT_SECONDS = 3.0
 HTTP_VERIFY_MAX_RESPONSE_BYTES = 64 * 1024
-POSITIVE_CACHE_SECONDS = 60.0
+POSITIVE_CACHE_ENV = "DBBASIC_IDENTITY_CACHE_TTL_SECONDS"
+# How long a "yes, that token is user N" answer is trusted. Short on purpose:
+# it is also how long a revoked token keeps working unless the upstream calls
+# POST /admin/identity/sources/forget.
+POSITIVE_CACHE_SECONDS = 30.0
 NEGATIVE_CACHE_SECONDS = 10.0
 # The cache is bounded: a stream of random tokens can only ever occupy this
 # many entries (expired ones go first, then the oldest).
@@ -70,6 +74,9 @@ MAX_CONCURRENT_VERIFICATIONS = 8
 NEVER_GRANTED_ROLES = frozenset({"admin", "superuser"})
 
 _NUMERIC_USER_ID_RE = re.compile(r"^[0-9]{1,18}$")
+_CANONICAL_USER_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
+# The same shape object_identity accepts for account ids.
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _MAX_ROLES = 32
 
@@ -83,6 +90,14 @@ class Principal:
     account_id: str | None = None
     roles: tuple[str, ...] = ()
     display_name: str | None = None
+
+
+class IdentityUnavailable(Exception):
+    """The source could not be asked (busy, down, timed out, 5xx).
+
+    Different from "not authenticated": the caller carried a credential we
+    were unable to check, so the honest answer is 503, not anonymous.
+    """
 
 
 class IdentitySource(Protocol):
@@ -154,13 +169,26 @@ def principal_from_verify_payload(payload: Any, *, source: str) -> Principal | N
     """
     if not isinstance(payload, Mapping):
         return None
-    user_id = normalize_user_id(payload.get("user_id"))
-    if user_id is None:
+    raw_id = payload.get("user_id")
+    if isinstance(raw_id, bool):
         return None
+    if isinstance(raw_id, int):
+        raw_id = str(raw_id)
+    # Strict: a canonical positive integer. "007", " 7" and "7 " are not
+    # the same credential-to-namespace mapping the upstream means.
+    if not isinstance(raw_id, str) or not _CANONICAL_USER_ID_RE.fullmatch(raw_id):
+        return None
+    user_id = raw_id
+    account_id = None
+    if payload.get("account_id") is not None:
+        raw_account = payload.get("account_id")
+        if not isinstance(raw_account, str) or not _ACCOUNT_ID_RE.fullmatch(raw_account):
+            return None
+        account_id = raw_account
     return Principal(
         user_id=user_id,
         source=source,
-        account_id=_optional_text(payload.get("account_id")),
+        account_id=account_id,
         roles=_clean_roles(payload.get("roles")),
         display_name=_optional_text(payload.get("username") or payload.get("display_name")),
     )
@@ -171,10 +199,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _default_fetch(url: str, authorization: str, timeout: float, max_bytes: int) -> tuple[int, bytes]:
+def _default_fetch(
+    url: str, authorization: str, timeout: float, max_bytes: int
+) -> tuple[int, bytes, str]:
     """GET `url` forwarding the caller's Authorization header verbatim.
 
-    Returns (status, body). Raises on transport errors and oversized bodies.
+    Returns (status, body, content_type). Raises on transport errors and oversized bodies.
     `timeout` is urllib's per-socket-operation timeout.
     """
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -188,15 +218,20 @@ def _default_fetch(url: str, authorization: str, timeout: float, max_bytes: int)
     except urllib.error.HTTPError as exc:
         status = exc.code
         exc.close()
-        return status, b""
+        return status, b"", ""
     with response:
         body = response.read(max_bytes + 1)
         if len(body) > max_bytes:
             raise ValueError("identity verify response too large")
-        return response.status, body
+        return response.status, body, response.headers.get("Content-Type", "") or ""
 
 
-Fetch = Callable[[str, str, float, int], "tuple[int, bytes]"]
+Fetch = Callable[[str, str, float, int], "tuple[int, bytes, str]"]
+
+
+def _is_json_content_type(value: str) -> bool:
+    media = value.split(";", 1)[0].strip().lower()
+    return media == "application/json"
 
 
 @dataclass
@@ -204,8 +239,9 @@ class HttpVerifySource:
     """Forward `Authorization: Token|Bearer ...` to a trusted verify URL.
 
     HTTP 200 with a JSON object naming a numeric `user_id` is a principal;
-    anything else is not. Positive answers are cached for 60 s, negative for
-    10 s, keyed by a hash of the header value.
+    anything else is not. Positive answers are cached for 30 s by default
+    (DBBASIC_IDENTITY_CACHE_TTL_SECONDS), definite refusals for 10 s, keyed
+    by a hash of the header value. Transport failures are never cached.
 
     The URL must point at a service the operator trusts and controls (an
     internal address of the app that issued the tokens): every caller's
@@ -223,6 +259,7 @@ class HttpVerifySource:
     clock: Callable[[], float] = time.monotonic
     _cache: dict[str, tuple[float, Principal | None]] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _generation: int = field(default=0, repr=False)
     _inflight: threading.BoundedSemaphore = field(
         default_factory=lambda: threading.BoundedSemaphore(MAX_CONCURRENT_VERIFICATIONS),
         repr=False,
@@ -268,31 +305,45 @@ class HttpVerifySource:
             return principal
 
         if not self._inflight.acquire(blocking=False):
-            return None  # saturated: fail closed, and do not cache the refusal
+            # Saturated: we cannot check this credential. Not cached.
+            raise IdentityUnavailable("identity verification is busy")
+        with self._lock:
+            generation = self._generation
         try:
-            principal = self._verify(authorization)
+            principal, definite = self._verify(authorization)
         finally:
             self._inflight.release()
-        self._store(self.cache_key(authorization), principal)
+        if not definite:
+            raise IdentityUnavailable("identity verification is unavailable")
+        self._store(self.cache_key(authorization), principal, generation)
         return principal
 
-    def _verify(self, authorization: str) -> Principal | None:
+    def _verify(self, authorization: str) -> tuple[Principal | None, bool]:
+        """(principal, definite). Not definite = transport trouble: do not cache."""
         try:
-            status, body = self.fetch(self.url, authorization, self.timeout, self.max_bytes)
-        except Exception:  # noqa: BLE001 -- any failure is "not authenticated"
-            return None
-        if status != 200 or len(body) > self.max_bytes:
-            return None
+            result = self.fetch(self.url, authorization, self.timeout, self.max_bytes)
+            status, body = result[0], result[1]
+            content_type = result[2] if len(result) > 2 else ""
+        except Exception:  # noqa: BLE001 -- any failure is "could not check"
+            return None, False
+        if status in (401, 403):
+            return None, True
+        if status != 200:
+            return None, False  # 5xx, 429, redirects, 404: not an answer
+        if len(body) > self.max_bytes or not _is_json_content_type(content_type):
+            return None, True
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return None
-        return principal_from_verify_payload(payload, source=self.name)
+            return None, True
+        return principal_from_verify_payload(payload, source=self.name), True
 
-    def _store(self, key: str, principal: Principal | None) -> None:
+    def _store(self, key: str, principal: Principal | None, generation: int | None = None) -> None:
         now = self.clock()
         ttl = self.positive_ttl if principal is not None else self.negative_ttl
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return  # a forget happened while this lookup was in flight
             if key not in self._cache and len(self._cache) >= self.max_entries:
                 for stale in [k for k, (expires, _) in self._cache.items() if expires <= now]:
                     del self._cache[stale]
@@ -300,6 +351,20 @@ class HttpVerifySource:
                     del self._cache[next(iter(self._cache))]
             self._cache.pop(key, None)
             self._cache[key] = (now + ttl, principal)
+
+    def forget(self, token_hash: str | None = None) -> int:
+        """Drop one cached answer (by SHA-256 of the Authorization value) or all.
+
+        Returns how many entries were dropped. Lookups already in flight will
+        not store their answer.
+        """
+        with self._lock:
+            self._generation += 1
+            if token_hash is None:
+                count = len(self._cache)
+                self._cache.clear()
+                return count
+            return 1 if self._cache.pop(token_hash, None) is not None else 0
 
     def clear_cache(self) -> None:
         with self._lock:
@@ -313,7 +378,32 @@ _CONFIGURED_LOCK = threading.Lock()
 
 
 def _config_signature() -> tuple[str, ...]:
-    return (os.environ.get(IDENTITY_VERIFY_URL_ENV, "").strip(),)
+    return (
+        os.environ.get(IDENTITY_VERIFY_URL_ENV, "").strip(),
+        os.environ.get(POSITIVE_CACHE_ENV, "").strip(),
+    )
+
+
+def positive_cache_seconds() -> float:
+    raw = os.environ.get(POSITIVE_CACHE_ENV, "").strip()
+    if not raw:
+        return POSITIVE_CACHE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return POSITIVE_CACHE_SECONDS
+    if value != value or value < 0 or value > 3600:
+        return POSITIVE_CACHE_SECONDS
+    return value
+
+
+def forget(token_hash: str | None = None) -> int:
+    """Drop cached verify answers on every configured source."""
+    return sum(
+        source.forget(token_hash)
+        for source in configured_sources()
+        if hasattr(source, "forget")
+    )
 
 
 def configured_sources() -> tuple[IdentitySource, ...]:
@@ -333,7 +423,9 @@ def configured_sources() -> tuple[IdentitySource, ...]:
         verify_url = signature[0]
         if verify_url:
             try:
-                sources.append(HttpVerifySource(url=verify_url))
+                sources.append(
+                    HttpVerifySource(url=verify_url, positive_ttl=positive_cache_seconds())
+                )
             except ValueError:
                 pass
         _CONFIGURED = (signature, tuple(sources))
@@ -357,14 +449,21 @@ def resolve_principal(
     sources: Iterable[IdentitySource] | None = None,
     *,
     forbidden_roles: Iterable[str] = (),
+    raise_unavailable: bool = False,
 ) -> Principal | None:
     """First principal any source vouches for, admin roles stripped.
 
-    A source that raises is skipped: it authenticated nobody.
+    A source that raises is skipped: it authenticated nobody. A source that
+    says IdentityUnavailable is skipped too, but with `raise_unavailable`
+    the error is re-raised when no other source vouched for the caller.
     """
+    unavailable: IdentityUnavailable | None = None
     for source in configured_sources() if sources is None else sources:
         try:
             principal = source.resolve(headers)
+        except IdentityUnavailable as exc:
+            unavailable = exc
+            continue
         except Exception:  # noqa: BLE001 -- fail closed per source
             continue
         if principal is None:
@@ -379,4 +478,6 @@ def resolve_principal(
             roles=_clean_roles(list(principal.roles), forbidden=forbidden_roles),
             display_name=principal.display_name,
         )
+    if unavailable is not None and raise_unavailable:
+        raise unavailable
     return None

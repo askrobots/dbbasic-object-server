@@ -714,10 +714,21 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
     method = scope.get("method", "GET").upper()
     path = scope.get("path", "/")
     query = _parse_query(scope.get("query_string", b""))
-    headers = _parse_headers(scope.get("headers", []))
+    raw_headers = scope.get("headers", [])
+    headers = _parse_headers(raw_headers)
     correlation_id = object_correlation.current_correlation_id()
     if correlation_id is not None:
         headers[object_correlation.CORRELATION_ID_HEADER] = correlation_id
+
+    # Two Authorization headers mean a proxy and this server could pick
+    # different ones. Refuse rather than guess (the parsed dict keeps the last).
+    if sum(1 for name, _ in raw_headers if name.lower() == b"authorization") > 1:
+        await _send_json(
+            send,
+            {"status": "error", "error": "Multiple Authorization headers are not allowed"},
+            status=400,
+        )
+        return
 
     _maybe_append_metrics_snapshot()
 
@@ -730,7 +741,18 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
     if await _send_rate_limit_if_needed(scope, headers, send):
         return
 
-    await _prewarm_identity_sources(headers)
+    if not await _prewarm_identity_sources(headers):
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": "Identity verification is temporarily unavailable",
+                "retry_after": IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS,
+            },
+            status=503,
+            headers=[("retry-after", str(IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS))],
+        )
+        return
 
     # A one-click box with no owner yet answers nothing but /health and /setup (object_setup). The admin
     # token still works: whoever holds it already has root on the box.
@@ -1097,6 +1119,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
         if path.startswith(admin_identity_sessions_prefix):
             session_id = path.removeprefix(admin_identity_sessions_prefix)
             await _handle_admin_identity_session(send, method, session_id, headers)
+            return
+
+        if path == http_api_contract.ADMIN_IDENTITY_SOURCES_FORGET_PATH:
+            await _handle_admin_identity_sources_forget(send, method, body, headers)
             return
 
         if path == http_api_contract.DAEMON_STATUS_PATH:
@@ -4498,6 +4524,51 @@ async def _handle_admin_identity_session(
         return
 
     await _handle_identity_session(send, method, session_id, headers)
+
+
+async def _handle_admin_identity_sources_forget(
+    send,
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """Drop cached identity-source answers so a revocation takes effect now.
+
+    Body: {"token_hash": "<sha256 hex of the Authorization header value>"}
+    or {"all": true}. Raw tokens are never accepted, logged or echoed.
+    """
+    if method != "POST":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    gate_error = _admin_token_gate_error(
+        headers, f"Forgetting identity cache entries requires {ADMIN_TOKEN_ENV}."
+    )
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+    try:
+        payload = _parse_json_body(body)
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    token_hash = payload.get("token_hash")
+    forget_all = payload.get("all") is True
+    valid_hash = isinstance(token_hash, str) and re.fullmatch(r"[0-9a-f]{64}", token_hash)
+    if forget_all == bool(valid_hash) or set(payload) - {"token_hash", "all"}:
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": 'Send exactly one of {"token_hash": "<64 hex chars>"} or {"all": true}',
+            },
+            status=400,
+        )
+        return
+    forgotten = await asyncio.to_thread(
+        object_identity_sources.forget, None if forget_all else token_hash
+    )
+    await _send_json(send, {"status": "ok", "forgotten": forgotten})
 
 
 async def _handle_daemon_status(
@@ -13836,8 +13907,13 @@ def _resolve_api_key_user(token: str | None) -> str | None:
     )
 
 
+IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS = 2
+
+
 def _identity_source_principal(
     headers: dict[str, str],
+    *,
+    raise_unavailable: bool = False,
 ) -> object_identity_sources.Principal | None:
     """The principal a configured identity source vouches for, or None.
 
@@ -13856,7 +13932,7 @@ def _identity_source_principal(
     except (OSError, ValueError):
         forbidden, strip_all_roles = (), True
     principal = object_identity_sources.resolve_principal(
-        headers, sources, forbidden_roles=forbidden
+        headers, sources, forbidden_roles=forbidden, raise_unavailable=raise_unavailable
     )
     if principal is not None and strip_all_roles:
         principal = dataclasses.replace(principal, roles=())
@@ -13887,7 +13963,7 @@ def _subject_for_principal(
     )
 
 
-async def _prewarm_identity_sources(headers: dict[str, str]) -> None:
+async def _prewarm_identity_sources(headers: dict[str, str]) -> bool:
     """Resolve an external token off the event loop, before routing.
 
     `_permission_identity` is synchronous and is called from many async
@@ -13896,31 +13972,39 @@ async def _prewarm_identity_sources(headers: dict[str, str]) -> None:
     cache, so the synchronous call that follows is a cache hit. Skipped for
     the admin token, API keys and local sessions so none of those are ever
     forwarded upstream.
+
+    Returns False when a credential was presented that the sources could not
+    check (busy, down): the caller answers 503 rather than treating the
+    request as anonymous.
     """
     sources = object_identity_sources.configured_sources()
     if not sources:
-        return
+        return True
     token = _authorization_token(headers)
     if not token:
-        return
+        return True
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
     if admin_token and hmac.compare_digest(token, admin_token):
-        return
+        return True
     if token.startswith(object_api_keys.TOKEN_PREFIX):
-        return
+        return True
 
-    def _warm() -> None:
+    def _warm() -> bool:
         try:
             if _resolve_session_token(token) is not None:
-                return
+                return True
         except (OSError, ValueError):
             pass
-        _identity_source_principal(headers)
+        try:
+            _identity_source_principal(headers, raise_unavailable=True)
+        except object_identity_sources.IdentityUnavailable:
+            return False
+        return True
 
     try:
-        await asyncio.to_thread(_warm)
-    except Exception:  # noqa: BLE001 -- warming is an optimisation; resolution fails closed anyway
-        pass
+        return await asyncio.to_thread(_warm)
+    except Exception:  # noqa: BLE001 -- resolution fails closed anyway
+        return True
 
 
 def _subject_for_user(user_id: str) -> object_permissions.PermissionSubject:

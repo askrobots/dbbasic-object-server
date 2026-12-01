@@ -66,6 +66,18 @@ class _Stub:
                     body = json.dumps({"user_id": 1, "pad": "x" * 200_000}).encode()
                 elif stub.mode == "not_json":
                     body = b"<html>hello</html>"
+                elif stub.mode in {"html_type", "json_charset"}:
+                    body = json.dumps({"user_id": 1}).encode()
+                    ctype = (
+                        "text/html" if stub.mode == "html_type"
+                        else "application/json; charset=utf-8"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 else:
                     scheme, _, token = auth.partition(" ")
                     payload = TOKENS.get(token) if scheme == "Token" else None
@@ -145,21 +157,33 @@ def test_invalid_token_is_not_authenticated(box):
     assert status == 401
 
 
-@pytest.mark.parametrize("mode", ["down", "oversized", "not_json", "redirect"])
-def test_broken_verify_service_authenticates_nobody(box, stub, mode):
-    """Any failure upstream is 'not signed in' -- never a principal, never admin."""
+@pytest.mark.parametrize("mode", ["down", "oversized", "redirect"])
+def test_unreachable_verify_service_is_503_never_anonymous(box, stub, mode):
+    """We could not check the credential: say so, never guess or go anonymous."""
     stub.mode = mode
+    status, headers, payload = request(
+        "/objects", query_string="format=json", headers=tok("tok-user-1")
+    )
+    assert status == 503
+    assert dict(headers).get(b"retry-after")
+    assert payload["status"] == "error"
+    status, _, _ = request("/identity", headers=tok("tok-user-1"))
+    assert status == 503
+
+
+def test_non_json_verify_answer_authenticates_nobody(box, stub):
+    stub.mode = "not_json"
     status, _, _ = request("/objects", query_string="format=json", headers=tok("tok-user-1"))
     assert status == 401
-    status, _, payload = request("/identity", headers=tok("tok-user-1"))
+    _, _, payload = request("/identity", headers=tok("tok-user-1"))
     assert payload["subject"]["user_id"] is None
-    assert "admin" not in payload["subject"]["roles"]
 
 
-def test_slow_verify_service_times_out_to_not_authenticated(stub):
+def test_slow_verify_service_times_out_to_unavailable(stub):
     stub.mode = "slow"
     source = object_identity_sources.HttpVerifySource(url=stub.url, timeout=0.3)
-    assert source.resolve({"authorization": "Token tok-user-1"}) is None
+    with pytest.raises(object_identity_sources.IdentityUnavailable):
+        source.resolve({"authorization": "Token tok-user-1"})
 
 
 def test_non_numeric_or_boolean_user_id_is_rejected(box):
@@ -193,10 +217,10 @@ def test_cache_positive_and_negative_ttls_and_no_raw_token(stub):
     assert source.resolve(good).user_id == "1"
     assert source.resolve(good).user_id == "1"
     assert stub.calls == 1  # cached
-    now[0] += 59
+    now[0] += 29
     source.resolve(good)
     assert stub.calls == 1
-    now[0] += 2  # past 60 s
+    now[0] += 2  # past the 30 s default
     source.resolve(good)
     assert stub.calls == 2
 
@@ -259,6 +283,184 @@ def test_no_verify_url_means_no_external_identity(box, monkeypatch, stub):
     _, _, payload = request("/identity", headers=tok("tok-user-1"))
     assert payload["subject"]["user_id"] is None
     assert stub.calls == 0
+
+
+# --- hardening round: 503, TTL, forget, strictness, duplicates ---------------
+
+
+def _the_source():
+    return object_identity_sources.configured_sources()[0]
+
+
+def test_saturated_verify_is_503_with_retry_after_not_anonymous(box, stub):
+    source = _the_source()
+    source._inflight = threading.BoundedSemaphore(1)
+    source._inflight.acquire()  # every slot busy
+    status, headers, _ = request("/objects", query_string="format=json", headers=tok("tok-user-1"))
+    assert status == 503
+    assert int(dict(headers)[b"retry-after"]) >= 1
+    assert stub.calls == 0
+    # No credential, no problem: anonymous requests are unaffected.
+    assert request("/health")[0] == 200
+    # Admin token never goes near the verify path.
+    assert request("/objects", headers=auth_headers())[0] == 200
+
+
+def test_transport_errors_are_not_cached_users_recover_at_once(box, stub):
+    stub.mode = "down"
+    assert request("/identity", headers=tok("tok-user-1"))[0] == 503
+    assert request("/identity", headers=tok("tok-user-1"))[0] == 503
+    assert stub.calls == 2  # not cached as a "no"
+    stub.mode = "ok"
+    status, _, payload = request("/identity", headers=tok("tok-user-1"))
+    assert status == 200 and payload["subject"]["user_id"] == "1"
+
+
+def test_definite_refusal_is_cached_but_5xx_is_not(stub):
+    source = object_identity_sources.HttpVerifySource(url=stub.url)
+    assert source.resolve({"authorization": "Token nope"}) is None
+    assert source.resolve({"authorization": "Token nope"}) is None
+    assert stub.calls == 1
+    stub.mode = "down"
+    with pytest.raises(object_identity_sources.IdentityUnavailable):
+        source.resolve({"authorization": "Token tok-user-1"})
+    assert source._cache.keys() == {source.cache_key("Token nope")}
+
+
+def test_cache_ttl_is_configurable_and_defaults_to_30(monkeypatch, stub):
+    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, stub.url)
+    monkeypatch.delenv(object_identity_sources.POSITIVE_CACHE_ENV, raising=False)
+    monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
+    assert _the_source().positive_ttl == 30.0
+    monkeypatch.setenv(object_identity_sources.POSITIVE_CACHE_ENV, "5")
+    assert _the_source().positive_ttl == 5.0
+    monkeypatch.setenv(object_identity_sources.POSITIVE_CACHE_ENV, "garbage")
+    assert _the_source().positive_ttl == 30.0
+
+
+def _forget(body, headers):
+    return request(
+        "/admin/identity/sources/forget", method="POST",
+        body=json.dumps(body).encode(), headers=headers,
+    )
+
+
+def test_forget_endpoint_drops_one_entry_or_all_and_is_admin_only(box, stub):
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] == "1"
+    assert request("/identity", headers=tok("tok-user-2"))[2]["subject"]["user_id"] == "2"
+    assert stub.calls == 2
+
+    digest = object_identity_sources.HttpVerifySource.cache_key("Token tok-user-1")
+    # Not admin: refused, nothing dropped.
+    assert _forget({"token_hash": digest}, tok("tok-user-1"))[0] in {401, 403}
+    assert _forget({"all": True}, [])[0] in {401, 403}
+    request("/identity", headers=tok("tok-user-1"))
+    assert stub.calls == 2
+
+    status, _, payload = _forget({"token_hash": digest}, auth_headers())
+    assert (status, payload) == (200, {"status": "ok", "forgotten": 1})
+    request("/identity", headers=tok("tok-user-1"))
+    assert stub.calls == 3  # looked up again
+    request("/identity", headers=tok("tok-user-2"))
+    assert stub.calls == 3  # the other entry survived
+
+    status, _, payload = _forget({"all": True}, auth_headers())
+    assert status == 200 and payload["forgotten"] == 2
+    request("/identity", headers=tok("tok-user-2"))
+    assert stub.calls == 4
+
+
+def test_forget_revokes_at_once_when_upstream_has_revoked(box, stub, monkeypatch):
+    monkeypatch.setitem(TOKENS, "tok-temp", {"user_id": 9})
+    assert request("/identity", headers=tok("tok-temp"))[2]["subject"]["user_id"] == "9"
+    monkeypatch.delitem(TOKENS, "tok-temp")
+    assert request("/identity", headers=tok("tok-temp"))[2]["subject"]["user_id"] == "9"  # cached
+    digest = object_identity_sources.HttpVerifySource.cache_key("Token tok-temp")
+    assert _forget({"token_hash": digest}, auth_headers())[0] == 200
+    assert request("/identity", headers=tok("tok-temp"))[2]["subject"]["user_id"] is None
+
+
+def test_forget_rejects_raw_tokens_and_bad_bodies(box):
+    for body in (
+        {"token": "Token tok-user-1"},
+        {"token_hash": "Token tok-user-1"},
+        {"token_hash": "A" * 64},
+        {},
+        {"all": False},
+        {"all": True, "token_hash": "a" * 64},
+    ):
+        status, _, payload = _forget(body, auth_headers())
+        assert status == 400, body
+        assert "tok-user-1" not in json.dumps(payload)
+    assert request("/admin/identity/sources/forget", headers=auth_headers())[0] == 405
+
+
+def test_forgotten_while_in_flight_is_not_stored(stub):
+    source = object_identity_sources.HttpVerifySource(url=stub.url)
+    key = source.cache_key("Token tok-user-1")
+    generation = source._generation
+    source.forget()
+    source._store(key, object_identity_sources.Principal("1", "x"), generation)
+    assert source._cache == {}
+
+
+def test_two_authorization_headers_are_refused(box, stub):
+    both = [("authorization", "Token tok-user-1"), ("authorization", "Token tok-user-2")]
+    for path in ("/identity", "/objects", "/health"):
+        status, _, payload = request(path, headers=both)
+        assert status == 400, path
+        assert "Authorization" in payload["error"]
+    # Even when both are the same value, and with the admin token.
+    same = [("Authorization", "Token tok-user-1"), ("authorization", "Token tok-user-1")]
+    assert request("/identity", headers=same)[0] == 400
+    assert request("/objects", headers=auth_headers() + auth_headers())[0] == 400
+    assert stub.calls == 0
+    assert request("/identity", headers=tok("tok-user-1"))[0] == 200
+
+
+def test_duplicate_authorization_refused_without_identity_sources(tmp_path, monkeypatch):
+    monkeypatch.delenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, raising=False)
+    monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(tmp_path / "o"))
+    assert request("/objects", headers=[("authorization", "Bearer a"), ("authorization", "Bearer b")])[0] == 400
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"user_id": "007"},
+        {"user_id": " 7"},
+        {"user_id": "7 "},
+        {"user_id": "+7"},
+        {"user_id": 0},
+        {"user_id": -3},
+        {"user_id": 7.0},
+        {"user_id": 7, "account_id": "../x"},
+        {"user_id": 7, "account_id": "a b"},
+        {"user_id": 7, "account_id": 5},
+        {"user_id": 7, "account_id": ""},
+    ],
+)
+def test_verify_answer_must_be_canonical(box, monkeypatch, answer):
+    monkeypatch.setitem(TOKENS, "tok-odd", answer)
+    _, _, payload = request("/identity", headers=tok("tok-odd"))
+    assert payload["subject"]["user_id"] is None, answer
+
+
+def test_canonical_answers_are_accepted(box, monkeypatch):
+    monkeypatch.setitem(TOKENS, "tok-a", {"user_id": "7", "account_id": "acct_1"})
+    monkeypatch.setitem(TOKENS, "tok-b", {"user_id": 12})
+    assert request("/identity", headers=tok("tok-a"))[2]["subject"]["user_id"] == "7"
+    assert request("/identity", headers=tok("tok-b"))[2]["subject"]["user_id"] == "12"
+
+
+def test_verify_answer_must_be_json_content_type(box, stub):
+    stub.mode = "html_type"
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
+    stub.mode = "json_charset"
+    stub.calls = 0
+    assert request("/identity", headers=tok("tok-user-2"))[2]["subject"]["user_id"] == "1"
 
 
 # --- per-user objects ---------------------------------------------------------
