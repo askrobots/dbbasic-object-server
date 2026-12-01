@@ -271,7 +271,48 @@ daemon print the verdict at startup.
 | `DBBASIC_USER_CODE_MAX_MESSAGE_BYTES` | 8 MiB | largest single pipe message (request, helper call, result) |
 | `DBBASIC_USER_CODE_MAX_HELPER_CALLS` | 10000 | helper calls per execution |
 | `DBBASIC_SANDBOX_LAUNCHER_SOCKET` | `/run/dbbasic-sandbox/launcher.sock` | where the server finds the launcher |
+| `DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER` | 3 | concurrent executions of one user's objects (`0` = off); see "Fairness and quotas" |
+| `DBBASIC_USER_MAX_OBJECTS` | 100 | objects one user may own (`0` = off) |
+| `DBBASIC_USER_MAX_STATE_BYTES` | 5 MiB | one user object's whole state (`0` = off) |
+| `DBBASIC_USER_MAX_FILES_BYTES` | 100 MiB | all of a user's `_files` storage (`0` = off) |
 | `DBBASIC_SANDBOX_LAUNCHER` | `on` | Docker entrypoint only: `off` starts no launcher (user objects are then refused) |
+
+### Fairness and quotas
+
+One customer must not be able to use up what everyone shares.
+
+- **Concurrency.** The server-wide cap on running objects
+  (`DBBASIC_MAX_CONCURRENT_EXECUTIONS`, 8) answered `503 Server is busy` to
+  everyone when one user sent 40 slow requests. A user's object now counts
+  against its owner's own cap first (`DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER`,
+  default 3: three busy users can fill the pool, one cannot). The user over
+  the cap alone gets `429` with `Retry-After: 1` and
+  `"limit": "user_object_executions"`; the operator and system objects are not
+  capped per user. A refused request takes no slot from the shared pool.
+- **Quotas** apply to `u_<id>_*` only; system objects are the operator's.
+  *Objects*: creating the 101st is `403` naming `DBBASIC_USER_MAX_OBJECTS`.
+  *State*: one object's state may not grow past 5 MiB (the file is rewritten
+  whole on every write, so a big one is also a slow one); the check sits where
+  every state write ends, so the helpers, the sandbox proxy and the daemon are
+  all covered, and the error names `DBBASIC_USER_MAX_STATE_BYTES`. A write that
+  does not grow the file is always allowed, so an over-limit user can delete
+  keys to recover. *Files*: `_files.put` counts all of a user's objects
+  together against 100 MiB (`413`, naming `DBBASIC_USER_MAX_FILES_BYTES`);
+  replacing a file counts only the difference. Worst case per user is
+  objects x state cap plus the files cap. Set any of them to `0` to turn it off.
+
+### What system objects user code may call
+
+User code (a sandboxed `u_<id>_*` object, for a request or for the daemon)
+may `_runtime.load_object` a system or package object only if that object
+opts in with a module-level `USER_CALLABLE = True` (read from the source, not
+executed, like `HANDLES`). Otherwise the load raises `CompositionDeniedError`
+naming the flag. The default is closed because a system object may have side
+effects (queue posts, admin state); opting in says "this object treats its
+caller as untrusted and checks `request["_identity"]` itself". Own-namespace
+objects need nothing. A second flag, `LISTED = True`, makes a system object
+appear in a customer's `GET /objects` (see the HTTP contract); it never
+changes who may run it.
 
 ### Cost
 
@@ -296,7 +337,8 @@ off the request path like the rest of the boot.
 
 Can: compute in Python, import the standard library and installed packages,
 use its own state, logs and files, call its own namespace's objects and call
-system objects (which act with the requester's identity).
+system objects that opted in with `USER_CALLABLE = True` (which act with the
+requester's identity).
 
 Cannot: read environment secrets, read or list any file outside the Python
 installation (no `/etc/passwd`, data directory, other users' state or source,
@@ -328,7 +370,9 @@ ABI >= 6) it also cannot connect to abstract UNIX sockets.
 - **CPU, cache and timing side channels** between processes on the same host.
 - **Kernel bugs**, including in Landlock itself.
 - **Resource exhaustion inside the limits**: up to the CPU, memory and
-  timeout limits per request, times the server's concurrent-execution limit.
+  timeout limits per request, times the per-user concurrent-execution cap
+  (and the server-wide one across users); storage up to the per-user quotas.
+  Logs are not quota-limited (they rotate).
 - **Anything a system object does** when user code calls it.
 - Pathname UNIX sockets on kernels whose Landlock has no right for them
   (the launcher's own socket is out of reach: its directory is closed to the
@@ -893,6 +937,8 @@ Each value is a JSON object with fields such as:
 - `next_run`
 - `last_run`
 - `run_count`
+- `last_error`, `last_error_at`, `consecutive_failures` (only once a run has
+  failed)
 
 `type` is `cron` (needs `croniter`), `onetime` (an ISO timestamp) or
 `interval` (whole seconds, counted from the last run). The daemon executes
@@ -916,8 +962,17 @@ as the admin. The function is called with no arguments unless its signature
 needs one. Only the daemon sets `named_method`; HTTP and `_runtime` callers
 reach only the verb methods, so scheduling by name opens no new entry point.
 
-A task whose object or method has gone is skipped, gets an `error` field and
-is logged once per daemon start; it keeps its interval in case the object
+A run that raises, times out or is killed (for example for memory) is
+recorded on the row: `last_error` (the message, up to 500 characters),
+`last_error_at` (epoch seconds) and `consecutive_failures`, which the next
+success resets to 0 (`last_error` stays, so "it failed once on Tuesday" can
+still be read). It also writes an `ERROR` line to the target object's own log
+(`GET /objects/{id}?logs=true`), and the scheduler board shows
+"failing xN" with the reason. A run that raised still counts in `run_count`;
+a skipped one (below) does not.
+
+A task whose object or method has gone is skipped, gets an `error` field,
+counts as a failure like the above and is logged once per daemon start; it keeps its interval in case the object
 comes back. `DELETE /objects/{id}?destroy=true` removes the object's
 self-scheduled rows (not the schedules a package declared). The daemon
 writes run bookkeeping back under the state lock and never re-creates a row

@@ -65,6 +65,12 @@ When either limit is full, the server returns:
 }
 ```
 
+A third cap protects customers from each other: a user's objects
+(`u_<id>_*`) may run at most `DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER=3`
+at once, and the next request is `429` with `Retry-After` for that user only,
+so one customer's slow requests cannot fill the shared pool. The operator and
+system objects are not capped per user.
+
 Set either concurrency value to `0` to disable that app-level limit for local
 experiments. Production and staging deployments should keep explicit limits.
 

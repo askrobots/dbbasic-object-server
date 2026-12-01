@@ -232,6 +232,17 @@ their own tokens:
   Requirements for User Code" above), so the flag alone never hands account
   holders code execution in the container.
 
+Per-customer limits for those users, all in `.env` (`0` turns one off):
+`DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER` (default 3, so one customer
+cannot fill the shared 8 slots), `DBBASIC_USER_MAX_OBJECTS` (100),
+`DBBASIC_USER_MAX_STATE_BYTES` (5 MiB per object) and
+`DBBASIC_USER_MAX_FILES_BYTES` (100 MiB per user). If you set
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` and enforcement is blocked (no
+usable policy, no admin token), the container exits at startup with the
+reason in its log; fix it, or set
+`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` to run unenforced on
+purpose.
+
 Details: [`single-vm-deployment.md`](single-vm-deployment.md#user-objects-and-external-identity)
 and [`permissions-model.md`](permissions-model.md#identity-sources).
 

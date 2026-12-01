@@ -262,7 +262,21 @@ DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
 That flag requests enforcement. The server only makes it effective when the
-readiness checks from `/permissions/status` pass. If recovery, identity, or
+readiness checks from `/permissions/status` pass.
+
+**A blocked request is loud, and the server refuses to start.** Asking for
+enforcement and silently not getting it leaves every request unenforced while
+the operator believes customers are fenced to their own data (the sandbox
+simulation found it visible only in `/identity`). So at startup, when
+enforcement is requested but blocked, the server logs an `ERROR` naming each
+blocker and the fix, and fails to start (the ASGI lifespan reports startup
+failed, so uvicorn exits). To start anyway, unenforced, set
+`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true`; the error is still
+logged and `GET /admin/status` leads with it in `alerts`. Not requesting
+enforcement is unaffected. `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`
+is a different, older override: it enforces despite the blockers.
+
+If recovery, identity, or
 policy readiness is incomplete, the request stays in audit/shadow mode and
 responses continue to follow the pre-enforcement route behavior. Current
 blockers include:

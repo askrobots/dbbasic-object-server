@@ -177,6 +177,7 @@ Response:
     "status": "ok",
     "metrics": {}
   },
+  "alerts": [],
   "inventory": {
     "objects": 4,
     "collections": 2,
@@ -202,7 +203,9 @@ Response:
       "enabled": false,
       "requested": false,
       "blocked": true,
-      "env": "DBBASIC_ENABLE_PERMISSION_ENFORCEMENT"
+      "env": "DBBASIC_ENABLE_PERMISSION_ENFORCEMENT",
+      "blockers": ["Admin recovery token must be configured before enforcement rollout."],
+      "fix": "Fix the listed blockers ..."
     },
     "identity": {
       "trusted_headers_enabled": false,
@@ -244,6 +247,15 @@ Response:
   }
 }
 ```
+
+`alerts` is a list of sentences an operator must read first; it is empty when
+all is well. Today it carries one thing: permission enforcement was requested
+(`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`) but is blocked, so permissions
+are not being enforced. Under `capabilities.permission_enforcement`,
+`blockers` names each reason and `fix` says what to do. A server in that state
+does not start unless `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true`
+(see permissions-model.md), so you see this on a server someone chose to
+start anyway.
 
 If the server is degraded, the route may return `503` with the same response
 shape and `"status": "degraded"`. This route is admin-token gated because it
@@ -1399,9 +1411,11 @@ The admin token (or an admin session behind
 non-admin user whose user id is numeric -- a session, an API key, an
 [identity source](permissions-model.md#identity-sources) user, or a trusted
 header user -- gets the same shape filtered to their own `u_<id>_` objects
-plus system objects; `owner` is that user id string for their objects and
-`"system"` for the rest. Another user's objects are never listed. Anonymous
-callers get `401`.
+plus the system objects that declare `LISTED = True` at module level (none
+do by default); `owner` is that user id string for their objects and
+`"system"` for the rest. Another user's objects, and every system object that
+has not said it is listed, are never shown. Listing is discovery only: it
+changes nothing about who may run an object. Anonymous callers get `401`.
 
 ## Admin Object Inspection
 
@@ -3561,6 +3575,17 @@ sandboxed on this host (`object_sandbox.isolation_status()`: the sandbox
 launcher running workers as a separate user, Landlock ABI >= 4 and not
 running as root, or the development-only
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev`).
+
+**Quotas.** A user may own at most `DBBASIC_USER_MAX_OBJECTS` objects
+(default 100); creating one more is `403` with `"limit": "user_max_objects"`
+and a message naming the variable. State and file quotas are enforced when
+the objects run (see runtime-contract.md "Fairness and quotas"); an
+over-limit `_files.put` through the object-file API is `413`.
+
+**Concurrency.** A user's objects run at most
+`DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER` (default 3) at a time; the next
+request is `429` with `Retry-After` and `"limit": "user_object_executions"`,
+for that user only. The operator is not limited this way.
 
 **Owner rule (fail closed).** A user object `u_<id>_<name>` is read (source,
 state, logs, metadata, files, versions), executed, updated, rolled back and

@@ -198,6 +198,14 @@ DBBASIC_MAX_REQUEST_BYTES=1048576
 DBBASIC_MAX_OBJECT_FILE_BYTES=1048576
 DBBASIC_MAX_CONCURRENT_REQUESTS=64
 DBBASIC_MAX_CONCURRENT_EXECUTIONS=8
+# One customer's user objects may run this many at once (0 = no per-user cap).
+# Over it, that customer alone gets 429; others are unaffected.
+DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER=3
+# Per-customer storage quotas for u_<id>_ objects (0 = unlimited each):
+# objects owned, bytes of one object's state, bytes of all _files storage.
+DBBASIC_USER_MAX_OBJECTS=100
+DBBASIC_USER_MAX_STATE_BYTES=5242880
+DBBASIC_USER_MAX_FILES_BYTES=104857600
 DBBASIC_OBJECT_TIMEOUT_SECONDS=5
 DBBASIC_WORKER_POOL_SIZE=2
 DBBASIC_TRUSTED_IN_PROCESS_OBJECTS=site_home
@@ -286,7 +294,10 @@ DBBASIC_ENABLE_SOURCE_WRITES=true
 To let another app's users call this server with their own
 tokens, set `DBBASIC_IDENTITY_VERIFY_URL` to that app's verify endpoint on
 an internal address. Those users can then run their own `u_<id>_` objects
-and list theirs plus system objects; they are never admin. See
+and list theirs plus the system objects marked `LISTED = True`; they are
+never admin. Their code may call only system objects marked
+`USER_CALLABLE = True`, and each user is held to the concurrency and storage
+limits above (runtime-contract.md "Fairness and quotas"). See
 [`permissions-model.md`](permissions-model.md#identity-sources).
 
 Letting them *write* code is a separate switch,
@@ -322,7 +333,11 @@ DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 That flag is a request, not a blind switch. The server checks the same
 readiness blockers exposed by `/permissions/status`; if the policy is invalid or
 the default role-based policy has no grants, the route stays in audit/shadow
-mode and `permissions.enforcement_blocked` reports `true`.
+mode and `permissions.enforcement_blocked` reports `true`. Because that state
+means customers are not fenced the way you asked, the server logs an `ERROR`
+and **refuses to start** while it lasts; fix the blockers, or set
+`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` to start unenforced on
+purpose (`GET /admin/status` then shows the reason under `alerts`).
 
 For manual recovery or a narrow test, the readiness guard can be bypassed:
 
