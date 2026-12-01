@@ -16,6 +16,7 @@ import hmac
 import html
 import json
 import mimetypes
+import logging
 import os
 import re
 import shutil
@@ -126,6 +127,8 @@ OBJECT_TIMEOUT_SECONDS_ENV = "DBBASIC_OBJECT_TIMEOUT_SECONDS"
 TRUSTED_IN_PROCESS_OBJECTS_ENV = "DBBASIC_TRUSTED_IN_PROCESS_OBJECTS"
 PERMISSION_ENFORCEMENT_ENV = "DBBASIC_ENABLE_PERMISSION_ENFORCEMENT"
 PERMISSION_UNREADY_ENFORCEMENT_ENV = "DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT"
+# Explicit "yes, start even though the enforcement I asked for is blocked".
+ALLOW_BLOCKED_ENFORCEMENT_START_ENV = "DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT"
 PERMISSION_AUDIT_ENV = "DBBASIC_ENABLE_PERMISSION_AUDIT"
 PERMISSION_TRUST_HEADERS_ENV = "DBBASIC_PERMISSION_TRUST_HEADERS"
 REQUIRE_KNOWN_IDENTITY_USERS_ENV = "DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS"
@@ -436,6 +439,7 @@ class KeyedToken:
 _request_limiter = ConcurrencyLimiter()
 _execution_limiter = ConcurrencyLimiter()
 _user_execution_limiter = KeyedConcurrencyLimiter()
+_LOG = logging.getLogger("dbbasic.object_server")
 _metrics = RequestMetrics()
 
 _worker_pool: object_worker_pool.WorkerPool | None = None
@@ -4933,11 +4937,14 @@ def _admin_status_payload() -> dict[str, Any]:
     packages = _admin_package_summaries()
     permissions = _permissions_status_payload()
 
+    enforcement_problem = _permission_enforcement_problem()
     return {
         "status": health["status"],
         "timestamp": health["timestamp"],
         "version": health["version"],
         "station_id": health["station_id"],
+        # Things an operator must read first. Empty when all is well.
+        "alerts": [enforcement_problem] if enforcement_problem else [],
         "health": health,
         "inventory": {
             "objects": health["objects"]["count"],
@@ -5004,6 +5011,8 @@ def _admin_capabilities_payload() -> dict[str, Any]:
             "requested": _permission_enforcement_requested(),
             "blocked": _permission_enforcement_blocked(),
             "env": PERMISSION_ENFORCEMENT_ENV,
+            "blockers": _permission_enforcement_block_reasons(),
+            "fix": _permission_enforcement_fix() if _permission_enforcement_blocked() else None,
         },
         "permission_audit": {
             "enabled": _permission_audit_enabled(),
@@ -13998,6 +14007,70 @@ def _permission_enforcement_blocked() -> bool:
     return _permission_enforcement_requested() and not _permission_enforcement_enabled()
 
 
+def _permission_enforcement_block_reasons() -> list[str]:
+    """Why a requested enforcement is not on (empty when it is on or not asked for)."""
+    if not _permission_enforcement_blocked():
+        return []
+    try:
+        readiness = object_permission_status.enforcement_readiness(
+            base_dir=_data_dir(),
+            permissions=_permission_readiness_inputs(),
+        )
+    except (OSError, ValueError) as exc:
+        return [f"readiness could not be computed: {exc}"]
+    return list(readiness.get("blockers") or ["readiness checks did not pass"])
+
+
+def _permission_enforcement_fix() -> str:
+    return (
+        "Fix the listed blockers (e.g. save a permission policy with PUT /permissions/policy "
+        "or configure the admin token and an identity path; GET /permissions/status shows "
+        "each one), or unset "
+        f"{PERMISSION_ENFORCEMENT_ENV} to run without enforcement on purpose. "
+        f"Emergency only: {PERMISSION_UNREADY_ENFORCEMENT_ENV}=true enforces despite the "
+        f"blockers, and {ALLOW_BLOCKED_ENFORCEMENT_START_ENV}=true starts the server "
+        "anyway, UNENFORCED."
+    )
+
+
+def _permission_enforcement_problem() -> str | None:
+    """The loud sentence for a blocked enforcement, or None when nothing is wrong.
+
+    Asking for DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true and getting no
+    enforcement is the worst kind of failure: the operator believes customers
+    are fenced to their own data, and every request quietly runs unenforced.
+    The sandbox simulation (2026-12-01) found it showed only in /identity.
+    """
+    reasons = _permission_enforcement_block_reasons()
+    if not reasons:
+        return None
+    return (
+        f"{PERMISSION_ENFORCEMENT_ENV}=true but enforcement is BLOCKED, so permissions are "
+        f"NOT being enforced: {'; '.join(reasons)} {_permission_enforcement_fix()}"
+    )
+
+
+def _note_blocked_permission_enforcement() -> str | None:
+    """At boot: log an ERROR for a blocked enforcement. Returns the message
+    when the server must refuse to start (no override set), else None."""
+    try:
+        problem = _permission_enforcement_problem()
+    except Exception:  # noqa: BLE001 - a diagnostic must not itself take the box down
+        return None
+    if problem is None:
+        return None
+    _LOG.error(problem)
+    print(f"[dbbasic] ERROR: {problem}", file=sys.stderr)
+    if _env_enabled(ALLOW_BLOCKED_ENFORCEMENT_START_ENV):
+        print(
+            f"[dbbasic] ERROR: starting anyway because {ALLOW_BLOCKED_ENFORCEMENT_START_ENV}=true; "
+            "the server is running WITHOUT permission enforcement.",
+            file=sys.stderr,
+        )
+        return None
+    return f"Refusing to start: {problem}"
+
+
 def _permission_subject(headers: dict[str, str]) -> object_permissions.PermissionSubject:
     return _permission_identity(headers)[0]
 
@@ -15401,6 +15474,10 @@ async def _handle_lifespan(receive, send) -> None:
             _note_reactions_posture()
             _note_wide_permission_rules()
             _note_user_code_isolation()
+            refusal = _note_blocked_permission_enforcement()
+            if refusal is not None:
+                await send({"type": "lifespan.startup.failed", "message": refusal})
+                return
             await send({"type": "lifespan.startup.complete"})
         elif message["type"] == "lifespan.shutdown":
             await _shutdown_worker_pool()
