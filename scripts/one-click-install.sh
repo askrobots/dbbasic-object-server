@@ -106,7 +106,7 @@ if [[ ! -f "${DATA_DIR}/permissions/policy.json" ]]; then
       'import sys, object_permission_store as s; s.replace_policy(s.starter_policy_payload(), base_dir=sys.argv[1])' \
       "${DATA_DIR}" )
 fi
-systemctl restart dbbasic-object-server
+systemctl restart dbbasic-object-server dbbasic-object-daemon
 
 say "Caddy, for HTTPS on this server's address"
 ADDRESS="${DBBASIC_PUBLIC_ADDRESS:-}"

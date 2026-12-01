@@ -495,8 +495,10 @@ separate things have to be true, and on a stock install none of them is:
   what your handlers do first: state-based reactions (invoice status, books,
   stock) are idempotent, but a replay queues an order email per order.
 - **Scheduled passes** (invoice aging, recurring journals, the biller, the
-  usage rollup, tracking polls) run only in the daemon, `object_daemon.py`.
-  `install.sh` does not create a service for it.
+  usage rollup, tracking polls, and the methods objects schedule for
+  themselves with `_schedule`) run only in the daemon, `object_daemon.py`.
+  `install.sh` installs and starts it as `dbbasic-object-daemon.service`
+  (see "systemd" below); a hand-built VM needs that unit added.
 - **Cron schedules** -- every schedule the shipped packages declare --
   need `croniter`, which is an optional extra and not installed by
   `install.sh` (`.[server]`). Install it into the server's virtualenv with
@@ -617,6 +619,48 @@ Watch logs:
 sudo journalctl -u dbbasic-object-server -f
 ```
 
+### The daemon unit
+
+The background daemon (`object_daemon.py`: scheduled tasks, including the
+methods objects schedule for themselves with `_schedule`, the queue,
+change dispatch, retention and cleanup passes) is a second unit with the
+same user, code, env file and data directory, and no port. `install.sh`
+writes it; on a hand-built VM create
+`/etc/systemd/system/dbbasic-object-daemon.service`:
+
+```ini
+[Unit]
+Description=DBBASIC Object Server daemon (scheduler, queue, background passes)
+After=network-online.target dbbasic-object-server.service
+Wants=network-online.target
+
+[Service]
+User=dbbasic
+Group=dbbasic
+WorkingDirectory=/opt/dbbasic-object-server
+EnvironmentFile=/etc/dbbasic-object-server.env
+ExecStart=/opt/dbbasic-object-server/.venv/bin/python object_daemon.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/dbbasic-object-server
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now dbbasic-object-daemon
+sudo journalctl -u dbbasic-object-daemon -f
+```
+
+Run exactly one daemon per data directory: two would both run every due
+task. Restart it alongside the server after an upgrade or an env change
+(`sudo systemctl restart dbbasic-object-server dbbasic-object-daemon`).
+
 `--no-access-log` keeps successful request lines out of journald. DBBASIC keeps
 the useful application trail in object logs and `/health?metrics=true`, which
 are the surfaces Scroll should read. If access analytics are needed later,
@@ -651,7 +695,7 @@ Core server modules (`object_server.py`, `object_ai.py`, and every other
 cd /opt/dbbasic-object-server
 sudo -u dbbasic git pull --ff-only
 sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
-sudo systemctl restart dbbasic-object-server
+sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 
 **Anything under `packages/<name>/` (objects, schemas, seed data) is
@@ -699,7 +743,7 @@ even a correctly-installed file has no effect until the next restart clears
 that cache:
 
 ```bash
-sudo systemctl restart dbbasic-object-server
+sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 
 To confirm a `packages/` deploy actually landed rather than trusting the

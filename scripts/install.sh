@@ -41,6 +41,7 @@ CODE_DIR="${DBBASIC_CODE_DIR:-/opt/dbbasic-object-server}"
 STATE_DIR="${DBBASIC_STATE_DIR:-/var/lib/dbbasic-object-server}"
 ENV_FILE="${DBBASIC_ENV_FILE:-/etc/dbbasic-object-server.env}"
 UNIT_FILE="/etc/systemd/system/dbbasic-object-server.service"
+DAEMON_UNIT_FILE="/etc/systemd/system/dbbasic-object-daemon.service"
 SERVICE_USER="dbbasic"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
@@ -172,10 +173,38 @@ ReadWritePaths=${STATE_DIR}
 WantedBy=multi-user.target
 EOF
 
+# The background daemon (object_daemon.py): scheduled tasks -- package
+# schedules and the methods objects schedule for themselves with
+# _schedule -- the queue, change dispatch, retention and cleanup passes.
+# Without it a box looks healthy while nothing time-driven ever happens.
+# Same user, code, env file and data dir as the server; no port.
+cat > "${DAEMON_UNIT_FILE}" <<EOF
+[Unit]
+Description=DBBASIC Object Server daemon (scheduler, queue, background passes)
+After=network-online.target dbbasic-object-server.service
+Wants=network-online.target
+
+[Service]
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${CODE_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${CODE_DIR}/.venv/bin/python object_daemon.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=${STATE_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 systemctl daemon-reload
-systemctl enable -q dbbasic-object-server
+systemctl enable -q dbbasic-object-server dbbasic-object-daemon
 # restart, not start: a second run has new code (another release, or a newer main) to load
-systemctl restart dbbasic-object-server
+systemctl restart dbbasic-object-server dbbasic-object-daemon
 
 say "Running filesystem checks"
 set -a; . "${ENV_FILE}"; set +a
@@ -204,4 +233,5 @@ $(printf '\033[1;32mInstalled.\033[0m') Next, deliberate steps (docs/quickstart.
      add apps. Your admin token is in ${ENV_FILE} (DBBASIC_ADMIN_TOKEN).
 
   Watch logs:   journalctl -u dbbasic-object-server -f
+  Daemon logs:  journalctl -u dbbasic-object-daemon -f
 EOF

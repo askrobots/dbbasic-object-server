@@ -45,26 +45,40 @@ services:
       start_period: 10s
       retries: 3
 
-  # OPTIONAL -- object_daemon.py runs the scheduler/queue/event background
-  # worker (see object_daemon.py, docs/runtime-contract.md). It is real,
-  # working code, but it is not wired into the bare-VM systemd installer
-  # either (see scripts/install.sh) -- nothing else in this repo depends on
-  # it running today. Uncomment only if you are using scheduled tasks, queue
-  # messages, or webhook event delivery and want them processed in the
-  # background. It shares the same volumes as object-server so it sees the
-  # same object source and runtime data.
-  #
-  # object-daemon:
-  #   build: .
-  #   image: dbbasic-object-server
-  #   restart: unless-stopped
-  #   env_file:
-  #     - .env
-  #   volumes:
-  #     - objects:/data/objects
-  #     - data:/data/state
-  #   entrypoint: ["scripts/docker-entrypoint.sh"]
-  #   command: ["python", "object_daemon.py"]
+  # The background daemon, object_daemon.py: scheduled tasks (package
+  # schedules and the methods objects schedule for themselves with
+  # _schedule), the queue, change dispatch, retention and cleanup passes.
+  # Same image, same env, same volumes as object-server -- only the command
+  # differs -- so it sees the same object source and data. Without it the
+  # server still answers, but nothing time-driven ever happens: a cache an
+  # object refreshes on a schedule simply goes stale. It publishes no port.
+  # See docs/docker-deployment.md "The daemon".
+  object-daemon:
+    build: .
+    image: dbbasic-object-server
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - objects:/data/objects
+      - data:/data/state
+    # Start after the server is healthy: the server's first boot creates the
+    # data directory and the admin token file the entrypoint would otherwise
+    # race it for.
+    depends_on:
+      object-server:
+        condition: service_healthy
+    command: ["python", "object_daemon.py"]
+    # The image's HEALTHCHECK curls port 8001, which the daemon does not
+    # serve. A running daemon rewrites .daemon_heartbeat in the data dir
+    # every 30s; healthy means it did so in the last two minutes.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime(os.path.join(os.environ.get('DBBASIC_DATA_DIR', '/data/state'), '.daemon_heartbeat')) < 120 else 1)"]
+      interval: 60s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
 
 volumes:
   objects:

@@ -65,11 +65,50 @@ Object source and runtime data persist on the `objects` and `data` named
 volumes declared in `docker-compose.yml`, so `docker compose up --build`
 after a code change keeps existing objects, records, and identity intact.
 
-`docker-compose.yml` includes a commented-out, clearly-labeled optional
-`object-daemon` service for `object_daemon.py` (the scheduler/queue/event
-background worker). It is not required for the app to run; uncomment it
-only if you need scheduled tasks, queue processing, or webhook event
-delivery running in the background.
+`docker compose up` also starts a second service, `object-daemon`: the
+same image running `object_daemon.py` instead of uvicorn. See "The Daemon"
+below.
+
+## The Daemon
+
+`object_daemon.py` is the server's background worker: scheduled tasks
+(the schedules packages declare, and the methods objects schedule for
+themselves with `_schedule(interval_seconds, method_name)`), the queue,
+change dispatch, and the retention and cleanup passes. The HTTP server
+never runs any of these itself, so without the daemon the box answers
+requests while everything time-driven silently stops -- an object that
+refreshes a cache every half hour serves the first copy forever.
+
+In `docker-compose.yml` it is the `object-daemon` service:
+
+- **Same image, same env file, same two volumes** as `object-server`; only
+  the command differs (`python object_daemon.py`). It publishes no port.
+- **Starts after `object-server` is healthy**, so the server's first boot
+  owns creating the data directory and the generated admin token.
+- **Its own health check.** The image's `HEALTHCHECK` curls port 8001,
+  which the daemon does not serve, so the service overrides it: a running
+  daemon rewrites `.daemon_heartbeat` in the data directory every 30
+  seconds, and the check passes while that file is under two minutes old.
+  The same heartbeat is what `GET /daemon/status` reads to report
+  `daemon_not_running`.
+- **Run exactly one.** Two daemons on the same volumes would both run
+  every due task. Do not scale this service.
+
+The scheduler pass needs the `scheduler` trigger object, which the
+`system-triggers` package installs; until it is installed the daemon's
+boot banner says `Scheduler: no scheduler object` and tasks wait. Cron
+schedules also need the optional `croniter` (the `scheduler` extra);
+interval schedules (`_schedule`) and one-time tasks do not.
+
+On Coolify, deploy `docker-compose.yml` as a Compose resource and both
+services come up together. If you deploy the plain `Dockerfile` as an
+application instead, add a second application from the same repository
+with the start command `python object_daemon.py`, the same environment
+variables, and the same two volumes mounted at `/data/objects` and
+`/data/state`, with its health check disabled or pointed at the
+heartbeat as above.
+
+Logs: `docker compose logs -f object-daemon`.
 
 ## Coolify Deployment
 
