@@ -22,6 +22,33 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### One customer's code can no longer break another's (2026-12-01)
+
+Found by a simulated customer probing the wall around customer code.
+
+- **A customer's object could break another customer's object, and see
+  their files.** The wall stopped it reading other customers' files, but not
+  changing their permissions: one line made another customer's object
+  unreadable, and it stopped working. It could also learn the size and age of
+  other customers' files, and which ones existed. Customer code now runs as a
+  separate account on the machine that owns nothing and cannot even look
+  inside the server's data. A tiny, separate starter program, the only part
+  that runs with full rights, creates that account's processes and does
+  nothing else. `05b4a3c`
+- **Customer code needed a newer Linux than most servers have.** With code
+  running as its own account it can no longer interrupt the server, so
+  Ubuntu 24.04's standard kernel is now enough. Without the starter program,
+  customer objects are refused on any kernel rather than run with the hole
+  open. `05b4a3c`
+- **Both ways of installing set this up by themselves.** The Docker image
+  starts the starter program and then runs the server without full rights,
+  with no extra permissions to grant; the server installer adds it as its
+  own locked-down service. `4877ec0` `fc1f209` `912823f`
+- **One gap stays and is reported, not hidden.** In Docker on Ubuntu 24.04,
+  customer code can still send network messages of one kind (UDP); the
+  status check says so. On a server installed with the installer it cannot.
+  `912823f`
+
 ### Code written by users runs behind a wall (2026-12-01)
 
 - **An object could read the server's admin token, other customers' data and
