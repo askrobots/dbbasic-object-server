@@ -146,6 +146,18 @@ def _task_rows_html(tasks, latest_by_task):
                      else '<span class="bad">&#10007; failed</span>')
             last_cell = (f"{badge} <span class=\"muted\">{_esc(last.get('started_at', ''))[:16]}"
                          f" &middot; {_esc(last.get('duration_ms'))}ms</span>")
+        failing = int(task.get("consecutive_failures") or 0)
+        if failing:
+            # The task row itself says it is failing -- true even when the
+            # scheduler_runs collection is not installed.
+            last_cell = (
+                f'<span class="bad">&#10007; failing x{failing}</span> '
+                f'<span class="muted">{_when(task.get("last_error_at"))}</span>'
+                f'<br><code class="muted">{_esc(str(task.get("last_error") or "")[:200])}</code>'
+            )
+        elif task.get("last_error") and last is None:
+            last_cell = (f'{last_cell} <span class="muted">(last error: '
+                         f'{_esc(str(task.get("last_error"))[:120])})</span>')
         status = str(task.get("status") or "")
         toggle = ("pause" if status == "active" else "resume")
         english = describe_schedule(task.get("schedule"), task.get("type"))

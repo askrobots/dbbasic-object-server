@@ -41,6 +41,7 @@ import object_daemon_status
 import object_email
 import object_events
 import object_identity
+import object_logs
 import object_ids
 import object_materialize
 import object_notify
@@ -253,6 +254,7 @@ def process_scheduler(runtime: ObjectRuntime):
         except Exception as e:
             run_error = e
             log(f"Scheduler: {target_id}.{method} failed: {e}", 'ERROR')
+            _log_task_failure(target_id, method, task.get('id'), e)
         _record_scheduler_run(
             task, target_id, method,
             started=run_started,
@@ -264,6 +266,7 @@ def process_scheduler(runtime: ObjectRuntime):
         # Update task
         task['last_run'] = now
         task['run_count'] = task.get('run_count', 0) + 1
+        _stamp_outcome(task, now, run_error)
 
         if task.get('type') == 'onetime':
             task['status'] = 'completed'
@@ -278,6 +281,39 @@ def process_scheduler(runtime: ObjectRuntime):
 # already logged in this process: one WARN per task per daemon start, not
 # one per interval.
 _REPORTED_GONE: set[str] = set()
+
+
+LAST_ERROR_MAX = 500
+
+
+def _stamp_outcome(row, now, failure):
+    """Record a run's outcome on the task row itself.
+
+    A scheduled method that raised, timed out or was killed used to be
+    indistinguishable from a healthy one: run_count went up, nothing else
+    changed. Now the row says so -- last_error, last_error_at and
+    consecutive_failures (reset by the next success; last_error is kept so
+    "it failed once on Tuesday" is still readable).
+    """
+    if failure:
+        row['last_error'] = str(failure)[:LAST_ERROR_MAX]
+        row['last_error_at'] = now
+        row['consecutive_failures'] = int(row.get('consecutive_failures') or 0) + 1
+    elif row.get('consecutive_failures'):
+        row['consecutive_failures'] = 0
+
+
+def _log_task_failure(target_id, method, task_id, failure, base_dir=None):
+    """One line in the TARGET object's own log, where its owner looks."""
+    try:
+        object_logs.append_object_log(
+            str(target_id), 'ERROR',
+            f"Scheduled {method} failed (task {task_id}): {failure}",
+            base_dir or os.environ.get('DBBASIC_DATA_DIR', 'data'),
+            scheduled_task=str(task_id), scheduled_method=str(method),
+        )
+    except Exception:  # noqa: BLE001 - a log line must never break the pass
+        pass
 
 
 def _run_scheduled_method(runtime, obj, key, task, now):
@@ -315,11 +351,13 @@ def _run_scheduled_method(runtime, obj, key, task, now):
         else:
             run_error = ObjectExecutionFailure(result)
             log(f"Scheduler: {target_id}.{method} failed: {run_error}", 'ERROR')
+            _log_task_failure(target_id, method, task_id, run_error)
 
     if error_text is not None:
         if task_id not in _REPORTED_GONE:
             _REPORTED_GONE.add(task_id)
             log(f"Scheduler: task {task_id}: {error_text}", 'WARN')
+            _log_task_failure(target_id, method, task_id, error_text)
     else:
         _record_scheduler_run(
             task, target_id, method,
@@ -343,8 +381,10 @@ def _run_scheduled_method(runtime, obj, key, task, now):
             row['last_run'] = now
             row['run_count'] = row.get('run_count', 0) + 1
             row.pop('error', None)
+            _stamp_outcome(row, now, run_error)
         else:
             row['error'] = error_text
+            _stamp_outcome(row, now, error_text)
         if row.get('next_run') == task.get('next_run'):  # not rescheduled meanwhile
             row['next_run'] = _calculate_next_run(row, after=now)
         state[key] = json.dumps(row)
