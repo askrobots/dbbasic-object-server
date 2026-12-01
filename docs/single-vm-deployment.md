@@ -163,6 +163,12 @@ DBBASIC_DATA_DIR=/var/lib/dbbasic-object-server/data
 DBBASIC_BACKUPS_DIR=/var/lib/dbbasic-object-server/data/backups
 DBBASIC_PACKAGES_DIR=/opt/dbbasic-object-server/packages
 DBBASIC_ENABLE_SOURCE_WRITES=false
+# Non-admin users writing their own u_<id>_ objects. Keep false until user
+# objects run sandboxed -- see "User objects and external identity" below.
+DBBASIC_ENABLE_USER_SOURCE_WRITES=false
+# An external token verifier (e.g. a DRF app's /api/auth/verify/). Unset = off.
+# Must be a trusted internal service: every caller's token is sent to it.
+# DBBASIC_IDENTITY_VERIFY_URL=http://127.0.0.1:8000/api/auth/verify/
 DBBASIC_ENABLE_FILE_WRITES=false
 DBBASIC_ENABLE_PACKAGE_INSTALLS=false
 DBBASIC_ENABLE_PACKAGE_RESTORE=false
@@ -267,6 +273,22 @@ writes:
 ```text
 DBBASIC_ENABLE_SOURCE_WRITES=true
 ```
+
+### User objects and external identity
+
+To let another app's users call this server with their own
+tokens, set `DBBASIC_IDENTITY_VERIFY_URL` to that app's verify endpoint on
+an internal address. Those users can then run their own `u_<id>_` objects
+and list theirs plus system objects; they are never admin. See
+[`permissions-model.md`](permissions-model.md#identity-sources).
+
+Letting them *write* code is a separate switch,
+`DBBASIC_ENABLE_USER_SOURCE_WRITES=true`. **Do not set it until user
+objects run sandboxed** (a separate change). Without that isolation a user
+write is arbitrary Python running with the server's privileges, which is
+the operator's power handed to every account holder.
+`DBBASIC_ENABLE_SOURCE_WRITES` does not imply it and it does not imply
+`DBBASIC_ENABLE_SOURCE_WRITES`.
 
 Leave file writes disabled on public staging until quotas, permissions, and
 content policy are ready for the use case. A controlled operator VM can enable

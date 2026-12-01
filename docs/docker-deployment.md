@@ -173,6 +173,23 @@ UI) rather than relying on the generated value. That gives you a token you
 control and can rotate deliberately, and it is required if you ever need to
 recreate the data volume from a backup.
 
+## User Objects and External Identity
+
+Two variables let another app's users use this server with
+their own tokens:
+
+- `DBBASIC_IDENTITY_VERIFY_URL` -- the app's token verify endpoint (e.g.
+  `http://app:8000/api/auth/verify/` on the Compose network). Unset
+  means off. It must be a trusted internal service: every caller's token is
+  forwarded to it. Verified users are never admin.
+- `DBBASIC_ENABLE_USER_SOURCE_WRITES` -- default `false`. Lets those users
+  create and change their own `u_<id>_` objects. **Only set it once user
+  objects run sandboxed** (a separate change); until then it hands every
+  account holder arbitrary code execution in the container.
+
+Details: [`single-vm-deployment.md`](single-vm-deployment.md#user-objects-and-external-identity)
+and [`permissions-model.md`](permissions-model.md#identity-sources).
+
 ## Performance Defaults
 
 The image is built on `python:3.14-slim`, and `.env.example` sets

@@ -440,6 +440,70 @@ Supported headers:
 Only enable trusted headers behind infrastructure that strips or overwrites
 client-supplied copies.
 
+### Identity sources
+
+An *identity source* is another service vouching for who a caller is
+(`object_identity_sources.py`). It takes the request headers and returns a
+principal -- user id, optional account id, roles, display name -- or nothing.
+Sources are configured from the environment, consulted in order (first answer
+wins), and **fail closed**: an exception, a timeout, a non-200, an oversized,
+redirected or non-JSON answer all mean "not authenticated by this source".
+
+Order of resolution for a request (`_permission_identity`):
+
+1. the admin token -- always wins, and is never forwarded anywhere;
+2. a `dbk_` API key;
+3. a local session (Authorization header or cookie);
+4. configured identity sources, for an Authorization token none of the
+   above recognised (cookies are never forwarded);
+5. trusted headers, when `DBBASIC_PERMISSION_TRUST_HEADERS=true`;
+6. anonymous.
+
+A principal becomes the same `PermissionSubject` a session user gets (user
+id, account id, roles, then project grants and record shares), so the
+permission engine, owner fallback, audit log and the `_identity` an object
+sees treat it exactly like a local user; `GET /identity` reports
+`auth.method` as `identity_source:<name>`. A user id the local registry
+knows and has disabled is refused, as for trusted headers.
+
+**A source can never make anyone admin.** `admin`, `superuser` and every
+role in the policy's `admin_roles` are stripped from what a source says
+(all roles are dropped if the policy cannot be read), upstream flags such as
+`is_staff`/`is_superuser` are not read, and the operator gates (admin
+token, admin session) never consult sources. Note that a policy's own
+`user_roles` entry for that user id still applies -- that is the operator
+granting it, not the upstream.
+
+The user id must be a positive decimal integer, because it is the `u_<id>_`
+object namespace (see [User objects](http-api-contract.md#user-objects-non-admin-callers)).
+A source answering anything else has authenticated nobody.
+
+The first source is `http_verify`:
+
+```text
+DBBASIC_IDENTITY_VERIFY_URL=http://app-internal:8000/api/auth/verify/
+```
+
+Off when unset. For a request carrying `Authorization: Token ...` (or
+`Bearer ...`) it sends that header verbatim in a `GET` with
+`Accept: application/json` to the URL (3 s socket timeout, 64 KiB response
+cap, no redirects followed, no proxy), and maps an HTTP 200 JSON body
+`{"user_id": <int|str>, "username": "..."}` (optional `account_id`,
+`roles`) to a principal. Answers are cached 60 s when positive and 10 s when
+negative, keyed by a SHA-256 of the header value -- raw tokens are never
+stored or logged -- in a cache bounded to 4,096 entries; at most 8 verify
+calls are in flight at once and a request past that is simply not
+authenticated. The lookup runs in a thread before routing so a slow upstream
+never blocks the event loop.
+
+**Point it only at a trusted internal service you control.** Every caller's
+credential is sent to it, and whatever it answers is believed. Only `http`
+and `https` URLs are accepted; anything else configures no source.
+
+Because the verify service's user ids share the numeric id space with the
+local identity registry, a box should use one or the other as the owner of
+`u_<id>_` objects, not both.
+
 The server can also mint DBBASIC identity sessions:
 
 ```http

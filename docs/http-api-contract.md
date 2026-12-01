@@ -1381,6 +1381,15 @@ Response:
 Clients should accept either a top-level list or an object with an `objects`
 field. New server code should prefer the object form above.
 
+The admin token (or an admin session behind
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES`) lists every object. A signed-in
+non-admin user whose user id is numeric -- a session, an API key, an
+[identity source](permissions-model.md#identity-sources) user, or a trusted
+header user -- gets the same shape filtered to their own `u_<id>_` objects
+plus system objects; `owner` is that user id string for their objects and
+`"system"` for the rest. Another user's objects are never listed. Anonymous
+callers get `401`.
+
 ## Admin Object Inspection
 
 `/objects` remains the runtime surface: object execution and public object
@@ -3504,6 +3513,58 @@ entry, and the object can be executed immediately through
 `GET/POST/PUT/DELETE /objects/{object_id}`. Existing object IDs return `409`.
 The `description` field is stored in source-change details for tools like
 Scroll.
+
+### User objects (non-admin callers)
+
+A signed-in user who is not the operator (for example an app user
+whose `Authorization: Token <token>` an
+[identity source](permissions-model.md#identity-sources) verified) creates
+objects in their own namespace only:
+
+```http
+POST /objects
+Authorization: Token <user-token>
+Content-Type: application/json
+
+{"name": "hello", "code": "def GET(request):\n    return {\"hi\": 1}\n"}
+```
+
+```json
+{"status": "ok", "object_id": "u_1_hello", "message": "Object created: u_1_hello", "version_id": 1}
+```
+
+The source lands at `users/<user_id>/<name>.py`. The user id must be a
+positive integer (it is the namespace). An explicit `object_id` or
+`owner_user_id` is accepted only when it names the caller's own namespace;
+any other value is `403`, never silently rewritten. `author` in the body is
+ignored for non-admin callers: versions record the user id.
+
+User source writes (create, `PUT ?source=true`, rollback,
+`DELETE ?destroy=true`) need `DBBASIC_ENABLE_USER_SOURCE_WRITES=true`, a
+switch separate from the operator's `DBBASIC_ENABLE_SOURCE_WRITES`. With it
+off the answer is `403` naming the variable. **Enable it only once user
+objects run sandboxed** (a separate change); until then a user write puts
+untrusted Python on the box. The server has a marked check point
+(`_user_code_isolation_error` in `object_server.py`) where that isolation
+will be required.
+
+**Owner rule (fail closed).** A user object `u_<id>_<name>` is read (source,
+state, logs, metadata, files, versions), executed, updated, rolled back and
+destroyed only by user `<id>` and by the operator. Every other caller --
+another user, an anonymous request, a token nobody could verify -- gets
+exactly the answer a missing object gets:
+
+```json
+{"status": "error", "error": "Object not found: u_1_hello", "correlation_id": "..."}
+```
+
+with status `404`, decided from the id alone before any file is touched, so
+neither the body nor the timing reveals whether the object exists. (404 was
+chosen over 403 for that reason.) This rule applies whether or not
+permission enforcement is on, and runs before it; with enforcement on, the
+permission engine's own checks still apply to the owner afterwards. System
+objects are unaffected: their execution follows the usual permission rules
+and their introspection stays admin-only.
 
 ## Execute Object
 
