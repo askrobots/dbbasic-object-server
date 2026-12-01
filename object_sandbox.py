@@ -686,7 +686,7 @@ def _scrub(text: str, path: str) -> str:
     return text
 
 
-def user_traceback(exc: BaseException, path: str) -> str:
+def user_traceback(exc: BaseException, path: str, source: str | None = None) -> str:
     """The part of a failure a customer may see: only frames from their own
     source file, named by file name (not the server's data directory) with
     their own line numbers. Server frames and paths (/opt/..., /data/...)
@@ -694,13 +694,19 @@ def user_traceback(exc: BaseException, path: str) -> str:
     import os
 
     name = os.path.basename(path)
+    source_lines = source.splitlines() if isinstance(source, str) else []
     lines: list[str] = []
     for frame in traceback.extract_tb(exc.__traceback__):
         if frame.filename != path:
             continue
         lines.append(f'  File "{name}", line {frame.lineno}, in {frame.name}')
-        if frame.line:
-            lines.append(f"    {frame.line.strip()}")
+        # The worker cannot read the file back (the wall); the source it was
+        # handed is the same text.
+        text = frame.line
+        if not text and frame.lineno and 0 < frame.lineno <= len(source_lines):
+            text = source_lines[frame.lineno - 1]
+        if text:
+            lines.append(f"    {text.strip()}")
     if isinstance(exc, SyntaxError) and exc.lineno:
         lines.append(f'  File "{name}", line {exc.lineno}')
     if not lines:
@@ -728,7 +734,7 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
         except Exception as exc:
             raise ObjectLoadError(
                 f"Failed to load object {object_id}: "
-                f"{type(exc).__name__}: {_scrub(str(exc), path)}\n{user_traceback(exc, path)}"
+                f"{type(exc).__name__}: {_scrub(str(exc), path)}\n{user_traceback(exc, path, source)}"
             ) from exc
         # Helpers are injected after the module body runs, as PythonObject does.
         module._state_manager = StateManagerProxy(channel, "state", 0)
@@ -751,7 +757,7 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
         except Exception as exc:
             raise ObjectMethodExecutionError(
                 f"{method_name} failed for object {object_id}: "
-                f"{type(exc).__name__}: {_scrub(str(exc), path)}\n{user_traceback(exc, path)}"
+                f"{type(exc).__name__}: {_scrub(str(exc), path)}\n{user_traceback(exc, path, source)}"
             ) from exc
     except BaseException as exc:
         return {
