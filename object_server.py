@@ -217,6 +217,7 @@ SENSITIVE_GET_FLAGS = {
     "versions",
     "files",
     "file",
+    "schedules",
 }
 RECORD_EVENT_TYPES = {
     "create": "collection.record.created",
@@ -6328,6 +6329,18 @@ async def _handle_object_get(
         await _handle_object_file_get(send, object_id, query)
         return
 
+    if query.get("schedules") == "true":
+        if await _send_permission_denied_if_needed(
+            send,
+            headers,
+            object_permissions.STATE,
+            object_id=object_id,
+            method="GET",
+        ):
+            return
+        await _handle_object_schedules_get(send, object_id)
+        return
+
     if query.get("metadata") == "true":
         if await _send_permission_denied_if_needed(
             send,
@@ -6400,6 +6413,16 @@ async def _handle_object_state_get(send, object_id: str) -> None:
             "object_id": object_id,
             "state": state,
         },
+    )
+
+
+async def _handle_object_schedules_get(send, object_id: str) -> None:
+    """The owner's view of their object's self-scheduled methods."""
+    tasks = await asyncio.to_thread(
+        object_schedule.list_object_tasks, object_id, base_dir=_data_dir()
+    )
+    await _send_json(
+        send, {"status": "ok", "object_id": object_id, "schedules": tasks}
     )
 
 

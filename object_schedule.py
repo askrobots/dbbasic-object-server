@@ -234,6 +234,35 @@ def unschedule(
     return _manager(base_dir).modify(change)
 
 
+def list_object_tasks(object_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """What an object has scheduled for itself, for its owner to read.
+
+    Only the fields an owner needs: which method, how often, when it next
+    and last ran, how many times, and the last error if the daemon recorded
+    one. No ids of other objects, no actor names.
+    """
+    manager = _manager(base_dir)
+    manager.reload()
+    out: list[dict[str, Any]] = []
+    for _key, row in _rows(manager.get_all()):
+        if row.get("kind") != TASK_KIND or row.get("object_id") != object_id:
+            continue
+        item = {
+            "method": row.get("method"),
+            "status": row.get("status"),
+            "interval_seconds": row.get("interval_seconds"),
+            "next_run": row.get("next_run"),
+            "last_run": row.get("last_run"),
+            "run_count": row.get("run_count", 0),
+        }
+        last_error = row.get("last_error") or row.get("error")
+        if last_error:
+            item["last_error"] = str(last_error)[:500]
+        out.append(item)
+    out.sort(key=lambda item: str(item["method"]))
+    return out
+
+
 def remove_object_tasks(object_id: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> int:
     """Everything an object scheduled for itself, gone with the object."""
     return unschedule(object_id, None, base_dir=base_dir)

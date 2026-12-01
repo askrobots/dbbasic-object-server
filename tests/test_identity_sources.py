@@ -632,3 +632,60 @@ def test_admin_create_and_source_gate_unchanged(box, monkeypatch):
     )
     assert status == 403
     assert "DBBASIC_ENABLE_SOURCE_WRITES" in payload["error"]
+
+
+# --- owners see their own schedules -------------------------------------------
+
+
+def test_owner_sees_their_schedules_and_nobody_else_does(box):
+    import object_schedule
+
+    assert _create("hello", HELLO, "tok-user-1")[0] == 201
+    assert _create("other", HELLO, "tok-user-2")[0] == 201
+    data_dir = str(box.parent / "data")
+    object_schedule.schedule("u_1_hello", "refresh", 120, base_dir=data_dir, now=1000)
+    object_schedule.schedule("u_1_hello", "tick", 300, base_dir=data_dir, now=1000)
+    object_schedule.schedule("u_2_other", "secret_job", 600, base_dir=data_dir, now=1000)
+    # a daemon-recorded failure shows up as last_error
+    manager = object_schedule._manager(data_dir)
+
+    def mark(state):
+        key = object_schedule.task_key("u_1_hello", "tick")
+        row = json.loads(state[key])
+        row.update({"last_run": 1300, "run_count": 2, "last_error": "ValueError: boom"})
+        state[key] = json.dumps(row)
+
+    manager.modify(mark)
+
+    status, _, payload = request(
+        "/objects/u_1_hello", query_string="schedules=true", headers=tok("tok-user-1")
+    )
+    assert status == 200, payload
+    rows = {row["method"]: row for row in payload["schedules"]}
+    assert set(rows) == {"refresh", "tick"}
+    assert rows["refresh"]["interval_seconds"] == 120
+    assert rows["refresh"]["next_run"] == 1120
+    assert rows["refresh"]["last_run"] is None and rows["refresh"]["run_count"] == 0
+    assert "last_error" not in rows["refresh"]
+    assert rows["tick"]["last_error"] == "ValueError: boom"
+    assert rows["tick"]["run_count"] == 2
+    assert "secret_job" not in json.dumps(payload)
+
+    # user 2 cannot see user 1's schedules, nor tell the object exists
+    real = request("/objects/u_1_hello", query_string="schedules=true", headers=tok("tok-user-2"))
+    ghost = request("/objects/u_1_nothere", query_string="schedules=true", headers=tok("tok-user-2"))
+    assert real[0] == ghost[0] == 404
+    assert request("/objects/u_1_hello", query_string="schedules=true")[0] in {401, 403, 404}
+
+    # the operator can
+    status, _, payload = request(
+        "/objects/u_1_hello", query_string="schedules=true", headers=auth_headers()
+    )
+    assert status == 200 and len(payload["schedules"]) == 2
+
+    # an object with none says so
+    status, _, payload = request(
+        "/objects/u_2_other", query_string="schedules=true", headers=tok("tok-user-2")
+    )
+    assert status == 200
+    assert [row["method"] for row in payload["schedules"]] == ["secret_job"]
