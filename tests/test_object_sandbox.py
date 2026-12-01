@@ -598,3 +598,59 @@ def test_admin_capabilities_report_whether_user_code_can_run(tmp_path, monkeypat
     report = body["capabilities"]["user_code_isolation"]
     assert report["available"] is False and "Landlock" in report["reason"]
     assert report["uid_separation"] is True and "udp" in report
+
+
+# --- what a customer sees when their own code fails --------------------------
+
+_BOOM_SOURCE = (
+    "def helper(x):\n"
+    "    return 1 / x\n"
+    "\n"
+    "def GET(request):\n"
+    "    return helper(0)\n"
+)
+
+
+def test_user_object_error_shows_only_their_own_frames(monkeypatch, tmp_path):
+    from runtime_modes import configure, run_object, write_object
+
+    _, root = configure(monkeypatch, tmp_path)
+    path = write_object(root, "u_1_boom", _BOOM_SOURCE)
+    result = run_object("spawn", root, "u_1_boom")
+    assert result.ok is False
+    message = result.error.message
+    assert "ZeroDivisionError: division by zero" in message
+    # their own frames, with their own line numbers, by file name only
+    assert 'File "boom.py", line 5, in GET' in message
+    assert 'File "boom.py", line 2, in helper' in message
+    assert "return 1 / x" in message
+    # nothing of the server: no paths, no server modules
+    for leak in (str(tmp_path), str(path.parent), "object_sandbox", "python_object_runtime", ".py\", line", "site-packages"):
+        if leak == ".py\", line":
+            continue
+        assert leak not in message, leak
+    assert str(root) not in result.error.traceback
+    assert "object_sandbox" not in result.error.traceback
+
+
+def test_user_object_syntax_error_does_not_leak_the_path(monkeypatch, tmp_path):
+    from runtime_modes import configure, run_object, write_object
+
+    _, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_1_bad", "def GET(request:\n    return 1\n")
+    result = run_object("spawn", root, "u_1_bad")
+    assert result.ok is False
+    assert "SyntaxError" in result.error.message
+    assert str(tmp_path) not in result.error.message
+    assert "object_sandbox" not in result.error.message
+
+
+def test_system_object_error_keeps_full_traceback(monkeypatch, tmp_path):
+    from runtime_modes import configure, run_object, write_object
+
+    _, root = configure(monkeypatch, tmp_path)
+    write_object(root, "system_boom", _BOOM_SOURCE)
+    result = run_object("in_process", root, "system_boom")
+    assert result.ok is False
+    assert "python_object_runtime" in result.error.message
+    assert "system/boom.py" in result.error.message

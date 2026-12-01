@@ -667,6 +667,37 @@ def _worker_boot(channel: _WorkerChannel, config: dict[str, Any]) -> dict[str, A
     return {"abi": 0}
 
 
+def _scrub(text: str, path: str) -> str:
+    """Hide the absolute path of the user's own file in free text."""
+    import os
+
+    if path and path != os.path.basename(path):
+        text = text.replace(path, os.path.basename(path))
+    return text
+
+
+def user_traceback(exc: BaseException, path: str) -> str:
+    """The part of a failure a customer may see: only frames from their own
+    source file, named by file name (not the server's data directory) with
+    their own line numbers. Server frames and paths (/opt/..., /data/...)
+    are left out; the exception line itself is added by the caller."""
+    import os
+
+    name = os.path.basename(path)
+    lines: list[str] = []
+    for frame in traceback.extract_tb(exc.__traceback__):
+        if frame.filename != path:
+            continue
+        lines.append(f'  File "{name}", line {frame.lineno}, in {frame.name}')
+        if frame.line:
+            lines.append(f"    {frame.line.strip()}")
+    if isinstance(exc, SyntaxError) and exc.lineno:
+        lines.append(f'  File "{name}", line {exc.lineno}')
+    if not lines:
+        return ""
+    return "Traceback (most recent call last):\n" + "\n".join(lines) + "\n"
+
+
 def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[str, Any]:
     import types
 
@@ -686,8 +717,8 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
             exec(compile(source, path, "exec"), module.__dict__)
         except Exception as exc:
             raise ObjectLoadError(
-                f"Failed to load object {object_id} from {path}: "
-                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                f"Failed to load object {object_id}: "
+                f"{type(exc).__name__}: {_scrub(str(exc), path)}\n{user_traceback(exc, path)}"
             ) from exc
         # Helpers are injected after the module body runs, as PythonObject does.
         module._state_manager = StateManagerProxy(channel, "state", 0)
@@ -710,7 +741,7 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
         except Exception as exc:
             raise ObjectMethodExecutionError(
                 f"{method_name} failed for object {object_id}: "
-                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                f"{type(exc).__name__}: {_scrub(str(exc), path)}\n{user_traceback(exc, path)}"
             ) from exc
     except BaseException as exc:
         return {
@@ -719,7 +750,7 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
             "error": {
                 "type": type(exc).__name__,
                 "message": str(exc),
-                "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+                "traceback": "",  # the message carries the customer-safe frames
             },
         }
     try:
