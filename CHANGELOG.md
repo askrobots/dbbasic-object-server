@@ -33,7 +33,61 @@ Everything after the `2026.11v3` tag.
   the network, and reaches its own saved data only by asking the server. On a
   server whose Linux is too old to build that wall (Linux 6.12 or newer is
   needed), customer objects are refused with a clear message instead of
-  running unprotected. `f23d321`
+  running unprotected. `6e2b999` `c0a7533` `e35290a`
+- **Turning on "customers may write their own objects" could hand them the
+  server before that wall existed.** That switch is now refused wherever
+  customer objects cannot run behind the wall, whatever the setting says.
+  `b8bb698`
+
+### Another web app's users can use their own objects (2026-12-01)
+
+Found by pointing the askrobots web app, unchanged, at this server and running
+its own pages and client against it.
+
+- **A web app's signed-in users were turned away.** The server only knew its
+  own admin token and accounts. It can now ask a trusted app "whose token is
+  this?" (an identity source; the first asks a Django-style verify address),
+  remembers the answer briefly, and never treats such a user as an admin.
+  `de102a9` `913e2e5`
+- **Objects a user created landed in the shared space.** A user's objects are
+  now named for them (`u_<id>_<name>`), and only that user (or an admin) can
+  see, run, change or delete them; anyone else is told the object does not
+  exist, the same answer as for one that never did. `de102a9`
+- **Deleting an object through the API ran the object instead of deleting
+  it**, so an object with its own DELETE method would have run that and kept
+  existing. `DELETE ?destroy=true` now removes the object, keeps its history
+  so it can be brought back, and stops anything it had scheduled. `5003ace`
+
+### Objects moved from the old askrobots server keep working (2026-12-01)
+
+All 73 objects of the server this one replaces were run on both, side by side.
+
+- **Counters, stored files and objects calling other objects broke.** Objects
+  get the three helpers the old server gave them: an exact counter that
+  never loses a count when two requests arrive together, a small file store of
+  their own, and a way to call another object (a customer's object can call
+  its own or the shop's objects, never another customer's). `80704e9`
+  `a15924c`
+- **Dashboards that refresh themselves stopped refreshing.** Objects can
+  schedule their own work again ("every 30 seconds, refresh the weather");
+  the background worker now runs in every deployment, and customer objects
+  have a slower minimum and a cap on how much they schedule. `088c738`
+  `091927f`
+- **Two things happening at the same moment could lose one of them.** When two
+  requests recorded an event at once, one event was lost; now neither is.
+  `4978b23`
+- **Moving a shop's objects needed hand work.** A migration tool copies them
+  from the old server with their saved data and full history, checks every
+  one afterwards, and changes nothing until told to. `06a6057`
+
+### Running it in Docker (2026-12-01)
+
+- **Object calls ran about 9 a second out of the box.** The image now uses a
+  newer Python and keeps four warm workers ready: about 2,000 a second on the
+  same machine. `f032772`
+- **Building from a working copy produced a 6.6 GB image** full of local tool
+  files; it is back to about 280 MB. An optional "tools" image adds the few
+  libraries some older objects need (images, YAML, web requests). `b43cd8e`
 
 ### Money rules the owner decided (2026-11-30)
 
