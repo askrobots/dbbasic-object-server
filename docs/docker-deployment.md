@@ -183,6 +183,22 @@ measured roughly 1,700 req/s on Python 3.12 and 2,000 req/s on 3.14. Isolation
 and the timeout are unchanged. Set the pool to `0` to turn it off; see
 [`traffic-limits.md`](traffic-limits.md#warm-worker-pool).
 
+## Optional Tools Image
+
+The default image is the stdlib-only server. Objects ported from older
+servers sometimes import a few third-party libraries (images, YAML, HTTP).
+For those, build the `tools` target, which adds pinned `pillow`, `pyyaml` and
+`requests` on top of the same server (about 40 MB more):
+
+```bash
+docker build --target tools -t dbbasic-object-server:tools .
+```
+
+`docker build .` and `docker-compose.yml` still build the default image.
+Heavy OCR and machine-learning stacks (tesseract, paddle, easyocr, opencv)
+are deliberately left out: run them as their own service and call it from an
+object.
+
 ## See Also
 
 For everything not specific to Docker -- write gates, package installs,

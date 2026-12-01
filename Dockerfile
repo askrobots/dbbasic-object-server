@@ -4,7 +4,7 @@
 # (scripts/install.sh, docs/single-vm-deployment.md). See
 # docs/docker-deployment.md for the full story, especially what ships baked
 # into this image versus what must live on a mounted volume.
-FROM python:3.14-slim
+FROM python:3.14-slim AS app
 
 # curl is added deliberately, only so the HEALTHCHECK below can make a plain
 # HTTP call to /health without pulling in a Python HTTP client at build time.
@@ -59,3 +59,19 @@ ENTRYPOINT ["scripts/docker-entrypoint.sh"]
 # network namespace means Docker's port mapping / Coolify's proxy need
 # 0.0.0.0 to reach this process at all.
 CMD ["uvicorn", "object_server:app", "--host", "0.0.0.0", "--port", "8001"]
+
+# Optional "tools" image: the same server plus the few third-party libraries
+# that ported tool objects import (image work, YAML, HTTP). The server itself
+# stays stdlib-only; build this only if you run such objects:
+#   docker build --target tools -t dbbasic-object-server:tools .
+# Heavy OCR/ML stacks (tesseract, paddle, easyocr, opencv) are deliberately not
+# here: run them as their own service. Pins are exact so rebuilds match.
+FROM app AS tools
+USER root
+RUN python -m pip install --no-cache-dir \
+        "pillow==12.0.0" "pyyaml==6.0.3" "requests==2.32.5"
+USER dbbasic
+
+# The default image (`docker build .`, docker-compose.yml) is the stdlib-only
+# server above: Docker builds the LAST stage unless told otherwise.
+FROM app

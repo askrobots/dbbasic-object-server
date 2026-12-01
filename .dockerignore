@@ -12,6 +12,7 @@ objects/
 .git/
 .github/
 .venv/
+.venv*/
 venv/
 __pycache__/
 *.py[cod]
@@ -27,3 +28,8 @@ build/
 
 tests/
 docs/
+# Local tool state (agent worktrees, settings): never part of the image.
+.claude/
+# Build output of any local native experiments (Rust target dirs, C build dirs).
+**/target/
+**/build/
