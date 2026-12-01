@@ -118,6 +118,7 @@ MAX_REQUEST_BYTES_ENV = "DBBASIC_MAX_REQUEST_BYTES"
 MAX_OBJECT_FILE_BYTES_ENV = "DBBASIC_MAX_OBJECT_FILE_BYTES"
 MAX_CONCURRENT_REQUESTS_ENV = "DBBASIC_MAX_CONCURRENT_REQUESTS"
 MAX_CONCURRENT_EXECUTIONS_ENV = "DBBASIC_MAX_CONCURRENT_EXECUTIONS"
+MAX_CONCURRENT_EXECUTIONS_PER_USER_ENV = "DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER"
 RATE_LIMIT_REQUESTS_ENV = "DBBASIC_RATE_LIMIT_REQUESTS"
 RATE_LIMIT_WINDOW_SECONDS_ENV = "DBBASIC_RATE_LIMIT_WINDOW_SECONDS"
 RATE_LIMIT_TRUST_PROXY_HEADERS_ENV = "DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS"
@@ -203,6 +204,10 @@ DEFAULT_MAX_REQUEST_BYTES = 1_048_576
 DEFAULT_MAX_OBJECT_FILE_BYTES = DEFAULT_MAX_REQUEST_BYTES
 DEFAULT_MAX_CONCURRENT_REQUESTS = 64
 DEFAULT_MAX_CONCURRENT_EXECUTIONS = 8
+# 3 of the default 8: three users can saturate the pool, one cannot. A single
+# customer rarely needs more than a few overlapping requests to their own code.
+DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_USER = 3
+USER_EXECUTION_RETRY_AFTER_SECONDS = 1
 DEFAULT_RATE_LIMIT_REQUESTS = 0
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
 DEFAULT_OBJECT_TIMEOUT_SECONDS = 0.0
@@ -379,8 +384,58 @@ class ConcurrencyLimiter:
         }
 
 
+class KeyedConcurrencyLimiter:
+    """Per-key (per-user) non-queueing concurrency cap.
+
+    The global execution cap is a shared pool: one customer's slow requests
+    could fill all of it and every other customer got "Server is busy". This
+    caps what one user may hold, so the pool is only ever exhausted by many
+    users, not by one.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, int] = {}
+
+    def try_acquire(self, key: str, limit: int) -> "KeyedToken | None":
+        if limit <= 0:
+            return KeyedToken(None, key)
+        with self._lock:
+            if self._in_flight.get(key, 0) >= limit:
+                return None
+            self._in_flight[key] = self._in_flight.get(key, 0) + 1
+        return KeyedToken(self, key)
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            count = self._in_flight.get(key, 0) - 1
+            if count > 0:
+                self._in_flight[key] = count
+            else:
+                self._in_flight.pop(key, None)
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._in_flight)
+
+
+class KeyedToken:
+    def __init__(self, limiter: KeyedConcurrencyLimiter | None, key: str) -> None:
+        self._limiter = limiter
+        self._key = key
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        if self._limiter is not None:
+            self._limiter.release(self._key)
+
+
 _request_limiter = ConcurrencyLimiter()
 _execution_limiter = ConcurrencyLimiter()
+_user_execution_limiter = KeyedConcurrencyLimiter()
 _metrics = RequestMetrics()
 
 _worker_pool: object_worker_pool.WorkerPool | None = None
@@ -3399,6 +3454,10 @@ def _health_payload(*, include_metrics: bool) -> dict[str, Any]:
         "capacity": {
             "requests": _request_limiter.snapshot(_max_concurrent_requests()),
             "object_executions": _execution_limiter.snapshot(_max_concurrent_executions()),
+            "user_object_executions": {
+                "max_per_user": _max_concurrent_executions_per_user(),
+                "in_flight_by_user": _user_execution_limiter.snapshot(),
+            },
         },
         "config": {
             "source_writes_enabled": _env_enabled(SOURCE_WRITES_ENV),
@@ -7440,9 +7499,37 @@ async def _execute_object_method(
     ):
         return
 
+    # Fairness: a user object counts against its OWNER's cap before it takes
+    # a slot from the shared pool, so one customer's flood is refused with a
+    # 429 aimed at that customer and never fills the pool for everyone else.
+    # System and package objects (admin code) are not capped per user.
+    user_token = None
+    parsed_owner = object_namespace.parse_user_object_id(object_id)
+    if parsed_owner is not None and not _is_admin_caller(headers):
+        user_limit = _max_concurrent_executions_per_user()
+        user_token = _user_execution_limiter.try_acquire(str(parsed_owner[0]), user_limit)
+        if user_token is None:
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": (
+                        f"Too many concurrent executions for user {parsed_owner[0]}"
+                    ),
+                    "limit": "user_object_executions",
+                    "max_concurrent": user_limit,
+                    "retry_after": USER_EXECUTION_RETRY_AFTER_SECONDS,
+                },
+                status=429,
+                headers=[("retry-after", str(USER_EXECUTION_RETRY_AFTER_SECONDS))],
+            )
+            return
+
     execution_limit = _max_concurrent_executions()
     execution_token = _execution_limiter.try_acquire(execution_limit)
     if execution_token is None:
+        if user_token is not None:
+            user_token.release()
         await _send_capacity_error(
             send,
             limit_name="object_executions",
@@ -7484,6 +7571,8 @@ async def _execute_object_method(
         _append_execution_log(result)
     finally:
         execution_token.release()
+        if user_token is not None:
+            user_token.release()
 
     if result.ok:
         await _send_object_response(send, result.result)
@@ -14764,6 +14853,17 @@ def _primary_objects_dir() -> str:
 
 def _max_concurrent_requests() -> int:
     return _env_int(MAX_CONCURRENT_REQUESTS_ENV, DEFAULT_MAX_CONCURRENT_REQUESTS)
+
+
+def _max_concurrent_executions_per_user() -> int:
+    """0 disables; unset or garbage gives the default (3)."""
+    raw = os.environ.get(MAX_CONCURRENT_EXECUTIONS_PER_USER_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_USER
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_USER
 
 
 def _max_concurrent_executions() -> int:
