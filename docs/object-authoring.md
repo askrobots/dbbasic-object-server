@@ -88,6 +88,54 @@ pool workers and spawned processes. A non-numeric existing value raises
 `data/logs/{object_id}/log.tsv`. The active log is plain TSV. Rotated logs are
 gzip-compressed by default and can still be read by the server.
 
+### `_files`: per-object file storage
+
+```python
+_files.put(filename, content: bytes) -> None      # create or replace
+_files.get(filename) -> bytes                     # FileNotFoundError if missing
+_files.delete(filename) -> None                   # a missing file is not an error
+_files.list() -> [{"name": str, "size": int, "modified": float}, ...]
+_files.exists(filename) -> bool
+_files.files_dir                                  # pathlib.Path of the directory
+```
+
+Files live in `<DBBASIC_DATA_DIR>/files/<object_id>/` and are the same files
+the HTTP object-file API serves (`object_files.py` does all path handling).
+Each object's `_files` is bound to its own object id and cannot name another's.
+Names may contain `/` subdirectories; `..`, absolute paths, NUL, empty names
+and symlinks that leave the directory raise `ValueError`. `put` accepts bytes
+only (`TypeError` otherwise) and refuses content larger than
+`DBBASIC_MAX_OBJECT_FILE_BYTES` (default 1 MiB, the same limit as the HTTP
+file API) with `ValueError`. `list()` includes files in subdirectories (names
+are relative, `a/b.txt`); the old server listed only the top level.
+
+### `_runtime`: calling another object
+
+```python
+other = _runtime.load_object("tools_ocr")        # an object id, not a path
+result = other.execute("POST", {"image": "..."}) # whatever the method returns
+other.state_manager, other.file_manager, other.logger, other.object_id
+```
+
+Ids resolve exactly as for HTTP requests (`object_namespace.resolve_object_id`).
+Paths such as `examples/x.py` are not accepted. Errors, all subclasses of
+`object_runtime_helpers.CompositionError`: `CompositionNotFoundError`
+(`LookupError`), `CompositionDeniedError` (`PermissionError`) and
+`CompositionDepthError`.
+
+Namespace rule (fail closed): an object in a user namespace (`u_<uid>_...`)
+may load only objects in its own namespace (`u_<same uid>_...`) and non-user
+(system or package) objects. It can never load `u_<other>_*`; the refusal is
+the same whether or not the target exists. Non-user objects may load any
+object. The loaded object runs inside the caller's process with the caller's
+isolation (pool worker, spawned child, or in-process) and its own `_files` and
+`_state_manager`. A locked check may not load objects at all.
+
+Call depth is limited to `object_runtime_helpers.MAX_COMPOSITION_DEPTH` (8)
+nested executions per call chain, counting the outermost request; an object
+that calls itself, or A -> B -> A, fails with `CompositionDepthError`. This is
+not a sandbox: an object can still import modules and touch the filesystem.
+
 ## Default Storage And Integrations
 
 The default DBBASIC object should not need a separate database. Source, state,

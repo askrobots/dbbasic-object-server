@@ -64,9 +64,12 @@ obj.state_manager
 obj.execute(method, payload)
 ```
 
-Loaded object modules receive `_logger` and `_state_manager`. The current public
-runtime injects a minimal state manager with `get`, `set`, `get_all`, and
-`reload`.
+Loaded object modules receive `_logger`, `_state_manager` (`get`, `set`,
+`increment`, `get_all`, `reload`), `_files` and `_runtime`. A loaded object also
+exposes `obj.file_manager`. See "Runtime Helpers" in
+[object-authoring.md](object-authoring.md) for `_files` and `_runtime`; they are
+injected by `PythonObject`, so they behave identically in-process, in warm pool
+workers and in spawned children.
 
 ## Storage Boundary
 

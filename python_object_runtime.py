@@ -15,6 +15,7 @@ from types import ModuleType
 from typing import Any
 
 import object_logs
+import object_runtime_helpers
 import object_state
 from object_versions import DEFAULT_DATA_DIR
 
@@ -61,9 +62,13 @@ class PythonObject:
         self.object_id = object_id or self.path.stem
         self.state_manager = object_state.ObjectStateManager(self.object_id, base_dir=base_dir)
         self.logger = object_logs.ObjectLogger(self.object_id, base_dir=base_dir)
+        self.file_manager = object_runtime_helpers.ObjectFileStore(self.object_id, base_dir=base_dir)
+        self.composer = object_runtime_helpers.ObjectComposer(self.object_id, base_dir=base_dir)
         self.module = _load_module(self.path, self.object_id)
         self.module._logger = self.logger
         self.module._state_manager = self.state_manager
+        self.module._files = self.file_manager
+        self.module._runtime = self.composer
 
     def execute(self, method: str, payload: dict[str, Any]) -> Any:
         method_name = method.upper()
@@ -76,7 +81,10 @@ class PythonObject:
             )
 
         try:
-            return method_func(payload)
+            with object_runtime_helpers.execution_frame(self.object_id):
+                return method_func(payload)
+        except object_runtime_helpers.CompositionDepthError:
+            raise
         except Exception as exc:
             raise ObjectMethodExecutionError(
                 f"{method_name} failed for object {self.object_id}: "
