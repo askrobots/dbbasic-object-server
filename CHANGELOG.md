@@ -22,6 +22,45 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Sign-in, error messages and schedules tightened after a simulation round (2026-12-01)
+
+Found by four simulated users and attackers working against offline copies of
+the server: someone signing in through another app, someone writing code
+inside the wall, a business owner, and someone scheduling jobs. None of them
+got into anyone else's data; these are the rough edges they found.
+
+- **When the other app's sign-in check was busy or down, honest customers were
+  treated as strangers.** They got a normal-looking answer in which their own
+  objects simply did not exist. They now get "temporarily unavailable, try
+  again in a moment" (503), and are recognised again the instant the check is
+  back, because a failed check is no longer remembered as "not signed in".
+  `26c6cc3`
+- **A token the other app revoked kept working for up to a minute.** The
+  remembered answer now lasts 30 seconds by default (a setting), and the other
+  app can tell this server to forget one token, or all of them, the moment it
+  revokes. Nothing in that exchange carries the token itself. `26c6cc3`
+- **Two sign-in headers on one request were resolved by "the last one wins".**
+  A front proxy and this server could therefore disagree about who was
+  calling. Such requests are now refused outright. `26c6cc3`
+- **The other app's answer was believed too loosely.** An id like "007" or
+  " 7", an account name like "../x", or a web page that merely looked like an
+  answer were accepted. Only a plain whole-number user id, a valid account name
+  and a proper JSON answer count. `26c6cc3`
+- **A customer's error message exposed how the server is built.** When a
+  customer's own object failed, the message listed the server's internal files
+  and folders. It now shows only the customer's own lines, with their own line
+  numbers, and the error itself. `b2c9d4b`
+- **Customers could not see what they had scheduled.** An owner can now ask
+  their object for its schedules: what runs, how often, when next, when last,
+  how many times, and the last error if one was recorded. Other customers get
+  "not found". `f11fecf`
+- **Scheduling mistakes were reported in inconsistent ways, and a method named
+  like a web request (GET, POST and so on) could be scheduled.** Every refusal
+  is now the same kind of error with a plain message, and those names are
+  refused. `bc3cf00`
+- **The written contract now says all of this.** Sign-in, the forget call,
+  error messages and the schedules view are documented. `b8c4dc4`
+
 ### One customer's code can no longer break another's (2026-12-01)
 
 Found by a simulated customer probing the wall around customer code.
