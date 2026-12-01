@@ -86,3 +86,53 @@ def test_processes_get_exact_total(tmp_path):
     ]
     assert all(p.wait(timeout=60) == 0 for p in procs)
     assert object_state.get_object_state("counter", tmp_path)["count"] == 160
+
+
+def test_update_rereads_under_lock_so_increments_are_not_lost(tmp_path):
+    # A manager built BEFORE the increments must not write its stale copy back.
+    stale = object_state.ObjectStateManager("counter", base_dir=tmp_path)
+    fresh = object_state.ObjectStateManager("counter", base_dir=tmp_path)
+    for _ in range(5):
+        fresh.increment("count")
+    stale.update({"other": 1})
+    state = object_state.get_object_state("counter", tmp_path)
+    assert state == {"count": 5, "other": 1}
+
+
+def test_update_and_increment_threads_lose_nothing(tmp_path):
+    def inc():
+        mgr = object_state.ObjectStateManager("counter", base_dir=tmp_path)
+        for _ in range(60):
+            mgr.increment("count")
+
+    def updater(n):
+        mgr = object_state.ObjectStateManager("counter", base_dir=tmp_path, load=False)
+        for i in range(60):
+            mgr.update({f"u{n}_{i}": i})
+
+    threads = [threading.Thread(target=inc) for _ in range(3)]
+    threads += [threading.Thread(target=updater, args=(n,)) for n in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    state = object_state.get_object_state("counter", tmp_path)
+    assert state["count"] == 180
+    assert sum(1 for k in state if k.startswith("u")) == 120
+
+
+def test_concurrent_publish_event_keeps_every_event(tmp_path):
+    import object_events
+
+    def publish(n):
+        for i in range(25):
+            object_events.publish_event("test.ping", payload={"n": n, "i": i}, base_dir=tmp_path)
+
+    threads = [threading.Thread(target=publish, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    listed = object_events.list_events(event_type="test.ping", base_dir=tmp_path, limit=1000)
+    events = listed.get("events", listed)
+    assert len(events) == 100

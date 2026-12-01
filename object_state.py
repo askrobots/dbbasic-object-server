@@ -67,12 +67,14 @@ def _state_lock(state_file: Path):
 class ObjectStateManager:
     """Runtime-owned object state manager."""
 
-    def __init__(self, object_id: str, base_dir: Path | str = DEFAULT_DATA_DIR):
+    def __init__(self, object_id: str, base_dir: Path | str = DEFAULT_DATA_DIR, *, load: bool = True):
         self.object_id = object_id
         self.base_dir = Path(base_dir)
         self.state_file = object_state_file(object_id, base_dir)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self._state = get_object_state(object_id, base_dir)
+        # load=False is for a writer that goes straight to update(), which
+        # reads the file itself under the lock: parsing here too would be wasted.
+        self._state = get_object_state(object_id, base_dir) if load else {}
 
     def get(self, key: str, default: Any = None) -> Any:
         """Return one state value."""
@@ -146,11 +148,10 @@ class ObjectStateManager:
         set()/delete_many() each re-read the whole file and rewrite it, so
         "set this, then delete whatever the result says to drop" costs two
         full parses and two full rewrites of a file that may be a thousand
-        rows long. This works on the state this manager already holds (loaded
-        when it was built, or by reload()) and writes once. The read-to-write
-        window is the same as set()'s -- there was never a lock here -- just
-        shorter, and the file is never visible in the half-done state between
-        the two writes.
+        rows long. This re-reads the file once under the state lock, applies
+        both steps and writes once, so a concurrent set()/increment()/update()
+        is never lost and the file is never visible half-done. Build the
+        manager with load=False when update() is the only call, to parse once.
 
         `after_set(state)` is called with the state AFTER `set_items` were
         applied and returns the keys to delete; it must not mutate `state`.
@@ -161,6 +162,7 @@ class ObjectStateManager:
             _validate_state_key(key)
             clean[key] = value
         with _state_lock(self.state_file):
+            self._state = get_object_state(self.object_id, self.base_dir)
             self._state.update(clean)
 
             removed = 0

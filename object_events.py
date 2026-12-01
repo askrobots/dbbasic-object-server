@@ -91,7 +91,8 @@ def publish_event(
     # retention cap (1000 rows by default) in steady state. With neither
     # retention option set there is nothing to prune, as before: corrupt rows
     # are only ever removed when retention is asked for.
-    manager = _state_manager(base_dir)
+    # load=False: update() reads the file itself, under the state lock.
+    manager = object_state.ObjectStateManager(EVENTS_OBJECT_ID, base_dir=base_dir, load=False)
     prune_after = None
     if clean_keep_count is not None or clean_keep_seconds is not None:
         def prune_after(state: dict[str, Any]) -> set[str]:
