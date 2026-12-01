@@ -15,7 +15,15 @@ RUN apt-get update \
 # Non-root service user, mirroring the `dbbasic` service user that
 # scripts/install.sh creates for the bare-VM systemd unit -- the process
 # does not run as root in the container either.
-RUN useradd --system --create-home --home-dir /home/dbbasic --shell /usr/sbin/nologin dbbasic
+RUN useradd --system --create-home --home-dir /home/dbbasic --shell /usr/sbin/nologin dbbasic \
+    && useradd --system --user-group --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin dbbasic-sandbox
+
+# User objects (u_<uid>_*) run as `dbbasic-sandbox`, a second user that owns
+# nothing, started by object_sandbox_launcher.py -- the one process that runs
+# as root, and only to switch to that user (docs/runtime-contract.md "User
+# Object Isolation"). The entrypoint starts it, then drops to `dbbasic` for
+# the server. No capabilities beyond Docker's defaults are needed.
 
 WORKDIR /opt/dbbasic-object-server
 
@@ -30,7 +38,13 @@ COPY . .
 # .dockerignore keeps git history, tests, docs, caches, and any local
 # data/objects/ runtime state out of this layer -- see its comments.
 RUN python -m pip install --no-cache-dir -e ".[server]" \
-    && chmod +x scripts/docker-entrypoint.sh
+    && chmod +x scripts/docker-entrypoint.sh \
+    && install -D -o root -g root -m 0755 scripts/docker-entrypoint.sh /usr/local/bin/dbbasic-entrypoint \
+    && install -D -o root -g root -m 0644 object_sandbox_launcher.py \
+        /usr/local/lib/dbbasic/object_sandbox_launcher.py
+# Root runs only those two root-owned copies (and the root-owned interpreter,
+# with -I -S): the checkout below is owned by `dbbasic`, and a file the
+# server can edit must never be something root executes.
 
 # Persistent state lives outside the checkout, the same separation
 # docs/single-vm-deployment.md keeps between /opt (code) and /var/lib (data).
@@ -44,16 +58,21 @@ ENV DBBASIC_OBJECTS_DIR=/data/objects \
 # layer's ownership into the new volume on first run, so the app never has
 # to write into a root-owned directory.
 RUN mkdir -p /data/objects /data/state \
-    && chown -R dbbasic:dbbasic /data /opt/dbbasic-object-server
+    && chown -R dbbasic:dbbasic /data /opt/dbbasic-object-server \
+    && chmod 0700 /data/objects /data/state
 
-USER dbbasic
+# The container starts as root so the entrypoint can start the sandbox
+# launcher; it then runs the server as `dbbasic` (setpriv). For a one-off
+# command use `docker compose exec -u dbbasic ...`, so files it writes on
+# the volumes stay the server's.
+USER root
 
 EXPOSE 8001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8001/health || exit 1
 
-ENTRYPOINT ["scripts/docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/dbbasic-entrypoint"]
 # Bind 0.0.0.0, unlike the bare-VM unit's 127.0.0.1 -- there, Caddy runs on
 # the same host and reaches uvicorn over loopback; here, the container's own
 # network namespace means Docker's port mapping / Coolify's proxy need
@@ -70,7 +89,6 @@ FROM app AS tools
 USER root
 RUN python -m pip install --no-cache-dir \
         "pillow==12.0.0" "pyyaml==6.0.3" "requests==2.32.5"
-USER dbbasic
 
 # The default image (`docker build .`, docker-compose.yml) is the stdlib-only
 # server above: Docker builds the LAST stage unless told otherwise.

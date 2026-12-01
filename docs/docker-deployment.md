@@ -192,7 +192,7 @@ serving the old package code with no error anywhere.
 ## First Boot: the Admin Token
 
 If `DBBASIC_ADMIN_TOKEN` is not set, `scripts/docker-entrypoint.sh` (the
-image's container entrypoint) generates one, writes it to a file under the
+image's container entrypoint, after it has dropped to `dbbasic`) generates one, writes it to a file under the
 persistent data volume so it survives restarts and rebuilds, and prints it
 once, clearly, to the container's logs:
 
@@ -258,22 +258,64 @@ object.
 
 ## Kernel Requirements for User Code
 
-User-namespace objects (`u_<uid>_*`) run only behind a Landlock sandbox
+User-namespace objects (`u_<uid>_*`) run as a separate OS user behind a
+Landlock sandbox
 ([runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation)).
-That needs **Linux >= 6.12 (Landlock ABI >= 6)**, Landlock enabled in the
-kernel's LSM list, and a non-root service user. ABI 4 (Linux 6.7) adds TCP
-control but still lets a sandboxed process signal the server, so it is not
-enough. On a host that does not qualify, user objects return HTTP 503 and the
-log says why; admin, system and package objects are unaffected. A container shares the host's kernel, so this is a property of the
-Docker host (or VM under Docker Desktop/OrbStack), and the container runtime's
-seccomp profile must allow the `landlock_*` syscalls (recent Docker defaults
-do). Check from inside the running container:
+That needs **Linux >= 6.7 (Landlock ABI >= 4)** with Landlock enabled in the
+kernel's LSM list -- Ubuntu 24.04's 6.8 kernel qualifies -- and the sandbox
+launcher the image starts by itself. On a host that does not qualify, user
+objects return HTTP 503 and the log says why; admin, system and package
+objects are unaffected. A container shares the host's kernel, so the ABI is a
+property of the Docker host (or the VM under Docker Desktop/OrbStack), and the
+container runtime's seccomp profile must allow the `landlock_*` syscalls
+(recent Docker defaults do). Check from inside the running container, as the
+server user:
 
 ```bash
-docker compose exec object-server python object_sandbox.py --status
+docker compose exec -u dbbasic object-server python object_sandbox.py --status
 ```
 
-The image already runs as the non-root `dbbasic` user.
+The `verdict` line says whether user objects run and how: the sandbox uid,
+whether each worker has its own network namespace, the Landlock ABI, and
+whether UDP is controlled.
+
+### How the container starts
+
+The container starts as root, and the entrypoint
+(`/usr/local/bin/dbbasic-entrypoint`, a root-owned copy of
+`scripts/docker-entrypoint.sh`) does exactly two things with that:
+
+1. starts `object_sandbox_launcher.py` (a root-owned copy, run with `python -I
+   -S`) in the background. It is the only root process, and its only job is
+   to start each user-object worker as `dbbasic-sandbox`, a second user the
+   image creates that owns no file. If it ever exits, its workers die with it,
+   user objects are refused, and the entrypoint restarts it after 5 seconds;
+2. re-runs itself as `dbbasic` with `setpriv` (real, effective and saved ids;
+   no supplementary groups), and from there everything -- the admin-token
+   step, uvicorn or the daemon -- runs unprivileged, as before.
+
+It also closes `/data/objects` and `/data/state` to other users (mode 0700),
+which fixes volumes created by older images; the server checks again before
+every user-object run.
+
+- **No extra capabilities.** Docker's defaults (`SETUID`, `SETGID`, `CHOWN`,
+  `KILL`) are enough. A profile that drops them (`cap_drop: [ALL]`) breaks
+  the switch to `dbbasic`.
+- **`--cap-add SYS_ADMIN`** would let the launcher give every worker its own
+  empty network namespace (no network at all, UDP included, on any Landlock
+  ABI). It also hands the whole container a very broad capability, so it is
+  not the default; on an ABI 4 host without it, the status says
+  `udp: NOT controlled` (see runtime-contract.md "What this does not cover").
+- **One launcher per container.** The `object-daemon` service runs the same
+  entrypoint, so it has its own launcher for the user objects it runs on a
+  schedule; nothing is shared between the containers but the volumes.
+- **Started as non-root** (`--user`, Kubernetes `runAsNonRoot`) the entrypoint
+  skips the launcher and user objects are refused, with that reason in the
+  status. `DBBASIC_SANDBOX_LAUNCHER=off` does the same on purpose.
+- **One-off commands**: `docker compose exec` now defaults to root. Use
+  `docker compose exec -u dbbasic ...` for anything that writes to the
+  volumes (for example `object_identity_cli.py`), so the files stay the
+  server's.
 
 If a host cannot meet this, do not enable user code on it. Never set
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
