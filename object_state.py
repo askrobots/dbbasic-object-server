@@ -176,6 +176,27 @@ class ObjectStateManager:
             _write_object_state(self.state_file, self._state, timestamp=time.time())
         return removed
 
+    def modify(self, change: Callable[[dict[str, Any]], Any]) -> Any:
+        """Read, decide and write under ONE hold of the state lock.
+
+        For a writer whose decision depends on other keys -- "add this row
+        unless the owner already has ten", "write the run bookkeeping back
+        unless the row was deleted meanwhile" -- set()/update() cannot help:
+        the read they would decide from is not inside their lock. `change`
+        gets a fresh copy of the state, mutates it in place and returns
+        anything; the file is rewritten only when the copy differs.
+        """
+        with _state_lock(self.state_file):
+            current = get_object_state(self.object_id, self.base_dir)
+            working = dict(current)
+            result = change(working)
+            if working != current:
+                for key in working:
+                    _validate_state_key(key)
+                _write_object_state(self.state_file, working, timestamp=time.time())
+            self._state = working
+        return result
+
     def get_all(self) -> dict[str, Any]:
         """Return all loaded state values."""
         return dict(self._state)

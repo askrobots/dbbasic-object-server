@@ -65,7 +65,8 @@ obj.execute(method, payload)
 ```
 
 Loaded object modules receive `_logger`, `_state_manager` (`get`, `set`,
-`increment`, `get_all`, `reload`), `_files` and `_runtime`. A loaded object also
+`increment`, `get_all`, `reload`), `_files`, `_runtime`, and `_schedule` /
+`_unschedule` (see "Self-Scheduled Methods" below). A loaded object also
 exposes `obj.file_manager`. See "Runtime Helpers" in
 [object-authoring.md](object-authoring.md) for `_files` and `_runtime`; they are
 injected by `PythonObject`, so they behave identically in-process, in warm pool
@@ -148,6 +149,10 @@ Differences from in-process helpers, all deliberate:
   useless); `put`/`get`/`delete`/`list`/`exists` work.
 - `_state_manager.update(..., after_set=...)` raises `TypeError` (a callback
   cannot cross the pipe); `update(set_items)` works.
+- `_schedule` / `_unschedule` are bound by the parent to the object the worker
+  is running: a call naming any other handle is a `PermissionError`. The
+  user limits (60 s minimum, 10 schedules per user, both env-overridable)
+  apply; see "Self-Scheduled Methods".
 - Results and payloads must be JSON-shaped (`bytes` are carried); a result that
   is not becomes an `ObjectWorkerError`, as on the warm pool.
 
@@ -772,7 +777,40 @@ Each value is a JSON object with fields such as:
 - `last_run`
 - `run_count`
 
-The daemon executes active tasks when `next_run` is due.
+`type` is `cron` (needs `croniter`), `onetime` (an ISO timestamp) or
+`interval` (whole seconds, counted from the last run). The daemon executes
+active tasks when `next_run` is due.
+
+### Self-Scheduled Methods
+
+`_schedule(interval_seconds, method_name)` and `_unschedule(method_name=None)`
+(object_schedule.py) are the askrobots runtime's helpers, backed by this
+board instead of a dict in one process. A self-scheduled row carries
+`"kind": "object_method"`, `"type": "interval"`, and the id
+`obj.<object_id>.<method>` (state key `task_obj.<object_id>.<method>`), so
+there is one row per (object, method) and scheduling again is an upsert; an
+unchanged interval leaves the row untouched.
+
+For these rows `method` is a function name, not an HTTP verb. The daemon
+runs it with `ObjectExecutionRequest(named_method=True)` through
+`execute_object`: user objects in the sandbox, system objects in-process,
+with an empty payload and no `_identity` -- the object acts as itself, never
+as the admin. The function is called with no arguments unless its signature
+needs one. Only the daemon sets `named_method`; HTTP and `_runtime` callers
+reach only the verb methods, so scheduling by name opens no new entry point.
+
+A task whose object or method has gone is skipped, gets an `error` field and
+is logged once per daemon start; it keeps its interval in case the object
+comes back. `DELETE /objects/{id}?destroy=true` removes the object's
+self-scheduled rows (not the schedules a package declared). The daemon
+writes run bookkeeping back under the state lock and never re-creates a row
+the method removed while it ran.
+
+Limits: minimum interval `DBBASIC_SCHEDULE_MIN_INTERVAL_SECONDS` (default 5)
+for system objects and `DBBASIC_SCHEDULE_USER_MIN_INTERVAL_SECONDS` (default
+60) for user objects; at most `DBBASIC_SCHEDULE_USER_MAX_TASKS` (default 10)
+self-scheduled rows across one user's objects. The board is bounded by
+construction: one row per object method.
 
 ## Queue State
 

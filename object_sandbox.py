@@ -80,6 +80,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -135,6 +136,26 @@ _PRELOAD_MODULES = (
 
 _LENGTH = struct.Struct(">I")
 _BYTES_TAG = "__dbbasic_bytes__"
+
+# A scheduled method (object_schedule, ``_schedule``) is named by its
+# function name, not an HTTP verb. Public names only: a scheduled run can
+# never reach a ``_helper`` or an injected ``_state_manager``. Defined here
+# because the sandbox worker imports nothing but the standard library.
+SCHEDULED_METHOD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,59}")
+
+
+def call_scheduled(func, payload):
+    """Call a scheduled method the way the askrobots runtime did -- with no
+    arguments -- unless its signature needs one, then with the payload."""
+    import inspect
+
+    try:
+        inspect.signature(func).bind()
+    except TypeError:
+        return func(payload)
+    except ValueError:  # no introspectable signature
+        return func()
+    return func()
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +570,30 @@ class ComposerProxy(_Remote):
         return LoadedObjectProxy(object.__getattribute__(self, "_channel"), int(info["h"]), info["object_id"])
 
 
+class ScheduleProxy(_Remote):
+    def schedule(self, interval_seconds, method_name):
+        return self._call("schedule", interval_seconds, method_name)
+
+    def unschedule(self, method_name=None):
+        return self._call("unschedule", method_name)
+
+
+def _schedule_helpers(channel, module):
+    """``_schedule``/``_unschedule`` for the object in this worker. They take
+    no object id: the parent binds every call to the object it is running."""
+    proxy = ScheduleProxy(channel, "schedule", 0)
+
+    def _schedule(interval_seconds, method_name):
+        if isinstance(method_name, str) and not callable(getattr(module, method_name, None)):
+            raise ValueError(f"this object has no function {method_name!r} to schedule")
+        return proxy.schedule(interval_seconds, method_name)
+
+    def _unschedule(method_name=None):
+        return proxy.unschedule(method_name)
+
+    return _schedule, _unschedule
+
+
 def _set_rlimits(limits: dict[str, int], strict: bool) -> None:
     import resource
     import signal
@@ -598,7 +643,10 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
     import types
 
     object_id = str(request.get("object_id") or "")
-    method_name = str(request.get("method") or "GET").upper()
+    named = request.get("named") is True
+    method_name = str(request.get("method") or "GET")
+    if not named:
+        method_name = method_name.upper()
     path = str(request.get("path") or object_id)
     payload = request.get("payload") or {}
     source = request.get("source")
@@ -618,6 +666,9 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
         module._logger = LoggerProxy(channel, "log", 0)
         module._files = FileStoreProxy(channel, "files", 0)
         module._runtime = ComposerProxy(channel, "runtime", 0)
+        module._schedule, module._unschedule = _schedule_helpers(channel, module)
+        if named and not SCHEDULED_METHOD_RE.fullmatch(method_name):
+            raise MethodNotSupportedError(f"{method_name!r} is not a schedulable method name")
         func = getattr(module, method_name, None)
         if not callable(func):
             available = [n for n in ("GET", "POST", "PUT", "DELETE") if callable(getattr(module, n, None))]
@@ -625,7 +676,7 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
                 f"Method {method_name} not supported by object {object_id}. Available methods: {available}"
             )
         try:
-            output = func(payload)
+            output = call_scheduled(func, payload) if named else func(payload)
         except CompositionDepthError:
             raise
         except Exception as exc:
@@ -994,6 +1045,7 @@ def _log_refusal(reason: str) -> None:
 _STATE_OPS = frozenset({"get", "set", "increment", "delete", "delete_many", "update", "get_all", "reload"})
 _LOG_OPS = frozenset({"log", "debug", "info", "warning", "error", "critical", "get_logs"})
 _FILE_OPS = frozenset({"put", "get", "delete", "list", "exists"})
+_SCHEDULE_OPS = frozenset({"schedule", "unschedule"})
 _MAX_ERROR_TEXT = 64 * 1024
 
 
@@ -1075,6 +1127,7 @@ class _Session:
         if not all(isinstance(k, str) for k in kwargs):
             raise SandboxProtocolError("malformed helper call")
         allowed = {"state": _STATE_OPS, "log": _LOG_OPS, "files": _FILE_OPS,
+                   "schedule": _SCHEDULE_OPS,
                    "runtime": frozenset({"load_object"}), "object": frozenset({"execute"})}.get(helper)
         if allowed is None or op not in allowed:
             raise SandboxProtocolError(f"unknown helper call {helper!r}.{op!r}")
@@ -1099,6 +1152,8 @@ class _Session:
             if target is self.targets[0] or len(args) != 2 or kwargs:
                 raise SandboxProtocolError("malformed execute call")
             return self._execute(target, args[0], args[1])
+        if helper == "schedule":
+            return self._schedule(target, op, args, kwargs)
         if not target.user:
             raise PermissionError(
                 f"{target.object_id} is not in your namespace: a user object may only "
@@ -1109,6 +1164,24 @@ class _Session:
         if helper == "state" and op in ("get_all", "reload") and (args or kwargs):
             raise TypeError(f"{op}() takes no arguments")
         return getattr(target.helper(helper), op)(*args, **kwargs)
+
+    def _schedule(self, target: _Target, op: str, args: list, kwargs: dict) -> Any:
+        """A user object may schedule only ITSELF: the object this session
+        is running, never one it loaded (object_schedule holds the limits)."""
+        import object_schedule
+
+        if target is not self.targets[0]:
+            raise PermissionError("an object may only schedule its own methods")
+        if kwargs:
+            raise TypeError(f"{op}() takes positional arguments only")
+        if op == "schedule":
+            if len(args) != 2:
+                raise TypeError("_schedule(interval_seconds, method_name) takes two arguments")
+            row = object_schedule.schedule(target.object_id, args[1], args[0], base_dir=self.base_dir)
+            return {key: row.get(key) for key in ("id", "method", "interval_seconds", "next_run", "status")}
+        if len(args) > 1:
+            raise TypeError("_unschedule(method_name=None) takes at most one argument")
+        return object_schedule.unschedule(target.object_id, args[0] if args else None, base_dir=self.base_dir)
 
     def _load(self, caller: _Target, object_id: Any) -> dict[str, Any]:
         import object_runtime_helpers
@@ -1191,6 +1264,7 @@ def run_user_object(
     timeout_seconds: float | None = None,
     correlation_id: str | None = None,
     identity: Any = None,
+    named_method: bool = False,
 ):
     """Run one user object method in a fresh sandboxed worker.
 
@@ -1201,7 +1275,9 @@ def run_user_object(
 
     started_perf = time.perf_counter()
     started_at = _utc_timestamp()
-    method = (method or "GET").strip().upper() or "GET"
+    method = (method or "GET").strip()
+    if not named_method:
+        method = method.upper() or "GET"
     path = Path(path) if path is not None else None
 
     def fail(error_type: str, message: str, tb: str = ""):
@@ -1238,6 +1314,7 @@ def run_user_object(
             "t": "run",
             "object_id": object_id,
             "method": method,
+            "named": bool(named_method),
             "path": str(path),
             "payload": payload,
             "source": source,
@@ -1291,6 +1368,7 @@ def execute_request(request, path, *, base_dir, timeout_seconds: float | None = 
         request.object_id, path, request.normalized_method(), payload,
         base_dir=base_dir, timeout_seconds=timeout_seconds,
         correlation_id=request.correlation_id, identity=payload.get("_identity"),
+        named_method=bool(getattr(request, "named_method", False)),
     )
 
 

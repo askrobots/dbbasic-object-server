@@ -91,6 +91,7 @@ import object_state
 import object_versions
 import object_worker_pool
 import object_sandbox
+import object_schedule
 import object_namespace
 from object_namespace import (
     get_base_object_roots,
@@ -7302,12 +7303,16 @@ async def _handle_object_destroy(
         return
 
     object_handlers.invalidate()
+    # What the object scheduled for itself (_schedule) goes with it; a
+    # package's declared schedules stay with the package.
+    unscheduled = object_schedule.remove_object_tasks(object_id, base_dir=_data_dir())
 
     await _send_json(
         send,
         {
             "status": "ok",
             "message": f"Object destroyed: {object_id}",
+            "unscheduled": unscheduled,
             "object_id": object_id,
             "version_id": version_id,
             "correlation_id": correlation_id,

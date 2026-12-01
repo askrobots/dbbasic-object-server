@@ -48,6 +48,7 @@ import object_packages
 import object_record_changes
 import object_records
 import object_rollups
+import object_schedule
 from object_execution import ObjectExecutionFailure, ObjectExecutionRequest, execute_object
 from object_namespace import find_trigger_file, get_object_roots, resolve_object_id
 
@@ -160,7 +161,9 @@ def _unschedulable_reason(task) -> str | None:
         return f"cron expression {task.get('schedule', '')!r} is not valid"
     if task_type == 'onetime':
         return f"onetime schedule {task.get('schedule', '')!r} is not an ISO timestamp"
-    return f"unknown schedule type {task_type!r} (expected cron or onetime)"
+    if task_type == 'interval':
+        return f"interval schedule {task.get('schedule', '')!r} is not a positive number of seconds"
+    return f"unknown schedule type {task_type!r} (expected cron, onetime or interval)"
 
 
 def _report_unschedulable(obj, key, task):
@@ -235,6 +238,10 @@ def process_scheduler(runtime: ObjectRuntime):
         if not target_id:
             continue
 
+        if task.get('kind') == object_schedule.TASK_KIND:
+            _run_scheduled_method(runtime, obj, key, task, now)
+            continue
+
         log(f"Scheduler: executing {target_id}.{method} (task {task['id']})")
 
         run_started = time.time()
@@ -265,6 +272,90 @@ def process_scheduler(runtime: ObjectRuntime):
             task['next_run'] = _calculate_next_run(task, after=now)
 
         obj.state_manager.set(key, json.dumps(task))
+
+
+# Self-scheduled tasks (object_schedule) whose object or method is gone,
+# already logged in this process: one WARN per task per daemon start, not
+# one per interval.
+_REPORTED_GONE: set[str] = set()
+
+
+def _run_scheduled_method(runtime, obj, key, task, now):
+    """Run one method an object scheduled for itself (``_schedule``).
+
+    It goes through execute_object like every other target, so a user
+    object runs in its sandbox and a system object as usual. The payload
+    carries no identity: the method runs as itself, never as whoever
+    scheduled it and never as the admin. An object or method that has gone
+    is skipped and logged, and the row keeps its interval (a reinstall
+    brings it back); destroying the object through the API removes it.
+    """
+    target_id = str(task.get('object_id'))
+    method = str(task.get('method') or '')
+    task_id = str(task.get('id') or key)
+    error_text = None
+    run_result = None
+    run_error: Exception | None = None
+    run_started = time.time()
+
+    if _find_object_file(target_id) is None:
+        error_text = f"object {target_id} no longer exists; skipped"
+    else:
+        log(f"Scheduler: executing {target_id}.{method} (task {task_id})")
+        request = ObjectExecutionRequest(
+            object_id=target_id, method=method, payload={}, named_method=True)
+        result = execute_object(runtime, request)
+        if result.ok:
+            run_result = result.result
+            log(f"Scheduler: {target_id}.{method} completed")
+            _REPORTED_GONE.discard(task_id)
+        elif result.error is not None and result.error.type in (
+                'MethodNotSupportedError', 'ObjectNotFoundError'):
+            error_text = f"{target_id} has no method {method!r} any more; skipped"
+        else:
+            run_error = ObjectExecutionFailure(result)
+            log(f"Scheduler: {target_id}.{method} failed: {run_error}", 'ERROR')
+
+    if error_text is not None:
+        if task_id not in _REPORTED_GONE:
+            _REPORTED_GONE.add(task_id)
+            log(f"Scheduler: task {task_id}: {error_text}", 'WARN')
+    else:
+        _record_scheduler_run(
+            task, target_id, method,
+            started=run_started,
+            duration_ms=int((time.time() - run_started) * 1000),
+            result=run_result,
+            error=run_error,
+        )
+
+    def write_back(state):
+        # Re-read under the lock: the method may have unscheduled itself
+        # (the row must stay gone) or changed its interval (keep the new one).
+        current = state.get(key)
+        try:
+            row = json.loads(current) if isinstance(current, str) else None
+        except ValueError:
+            row = None
+        if not isinstance(row, dict):
+            return
+        if error_text is None:
+            row['last_run'] = now
+            row['run_count'] = row.get('run_count', 0) + 1
+            row.pop('error', None)
+        else:
+            row['error'] = error_text
+        if row.get('next_run') == task.get('next_run'):  # not rescheduled meanwhile
+            row['next_run'] = _calculate_next_run(row, after=now)
+        state[key] = json.dumps(row)
+
+    modify = getattr(obj.state_manager, 'modify', None)
+    if callable(modify):
+        modify(write_back)
+    else:  # a legacy runtime's manager: best effort, as before
+        state = {key: json.dumps(task)}
+        write_back(state)
+        obj.state_manager.set(key, state[key])
 
 
 def _record_scheduler_run(task, target_id, method, *, started, duration_ms,
@@ -319,6 +410,15 @@ def _calculate_next_run(task, after=None):
             return int(dt.timestamp())
         except (ValueError, TypeError):
             return None
+
+    elif task_type == 'interval':
+        # object_schedule (_schedule): every N seconds, counted from the
+        # last run -- a daemon that was down does not owe a backlog.
+        try:
+            seconds = int(str(schedule).strip())
+        except (ValueError, TypeError):
+            return None
+        return after + seconds if seconds > 0 else None
 
     return None
 

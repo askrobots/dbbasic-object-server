@@ -37,6 +37,7 @@ Request message::
         "correlation_id": str | None,
         "path": str | None,        # pre-resolved by the pool manager
         "base_dir": str | None,    # optional PythonObjectRuntime base_dir override
+        "named_method": bool,      # optional; a scheduled method (object_schedule)
     }
 
 Response message is ``object_execution.ObjectExecutionResult.to_dict()``.
@@ -163,6 +164,7 @@ def _handle_worker_request(message: dict[str, Any], runtime: Any) -> dict[str, A
         payload=payload,
         path=Path(path_value) if path_value else None,
         correlation_id=correlation_id,
+        named_method=message.get("named_method") is True,
     )
 
     try:
@@ -269,6 +271,7 @@ def _request_with_resolved_path(
         payload=request.payload,
         path=resolve_object_id(request.object_id, roots),
         correlation_id=request.correlation_id,
+        named_method=request.named_method,
     )
 
 
@@ -410,6 +413,7 @@ class WorkerPool:
             "payload": resolved_request.normalized_payload(),
             "correlation_id": resolved_request.correlation_id,
             "path": str(resolved_request.path) if resolved_request.path is not None else None,
+            "named_method": resolved_request.named_method,
         }
         # Encode before taking a worker: a payload JSON can't carry (bytes,
         # say) used to raise out of here holding the worker, and once every

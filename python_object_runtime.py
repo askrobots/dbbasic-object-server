@@ -17,6 +17,7 @@ from typing import Any
 
 import object_logs
 import object_runtime_helpers
+import object_schedule
 import object_state
 from object_versions import DEFAULT_DATA_DIR
 
@@ -80,6 +81,9 @@ class PythonObject:
         self.module._state_manager = self.state_manager
         self.module._files = self.file_manager
         self.module._runtime = self.composer
+        self.module._schedule, self.module._unschedule = object_schedule.helpers(
+            self.object_id, self.module, base_dir
+        )
 
     def execute(self, method: str, payload: dict[str, Any]) -> Any:
         method_name = method.upper()
@@ -99,6 +103,32 @@ class PythonObject:
         except Exception as exc:
             raise ObjectMethodExecutionError(
                 f"{method_name} failed for object {self.object_id}: "
+                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            ) from exc
+
+
+    def execute_named(self, method: str, payload: dict[str, Any]) -> Any:
+        """Run a method scheduled by name (object_schedule): exactly that
+        function, never upper-cased, called with no arguments when its
+        signature allows. Only the daemon's scheduler pass calls this; HTTP
+        and composition reach only the verb methods through execute()."""
+        import object_sandbox
+
+        if not isinstance(method, str) or not object_sandbox.SCHEDULED_METHOD_RE.fullmatch(method):
+            raise MethodNotSupportedError(f"{method!r} is not a schedulable method name")
+        method_func = getattr(self.module, method, None)
+        if not callable(method_func):
+            raise MethodNotSupportedError(
+                f"Method {method} not found in object {self.object_id}"
+            )
+        try:
+            with object_runtime_helpers.execution_frame(self.object_id):
+                return object_sandbox.call_scheduled(method_func, payload)
+        except object_runtime_helpers.CompositionDepthError:
+            raise
+        except Exception as exc:
+            raise ObjectMethodExecutionError(
+                f"{method} failed for object {self.object_id}: "
                 f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             ) from exc
 

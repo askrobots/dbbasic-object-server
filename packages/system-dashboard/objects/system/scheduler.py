@@ -96,6 +96,8 @@ def describe_schedule(schedule, task_type=""):
         return ""
     if str(task_type).strip() == "onetime":
         return f"Once at {text[:16].replace('T', ' ')}"
+    if str(task_type).strip() == "interval":
+        return f"Every {text} seconds" if text.isdigit() else ""
 
     parts = text.split()
     if len(parts) != 5:

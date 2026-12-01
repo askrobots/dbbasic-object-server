@@ -392,6 +392,11 @@ Response:
 }
 ```
 
+`type` is `cron`, `onetime` or `interval` (`schedule` in whole seconds).
+Rows an object created for itself with `_schedule` also appear here, with
+`"kind": "object_method"` and a function name in `method`
+(docs/runtime-contract.md "Self-Scheduled Methods").
+
 Patch examples:
 
 ```json
@@ -4095,6 +4100,8 @@ check): 401 unauthenticated, 403 when disabled or not allowed, 404 for an
 unknown object. Destroy removes the source file only: the current source is
 saved as a final version first if no version holds it, so versions, state and
 logs are kept and the object can be restored from history or recreated. The
+methods the object scheduled for itself with `_schedule` are unscheduled
+(`unscheduled` in the response is how many). The
 response also carries `version_id` and `correlation_id`, and a `source_destroy`
 entry is written to the source change log. Any `destroy` value other than
 `true` leaves `DELETE` as an ordinary execution of the object's `DELETE` method.

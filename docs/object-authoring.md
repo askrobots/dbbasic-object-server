@@ -141,6 +141,37 @@ nested executions per call chain, counting the outermost request; an object
 that calls itself, or A -> B -> A, fails with `CompositionDepthError`. This is
 not a sandbox: an object can still import modules and touch the filesystem.
 
+### `_schedule` / `_unschedule`: running a method on a timer
+
+```python
+_schedule(1800, "refresh")   # run refresh() every 30 minutes; returns the task row
+_unschedule("refresh")       # stop that one; returns how many tasks went
+_unschedule()                # stop every method this object scheduled
+```
+
+The askrobots signatures, so ported objects (weather and RSS caches, the scan
+processor, `basics/ticker.py`) run unchanged, including their
+`if _scheduler_registered or not _schedule:` guards. Each call writes one
+`interval` task on the daemon's scheduler board (`object_schedule.py`), keyed
+by (object id, method): calling again is an update, and calling again with the
+same interval changes nothing -- so calling it on every request is safe. The
+daemon (`object_daemon.py`, which must be running: see the deployment docs)
+calls the method by its exact name with **no arguments** (or the empty payload
+if its signature requires one), through the normal execution path. It runs as
+itself: no caller's identity is attached.
+
+Rules: the method must be a public function the object defines (a name not
+starting with `_`; checked when you schedule); intervals are whole seconds, at
+least `DBBASIC_SCHEDULE_MIN_INTERVAL_SECONDS` (default 5). User objects
+(`u_<uid>_*`) may schedule only themselves, at least every
+`DBBASIC_SCHEDULE_USER_MIN_INTERVAL_SECONDS` (default 60), and one user's
+objects hold at most `DBBASIC_SCHEDULE_USER_MAX_TASKS` (default 10)
+schedules. Refusals raise `ValueError`. If the object or the method later
+disappears, the daemon skips the task and logs it once; destroying the object
+(`DELETE ?destroy=true`) removes its tasks. Unlike the old server, schedules
+survive restarts, appear in `GET /daemon/scheduler/tasks`, and an interval
+counts from the last run, so a stopped daemon does not owe a backlog.
+
 ## Default Storage And Integrations
 
 The default DBBASIC object should not need a separate database. Source, state,

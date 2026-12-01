@@ -29,10 +29,17 @@ class ObjectExecutionRequest:
     payload: Mapping[str, Any] | None = None
     path: Path | None = None
     correlation_id: str | None = None
+    # True only for the daemon running a method an object scheduled for
+    # itself (object_schedule): `method` is then a function name (`tick`),
+    # kept exactly as written and called by the scheduled-method
+    # convention. No HTTP or composition path ever sets it.
+    named_method: bool = False
 
     def normalized_method(self) -> str:
         """Return the method name used by object runtimes."""
         method = self.method.strip() if isinstance(self.method, str) else ""
+        if self.named_method:
+            return method
         return method.upper() or "GET"
 
     def normalized_payload(self) -> dict[str, Any]:
@@ -192,7 +199,10 @@ def _execute_object_with_context(
 
     try:
         obj = runtime.load_object(path, request.object_id)
-        output = obj.execute(method, payload)
+        if request.named_method:
+            output = obj.execute_named(method, payload)
+        else:
+            output = obj.execute(method, payload)
     except Exception as exc:
         result = _finish_error(
             request=request,
@@ -393,6 +403,7 @@ def _request_with_correlation_id(
         payload=request.payload,
         path=request.path,
         correlation_id=correlation_id,
+        named_method=request.named_method,
     )
 
 
@@ -409,6 +420,7 @@ def _request_with_resolved_path(
         payload=request.payload,
         path=resolve_object_id(request.object_id, roots),
         correlation_id=request.correlation_id,
+        named_method=request.named_method,
     )
 
 
