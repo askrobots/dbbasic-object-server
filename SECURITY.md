@@ -98,12 +98,18 @@ rollback routes are disabled by default and require both
 temporary development gate, not the final authorization system.
 
 User-namespace objects (`u_<uid>_*`) never run in the server process: each
-request runs in a fresh worker behind Landlock (Linux, ABI >= 6), rlimits and a
-scrubbed environment, and on a host without that wall they are refused (HTTP
-503) unless `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` is set for development.
-The model, what it stops and what it does not (UDP on kernels whose Landlock
-cannot mediate it, side channels, kernel bugs, what a called system object
-does) are in [docs/runtime-contract.md "User Object Isolation"](docs/runtime-contract.md#user-object-isolation).
+request runs in a fresh worker started by a small root launcher
+(`object_sandbox_launcher.py`) as a separate OS user that owns nothing, behind
+Landlock (Linux, ABI >= 4), rlimits and a scrubbed environment. On a host
+without the launcher or that wall they are refused (HTTP 503) unless
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev` is set for development. The
+launcher is the only code that runs as root: it accepts requests only from
+the server's uid, validates each one strictly and only ever starts the fixed
+worker entry point; reports of a way around it are especially welcome. The
+model, what it stops and what it does not (UDP without a network namespace on
+kernels whose Landlock cannot mediate it, signals between concurrent workers
+below ABI 6, side channels, kernel bugs, what a called system object does) are
+in [docs/runtime-contract.md "User Object Isolation"](docs/runtime-contract.md#user-object-isolation).
 Source writes remain admin-only; this isolation is the prerequisite for
 opening them to users, not the decision to.
 

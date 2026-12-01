@@ -3549,8 +3549,9 @@ User source writes (create, `PUT ?source=true`, rollback,
 switch separate from the operator's `DBBASIC_ENABLE_SOURCE_WRITES`. With it
 off the answer is `403` naming the variable. With it on, a user write is
 still refused (`403`, giving the reason) unless user objects can run
-sandboxed on this host (`object_sandbox.isolation_status()`: Landlock ABI >= 6
-and not running as root, or the development-only
+sandboxed on this host (`object_sandbox.isolation_status()`: the sandbox
+launcher running workers as a separate user, Landlock ABI >= 4 and not
+running as root, or the development-only
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev`).
 
 **Owner rule (fail closed).** A user object `u_<id>_<name>` is read (source,

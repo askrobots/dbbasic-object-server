@@ -27,8 +27,9 @@ one framework shape:
 
 Permissions decide who may *call* an object. What the object's code may then
 *do* is a separate boundary: user-namespace objects (`u_<uid>_*`) run in a
-Landlock-sandboxed worker that cannot read secrets, files, other users' data
-or the network, and reaches its own state, logs and files only through
+Landlock-sandboxed worker, as a separate OS user that owns nothing, that
+cannot read secrets, files, other users' data or the network, nor change or
+inspect other users' files, and reaches its own state, logs and files only through
 proxies the server checks. See
 [runtime-contract.md "User Object Isolation"](runtime-contract.md#user-object-isolation).
 A system object that user code calls runs with the identity of the original

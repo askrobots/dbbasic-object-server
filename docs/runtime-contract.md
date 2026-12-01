@@ -84,13 +84,72 @@ to `object_sandbox`, and `PythonObject` itself refuses a user object as a last
 line, so a call site that forgets to route fails closed. Admin, system and
 package objects are untouched: same paths, same speed.
 
+Two layers, because neither is enough alone:
+
+1. **A separate OS user.** Workers run as `dbbasic-sandbox`, a user that owns
+   no file and is in no group, started by a tiny root launcher. Landlock has
+   no right for metadata, so before this layer a customer's object could
+   `os.chmod` another customer's object to mode 0 (breaking it), `os.utime`
+   it, and `os.stat` its size, owner and mtime -- the worker was the server's
+   uid, which owns everything. As another uid it gets `EPERM`/`EACCES`, and
+   it cannot signal the server either.
+2. **The wall** (below): rlimits, a scrubbed environment and Landlock, which
+   stop reading files, writing anywhere, executing programs and TCP.
+
+### The launcher (uid separation)
+
+`object_sandbox_launcher.py` is the only code that runs as root, and it does
+one job (its docstring is the full argument):
+
+- It listens on `/run/dbbasic-sandbox/launcher.sock` (directory
+  `root:dbbasic` 0750, socket 0660), and answers only a peer whose
+  `SO_PEERCRED` uid is the server's. Anyone else is logged and dropped.
+- A request is at most 4 KiB of length-prefixed JSON with known fields only
+  (`v`, `op`, `env`; env keys from the same allow-list as the scrubbed
+  environment) and exactly two pipe fds attached with `SCM_RIGHTS`: the read
+  end the worker uses as stdin, then the write end it uses as stdout. The
+  server keeps the other ends, so the protocol below is unchanged. Anything
+  else is refused and logged.
+- It starts only the fixed entry point `<python> -I -B <object_sandbox.py>
+  --worker`, both paths fixed on its own command line, in a new session.
+  Before exec the child enters a fresh network namespace when the launcher
+  has `CAP_SYS_ADMIN`, sets `PR_SET_NO_NEW_PRIVS`, drops to the sandbox user
+  (`setgroups([])`, `setresgid`, `setresuid`) and proves it cannot get back
+  (`setuid(0)` fails, all ids match, no groups, no capabilities).
+- The connection is the worker's lifetime: when the server closes it (or
+  dies), the launcher kills the worker's process group and reaps it. The
+  server cannot signal another uid, so killing is the launcher's job.
+- Root never runs anything the server can edit: deployments run a
+  root-owned copy of the launcher with the root-owned interpreter (`python
+  -I -S`). The worker script and its interpreter may be the server's: they
+  run as the sandbox user, which has less than the server already has.
+
+The server keeps its private paths closed to other users: the data
+directory, every object root, a separate `DBBASIC_BACKUPS_DIR` and
+`DBBASIC_ADMIN_TOKEN_FILE` must have no "other" permission bits. Before every
+user-object run (and at startup) the server sets mode 0700 (0600 for a file)
+on any of them it owns that is open, and refuses user objects naming the path
+when it cannot. The installer and the Docker entrypoint set 0700 up front.
+The code directory stays readable: the worker must read `object_sandbox.py`,
+and the code is public.
+
+**Network namespace.** With `CAP_SYS_ADMIN` (a bare VM; the systemd unit grants
+it) every worker gets its own empty network namespace: no interface but a
+down loopback, so no TCP, UDP or abstract UNIX socket reaches anything,
+whatever the Landlock ABI. Docker's default capabilities lack it; the layer is
+then skipped and the status says so (`--cap-add SYS_ADMIN` would enable it,
+but grants the whole container far more than this layer needs, so it is not
+recommended by default). The systemd unit also starts the launcher with
+`PrivateNetwork=true` and `RestrictAddressFamilies=AF_UNIX`, which its
+workers inherit.
+
 ### The wall
 
 Each user-object request runs in a fresh worker process
-(`python -I -B object_sandbox.py --worker`) that serves that one request and is
-then killed with its whole process group. A worker that held user code is
-never reused, not even for the same user. Before any user code is read the
-worker, in this order:
+(`python -I -B object_sandbox.py --worker`, started by the launcher as above)
+that serves that one request and is then killed with its whole process
+group. A worker that held user code is never reused, not even for the same
+user. Before any user code is read the worker, in this order:
 
 1. **Starts with a scrubbed environment**: `PATH`, `LANG`, `LC_*`, `TZ` (and the
    interpreter's `PYTHONHASHSEED`/`PYTHONDONTWRITEBYTECODE`, ignored under
@@ -112,8 +171,9 @@ worker, in this order:
    `site-packages`) and `/usr/share/zoneinfo`, minus anything overlapping the
    repo, data, objects, packages or working directory (an editable install
    puts the repo on `sys.path`; it is dropped). Execute is denied everywhere;
-   TCP bind and connect are denied on every port; abstract UNIX sockets and
-   signals cannot leave the domain.
+   TCP bind and connect are denied on every port; on ABI >= 6 abstract UNIX
+   sockets and signals cannot leave the domain. A worker that finds itself
+   running as the server's own uid refuses to boot below ABI 6.
 
 The parent reads the object's source and sends it over the pipe, so the
 sandbox never needs the objects directory. Stdlib modules whose C extension
@@ -166,19 +226,37 @@ objects are the same as for any other object.
 
 ### Fail closed
 
-User objects need Linux with **Landlock ABI >= 6** (Linux >= 6.12) and a
-non-root server. ABI 4 (Linux 6.7) added TCP control, but until ABI 6 a
-sandboxed process can still `kill()` any process of its uid -- the server
-included -- so 6 is the floor. Without it (macOS, older kernels, a container
-runtime whose seccomp profile hides the Landlock syscalls) or as root, user
-objects are refused with `UserCodeIsolationUnavailableError` (**HTTP 503**),
-logged once per reason on stderr. Admin and system objects keep working.
+User objects run only when **all** of these hold, and are otherwise refused
+with `UserCodeIsolationUnavailableError` (**HTTP 503**), logged once per
+reason on stderr:
+
+- a launcher answers on the socket and runs workers as a uid that is neither
+  root nor the server's (uid separation);
+- the kernel has **Landlock ABI >= 4** (Linux >= 6.7; Ubuntu 24.04's 6.8
+  qualifies). ABI 4 adds TCP control. Before uid separation the floor was 6,
+  because until ABI 6 a Landlocked process can still signal any process of
+  its own uid -- the server included; as another uid it cannot;
+- the server is not root;
+- its private paths are closed to other users (see above).
+
+**No launcher means no user code**, whatever the Landlock ABI: without uid
+separation the chmod/utime/stat hole above stays open, so a host with a new
+kernel but no launcher refuses user objects too. Admin, system and package
+objects keep working everywhere.
 
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` runs user objects through the same
 worker, scrubbed environment and proxies **without** Landlock or strict
-rlimits. It is for development machines (macOS has no Landlock) and must never
-be set on a server that accepts code from users. The test suite sets it
-automatically where the kernel has no Landlock.
+rlimits (and through the launcher when one is running). It is for
+development machines (macOS has neither Landlock nor the launcher) and must
+never be set on a server that accepts code from users. The test suite sets it
+automatically where the wall is missing.
+
+`python object_sandbox.py --status` (run it as the server user: `sudo -u
+dbbasic ...`, or `docker compose exec -u dbbasic ...`) prints the verdict and
+each layer: `uid_separation`, `sandbox_uid`, `network_namespace`,
+`landlock_abi`, `udp`, and the reason when refused. `GET /admin/status`
+reports the same under `capabilities.user_code_isolation`, and the server and
+daemon print the verdict at startup.
 
 ### Settings
 
@@ -192,6 +270,8 @@ automatically where the kernel has no Landlock.
 | `DBBASIC_USER_CODE_MAX_OPEN_FILES` | 32 | `RLIMIT_NOFILE` |
 | `DBBASIC_USER_CODE_MAX_MESSAGE_BYTES` | 8 MiB | largest single pipe message (request, helper call, result) |
 | `DBBASIC_USER_CODE_MAX_HELPER_CALLS` | 10000 | helper calls per execution |
+| `DBBASIC_SANDBOX_LAUNCHER_SOCKET` | `/run/dbbasic-sandbox/launcher.sock` | where the server finds the launcher |
+| `DBBASIC_SANDBOX_LAUNCHER` | `on` | Docker entrypoint only: `off` starts no launcher (user objects are then refused) |
 
 ### Cost
 
@@ -204,6 +284,14 @@ rlimits and Landlock. When a booted spare is already waiting, the sandboxed
 request itself costs about 5 ms. Under sequential load the limit is how fast
 spares boot (about 45 ms each), so a busy server wants a larger pool.
 
+Uid separation costs nothing measurable: the same benchmark over HTTP inside
+the container (OrbStack, Landlock ABI 10, default 2 spares, three runs of 200
+sequential GETs each) gave a user-object median of 12.1-15.4 ms before the
+launcher and 11.5-14.7 ms with it (10-15.5 ms with a network namespace per
+worker under `--cap-add SYS_ADMIN`); p95 stayed around 30-37 ms throughout.
+A launched spare costs one extra fork and a UNIX-socket round trip, which is
+off the request path like the rest of the boot.
+
 ### What user code can and cannot do
 
 Can: compute in Python, import the standard library and installed packages,
@@ -212,21 +300,42 @@ system objects (which act with the requester's identity).
 
 Cannot: read environment secrets, read or list any file outside the Python
 installation (no `/etc/passwd`, data directory, other users' state or source,
-server code, its own source file), write any file, create processes or
-threads, execute programs, open TCP connections or listen, signal processes
-outside its sandbox, connect to abstract UNIX sockets, or outlive its request.
+server code, its own source file), write any file, change any file's mode,
+times or owner, `stat` anything in the data or objects directories (another
+customer's object and a missing one give the same `EACCES`), create
+processes or threads, execute programs, open TCP connections or listen,
+signal the server, or outlive its request. With a network namespace (or on
+ABI >= 6) it also cannot connect to abstract UNIX sockets.
 
 ### What this does not cover
 
-- **UDP and other socket families** are mediated only when the running kernel's
-  Landlock has rights for them (the ABI 10 kernel tested here does; earlier
-  ones do not). On such a kernel user code can send UDP datagrams.
+- **UDP and other socket families** without a network namespace: they are
+  mediated only when the running kernel's Landlock has rights for them (the
+  ABI 10 kernel tested here does; ABI 4 does not). So in Docker on Ubuntu
+  24.04 (ABI 4, no `CAP_SYS_ADMIN`) user code can send UDP datagrams; the
+  status says `udp: NOT controlled`. On a bare VM the systemd unit's network
+  namespace and address-family filter block it.
+- **Signals between concurrent workers** on ABI < 6: they share the sandbox
+  uid, so one user's object can kill another user's worker that is running
+  at the same moment (that request fails; no data is reachable). A PID
+  namespace or a uid per worker would close this; neither is built.
+- **Abstract UNIX sockets** on ABI < 6 without a network namespace: a worker
+  can reach abstract sockets other processes in the same network namespace
+  listen on.
+- **Metadata of world-readable paths**: `stat` works on the code directory
+  and on the data and objects directories themselves (not their contents),
+  as on any file the sandbox user may traverse to.
 - **CPU, cache and timing side channels** between processes on the same host.
 - **Kernel bugs**, including in Landlock itself.
 - **Resource exhaustion inside the limits**: up to the CPU, memory and
   timeout limits per request, times the server's concurrent-execution limit.
 - **Anything a system object does** when user code calls it.
-- Pathname UNIX sockets on kernels whose Landlock has no right for them.
+- Pathname UNIX sockets on kernels whose Landlock has no right for them
+  (the launcher's own socket is out of reach: its directory is closed to the
+  sandbox user, and it answers only the server's uid).
+- **The launcher itself** runs as root: a bug in it is a root bug. It is kept
+  short, stdlib only, single-threaded, and reads nothing but fixed-size,
+  allow-listed requests from one uid.
 
 ## Storage Boundary
 
