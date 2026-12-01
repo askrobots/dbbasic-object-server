@@ -21,7 +21,7 @@ SOURCE_CHANGES_DIR = "source_changes"
 CHANGES_FILE = "changes.jsonl"
 DEFAULT_CHANGE_LIMIT = 100
 MAX_CHANGE_LIMIT = 1000
-VALID_ACTIONS = {"source_create", "source_update", "source_rollback"}
+VALID_ACTIONS = {"source_create", "source_update", "source_rollback", "source_destroy"}
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -197,6 +197,7 @@ def _default_message(action: str) -> str:
         "source_create": "Created object source",
         "source_update": "Updated object source",
         "source_rollback": "Rolled back object source",
+        "source_destroy": "Destroyed object source",
     }[action]
 
 

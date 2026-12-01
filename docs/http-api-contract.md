@@ -4027,6 +4027,17 @@ Response:
 
 Destructive delete must be authenticated and authorization-checked.
 
+`?destroy=true` never executes the object, even one that defines its own
+`DELETE` method. It uses the same gates as `PUT /objects/{id}?source=true`
+(`DBBASIC_ENABLE_SOURCE_WRITES`, the admin token, and the `source` permission
+check): 401 unauthenticated, 403 when disabled or not allowed, 404 for an
+unknown object. Destroy removes the source file only: the current source is
+saved as a final version first if no version holds it, so versions, state and
+logs are kept and the object can be restored from history or recreated. The
+response also carries `version_id` and `correlation_id`, and a `source_destroy`
+entry is written to the source change log. Any `destroy` value other than
+`true` leaves `DELETE` as an ordinary execution of the object's `DELETE` method.
+
 ## Routing Compatibility
 
 The historical server supports explicit station routing:

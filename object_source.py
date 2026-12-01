@@ -147,6 +147,40 @@ def rollback_object_source(
     return new_version_id
 
 
+def destroy_object_source(
+    object_id: str,
+    roots: Iterable[Path] | None = None,
+    version_manager: VersionManager | None = None,
+    author: str = "api",
+    message: str = "Destroyed via API",
+    correlation_id: str | None = None,
+) -> int:
+    """Remove an object's source file, keeping its versions, and return the last version ID.
+
+    The current file content is saved as a version first when no version holds
+    it, so the destroyed object can always be restored from history. State and
+    logs are left alone: recreating the object picks them up again.
+    """
+    source_path = _resolve_existing_source(object_id, roots)
+    manager = version_manager or VersionManager()
+
+    current = source_path.read_text()
+    latest = manager.get_version(object_id)
+    if latest is None or latest["content"] != current:
+        version_id = manager.save_version(
+            object_id=object_id,
+            content=current,
+            author=author,
+            message=message,
+            correlation_id=correlation_id,
+        )
+    else:
+        version_id = int(latest["version_id"])
+
+    source_path.unlink()
+    return version_id
+
+
 def _resolve_existing_source(object_id: str, roots: Iterable[Path] | None) -> Path:
     if not validate_object_id(object_id):
         raise InvalidObjectIdError(f"Invalid object ID: {object_id}")

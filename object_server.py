@@ -1235,6 +1235,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                 await _handle_object_body_method(send, object_id, "PUT", body, query, headers)
                 return
 
+            if method == "DELETE" and query.get("destroy") == "true":
+                await _handle_object_destroy(send, object_id, headers)
+                return
+
             if method == "DELETE":
                 await _handle_object_body_method(send, object_id, "DELETE", body, query, headers)
                 return
@@ -7212,6 +7216,79 @@ async def _handle_object_source_put(
     _append_source_change_log(
         object_id,
         action="source_update",
+        version_id=version_id,
+        actor=author,
+        message=message,
+        correlation_id=correlation_id,
+    )
+
+
+async def _handle_object_destroy(
+    send,
+    object_id: str,
+    headers: dict[str, str],
+) -> None:
+    """DELETE /objects/{id}?destroy=true: remove the source, never execute it.
+
+    Same gates as the source PUT. Versions, state and logs are kept.
+    """
+    if "@" in object_id:
+        await _send_json(
+            send,
+            {"status": "error", "error": "Station routing is not available in this server"},
+            status=400,
+        )
+        return
+
+    gate_error = _source_write_gate_error(headers)
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+
+    if await _send_permission_denied_if_needed(
+        send,
+        headers,
+        object_permissions.SOURCE,
+        object_id=object_id,
+        method="DELETE",
+    ):
+        return
+
+    author = _source_actor_from_headers(headers)
+    message = "Destroyed via API"
+    correlation_id = object_correlation.current_correlation_id()
+
+    try:
+        version_id = object_source.destroy_object_source(
+            object_id=object_id,
+            author=author,
+            message=message,
+            version_manager=_version_manager(),
+            correlation_id=correlation_id,
+        )
+    except InvalidObjectIdError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except object_source.ObjectSourceNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+
+    object_handlers.invalidate()
+
+    await _send_json(
+        send,
+        {
+            "status": "ok",
+            "message": f"Object destroyed: {object_id}",
+            "object_id": object_id,
+            "version_id": version_id,
+            "correlation_id": correlation_id,
+        },
+    )
+    _append_source_change_log(
+        object_id,
+        action="source_destroy",
         version_id=version_id,
         actor=author,
         message=message,
