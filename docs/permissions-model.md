@@ -475,9 +475,16 @@ token, admin session) never consult sources. Note that a policy's own
 `user_roles` entry for that user id still applies -- that is the operator
 granting it, not the upstream.
 
-The user id must be a positive decimal integer, because it is the `u_<id>_`
-object namespace (see [User objects](http-api-contract.md#user-objects-non-admin-callers)).
-A source answering anything else has authenticated nobody.
+The user id must be a canonical positive integer -- a JSON int, or a string
+of digits with no sign, whitespace or leading zero -- because it is the
+`u_<id>_` object namespace (see
+[User objects](http-api-contract.md#user-objects-non-admin-callers)). `"007"`,
+`" 7"`, `7.0` and `true` have authenticated nobody. An `account_id`, when the
+answer carries one, must match the account id rules (letters, digits and
+`_ . : @ -`, starting with a letter or digit, at most 128 characters), so
+`"../x"` is refused. The answer must also declare `Content-Type:
+application/json` (a `; charset=` suffix is fine); an HTML error page with a
+JSON-looking body is not an answer.
 
 The first source is `http_verify`:
 
@@ -490,12 +497,40 @@ Off when unset. For a request carrying `Authorization: Token ...` (or
 `Accept: application/json` to the URL (3 s socket timeout, 64 KiB response
 cap, no redirects followed, no proxy), and maps an HTTP 200 JSON body
 `{"user_id": <int|str>, "username": "..."}` (optional `account_id`,
-`roles`) to a principal. Answers are cached 60 s when positive and 10 s when
-negative, keyed by a SHA-256 of the header value -- raw tokens are never
-stored or logged -- in a cache bounded to 4,096 entries; at most 8 verify
-calls are in flight at once and a request past that is simply not
-authenticated. The lookup runs in a thread before routing so a slow upstream
-never blocks the event loop.
+`roles`) to a principal. Answers are cached, keyed by a SHA-256 of the header
+value -- raw tokens are never stored or logged -- in a cache bounded to 4,096
+entries: positive answers for `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (default
+30, at most 3600), a definite refusal (401, 403, or a 200 that is not a valid
+principal) for 10 s. The lookup runs in a thread before routing so a slow
+upstream never blocks the event loop.
+
+**A credential the server could not check is a 503, not "anonymous".** When
+all 8 verify slots are busy, or the verify service is unreachable, times out
+or answers 5xx (or anything other than 200/401/403), a request that carried an
+`Authorization` token meant for the sources is answered `503` with
+`Retry-After: 2`. Such failures are never cached, so users are recognised
+again the moment the service is back. Requests with no Authorization header,
+the admin token, `dbk_` keys and local sessions never touch the verify path.
+
+**Revocation.** A revoked token keeps working until its cache entry expires
+(at most the TTL). To cut that short, the upstream calls, with the admin token:
+
+```http
+POST /admin/identity/sources/forget
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"token_hash": "<sha256 hex of the Authorization header value>"}
+```
+
+or `{"all": true}`. The hash is `sha256("Token abc123")` over the full header
+value, lower-case hex -- the server never accepts, logs or echoes a raw token
+here. The answer is `{"status": "ok", "forgotten": <n>}`. A lookup that was in
+flight when the entry was forgotten does not store its answer.
+
+**One Authorization header only.** A request with more than one
+`Authorization` header is refused with `400` on every route, so a proxy and
+this server cannot pick different credentials.
 
 **Point it only at a trusted internal service you control.** Every caller's
 credential is sent to it, and whatever it answers is believed. Only `http`

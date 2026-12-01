@@ -221,6 +221,11 @@ their own tokens:
   `http://app:8000/api/auth/verify/` on the Compose network). Unset
   means off. It must be a trusted internal service: every caller's token is
   forwarded to it. Verified users are never admin.
+- `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` -- how long a verified token is
+  trusted before the verify service is asked again. Default `30`. Lower it
+  for faster revocation, or have the app call
+  `POST /admin/identity/sources/forget` when it revokes a token. While the
+  verify service is down, requests carrying a token get `503` + `Retry-After`.
 - `DBBASIC_ENABLE_USER_SOURCE_WRITES` -- default `false`. Lets those users
   create and change their own `u_<id>_` objects. Writes are refused (403)
   unless user objects can run sandboxed on this host (see "Kernel

@@ -37,6 +37,14 @@ require `DBBASIC_ENABLE_SOURCE_WRITES=true`. The real role, object, and row
 permission system still needs to replace this temporary admin boundary before
 general use.
 
+A request with more than one `Authorization` header is refused with `400`
+(`Multiple Authorization headers are not allowed`) on every route, before any
+credential is read: a proxy and this server must not be able to disagree about
+which one counts. A request whose token an external
+[identity source](permissions-model.md#identity-sources) could not check
+(verify service busy or unreachable) is answered `503` with `Retry-After`,
+never treated as anonymous.
+
 ## Correlation IDs
 
 Every HTTP response includes:
@@ -3799,6 +3807,48 @@ Response:
 The public server reports source paths relative to the object source root, not
 absolute local filesystem paths. Metadata may grow over time. Existing clients
 expect the top-level `metadata` field.
+
+### Schedules
+
+```http
+GET /objects/{object_id}?schedules=true
+Authorization: Token <token>
+```
+
+```json
+{
+  "status": "ok",
+  "object_id": "u_1_hello",
+  "schedules": [
+    {"method": "refresh", "status": "active", "interval_seconds": 120,
+     "next_run": 1700000120, "last_run": null, "run_count": 0},
+    {"method": "tick", "status": "active", "interval_seconds": 300,
+     "next_run": 1700000600, "last_run": 1700000300, "run_count": 2,
+     "last_error": "ValueError: boom"}
+  ]
+}
+```
+
+The methods the object scheduled for itself with `_schedule`. Readable by the
+operator and, for a user object, by its owner; anyone else gets the same `404`
+as for a missing object. `last_error` appears only when the daemon recorded
+one. The operator's board (`GET /daemon/scheduler/tasks`) is unchanged.
+
+## Admin Identity Source Cache
+
+```http
+POST /admin/identity/sources/forget
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"token_hash": "<sha256 hex of the Authorization header value>"}
+```
+
+Drops one cached answer of the configured
+[identity sources](permissions-model.md#identity-sources), or all of them with
+`{"all": true}`, so an upstream revocation takes effect at once. Admin token
+only; send exactly one of the two fields (a raw token is refused with `400`).
+Response: `{"status": "ok", "forgotten": <count>}`.
 
 ## Files
 

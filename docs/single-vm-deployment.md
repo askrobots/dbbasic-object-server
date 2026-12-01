@@ -173,6 +173,9 @@ DBBASIC_ENABLE_USER_SOURCE_WRITES=false
 # An external token verifier (e.g. a DRF app's /api/auth/verify/). Unset = off.
 # Must be a trusted internal service: every caller's token is sent to it.
 # DBBASIC_IDENTITY_VERIFY_URL=http://127.0.0.1:8000/api/auth/verify/
+# Seconds a verified token is trusted before re-asking (default 30). The app
+# can also POST /admin/identity/sources/forget (admin token) on revocation.
+# DBBASIC_IDENTITY_CACHE_TTL_SECONDS=30
 DBBASIC_ENABLE_FILE_WRITES=false
 DBBASIC_ENABLE_PACKAGE_INSTALLS=false
 DBBASIC_ENABLE_PACKAGE_RESTORE=false

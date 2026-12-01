@@ -397,6 +397,14 @@ This is part of the `100x dev loop`: execute an object, inspect the structured
 error and traceback, patch the source, and keep the version trail close to the
 runtime feedback.
 
+**User objects see only their own frames.** When a user-namespace object
+(`u_<id>_*`) raises, the error `message` carries the exception type and text
+plus the frames from the user's own source file only, shown by file name
+(`File "hello.py", line 5, in GET`) with line numbers relative to that file.
+Server frames and absolute paths (`/opt/...`, the data directory) are left
+out, and the structured `traceback` field is empty. System and admin objects
+keep the full traceback.
+
 ## Object HTTP Responses
 
 The runtime returns plain Python values. The ASGI/web layer turns those values
@@ -914,6 +922,15 @@ comes back. `DELETE /objects/{id}?destroy=true` removes the object's
 self-scheduled rows (not the schedules a package declared). The daemon
 writes run bookkeeping back under the state lock and never re-creates a row
 the method removed while it ran.
+
+Every refusal from `_schedule`/`_unschedule` raises `ScheduleError` (a
+`ValueError` subclass), in system objects and in the sandbox alike: a bad
+interval or name, a method the object lacks, the per-user cap, extra
+arguments. The HTTP verb names `GET`, `POST`, `PUT`, `DELETE`, `PATCH`,
+`HEAD` and `OPTIONS` are refused as method names; schedule a function with
+its own name. An owner reads their object's schedules with
+`GET /objects/{id}?schedules=true`
+([http-api-contract.md](http-api-contract.md#schedules)).
 
 Limits: minimum interval `DBBASIC_SCHEDULE_MIN_INTERVAL_SECONDS` (default 5)
 for system objects and `DBBASIC_SCHEDULE_USER_MIN_INTERVAL_SECONDS` (default
