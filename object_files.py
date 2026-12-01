@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import object_user_quotas
 from object_namespace import validate_object_id
 from object_versions import DEFAULT_DATA_DIR, InvalidObjectIdError
 
@@ -150,6 +151,16 @@ def write_object_file(
             raise InvalidObjectFilenameError(f"Invalid filename: {filename!r}")
         if not overwrite:
             raise ObjectFileExistsError(f"File already exists: {filename}")
+
+    try:
+        object_user_quotas.check_files_write(
+            object_id,
+            base_dir,
+            new_size=len(content),
+            replaced_size=path.stat().st_size if path.is_file() else 0,
+        )
+    except object_user_quotas.UserQuotaExceededError as exc:
+        raise ObjectFileTooLargeError(str(exc)) from exc
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None

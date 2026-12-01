@@ -7672,6 +7672,13 @@ async def _handle_objects_post(send, body: bytes, headers: dict[str, str]) -> No
     except object_source.ObjectSourceExistsError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=409)
         return
+    except object_source.ObjectQuotaExceededError as exc:
+        await _send_json(
+            send,
+            {"status": "error", "error": str(exc), "limit": "user_max_objects"},
+            status=403,
+        )
+        return
 
     object_handlers.invalidate()
 

@@ -20,6 +20,7 @@ from object_namespace import (
     resolve_object_id,
     validate_object_id,
 )
+import object_user_quotas
 from object_versions import InvalidObjectIdError, VersionManager, VersionNotFoundError
 
 
@@ -29,6 +30,10 @@ class ObjectSourceError(Exception):
 
 class ObjectSourceNotFoundError(ObjectSourceError):
     """Raised when an object ID does not resolve to a source file."""
+
+
+class ObjectQuotaExceededError(ObjectSourceError):
+    """A user already owns as many objects as the quota allows."""
 
 
 class ObjectSourceExistsError(ObjectSourceError):
@@ -81,6 +86,7 @@ def create_object_source(
 ) -> int:
     """Create a new source file, save its first version, and return its version ID."""
     source_path = _resolve_new_source_path(object_id, roots)
+    _check_user_object_quota(object_id, roots)
     manager = version_manager or VersionManager()
 
     version_id = manager.save_version(
@@ -189,6 +195,22 @@ def _resolve_existing_source(object_id: str, roots: Iterable[Path] | None) -> Pa
     if source_path is None:
         raise ObjectSourceNotFoundError(f"Object source not found: {object_id}")
     return source_path
+
+
+def _check_user_object_quota(object_id: str, roots: Iterable[Path] | None) -> None:
+    parsed = parse_user_object_id(object_id)
+    if parsed is None:
+        return
+    search_roots = list(roots) if roots is not None else get_object_roots()
+    names = set()
+    for root in search_roots:
+        user_dir = Path(root) / "users" / str(parsed[0])
+        if user_dir.is_dir():
+            names.update(p.name for p in user_dir.glob("*.py"))
+    try:
+        object_user_quotas.check_object_count(parsed[0], len(names))
+    except object_user_quotas.UserQuotaExceededError as exc:
+        raise ObjectQuotaExceededError(str(exc)) from exc
 
 
 def _resolve_new_source_path(object_id: str, roots: Iterable[Path] | None) -> Path:

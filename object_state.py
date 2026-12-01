@@ -23,6 +23,7 @@ try:  # POSIX only; elsewhere the in-process lock still serialises threads
 except ImportError:  # pragma: no cover
     fcntl = None
 
+import object_user_quotas
 from object_namespace import validate_object_id
 from object_versions import DEFAULT_DATA_DIR, InvalidObjectIdError
 
@@ -258,9 +259,15 @@ def _write_object_state(state_file: Path, state: dict[str, Any], timestamp: floa
     state_file.parent.mkdir(parents=True, exist_ok=True)
     temp_path = state_file.with_name(f".{state_file.name}.tmp")
 
+    text = "".join(f"{key}\t{value}\t{timestamp}\n" for key, value in sorted(state.items()))
+    # The one place every state write ends up (helpers, the sandbox proxy,
+    # the daemon): a user object's file may not outgrow its quota.
+    previous = state_file.stat().st_size if state_file.exists() else 0
+    object_user_quotas.check_state_size(
+        state_file.parent.name, len(text.encode("utf-8")), previous
+    )
     with temp_path.open("w") as f:
-        for key, value in sorted(state.items()):
-            f.write(f"{key}\t{value}\t{timestamp}\n")
+        f.write(text)
 
     temp_path.replace(state_file)
 
