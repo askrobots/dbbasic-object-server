@@ -7,6 +7,7 @@ while the production auth and mutation paths are extracted.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import contextlib
 import base64
 import binascii
@@ -52,6 +53,7 @@ import object_file_changes
 import object_files
 import object_handlers
 import object_identity
+import object_identity_sources
 import object_ids
 import object_logs
 import object_mcp
@@ -103,6 +105,11 @@ from object_versions import InvalidObjectIdError
 from python_object_runtime import MethodNotSupportedError, PythonObjectRuntime
 
 SOURCE_WRITES_ENV = "DBBASIC_ENABLE_SOURCE_WRITES"
+# Non-admin users writing source into their own u_<id>_ namespace. Separate
+# from SOURCE_WRITES_ENV (the operator's switch) on purpose: user code is
+# untrusted code. Enable ONLY once user objects run sandboxed -- see
+# _user_code_isolation_error.
+USER_SOURCE_WRITES_ENV = "DBBASIC_ENABLE_USER_SOURCE_WRITES"
 FILE_WRITES_ENV = "DBBASIC_ENABLE_FILE_WRITES"
 ADMIN_TOKEN_ENV = "DBBASIC_ADMIN_TOKEN"
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -722,6 +729,8 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
     if await _send_rate_limit_if_needed(scope, headers, send):
         return
 
+    await _prewarm_identity_sources(headers)
+
     # A one-click box with no owner yet answers nothing but /health and /setup (object_setup). The admin
     # token still works: whoever holds it already has root on the box.
     if (
@@ -1137,6 +1146,12 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                     f"Object listing requires {ADMIN_TOKEN_ENV}.",
                 )
                 if gate_error is not None:
+                    # A signed-in user with a namespace sees their own
+                    # objects and the system ones; never another user's.
+                    list_user_id = _numeric_caller_user_id(headers)
+                    if list_user_id is not None:
+                        await _send_json(send, _list_objects_payload(owner_user_id=list_user_id))
+                        return
                     status, message = gate_error
                     await _send_json(send, {"status": "error", "error": message}, status=status)
                     return
@@ -1220,6 +1235,9 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
 
         if path.startswith(f"{http_api_contract.OBJECTS_PATH}/"):
             object_id = path.removeprefix(f"{http_api_contract.OBJECTS_PATH}/")
+            if _foreign_user_object(object_id, headers):
+                await _send_foreign_user_object_not_found(send, object_id)
+                return
             if method == "GET":
                 await _handle_object_get(send, object_id, query, headers)
                 return
@@ -6132,7 +6150,7 @@ async def _handle_object_get(
         )
         return
 
-    if _is_sensitive_get(query):
+    if _is_sensitive_get(query) and not _caller_owns_user_object(object_id, headers):
         gate_error = _admin_token_gate_error(
             headers,
             f"Object introspection requires {ADMIN_TOKEN_ENV}.",
@@ -7078,7 +7096,7 @@ async def _handle_object_rollback_post(
     payload: dict[str, Any],
     headers: dict[str, str],
 ) -> None:
-    gate_error = _source_write_gate_error(headers)
+    gate_error = _object_source_write_gate_error(headers, object_id)
     if gate_error is not None:
         status, message = gate_error
         await _send_json(send, {"status": "error", "error": message}, status=status)
@@ -7095,7 +7113,7 @@ async def _handle_object_rollback_post(
 
     try:
         version_id = _payload_int(payload, "version_id", minimum=1)
-        author = _payload_text(payload, "author", _source_actor_from_headers(headers))
+        author = _source_author(payload, headers)
         message = _payload_text(payload, "message", f"Rollback to version {version_id}")
         correlation_id = object_correlation.current_correlation_id()
         new_version_id = object_source.rollback_object_source(
@@ -7157,7 +7175,7 @@ async def _handle_object_source_put(
         )
         return
 
-    gate_error = _source_write_gate_error(headers)
+    gate_error = _object_source_write_gate_error(headers, object_id)
     if gate_error is not None:
         status, message = gate_error
         await _send_json(send, {"status": "error", "error": message}, status=status)
@@ -7187,7 +7205,7 @@ async def _handle_object_source_put(
         )
         return
 
-    author = _payload_text(payload, "author", _source_actor_from_headers(headers))
+    author = _source_author(payload, headers)
     message = _payload_text(payload, "message", "Updated via API")
     correlation_id = object_correlation.current_correlation_id()
 
@@ -7249,7 +7267,7 @@ async def _handle_object_destroy(
         )
         return
 
-    gate_error = _source_write_gate_error(headers)
+    gate_error = _object_source_write_gate_error(headers, object_id)
     if gate_error is not None:
         status, message = gate_error
         await _send_json(send, {"status": "error", "error": message}, status=status)
@@ -7392,8 +7410,11 @@ def _payload_with_identity(
     return request_payload
 
 
-def _list_objects_payload() -> dict[str, Any]:
+def _list_objects_payload(owner_user_id: str | None = None) -> dict[str, Any]:
+    """Every object, or (owner_user_id given) that user's plus system ones."""
     objects = [_object_source_payload(source) for source in iter_object_sources()]
+    if owner_user_id is not None:
+        objects = [obj for obj in objects if obj["owner"] in {"system", owner_user_id}]
     return {
         "status": "ok",
         "objects": objects,
@@ -7402,7 +7423,12 @@ def _list_objects_payload() -> dict[str, Any]:
 
 
 async def _handle_objects_post(send, body: bytes, headers: dict[str, str]) -> None:
-    gate_error = _source_write_gate_error(headers)
+    admin_caller = _is_admin_caller(headers)
+    user_id = None if admin_caller else _numeric_caller_user_id(headers)
+    if user_id is None:
+        gate_error = _source_write_gate_error(headers)
+    else:
+        gate_error = _user_source_write_gate_error(headers, None)
     if gate_error is not None:
         status, message = gate_error
         await _send_json(send, {"status": "error", "error": message}, status=status)
@@ -7410,7 +7436,13 @@ async def _handle_objects_post(send, body: bytes, headers: dict[str, str]) -> No
 
     try:
         payload = _parse_json_body(body)
-        object_id = _created_object_id(payload, headers)
+        if user_id is None:
+            object_id = _created_object_id(payload, headers)
+        else:
+            object_id = _user_created_object_id(payload, user_id)
+    except PermissionError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=403)
+        return
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
@@ -7433,7 +7465,7 @@ async def _handle_objects_post(send, body: bytes, headers: dict[str, str]) -> No
         )
         return
 
-    author = _payload_text(payload, "author", _source_actor_from_headers(headers))
+    author = _source_author(payload, headers)
     message = _payload_text(payload, "message", "Created via API")
     correlation_id = object_correlation.current_correlation_id()
 
@@ -12598,6 +12630,35 @@ def _created_object_id(payload: dict[str, Any], headers: dict[str, str]) -> str:
     return name
 
 
+def _user_created_object_id(payload: dict[str, Any], user_id: str) -> str:
+    """POST /objects by a non-admin user: always u_<user_id>_<name>.
+
+    The old server's contract (its shell client sends just
+    name + code). An explicit object_id or owner_user_id is accepted only
+    when it names the caller's own namespace; anything else is refused
+    rather than silently rewritten.
+    """
+    owner = payload.get("owner_user_id")
+    if owner is not None and object_identity_sources.normalize_user_id(owner) != user_id:
+        raise PermissionError(f"Users may only create objects they own (owner_user_id {user_id}).")
+    explicit = _optional_payload_text(payload, "object_id")
+    if explicit is not None:
+        parsed = parse_user_object_id(explicit)
+        if parsed is None or str(parsed[0]) != user_id:
+            raise PermissionError(
+                f"Users may only create objects in their own namespace (u_{user_id}_<name>)."
+            )
+        return explicit
+    name = _required_payload_text(payload, "name")
+    object_id = f"u_{user_id}_{name}"
+    if parse_user_object_id(object_id) is None:
+        raise ValueError(
+            "Request JSON field 'name' must start with a letter and contain only "
+            "letters, numbers, and underscores for user-scoped objects"
+        )
+    return object_id
+
+
 def _created_object_owner_user_id(
     payload: dict[str, Any],
     headers: dict[str, str],
@@ -12624,7 +12685,20 @@ def _source_actor_from_headers(headers: dict[str, str]) -> str:
     session = _current_identity_session(headers)
     if session is not None:
         return session.user_id
+    signed_in = _signed_in_user_id(headers)
+    if signed_in:
+        return signed_in
     return "api"
+
+
+def _source_author(payload: dict[str, Any], headers: dict[str, str]) -> str:
+    """Who a source version is attributed to. The operator may name an
+    author (Scroll does); a non-admin user is always recorded as themself,
+    so a user cannot sign their change with somebody else's name."""
+    actor = _source_actor_from_headers(headers)
+    if _is_admin_caller(headers):
+        return _payload_text(payload, "author", actor)
+    return actor
 
 
 def _file_write_payload(body: bytes) -> tuple[str, bytes]:
@@ -12808,6 +12882,122 @@ def _source_write_gate_error(headers: dict[str, str]) -> tuple[int, str] | None:
         )
 
     return _admin_token_gate_error(headers, f"Source writes require {ADMIN_TOKEN_ENV}.")
+
+
+def _is_admin_caller(headers: dict[str, str]) -> bool:
+    """The operator: the admin token, or an admin session when
+    DBBASIC_ENABLE_SESSION_ADMIN_GATES is on. Exactly the callers the
+    existing admin gates admit -- an identity-source user never is."""
+    return _admin_token_gate_error(headers, "") is None
+
+
+def _numeric_caller_user_id(headers: dict[str, str]) -> str | None:
+    """The non-admin caller's user id when it can own a u_<id>_ namespace.
+
+    Whatever identity path resolved the caller (session, API key, identity
+    source, trusted headers), the id must be a positive integer: it IS the
+    namespace. Anything else owns no objects.
+    """
+    subject = _permission_subject(headers)
+    return object_identity_sources.normalize_user_id(subject.user_id)
+
+
+def _caller_owns_user_object(object_id: str, headers: dict[str, str]) -> bool:
+    parsed = parse_user_object_id(object_id)
+    if parsed is None:
+        return False
+    return _numeric_caller_user_id(headers) == str(parsed[0])
+
+
+def _foreign_user_object(object_id: str, headers: dict[str, str]) -> bool:
+    """True when a non-admin caller addresses someone else's user object.
+
+    The owner rule (docs/http-api-contract.md "User objects"): a user
+    object u_<id>_<name> is read, run, changed and destroyed by user <id>
+    and by the operator, nobody else -- anonymous callers included.
+    Decided from the id alone, before any filesystem access, so neither the
+    answer nor its timing can reveal whether the object exists.
+    """
+    if parse_user_object_id(object_id) is None:
+        return False
+    if _is_admin_caller(headers):
+        return False
+    return not _caller_owns_user_object(object_id, headers)
+
+
+async def _send_foreign_user_object_not_found(send, object_id: str) -> None:
+    """Exactly what executing a missing object answers (404, same body), so
+    another user's object is indistinguishable from one that does not exist."""
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": f"Object not found: {object_id}",
+            "correlation_id": object_correlation.current_correlation_id(),
+        },
+        status=404,
+    )
+
+
+def _user_code_isolation_error() -> str | None:
+    """CHECK POINT (user objects run sandboxed): None when user code may be
+    written by its users.
+
+    User source writes hand a non-operator the ability to put Python on this
+    box. That must only be switched on once user objects execute in an
+    isolated sandbox -- a separate change ("user objects run sandboxed",
+    object_worker_pool / python_object_runtime / object_execution). When
+    that change lands it should expose a predicate saying user objects are
+    isolated, and this function must return an error sentence whenever that
+    predicate is False. Until then the operator's
+    DBBASIC_ENABLE_USER_SOURCE_WRITES (default off) is the only gate, and
+    the docs say loudly not to set it before isolation exists.
+    """
+    return None
+
+
+def _user_source_write_gate_error(
+    headers: dict[str, str],
+    object_id: str | None,
+) -> tuple[int, str] | None:
+    """The gate for a non-admin user writing source into their namespace.
+
+    `object_id` None means "create; the id will be derived from the
+    caller". Returns None when the write may proceed.
+    """
+    user_id = _numeric_caller_user_id(headers)
+    if user_id is None:
+        return _source_write_gate_error(headers)
+    if object_id is not None:
+        parsed = parse_user_object_id(object_id)
+        if parsed is None or str(parsed[0]) != user_id:
+            return (
+                403,
+                f"Users may only write objects in their own namespace (u_{user_id}_<name>).",
+            )
+    if not _env_enabled(USER_SOURCE_WRITES_ENV):
+        return (
+            403,
+            f"User source writes are disabled. Set {USER_SOURCE_WRITES_ENV}=true "
+            "(only once user objects run sandboxed).",
+        )
+    isolation_error = _user_code_isolation_error()
+    if isolation_error is not None:
+        return (403, isolation_error)
+    return None
+
+
+def _object_source_write_gate_error(
+    headers: dict[str, str],
+    object_id: str,
+) -> tuple[int, str] | None:
+    """Admin callers keep the operator gate; a non-admin user may write only
+    their own u_<id>_ objects, behind the user-writes flag."""
+    if _is_admin_caller(headers):
+        return _source_write_gate_error(headers)
+    if _numeric_caller_user_id(headers) is None:
+        return _source_write_gate_error(headers)
+    return _user_source_write_gate_error(headers, object_id)
 
 
 def _file_write_gate_error(headers: dict[str, str]) -> tuple[int, str] | None:
@@ -13641,6 +13831,93 @@ def _resolve_api_key_user(token: str | None) -> str | None:
     )
 
 
+def _identity_source_principal(
+    headers: dict[str, str],
+) -> object_identity_sources.Principal | None:
+    """The principal a configured identity source vouches for, or None.
+
+    Fail closed: no sources configured, a source error, or a policy we
+    cannot read all end in None or in a principal with no roles. The
+    policy's admin_roles are stripped as well as the fixed admin names, so
+    nothing an upstream says can make the caller admin here.
+    """
+    sources = object_identity_sources.configured_sources()
+    if not sources:
+        return None
+    try:
+        policy = object_permission_store.load_policy(_data_dir())
+        forbidden: tuple[str, ...] = tuple(policy.admin_roles)
+        strip_all_roles = False
+    except (OSError, ValueError):
+        forbidden, strip_all_roles = (), True
+    principal = object_identity_sources.resolve_principal(
+        headers, sources, forbidden_roles=forbidden
+    )
+    if principal is not None and strip_all_roles:
+        principal = dataclasses.replace(principal, roles=())
+    return principal
+
+
+def _subject_for_principal(
+    principal: object_identity_sources.Principal,
+) -> object_permissions.PermissionSubject | None:
+    """The same subject shape a session or trusted-header user gets.
+
+    A user id the local registry knows and has disabled is refused, exactly
+    as the trusted-header path refuses it: the upstream's say-so does not
+    outrank this box's registry.
+    """
+    if object_identity.user_standing(principal.user_id, base_dir=_data_dir()) == (
+        object_identity.STANDING_INACTIVE
+    ):
+        return None
+    return _with_shared_records(
+        _with_accessible_projects(
+            object_permissions.PermissionSubject(
+                user_id=principal.user_id,
+                account_id=principal.account_id,
+                roles=principal.roles,
+            )
+        )
+    )
+
+
+async def _prewarm_identity_sources(headers: dict[str, str]) -> None:
+    """Resolve an external token off the event loop, before routing.
+
+    `_permission_identity` is synchronous and is called from many async
+    handlers; a cache miss there would block the whole loop for up to the
+    verify timeout. Running the lookup in a thread here fills the source's
+    cache, so the synchronous call that follows is a cache hit. Skipped for
+    the admin token, API keys and local sessions so none of those are ever
+    forwarded upstream.
+    """
+    sources = object_identity_sources.configured_sources()
+    if not sources:
+        return
+    token = _authorization_token(headers)
+    if not token:
+        return
+    admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
+    if admin_token and hmac.compare_digest(token, admin_token):
+        return
+    if token.startswith(object_api_keys.TOKEN_PREFIX):
+        return
+
+    def _warm() -> None:
+        try:
+            if _resolve_session_token(token) is not None:
+                return
+        except (OSError, ValueError):
+            pass
+        _identity_source_principal(headers)
+
+    try:
+        await asyncio.to_thread(_warm)
+    except Exception:  # noqa: BLE001 -- warming is an optimisation; resolution fails closed anyway
+        pass
+
+
 def _subject_for_user(user_id: str) -> object_permissions.PermissionSubject:
     """Build a permission subject for a user id (used by the API-key auth path,
     which resolves only a user id and must reconstruct the same authority a
@@ -13688,6 +13965,18 @@ def _permission_identity(
         if session is not None:
             subject = _with_shared_records(_with_accessible_projects(session.subject()))
             return subject, "session_cookie" if cookie_token else "session_token"
+
+    # A token no local credential recognised: ask the configured identity
+    # sources (object_identity_sources), e.g. a DRF app's verify endpoint.
+    # Only the Authorization header is ever forwarded -- never a cookie --
+    # and only after every local credential has declined it, so our own
+    # session tokens and API keys never leave the box.
+    if token:
+        principal = _identity_source_principal(headers)
+        if principal is not None:
+            subject = _subject_for_principal(principal)
+            if subject is not None:
+                return subject, f"identity_source:{principal.source}"
 
     if not _env_enabled(PERMISSION_TRUST_HEADERS_ENV):
         return object_permissions.PermissionSubject.anonymous(), "anonymous"
@@ -13833,6 +14122,10 @@ def _signed_in_user_id(headers: dict[str, str]) -> str | None:
     token = _authorization_token(headers)
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
         return _resolve_api_key_user(token) or None
+    if token and not _request_is_operator(headers):
+        principal = _identity_source_principal(headers)
+        if principal is not None and _subject_for_principal(principal) is not None:
+            return principal.user_id
     return None
 
 

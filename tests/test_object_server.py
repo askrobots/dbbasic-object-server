@@ -7947,10 +7947,16 @@ def test_object_create_accepts_legacy_name_owner_shape(tmp_path, monkeypatch):
     assert payload["object_id"] == "u_42_deals"
     assert (root / "users" / "42" / "deals.py").read_text() == code
 
-    status, _, payload = request("/objects/u_42_deals")
+    # A user object is run by its owner or the operator; anonymous callers
+    # get the same 404 as for a missing object (owner rule).
+    status, _, payload = request("/objects/u_42_deals", headers=auth_headers())
 
     assert status == 200
     assert payload == {"owner": "42"}
+
+    status, _, payload = request("/objects/u_42_deals")
+    assert status == 404
+    assert payload["error"] == "Object not found: u_42_deals"
 
 
 def test_object_create_uses_admin_session_user_scope_when_enabled(tmp_path, monkeypatch):
@@ -7995,8 +8001,10 @@ def test_object_create_rejects_non_admin_session_when_session_admin_gates_enable
         headers=session_headers(token),
     )
 
-    assert status == 401
-    assert payload == {"status": "error", "error": "Unauthorized"}
+    # A non-admin user is not the operator; their own namespace is behind
+    # the separate user-writes switch, which is off.
+    assert status == 403
+    assert object_server.USER_SOURCE_WRITES_ENV in payload["error"]
     assert not (root / "users" / "42" / "deals.py").exists()
 
 

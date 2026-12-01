@@ -1,0 +1,382 @@
+"""Pluggable identity sources: who is this request, according to someone else?
+
+The server already knows four ways a request can say who it is: the admin
+token, a durable API key, a local session, and (when an operator opts in)
+trusted gateway headers. Each of those is resolved by object_server's
+`_permission_identity`. This module is the start of a fifth kind: an
+identity that another service vouches for. The first real caller is a
+Django REST Framework app, whose clients send `Authorization: Token <DRF token>`
+and expect this server to recognise them the way the old object server did.
+
+The shape is deliberately small, because the plan is a shared, pluggable
+identity layer later (standard protocols at the edges, our own principal
+model in the middle) and the least useful thing to do now is guess at its
+final form:
+
+- An *identity source* takes the request headers and returns a `Principal`
+  or None. It does not know about permissions, objects or HTTP routing.
+- Sources are *configured* (from env today), *ordered* (first hit wins) and
+  *fail closed*: an exception, a timeout, a non-200, an oversized or
+  malformed answer all mean "not authenticated by this source". Nothing a
+  source returns can make a caller admin: `Principal` has no admin bit, and
+  `resolve_principal` strips the admin role names before handing it on. The
+  admin token stays the only way to be the operator.
+- A principal's user id must be a positive decimal integer, because it
+  becomes the `u_<id>_` object namespace. A source that answers with
+  anything else has not authenticated anybody.
+
+What was rejected:
+
+- Letting the verify service's `is_staff`/`is_superuser` map to admin. The
+  service vouches for *who* somebody is, not for what they may do on this
+  box; a compromised or misconfigured upstream must not become root here.
+- Caching by raw token. The cache key is a SHA-256 of the Authorization
+  header value, so a memory dump or a debug print of the cache does not hand
+  out credentials. Tokens are never logged.
+- Following redirects and honouring HTTP(S)_PROXY. Both would send the
+  caller's credential somewhere the operator did not name. The opener here
+  has no proxy handler and refuses redirects.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Mapping, Protocol
+
+IDENTITY_VERIFY_URL_ENV = "DBBASIC_IDENTITY_VERIFY_URL"
+
+HTTP_VERIFY_TIMEOUT_SECONDS = 3.0
+HTTP_VERIFY_MAX_RESPONSE_BYTES = 64 * 1024
+POSITIVE_CACHE_SECONDS = 60.0
+NEGATIVE_CACHE_SECONDS = 10.0
+# The cache is bounded: a stream of random tokens can only ever occupy this
+# many entries (expired ones go first, then the oldest).
+CACHE_MAX_ENTRIES = 4096
+# In-flight verify calls across the process. Past this a request is simply
+# not authenticated by this source (fail closed) rather than queueing a
+# thread per stranger with a made-up token.
+MAX_CONCURRENT_VERIFICATIONS = 8
+
+# Role names a source may never confer. The server additionally strips the
+# active permission policy's admin_roles (see object_server).
+NEVER_GRANTED_ROLES = frozenset({"admin", "superuser"})
+
+_NUMERIC_USER_ID_RE = re.compile(r"^[0-9]{1,18}$")
+_ROLE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_MAX_ROLES = 32
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Who a source says the caller is. Never carries admin."""
+
+    user_id: str
+    source: str
+    account_id: str | None = None
+    roles: tuple[str, ...] = ()
+    display_name: str | None = None
+
+
+class IdentitySource(Protocol):
+    """Anything with a `name` and a `resolve(headers) -> Principal | None`.
+
+    `headers` are lower-cased request headers. `resolve` may raise; the
+    caller treats that as "not authenticated" (fail closed).
+    """
+
+    name: str
+
+    def resolve(self, headers: Mapping[str, str]) -> Principal | None: ...
+
+
+def normalize_user_id(value: Any) -> str | None:
+    """A positive decimal user id as a canonical string, else None.
+
+    `True` is an int in Python and JSON; it is not a user id. Leading zeros
+    are normalised away so `007` and `7` name one namespace, `u_7_`.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not _NUMERIC_USER_ID_RE.fullmatch(text):
+        return None
+    number = int(text)
+    if number <= 0:
+        return None
+    return str(number)
+
+
+def _clean_roles(value: Any, *, forbidden: Iterable[str] = ()) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    blocked = {role.lower() for role in NEVER_GRANTED_ROLES} | {
+        str(role).lower() for role in forbidden
+    }
+    roles: list[str] = []
+    for item in value[:_MAX_ROLES]:
+        if not isinstance(item, str) or not _ROLE_RE.fullmatch(item):
+            continue
+        if item.lower() in blocked:
+            continue
+        if item not in roles:
+            roles.append(item)
+    return tuple(roles)
+
+
+def _optional_text(value: Any, limit: int = 200) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, str)):
+        text = str(value).strip()
+        return text[:limit] or None
+    return None
+
+
+def principal_from_verify_payload(payload: Any, *, source: str) -> Principal | None:
+    """Map a DRF-style /api/auth/verify/ answer to a principal.
+
+    Shape: `{"user_id": <int|str>, "username": "..."}`, optionally
+    `account_id` and `roles`. `is_staff`/`is_superuser` are read by nobody:
+    see the module docstring.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    user_id = normalize_user_id(payload.get("user_id"))
+    if user_id is None:
+        return None
+    return Principal(
+        user_id=user_id,
+        source=source,
+        account_id=_optional_text(payload.get("account_id")),
+        roles=_clean_roles(payload.get("roles")),
+        display_name=_optional_text(payload.get("username") or payload.get("display_name")),
+    )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+def _default_fetch(url: str, authorization: str, timeout: float, max_bytes: int) -> tuple[int, bytes]:
+    """GET `url` forwarding the caller's Authorization header verbatim.
+
+    Returns (status, body). Raises on transport errors and oversized bodies.
+    `timeout` is urllib's per-socket-operation timeout.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Authorization": authorization, "Accept": "application/json"},
+    )
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        exc.close()
+        return status, b""
+    with response:
+        body = response.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError("identity verify response too large")
+        return response.status, body
+
+
+Fetch = Callable[[str, str, float, int], "tuple[int, bytes]"]
+
+
+@dataclass
+class HttpVerifySource:
+    """Forward `Authorization: Token|Bearer ...` to a trusted verify URL.
+
+    HTTP 200 with a JSON object naming a numeric `user_id` is a principal;
+    anything else is not. Positive answers are cached for 60 s, negative for
+    10 s, keyed by a hash of the header value.
+
+    The URL must point at a service the operator trusts and controls (an
+    internal address of the app that issued the tokens): every caller's
+    credential is sent to it.
+    """
+
+    url: str
+    name: str = "http_verify"
+    timeout: float = HTTP_VERIFY_TIMEOUT_SECONDS
+    max_bytes: int = HTTP_VERIFY_MAX_RESPONSE_BYTES
+    positive_ttl: float = POSITIVE_CACHE_SECONDS
+    negative_ttl: float = NEGATIVE_CACHE_SECONDS
+    max_entries: int = CACHE_MAX_ENTRIES
+    fetch: Fetch = _default_fetch
+    clock: Callable[[], float] = time.monotonic
+    _cache: dict[str, tuple[float, Principal | None]] = field(default_factory=dict, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _inflight: threading.BoundedSemaphore = field(
+        default_factory=lambda: threading.BoundedSemaphore(MAX_CONCURRENT_VERIFICATIONS),
+        repr=False,
+    )
+
+    def __post_init__(self) -> None:
+        parsed = urllib.parse.urlsplit(self.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"{IDENTITY_VERIFY_URL_ENV} must be an http:// or https:// URL")
+
+    @staticmethod
+    def cache_key(authorization: str) -> str:
+        return hashlib.sha256(authorization.encode("utf-8", "surrogatepass")).hexdigest()
+
+    def _credential(self, headers: Mapping[str, str]) -> str | None:
+        authorization = (headers.get("authorization") or "").strip()
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() not in {"token", "bearer"} or not token.strip():
+            return None
+        if len(authorization) > 4096 or any(c in authorization for c in "\r\n"):
+            return None
+        return authorization
+
+    def cached(self, headers: Mapping[str, str]) -> tuple[bool, Principal | None]:
+        """(hit, principal) from the cache only; never calls out."""
+        authorization = self._credential(headers)
+        if authorization is None:
+            return True, None
+        key = self.cache_key(authorization)
+        now = self.clock()
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is not None and entry[0] > now:
+                return True, entry[1]
+        return False, None
+
+    def resolve(self, headers: Mapping[str, str]) -> Principal | None:
+        authorization = self._credential(headers)
+        if authorization is None:
+            return None
+        hit, principal = self.cached(headers)
+        if hit:
+            return principal
+
+        if not self._inflight.acquire(blocking=False):
+            return None  # saturated: fail closed, and do not cache the refusal
+        try:
+            principal = self._verify(authorization)
+        finally:
+            self._inflight.release()
+        self._store(self.cache_key(authorization), principal)
+        return principal
+
+    def _verify(self, authorization: str) -> Principal | None:
+        try:
+            status, body = self.fetch(self.url, authorization, self.timeout, self.max_bytes)
+        except Exception:  # noqa: BLE001 -- any failure is "not authenticated"
+            return None
+        if status != 200 or len(body) > self.max_bytes:
+            return None
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return principal_from_verify_payload(payload, source=self.name)
+
+    def _store(self, key: str, principal: Principal | None) -> None:
+        now = self.clock()
+        ttl = self.positive_ttl if principal is not None else self.negative_ttl
+        with self._lock:
+            if key not in self._cache and len(self._cache) >= self.max_entries:
+                for stale in [k for k, (expires, _) in self._cache.items() if expires <= now]:
+                    del self._cache[stale]
+                while len(self._cache) >= self.max_entries:
+                    del self._cache[next(iter(self._cache))]
+            self._cache.pop(key, None)
+            self._cache[key] = (now + ttl, principal)
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+
+# --- configuration --------------------------------------------------------
+
+_CONFIGURED: tuple[tuple[str, ...], tuple[IdentitySource, ...]] | None = None
+_CONFIGURED_LOCK = threading.Lock()
+
+
+def _config_signature() -> tuple[str, ...]:
+    return (os.environ.get(IDENTITY_VERIFY_URL_ENV, "").strip(),)
+
+
+def configured_sources() -> tuple[IdentitySource, ...]:
+    """The sources the environment turns on, in order. Empty when none.
+
+    Rebuilt when the env changes (tests flip it); otherwise the same
+    instances are returned so their caches survive between requests. A
+    misconfigured URL yields no source at all -- nobody is authenticated by
+    a source the operator did not configure correctly.
+    """
+    global _CONFIGURED
+    signature = _config_signature()
+    with _CONFIGURED_LOCK:
+        if _CONFIGURED is not None and _CONFIGURED[0] == signature:
+            return _CONFIGURED[1]
+        sources: list[IdentitySource] = []
+        verify_url = signature[0]
+        if verify_url:
+            try:
+                sources.append(HttpVerifySource(url=verify_url))
+            except ValueError:
+                pass
+        _CONFIGURED = (signature, tuple(sources))
+        return _CONFIGURED[1]
+
+
+def configuration_error() -> str | None:
+    """A sentence for status pages when the env names a source we refused."""
+    verify_url = os.environ.get(IDENTITY_VERIFY_URL_ENV, "").strip()
+    if not verify_url:
+        return None
+    try:
+        HttpVerifySource(url=verify_url)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def resolve_principal(
+    headers: Mapping[str, str],
+    sources: Iterable[IdentitySource] | None = None,
+    *,
+    forbidden_roles: Iterable[str] = (),
+) -> Principal | None:
+    """First principal any source vouches for, admin roles stripped.
+
+    A source that raises is skipped: it authenticated nobody.
+    """
+    for source in configured_sources() if sources is None else sources:
+        try:
+            principal = source.resolve(headers)
+        except Exception:  # noqa: BLE001 -- fail closed per source
+            continue
+        if principal is None:
+            continue
+        user_id = normalize_user_id(principal.user_id)
+        if user_id is None:
+            continue
+        return Principal(
+            user_id=user_id,
+            source=principal.source,
+            account_id=principal.account_id,
+            roles=_clean_roles(list(principal.roles), forbidden=forbidden_roles),
+            display_name=principal.display_name,
+        )
+    return None
