@@ -2,7 +2,8 @@
 
 This loader is intentionally small and direct so the public ASGI server can
 execute simple objects while the hardened runtime is extracted. It is not a
-production sandbox.
+sandbox: it runs admin/system/package objects only. User-namespace objects
+(``u_<uid>_*``) are refused here and run through ``object_sandbox``.
 """
 
 from __future__ import annotations
@@ -60,6 +61,16 @@ class PythonObject:
     def __init__(self, path: Path, object_id: str | None = None, base_dir: Path | str = DEFAULT_DATA_DIR):
         self.path = Path(path)
         self.object_id = object_id or self.path.stem
+        import object_sandbox  # lazy: object_sandbox imports this module's callers
+
+        if object_sandbox.is_user_code(self.object_id, self.path):
+            # Fail closed: every caller that can reach a user object routes it
+            # to object_sandbox first; anything that still gets here (a new
+            # call site, a hand-built path) is refused, never run in-process.
+            raise ObjectLoadError(
+                f"User object {self.object_id} runs only in the user-code sandbox, "
+                "never in the server process (docs/runtime-contract.md \"User Object Isolation\")."
+            )
         self.state_manager = object_state.ObjectStateManager(self.object_id, base_dir=base_dir)
         self.logger = object_logs.ObjectLogger(self.object_id, base_dir=base_dir)
         self.file_manager = object_runtime_helpers.ObjectFileStore(self.object_id, base_dir=base_dir)

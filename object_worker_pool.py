@@ -389,7 +389,20 @@ class WorkerPool:
         started_perf = time.perf_counter()
         started_at = _utc_timestamp()
         method = request.normalized_method()
+        roots = list(roots) if roots is not None else None
         resolved_request = _request_with_resolved_path(request, roots)
+
+        import object_sandbox
+
+        if object_sandbox.is_user_code(resolved_request.object_id, resolved_request.path):
+            # Never the admin warm pool: a worker here has the server's
+            # environment and filesystem. User code goes to object_sandbox.
+            return await asyncio.to_thread(
+                object_execution.execute_python_object_subprocess,
+                resolved_request,
+                roots,
+                timeout_seconds=timeout_seconds,
+            )
 
         message = {
             "object_id": resolved_request.object_id,

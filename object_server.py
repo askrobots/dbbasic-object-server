@@ -88,6 +88,7 @@ import object_source_changes
 import object_state
 import object_versions
 import object_worker_pool
+import object_sandbox
 import object_namespace
 from object_namespace import (
     get_base_object_roots,
@@ -4877,6 +4878,14 @@ def _admin_capabilities_payload() -> dict[str, Any]:
             "size": _worker_pool_size(),
             "env": object_worker_pool.WORKER_POOL_SIZE_ENV,
         },
+        # Whether u_<uid>_* objects can run here (Landlock ABI >= 6, not
+        # root) and, if not, why: docs/runtime-contract.md "User Object Isolation".
+        "user_code_isolation": {
+            **object_sandbox.isolation_status(),
+            "env": object_sandbox.ISOLATION_ENV,
+            "spares": int(object_sandbox._env_number(object_sandbox.POOL_SIZE_ENV, object_sandbox.DEFAULT_POOL_SIZE)),
+            "spares_env": object_sandbox.POOL_SIZE_ENV,
+        },
         "identity": {
             "trusted_headers_enabled": _env_enabled(PERMISSION_TRUST_HEADERS_ENV),
             "require_known_identity_users": _env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
@@ -7333,7 +7342,15 @@ async def _execute_object_method(
     timeout_seconds = _object_timeout_seconds()
 
     try:
-        if timeout_seconds > 0 and not _object_runs_in_process(object_id):
+        if object_sandbox.is_user_code(object_id):
+            # User code: its own sandboxed worker, never in-process, the warm
+            # pool or the spawn path; off the event loop while it runs.
+            result = await asyncio.to_thread(
+                object_execution.execute_python_object_subprocess,
+                execution_request,
+                timeout_seconds=timeout_seconds or object_sandbox.default_timeout_seconds(),
+            )
+        elif timeout_seconds > 0 and not _object_runs_in_process(object_id):
             pool = await _get_worker_pool()
             if pool is not None:
                 result = await pool.execute(
@@ -14443,6 +14460,7 @@ async def _shutdown_worker_pool() -> None:
 
     if pool is not None:
         await pool.shutdown()
+    object_sandbox.shutdown()  # pre-started user-code spares
 
 
 def _rate_limit_dir() -> str:
@@ -14778,6 +14796,8 @@ async def _send_execution_error(
             status = 405
         elif error.type == object_execution.TIMEOUT_ERROR_TYPE:
             status = 504
+        elif error.type == object_sandbox.ISOLATION_ERROR_TYPE:
+            status = 503
 
     prefix = "Execution failed: "
     if status == 404:

@@ -43,10 +43,22 @@ if _WITHOUT:
 
 _CURRENT = {"monkeypatch": None}
 
+# User objects (u_<uid>_*) run only behind Landlock (object_sandbox). Where
+# the kernel has no usable Landlock (macOS, CI runners with older kernels)
+# the suite runs them through the same worker and proxies without the kernel
+# wall, so tests about user-object *behaviour* still run everywhere. The
+# sandbox's own tests (tests/test_object_sandbox*.py) set or clear this
+# themselves and skip the wall checks where there is no wall.
+import object_sandbox as _object_sandbox  # noqa: E402
+
+_NEEDS_UNSAFE_DEV = _object_sandbox.landlock_abi() < _object_sandbox.MIN_LANDLOCK_ABI
+
 
 @pytest.fixture(autouse=True)
 def isolated_default_data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "data"))
+    if _NEEDS_UNSAFE_DEV:
+        monkeypatch.setenv(_object_sandbox.ISOLATION_ENV, _object_sandbox.UNSAFE_DEV)
     _CURRENT["monkeypatch"] = monkeypatch
     yield
     _CURRENT["monkeypatch"] = None

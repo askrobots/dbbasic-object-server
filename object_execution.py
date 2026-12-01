@@ -180,6 +180,16 @@ def _execute_object_with_context(
             raise ObjectExecutionFailure(result)
         return result
 
+    import object_sandbox  # lazy: object_sandbox imports this module
+
+    if object_sandbox.is_user_code(request.object_id, path):
+        # User code never runs in this process (or in whatever process this
+        # is: the server, a warm pool worker, a spawned child, the daemon).
+        result = object_sandbox.execute_request(request, path, base_dir=_runtime_base_dir(runtime))
+        if raise_on_error and not result.ok:
+            raise ObjectExecutionFailure(result)
+        return result
+
     try:
         obj = runtime.load_object(path, request.object_id)
         output = obj.execute(method, payload)
@@ -204,6 +214,18 @@ def _execute_object_with_context(
         started_at=started_at,
         started_perf=started_perf,
     )
+
+
+def _runtime_base_dir(runtime: Any) -> Path:
+    """The data directory a runtime would bind helpers to."""
+    base = getattr(runtime, "_base_dir", None)
+    if callable(base):
+        return Path(base())
+    import os
+
+    from object_versions import DEFAULT_DATA_DIR
+
+    return Path(os.environ.get("DBBASIC_DATA_DIR", DEFAULT_DATA_DIR))
 
 
 def execute_python_object_subprocess(
@@ -234,6 +256,24 @@ def execute_python_object_subprocess(
     method = request.normalized_method()
     roots_list = list(roots) if roots is not None else None
     resolved_request = _request_with_resolved_path(request, roots_list)
+
+    import object_sandbox
+
+    if object_sandbox.is_user_code(resolved_request.object_id, resolved_request.path):
+        # Never the spawn path: user code goes to its own sandboxed worker.
+        from python_object_runtime import PythonObjectRuntime
+
+        if resolved_request.path is None:
+            return execute_object(PythonObjectRuntime(), resolved_request, roots_list, raise_on_error=raise_on_error)
+        result = object_sandbox.execute_request(
+            resolved_request,
+            resolved_request.path,
+            base_dir=_runtime_base_dir(PythonObjectRuntime()),
+            timeout_seconds=timeout_seconds,
+        )
+        if raise_on_error and not result.ok:
+            raise ObjectExecutionFailure(result)
+        return result
 
     context = get_context("spawn")
     parent_conn, child_conn = context.Pipe(duplex=False)

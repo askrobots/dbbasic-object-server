@@ -177,7 +177,28 @@ class ObjectComposer:
 
     def load_object(self, object_id: str, *_ignored: Any, **_ignored_kw: Any):
         """Return a loaded object (``.execute(method, payload)``, ``.state_manager``,
-        ``.file_manager``, ``.logger``, ``.object_id``) for an object id."""
+        ``.file_manager``, ``.logger``, ``.object_id``) for an object id.
+
+        A user-namespace target is never loaded into this process: the caller
+        gets an ``object_sandbox.SandboxedObject`` whose ``execute`` runs the
+        code in an isolated worker (docs/runtime-contract.md "User Object
+        Isolation")."""
+        path = self.resolve(object_id)
+
+        import object_sandbox
+
+        if object_sandbox.is_user_code(object_id, path):
+            return object_sandbox.SandboxedObject(path=path, object_id=object_id, base_dir=self.base_dir)
+
+        from python_object_runtime import PythonObject
+
+        return PythonObject(path=path, object_id=object_id, base_dir=self.base_dir)
+
+    def resolve(self, object_id: str) -> Path:
+        """Apply every load rule and return the target's source path.
+
+        Shared by ``load_object`` and the sandbox's ``_runtime`` proxy, so the
+        namespace rule is enforced by one piece of code for both."""
         import object_records  # lazy: sits below object_execution
 
         running = object_records.in_locked_check()
@@ -207,7 +228,4 @@ class ObjectComposer:
                 f"Object {self.caller_object_id} may not load {object_id}: "
                 "it belongs to another user's namespace."
             )
-
-        from python_object_runtime import PythonObject
-
-        return PythonObject(path=path, object_id=object_id, base_dir=self.base_dir)
+        return path
