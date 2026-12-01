@@ -190,14 +190,14 @@ automatically where the kernel has no Landlock.
 
 ### Cost
 
-Measured in Linux Docker (Landlock ABI 10), 200 sequential `GET`s of a trivial
-object through the ASGI app: a system object on the warm pool took 0.67 ms
-median; the same object as `u_7_*` took ~25 ms median with the default 2
-spares, ~9 ms with 4 and ~7.6 ms with 8, and ~62 ms with no spares (a cold
-worker boot: interpreter start, preloads, rlimits, Landlock). With a booted
-spare waiting the sandboxed request itself costs ~5 ms. Sequential load is
-bounded by how fast spares boot (~45-60 ms each), so busy servers want a larger
-pool.
+Measured in Linux Docker (Landlock ABI 10, Python 3.14), 200 sequential
+`GET`s of a trivial object through the ASGI app. A system object on the warm
+pool took 0.6 ms median. The same object as `u_7_*` took 13 ms median (p95
+36 ms) with the default 2 spares and 7.5 ms (p95 23 ms) with 4. With no spares
+it took about 60 ms, which is a cold worker boot: interpreter start, preloads,
+rlimits and Landlock. When a booted spare is already waiting, the sandboxed
+request itself costs about 5 ms. Under sequential load the limit is how fast
+spares boot (about 45 ms each), so a busy server wants a larger pool.
 
 ### What user code can and cannot do
 
