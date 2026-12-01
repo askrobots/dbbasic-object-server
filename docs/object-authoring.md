@@ -70,6 +70,7 @@ runtime injects:
 ```python
 _state_manager.get(key, default=None)
 _state_manager.set(key, value)
+_state_manager.increment(key, delta=1)  # -> new value; missing key starts at 0
 _state_manager.get_all()
 _state_manager.reload()
 
@@ -79,7 +80,11 @@ _logger.warning(message, **fields)
 _logger.error(message, **fields)
 ```
 
-State is stored under `data/state/{object_id}/state.tsv`. Logs are stored under
+State is stored under `data/state/{object_id}/state.tsv`. Writers
+(`set`, `delete`, `increment`, ...) hold a per-file lock (thread lock plus an
+`flock` on `state.tsv.lock`), so `increment` is exact across threads, warm
+pool workers and spawned processes. A non-numeric existing value raises
+`TypeError` and is left unchanged. Logs are stored under
 `data/logs/{object_id}/log.tsv`. The active log is plain TSV. Rotated logs are
 gzip-compressed by default and can still be read by the server.
 

@@ -11,15 +11,57 @@ conflict handling in the full runtime.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+try:  # POSIX only; elsewhere the in-process lock still serialises threads
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 from object_namespace import validate_object_id
 from object_versions import DEFAULT_DATA_DIR, InvalidObjectIdError
 
 STATE_FILE = "state.tsv"
+
+# Writers of one state file take a per-file thread lock plus an flock on
+# ``state.tsv.lock`` (the cross-process half: pool workers, spawned children,
+# the daemon). The lock is re-entrant per thread so update()'s ``after_set``
+# callback may call back into the manager.
+_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_LOCK_DEPTH = threading.local()
+
+
+@contextmanager
+def _state_lock(state_file: Path):
+    key = str(state_file)
+    with _LOCKS_GUARD:
+        thread_lock = _THREAD_LOCKS.setdefault(key, threading.RLock())
+    depths = getattr(_LOCK_DEPTH, "depths", None)
+    if depths is None:
+        depths = _LOCK_DEPTH.depths = {}
+    with thread_lock:
+        depth = depths.get(key, 0)
+        lock_file = None
+        if depth == 0 and fcntl is not None:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = open(state_file.with_name(state_file.name + ".lock"), "a")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        depths[key] = depth + 1
+        try:
+            yield
+        finally:
+            depths[key] = depth
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_file.close()
 
 
 class ObjectStateManager:
@@ -39,17 +81,40 @@ class ObjectStateManager:
     def set(self, key: str, value: Any) -> None:
         """Set one state value and persist the object state file."""
         _validate_state_key(key)
-        self._state = get_object_state(self.object_id, self.base_dir)
-        self._state[key] = value
-        _write_object_state(self.state_file, self._state, timestamp=time.time())
+        with _state_lock(self.state_file):
+            self._state = get_object_state(self.object_id, self.base_dir)
+            self._state[key] = value
+            _write_object_state(self.state_file, self._state, timestamp=time.time())
+
+    def increment(self, key: str, delta: int | float = 1) -> int | float:
+        """Atomically add ``delta`` to a numeric value and return the new value.
+
+        A missing key starts at 0. The read-modify-write happens under the
+        state file's lock, reloading from disk first, so concurrent threads
+        and processes never lose an update. A non-numeric existing value
+        raises TypeError and is left untouched.
+        """
+        _validate_state_key(key)
+        if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+            raise TypeError("increment delta must be a number")
+        with _state_lock(self.state_file):
+            self._state = get_object_state(self.object_id, self.base_dir)
+            current = self._state.get(key, 0)
+            if isinstance(current, bool) or not isinstance(current, (int, float)):
+                raise TypeError(f"State value for {key!r} is not numeric")
+            new_value = current + delta
+            self._state[key] = new_value
+            _write_object_state(self.state_file, self._state, timestamp=time.time())
+        return new_value
 
     def delete(self, key: str) -> None:
         """Delete one state value and persist the object state file."""
         _validate_state_key(key)
-        self._state = get_object_state(self.object_id, self.base_dir)
-        if key in self._state:
-            del self._state[key]
-            _write_object_state(self.state_file, self._state, timestamp=time.time())
+        with _state_lock(self.state_file):
+            self._state = get_object_state(self.object_id, self.base_dir)
+            if key in self._state:
+                del self._state[key]
+                _write_object_state(self.state_file, self._state, timestamp=time.time())
 
     def delete_many(self, keys: Iterable[str]) -> int:
         """Delete state values in one atomic rewrite and return the removed count."""
@@ -57,15 +122,16 @@ class ObjectStateManager:
         for key in clean_keys:
             _validate_state_key(key)
 
-        self._state = get_object_state(self.object_id, self.base_dir)
-        removed = 0
-        for key in clean_keys:
-            if key in self._state:
-                del self._state[key]
-                removed += 1
+        with _state_lock(self.state_file):
+            self._state = get_object_state(self.object_id, self.base_dir)
+            removed = 0
+            for key in clean_keys:
+                if key in self._state:
+                    del self._state[key]
+                    removed += 1
 
-        if removed:
-            _write_object_state(self.state_file, self._state, timestamp=time.time())
+            if removed:
+                _write_object_state(self.state_file, self._state, timestamp=time.time())
 
         return removed
 
@@ -94,17 +160,18 @@ class ObjectStateManager:
         for key, value in set_items.items():
             _validate_state_key(key)
             clean[key] = value
-        self._state.update(clean)
+        with _state_lock(self.state_file):
+            self._state.update(clean)
 
-        removed = 0
-        if after_set is not None:
-            for key in dict.fromkeys(after_set(self._state)):
-                _validate_state_key(key)
-                if key in self._state:
-                    del self._state[key]
-                    removed += 1
+            removed = 0
+            if after_set is not None:
+                for key in dict.fromkeys(after_set(self._state)):
+                    _validate_state_key(key)
+                    if key in self._state:
+                        del self._state[key]
+                        removed += 1
 
-        _write_object_state(self.state_file, self._state, timestamp=time.time())
+            _write_object_state(self.state_file, self._state, timestamp=time.time())
         return removed
 
     def get_all(self) -> dict[str, Any]:
