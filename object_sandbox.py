@@ -44,10 +44,18 @@ Why these choices
   Landlock's execute denial covers ``exec`` independently; the two together
   stop ``fork``, ``subprocess`` and ``os.system``. Threads count too, so
   user code cannot start threads.
-- **Landlock ABI >= 6 is required, not 4.** ABI 4 adds TCP control, but until
-  ABI 6 (Linux 6.12) a sandboxed process may still ``kill()`` any process of
-  the same uid -- including the server it would be running under. That is a
-  one-line denial of service for every user, so fail-closed starts at 6.
+- **A different uid, from a root launcher** (object_sandbox_launcher.py).
+  Landlock has no right for metadata changes, so a worker running as the
+  server's uid could ``chmod``/``utime`` every file the server owns and
+  ``stat`` its way around other customers' objects. A worker started by the
+  launcher runs as a dedicated sandbox user that owns nothing, the data and
+  objects directories are mode 0700 (``protect_private_dirs``), and the
+  server cannot be signalled by a uid that is not its own.
+- **Landlock ABI >= 4 with the launcher.** ABI 4 adds TCP control. Until
+  ABI 6 a Landlocked process may still ``kill()`` any process of its own uid;
+  with uid separation that uid is the sandbox user, not the server. A worker
+  that finds itself running as the server's uid on an ABI < 6 kernel refuses
+  to boot.
 - **Every right the kernel accepts is handled**, found by asking the kernel
   bit by bit rather than from a table, so a newer kernel's new right (for
   example control over UNIX-socket resolution) is denied without a code
@@ -61,15 +69,20 @@ Why these choices
   example libcrypto) are unreadable, so ``import hashlib`` would fail later.
 
 What the wall does NOT cover (documented, not hidden): UDP and other socket
-families Landlock does not mediate on the running kernel, CPU and cache side
-channels, kernel bugs, and anything a *system* object does when user code
-calls it (that object runs on the normal path with the caller's identity).
+families Landlock does not mediate on the running kernel when the worker has
+no network namespace of its own, signals between concurrently running
+workers on kernels without Landlock signal scoping (ABI < 6: they share the
+sandbox uid), CPU and cache side channels, kernel bugs, and anything a
+*system* object does when user code calls it (that object runs on the
+normal path with the caller's identity).
 
-Fail closed: without Landlock ABI >= 6 (macOS, older kernels, a container
-whose seccomp profile hides the syscalls) or when running as root, user
-objects are refused with ``UserCodeIsolationUnavailableError`` (HTTP 503)
-unless ``DBBASIC_USER_CODE_ISOLATION=unsafe-dev`` is set -- development
-only: the same worker and proxies, without the kernel wall.
+Fail closed: without a reachable launcher, without Landlock ABI >= 4
+(macOS, older kernels, a container whose seccomp profile hides the
+syscalls), or when the server runs as root, user objects are refused with
+``UserCodeIsolationUnavailableError`` (HTTP 503) unless
+``DBBASIC_USER_CODE_ISOLATION=unsafe-dev`` is set -- development only: the
+same worker and proxies, without the kernel wall (and through the launcher
+when one is running).
 
 This file is also the worker program. Its top level imports only the
 standard library, so the worker never loads server code; parent-side code
@@ -111,7 +124,15 @@ DEFAULT_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_HELPER_CALLS = 10_000
 BOOT_TIMEOUT_SECONDS = 10.0
 
-MIN_LANDLOCK_ABI = 6
+# With the launcher (uid separation): TCP control is the floor. A worker
+# that runs as the server's own uid additionally needs signal scoping (6).
+MIN_LANDLOCK_ABI = 4
+SAME_UID_MIN_LANDLOCK_ABI = 6
+
+LAUNCHER_SOCKET_ENV = "DBBASIC_SANDBOX_LAUNCHER_SOCKET"
+DEFAULT_LAUNCHER_SOCKET = "/run/dbbasic-sandbox/launcher.sock"
+_LAUNCHER_PROTOCOL = 1
+_LAUNCHER_CACHE_SECONDS = 5.0
 
 ISOLATION_ERROR_TYPE = "UserCodeIsolationUnavailableError"
 PROTOCOL_ERROR_TYPE = "ObjectSandboxProtocolError"
@@ -303,7 +324,7 @@ def _apply_landlock(read_paths: list[str], abi: int) -> dict[str, int]:
     fs, net, scoped = _supported_rights(abi)
     if not fs & FS_EXECUTE or not net & NET_CONNECT_TCP or not net & NET_BIND_TCP:
         raise OSError("Landlock does not report execute and TCP control")
-    if not scoped & SCOPE_SIGNAL or not scoped & SCOPE_ABSTRACT_UNIX_SOCKET:
+    if abi >= 6 and (not scoped & SCOPE_SIGNAL or not scoped & SCOPE_ABSTRACT_UNIX_SOCKET):
         raise OSError("Landlock does not report signal and abstract-socket scoping")
     attr_cls, size = _ruleset_attr(abi)
     ruleset_fd = _try_ruleset(attr_cls, size, fs, net, scoped)
@@ -629,6 +650,13 @@ def _worker_boot(channel: _WorkerChannel, config: dict[str, Any]) -> dict[str, A
         abi = landlock_abi()
         if abi < int(config.get("min_abi", MIN_LANDLOCK_ABI)):
             raise OSError(f"Landlock ABI {abi} is below the required {config.get('min_abi')}")
+        # Belt and braces for the launcher: a worker that is (somehow) the
+        # server's own uid could signal it without Landlock signal scoping.
+        if os.getuid() == config.get("server_uid") and config.get("separated"):
+            raise OSError("the launcher was meant to start this worker as another user")
+        if os.getuid() == config.get("server_uid") and abi < SAME_UID_MIN_LANDLOCK_ABI:
+            raise OSError(f"running as the server's uid needs Landlock ABI >= {SAME_UID_MIN_LANDLOCK_ABI}, "
+                          f"this kernel has {abi}")
         _syscall()  # load libc before NOFILE/AS tighten and before the wall
         read_paths = _python_read_paths([str(p) for p in config.get("deny", [])])
         _set_rlimits(config["limits"], strict=True)
@@ -775,21 +803,194 @@ def isolation_mode() -> str:
     return UNSAFE_DEV if os.environ.get(ISOLATION_ENV, "").strip().lower() == UNSAFE_DEV else "landlock"
 
 
+def launcher_socket() -> str:
+    return os.environ.get(LAUNCHER_SOCKET_ENV, "").strip() or DEFAULT_LAUNCHER_SOCKET
+
+
+def _recv_exact(conn, size: int) -> bytes:
+    chunks = []
+    while size:
+        chunk = conn.recv(size)
+        if not chunk:
+            raise OSError("sandbox launcher closed the connection")
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+def _launcher_call(message: dict[str, Any], fds: tuple[int, ...] = (), timeout: float = BOOT_TIMEOUT_SECONDS):
+    """One request to the launcher: (open connection, reply dict). Raises
+    OSError for anything that is not a well-formed reply."""
+    import array
+    import socket
+
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.settimeout(timeout)
+        conn.connect(launcher_socket())
+        body = json.dumps(message, separators=(",", ":")).encode("utf-8")
+        data = _LENGTH.pack(len(body)) + body
+        if fds:
+            conn.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+        else:
+            conn.sendall(data)
+        (length,) = _LENGTH.unpack(_recv_exact(conn, 4))
+        if length > 65536:
+            raise OSError("oversize reply from the sandbox launcher")
+        try:
+            reply = json.loads(_recv_exact(conn, length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise OSError("malformed reply from the sandbox launcher") from exc
+        if not isinstance(reply, dict):
+            raise OSError("malformed reply from the sandbox launcher")
+    except BaseException:
+        conn.close()
+        raise
+    return conn, reply
+
+
+_LAUNCHER_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def launcher_info() -> dict[str, Any] | None:
+    """The launcher's status, or None when no launcher answers -- or when
+    the one that answers would run workers as this process's own uid (that
+    is no separation at all). Positive answers are cached for 5 seconds;
+    tests monkeypatch this to simulate either."""
+    if not hasattr(os, "getuid"):
+        return None
+    path = launcher_socket()
+    cached = _LAUNCHER_CACHE.get(path)
+    if cached is not None and time.monotonic() - cached[0] < _LAUNCHER_CACHE_SECONDS:
+        return cached[1]
+    try:
+        conn, reply = _launcher_call({"v": _LAUNCHER_PROTOCOL, "op": "status"}, timeout=2.0)
+        conn.close()
+    except OSError:
+        return None
+    uid = reply.get("sandbox_uid")
+    if reply.get("ok") is not True or not isinstance(uid, int) or uid in (0, os.getuid()):
+        return None
+    _LAUNCHER_CACHE[path] = (time.monotonic(), reply)
+    return reply
+
+
+def _private_paths() -> list[str]:
+    """What the sandbox user must not traverse, stat or touch: the data
+    directory, every object root, a separate backups directory and the
+    admin token file. The code directory is deliberately not here: the
+    worker must read object_sandbox.py, and the code is public anyway."""
+    import object_namespace
+    from object_versions import DEFAULT_DATA_DIR
+
+    paths = [os.environ.get("DBBASIC_DATA_DIR", DEFAULT_DATA_DIR)]
+    paths.extend(str(root) for root in object_namespace.get_object_roots())
+    for key in ("DBBASIC_BACKUPS_DIR", "DBBASIC_ADMIN_TOKEN_FILE"):
+        if os.environ.get(key):
+            paths.append(os.environ[key])
+    return paths
+
+
+_PROTECTED_LOGGED: set[str] = set()
+
+
+def protect_private_dirs() -> str | None:
+    """Close the server's private paths to other users (mode 0700/0600)
+    where they are open and ours; None when all are closed, otherwise why
+    one cannot be. Checked before every user-object run, so a directory
+    created later (umask 022) is closed before any worker could reach it."""
+    import stat as stat_module
+
+    for path in _private_paths():
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue  # not there yet: nothing to reach
+        if not info.st_mode & 0o007:
+            continue
+        mode = 0o700 if stat_module.S_ISDIR(info.st_mode) else 0o600
+        if info.st_uid == os.getuid():
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+            else:
+                if path not in _PROTECTED_LOGGED:
+                    _PROTECTED_LOGGED.add(path)
+                    print(f"[dbbasic] closed {path} to other users (mode {mode:o}) so sandboxed user code "
+                          "cannot reach it", file=sys.stderr, flush=True)
+                continue
+        return (f"{path} is open to other users (mode {stat_module.S_IMODE(info.st_mode):o}) and this "
+                f"server cannot close it; make it owned by the server user with mode {mode:o}")
+    return None
+
+
+_UDP_BY_ABI: dict[int, bool] = {}
+
+
+def _landlock_mediates_udp(abi: int) -> bool:
+    if abi < 4 or not sys.platform.startswith("linux"):
+        return False
+    if abi not in _UDP_BY_ABI:
+        try:
+            _fs, net, _scoped = _supported_rights(abi)
+        except Exception:
+            net = 0
+        _UDP_BY_ABI[abi] = bool(net & ~(NET_BIND_TCP | NET_CONNECT_TCP))
+    return _UDP_BY_ABI[abi]
+
+
+def _udp_status(abi: int, launcher: dict[str, Any] | None) -> str:
+    if launcher and launcher.get("netns"):
+        return "blocked: each worker has its own empty network namespace"
+    if launcher and launcher.get("inet_sockets") is False:
+        return "blocked: IP sockets are not available to the launcher or its workers"
+    if launcher and launcher.get("interfaces") == ["lo"]:
+        return "loopback only: the launcher runs in a private network namespace"
+    if _landlock_mediates_udp(abi):
+        return "blocked: Landlock handles UDP on this kernel"
+    return "NOT controlled: user code can send UDP datagrams (no network namespace; see runtime-contract.md)"
+
+
 def isolation_status() -> dict[str, Any]:
-    """Whether user objects can run here, and why not. Cheap (one syscall)."""
+    """Whether user objects can run here, how they are isolated, and why
+    not. Cheap: one syscall, a cached launcher status, a few stats."""
     mode = isolation_mode()
     abi = landlock_abi()
+    launcher = launcher_info()
+    status = {
+        "mode": mode,
+        "available": False,
+        "landlock_abi": abi,
+        "uid_separation": launcher is not None,
+        "sandbox_uid": launcher.get("sandbox_uid") if launcher else None,
+        "network_namespace": bool(launcher and launcher.get("netns")),
+        "udp": _udp_status(abi, launcher),
+        "launcher_socket": launcher_socket(),
+        "reason": "",
+    }
     if mode == UNSAFE_DEV:
-        return {"mode": mode, "available": True, "landlock_abi": abi,
-                "reason": f"{ISOLATION_ENV}={UNSAFE_DEV}: user code runs WITHOUT the kernel wall (development only)"}
-    if abi < MIN_LANDLOCK_ABI:
+        if launcher is not None:
+            protect_private_dirs()
+        status.update(available=True, reason=(
+            f"{ISOLATION_ENV}={UNSAFE_DEV}: user code runs WITHOUT the kernel wall (development only)"))
+    elif launcher is None:
+        status["reason"] = (
+            f"no sandbox launcher answers at {launcher_socket()}; user objects run only as a separate OS user "
+            "started by object_sandbox_launcher.py (docs/runtime-contract.md \"User Object Isolation\")")
+    elif abi < MIN_LANDLOCK_ABI:
         found = "no Landlock" if abi == 0 else f"Landlock ABI {abi}"
-        return {"mode": mode, "available": False, "landlock_abi": abi,
-                "reason": f"user objects need Landlock ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.12); this host has {found}"}
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return {"mode": mode, "available": False, "landlock_abi": abi,
-                "reason": "user objects are not run while the server runs as root"}
-    return {"mode": mode, "available": True, "landlock_abi": abi, "reason": ""}
+        status["reason"] = (f"user objects need Landlock ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.7); "
+                            f"this host has {found}")
+    elif hasattr(os, "geteuid") and os.geteuid() == 0:
+        status["reason"] = "user objects are not run while the server runs as root"
+    else:
+        problem = protect_private_dirs()
+        if problem:
+            status["reason"] = problem
+        else:
+            status["available"] = True
+    return status
 
 
 def is_user_code(object_id: str, path: Any = None) -> bool:
@@ -837,6 +1038,8 @@ def _boot_config() -> dict[str, Any]:
         "t": "boot",
         "mode": isolation_mode(),
         "min_abi": MIN_LANDLOCK_ABI,
+        "server_uid": os.getuid() if hasattr(os, "getuid") else -1,
+        "separated": launcher_info() is not None,
         "deny": _deny_paths(),
         "limits": {
             "cpu": int(_env_number(CPU_SECONDS_ENV, DEFAULT_CPU_SECONDS, minimum=1)),
@@ -847,10 +1050,29 @@ def _boot_config() -> dict[str, Any]:
 
 
 class _Worker:
-    def __init__(self, config: dict[str, Any]):
+    """One worker process: started by the launcher as the sandbox user when
+    one answers, otherwise (``unsafe-dev`` only: isolation_status refuses
+    the walled mode without a launcher) as a child of this process."""
+
+    def __init__(self, config: dict[str, Any], launched: bool = False):
+        self.config_key = json.dumps(config, sort_keys=True)
+        self.process = None
+        self.conn = None
+        self.launched = launched
+        if launched:
+            self._start_launched()
+        else:
+            self._start_local()
+        os.set_blocking(self.write_fd, False)
+        self._buffer = bytearray()
+        self.ready = False
+        self.info: dict[str, Any] = {}
+        # A boot message fits in the pipe buffer, so this never blocks.
+        self.send(config, time.monotonic() + BOOT_TIMEOUT_SECONDS)
+
+    def _start_local(self) -> None:
         import subprocess
 
-        self.config_key = json.dumps(config, sort_keys=True)
         self.process = subprocess.Popen(
             [sys.executable, "-I", "-B", os.path.abspath(__file__), "--worker"],
             stdin=subprocess.PIPE,
@@ -862,18 +1084,49 @@ class _Worker:
             start_new_session=True,
             bufsize=0,
         )
+        self.pid = self.process.pid
         self.read_fd = self.process.stdout.fileno()
         self.write_fd = self.process.stdin.fileno()
-        os.set_blocking(self.write_fd, False)
-        self._buffer = bytearray()
-        self.ready = False
-        self.info: dict[str, Any] = {}
-        # A boot message fits in the pipe buffer, so this never blocks.
-        self.send(config, time.monotonic() + BOOT_TIMEOUT_SECONDS)
 
-    @property
-    def pid(self) -> int:
-        return self.process.pid
+    def _start_launched(self) -> None:
+        """Hand the launcher the worker's ends of two pipes (SCM_RIGHTS);
+        keep ours. The connection stays open for the worker's lifetime:
+        closing it is how this process asks the launcher to kill it."""
+        to_worker_r, to_worker_w = os.pipe()
+        from_worker_r, from_worker_w = os.pipe()
+        try:
+            conn, reply = _launcher_call(
+                {"v": _LAUNCHER_PROTOCOL, "op": "spawn", "env": scrubbed_env()},
+                fds=(to_worker_r, from_worker_w),
+            )
+        except BaseException:
+            for fd in (to_worker_w, from_worker_r):
+                os.close(fd)
+            raise
+        finally:
+            os.close(to_worker_r)
+            os.close(from_worker_w)
+        pid = reply.get("pid")
+        if reply.get("ok") is not True or not isinstance(pid, int) or isinstance(pid, bool):
+            conn.close()
+            os.close(to_worker_w)
+            os.close(from_worker_r)
+            raise OSError(f"sandbox launcher refused: {str(reply.get('error') or 'malformed reply')[:200]}")
+        conn.settimeout(None)
+        self.conn = conn
+        self.pid = pid
+        self.read_fd = from_worker_r
+        self.write_fd = to_worker_w
+
+    def alive(self) -> bool:
+        if self.process is not None:
+            return self.process.poll() is None
+        import select
+
+        if self.conn is None:
+            return False
+        readable, _w, _x = select.select([self.conn], [], [], 0)
+        return not readable  # the launcher only ever closes on its side when it is gone
 
     def send(self, message: dict[str, Any], deadline: float) -> None:
         import select
@@ -939,6 +1192,18 @@ class _Worker:
     def kill(self) -> None:
         import signal
 
+        if self.process is None:
+            # The launcher kills and reaps the worker when its connection closes.
+            if self.conn is not None:
+                self.conn.close()
+                self.conn = None
+            for fd in (self.write_fd, self.read_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.write_fd = self.read_fd = -1
+            return
         try:
             os.killpg(self.process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
@@ -957,6 +1222,8 @@ class _Worker:
             pass
 
     def exit_code(self) -> int | None:
+        if self.process is None:
+            return None  # the launcher reaps it; this process may not even signal it
         try:
             return self.process.wait(timeout=0.5)
         except Exception:
@@ -993,14 +1260,14 @@ class _SandboxPool:
                 self._registered = True
             while self._idle:
                 candidate = self._idle.pop(0)
-                if candidate.config_key == key and candidate.process.poll() is None:
+                if candidate.config_key == key and candidate.alive():
                     worker = candidate
                     break
                 stale.append(candidate)
         for old in stale:
             old.kill()
         if worker is None:
-            worker = _Worker(config)
+            worker = _Worker(config, launched=config["separated"])
         self._replenish(config)
         return worker
 
@@ -1010,7 +1277,7 @@ class _SandboxPool:
             with self._lock:
                 if len(self._idle) >= target:
                     return
-            spare = _Worker(config)
+            spare = _Worker(config, launched=config["separated"])
             with self._lock:
                 self._idle.append(spare)
 
@@ -1400,6 +1667,16 @@ class SandboxedObject:
         return _unwrap(result)
 
 
+def _verdict(status: dict[str, Any]) -> str:
+    if not status["available"]:
+        return "user objects REFUSED: " + status["reason"]
+    if status["mode"] == UNSAFE_DEV:
+        return "user objects run WITHOUT the kernel wall (development only)"
+    return (f"user objects run isolated: separate uid {status['sandbox_uid']}, Landlock ABI "
+            f"{status['landlock_abi']}, network namespace {'yes' if status['network_namespace'] else 'no'}; "
+            f"UDP {status['udp']}")
+
+
 if __name__ == "__main__":
     if "--worker" in sys.argv[1:]:
         raise SystemExit(_worker_main())
@@ -1407,6 +1684,7 @@ if __name__ == "__main__":
         # Operator check: can this host run user objects? Exit 0 = yes.
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         status = isolation_status()
+        status["verdict"] = _verdict(status)
         print(json.dumps(status, indent=2))
         raise SystemExit(0 if status["available"] else 1)
     print("usage: python object_sandbox.py --worker | --status", file=sys.stderr)

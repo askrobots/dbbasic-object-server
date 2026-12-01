@@ -4897,7 +4897,7 @@ def _admin_capabilities_payload() -> dict[str, Any]:
             "size": _worker_pool_size(),
             "env": object_worker_pool.WORKER_POOL_SIZE_ENV,
         },
-        # Whether u_<uid>_* objects can run here (Landlock ABI >= 6, not
+        # Whether u_<uid>_* objects can run here (launcher, Landlock ABI >= 4, not
         # root) and, if not, why: docs/runtime-contract.md "User Object Isolation".
         "user_code_isolation": {
             **object_sandbox.isolation_status(),
@@ -12949,7 +12949,7 @@ def _user_code_isolation_error() -> str | None:
 
     User source writes hand a non-operator the ability to put Python on this
     box, so they are allowed only where user objects really run sandboxed
-    (object_sandbox: Landlock ABI >= 6, not root). On a host that does not
+    (object_sandbox: the sandbox launcher, Landlock ABI >= 4, not root). On a host that does not
     qualify the write is refused here, not just when the object later runs.
     DBBASIC_USER_CODE_ISOLATION=unsafe-dev (development machines only) counts
     as available, as it does for running user objects.
@@ -15146,6 +15146,19 @@ def _note_reactions_posture() -> None:
               f"-- {problem['fix']}", file=sys.stderr)
 
 
+def _note_user_code_isolation() -> None:
+    """Say at boot how user objects (u_<id>_*) will run, or why they will be
+    refused -- the one line an operator needs after a deploy. With the
+    sandbox launcher present this also closes the data and objects
+    directories to other users (object_sandbox.protect_private_dirs). Never
+    raises."""
+    try:
+        status = object_sandbox.isolation_status()
+        print(f"[dbbasic] {object_sandbox._verdict(status)}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[dbbasic] user-object isolation status unavailable: {exc}", file=sys.stderr)
+
+
 def _note_wide_permission_rules() -> None:
     """Name, at boot, any allow rule that gives every signed-in user (or
     everyone) something on EVERY object and collection -- what the starter
@@ -15173,6 +15186,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_analytics_posture_once()
             _note_reactions_posture()
             _note_wide_permission_rules()
+            _note_user_code_isolation()
             await send({"type": "lifespan.startup.complete"})
         elif message["type"] == "lifespan.shutdown":
             await _shutdown_worker_pool()

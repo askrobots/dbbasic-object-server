@@ -2139,6 +2139,12 @@ def main():
         print(f"Scheduler: {'enabled' if _find_trigger_file('scheduler') else 'no scheduler object'}")
         print(f"Queue: {'enabled' if _find_trigger_file('queue') else 'no queue object'}")
         print(f"Events: {'enabled' if _find_trigger_file('events') else 'no events object'}")
+    try:
+        import object_sandbox
+
+        print(f"User objects: {object_sandbox._verdict(object_sandbox.isolation_status())}")
+    except Exception as exc:  # noqa: BLE001 -- a banner line never stops the daemon
+        print(f"User objects: status unavailable ({exc})")
     print(f"Croniter: {'available' if croniter else 'NOT installed (cron tasks cannot run; pip install -e .[scheduler])'}")
     print(f"Rate limit cleanup: {'enabled' if (Path(base_dir) / 'ratelimit').exists() else 'no ratelimit dir yet'}")
     print(f"Compaction interval: {_env_int(COMPACTION_INTERVAL_SECONDS_ENV, _DEFAULT_COMPACTION_INTERVAL_SECONDS)}s")

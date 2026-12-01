@@ -43,15 +43,17 @@ if _WITHOUT:
 
 _CURRENT = {"monkeypatch": None}
 
-# User objects (u_<uid>_*) run only behind Landlock (object_sandbox). Where
-# the kernel has no usable Landlock (macOS, CI runners with older kernels)
-# the suite runs them through the same worker and proxies without the kernel
-# wall, so tests about user-object *behaviour* still run everywhere. The
-# sandbox's own tests (tests/test_object_sandbox*.py) set or clear this
-# themselves and skip the wall checks where there is no wall.
+# User objects (u_<uid>_*) run only behind Landlock, as a separate OS user
+# started by the root launcher (object_sandbox, object_sandbox_launcher).
+# Where either is missing (macOS, CI runners, a Linux box without the
+# launcher) the suite runs them through the same worker and proxies without
+# the kernel wall, so tests about user-object *behaviour* still run
+# everywhere. The sandbox's own tests (tests/test_object_sandbox*.py) set or
+# clear this themselves and skip the wall checks where there is no wall.
 import object_sandbox as _object_sandbox  # noqa: E402
 
-_NEEDS_UNSAFE_DEV = _object_sandbox.landlock_abi() < _object_sandbox.MIN_LANDLOCK_ABI
+_NEEDS_UNSAFE_DEV = (_object_sandbox.landlock_abi() < _object_sandbox.MIN_LANDLOCK_ABI
+                     or _object_sandbox.launcher_info() is None)
 
 
 @pytest.fixture(autouse=True)

@@ -2,9 +2,10 @@
 
 Two layers are tested separately because only one of them exists everywhere:
 
-- The **wall** (Landlock + rlimits + scrubbed env) exists only on Linux with
-  Landlock ABI >= 6. Those tests skip elsewhere with the reason, and run for
-  real in Linux Docker (docs/runtime-contract.md "User Object Isolation").
+- The **wall** (a separate OS user started by the root launcher, Landlock,
+  rlimits, scrubbed env) exists only on Linux with Landlock ABI >= 4 and the
+  launcher running. Those tests skip elsewhere with the reason, and run for
+  real in Linux Docker (tests/test_object_sandbox_launcher.py says how).
 - The **plumbing** (routing, proxies, protocol checks, fail-closed refusal)
   is the same code with or without the wall, so it runs everywhere, under
   ``unsafe-dev`` where there is no Landlock.
@@ -37,12 +38,14 @@ HAS_WALL = (
     object_sandbox.landlock_abi() >= object_sandbox.MIN_LANDLOCK_ABI
     and hasattr(os, "geteuid")
     and os.geteuid() != 0
+    and object_sandbox.launcher_info() is not None
 )
 needs_wall = pytest.mark.skipif(
     not HAS_WALL,
     reason=(
-        "needs Linux with Landlock ABI >= 6 and a non-root user; macOS and older "
-        "kernels have no wall to test. Run in Linux Docker (see the module docstring)."
+        "needs Linux with Landlock ABI >= 4, a non-root user and the root sandbox launcher "
+        "(object_sandbox_launcher.py); macOS has no wall to test. Run in Linux Docker "
+        "(see the module docstring)."
     ),
 )
 
@@ -107,6 +110,7 @@ def GET(request):
         "tcp_connect": _connect,
         "fork": _fork,
         "signal_parent": lambda: os.kill(os.getppid(), 0),
+        "signal_server": lambda: os.kill(SERVER_PID, 0),
     }
     out = {name: _try(fn) for name, fn in probes.items()}
     out["udp"] = _try(_udp)
@@ -150,6 +154,7 @@ def _stage_probe(tmp_path, monkeypatch, root, data_dir):
         "OTHER_STATE": str(other_state),
         "OTHER_SOURCE": str(other),
         "SERVER_CODE": object_server.__file__,
+        "SERVER_PID": os.getpid(),
     }.items():
         source = source.replace(name, repr(value))
     write_object(root, "u_7_probe", source)
@@ -300,10 +305,15 @@ def test_bytes_results_and_payloads_cross_the_pipe(tmp_path, monkeypatch, unsafe
 # -- fail closed ----------------------------------------------------------------
 
 
+FAKE_LAUNCHER = {"ok": True, "v": 1, "sandbox_uid": 64999, "sandbox_gid": 64999, "netns": False,
+                 "inet_sockets": True, "interfaces": ["eth0", "lo"]}
+
+
 def test_user_objects_are_refused_without_landlock_unless_unsafe_dev(tmp_path, monkeypatch, capsys):
     _data_dir, root = configure(monkeypatch, tmp_path)
     write_object(root, "u_7_who", IDENTITY_PROBE)
     write_object(root, "tools_ok", "def GET(request):\n    return {'ok': 1}\n")
+    monkeypatch.setattr(object_sandbox, "launcher_info", lambda: dict(FAKE_LAUNCHER))
     monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 0)
     monkeypatch.delenv(object_sandbox.ISOLATION_ENV, raising=False)
 
@@ -314,11 +324,74 @@ def test_user_objects_are_refused_without_landlock_unless_unsafe_dev(tmp_path, m
     assert "user objects refused" in capsys.readouterr().err
     assert run(root, "tools_ok").ok  # system objects are unaffected
 
-    monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 5)  # TCP but no signal scoping
+    monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 3)  # no TCP control
     assert run(root, "u_7_who").error.type == object_sandbox.ISOLATION_ERROR_TYPE
 
     monkeypatch.setenv(object_sandbox.ISOLATION_ENV, object_sandbox.UNSAFE_DEV)
+    monkeypatch.setattr(object_sandbox, "launcher_info", lambda: None)
     assert run(root, "u_7_who").ok
+
+
+def test_user_objects_are_refused_without_the_launcher_even_on_a_new_kernel(tmp_path, monkeypatch):
+    """Landlock cannot stop chmod/utime/stat on files the worker's uid owns,
+    so without uid separation user code is refused, whatever the ABI."""
+    _data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_7_who", IDENTITY_PROBE)
+    monkeypatch.setattr(object_sandbox, "launcher_info", lambda: None)
+    monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 10)
+    monkeypatch.delenv(object_sandbox.ISOLATION_ENV, raising=False)
+    refused = run(root, "u_7_who")
+    assert refused.error.type == object_sandbox.ISOLATION_ERROR_TYPE
+    assert "launcher" in refused.error.message
+    status = object_sandbox.isolation_status()
+    assert status["available"] is False and status["uid_separation"] is False
+
+
+def test_with_the_launcher_landlock_abi_4_is_enough(tmp_path, monkeypatch):
+    """ABI 4 (TCP control, Ubuntu 24.04's 6.8) qualifies once workers run as
+    another uid: signals to the server are refused by ordinary permissions."""
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(object_sandbox, "launcher_info", lambda: dict(FAKE_LAUNCHER))
+    monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 4)
+    monkeypatch.setattr(object_sandbox, "_landlock_mediates_udp", lambda abi: False)
+    monkeypatch.delenv(object_sandbox.ISOLATION_ENV, raising=False)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("the server-side check refuses root")
+    status = object_sandbox.isolation_status()
+    assert status["available"] is True, status
+    assert status["uid_separation"] is True and status["sandbox_uid"] == 64999
+    assert status["network_namespace"] is False
+    assert status["udp"].startswith("NOT controlled")
+    assert object_sandbox._verdict(status).startswith("user objects run isolated")
+
+
+def test_status_reports_each_network_layer_honestly(monkeypatch):
+    monkeypatch.setattr(object_sandbox, "_landlock_mediates_udp", lambda abi: False)
+    udp = object_sandbox._udp_status
+    assert udp(4, None).startswith("NOT controlled")
+    assert udp(4, dict(FAKE_LAUNCHER, netns=True)).startswith("blocked: each worker")
+    assert udp(4, dict(FAKE_LAUNCHER, inet_sockets=False)).startswith("blocked: IP sockets")
+    assert udp(4, dict(FAKE_LAUNCHER, interfaces=["lo"])).startswith("loopback only")
+
+
+def test_private_dirs_are_closed_to_other_users_before_user_code_runs(tmp_path, monkeypatch):
+    """The data and objects directories are what a sandbox uid must not
+    traverse: an open one is closed (0700) when it is ours, and user code is
+    refused when it is open and not ours to fix."""
+    data_dir, root = configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+    data_dir.mkdir(exist_ok=True)
+    os.chmod(data_dir, 0o755)
+    os.chmod(root, 0o755)
+    assert object_sandbox.protect_private_dirs() is None
+    assert os.stat(data_dir).st_mode & 0o777 == 0o700
+    assert os.stat(root).st_mode & 0o777 == 0o700
+
+    os.chmod(root, 0o755)
+    real_stat = os.stat
+    monkeypatch.setattr(object_sandbox.os, "getuid", lambda: real_stat(root).st_uid + 1)
+    problem = object_sandbox.protect_private_dirs()
+    assert problem and str(root) in problem and "open to other users" in problem
 
 
 def test_refusal_is_a_503_over_http(tmp_path, monkeypatch):
@@ -374,6 +447,8 @@ def _assert_killed(data_dir, object_id):
             os.kill(pid, 0)
         except ProcessLookupError:
             return
+        except PermissionError:
+            pass  # a launcher-started worker runs as another uid: alive until reaped
         time.sleep(0.05)
     pytest.fail(f"worker {pid} still alive")
 
@@ -515,9 +590,11 @@ def test_admin_capabilities_report_whether_user_code_can_run(tmp_path, monkeypat
 
     configure(monkeypatch, tmp_path)
     enable_admin_token(monkeypatch)
+    monkeypatch.setattr(object_sandbox, "launcher_info", lambda: dict(FAKE_LAUNCHER))
     monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 0)
     monkeypatch.delenv(object_sandbox.ISOLATION_ENV, raising=False)
     status, _headers, body = request("/admin/status", headers=auth_headers())
     assert status == 200
     report = body["capabilities"]["user_code_isolation"]
     assert report["available"] is False and "Landlock" in report["reason"]
+    assert report["uid_separation"] is True and "udp" in report

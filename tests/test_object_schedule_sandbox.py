@@ -29,9 +29,10 @@ HAS_WALL = (
     object_sandbox.landlock_abi() >= object_sandbox.MIN_LANDLOCK_ABI
     and hasattr(os, "geteuid")
     and os.geteuid() != 0
+    and object_sandbox.launcher_info() is not None
 )
-WALL_REASON = ("needs Linux with Landlock ABI >= 6 and a non-root user; run in Linux Docker "
-               "(see test_object_sandbox.py)")
+WALL_REASON = ("needs Linux with Landlock ABI >= 4, a non-root user and the root sandbox launcher; "
+               "run in Linux Docker (see test_object_sandbox.py)")
 
 ISOLATION = [
     pytest.param(object_sandbox.UNSAFE_DEV, id="unsafe-dev"),
