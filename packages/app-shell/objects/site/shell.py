@@ -112,7 +112,7 @@ function entry(input) {
 // already the href of a link (dbbasicMarkdown may have linkified it itself
 // from markdown link syntax) -- so linkifyViews() never nests an <a> inside
 // an existing href attribute.
-const VIEWS_PATH_RE = /(?<!href=")\/views\/[A-Za-z0-9_-]+/g;
+const VIEWS_PATH_RE = /(?<!href=")\\/views\\/[A-Za-z0-9_-]+/g;
 
 function linkifyViews(html) {
   return html.replace(VIEWS_PATH_RE, (path) => `<a href="${path}">${path}</a>`);
@@ -128,12 +128,12 @@ function finish(out, text, {err = false, tools = null, markdown = false} = {}) {
     out.classList.add("md");
     // [[view:<id>]] is the machine channel: extract it for the embed, then
     // strip it so it is never rendered.
-    const marker = String(text ?? "").match(/\[\[view:([A-Za-z0-9-]+)\]\]/);
-    text = String(text ?? "").replace(/\[\[view:[^\]]*\]\]/g, " ").trim();
+    const marker = String(text ?? "").match(/\\[\\[view:([A-Za-z0-9-]+)\\]\\]/);
+    text = String(text ?? "").replace(/\\[\\[view:[^\\]]*\\]\\]/g, " ").trim();
     out.innerHTML = linkifyViews(window.dbbasicMarkdown ? window.dbbasicMarkdown(text) : esc(text));
     // A materialized page is worth more than a link: embed it right under
     // the reply, small, with an escape hatch to the full page.
-    const viewMatch = marker ? ["/views/" + marker[1]] : String(text ?? "").match(/\/views\/[A-Za-z0-9_-]+/);
+    const viewMatch = marker ? ["/views/" + marker[1]] : String(text ?? "").match(/\\/views\\/[A-Za-z0-9_-]+/);
     if (viewMatch) {
       const path = viewMatch[0].replace(/[.,;:)]+$/, "");
       const embed = document.createElement("div");
