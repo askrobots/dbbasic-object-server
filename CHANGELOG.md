@@ -49,6 +49,23 @@ refused none are sent. A refused file reads the same as a missing one.
 Nothing changes with enforcement off. Found while fixing the WebDAV
 gap. `8c2183b`
 
+### A signed-in user could file a scanned document under someone else's name (2026-12-02)
+
+Document intake took the owner of a new scan from the request, ahead of
+who was actually signed in. So one user could create a scan owned by a
+colleague and store its bytes in that colleague's folder, with
+permissions enforced or not. They could not read the result, but they
+could plant documents in someone's receipts queue, use up their storage,
+and learn from the "duplicate" answer whether that person already held a
+given document. A scan now always belongs to the signed-in caller; only
+an admin can ingest for someone else. Two more locks went on beside it:
+the scan processor opens only the file intake stored for that scan, so a
+row written by an import or a restore cannot point it at another
+person's file, and a scan's file reference can no longer be set or
+changed through the record API. Found by testing a suspected leak in the
+processor, which turned out to be closed from outside but unguarded
+inside. `2cee46a`
+
 ### Smaller fixes (2026-12-02)
 
 - An AI chat reply is no longer lost when the usage row cannot be written
