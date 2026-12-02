@@ -49,6 +49,38 @@ refused none are sent. A refused file reads the same as a missing one.
 Nothing changes with enforcement off. Found while fixing the WebDAV
 gap. `8c2183b`
 
+### A person whose access was taken away could keep it until they signed out (2026-12-02)
+
+A session copied the user's roles at sign-in and went on using that copy.
+Removing a role or switching a user off through the admin routes already
+ended their sessions, but any other way did not: a change made by another
+process, a hand edit of the users file, or deleting the user's row. In
+those cases a session kept its old roles, an admin role included, and a
+deleted user's API key went on working as a signed-in user. Now every
+request reads the user's current row. A removed role is gone on the next
+request; a disabled or deleted user's sessions and keys are ended when
+next presented, and switching the user back on does not revive them. The
+other direction got better too: a role you grant applies at once, with no
+new sign-in. A users file that is missing or unreadable is never read as
+"everyone was deleted": an enforced box answers 503 until it is back.
+One change to know about: a session an admin mints with explicit roles
+is now capped to the roles that user really holds. Measured cost: about
+one microsecond per request. Sessions for users deleted before this
+upgrade cannot be told apart from never-registered ones; use the status
+route to end them. Found while explaining a 403 an operator console saw
+as a superuser. `ad621cf` `458ad55`
+
+### A scan could be filed against someone else's books (2026-12-02)
+
+Document intake also took the set of books (the entity) for a new scan
+from the request without the check the record API makes. A signed-in user
+could point a scan at another person's books, confirm it, and so create a
+draft expense that, once approved, would post there. A real id and a
+made-up one also answered differently, which told the caller which ids
+exist. Intake now asks the same question as the record API, through one
+shared check, before it stores anything, and both cases get the same
+refusal. `8fe313b`
+
 ### A signed-in user could file a scanned document under someone else's name (2026-12-02)
 
 Document intake took the owner of a new scan from the request, ahead of
