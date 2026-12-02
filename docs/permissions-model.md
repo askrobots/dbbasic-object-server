@@ -663,6 +663,69 @@ directly from its local identity store. This is the first built-in replacement
 for each app hand-rolling the same "current user, current account, current
 roles, current subscription" lookup.
 
+### When a role change, disable or delete takes effect
+
+A credential never carries more than its user has now. Sessions and API keys
+name a user; on every request the server reads that user's row in
+`data/identity/users.tsv` (a stat-cached parse, re-read when the file changes,
+whoever changed it) and takes the user's standing and roles from it. So,
+whether the change came through the admin routes, the CLI, another process or
+a hand edit of the file:
+
+| Change | Sessions | API keys |
+| --- | --- | --- |
+| a role removed | gone on the next request | gone on the next request |
+| a role granted | applies on the next request, no new sign-in | applies on the next request |
+| user disabled (any status but `active`) | refused on the next request and ended (marked revoked) | refused on the next request and deleted |
+| user's row deleted | refused on the next request and ended | refused on the next request and deleted |
+| user re-enabled, or re-created with the same id | old sessions stay ended: sign in again | old keys stay deleted: mint new ones |
+| password reset by emailed link | every session revoked | not touched |
+| password set or removed by an admin | not touched | not touched |
+
+"Ended" happens when the credential is next presented. The status and
+offboard routes revoke everything at once anyway; a status or deletion made
+outside them is refused immediately and ended at first use. One gap follows
+from that: a user deleted and re-created with the same id before an old
+session is presented again finds the session alive, with the new row's roles
+(never the old ones).
+
+Roles granted through the policy's `user_roles` map are policy, not identity,
+and always applied on the next request.
+
+Which roles a session has depends on how it was minted:
+
+- **From the user's roles** (every sign-in route, and `POST /identity/sessions`
+  without `roles`): the user's current roles.
+- **With explicit `roles`** (`POST /identity/sessions` for a registered user):
+  those roles less any the user no longer has. A narrowed session stays
+  narrow; nothing the user does not hold gets through.
+- **For a user id with no row** (an ad hoc gateway session; refused under
+  `DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS=true`): the roles it was minted with,
+  since there is nothing to compare them with. If a row for that id appears
+  later, the row caps them. An API key for such an id authenticates as the
+  id with no roles, as before.
+- **Written by an older server** (a `sessions.tsv` row with no `roles_from`
+  column, or an `api_keys.tsv` row with no `user_bound` column): capped by the
+  user's roles while the row exists; a deleted user's old session keeps its
+  stored roles, and an old key the user id with no roles, until they expire or
+  are revoked, because such rows cannot tell "deleted" from "never
+  registered". Revoke them (`PUT /identity/users/{id}/status`) or wait out
+  the session TTL (at most 30 days, 24 hours by default).
+
+If `users.tsv` cannot be read, or is missing while a credential names a
+registered user, the request is not guessed at: under enforcement it is
+`503 identity_store_unavailable` with `Retry-After` (see Route Enforcement),
+otherwise it carries no credential. Nothing is revoked, so restoring the file
+restores everyone. A row that does not parse refuses that user's credentials
+without ending them, so fixing the row restores them.
+
+Users from an identity source (above) have no local session and no stored
+roles here: their roles are the upstream's latest answer, trusted for
+`DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s by default, at most 3600), or
+until `POST /admin/identity/sources/forget` drops it. That TTL is the bound on
+a role the upstream removed. A local row for the same id that is disabled
+refuses them on the next request; local roles do not cap or add to theirs.
+
 Clients can inspect or revoke their own active session without the admin token:
 
 ```http

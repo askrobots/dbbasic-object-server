@@ -688,10 +688,12 @@ Content-Type: application/json
  "sessions_revoked": 1}
 ```
 
-Replaces the user's roles. API keys see the change on the next request (they
-read the user record). Sessions stamp roles when they are minted, so every
-session of this user holding a role outside the new set is revoked; granting a
-role revokes nothing, and the new role appears at the next sign-in.
+Replaces the user's roles. Sessions and API keys both see the change on the
+next request: they read the user's roles from `users.tsv` each time (see
+"When a role change, disable or delete takes effect" in
+[permissions-model.md](permissions-model.md)). Granting a role revokes nothing
+and applies without a new sign-in. Removing one also revokes every session of
+this user that was minted holding it, as it did before roles were read live.
 
 ```http
 POST /identity/users/{user_id}/offboard
@@ -798,6 +800,13 @@ If `user_id` already exists in `data/identity/users.tsv`, omitted `account_id`,
 This lets Scroll or a login gateway mint a session without duplicating policy
 metadata in every request. If `DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS=true`, the
 server rejects sessions for unknown users.
+
+For a registered user the roles in this response are not the last word: on
+every request the session has the user's current roles (when `roles` was
+omitted) or the `roles` given here less any the user no longer has (when it
+was given, so a narrowed session stays narrow and never exceeds the user). A
+session for a user id with no row keeps the roles given here.
+`GET /identity/session` and `GET /identity` show the roles in effect now.
 
 For a non-admin login gateway or local trusted client, the current-session route
 can mint a session for an existing active user when
