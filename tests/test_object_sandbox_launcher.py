@@ -419,7 +419,9 @@ def test_the_chmod_exploit_and_its_relatives_now_fail(open_parent, monkeypatch, 
     # Existence does not leak: the same answer for a file that exists and one that does not.
     for verb in ("chmod", "utime", "stat"):
         assert out[f"{verb} other user's object"] == out[f"{verb} other user's missing object"]
-    assert out["chmod server code"] == "denied: EPERM"
+    # EPERM when the sandbox user can reach the file but doesn't own it; EACCES when it
+    # can't even reach it (e.g. pytest's private temp dirs). Both are refusals.
+    assert out["chmod server code"] in ("denied: EPERM", "denied: EACCES")
     assert out["kill server"] == "denied: EPERM"
     for path, info in before.items():
         assert os.stat(path).st_mode == info.st_mode, path
