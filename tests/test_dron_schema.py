@@ -774,6 +774,11 @@ AGREE = [
     ("collection: an unknown field type", "collection", set_field(3, type="money"), False, False),
     ("collection: a field type in capitals", "collection", set_field(3, type="INTEGER"), False, False),
     ("collection: enum as {values: [...]}", "collection", set_field(1, enum={"values": ["a"]}), False, False),
+    # Once SCHEMA_STRICTER: a guard's $-variable is held to the closed set, as a
+    # rule's is, and a capability to true or false.
+    ("collection: a guard variable that is not one", "collection",
+     set_field(1, transitions={"draft": [{"to": "posted", "when": {"owner_id": "$userid"}}]}), False, False),
+    ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -900,9 +905,6 @@ SCHEMA_STRICTER = [
      "load never reads field permissions; the first request touching the field fails instead"),
     ("collection: a relation object with no collection", "collection", set_field(1, relation={"display_field": "name"}),
      "refused only when a record is written"),
-    ("collection: a guard variable that is not one", "collection",
-     set_field(1, transitions={"draft": [{"to": "posted", "when": {"owner_id": "$userid"}}]}),
-     "an unknown $name is read as a literal and the move can then never happen"),
     ("collection: a formula on a field that is not computed", "collection",
      set_field(3, formula="qty + 1"), "the formula is ignored unless the field is type computed"),
     ("collection: a sum rollup with no field", "collection",
@@ -915,8 +917,6 @@ SCHEMA_STRICTER = [
      "the hook then never resolves"),
     ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}),
      "the list falls back to rows with a notice"),
-    ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}),
-     "the string is truthy or not depending on the reader"),
     # package
 ]
 

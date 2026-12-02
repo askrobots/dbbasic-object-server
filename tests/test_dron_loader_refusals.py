@@ -269,6 +269,19 @@ def test_a_manifest_choice_spelt_another_way_is_refused_with_the_dron_spelling(t
     assert expected in _refused_install(tmp_path, manifest_extra=extra)
 
 
+def test_a_transition_guard_with_a_variable_that_is_not_one_is_refused(tmp_path):
+    field = {"type": "enum", "enum": ["draft", "posted"],
+             "transitions": {"draft": [{"to": "posted", "when": {"owner_id": "$userid"}}]}}
+    message = _refused_install(tmp_path, schema=_schema_with(field))
+    assert "field 'note' transitions['draft'] when.owner_id: '$userid' is not a $-variable" in message
+    assert "(did you mean '$user_id'?)" in message
+
+
+def test_a_capability_written_as_text_is_refused(tmp_path):
+    message = _refused_install(tmp_path, schema=_schema_with(capabilities={"comments": "yes"}))
+    assert "capabilities.comments must be true or false, not 'yes'" in message
+
+
 def test_a_stored_schema_keeps_loading_with_a_key_dron_lacks():
     """The normalizer stays lenient: a box must not stop reading its own data
     over a key. Only a package declaration is held to DRON."""

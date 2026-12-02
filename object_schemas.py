@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import object_collections
+import object_permissions
 from object_versions import DEFAULT_DATA_DIR
 
 SCHEMAS_DIR = "schemas"
@@ -647,6 +648,11 @@ def check_declaration(schema: str, payload: Any) -> None:
                 if isinstance(entry, Mapping):
                     _refuse_unknown_keys(
                         entry, _DECLARED_VIEWS_RELATED_KEYS, where=f"{schema}: views.related[{index}]")
+    capabilities = payload.get("capabilities")
+    if isinstance(capabilities, Mapping):
+        for key, value in capabilities.items():
+            if not isinstance(value, bool):
+                raise ValueError(f"{schema}: capabilities.{key} must be true or false, not {value!r}")
     fields = payload.get("fields")
     for index, field in enumerate(fields if isinstance(fields, list) else []):
         if not isinstance(field, Mapping):
@@ -681,6 +687,27 @@ def check_declaration(schema: str, payload: Any) -> None:
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
+        _check_guard_variables(field.get("transitions"), where=where)
+
+
+def _check_guard_variables(transitions: Any, *, where: str) -> None:
+    """A guard value starting with $ must be one of the row-filter variables.
+    Anything else ("$userid") is compared literally, so the move can never
+    happen; DRON refuses it, and so does a package install."""
+    if not isinstance(transitions, Mapping):
+        return
+    for from_value, entries in transitions.items():
+        for entry in entries if isinstance(entries, list) else []:
+            when = entry.get("when") if isinstance(entry, Mapping) else None
+            for key, value in (when.items() if isinstance(when, Mapping) else ()):
+                if isinstance(value, str) and value.startswith("$") and (
+                    value not in object_permissions.FILTER_VARIABLES
+                ):
+                    raise ValueError(
+                        f"{where} transitions[{from_value!r}] when.{key}: {value!r} is not a "
+                        f"$-variable{_did_you_mean(value, object_permissions.FILTER_VARIABLES)} "
+                        "(it would be compared literally and the move could never happen)"
+                    )
 
 
 def normalize_declaration(schema: str, payload: Any) -> dict[str, Any]:
