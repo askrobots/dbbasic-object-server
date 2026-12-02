@@ -8117,6 +8117,16 @@ async def _handle_user_file(
         await _send_json(send, {"status": "error", "error": "Invalid file id"}, status=400)
         return
 
+    action = object_permissions.READ if method == "GET" else object_permissions.DELETE
+    enforced = _permission_enforcement_enabled()
+    # Under enforcement: the collection-level decision first, then a file the
+    # caller may not touch answers exactly like a missing one (it answered
+    # 403 for an existing id and 404 for a missing one).
+    if enforced and await _collection_permission_check(
+        send, headers, action, collection=USER_FILES_COLLECTION, method=method
+    ) is None:
+        return
+
     try:
         record = object_records.get_collection_record(
             USER_FILES_COLLECTION, file_id, base_dir=_data_dir()
@@ -8124,8 +8134,13 @@ async def _handle_user_file(
     except (LookupError, ValueError):
         record = None
 
-    action = object_permissions.READ if method == "GET" else object_permissions.DELETE
-    if not await _user_file_allowed(send, headers, action, record=record, method=method):
+    if enforced and record is None:
+        await _send_json(send, {"status": "error", "error": "File not found"}, status=404)
+        return
+    if not await _user_file_allowed(
+        send, headers, action, record=record, method=method,
+        deny_as_not_found="File not found" if enforced else None,
+    ):
         return
 
     if record is None:
@@ -8180,6 +8195,7 @@ async def _user_file_allowed(
     *,
     record: dict[str, Any] | None,
     method: str,
+    deny_as_not_found: str | None = None,
 ) -> bool:
     """The permission decision for one file (a policy check, or the admin
     token when permission checks are off). Sends the refusal and returns
@@ -8192,6 +8208,7 @@ async def _user_file_allowed(
             collection=USER_FILES_COLLECTION,
             method=method,
             record=record,
+            deny_as_not_found=deny_as_not_found,
         )
         if permission_check is None:
             return False
@@ -10678,6 +10695,16 @@ async def _handle_collection_record_get(
             status, message = gate_error
             await _send_json(send, {"status": "error", "error": message}, status=status)
             return
+    else:
+        # Decide at the collection level before looking the record up, as the
+        # write routes do (_record_write_denied_before_lookup). Looking it up
+        # first answered 403 for an id that exists and 404 for one that does
+        # not, to callers who may read neither; with a broken policy, a
+        # collection with no schema file even answered the parse error as a 400.
+        if await _collection_permission_check(
+            send, headers, object_permissions.READ, collection=collection, method="GET"
+        ) is None:
+            return
 
     try:
         record = object_records.get_collection_record(
@@ -10715,6 +10742,8 @@ async def _handle_collection_record_get(
             collection=collection,
             method="GET",
             record=record,
+            # A row the caller may not read answers like a missing one.
+            deny_as_not_found=f"Record not found: {collection}/{record_id}",
         )
         if permission_check is None:
             return
@@ -13667,7 +13696,16 @@ async def _collection_permission_check(
     collection: str,
     method: str,
     record: dict[str, Any] | None = None,
+    deny_as_not_found: str | None = None,
 ) -> dict[str, Any] | None:
+    """The policy decision for one collection read or write; sends the refusal.
+
+    deny_as_not_found: when given, an enforced deny is answered as a 404 with
+    this message instead of the decision's own 401/403. Single-record reads
+    pass it after a collection-level check has already passed, so a row the
+    caller may not see answers exactly like a row that does not exist and the
+    status is no oracle for which ids exist.
+    """
     subject = _permission_subject(headers)
     enforced = _permission_enforcement_enabled()
 
@@ -13716,6 +13754,9 @@ async def _collection_permission_check(
     )
 
     if enforced and not decision.allowed:
+        if deny_as_not_found is not None:
+            await _send_json(send, {"status": "error", "error": deny_as_not_found}, status=404)
+            return None
         await _send_json(
             send,
             {

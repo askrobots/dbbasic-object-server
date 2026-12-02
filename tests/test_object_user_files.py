@@ -130,7 +130,7 @@ def test_upload_download_share_delete_flow(tmp_path, monkeypatch):
 
     # Anonymous cannot download a private file.
     status, _, _ = request(f"/api/files/{file_id}")
-    assert status == 403
+    assert status == 404  # like a missing file: no oracle for ids
 
     # Owner shares it; anonymous download works.
     status, _, _ = request(
@@ -150,7 +150,7 @@ def test_upload_download_share_delete_flow(tmp_path, monkeypatch):
         method="DELETE",
         headers=[("authorization", f"Bearer {other_token}")],
     )
-    assert status == 403
+    assert status == 404  # like a missing file: no oracle for ids
     status, _, deleted = request(f"/api/files/{file_id}", method="DELETE", headers=bearer)
     assert status == 200 and deleted["deleted"] is True
     assert object_user_files.usage_bytes("dan", base_dir=data_dir) == 0

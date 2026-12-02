@@ -34,7 +34,7 @@ from test_findings_access_control import (  # noqa: F401  (make_site is a fixtur
 
 def _api_refuses(site, bob, collection, record_id):
     direct = site.call(f"/collections/{collection}/records/{record_id}", headers=bob)
-    precondition(direct.status == 403,
+    precondition(direct.status == 404,  # hidden like a missing row
                  f"control: the API lets bob read {collection}/{record_id}: {direct.status}")
 
 

@@ -283,7 +283,7 @@ def test_search_endpoint_public_row_filter_serves_anonymous(tmp_path, monkeypatc
     assert [note["id"] for note in owner["results"]["notes"]] == ["n1", "n2"]
 
     private_record_status, _, _ = request("/collections/notes/records/n2")
-    assert private_record_status == 403
+    assert private_record_status == 404  # hidden like a missing row
     public_record_status, _, public_record = request("/collections/notes/records/n1")
     assert public_record_status == 200
     assert public_record["record"]["content"] == "shared flywheel note"
@@ -354,7 +354,7 @@ def test_project_access_grants_shared_visibility(tmp_path, monkeypatch):
     assert [note["id"] for note in found["results"]["notes"]] == ["n1"]
 
     status, _, _ = request("/collections/notes/records/n2", headers=granted_headers)
-    assert status == 403
+    assert status == 404  # a hidden row answers like a missing one
 
     ungranted_headers = [("x-dbbasic-user-id", "9"), ("x-dbbasic-roles", "member")]
     status, _, found = request(

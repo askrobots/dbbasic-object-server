@@ -545,7 +545,7 @@ def assert_nothing_is_reachable(collection, headers):
         "stored": stored_rows(collection),
     } == {
         "list": (200, []),
-        "get": 403,
+        "get": 404,  # a row it may not read answers like a missing one
         "put": 403,
         "delete": 403,
         "stored": before,
@@ -609,9 +609,9 @@ def test_an_account_member_still_reaches_exactly_their_accounts_invoices(tmp_pat
     status, _, _ = request("/collections/invoices/records/a", headers=headers)
     assert status == 200
     status, _, _ = request("/collections/invoices/records/b", headers=headers)
-    assert status == 403
+    assert status == 404  # a hidden row answers like a missing one
     status, _, _ = request("/collections/invoices/records/c", headers=headers)
-    assert status == 403
+    assert status == 404  # a hidden row answers like a missing one
 
     status, _, updated = request(
         "/collections/invoices/records/a", method="PUT",

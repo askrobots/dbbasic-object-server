@@ -336,7 +336,7 @@ def _seed_orders(site):
 def _api_refuses_other_users_order(site, bob, order_id):
     """Control: the collection's own rules refuse bob what the page shows him."""
     direct = site.call(f"/collections/orders/records/{order_id}", headers=bob)
-    precondition(direct.status == 403, f"API order read by bob: {direct.status}")
+    precondition(direct.status == 404, f"API order read by bob: {direct.status}")
     listing = site.call("/collections/orders/records", headers=bob)
     precondition(listing.status == 200 and _json(listing)["records"] == [],
                  f"bob's order list is not empty: {_text(listing)[:200]}")
@@ -592,7 +592,7 @@ def test_profile_comments_enforce_moderation_with_a_row_filter(make_site):
                             query="profile_id=p1")
         assert listing.status == 200
         assert [r["id"] for r in _json(listing)["records"]] == ["pc-ok"]
-    assert site.call("/collections/profile_comments/records/pc-pending", headers=bob).status == 403
+    assert site.call("/collections/profile_comments/records/pc-pending", headers=bob).status == 404
     own = site.call("/collections/profile_comments/records", headers=alice, query="profile_id=p1")
     assert sorted(r["id"] for r in _json(own)["records"]) == ["pc-ok", "pc-pending", "pc-rejected"]
 
@@ -614,7 +614,7 @@ def test_a_user_cannot_run_another_users_private_template(make_site):
     bob = site.user("bob")
     site.user("alice")
     _template(site, "tpl-private", "alice")
-    precondition(site.call("/collections/templates/records/tpl-private", headers=bob).status == 403,
+    precondition(site.call("/collections/templates/records/tpl-private", headers=bob).status == 404,
                  "templates collection should refuse bob the private template")
     precondition(site.execute("action_run_template", {"template_id": "tpl-private"}, []).status == 403,
                  "anonymous run")
@@ -786,7 +786,7 @@ def test_a_stranger_cannot_resolve_someone_elses_dispute(make_site):
     _dispute(site, "d-1")
     _dispute(site, "d-mine")
     # Controls: the collection rules and the schema guard refuse bob; the owner may resolve.
-    precondition(site.call("/collections/disputes/records/d-1", headers=bob).status == 403,
+    precondition(site.call("/collections/disputes/records/d-1", headers=bob).status == 404,
                  "bob can read alice's dispute through the API")
     via_api = site.call("/collections/disputes/records/d-1", method="PUT", headers=bob,
                         payload={"status": "resolved", "resolution_kind": "no_action",
@@ -819,7 +819,7 @@ def test_a_stranger_cannot_confirm_someone_elses_scan(make_site):
     site = make_site("app-intake", "app-finance")
     alice, bob = site.user("alice"), site.user("bob")
     _scan(site, "scan-a", "alice")
-    precondition(site.call("/collections/scans/records/scan-a", headers=bob).status == 403,
+    precondition(site.call("/collections/scans/records/scan-a", headers=bob).status == 404,
                  "bob can read alice's scan through the API")
     _scan(site, "scan-mine", "alice")
     mine = site.execute("action_confirm_scan", {"scan_id": "scan-mine", "amount_cents": "4200",
@@ -840,7 +840,7 @@ def test_confirm_scan_preview_does_not_disclose_another_users_scan(make_site):
     site.user("alice")
     bob = site.user("bob")
     _scan(site, "scan-a", "alice")
-    precondition(site.call("/collections/scans/records/scan-a", headers=bob).status == 403,
+    precondition(site.call("/collections/scans/records/scan-a", headers=bob).status == 404,
                  "bob can read alice's scan through the API")
     response = site.execute("action_confirm_scan",
                             {"scan_id": "scan-a", "preview": True, "amount_cents": "1"}, bob)
@@ -988,8 +988,8 @@ def test_a_filtered_deny_for_registered_hides_only_the_matching_rows(tmp_path, m
     site, alice = _policy_site(tmp_path, monkeypatch, "registered")
     # Controls: per-record decisions are exactly right, so the policy is sound.
     assert site.call("/collections/notes/records/n1", headers=alice).status == 200
-    assert site.call("/collections/notes/records/n2", headers=alice).status == 403
-    assert site.call("/collections/notes/records/n3", headers=alice).status == 403
+    assert site.call("/collections/notes/records/n2", headers=alice).status == 404
+    assert site.call("/collections/notes/records/n3", headers=alice).status == 404
     listing = site.call("/collections/notes/records", headers=alice)
     assert listing.status == 200 and [r["id"] for r in _json(listing)["records"]] == ["n1"], (
         f"list -> HTTP {listing.status} {_text(listing)[:120]}")

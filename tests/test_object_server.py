@@ -5001,8 +5001,8 @@ def test_collection_record_detail_enforces_row_filter_and_fields(tmp_path, monke
         "collection": "contacts",
         "record": {"id": "1", "name": "Alice", "owner_id": "7"},
     }
-    assert denied_status == 403
-    assert denied_payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert denied_status == 404  # a hidden row answers like a missing one
+    assert denied_payload == {"status": "error", "error": "Record not found: contacts/2"}
 
 
 def test_collection_records_enforcement_applies_schema_field_permissions(tmp_path, monkeypatch):

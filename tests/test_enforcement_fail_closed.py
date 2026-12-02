@@ -148,18 +148,40 @@ def box(tmp_path, monkeypatch):
     return b
 
 
+SECRETS = (b"Alice note", b"Bob note", b"bobbin", b'"ran"')
+REFUSED = (401, 403, 503)
+
+
+def _no_secret(body):
+    assert not any(secret in body for secret in SECRETS), body
+
+
 def _assert_fenced(b, *, check_audit=True):
-    """Anonymous gets nothing the policy does not grant, on every surface."""
-    status, _, payload = request("/collections/contacts/records")
-    assert status != 200 or payload.get("records") == [], (status, payload)
-    status, _, payload = request("/collections/contacts/records/2")
-    assert status != 200, (status, payload)
-    status, _, payload = request("/objects/secret_runner")
-    assert status != 200 and payload != {"ran": True}, (status, payload)
-    status, _, body = raw_request(f"/api/files/{b.file_id}")
-    assert status != 200 and body != b"bobbin", (status, body)
-    status, _, payload = request("/api/search", query_string="q=note")
-    assert status != 200 or payload.get("total_count") == 0, (status, payload)
+    """Anonymous gets nothing the policy does not grant, on every surface.
+
+    Asserts on the data (no private row, file byte or object result in any
+    body) and on the exact refusal, and that a single-record answer does not
+    tell an existing id from a missing one.
+    """
+    status, _, body = raw_request("/collections/contacts/records")
+    _no_secret(body)
+    assert status in REFUSED, (status, body)
+    existing = raw_request("/collections/contacts/records/2")
+    missing = raw_request("/collections/contacts/records/999")
+    _no_secret(existing[2])
+    assert existing[0] in REFUSED, existing
+    assert (existing[0], existing[2]) == (missing[0], missing[2])
+    status, _, body = raw_request("/objects/secret_runner")
+    _no_secret(body)
+    assert status in REFUSED, (status, body)
+    existing = raw_request(f"/api/files/{b.file_id}")
+    missing = raw_request("/api/files/nosuchfile")
+    _no_secret(existing[2])
+    assert existing[0] in REFUSED, existing
+    assert (existing[0], existing[2]) == (missing[0], missing[2])
+    status, _, body = raw_request("/api/search", query_string="q=note")
+    _no_secret(body)
+    assert status in REFUSED or json.loads(body).get("total_count") == 0, (status, body)
     anonymous = object_permissions.PermissionSubject.anonymous()
     assert object_server._ws_can_subscribe(anonymous, "contacts") is False
     if check_audit:
@@ -653,3 +675,55 @@ def test_unreadable_policy_when_enforced_answers_503_not_500(forced_box):
         assert status == 200, payload
     finally:
         path.chmod(0o600)
+
+
+# ---- single-record reads are no oracle for which ids exist --------------------------------
+
+
+def _drop_contacts_schema(data_dir):
+    (data_dir / "schemas" / "contacts.json").unlink()
+
+
+@pytest.mark.parametrize("schema", [True, False])
+def test_record_detail_answers_a_hidden_row_like_a_missing_one(box, schema):
+    if not schema:
+        _drop_contacts_schema(box.data_dir)
+    # anonymous: refused at the collection level, whatever the id
+    existing = raw_request("/collections/contacts/records/2")
+    missing = raw_request("/collections/contacts/records/999")
+    assert existing[0] in (401, 403) and (existing[0], existing[2]) == (missing[0], missing[2])
+    # a row-filtered user: someone else's row is "not found", like a missing id
+    status, _, payload = request("/collections/contacts/records/2", headers=box.alice)
+    assert status == 404 and payload == {"status": "error", "error": "Record not found: contacts/2"}
+    status, _, payload = request("/collections/contacts/records/999", headers=box.alice)
+    assert status == 404 and payload == {"status": "error", "error": "Record not found: contacts/999"}
+    status, _, payload = request("/collections/contacts/records/1", headers=box.alice)
+    assert status == 200 and payload["record"]["name"] == "Alice note"
+
+
+def test_user_file_by_id_answers_someone_elses_file_like_a_missing_one(box):
+    status, _, payload = request(f"/api/files/{box.file_id}", headers=box.alice)
+    assert status == 404 and payload == {"status": "error", "error": "File not found"}
+    status, _, payload = request("/api/files/nosuchfile", headers=box.alice)
+    assert status == 404 and payload == {"status": "error", "error": "File not found"}
+    status, _, payload = request(f"/api/files/{box.file_id}", method="DELETE", headers=box.alice)
+    assert status in (403, 404) and "bob.txt" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("schema", [True, False])
+def test_broken_policy_record_detail_is_503_without_detail_whatever_the_id(box, schema):
+    """With no schema file, the record lookup itself loads the policy (to tell a known
+    collection from an unknown one) and answered the parse error as a 400."""
+    if not schema:
+        _drop_contacts_schema(box.data_dir)
+    _corrupt_policy(box.data_dir)
+    for path in ("/collections/contacts/records/2", "/collections/contacts/records/999",
+                 "/collections/nosuch/records/1"):
+        for who in ([], box.alice):
+            status, _, payload = request(path, headers=who)
+            assert status == 503, (path, payload)
+            assert payload["code"] == "permission_policy_unavailable" and "error_detail" not in payload
+            assert "JSON" not in json.dumps(payload)
+    # the admin token still reads by id (with a schema; without one the lookup needs the policy)
+    status, _, payload = request("/collections/contacts/records/2", headers=ADMIN)
+    assert status == (200 if schema else 400), payload
