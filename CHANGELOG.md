@@ -135,6 +135,10 @@ Found by a simulated customer probing the wall around customer code.
   status check says so. On a server installed with the installer it cannot.
   `912823f`
 
+- **One test of the wall was stricter than the wall needed to be:** it treated
+  "no access" as a failure where "not permitted" was expected; both are refusals.
+  `0b1db70`
+
 ### Code written by users runs behind a wall (2026-12-01)
 
 - **An object could read the server's admin token, other customers' data and
