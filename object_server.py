@@ -8926,7 +8926,7 @@ async def _handle_ai_chat(
     price_row = object_ai.select_price_row(
         _read_ai_prices_or_empty(), provider=service, model=model_name
     )
-    cost_cents = object_ai.compute_cost_cents(tokens_in, tokens_out, price_row)
+    cost_cents = object_ai.cost_cents_for_usage(usage, price_row)
     usage["cost_cents"] = cost_cents
 
     # The TURN record is server-authoritative for the same reason the cost
@@ -8976,6 +8976,11 @@ async def _handle_ai_chat(
         "model": model_name,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
+        # Cached prompt tokens are reported beside tokens_in, not inside
+        # it, and billed at their own rates -- recorded separately so a
+        # cached turn's spend can be re-derived from the row alone.
+        "tokens_cache_read": int(usage.get("cache_read_input_tokens") or 0),
+        "tokens_cache_write": int(usage.get("cache_creation_input_tokens") or 0),
     }
     if cost_cents is not None:
         usage_record["cost_cents"] = cost_cents

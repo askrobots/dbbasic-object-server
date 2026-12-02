@@ -1,8 +1,8 @@
 {
   "name": "ai_usage",
   "title": "AI Usage",
-  "version": 1,
-  "description": "Append-only per-turn AI cost record: tokens and cost for one /api/ai/chat call. Written server-side by the chat handler itself (never by the client) so cost recording is authoritative -- a caller cannot omit or falsify it the way it could a client-written shell_commands row. cost_cents is null when no ai_prices row matched; tokens are always recorded regardless.",
+  "version": 2,
+  "description": "Append-only per-turn AI cost record: tokens and cost for one /api/ai/chat call. Written server-side by the chat handler itself (never by the client) so cost recording is authoritative -- a caller cannot omit or falsify it the way it could a client-written shell_commands row. cost_cents is null when the turn cannot be priced (no ai_prices row matched, an unknown cache rate, or a prompt above the row's price_max_prompt_tokens); tokens are always recorded regardless.",
   "fields": [
     {
       "name": "id"
@@ -38,10 +38,22 @@
       "label": "Output Tokens"
     },
     {
+      "name": "tokens_cache_read",
+      "type": "int",
+      "label": "Cache Read Tokens",
+      "help": "Prompt tokens served from the provider's prompt cache. Reported beside tokens_in, not inside it, and billed at the cache-read rate"
+    },
+    {
+      "name": "tokens_cache_write",
+      "type": "int",
+      "label": "Cache Write Tokens",
+      "help": "Prompt tokens written to the provider's prompt cache this turn. Reported beside tokens_in, not inside it, and billed at the cache-write rate"
+    },
+    {
       "name": "cost_cents",
       "type": "int",
       "label": "Cost (cents)",
-      "help": "Null when no ai_prices row matched (provider, model) -- tokens are still recorded"
+      "help": "Null when the turn cannot be priced: no ai_prices row matched (provider, model), the turn used prompt cache and the row has no rate for it, or a prompt went over the row's price_max_prompt_tokens. Tokens are still recorded"
     },
     {
       "name": "created_at",
@@ -52,6 +64,6 @@
   ],
   "views": {
     "list_mode": "feed",
-    "list_fields": ["provider", "model", "tokens_in", "tokens_out", "cost_cents", "created_at"]
+    "list_fields": ["provider", "model", "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_write", "cost_cents", "created_at"]
   }
 }

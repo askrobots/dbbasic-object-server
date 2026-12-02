@@ -178,13 +178,12 @@ def run_chat(
         provider.messages.append(turn)
     provider.start(message.strip(), attachments or None)
     tool_log: list[dict[str, Any]] = []
-    usage = {"input_tokens": 0, "output_tokens": 0}
+    usage = new_usage()
 
     for round_index in range(rounds):
         status, body = send_http(*provider.request())
         parsed = provider.parse(status, body)
-        usage["input_tokens"] += parsed["usage"].get("input_tokens", 0)
-        usage["output_tokens"] += parsed["usage"].get("output_tokens", 0)
+        add_usage(usage, parsed["usage"])
 
         if not parsed["tool_calls"]:
             return {
@@ -216,6 +215,42 @@ def run_chat(
         "usage": usage,
         "truncated": True,
     }
+
+
+USAGE_TOKEN_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
+def new_usage() -> dict[str, int]:
+    """A turn's running token totals, summed over its provider rounds.
+
+    Anthropic reports cached prompt tokens BESIDE ``input_tokens``, not
+    inside it: ``input_tokens`` is only the uncached part, so a turn that
+    hits the cache reports a small ``input_tokens`` and a large
+    ``cache_read_input_tokens``. Summing only the first two keys (all this
+    did before prompt caching) would make a cached turn look nearly free.
+
+    ``largest_prompt_tokens`` is the biggest single round's whole prompt
+    (uncached + cache read + cache write). It is not a sum: a price that
+    changes above a prompt size applies per request, so it is the largest
+    request, not the turn's total, that decides whether a turn crossed it.
+    """
+    usage = {key: 0 for key in USAGE_TOKEN_KEYS}
+    usage["largest_prompt_tokens"] = 0
+    return usage
+
+
+def add_usage(total: dict[str, int], round_usage: dict[str, Any]) -> None:
+    values = {key: int(round_usage.get(key) or 0) for key in USAGE_TOKEN_KEYS}
+    for key, value in values.items():
+        total[key] += value
+    prompt = (values["input_tokens"] + values["cache_creation_input_tokens"]
+              + values["cache_read_input_tokens"])
+    total["largest_prompt_tokens"] = max(total["largest_prompt_tokens"], prompt)
 
 
 MAX_HISTORY_TURNS = 40
@@ -399,8 +434,11 @@ class _AnthropicProvider:
             "text": "\n".join(part for part in text_parts if part),
             "tool_calls": tool_calls,
             "usage": {
-                "input_tokens": raw_usage.get("input_tokens", 0),
-                "output_tokens": raw_usage.get("output_tokens", 0),
+                "input_tokens": raw_usage.get("input_tokens") or 0,
+                "output_tokens": raw_usage.get("output_tokens") or 0,
+                "cache_creation_input_tokens":
+                    raw_usage.get("cache_creation_input_tokens") or 0,
+                "cache_read_input_tokens": raw_usage.get("cache_read_input_tokens") or 0,
             },
         }
 
@@ -508,24 +546,82 @@ def select_price_row(
     return max(candidates, key=lambda row: row.get("effective_date") or "")
 
 
+def _optional_rate(price_row: dict[str, Any], field: str) -> int | None:
+    """A per-million rate from a price row, or None when the cell is blank.
+
+    Blank means "not known", never zero: a cache price nobody has entered
+    must not price cache tokens as free.
+    """
+    raw = price_row.get(field)
+    if raw is None or str(raw).strip() == "":
+        return None
+    return int(raw)
+
+
 def compute_cost_cents(
-    tokens_in: int, tokens_out: int, price_row: dict[str, Any] | None
+    tokens_in: int,
+    tokens_out: int,
+    price_row: dict[str, Any] | None,
+    *,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    largest_prompt_tokens: int = 0,
 ) -> int | None:
-    """Integer-cent cost for a turn, or None when there is no price row.
+    """Integer-cent cost for a turn, or None when it cannot be priced.
 
     Money math stays in integer cents throughout: sum the raw
-    tokens*per_million_cents products for both sides first, then floor
-    once -- never a float division on money. Flooring each side
+    tokens*per_million_cents products for every kind of token first, then
+    floor once -- never a float division on money. Flooring each side
     separately before summing (the previous approach) silently
     undercounts cheap models: e.g. gpt-5-mini at 25c/M input, 200c/M
     output floors a 36,428-token call to 0+0=0c even though the combined
     cost is a real ~1c.
+
+    None (cost unknown; the caller still records the tokens) when:
+
+    - there is no price row for the model;
+    - the turn read or wrote prompt cache and the row's matching cache
+      rate is blank. Cache tokens are billed at their own rates, and a
+      guessed rate is a wrong number stamped as a fact;
+    - the row sets ``price_max_prompt_tokens`` and one round's whole
+      prompt went over it. Some models charge a higher rate above a
+      prompt size (Claude Haiku 5.5 above 100K tokens); this table holds
+      one rate per row, so a turn past the line is unpriced rather than
+      priced at the lower rate.
     """
     if price_row is None:
         return None
     input_rate = int(price_row.get("input_per_million_cents") or 0)
     output_rate = int(price_row.get("output_per_million_cents") or 0)
-    return (tokens_in * input_rate + tokens_out * output_rate) // 1_000_000
+    total = tokens_in * input_rate + tokens_out * output_rate
+    for tokens, field in (
+        (cache_read_tokens, "cache_read_per_million_cents"),
+        (cache_write_tokens, "cache_write_per_million_cents"),
+    ):
+        if not tokens:
+            continue
+        rate = _optional_rate(price_row, field)
+        if rate is None:
+            return None
+        total += tokens * rate
+    prompt_limit = _optional_rate(price_row, "price_max_prompt_tokens")
+    if prompt_limit is not None and largest_prompt_tokens > prompt_limit:
+        return None
+    return total // 1_000_000
+
+
+def cost_cents_for_usage(
+    usage: dict[str, Any], price_row: dict[str, Any] | None
+) -> int | None:
+    """compute_cost_cents for a run_chat ``usage`` dict."""
+    return compute_cost_cents(
+        int(usage.get("input_tokens") or 0),
+        int(usage.get("output_tokens") or 0),
+        price_row,
+        cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
+        cache_write_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+        largest_prompt_tokens=int(usage.get("largest_prompt_tokens") or 0),
+    )
 
 
 def _json_or_error(status: int, body: bytes) -> dict[str, Any]:

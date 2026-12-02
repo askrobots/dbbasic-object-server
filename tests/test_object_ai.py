@@ -129,7 +129,11 @@ def test_run_chat_loops_through_tool_calls():
     assert result["tool_calls"] == [
         {"name": "global_search", "arguments": {"query": "flywheel"}, "http_status": 200}
     ]
-    assert result["usage"] == {"input_tokens": 30, "output_tokens": 13}
+    assert result["usage"] == {
+        "input_tokens": 30, "output_tokens": 13,
+        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+        "largest_prompt_tokens": 20,
+    }
     # The second provider round carries the tool result back.
     followup = requests_seen[1]["messages"]
     assert followup[-1]["content"][0]["type"] == "tool_result"
@@ -484,7 +488,11 @@ def test_run_chat_openai_usage_shape_feeds_cost_math():
         key="sk-test",
         message="hello",
     )
-    assert result["usage"] == {"input_tokens": 1_000_000, "output_tokens": 500_000}
+    assert result["usage"] == {
+        "input_tokens": 1_000_000, "output_tokens": 500_000,
+        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+        "largest_prompt_tokens": 1_000_000,
+    }
 
     price_row = {"input_per_million_cents": 25, "output_per_million_cents": 200}
     # 1M input @ 25c/M = 25c; 0.5M output @ 200c/M = 100c.

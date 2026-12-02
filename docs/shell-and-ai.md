@@ -75,12 +75,49 @@ never a hardcoded table -- so a price change is a data edit, not a
 deploy), and computes the cost in integer cents: `tokens *
 per_million_cents // 1_000_000`, input and output added separately, no
 float division on money. The result -- `tokens_in`, `tokens_out`,
-`cost_cents`, `model`, `provider` -- lands in the `ai_usage` collection,
-written by the chat handler itself with the caller's user id as actor, so
-the record can't be skipped or forged the way a client-written log could
-be. A model with no matching price row still gets its tokens recorded;
-only the cost is null. The same numbers come back in the chat response's
-`usage` object so a surface can show them immediately.
+`tokens_cache_read`, `tokens_cache_write`, `cost_cents`, `model`,
+`provider` -- lands in the `ai_usage` collection, written by the chat
+handler itself with the caller's user id as actor, so the record can't be
+skipped or forged the way a client-written log could be. The same numbers
+come back in the chat response's `usage` object (`input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`,
+`largest_prompt_tokens`, `cost_cents`) so a surface can show them
+immediately.
+
+Cached prompt tokens are reported by Anthropic
+*beside* `input_tokens`, not inside it, and are billed at their own rates:
+`ai_prices` has `cache_read_per_million_cents` and
+`cache_write_per_million_cents` for them. A blank cache rate means
+*unknown*, not free.
+
+The cost is null -- tokens still recorded -- when the turn cannot be priced
+honestly:
+
+- no `ai_prices` row matches the model;
+- the turn read or wrote prompt cache and the matching cache rate is blank;
+- the row sets `price_max_prompt_tokens` and one request's whole prompt
+  (uncached + cache read + cache write) went over it.
+
+The last rule exists for models whose rate rises above a prompt size.
+Claude Haiku 5.5 costs $0.10 in / $0.50 out per million tokens for
+prompts up to 100K tokens and $0.50 / $2.50 beyond. A price row holds one
+rate, so the seeded Haiku 5.5 row covers prompts up to 100,000 tokens and a
+turn with a bigger request is left unpriced rather than recorded at a fifth
+of its real cost. Pricing the higher tier would need a second rate on the
+row and per-request (not per-turn) cost math; it is not implemented.
+
+Seeded rates (cents per million tokens; blank = not known, so not filled):
+
+| Model | In | Out | Cache read | Cache write | Priced up to |
+|---|---|---|---|---|---|
+| `claude-haiku-5-5` | 10 | 50 | | | 100,000 |
+| `claude-sonnet-5-5` | 200 | 1000 | 10 | | |
+| `claude-opus-5-5` | 400 | 2000 | 20 | | |
+
+The older rows (`claude-haiku-4-5`, `claude-sonnet-5`, `claude-opus-4-8`,
+`gpt-5-mini`, `gpt-5`) stay, with blank cache rates. Upgrading
+`app-settings` on an existing server merges the new rows by id and leaves
+rows already there untouched.
 
 ## Coding Without Coding
 

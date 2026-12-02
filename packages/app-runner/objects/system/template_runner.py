@@ -201,9 +201,7 @@ def _handle_ai_text(run, base, timeout):
                                                         base_dir=base)
         row = object_ai.select_price_row(prices, provider=service,
                                          model=model_name)
-        computed = object_ai.compute_cost_cents(
-            _int(usage.get("input_tokens")), _int(usage.get("output_tokens")),
-            row)
+        computed = object_ai.cost_cents_for_usage(usage, row)
         cost = computed if computed is not None else 0
     except Exception:
         cost = 0  # no price table is expected, not an error
