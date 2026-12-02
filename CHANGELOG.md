@@ -22,6 +22,35 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### A file's owner could still read and delete it over WebDAV when the policy said no (2026-12-02)
+
+With permissions enforced and a policy that grants nothing on files, the
+JSON file routes refused the owner, as the permissions guide says they
+should. The WebDAV folder did not ask the same question: the owner could
+still list, download and delete their own files there, and a delete is
+not something a policy change can take back. Both surfaces now go through
+one shared check, so they cannot drift apart again. A refused folder
+answers 403 and never an empty listing, because a sync client that sees
+an empty folder deletes its local copies. Two things get stricter as a
+result: a policy that grants create on files without read no longer works
+over WebDAV, and a WebDAV move by someone who is not the owner is refused
+before the file is looked up. Found by reading the two code paths side by
+side after an operator console reported odd answers. `2f818dd`
+
+### Smaller fixes (2026-12-02)
+
+- An AI chat reply is no longer lost when the usage row cannot be written
+  (for example while the policy file is broken). The reply is returned and
+  the missing row is logged. `0308dc4`
+- The admin status page and the startup line now say which commit the
+  server was built from (`build_commit`), when the image was built with
+  `BUILD_COMMIT` set. Only the admin sees it. `5db3b84`
+- The Talk page's script no longer triggers Python escape warnings, and a
+  test keeps every source file free of them. `4a04a25`
+- The permissions guide now says plainly that the daemon and the scheduler
+  run outside the policy, and what an admin should take from that.
+  `09052e7`
+
 ### A server asked to enforce permissions could quietly stop enforcing them (2026-12-02)
 
 The most serious fix in this section. With permission enforcement switched
