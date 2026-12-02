@@ -61,6 +61,53 @@ got into anyone else's data; these are the rough edges they found.
 - **The written contract now says all of this.** Sign-in, the forget call,
   error messages and the schedules view are documented. `b8c4dc4`
 
+### One customer can no longer crowd out the others (2026-12-01)
+
+Found by four simulated customers and attackers run against copies of the
+server: one probing the wall around customer code, one signing in, one
+scheduling work, one running a shop.
+
+- **One customer's slow requests made the whole server say "busy" to
+  everyone.** Forty slow requests from one customer used up all eight places
+  the server has for running objects, and another customer's ordinary request
+  was turned away. Each customer's objects now run three at a time at most
+  (you can change the number); a fourth gets "slow down, try again in a
+  second" and nobody else notices. The shop owner's own requests and the
+  system's are not held to it. `e477a77`
+- **A customer could fill the disk.** One stored 30 MB of data and created 60
+  objects in a row without a single refusal. Customers now have limits, each
+  one adjustable: 100 objects, 5 MB of saved data per object, and 100 MB of
+  stored files in all. Going over gets a plain message naming the limit and
+  how to change it. A customer already over a limit can still delete things to
+  get back under it. `429198e`
+- **Asking for permission enforcement and not getting it went unnoticed.**
+  With the switch on but no usable permission policy, every request quietly
+  ran without the protections the owner thought they had; only one obscure
+  page said so. The server now refuses to start, logs the reason and what to
+  do, and shows the same warning at the top of the admin status page. Starting
+  anyway is possible but has to be asked for by name. `7994543`
+- **A scheduled job could fail every time and look healthy.** A job that
+  crashed, ran too long or was stopped for using too much memory still
+  counted as a successful run, with no error shown and nothing in the
+  object's log. The job's row now records the last error, when it happened and
+  how many runs in a row have failed (a good run resets the count), the
+  object's log gets a line, and the scheduler page shows "failing" with the
+  reason. `e86f632`
+- **Customer code could run anything an administrator had put on the
+  server.** A customer's object could call any shop or system object,
+  including ones with side effects. Now it can call only those whose author
+  has said so on purpose, one line at the top of the object. Everything else
+  is refused with a message saying how to allow it. This is the safe default:
+  allowing more later costs one line, taking back access already given would
+  not. `f68d796`
+- **Customers could see the names of the server's internal objects.** A
+  signed-in customer's object list now shows their own objects and the
+  system objects marked as public; administrators still see everything.
+  `f68d796`
+
+Written up in the runtime contract, the HTTP contract, the permissions model
+and both deployment guides. `c4d9143`
+
 ### One customer's code can no longer break another's (2026-12-01)
 
 Found by a simulated customer probing the wall around customer code.
