@@ -186,17 +186,30 @@ def strict_input_schema(schema: Any) -> dict[str, Any] | None:
     return out
 
 
-def with_strict_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Anthropic tool definitions with ``strict: true`` on every tool whose
-    input schema can be closed (strict_input_schema); the rest unchanged."""
-    out = []
-    for tool in tools:
-        closed = strict_input_schema(tool.get("input_schema"))
-        if closed is None:
-            out.append(tool)
-        else:
-            out.append({**tool, "input_schema": closed, "strict": True})
-    return out
+# The provider refuses a request that marks more than this many tools strict
+# (HTTP 400 "Too many strict tools"), so a large tool subset keeps strict on
+# the tools where a malformed call costs most and sends the rest unmarked.
+MAX_STRICT_TOOLS = 20
+_STRICT_FIRST_PREFIXES = ("create_", "update_", "delete_", "rollback_", "setup_", "start_", "stop_")
+
+
+def with_strict_tools(tools: list[dict[str, Any]],
+                      limit: int | None = MAX_STRICT_TOOLS) -> list[dict[str, Any]]:
+    """Anthropic tool definitions with ``strict: true`` on tools whose input
+    schema can be closed (strict_input_schema); the rest unchanged.
+
+    At most ``limit`` tools are marked (the provider's cap). When more could
+    be, tools that change something are marked first, then the others in the
+    order given. ``limit=None`` marks every closable tool."""
+    closed = {index: schema for index, tool in enumerate(tools)
+              if (schema := strict_input_schema(tool.get("input_schema"))) is not None}
+    chosen = sorted(closed, key=lambda index: (
+        not str(tools[index].get("name", "")).startswith(_STRICT_FIRST_PREFIXES), index))
+    if limit is not None:
+        chosen = chosen[:max(0, limit)]
+    marked = set(chosen)
+    return [{**tool, "input_schema": closed[index], "strict": True} if index in marked else tool
+            for index, tool in enumerate(tools)]
 
 
 def resolve_max_tokens(

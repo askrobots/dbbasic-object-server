@@ -31,7 +31,7 @@ def _walk_objects(schema):
 
 
 def test_exactly_the_free_form_tools_stay_non_strict():
-    tools = object_ai.with_strict_tools(_all_tools())
+    tools = object_ai.with_strict_tools(_all_tools(), limit=None)
     assert {t["name"] for t in tools if not t.get("strict")} == NON_STRICT
     assert {t["name"] for t in tools if t.get("strict")} >= {
         "global_search", "get_record", "create_object", "update_object_source",
@@ -39,7 +39,7 @@ def test_exactly_the_free_form_tools_stay_non_strict():
 
 
 def test_every_strict_schema_is_closed_at_every_level():
-    for tool in object_ai.with_strict_tools(_all_tools()):
+    for tool in object_ai.with_strict_tools(_all_tools(), limit=None):
         if not tool.get("strict"):
             continue
         assert tool["strict"] is True
@@ -62,7 +62,7 @@ def test_closing_keeps_required_fields_and_moves_defaults_into_descriptions():
 
 def test_the_catalog_itself_is_never_mutated():
     before = json.dumps(object_mcp.TOOLS, sort_keys=True)
-    object_ai.with_strict_tools(_all_tools())
+    object_ai.with_strict_tools(_all_tools(), limit=None)
     assert json.dumps(object_mcp.TOOLS, sort_keys=True) == before
 
 
@@ -109,3 +109,23 @@ def test_run_chat_sends_strict_only_where_valid_and_only_to_current_claude():
     assert all("strict" not in t for t in _sent_tools("claude-haiku-4-5"))
     openai = _sent_tools("gpt-5-mini", service="openai")
     assert all("strict" not in t and "strict" not in t["function"] for t in openai)
+
+
+def test_no_more_strict_tools_than_the_provider_accepts():
+    """A live call with every tool marked strict was refused: 'Too many
+    strict tools (25). The maximum ... is 20.' The default keeps to the cap
+    and marks the tools that change something first."""
+    tools = object_ai.with_strict_tools(_all_tools())
+    strict = [t["name"] for t in tools if t.get("strict")]
+    assert len(strict) == object_ai.MAX_STRICT_TOOLS == 20
+    assert [t["name"] for t in tools] == [t["name"] for t in _all_tools()]
+    closable = [t["name"] for t in object_ai.with_strict_tools(_all_tools(), limit=None) if t.get("strict")]
+    writers = [n for n in closable if n.startswith(("create_", "update_", "delete_", "rollback_", "setup_", "start_", "stop_"))]
+    assert set(writers) <= set(strict)
+    assert len(closable) > 20
+
+
+def test_a_small_subset_is_all_strict_under_the_cap():
+    names = ["global_search", "list_objects", "get_object_source", "create_object", "update_object_source"]
+    subset = [t for t in _all_tools() if t["name"] in names]
+    assert all(t.get("strict") for t in object_ai.with_strict_tools(subset))

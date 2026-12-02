@@ -99,8 +99,15 @@ Five tools take a free-form object and so stay non-strict: `create_record`
 `execute_object` (`payload`) and `update_schema` (`schema`). Closing those
 would refuse the very fields the tools exist to carry. Every other tool in
 the catalog -- including `create_object`, `update_object_source`,
-`global_search`, `get_record` and `read_page` -- is strict. OpenAI tool
+`global_search`, `get_record` and `read_page` -- can be strict. OpenAI tool
 definitions are unchanged.
+
+The provider accepts at most 20 strict tools in one request (a live call
+with 25 was refused with HTTP 400). A tool subset with more closable tools
+than that keeps `strict` on the ones that change something (`create_*`,
+`update_*`, `delete_*`, `rollback_*`, `setup_*`, `start_*`, `stop_*`) first,
+then the others in the order offered; the rest are sent unmarked. The
+shell's usual subsets are far below the limit.
 
 ## Conversation Memory
 
