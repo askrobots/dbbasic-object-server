@@ -2186,6 +2186,9 @@ def _load_permission_rules(
     return _load_permission_fragment(package_dir, entry, package_id=package_id)[0]
 
 
+_PERMISSION_FILE_KEYS = ("$schema", "rules", "retracted")
+
+
 def _load_permission_fragment(
     package_dir: Path,
     entry: Mapping[str, str],
@@ -2195,8 +2198,9 @@ def _load_permission_fragment(
     """One fragment file as (rules it ships, rules it retracts).
 
     `retracted` is optional and has the same rule shape as `rules`; see
-    `_permission_retractions` for what it does and why it exists. A fragment
-    that is a bare list has no retractions.
+    `_permission_retractions` for what it does and why it exists. Every rule
+    is held to DRON first (`object_permissions.check_rule_declaration`), so a
+    rule that would not do what it says refuses the install instead.
     """
     source = _package_file(package_dir, entry["path"])
     try:
@@ -2206,46 +2210,42 @@ def _load_permission_fragment(
             f"Package permissions file contains invalid JSON: {entry['path']}"
         ) from exc
 
-    rules_payload = payload.get("rules") if isinstance(payload, dict) else payload
-    if not isinstance(rules_payload, list):
+    path = entry["path"]
+    # DRON has one shape for a rules file: an object with `rules` and an
+    # optional `retracted` (dron/dron-permissions.schema.json). A bare list,
+    # or a misspelt `retracted`, used to load as if it were right -- the
+    # second silently withdrawing nothing.
+    if not isinstance(payload, dict) or not isinstance(payload.get("rules"), list):
         raise PackageInstallError(
-            f"Package permissions file must contain a rules list: {entry['path']}"
+            f"Package permissions file must contain an object with a rules list: {path}"
         )
-
-    rules = []
-    for rule_payload in rules_payload:
-        if not isinstance(rule_payload, dict):
+    for key in payload:
+        if key not in _PERMISSION_FILE_KEYS:
             raise PackageInstallError(
-                f"Package permission rules must be objects: {entry['path']}"
+                f"Package permissions file {path}: unknown key {key!r}"
+                f"{object_permissions.did_you_mean(key, _PERMISSION_FILE_KEYS)}"
             )
-        merged_payload = {**rule_payload, "package": package_id}
-        try:
-            rules.append(object_permissions.rule_from_dict(merged_payload))
-        except ValueError as exc:
-            raise PackageInstallError(
-                f"Package permission rule is invalid in {entry['path']}: {exc}"
-            ) from exc
-
-    retracted_payload = payload.get("retracted", []) if isinstance(payload, dict) else []
+    retracted_payload = payload.get("retracted", [])
     if not isinstance(retracted_payload, list):
         raise PackageInstallError(
-            f"Package permissions retracted must be a list: {entry['path']}"
+            f"Package permissions retracted must be a list: {path}"
         )
-    retracted = []
-    for rule_payload in retracted_payload:
-        if not isinstance(rule_payload, dict):
-            raise PackageInstallError(
-                f"Package permissions retracted rules must be objects: {entry['path']}"
-            )
-        try:
-            retracted.append(
-                object_permissions.rule_from_dict({**rule_payload, "package": package_id})
-            )
-        except ValueError as exc:
-            raise PackageInstallError(
-                f"Package retracted permission rule is invalid in {entry['path']}: {exc}"
-            ) from exc
-    return rules, retracted
+
+    def parse(section: str, label: str, plural: str) -> list[object_permissions.PermissionRule]:
+        parsed = []
+        for number, rule_payload in enumerate(payload.get(section, []), start=1):
+            where = f"{path} {label} {number}"
+            if not isinstance(rule_payload, dict):
+                raise PackageInstallError(f"Package {plural} must be objects: {where}")
+            try:
+                object_permissions.check_rule_declaration(rule_payload)
+                parsed.append(object_permissions.rule_from_dict({**rule_payload, "package": package_id}))
+            except ValueError as exc:
+                raise PackageInstallError(f"Package {label.replace('rule', 'permission rule')} is invalid: {where}: {exc}") from exc
+        return parsed
+
+    return (parse("rules", "rule", "permission rules"),
+            parse("retracted", "retracted rule", "permissions retracted rules"))
 
 
 def _package_permission_rules(

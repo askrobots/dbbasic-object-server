@@ -838,6 +838,23 @@ AGREE = [
     ("permissions: denied_fields with a blank", "permissions", put("rules.0.denied_fields", [""]), False, False),
     ("permissions: reason a list", "permissions", put("rules.0.reason", ["x"]), False, False),
     ("permissions: an empty principal", "permissions", put("rules.0.principal", ""), False, False),
+    # Once SCHEMA_STRICTER: the package loader now holds every rule to DRON
+    # (object_permissions.check_rule_declaration), so a misspelt row_filter, an
+    # unknown action, principal, operator or $-variable, a boolean filter value
+    # and a capitalised effect refuse the install instead of loading as a rule
+    # that does something other than what it says.
+    ("permissions: a rule key nobody reads", "permissions", put("rules.0.because", "x"), False, False),
+    ("permissions: an action that is not one", "permissions", put("rules.0.actions", ["frobnicate"]), False, False),
+    ("permissions: a principal that is not one", "permissions", put("rules.0.principal", "admin"), False, False),
+    ("permissions: an effect in capitals", "permissions", put("rules.0.effect", "ALLOW"), False, False),
+    ("permissions: a boolean filter value", "permissions", put("rules.0.row_filter", {"is_public": True}), False, False),
+    ("permissions: a null equality", "permissions", put("rules.0.row_filter", {"owner_id": {"op": "eq", "value": None}}), False, False),
+    ("permissions: a condition with no value", "permissions", put("rules.0.row_filter", {"owner_id": {"op": "eq"}}), False, False),
+    ("permissions: an operator that is not one", "permissions", put("rules.0.row_filter", {"a": {"op": "like", "value": "x"}}), False, False),
+    ("permissions: a variable that is not one", "permissions", put("rules.0.row_filter", {"owner_id": "$userid"}), False, False),
+    ("permissions: an expiry that is not a date", "permissions", put("rules.0.expires_at", "tomorrow"), False, False),
+    ("permissions: a numeric collection", "permissions", put("rules.0.collection", 5), False, False),
+    ("permissions: a bare list file", "permissions", lambda p: p["rules"], False, False),
 ]
 
 # Cases where the loader accepts and the schema refuses (SCHEMA_STRICTER) and
@@ -906,31 +923,7 @@ SCHEMA_STRICTER = [
      "the loader lower-cases it; DRON spells it lower-case"),
     ("package: a nav surface in capitals", "package",
      put("nav", [{"id": "n", "label": "N", "path": "/n", "surface": "Public"}]), "same: lower-cased by the loader"),
-    # permissions
-    ("permissions: a rule key nobody reads", "permissions", put("rules.0.because", "x"),
-     "rule_from_dict ignores keys it does not know, so a misspelt row_filter drops the filter and WIDENS the rule"),
-    ("permissions: an action that is not one", "permissions", put("rules.0.actions", ["frobnicate"]),
-     "the loader accepts any string; an unknown action grants nothing and reads as if it did"),
-    ("permissions: a principal that is not one", "permissions", put("rules.0.principal", "admin"),
-     "an unrecognised principal matches nobody, so the rule silently never applies (it means role:admin)"),
-    ("permissions: an effect in capitals", "permissions", put("rules.0.effect", "ALLOW"),
-     "the loader lower-cases it; DRON spells it lower-case"),
-    ("permissions: a boolean filter value", "permissions", put("rules.0.row_filter", {"is_public": True}),
-     "stored booleans are the text \"true\"; the loader compares against \"True\" and never matches"),
-    ("permissions: a null equality", "permissions", put("rules.0.row_filter", {"owner_id": {"op": "eq", "value": None}}),
-     "an equality with null matches no row"),
-    ("permissions: a condition with no value", "permissions", put("rules.0.row_filter", {"owner_id": {"op": "eq"}}),
-     "the same: compares with nothing and matches no row"),
-    ("permissions: an operator that is not one", "permissions", put("rules.0.row_filter", {"a": {"op": "like", "value": "x"}}),
-     "the loader accepts it and the first request evaluating the rule raises"),
-    ("permissions: a variable that is not one", "permissions", put("rules.0.row_filter", {"owner_id": "$userid"}),
-     "read as a literal that never matches, so the rows are silently hidden (or, in a deny, silently shown)"),
-    ("permissions: an expiry that is not a date", "permissions", put("rules.0.expires_at", "tomorrow"),
-     "an unparseable bound makes the rule never apply"),
-    ("permissions: a numeric collection", "permissions", put("rules.0.collection", 5),
-     "the loader str()s numbers"),
-    ("permissions: a bare list file", "permissions", lambda p: p["rules"],
-     "the loader accepts a bare list of rules; DRON has one shape (an object with rules)"),
+
 ]
 
 LOADER_ONLY = [

@@ -240,7 +240,7 @@ def test_installing_a_package_that_ships_rules_is_seen(data_dir, tmp_path):
         "permissions": [{"path": "permissions/rules.json"}],
     }))
     (package_dir / "schemas" / "pallets.json").write_text(json.dumps({"fields": [{"name": "id"}]}))
-    (package_dir / "permissions" / "rules.json").write_text(json.dumps([rule("registered", "pallets")]))
+    (package_dir / "permissions" / "rules.json").write_text(json.dumps({"rules": [rule("registered", "pallets")]}))
     object_packages.install_package(
         "app-pallets", root=tmp_path / "packages", base_dir=data_dir, object_roots=[tmp_path / "objects"]
     )

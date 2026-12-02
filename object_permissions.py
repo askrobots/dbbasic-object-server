@@ -6,7 +6,9 @@ but clients should not be trusted to enforce them.
 
 from __future__ import annotations
 
+import difflib
 import math
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Collection, Iterable, Mapping
@@ -441,6 +443,196 @@ def rule_from_dict(payload: Mapping[str, Any]) -> PermissionRule:
         package=_optional_string(payload.get("package")),
         on_behalf=on_behalf,
     )
+
+
+# --- what a package may DECLARE (DRON 0.1, dron/dron-permissions.schema.json) ---
+#
+# rule_from_dict is deliberately forgiving: it also reads the deployment's
+# own policy file and every rule a box has recorded, and a box must not stop
+# serving because a stored rule carries an old key. A package's rules file
+# is different. It is a declaration somebody is about to install, and every
+# laxity there was a way to install a rule that does not do what it says:
+#
+#   - a misspelt `row_filter` was dropped, so the rule covered EVERY row
+#     (an allow silently widened);
+#   - `"principal": "admin"` (meaning role:admin) matched nobody;
+#   - `"$userid"` was read as a literal that never matches, so an allow hid
+#     every row and a deny hid none;
+#   - `{"is_public": true}` compared "True" with the stored "true";
+#   - an unknown operator loaded fine and raised on the first request.
+#
+# check_rule_declaration refuses all of these at install, before anything
+# is written (object_packages._load_permission_fragment). The vocabulary is
+# the schema's; tests/test_dron_schema.py holds the two side by side.
+
+RULE_KEYS = frozenset({
+    "effect", "principal", "actions", "collection", "object_id", "row_filter",
+    "fields", "denied_fields", "valid_from", "expires_at", "on_behalf", "reason",
+    # Provenance the installer writes over; tolerated so a rule copied out of
+    # a policy file reads back.
+    "package",
+})
+RULE_ACTIONS = ADMIN_ACTIONS | {"*"}
+FILTER_VARIABLES = frozenset({
+    "$user_id", "$account_id", "$accessible_projects", "$owned_projects",
+    "$writable_projects", "$shared_records", "$writable_shared_records",
+})
+_STATIC_PRINCIPALS = ("public", "registered", "owner", OWNER_FALLBACK)
+_PRINCIPAL_PREFIXES = ("role:", "user:", "account:", "subscription:")
+_DECLARED_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_DECLARED_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_DECLARED_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def did_you_mean(value: str, choices: Iterable[str]) -> str:
+    """' (did you mean 'x'?)' for the closest spelling, or ''."""
+    match = difflib.get_close_matches(value, sorted(choices), n=1, cutoff=0.6)
+    return f" (did you mean {match[0]!r}?)" if match else ""
+
+
+def check_rule_declaration(payload: Any) -> None:
+    """Refuse a declared rule DRON refuses; raise ValueError naming the key.
+
+    Stricter than rule_from_dict on purpose (see the note above RULE_KEYS):
+    unknown keys, unknown actions, principals, operators and $-variables,
+    capitalised effects and every value of the wrong type are errors rather
+    than something read loosely. The message names the key path inside the
+    rule; the caller adds which file and which rule.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError("a rule must be an object")
+    for key in payload:
+        if key not in RULE_KEYS:
+            raise ValueError(f"unknown key {key!r}{did_you_mean(str(key), RULE_KEYS)}")
+    for key in ("effect", "principal", "actions"):
+        if key not in payload:
+            raise ValueError(f"'{key}' is required")
+
+    effect = payload["effect"]
+    if effect not in RULE_EFFECTS:
+        hint = f" (DRON spells it {effect.lower()!r})" if isinstance(effect, str) and effect.lower() in RULE_EFFECTS else ""
+        raise ValueError(f"effect {effect!r} is not 'allow' or 'deny'{hint}")
+
+    principal = payload["principal"]
+    if not isinstance(principal, str) or not (
+        principal in _STATIC_PRINCIPALS
+        or any(principal.startswith(prefix) and len(principal) > len(prefix) for prefix in _PRINCIPAL_PREFIXES)
+    ):
+        hint = ""
+        if isinstance(principal, str) and principal and ":" not in principal:
+            hint = did_you_mean(principal, _STATIC_PRINCIPALS) or f" (did you mean 'role:{principal}'?)"
+        raise ValueError(
+            f"principal {principal!r} is not public, registered, owner, owner_fallback "
+            f"or role:/user:/account:/subscription:<name>{hint}"
+        )
+
+    actions = payload["actions"]
+    if not isinstance(actions, list) or not actions:
+        raise ValueError("'actions' must be a non-empty list")
+    for action in actions:
+        if action not in RULE_ACTIONS:
+            hint = did_you_mean(action, RULE_ACTIONS) if isinstance(action, str) else ""
+            raise ValueError(f"actions: {action!r} is not an action{hint}")
+    if len(set(actions)) != len(actions):
+        raise ValueError("actions: an action is listed twice")
+
+    for key in ("collection", "object_id"):
+        if key in payload and not (isinstance(payload[key], str) and _DECLARED_NAME_RE.fullmatch(payload[key])):
+            raise ValueError(f"{key} {payload[key]!r} is not a name (letters, digits, underscores)")
+    for key in ("fields", "denied_fields"):
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) and _DECLARED_FIELD_RE.fullmatch(item) for item in value
+            ):
+                raise ValueError(f"'{key}' must be a list of field names")
+    for key in ("valid_from", "expires_at"):
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, str) or not _DECLARED_DATE_RE.match(value) or _parse_timestamp(value) is None:
+                raise ValueError(
+                    f"{key} {value!r} is not an ISO-8601 date or timestamp (an unparseable "
+                    "bound makes the rule never apply)"
+                )
+    if "reason" in payload and not isinstance(payload["reason"], str):
+        raise ValueError("'reason' must be text")
+    if "package" in payload and not isinstance(payload["package"], str):
+        raise ValueError("'package' must be text")
+    if "on_behalf" in payload and not isinstance(payload["on_behalf"], bool):
+        raise ValueError("on_behalf must be true or false")
+    if "row_filter" in payload:
+        check_row_filter_declaration(payload["row_filter"], where="row_filter")
+
+
+def check_row_filter_declaration(row_filter: Any, *, where: str) -> None:
+    """Refuse a declared row filter outside DRON's row-filter language.
+
+    `where` is the key path for the message ("row_filter")."""
+    if not isinstance(row_filter, Mapping):
+        raise ValueError(f"{where} must be an object of field: test")
+    for name, test in row_filter.items():
+        at = f"{where}.{name}"
+        if not isinstance(name, str) or not _DECLARED_FIELD_RE.fullmatch(name):
+            raise ValueError(f"{where}: {name!r} is not a field name")
+        if isinstance(test, list):
+            if not test:
+                raise ValueError(f"{at}: an empty list of conditions")
+            for index, condition in enumerate(test):
+                if not isinstance(condition, Mapping):
+                    raise ValueError(
+                        f"{at}[{index}]: a list holds conditions like "
+                        '{"op": "gte", "value": ...}; for one of several values use {"op": "in", "value": [...]}'
+                    )
+                _check_filter_condition(condition, where=f"{at}[{index}]")
+        elif isinstance(test, Mapping):
+            _check_filter_condition(test, where=at)
+        else:
+            _check_filter_operand(test, where=at)
+
+
+def _check_filter_operand(value: Any, *, where: str) -> None:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{where}: {value!r} is not a filter value: stored booleans are the text "
+            f'"true" and "false", so write "{str(value).lower()}"'
+        )
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ValueError(f"{where}: {value!r} is not a finite number")
+        return
+    if not isinstance(value, str):
+        raise ValueError(f"{where}: {value!r} is not a string, number or $-variable")
+    if value.startswith("$") and value not in FILTER_VARIABLES:
+        raise ValueError(
+            f"{where}: {value!r} is not a $-variable{did_you_mean(value, FILTER_VARIABLES)} "
+            "(any other text starting with $ would be compared literally and never match)"
+        )
+
+
+def _check_filter_condition(condition: Mapping[str, Any], *, where: str) -> None:
+    for key in condition:
+        if key not in ("op", "value"):
+            raise ValueError(f"{where}: unknown key {key!r}{did_you_mean(str(key), ('op', 'value'))}")
+    op = condition.get("op")
+    if op not in FILTER_OPERATORS:
+        hint = did_you_mean(op, FILTER_OPERATORS) if isinstance(op, str) else ""
+        raise ValueError(f"{where}: op {op!r} is not one of {', '.join(sorted(FILTER_OPERATORS))}{hint}")
+    if "value" not in condition:
+        raise ValueError(f"{where}: op {op!r} needs a value")
+    value = condition["value"]
+    if op == "in":
+        if isinstance(value, str) and value in FILTER_VARIABLES:
+            return
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"{where}: op 'in' needs a non-empty list or a set-valued $-variable")
+        for index, item in enumerate(value):
+            _check_filter_operand(item, where=f"{where}.value[{index}]")
+        return
+    if value is None:
+        if op == "ne":
+            return
+        raise ValueError(f"{where}: op {op!r} with null matches no row")
+    _check_filter_operand(value, where=f"{where}.value")
 
 
 ON_BEHALF_PRINCIPAL_PREFIXES = ("role:", "user:")
