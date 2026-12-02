@@ -97,9 +97,14 @@ import re
 import struct
 import sys
 import time
-import traceback
 from datetime import datetime, timezone
-from typing import Any
+
+# ``typing`` and ``traceback`` are not imported at the top: this file is also
+# the worker program, and on Python 3.14 ``traceback`` alone (it pulls in
+# ``_colorize``) cost ~9 ms of every worker boot, measured with -X importtime.
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 # ---------------------------------------------------------------------------
 # Configuration (parent side reads env; the worker gets values over the pipe)
@@ -692,6 +697,7 @@ def user_traceback(exc: BaseException, path: str, source: str | None = None) -> 
     their own line numbers. Server frames and paths (/opt/..., /data/...)
     are left out; the exception line itself is added by the caller."""
     import os
+    import traceback
 
     name = os.path.basename(path)
     source_lines = source.splitlines() if isinstance(source, str) else []

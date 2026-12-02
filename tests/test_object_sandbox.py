@@ -759,6 +759,33 @@ def test_a_refill_in_flight_at_shutdown_leaves_no_spare_behind(monkeypatch):
     assert pool._idle == []
 
 
+def _boot_and_run(source, object_id="u_7_probe"):
+    proc = _raw_worker()
+    try:
+        limits = {"cpu": 10, "as": 512 * 1024 * 1024, "nofile": 32}
+        proc.stdin.write(object_sandbox._encode({"t": "boot", "mode": object_sandbox.UNSAFE_DEV, "limits": limits}))
+        assert _read_frame(proc.stdout)["t"] == "ready"
+        proc.stdin.write(object_sandbox._encode({
+            "t": "run", "object_id": object_id, "method": "GET", "path": "probe.py",
+            "payload": {}, "source": source,
+        }))
+        return proc, _read_frame(proc.stdout)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+
+
+def test_worker_boot_does_not_import_traceback():
+    """Every worker boot used to import ``traceback`` (with ``_colorize``,
+    ~9 ms on Python 3.14) for a function only a failing object needs."""
+    proc, result = _boot_and_run(
+        "import sys\ndef GET(request):\n    return sorted(m for m in ('traceback', '_colorize') if m in sys.modules)\n")
+    proc.kill()
+    proc.wait()
+    assert result["ok"] is True and result["result"] == []
+
+
 def test_nothing_user_code_queued_runs_after_the_result():
     """The worker exits with os._exit right after its result: an atexit
     handler user code registered never runs, so it cannot write after the
