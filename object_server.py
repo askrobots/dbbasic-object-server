@@ -8891,21 +8891,25 @@ async def _handle_ai_chat(
             return
         problems: list[str] = []
         for fid in attachment_ids[: object_ai.MAX_ATTACHMENTS_PER_TURN + 1]:
+            # Someone else's file answers exactly like a missing one: naming
+            # it ("<filename>: not your file") let any signed-in user read
+            # other people's filenames by guessing ids.
+            not_found = (
+                f"{fid}: no such file among yours. Chat "
+                f"attachments are owner-only for now -- a share grants "
+                f"read of the record, and whether that extends to sending "
+                f"the content to an AI provider is deliberately not yet "
+                f"decided."
+            )
             try:
                 record = object_records.get_collection_record(
                     USER_FILES_COLLECTION, fid, base_dir=_data_dir()
                 )
             except Exception:
-                problems.append(f"{fid}: no such file")
+                problems.append(not_found)
                 continue
             if str(record.get("owner_id") or "") != str(session.user_id):
-                problems.append(
-                    f"{record.get('filename') or fid}: not your file. Chat "
-                    f"attachments are owner-only for now -- a share grants "
-                    f"read of the record, and whether that extends to sending "
-                    f"the content to an AI provider is deliberately not yet "
-                    f"decided."
-                )
+                problems.append(not_found)
                 continue
             try:
                 blob = object_user_files.read_file(

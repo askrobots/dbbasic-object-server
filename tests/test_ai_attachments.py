@@ -151,6 +151,37 @@ def test_the_ownership_refusal_says_why_sharing_does_not_apply():
     assert "attachments=attachment_parts or None" in source
 
 
+def test_someone_elses_file_is_refused_like_a_missing_one_without_its_name(tmp_path, monkeypatch):
+    """The refusal named the other user's file ("<filename>: not your file"), so any
+    signed-in user could read filenames by guessing ids. Now it is the same answer
+    as an id that does not exist."""
+    import object_server
+    import object_user_files
+    from test_object_server import create_identity_session, enable_admin_token, request, write_records
+
+    data_dir = tmp_path / "data"
+    write_records(
+        data_dir, "files",
+        "id\tfilename\tcontent_type\tsize\towner_id\nf1\teve-payroll.txt\ttext/plain\t3\teve\n",
+    )
+    object_user_files.save_file("eve", "f1", b"pay", base_dir=data_dir)
+    monkeypatch.setenv(object_server.DATA_DIR_ENV, str(data_dir))
+    monkeypatch.setenv(object_server.AI_CHAT_ENABLED_ENV, "true")
+    enable_admin_token(monkeypatch)
+    token, _ = create_identity_session({"user_id": "dan"})
+
+    status, _, payload = request(
+        "/api/ai/chat", method="POST",
+        body=json.dumps({"message": "read these", "attachments": ["f1", "nosuch"]}).encode(),
+        headers=[("authorization", f"Bearer {token}"), ("content-type", "application/json")],
+    )
+
+    assert status == 400, payload
+    assert "eve-payroll" not in json.dumps(payload)
+    theirs, missing = payload["problems"]
+    assert theirs.replace("f1", "ID") == missing.replace("nosuch", "ID")
+
+
 def test_the_shell_script_still_encodes_to_utf8():
     """Caught live, not by the original tests: emoji written as \\ud83d
     \\udcce escape pairs inside the shell's plain triple-quoted _SCRIPT
