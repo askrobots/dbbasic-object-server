@@ -81,6 +81,7 @@ import object_collections
 import object_permission_store
 import object_permissions
 import object_records
+import object_schemas
 
 READ = object_permissions.READ
 UPDATE = object_permissions.UPDATE
@@ -201,3 +202,132 @@ class Access:
         if self.is_admin:
             return list(rows)
         return [row for row in rows if self.can(action, collection, row)]
+
+    def relation_refusal(self, collection: str, record: Mapping[str, Any],
+                         existing: Mapping[str, Any] | None = None):
+        """The record API's answer to a write of ``record`` that points a
+        relation at a record this subject may not act on: ``(status,
+        body)``, or None when every declared pointer is allowed.
+
+        Asked by an object about to write a row through ``object_records``
+        with pointers it took from the request, so the row points only
+        where ``POST /collections/{collection}/records`` would have let the
+        same subject point it. See ``relation_refusal`` below.
+
+        Unlike the record API, a missing target is refused here too, with
+        the same answer as one the subject may not read: the object has not
+        yet written anything (bytes, a file) that relation validation would
+        leave behind, and a missing id and a hidden one stay one answer.
+        """
+        return relation_refusal(collection, record, subject=self.subject,
+                                policy=self.policy, base_dir=self.base_dir,
+                                existing=existing, refuse_missing=True)
+
+
+def relation_requirements(collection: str, *, base_dir: Path | str) -> list[tuple[str, str, str]]:
+    """(field, target collection, action) for every relation the schema says
+    the writer must be allowed to act on: ``"relation": {"collection": ...,
+    "requires": "read" | "update"}`` (docs/permissions-model.md, "Pointing at
+    a record you may not act on"). Empty for a collection with no schema."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir)
+    except (object_schemas.InvalidSchemaNameError, object_schemas.SchemaNotFoundError):
+        return []
+    fields = schema.get("fields") if isinstance(schema, dict) else None
+    required = []
+    for field in fields if isinstance(fields, list) else []:
+        if not isinstance(field, dict) or not isinstance(field.get("name"), str):
+            continue
+        relation = field.get("relation")
+        if not isinstance(relation, dict):
+            continue
+        action = relation.get("requires")
+        target = relation.get("collection")
+        if isinstance(action, str) and action and isinstance(target, str) and target:
+            required.append((field["name"], target, action))
+    return required
+
+
+def relation_refusal(
+    collection: str,
+    record: Mapping[str, Any],
+    *,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy | None,
+    base_dir: Path | str,
+    existing: Mapping[str, Any] | None = None,
+    refuse_missing: bool = False,
+):
+    """Refuse a write that points a relation at a record ``subject`` may not
+    act on: ``(status, body)``, or None to let it through.
+
+    The one implementation of ``relation.requires``, for the record API
+    (object_server, which sends what this returns) and for every object
+    that writes such a row itself (``Access.relation_refusal``). The rules
+    decide who may write THIS row; this decides whether the writer may touch
+    the row it points at. Each relation that declares ``requires`` and has a
+    value is checked on create, and on update only when the value changes
+    (a row may keep pointing where it was allowed to point). The target is
+    read under the same policy for the same subject: the write goes ahead
+    only if the engine lets the subject ``read`` it and, for ``update``,
+    ``update`` it.
+
+    Fails closed: a target that cannot be read is 503, a policy that cannot
+    be evaluated 500 (and one that could not be loaded, None, 503). A target the subject may not even read is answered
+    exactly like a missing one (the 400 relation validation gives), so this
+    is no oracle for which ids exist. A missing target is left to that
+    validation, unless ``refuse_missing``, when it gets that same 400 here.
+    """
+    for name, target, action in relation_requirements(collection, base_dir=base_dir):
+        raw = record.get(name)
+        value = "" if raw is None else str(raw)
+        if not value.strip():
+            continue
+        if existing is not None and value == ("" if existing.get(name) is None else str(existing.get(name))):
+            continue
+        if policy is None:
+            return 503, {"status": "error",
+                         "error": (f"The permission policy is unreadable, so whether you may "
+                                   f"point '{name}' at {target}/{value} cannot be checked. "
+                                   "Nothing was written.")}
+        missing = (400, {"status": "error",
+                         "error": f"Record field '{name}' references a missing record: {target}/{value}"})
+        try:
+            parent = object_records.get_collection_record(target, value, base_dir=base_dir)
+        except (
+            object_collections.CollectionNotFoundError,
+            object_collections.InvalidCollectionNameError,
+            object_records.RecordNotFoundError,
+            object_records.InvalidRecordIdError,
+        ):
+            if refuse_missing:
+                return missing
+            continue  # relation validation in object_records answers a missing target
+        except Exception:
+            return 503, {"status": "error",
+                         "error": (f"{target} could not be read, so whether you may point "
+                                   f"'{name}' at {target}/{value} cannot be checked. Nothing "
+                                   "was written.")}
+        try:
+            readable = object_permissions.check_permission(
+                subject, object_permissions.READ, policy=policy, collection=target, record=parent
+            ).allowed
+            allowed = readable and (
+                action == object_permissions.READ
+                or object_permissions.check_permission(
+                    subject, action, policy=policy, collection=target, record=parent
+                ).allowed
+            )
+        except ValueError as exc:
+            return 500, {"status": "error", "error": f"Permission policy is invalid: {exc}"}
+        if not readable:
+            return missing
+        if not allowed:
+            return 403, {"status": "error",
+                         "error": (f"Record field '{name}' points at {target}/{value}, which you "
+                                   f"may not {action}. A {collection} row acts on the record it "
+                                   f"points at, so only someone allowed to {action} that record "
+                                   "may write one."),
+                         "code": "forbidden",
+                         "field": name}
+    return None

@@ -1,7 +1,11 @@
 """action_scan_ingest -- get the paper in, fast, and get out of the way.
 
 POST {content_base64 | text, filename?, content_type?, source?,
-      category_hint?, notes?}
+      category_hint?, notes?, entity_id?}
+
+entity_id points the scan at a set of books, and is checked as the record
+API checks it (scans.json: relation.requires update), before anything is
+stored.
 
 Ingest is deliberately dumb and deliberately quick. It stores the bytes,
 records that a document arrived, and returns -- no OCR, no model call, no
@@ -126,32 +130,46 @@ def POST(request):
 
     scan_id = object_ids.new_uuid4()
     file_id = f"scan-{scan_id}"
+    is_text = _text(request.get("text")) and not raw
+    record = {
+        "id": scan_id,
+        "filename": _text(request.get("filename")) or f"{hint}-{scan_id[:8]}",
+        "content_type": (_text(request.get("content_type"))
+                         or ("text/plain" if is_text else "application/octet-stream")),
+        "size": str(len(body)),
+        "content_sha256": digest,
+        "file_id": file_id,
+        "source": source,
+        "category_hint": hint,
+        "status": "pending",
+        # Text that arrived as text needs no OCR pass to have text.
+        "ocr_text": body.decode("utf-8", "replace") if is_text else "",
+        "notes": _text(request.get("notes")),
+        "owner_id": owner,
+        "entity_id": _text(request.get("entity_id")),
+    }
+
+    # The pointers came from the request, and this write goes below the
+    # record API, so ask its question here, before any bytes are stored:
+    # entity_id requires update on the entity (scans.json), and a scan
+    # pointed at somebody else's books was confirmed into an expense, and
+    # then a journal, in those books. A missing entity and one the caller
+    # may not see get the record API's one answer.
+    refusal = object_access.Access(request.get("_identity"), base_dir=base).relation_refusal(
+        "scans", record)
+    if refusal:
+        status, answer = refusal
+        return {**answer, "status": status}
+
     try:
         size = object_user_files.save_file(owner, file_id, body, base_dir=base)
     except Exception as exc:
         return {"status": 500, "error": f"Could not store the document: {str(exc)[:120]}"}
+    record["size"] = str(size)
 
-    is_text = _text(request.get("text")) and not raw
-    # access: the caller's own scan: owner_id is the caller's user_id
+    # access: the caller's own scan: owner_id is the caller's user_id; its entity_id passed relation_refusal above
     object_records.create_collection_record(
-        "scans",
-        {
-            "id": scan_id,
-            "filename": _text(request.get("filename")) or f"{hint}-{scan_id[:8]}",
-            "content_type": (_text(request.get("content_type"))
-                             or ("text/plain" if is_text else "application/octet-stream")),
-            "size": str(size),
-            "content_sha256": digest,
-            "file_id": file_id,
-            "source": source,
-            "category_hint": hint,
-            "status": "pending",
-            # Text that arrived as text needs no OCR pass to have text.
-            "ocr_text": body.decode("utf-8", "replace") if is_text else "",
-            "notes": _text(request.get("notes")),
-            "owner_id": owner,
-            "entity_id": _text(request.get("entity_id")),
-        },
+        "scans", record,
         # file_id is read-only in the schema: only this action names the
         # bytes a scan stands for, and the processor reads nothing else.
         base_dir=base, actor=ACTOR, preserve_read_only=True)

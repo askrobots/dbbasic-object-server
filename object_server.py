@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import http_api_contract
+import object_access
 import object_activity
 import object_backup
 import object_analytics
@@ -10401,23 +10402,6 @@ def _hook_protected_fields(collection: str) -> set[str]:
     return protected
 
 
-def _relation_requirements(collection: str) -> list[tuple[str, str, str]]:
-    """(field, target collection, action) for every relation the schema says
-    the writer must be allowed to act on: `"relation": {"collection": ...,
-    "requires": "read" | "update"}` (docs/permissions-model.md, "Pointing at
-    a record you may not act on")."""
-    required = []
-    for name, field in _schema_field_defs(collection).items():
-        relation = field.get("relation")
-        if not isinstance(relation, dict):
-            continue
-        action = relation.get("requires")
-        target = relation.get("collection")
-        if isinstance(action, str) and action and isinstance(target, str) and target:
-            required.append((name, target, action))
-    return required
-
-
 async def _refuse_unreachable_relations(
     send,
     *,
@@ -10452,87 +10436,25 @@ async def _refuse_unreachable_relations(
 
     Trusted server-side writers (actions, the daemon, webhooks) write
     through object_records and never reach this: an action that writes a
-    child of a record it was handed asks object_access itself
+    row with a pointer it took from the request asks the same question
+    through object_access.Access.relation_refusal, which is this check
     (docs/permissions-model.md, "Objects That Read Storage Directly").
     """
     if not permission_check.get("enforced"):
         return False
-    requirements = _relation_requirements(collection)
-    if not requirements:
+    refusal = object_access.relation_refusal(
+        collection,
+        record,
+        subject=permission_check["subject"],
+        policy=permission_check["policy"],
+        base_dir=_data_dir(),
+        existing=existing,
+    )
+    if refusal is None:
         return False
-    subject = permission_check["subject"]
-    policy = permission_check["policy"]
-    for name, target, action in requirements:
-        raw = record.get(name)
-        value = "" if raw is None else str(raw)
-        if not value.strip():
-            continue
-        if existing is not None and value == ("" if existing.get(name) is None else str(existing.get(name))):
-            continue
-        try:
-            parent = object_records.get_collection_record(target, value, base_dir=_data_dir())
-        except (
-            object_collections.CollectionNotFoundError,
-            object_collections.InvalidCollectionNameError,
-            object_records.RecordNotFoundError,
-            object_records.InvalidRecordIdError,
-        ):
-            continue  # relation validation in object_records answers a missing target
-        except Exception:
-            await _send_json(
-                send,
-                {
-                    "status": "error",
-                    "error": (f"{target} could not be read, so whether you may point "
-                              f"'{name}' at {target}/{value} cannot be checked. Nothing "
-                              "was written."),
-                },
-                status=503,
-            )
-            return True
-        try:
-            readable = object_permissions.check_permission(
-                subject, object_permissions.READ, policy=policy, collection=target, record=parent
-            ).allowed
-            allowed = readable and (
-                action == object_permissions.READ
-                or object_permissions.check_permission(
-                    subject, action, policy=policy, collection=target, record=parent
-                ).allowed
-            )
-        except ValueError as exc:
-            await _send_json(
-                send,
-                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-                status=500,
-            )
-            return True
-        if not readable:
-            await _send_json(
-                send,
-                {
-                    "status": "error",
-                    "error": f"Record field '{name}' references a missing record: {target}/{value}",
-                },
-                status=400,
-            )
-            return True
-        if not allowed:
-            await _send_json(
-                send,
-                {
-                    "status": "error",
-                    "error": (f"Record field '{name}' points at {target}/{value}, which you "
-                              f"may not {action}. A {collection} row acts on the record it "
-                              f"points at, so only someone allowed to {action} that record "
-                              "may write one."),
-                    "code": "forbidden",
-                    "field": name,
-                },
-                status=403,
-            )
-            return True
-    return False
+    status, body = refusal
+    await _send_json(send, body, status=status)
+    return True
 
 
 async def _apply_before_write_hook(
