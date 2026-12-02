@@ -974,6 +974,43 @@ install so the run does not write a full archive per package), read
 `permission_retractions` in each response, then read
 `GET /permissions/unshipped` once and decide about whatever is left.
 
+## What Runs Outside The Policy
+
+The policy decides what a *request* may do. The daemon and the scheduler are
+not requests. They run as the system, with no user behind them, so the policy
+is never consulted for what they do:
+
+- The daemon (`object_daemon.py`) imports no permission code. Its passes
+  (scheduler, queue, rollups, auto-transitions, notifications, mail sync,
+  scheduled backups and the rest) read and write through `object_records`
+  with a fixed system actor such as `daemon:scheduler`, which never asks
+  `object_permissions` for a decision.
+- A scheduled object method runs through `execute_object` with an empty
+  payload and no identity: it runs as itself, not as whoever scheduled it and
+  not as the admin. `execute_object` makes no policy decision either; the
+  policy is only applied by the HTTP routes in front of it.
+
+Why: there is nobody to ask. A nightly backup or a queue drain has no session,
+and a rule written for "registered users" or "owners" has no meaning for it.
+Making these jobs depend on the policy would also let a broken or restrictive
+policy stop backups and queues.
+
+What an admin should take from this:
+
+- A deny-all policy does not stop scheduled work. Rules cannot be used to
+  switch off a scheduled job; remove the task instead (the scheduler task
+  endpoints under `/daemon/scheduler/tasks` need the admin token).
+- Whoever can install an object that schedules itself, or create a scheduler
+  task, is in effect granting that code system-level access to records. Treat
+  that as an admin decision.
+- User-namespace objects (`u_<uid>_*`) are the exception to "unrestricted":
+  when scheduled they still run in the sandboxed worker described at the top
+  of this page, so they reach only their own state, logs and files. The
+  sandbox is the boundary there, not the policy.
+- Decisions made by these jobs are not in the permission audit log, because no
+  decision is made. Look at the daemon log, `scheduler_runs` and the activity
+  log instead.
+
 ## Ownership
 
 The old object convention still matters:
