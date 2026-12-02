@@ -104,20 +104,89 @@ def test_compute_cost_cents_keeps_its_two_argument_form():
     assert object_ai.compute_cost_cents(2_500_000, 1_500_000, row) == 1000
 
 
-def test_seeded_cache_rates_are_only_the_known_ones():
+def _seed_rows():
     with SEED.open(newline="", encoding="utf-8") as handle:
-        rows = {r["model"]: r for r in csv.DictReader(handle, delimiter="\t")}
-    assert rows["claude-sonnet-5-5"]["cache_read_per_million_cents"] == "10"
-    assert rows["claude-opus-5-5"]["cache_read_per_million_cents"] == "20"
+        return {r["model"]: r for r in csv.DictReader(handle, delimiter="\t")}
+
+
+def _ceil_cents(numerator, denominator):
+    return -(-numerator // denominator)
+
+
+def test_seeded_5_5_cache_rates_follow_the_published_multipliers_rounded_up():
+    """Reads 0.05x input, 5-minute writes 1.25x input, rounded UP to whole
+    cents so a recorded cost never under-reports. The Sonnet and Opus read
+    rates are also the published prices."""
+    rows = _seed_rows()
+    for model in ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"):
+        row = rows[model]
+        cents_in = int(row["input_per_million_cents"])
+        read = int(row["cache_read_per_million_cents"])
+        write = int(row["cache_write_per_million_cents"])
+        assert read == _ceil_cents(cents_in * 5, 100), model
+        assert write == _ceil_cents(cents_in * 125, 100), model
+        assert read * 100 >= cents_in * 5 and write * 100 >= cents_in * 125
+    assert (rows["claude-haiku-5-5"]["cache_read_per_million_cents"],
+            rows["claude-haiku-5-5"]["cache_write_per_million_cents"]) == ("1", "13")
+    assert (rows["claude-sonnet-5-5"]["cache_read_per_million_cents"],
+            rows["claude-sonnet-5-5"]["cache_write_per_million_cents"]) == ("10", "250")
+    assert (rows["claude-opus-5-5"]["cache_read_per_million_cents"],
+            rows["claude-opus-5-5"]["cache_write_per_million_cents"]) == ("20", "500")
     assert rows["claude-haiku-5-5"]["price_max_prompt_tokens"] == "100000"
-    known = {("claude-sonnet-5-5", "cache_read_per_million_cents"),
-             ("claude-opus-5-5", "cache_read_per_million_cents"),
-             ("claude-haiku-5-5", "price_max_prompt_tokens")}
-    for model, row in rows.items():
-        for field in ("cache_read_per_million_cents", "cache_write_per_million_cents",
-                      "price_max_prompt_tokens"):
-            if (model, field) not in known:
-                assert row[field] == "", (model, field)
+
+
+def test_older_rows_keep_blank_cache_rates():
+    for model, row in _seed_rows().items():
+        if model.endswith("-5-5"):
+            continue
+        assert row["cache_read_per_million_cents"] == "", model
+        assert row["cache_write_per_million_cents"] == "", model
+        assert row["price_max_prompt_tokens"] == "", model
+
+
+def test_a_cached_haiku_5_5_turn_now_has_a_cost():
+    row = _seed_rows()["claude-haiku-5-5"]
+    usage = {"input_tokens": 2_000, "output_tokens": 1_000,
+             "cache_creation_input_tokens": 0, "cache_read_input_tokens": 90_000,
+             "largest_prompt_tokens": 92_000}
+    # 2K*10 + 1K*50 + 90K*1 = 20,000 + 50,000 + 90,000 = 160,000 -> 0c (floored once)
+    assert object_ai.cost_cents_for_usage(usage, row) == 0
+    big = {"input_tokens": 20_000_000, "output_tokens": 4_000_000,
+           "cache_creation_input_tokens": 0, "cache_read_input_tokens": 60_000_000,
+           "largest_prompt_tokens": 90_000}
+    # 20M*10 + 4M*50 + 60M*1 = 200M + 200M + 60M = 460M -> 460c
+    assert object_ai.cost_cents_for_usage(big, row) == 460
+
+
+def test_a_first_turn_cache_write_on_sonnet_5_5_now_has_a_cost():
+    row = _seed_rows()["claude-sonnet-5-5"]
+    usage = {"input_tokens": 500, "output_tokens": 800,
+             "cache_creation_input_tokens": 3_000_000, "cache_read_input_tokens": 0,
+             "largest_prompt_tokens": 3_000_500}
+    # 500*200 + 800*1000 + 3M*250 = 100,000 + 800,000 + 750,000,000 = 750,900,000 -> 750c
+    assert object_ai.cost_cents_for_usage(usage, row) == 750
+
+
+def test_endpoint_prices_a_cached_haiku_5_5_turn_from_the_seeded_row(tmp_path, monkeypatch):
+    row = _seed_rows()["claude-haiku-5-5"]
+    line = "\t".join(row[k] for k in (
+        "id", "provider", "model", "input_per_million_cents", "output_per_million_cents",
+        "cache_read_per_million_cents", "cache_write_per_million_cents",
+        "price_max_prompt_tokens", "effective_date"))
+    data_dir, headers = chat_server(tmp_path, monkeypatch, prices_tsv=PRICES_HEADER + line + "\n")
+    # The default model, reading and writing cache, prompt under 100K tokens.
+    usage = {"input_tokens": 10_000, "output_tokens": 2_000_000,
+             "cache_creation_input_tokens": 9_000, "cache_read_input_tokens": 80_000}
+    install_fake_transport(monkeypatch, [anthropic_message([text_block("hi")], usage=usage)])
+    status, _, chat = request("/api/ai/chat", method="POST", headers=headers,
+                              body=json.dumps({"message": "hi"}).encode())
+    assert status == 200, chat
+    # 10K*10 + 2M*50 + 80K*1 + 9K*13 = 100,000 + 100,000,000 + 80,000 + 117,000
+    # = 100,297,000 -> 100c
+    assert chat["usage"]["cost_cents"] == 100
+    [recorded] = object_records.read_collection_records("ai_usage", base_dir=data_dir)
+    assert recorded["cost_cents"] == "100"
+    assert recorded["tokens_cache_read"] == "80000" and recorded["tokens_cache_write"] == "9000"
 
 
 def test_endpoint_records_cache_tokens_and_prices_them(tmp_path, monkeypatch):

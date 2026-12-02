@@ -233,16 +233,27 @@ turn with a bigger request is left unpriced rather than recorded at a fifth
 of its real cost. Pricing the higher tier would need a second rate on the
 row and per-request (not per-turn) cost math; it is not implemented.
 
-Seeded rates (cents per million tokens; blank = not known, so not filled):
+Seeded rates (cents per million tokens):
 
 | Model | In | Out | Cache read | Cache write | Priced up to |
 |---|---|---|---|---|---|
-| `claude-haiku-5-5` | 10 | 50 | | | 100,000 |
-| `claude-sonnet-5-5` | 200 | 1000 | 10 | | |
-| `claude-opus-5-5` | 400 | 2000 | 20 | | |
+| `claude-haiku-5-5` | 10 | 50 | 1* | 13* | 100,000 |
+| `claude-sonnet-5-5` | 200 | 1000 | 10 | 250* | |
+| `claude-opus-5-5` | 400 | 2000 | 20 | 500* | |
+
+The cache-read rates for Sonnet 5.5 and Opus 5.5 are published prices.
+The starred rates are derived, not published: Anthropic prices cache
+reads at 0.05x the input rate and 5-minute cache writes at 1.25x, so
+Haiku 5.5 reads come to 0.5 cents per million and writes to 12.5, and the
+seed rounds every derived rate UP to a whole cent (1 and 13). The recorded
+cost is informational -- these turns run on the user's own key -- and must
+never under-report, so a slightly high number beats a missing one. An
+operator who has the exact published rate edits the row; the most recent
+`effective_date` wins.
 
 The older rows (`claude-haiku-4-5`, `claude-sonnet-5`, `claude-opus-4-8`,
-`gpt-5-mini`, `gpt-5`) stay, with blank cache rates. Upgrading
+`gpt-5-mini`, `gpt-5`) stay, with blank cache rates: for them a turn that
+touches the cache is recorded with a null cost. Upgrading
 `app-settings` on an existing server merges the new rows by id and leaves
 rows already there untouched.
 
