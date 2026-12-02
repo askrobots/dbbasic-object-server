@@ -22,6 +22,22 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### A release gate that tries a new server, an upgrade and the browser-script tests (2026-12-02)
+
+Two faults reached the main branch this week that the usual test run on
+the maintainer's machine could not see: a brand-new server that would not
+start, and a test that only runs where `node` is installed. One command
+now checks for both kinds before a push or a release.
+
+- **`scripts/release_gate.sh`** (Docker only) starts a brand-new server
+  with real settings and installs the starting apps, upgrades a server
+  from the previous release with a user, records and an object on it, and
+  runs the tests that need `node`. See CONTRIBUTING.md, "Release gate".
+  `82175ab`
+- **Tests that need `node` say so when it is missing**: they are reported
+  as skipped instead of passing without running, and carry a `node`
+  marker. `3af5fb9`
+
 ### A brand-new server would not start with permission enforcement on (2026-12-02)
 
 Two days earlier the server learned to refuse to start when enforcement
