@@ -22,6 +22,46 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### An app with a typo in its rules no longer installs as if it were right (2026-12-01)
+
+An app declares its data, its permission rules and its menu in a few JSON
+files, and DRON's published definition of those files already refused
+mistakes the server itself let through: it dropped a key it did not know,
+re-cased a word it half recognised and read "no" as yes. The server now
+refuses the same things when an app is installed or upgraded, before anything
+is written, and the message names the file, the rule or field, the key and
+the right spelling. A refused upgrade leaves the running version exactly as
+it was. Every app shipped here still installs; schemas and rules already on a
+box are read as before.
+
+- **A misspelt row filter in a permission rule gave everyone every row.** The
+  filter was dropped, so a rule meant to show people their own records showed
+  them all. A rule with a key, action, principal, operator or `$`-variable the
+  server does not know (`row_filtr`, `"principal": "admin"` for `role:admin`,
+  `$userid`), a yes/no filter value, a capitalised effect or a bare list of
+  rules is now refused. `5b394fc`
+- **A misspelt section of an app's manifest installed nothing and said it had
+  worked** (`schedule` for `schedules`), and a misspelt key in a schema or
+  manifest entry was a setting nobody applied. Both are refused, with the
+  closest spelling, as are the engine-only synonyms (`readonly`,
+  `validation.regex` and the like), with the one DRON uses. `ce40d0a`
+  `c483c4e`
+- **"required": "no" made a field required.** Values written as the wrong
+  type (`required`, `read_only`, `nav_optional` as text, a schema version as
+  text or a fraction, a description that is not text) are refused rather than
+  guessed at. `427bc87`
+- **Types, schedule kinds and menu surfaces in the wrong case were quietly
+  re-cased, and an unknown field type was stored as unchecked text.** Both are
+  refused with the right spelling, and so is a transition guard naming a
+  `$`-variable that does not exist (the move could never happen) or a
+  capability written as text. `fdaf5a4` `cea0252`
+- Two shipped schemas carried a key that never did anything (a length limit
+  on currency codes and a label on unit prices); they were removed rather than
+  made to start working, so nothing anyone can save changes. `76bd778`
+- The DRON and app-authoring guides say what is refused now and what is still
+  open. `4930453` A test that needs `node` now skips where it is not installed
+  instead of failing. `0389278`
+
 ### Sign-in, error messages and schedules tightened after a simulation round (2026-12-01)
 
 Found by four simulated users and attackers working against offline copies of
