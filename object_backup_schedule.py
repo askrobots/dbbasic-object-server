@@ -1235,6 +1235,8 @@ def run_backup(
                     f"the previous snapshot {previous['name']} is no longer at the "
                     "destination (was the disk replaced or unmounted?); this run was a full copy")
             summary["destination"] = str(dest)
+            summary.setdefault("warnings", []).extend(
+                destination_warnings(dest, data_dir=data_dir))
             result.update(ok=True, **summary)
         except Exception as exc:  # noqa: BLE001 -- a failed backup is recorded, loudly
             result.update(ok=False, error=f"{type(exc).__name__}: {exc}"[:500])

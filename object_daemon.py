@@ -33,6 +33,7 @@ except ImportError:
 
 import object_analytics
 import object_backup_index
+import object_backup_schedule
 import object_books_status
 import object_change_dispatch
 import object_collections
@@ -1760,6 +1761,56 @@ def process_restore_point_retention(*, base_dir: Path | str = "data") -> dict | 
     return result
 
 
+def _log_backup_outcome(kind: str, outcome: dict) -> None:
+    """The daemon's line for a finished scheduled backup or restore test.
+    A failure is an ERROR line naming why; a backup whose restore test
+    failed is an ERROR too, never an INFO line that happens to mention it."""
+    if kind == "backup":
+        if not outcome.get("ok"):
+            log(f"Backup: FAILED: {outcome.get('error')}", "ERROR")
+            return
+        test = outcome.get("restore_test") or {}
+        line = (f"Backup: {outcome.get('name')} -- {outcome.get('files')} file(s), "
+                f"{object_backup_schedule._mb(outcome.get('bytes'))} "
+                f"({outcome.get('linked')} linked, {outcome.get('copied')} copied, "
+                f"{object_backup_schedule._mb(outcome.get('copied_bytes'))} written) "
+                f"in {outcome.get('total_seconds')}s")
+        if outcome.get("pruned"):
+            line += f"; pruned {len(outcome['pruned'])} old snapshot(s)"
+        if test.get("ok"):
+            log(line + "; restore test ok")
+        else:
+            log(line + f"; restore test FAILED: {'; '.join(test.get('errors') or [])}", "ERROR")
+        for warning in outcome.get("warnings") or []:
+            log(f"Backup: {warning}", "WARN")
+        after = outcome.get("after_command") or {}
+        if after and not after.get("ok"):
+            log(f"Backup: after-command FAILED: {after.get('error')}", "ERROR")
+        return
+    if outcome.get("ok"):
+        log(f"Backup restore test: {outcome.get('snapshot')} ok")
+    else:
+        log(f"Backup restore test: FAILED: "
+            f"{'; '.join(outcome.get('errors') or [outcome.get('error') or 'unknown'])}", "ERROR")
+
+
+def process_scheduled_backup(*, base_dir: Path | str = "data", objects_dir=None):
+    """Start a scheduled backup when one is due; return its thread or None.
+
+    OFF unless DBBASIC_BACKUP_DESTINATION names a destination
+    (object_backup_schedule has the why of everything else). On a thread,
+    because copying a large box takes minutes and the scheduler, queue and
+    event passes must not stop for it -- the one thing worse than no backup
+    is a backup that silently stalls the invoices. One run at a time per
+    process (start_in_background) and per destination (its flock), so the
+    server's "back up now" and this pass cannot collide.
+    """
+    if not object_backup_schedule.due(base_dir):
+        return None
+    return object_backup_schedule.start_in_background(
+        "backup", base_dir, objects_dir=objects_dir, on_done=_log_backup_outcome)
+
+
 ANALYTICS_RETENTION_MARKER_NAME = ".analytics_retention_last_run"
 ANALYTICS_RETENTION_INTERVAL_ENV = "DBBASIC_ANALYTICS_RETENTION_INTERVAL_SECONDS"
 _DEFAULT_ANALYTICS_RETENTION_INTERVAL = 21600  # 6h -- a rewrite of a big file isn't cheap
@@ -2284,6 +2335,15 @@ def main():
     # turns it on is one word in an env file. An operator should not have
     # to go and read a document to find out what they took on.
     print(f"Analytics: {object_analytics.visitor_cookie_posture()}")
+    try:
+        _backups = object_backup_schedule.status(base_dir)
+        print(f"Backups: {object_backup_schedule.summary_line(_backups)}")
+        if _backups.get("enabled"):
+            print(f"  destination: {_backups.get('destination')}")
+        for _warning in _backups.get("warnings") or []:
+            print(f"  - warning: {_warning}")
+    except Exception as _exc:  # a banner line never stops the daemon
+        print(f"Backups: status unavailable ({_exc})")
     print()
     print("Press Ctrl+C to stop")
     print("=" * 60)
@@ -2374,6 +2434,11 @@ def main():
             process_restore_point_retention(base_dir=base_dir)
         except Exception as e:
             log(f"Restore point retention error: {e}", 'ERROR')
+
+        try:
+            process_scheduled_backup(base_dir=base_dir)
+        except Exception as e:
+            log(f"Scheduled backup error: {e}", 'ERROR')
 
         try:
             process_attention(base_dir=base_dir)
