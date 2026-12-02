@@ -966,6 +966,8 @@ def _fork_server_main(channel: _WorkerChannel, config: dict[str, Any]) -> int:
     import signal
     import socket
 
+    import traceback  # noqa: F401 -- once here, not in every failing call (~9 ms on 3.14)
+
     strict = config.get("mode") != UNSAFE_DEV
     if sys.platform.startswith("linux"):
         # Not dumpable: no process of the sandbox uid may ptrace it or read

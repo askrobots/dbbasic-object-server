@@ -306,6 +306,18 @@ def test_the_child_forked_ahead_is_replaced_when_it_dies(tmp_path, monkeypatch):
     assert run(root, "u_7_who").ok
 
 
+def test_a_failing_call_finds_traceback_already_imported(tmp_path, monkeypatch, mode):
+    """The customer-safe traceback of a failing call needs ``traceback``
+    (~9 ms to import on Python 3.14): the fork server imports it once."""
+    _data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_7_who", WHO)
+    _warm(root, "u_7_who", "7")
+    write_object(root, "u_7_tb", "import sys\ndef GET(r):\n    raise ValueError('traceback' in sys.modules)\n")
+    result = run(root, "u_7_tb")
+    assert result.error.type == "ObjectMethodExecutionError"
+    assert "ValueError: True" in result.error.message and 'File "tb.py", line 3' in result.error.message
+
+
 def test_a_large_request_still_reaches_the_child(tmp_path, monkeypatch, mode):
     """Small run requests are written into the child's pipe before the fork
     server answers; one larger than that head start goes the ordinary way."""
