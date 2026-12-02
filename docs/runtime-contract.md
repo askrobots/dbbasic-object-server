@@ -110,6 +110,11 @@ one job (its docstring is the full argument):
   end the worker uses as stdin, then the write end it uses as stdout. The
   server keeps the other ends, so the protocol below is unchanged. Anything
   else is refused and logged.
+- A fork server (see "Warm parents") is started the same way with
+  `"channel": "socket"` and exactly one fd, a connected `AF_UNIX` stream
+  socket, which becomes its stdin and stdout; it needs a channel that can
+  carry the per-call pipe fds it hands its children. A launcher too old to
+  accept this simply means no warm parents: calls take spares.
 - It starts only the fixed entry point `<python> -I -B <object_sandbox.py>
   --worker`, both paths fixed on its own command line, in a new session.
   Before exec the child enters a fresh network namespace when the launcher
@@ -117,8 +122,13 @@ one job (its docstring is the full argument):
   (`setgroups([])`, `setresgid`, `setresuid`) and proves it cannot get back
   (`setuid(0)` fails, all ids match, no groups, no capabilities).
 - The connection is the worker's lifetime: when the server closes it (or
-  dies), the launcher kills the worker's process group and reaps it. The
-  server cannot signal another uid, so killing is the launcher's job.
+  dies), the launcher kills the worker's process group, reaps it, then kills
+  every process still in the worker's session (each through a pidfd, its
+  session re-checked first, so a reused pid is never hit), waits for them
+  and reaps them. It is a child subreaper, so a sandbox process whose parent
+  died comes back to it rather than becoming a zombie under the container's
+  PID 1. The server cannot signal another uid, so killing is the launcher's
+  job.
 - Root never runs anything the server can edit: deployments run a
   root-owned copy of the launcher with the root-owned interpreter (`python
   -I -S`). The worker script and its interpreter may be the server's: they
@@ -134,7 +144,7 @@ The code directory stays readable: the worker must read `object_sandbox.py`,
 and the code is public.
 
 **Network namespace.** With `CAP_SYS_ADMIN` (a bare VM; the systemd unit grants
-it) every worker gets its own empty network namespace: no interface but a
+it) every worker (a spare or a warm parent, whose children share it) gets its own empty network namespace: no interface but a
 down loopback, so no TCP, UDP or abstract UNIX socket reaches anything,
 whatever the Landlock ABI. Docker's default capabilities lack it; the layer is
 then skipped and the status says so (`--cap-add SYS_ADMIN` would enable it,
@@ -145,11 +155,12 @@ workers inherit.
 
 ### The wall
 
-Each user-object request runs in a fresh worker process
+Each user-object request runs in a fresh process that serves that one
+request and is then killed: either a pre-started spare worker
 (`python -I -B object_sandbox.py --worker`, started by the launcher as above)
-that serves that one request and is then killed with its whole process
-group. A worker that held user code is never reused, not even for the same
-user. Before any user code is read the worker, in this order:
+or a child forked for that call by the user's warm parent (next section). A
+process that held user code is never reused, not even for the same user.
+Before any user code is read a spare worker, in this order:
 
 1. **Starts with a scrubbed environment**: `PATH`, `LANG`, `LC_*`, `TZ` (and the
    interpreter's `PYTHONHASHSEED`/`PYTHONDONTWRITEBYTECODE`, ignored under
@@ -179,6 +190,59 @@ The parent reads the object's source and sends it over the pipe, so the
 sandbox never needs the objects directory. Stdlib modules whose C extension
 links a system library (`hashlib`, `bz2`, `lzma`, `uuid`, ...) are imported
 before the wall; other pure-Python stdlib imports work normally afterwards.
+
+### Warm parents
+
+Booting a worker costs about 45 ms of CPU (interpreter start, imports,
+rlimits, Landlock), so a busy server's spares could not keep up and calls
+waited for one. A user who called recently therefore has a **fork server**:
+a worker booted exactly as above, as the sandbox user and behind the same
+wall, that never runs user code. Each call of that user is one child it
+forks:
+
+- **Never shared between users.** One fork server per user (the `u_<id>_`
+  of the object, which must agree with the source file's `users/<id>/`
+  directory; otherwise the call takes a spare). A user's calls only ever
+  fork from a parent that only that user's calls used.
+- **It never holds a call's data.** Per call the server sends it one control
+  message with two fresh pipe fds attached (`SCM_RIGHTS`); the child takes
+  them as its channel and speaks the ordinary protocol with the server.
+  Source, payload, helper replies and the result travel only on those pipes,
+  so no earlier caller's data is in the memory a child is forked from.
+- **Each child is a single-use worker.** Before the pipes even reach it, it
+  closes every fd of the fork server's, puts itself in a process group of its
+  own (a group leader cannot `setsid()` out of the session), asks to die with
+  its parent, sets `RLIMIT_NPROC=0` and `RLIMIT_CPU` (the fork server keeps
+  both: it must fork and it lives for many calls; memory, file-size and fd
+  limits are inherited) and restricts itself with a second, nested Landlock
+  domain, so Landlock refuses it ptrace of the fork server and, on ABI >= 6,
+  signals to it. The fork server is also not dumpable. After the result the
+  server asks the fork server to SIGKILL and reap that child; a child that
+  forges a result and keeps running is killed all the same.
+- **One child is forked ahead**, between calls, and waits with all of that
+  set up; the run request is written into its pipe before the fork server
+  confirms the handover. A call waits for neither a fork nor an extra round
+  trip.
+- **Fail closed.** A fork server that cannot be started, answers late (2 s)
+  or wrongly, or dies is retired (the launcher then kills its whole session,
+  children included), and that user's calls take spares for 60 seconds. With
+  `DBBASIC_USER_CODE_WARM_USERS=0`, or a launcher without the socket
+  channel, every call takes a spare as before.
+- **Bounded.** Up to `DBBASIC_USER_CODE_WARM_USERS` (8) users have one; past
+  that the least recently used is retired. One idle for
+  `DBBASIC_USER_CODE_WARM_IDLE_SECONDS` (600) is retired, and each is replaced
+  after 1000 calls. A user's first call (and any call while their fork server
+  is starting) takes a spare. Each fork server is about one idle worker of
+  memory plus its forked-ahead child (copy-on-write; `gc.freeze()` before
+  every fork keeps the pages shared).
+
+What a child shares with the earlier children of the same fork server, and a
+spare would not: its parent's hash seed and memory layout (ASLR), for up to
+1000 calls. Neither carries data; a child cannot learn another call's inputs
+from them.
+
+`GET /admin/status` (`capabilities.user_code_isolation.warm_parents`) and
+`object_sandbox.py --status` say whether warm parents are on and how many run.
 
 ### Helpers are proxies
 
@@ -263,7 +327,9 @@ daemon print the verdict at startup.
 | Variable | Default | Meaning |
 |---|---|---|
 | `DBBASIC_USER_CODE_ISOLATION` | (unset: `landlock`) | `unsafe-dev` runs without the wall (development only) |
-| `DBBASIC_USER_CODE_POOL_SIZE` | 2 | already-sandboxed spare workers kept booted |
+| `DBBASIC_USER_CODE_POOL_SIZE` | 2 | already-sandboxed spare workers kept booted (refilled in the background) |
+| `DBBASIC_USER_CODE_WARM_USERS` | 8 | users with a warm parent (fork server) at once; `0` turns warm parents off |
+| `DBBASIC_USER_CODE_WARM_IDLE_SECONDS` | 600 | a warm parent unused this long is retired |
 | `DBBASIC_USER_CODE_TIMEOUT_SECONDS` | 30 | wall clock per request when `DBBASIC_OBJECT_TIMEOUT_SECONDS` is 0 |
 | `DBBASIC_USER_CODE_CPU_SECONDS` | 10 | `RLIMIT_CPU` |
 | `DBBASIC_USER_CODE_MEMORY_MB` | 512 | `RLIMIT_AS` |
@@ -316,22 +382,49 @@ changes who may run it.
 
 ### Cost
 
-Measured in Linux Docker (Landlock ABI 10, Python 3.14), 200 sequential
-`GET`s of a trivial object through the ASGI app. A system object on the warm
-pool took 0.6 ms median. The same object as `u_7_*` took 13 ms median (p95
-36 ms) with the default 2 spares and 7.5 ms (p95 23 ms) with 4. With no spares
-it took about 60 ms, which is a cold worker boot: interpreter start, preloads,
-rlimits and Landlock. When a booted spare is already waiting, the sandboxed
-request itself costs about 5 ms. Under sequential load the limit is how fast
-spares boot (about 45 ms each), so a busy server wants a larger pool.
+Measured in Linux Docker on a Mac (OrbStack, Linux 7.2, Landlock ABI 10,
+Python 3.14), with the launcher (separate uid) as in production: a trivial
+`GET` through uvicorn over HTTP/1.1 keep-alive, 300 sequential calls, then 5
+seconds of back-to-back calls from 1 and from 4 users at once (each user its
+own object). Two runs each; the ranges cover both.
+
+| | before (spares only) | with warm parents |
+|---|---|---|
+| system object on the admin warm pool | 0.55 ms | 0.55 ms |
+| user object, median / p95, 2 spares | 5.7-12.9 / 32-37 ms | 1.6 / 1.8 ms |
+| user object, median / p95, 4 spares | 7.8-7.9 / 19-21 ms | 1.6-1.7 / 2.3 ms |
+| user object making 10 helper calls, median | 6.6-8.8 ms | 2.1-2.2 ms |
+| calls/s, 1 user (2 spares / 4 spares) | 68-69 / 110 | 582-595 |
+| calls/s, 4 users at once | 147-161 (median 24-34 ms) | 906-930 (median 4.2 ms) |
+
+With a network namespace per worker (`--cap-add SYS_ADMIN`) the numbers are
+the same. Where the old time went, measured inside one call: the request
+itself (isolation check, reading the source, the pipe protocol, compiling and
+running the object, the result) was about 0.3 ms. The rest was waiting: 2-3
+ms for the launcher to start the replacement spare (it was on the request
+path), about 3 ms while the worker finalised its interpreter on the core the
+server was waiting for, and, under steady load, waiting for a spare to finish
+booting -- a boot costs about 42 ms (21 ms interpreter start, 12 ms of which
+9 were importing `traceback`, 4 ms preloads, 2 ms Landlock), so two or four
+spares cannot keep up with calls arriving every few milliseconds. Each of
+those is fixed: spares refill in the background, a worker leaves with
+`os._exit` once it has answered, boots skip `traceback`, and a recent user's
+calls are forked from their warm parent. A warm call now spends about 0.4 ms
+handing the pipes over and 0.1-0.2 ms having its child reaped; one helper
+call is a 0.04 ms round trip, and compiling an object's source about 0.03-0.1
+ms, so neither batching helpers nor caching compiled code would buy much.
+
+A user's first call, and a call while their warm parent is starting or after
+it failed, takes a spare and costs what it did before (with the refill now
+off the path). On this machine, calls that arrive after the CPUs have gone
+idle take several times longer on both paths (the virtual machine's cores
+wake slowly); the table is back-to-back load.
 
 Uid separation costs nothing measurable: the same benchmark over HTTP inside
 the container (OrbStack, Landlock ABI 10, default 2 spares, three runs of 200
 sequential GETs each) gave a user-object median of 12.1-15.4 ms before the
 launcher and 11.5-14.7 ms with it (10-15.5 ms with a network namespace per
 worker under `--cap-add SYS_ADMIN`); p95 stayed around 30-37 ms throughout.
-A launched spare costs one extra fork and a UNIX-socket round trip, which is
-off the request path like the rest of the boot.
 
 ### What user code can and cannot do
 
@@ -359,8 +452,18 @@ ABI >= 6) it also cannot connect to abstract UNIX sockets.
   namespace and address-family filter block it.
 - **Signals between concurrent workers** on ABI < 6: they share the sandbox
   uid, so one user's object can kill another user's worker that is running
-  at the same moment (that request fails; no data is reachable). A PID
-  namespace or a uid per worker would close this; neither is built.
+  at the same moment (that request fails; no data is reachable). The same
+  goes for another user's warm parent, which lives longer: killing it sends
+  that user's calls to spares for a while; stopping it makes their next call
+  wait the 2-second control timeout before it is retired. A child can also
+  signal its own warm parent on ABI < 6 (only its own user's calls suffer).
+  Landlock refuses ptrace across these domains on every ABI. A PID namespace
+  or a uid per worker would close this; neither is built.
+- **A warm parent's children share its network namespace** (one per user,
+  not one per call) when the launcher has `CAP_SYS_ADMIN`: it is still empty,
+  but two calls of the same user running at the same moment could reach each
+  other's abstract UNIX sockets on ABI < 6. Nothing outlives a call, so
+  nothing carries to a later one.
 - **Abstract UNIX sockets** on ABI < 6 without a network namespace: a worker
   can reach abstract sockets other processes in the same network namespace
   listen on.

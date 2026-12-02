@@ -98,9 +98,11 @@ rollback routes are disabled by default and require both
 temporary development gate, not the final authorization system.
 
 User-namespace objects (`u_<uid>_*`) never run in the server process: each
-request runs in a fresh worker started by a small root launcher
-(`object_sandbox_launcher.py`) as a separate OS user that owns nothing, behind
-Landlock (Linux, ABI >= 4), rlimits and a scrubbed environment. On a host
+request runs in a fresh single-use process -- a booted spare, or a child
+forked for that one call from that user's own warm parent -- started by a
+small root launcher (`object_sandbox_launcher.py`) as a separate OS user that
+owns nothing, behind Landlock (Linux, ABI >= 4), rlimits and a scrubbed
+environment. On a host
 without the launcher or that wall they are refused (HTTP 503) unless
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` is set for development. The
 launcher is the only code that runs as root: it accepts requests only from
