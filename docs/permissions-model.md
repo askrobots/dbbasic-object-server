@@ -293,10 +293,21 @@ handled by what the enforced request path does about it:
 | `password` access mode (no verifier exists) | `401` unless an explicit allow rule matches | `PUT /permissions/policy` with another mode |
 | no non-admin sign-in path (the last session expired, the last user was disabled, none configured) | anonymous: what the policy grants anonymous callers, the rest `401`/`403` | the admin token: create users and mint sessions; `/setup` on a waiting one-click box; turn on a sign-in path and restart |
 
-The admin token is decided before the policy is read, so it reads, runs and
-repairs while the policy file is broken. An admin-role user signed in with a
-session is not the admin token: their role is named in the policy, so they
-wait for the repair like everyone else.
+Every request loads the policy, the admin token's included. When the load
+fails, an admin-token request is decided against the built-in default policy
+instead (whose admin roles let it through), so the owner still reads, runs
+and repairs while the policy file is broken; everyone else gets the `503`.
+An admin-role user signed in with a session is not the admin token: which
+roles are admin is named in the policy, so they wait for the repair like
+everyone else, and with `DBBASIC_ENABLE_SESSION_ADMIN_GATES` their session
+does not pass the admin gates either until the policy can be read. WebDAV
+answers the same `503` rather than an empty folder, which a sync client
+would take as every file deleted.
+
+A single-record read (`GET /collections/{c}/records/{id}`, `GET /api/files/{id}`)
+is decided at the collection level before the record is looked up, and a row
+the caller may not read answers the same `404` as an id that does not exist,
+so the status tells nobody which ids exist.
 
 At startup the server logs a `WARNING` naming each problem and the fix, and
 `GET /admin/status` leads with it in `alerts` ("Permission enforcement is ON,

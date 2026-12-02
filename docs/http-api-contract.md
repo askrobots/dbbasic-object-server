@@ -1220,7 +1220,9 @@ DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
 Enforcement is always effective once requested; readiness problems reported
-by `/permissions/status` never switch it off. Denied route checks return the
+by `/permissions/status` never switch it off. A record or file by id that the
+caller may not read answers `404` exactly like a missing one (the collection
+itself is decided first, with the decision's own status). Denied route checks return the
 `http_status`, `reason`, and `code` from the permission decision before object
 source, state, logs, versions, execution, or collection-record data work runs.
 
@@ -1230,8 +1232,13 @@ while enforcement is on:
 - `503` `{"code": "permission_policy_unavailable", "error": "Permissions are
   temporarily unavailable; the operator has been alerted."}` when the policy
   file is invalid or unreadable. Only an admin-token caller also gets
-  `error_detail` (the parse error); the admin token is decided without the
-  policy, so it still reads, runs and can `PUT /permissions/policy`.
+  `error_detail` (the parse error). An admin-token request whose policy load
+  fails is decided against the built-in default policy instead, so it still
+  reads, runs and can `PUT /permissions/policy` (a few admin reads that need
+  the policy themselves, such as a collection with no schema file or search,
+  answer the admin a 400 or the 503 with `error_detail` until it is fixed).
+  WebDAV answers the same 503 rather than an empty folder, and `/api/feed`
+  passes it through rather than an empty feed.
 - `503` `{"code": "identity_store_unavailable", "retry_after": 2}` with a
   `Retry-After: 2` header when a request carries a session or API key and the
   identity store cannot be read. A request without a credential is anonymous
