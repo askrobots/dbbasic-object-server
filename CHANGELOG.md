@@ -22,6 +22,16 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### The one-click installer's starter-policy step never ran, and is gone (2026-12-02)
+
+- **A one-click server's permission rules are the rules its starting apps
+  ship.** The installer had a step to save a "starter" policy, but only
+  when no policy existed, and the app installs before it had always
+  written one, so it never ran. The step is removed rather than made to
+  work: its extra public grants were for pages a one-click server does
+  not have. Nothing changes on a running server; the installer's comments
+  and the docs now say what happens. `072d254`
+
 ### A release gate that tries a new server, an upgrade and the browser-script tests (2026-12-02)
 
 Two faults reached the main branch this week that the usual test run on
