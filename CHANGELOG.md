@@ -22,8 +22,14 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
-### A test that failed about once in two thousand runs (2026-12-02)
+### Two tests that failed for reasons unrelated to the code (2026-12-02)
 
+- **The shell and Talk example-sync test passes again where `node` is
+  installed.** It cut the shell's chat request past the system prompt into
+  the new `context` field, so the piece it evaluated was no longer valid
+  JavaScript; this Mac has no `node`, so it passed here without running.
+  Neither page's script was broken: both are now checked whole with
+  `node --check`. Reported from a machine that has `node`. `729ecf2`
 - **The packing slip price check ignores the random shipment id.** The
   slip prints the shipment's id, and the test looked for the price digits
   "1200" anywhere on the page, so a random id that happened to contain
