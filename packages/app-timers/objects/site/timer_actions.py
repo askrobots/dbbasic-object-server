@@ -24,7 +24,10 @@ identity (401 otherwise) and every read/write is scoped to
 `time_logs` collection API (`{"owner_id": "$user_id"}` in this package's
 own rules.json) would already enforce for a direct PUT. `owner_id` is
 always server-set from `_identity`, never accepted from the request body
--- a caller cannot start or stop a timer "as" another owner.
+-- a caller cannot start or stop a timer "as" another owner. `task_id`
+comes from the body, so start asks object_access the record API's
+relation.requires question for it (a task the caller may read) before it
+writes.
 
 Concurrency (63, plan/vocabulary/63-concurrency-spec.md): the write that
 stops a timer always carries `expected_rev` (`object_records.
@@ -49,6 +52,7 @@ import json
 import os
 from datetime import datetime, timezone
 
+import object_access
 import object_records
 
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -156,6 +160,17 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
     task_id = str(request.get("task_id") or "").strip()
     notes = str(request.get("notes") or "").strip()
 
+    # time_logs.task_id declares relation.requires read: the record API
+    # lets a caller point a time log only at a task they may read. This
+    # writes below that API, so it asks the same question first, before
+    # anything (the auto-stop included) is written. Another user's task and
+    # a missing one get the record API's one 400.
+    refusal = object_access.Access(request.get("_identity"), base_dir=base_dir).relation_refusal(
+        COLLECTION, {"task_id": task_id})
+    if refusal is not None:
+        status, body = refusal
+        return {"content_type": "application/json", "status": status, "body": json.dumps(body)}
+
     running = _find_running(user_id, base_dir)
     if running is not None:
         # Open Question resolved per the task brief: starting auto-stops
@@ -170,7 +185,7 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
         except object_records.VersionConflictError:
             pass
 
-    # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
+    # access: the caller's own timer: owner_id is the caller's user_id; its task_id passed relation_refusal above
     record = object_records.create_collection_record(
         COLLECTION,
         {

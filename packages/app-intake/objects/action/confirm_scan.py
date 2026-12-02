@@ -223,6 +223,17 @@ def POST(request):
     if declared:
         expense = {key: value for key, value in expense.items() if key in declared}
 
+    # Every pointer on the expense is asked the record API's
+    # relation.requires question for this caller, preview included and
+    # before anything is written: project_id comes from the request, and
+    # entity_id from a scan that may predate ingest's own check (or was
+    # written below the record API). A record the caller may not act on
+    # and a missing one get the record API's one answer.
+    refusal = access.relation_refusal("expenses", expense)
+    if refusal is not None:
+        status, body = refusal
+        return {**body, "status": status}
+
     if _truthy(request.get("preview")):
         return {"ok": True, "preview": True, "scan_id": scan_id,
                 "would_create": {"collection": "expenses", **expense},
@@ -244,7 +255,7 @@ def POST(request):
     expense["generated_from"] = f"scans/{scan_id}"
     linked_existing = False
     try:
-        # access: system write after the access check above (the scan was read for update through Access)
+        # access: system write after the access check above (the scan was read for update through Access; the expense's pointers passed relation_refusal)
         object_records.create_collection_record(
             "expenses", expense, base_dir=base, actor=ACTOR,
             preserve_read_only=True)

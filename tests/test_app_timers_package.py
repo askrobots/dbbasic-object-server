@@ -91,10 +91,14 @@ def _write_task(data_dir, *task_ids):
     # install-time requirement -- see object_packages.install_package).
     # A raw records.tsv is enough to satisfy time_logs.task_id's relation
     # existence check without pulling in the whole tasks schema.
+    #
+    # Owned by u1, the caller these tests start timers as: time_logs.task_id
+    # declares relation.requires read, and start asks it (object_access), so
+    # a timer points only at a task its owner may read.
     path = data_dir / "collections" / "tasks" / "records.tsv"
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = "\n".join(f"{task_id}\tTest Task" for task_id in task_ids)
-    path.write_text(f"id\ttitle\n{rows}\n")
+    rows = "\n".join(f"{task_id}\tTest Task\tu1" for task_id in task_ids)
+    path.write_text(f"id\ttitle\towner_id\n{rows}\n")
 
 
 # ---------------------------------------------------------------------------

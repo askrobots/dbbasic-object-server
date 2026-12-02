@@ -36,11 +36,6 @@ from test_findings_access_control import _json, _text, make_site  # noqa: F401
 import object_records
 
 
-# Green while the hole is open; removed with the fix (XPASS fails loudly).
-HOLE = pytest.mark.xfail(strict=True, raises=(AssertionError, KeyError),
-                         reason="the object copies the pointer without asking relation_refusal")
-
-
 def _missing(field, target, value):
     return f"Record field '{field}' references a missing record: {target}/{value}"
 
@@ -84,7 +79,6 @@ def _start(site, headers, task_id):
     return site.execute("site_timer_actions", {"action": "start", "task_id": task_id}, headers)
 
 
-@HOLE
 @pytest.mark.parametrize("mode", ["enforced", "off"])
 def test_a_timer_cannot_point_at_a_task_the_caller_may_not_read(make_site, monkeypatch, mode):
     site, users = _timer_box(make_site, monkeypatch, mode)
@@ -105,7 +99,6 @@ def test_a_timer_cannot_point_at_a_task_the_caller_may_not_read(make_site, monke
     assert rows[0]["is_running"] == "true"            # refused before anything was written
 
 
-@HOLE
 def test_the_timer_answers_what_the_record_api_answers(make_site, monkeypatch):
     site, users = _timer_box(make_site, monkeypatch, "enforced")
     for task_id in ("t-alice", "t-nobody"):
@@ -159,7 +152,6 @@ def _confirm(site, headers, scan_id, **fields):
                         {"scan_id": scan_id, "amount_cents": "899", **fields}, headers)
 
 
-@HOLE
 @pytest.mark.parametrize("mode", ["enforced", "off"])
 def test_confirm_cannot_put_an_expense_on_a_project_the_caller_may_not_read(
         make_site, monkeypatch, mode):
@@ -178,19 +170,18 @@ def test_confirm_cannot_put_an_expense_on_a_project_the_caller_may_not_read(
     assert site.row("scans", scan_id)["status"] == "extracted"
 
 
-@HOLE
 def test_confirm_answers_what_the_record_api_answers(make_site, monkeypatch):
     site, users = _intake_box(make_site, monkeypatch, "enforced")
     scan_id = _extracted_scan(site, users["bob"])
     for project_id in ("p-alice", "p-nobody"):
         api = site.call("/collections/expenses/records", "POST",
-                        {"description": "x", "amount_cents": "1", "project_id": project_id},
+                        {"description": "x", "amount_cents": "1", "incurred_on": "2026-12-01",
+                         "project_id": project_id},
                         users["bob"])
         action = _confirm(site, users["bob"], scan_id, project_id=project_id)
         assert (api.status, _json(api)["error"]) == (action.status, _json(action)["error"])
 
 
-@HOLE
 @pytest.mark.parametrize("mode", ["enforced", "off"])
 def test_confirm_rechecks_the_entity_a_scan_was_stored_with(make_site, monkeypatch, mode):
     """A scan written before ingest checked entity_id (or by any writer
