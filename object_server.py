@@ -14694,12 +14694,22 @@ def _resolve_session_token(token: str | None) -> object_identity.IdentitySession
 
 
 def _resolve_api_key_user(token: str | None) -> str | None:
-    """The one door every API key goes through; see _resolve_session_token."""
-    return object_api_keys.resolve_api_key(
-        token,
-        base_dir=_data_dir(),
-        require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
-    )
+    """The one door every API key goes through; see _resolve_session_token.
+
+    A keys file or users file that cannot be read is IdentityStoreUnavailable
+    under enforcement (a 503), never "no such key": that silently made a key
+    holder anonymous. Unenforced, it is no key, as before.
+    """
+    try:
+        return object_api_keys.resolve_api_key(
+            token,
+            base_dir=_data_dir(),
+            require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
+            raise_unavailable=True,
+        )
+    except (OSError, ValueError) as exc:
+        _identity_store_failed(exc)
+        return None
 
 
 IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS = 2

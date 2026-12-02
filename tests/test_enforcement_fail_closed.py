@@ -662,6 +662,48 @@ def test_unreadable_identity_store_when_enforced_answers_503_to_a_signed_in_user
     assert status == 200 and len(payload["records"]) == 2
 
 
+def _replace_with_directory(path):
+    path.rename(path.with_name(path.name + ".bak"))
+    path.mkdir()
+
+
+def _assert_identity_503(headers):
+    status, response_headers, payload = request("/collections/contacts/records", headers=headers)
+    assert status == 503, payload
+    assert payload["code"] == "identity_store_unavailable"
+    assert response_headers[b"retry-after"] == b"2"
+
+
+def test_unreadable_api_keys_file_answers_503_to_a_key_holder(box):
+    """resolve_api_key swallowed the OSError, so a key holder became anonymous."""
+    import object_api_keys
+
+    _, key = object_api_keys.create_api_key("alice", "laptop", base_dir=box.data_dir)
+    status, _, payload = request("/collections/contacts/records", headers=[("authorization", f"Bearer {key}")])
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+    _replace_with_directory(object_api_keys.api_keys_path(box.data_dir))
+    _assert_identity_503([("authorization", f"Bearer {key}")])
+    status, _, _ = request("/collections/contacts/records")
+    assert status in (401, 403)
+
+
+def test_unreadable_sessions_file_answers_503_to_a_session_holder(box):
+    _replace_with_directory(object_identity.sessions_path(box.data_dir))
+    _assert_identity_503(box.alice)
+    status, _, _ = request("/collections/contacts/records")
+    assert status in (401, 403)
+    status, _, payload = request("/collections/contacts/records", headers=ADMIN)
+    assert status == 200 and len(payload["records"]) == 2
+
+
+def test_unreadable_users_file_answers_503_to_trusted_identity_headers(box, monkeypatch):
+    monkeypatch.setenv(object_server.PERMISSION_TRUST_HEADERS_ENV, "true")
+    status, _, payload = request("/collections/contacts/records", headers=[("x-dbbasic-user-id", "alice")])
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+    _break_users_file(box.data_dir)
+    _assert_identity_503([("x-dbbasic-user-id", "alice")])
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
 def test_unreadable_policy_when_enforced_answers_503_not_500(forced_box):
     path = object_permission_store.policy_path(forced_box.data_dir)

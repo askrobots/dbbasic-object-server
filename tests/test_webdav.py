@@ -216,6 +216,17 @@ def test_an_unreadable_files_collection_is_a_503_never_an_empty_folder(tmp_path,
     assert status == 503 and b"<D:multistatus" not in body
 
 
+def test_an_unreadable_keys_file_is_a_503_not_a_sign_in_prompt(tmp_path, monkeypatch):
+    """A 401 here makes a desktop forget the saved key; the store is down, not the key."""
+    data_dir = dav_env(tmp_path, monkeypatch)
+    token = key_for(data_dir)
+    path = object_api_keys.api_keys_path(data_dir)
+    path.rename(path.with_name(path.name + ".bak"))
+    path.mkdir()
+    status, headers, _ = dav("/dav/files/", token, method="PROPFIND", headers=[("depth", "1")])
+    assert status == 503 and headers[b"retry-after"] == b"2"
+
+
 def test_a_put_to_an_existing_name_replaces_the_bytes_and_keeps_the_record(tmp_path, monkeypatch):
     data_dir = dav_env(tmp_path, monkeypatch)
     token = key_for(data_dir)

@@ -190,6 +190,7 @@ def resolve_api_key(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     require_known_user: bool = False,
+    raise_unavailable: bool = False,
 ) -> str | None:
     """Return the user_id a raw API-key token authenticates as, or None. Rejects
     anything without the `dbk_` prefix immediately (so a session token never
@@ -211,6 +212,11 @@ def resolve_api_key(
         with _file_lock(path):
             entries = _read_entries(path)
     except OSError:
+        # raise_unavailable: the caller tells "this key is not known" from "the
+        # keys file cannot be read" (object_server answers the second with a
+        # 503 under enforcement rather than treating the key holder as anonymous).
+        if raise_unavailable:
+            raise
         return None
     for meta, stored_hash in entries:
         if hmac.compare_digest(stored_hash, presented):
