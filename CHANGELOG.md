@@ -37,9 +37,12 @@ rather than shown a half answer as if it were whole.
 The spend record was undercounting cached turns: Anthropic reports cached
 prompt tokens beside the ordinary input count, not inside it, so a turn
 that hit the cache was recorded as nearly free. Cached tokens are now
-recorded and priced at their own rates. Where a rate is not known, the
-turn's cost is left blank (its tokens are still recorded) rather than
-guessed. A Claude Haiku 5.5 turn whose prompt goes over 100K tokens,
+recorded and priced at their own rates. The Claude 5.5 rows carry cache
+rates; where Anthropic has not published one, it is worked out from their
+published multipliers (reads 0.05x input, 5-minute writes 1.25x) and
+rounded up to a whole cent, so a recorded cost may be a little high but is
+never low. For older models with no cache rate, the turn's cost is left
+blank (its tokens are still recorded) rather than guessed. A Claude Haiku 5.5 turn whose prompt goes over 100K tokens,
 where the per-token rate is five times higher, is also left unpriced: the
 price table holds one rate per model, so it records no cost rather than
 the wrong one. Docs: shell-and-ai.md "Streaming", "When a Turn Stops
@@ -50,6 +53,10 @@ Early", "Prompt Caching", "Cost Recording"; http-api-contract.md "AI Chat".
   stored model choices keep working. `ecd5a7f`
 - **Cached prompt tokens are recorded and priced**, with blank (not zero)
   cache rates leaving the cost unknown. `1e9c886`
+- **Claude 5.5 cache rates are filled in**: Haiku 5.5 reads 1 and writes
+  13 cents per million, Sonnet 5.5 10 and 250, Opus 5.5 20 and 500. The
+  Sonnet and Opus read rates are published; the rest are derived and
+  rounded up. Operators can edit the rows. `32bdd9c`
 - **The stable part of each request is cached**: tool definitions and
   instructions are marked for prompt caching, and the shell and Talk send
   the changing local time separately so it no longer makes every request
