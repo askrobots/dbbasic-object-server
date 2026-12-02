@@ -22,6 +22,22 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Reinstalling packages after an upgrade failed for seven of them on the first pass (2026-12-02)
+
+Found by the new release gate on its first run. Upgrade a server from the
+`2026.11v3` release, reinstall every package in directory order as the
+deploy guide says, and seven packages (banking, catalog, disputes,
+finance, intake, invoices, mail sync) failed with "Record field
+'object_id' is required"; a second pass worked. They register an attention
+count in a collection that app-nav owns, and app-nav, which sorts after
+them, had not yet brought that collection's rules up to date. No data was
+lost, but the deploy reported errors.
+
+- **A package installed before app-nav is refreshed holds its attention
+  count back with a warning**, and installing app-nav registers it, so the
+  order no longer matters. A real validation error still refuses the
+  install. `820d8af`
+
 ### The one-click installer's starter-policy step never ran, and is gone (2026-12-02)
 
 - **A one-click server's permission rules are the rules its starting apps
