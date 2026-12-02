@@ -22,6 +22,36 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Backups leave the box on a schedule, and every one is restore-tested (2026-12-02)
+
+Until now a backup happened when somebody ran the command, and nothing
+proved a backup could be restored. Losing a business's records is the one
+failure that cannot be undone, so the server now backs itself up to a
+place off the box and checks each backup by restoring it.
+
+- **Scheduled backups to a destination off the box**: set
+  `DBBASIC_BACKUP_DESTINATION` and the daemon writes a snapshot there on an
+  interval and keeps the newest N. Unchanged files are hard-linked to the
+  previous snapshot, so each run writes only what changed. A destination
+  inside the data directory, missing (an unmounted disk) or unwritable is
+  refused. Passwords, keys and sessions stay out, as in runtime backups.
+  `db030f6`
+- **Every backup is restore-tested** in a throwaway directory with the
+  server's own loaders: every file's hash, record counts and content
+  hashes per collection, schemas, the permission policy and users. A
+  corrupted snapshot fails and names the file. `db030f6`
+- **The daemon runs backups on its own thread** and logs each one; a
+  failed backup or restore test is an ERROR line. `d292228`
+- **Admin status shows the last backup and restore test and alerts when
+  either fails or goes stale**; admins can back up now or test now over
+  the API. `a8389d7`
+- **A failing or stale backup is an urgent attention count for admins**,
+  with a /backups page and a dashboard tile. `a3d987e`
+- **Operator guide**: setup, what a snapshot holds, how to restore for
+  real, what the restore test proves and does not
+  (docs/scheduled-backups.md). `2f7ddb1`
+- **A backup interrupted by a crash no longer shows as running.** `319a439`
+
 ### The Docker image starts faster and carries less (2026-12-02)
 
 Measured on the same machine before and after: Python inside the image
