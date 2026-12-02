@@ -37,6 +37,18 @@ over WebDAV, and a WebDAV move by someone who is not the owner is refused
 before the file is looked up. Found by reading the two code paths side by
 side after an operator console reported odd answers. `2f818dd`
 
+### A file's owner could still send it to the AI when the policy said no (2026-12-02)
+
+The same gap as the WebDAV one above, by a third door. A chat attachment
+was read with only an "is this your file" check, so under an enforced
+policy that grants nothing on files, an owner could still attach a file
+and have its contents sent to the AI provider. An attachment now gets the
+same answer as reading the file through the file API. A refusal stops the
+turn before anything is sent to the provider, and if one attachment is
+refused none are sent. A refused file reads the same as a missing one.
+Nothing changes with enforcement off. Found while fixing the WebDAV
+gap. `8c2183b`
+
 ### Smaller fixes (2026-12-02)
 
 - An AI chat reply is no longer lost when the usage row cannot be written
@@ -50,6 +62,8 @@ side after an operator console reported odd answers. `2f818dd`
 - The permissions guide now says plainly that the daemon and the scheduler
   run outside the policy, and what an admin should take from that.
   `09052e7`
+- The tests that keep internal names out of the packages no longer read
+  compiled bytecode, where a short name can appear by chance. `4a358ec`
 
 ### A server asked to enforce permissions could quietly stop enforcing them (2026-12-02)
 
