@@ -834,3 +834,127 @@ def test_session_admin_gates_refuse_while_the_policy_cannot_be_read(box, monkeyp
     assert status == 401
     status, _, _ = request("/permissions/status", headers=ADMIN)
     assert status == 200
+
+
+# ---- the composed surfaces under drift: websocket, MCP, AI-chat tools -----------------------
+
+
+def _ws_session(headers, messages):
+    """Connect to /ws over the ASGI websocket path, send `messages`, return what came back."""
+    from test_object_realtime import _WS, _settle
+
+    async def body():
+        ws = _WS(headers)
+        task = asyncio.ensure_future(object_server.app(ws.scope, ws.receive, ws.send))
+        await ws.to_server.put({"type": "websocket.connect"})
+        await _settle()
+        for message in messages:
+            await ws.to_server.put({"type": "websocket.receive", "text": json.dumps(message)})
+            await _settle()
+        await ws.to_server.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(task, timeout=2)
+        return ws
+
+    return asyncio.run(body())
+
+
+def _subscribed(ws):
+    replies = [t for t in ws.texts() if t.get("type") == "subscribed"]
+    return replies[-1]["collections"] if replies else None
+
+
+def test_websocket_subscribe_over_the_wire_follows_the_policy_and_its_drift(box, monkeypatch):
+    subscribe = {"action": "subscribe", "collections": ["contacts", "secret_notes"]}
+    ws = _ws_session(box.alice, [subscribe])
+    assert "websocket.accept" in ws.kinds() and _subscribed(ws) == ["contacts"]
+
+    _corrupt_policy(box.data_dir)  # cannot decide: subscribes to nothing
+    ws = _ws_session(box.alice, [subscribe])
+    assert _subscribed(ws) == []
+    object_permission_store.replace_policy(POLICY, base_dir=box.data_dir)
+
+    _break_users_file(box.data_dir)  # cannot check the session: try again later
+    ws = _ws_session(box.alice, [subscribe])
+    assert "websocket.accept" not in ws.kinds()
+    assert ws.sent[-1] == {"type": "websocket.close", "code": 1013}
+    _repair_users_file(box.data_dir)
+
+    _expire_every_session(monkeypatch)  # the last session expired: anonymous is refused
+    ws = _ws_session(box.alice, [subscribe])
+    assert "websocket.accept" not in ws.kinds()
+
+
+def _mcp_call(name, arguments, headers):
+    status, _, payload = request(
+        "/api/mcp", method="POST", headers=headers,
+        body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": name, "arguments": arguments}}).encode(),
+    )
+    return status, payload
+
+
+def test_mcp_under_a_broken_policy_admits_only_the_admin_token(box, monkeypatch):
+    monkeypatch.setenv(object_server.SESSION_ADMIN_GATES_ENV, "true")
+    object_identity.create_user({"user_id": "root", "roles": ["admin"]}, base_dir=box.data_dir)
+    root = [("authorization",
+             f"Bearer {object_identity.create_session({'user_id': 'root'}, base_dir=box.data_dir)['token']}")]
+    args = {"collection": "contacts"}
+    status, payload = _mcp_call("list_records", args, root)
+    assert status == 200 and "Bob note" in json.dumps(payload)  # healthy: an admin-role session
+    status, payload = _mcp_call("list_records", args, box.alice)
+    assert status == 401 and "Bob note" not in json.dumps(payload)
+
+    _corrupt_policy(box.data_dir)
+    for who in (root, box.alice, []):
+        status, payload = _mcp_call("list_records", args, who)
+        assert status == 401, payload
+        _no_secret(json.dumps(payload).encode())
+    status, payload = _mcp_call("list_records", args, ADMIN)
+    assert status == 200 and "Bob note" in json.dumps(payload)  # the repair path
+
+
+def test_ai_chat_tools_under_a_broken_policy_get_the_503_and_no_data(box, monkeypatch):
+    import object_service_keys
+    from test_object_ai import anthropic_text_response, anthropic_tool_response
+
+    monkeypatch.setenv(object_server.AI_CHAT_ENABLED_ENV, "true")
+    # as installed by app-settings: the usage row is written after the turn
+    _write_schema(box.data_dir, "ai_usage", {"fields": [{"name": "id"}, {"name": "owner_id"}]})
+    object_service_keys.set_service_key("alice", "anthropic", "sk-test", base_dir=box.data_dir)
+    responses = [
+        anthropic_tool_response("global_search", {"query": "note"}),
+        anthropic_tool_response("get_feed", {}),
+        anthropic_text_response("done"),
+    ]
+    monkeypatch.setenv(object_server.FEED_ENABLED_ENV, "true")
+    sent_bodies = []
+
+    class FakeResponse:
+        def __init__(self, status, body):
+            self.status, self._body = status, body
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_transport(request_obj, timeout=None):
+        sent_bodies.append(request_obj.data or b"")
+        return FakeResponse(*responses.pop(0))
+
+    monkeypatch.setattr(object_server.urllib.request, "urlopen", fake_transport)
+    _corrupt_policy(box.data_dir)
+    status, _, chat = request(
+        "/api/ai/chat", method="POST",
+        body=json.dumps({"message": "find notes", "tools": ["global_search", "get_feed"]}).encode(),
+        headers=box.alice + [("content-type", "application/json")],
+    )
+    assert status == 200, chat
+    assert [call["http_status"] for call in chat["tool_calls"]] == [503, 503]
+    for body in sent_bodies:  # nothing private, and no parse error, went to the provider
+        _no_secret(body)
+        assert b"JSON" not in body.replace(b"application/json", b"")
