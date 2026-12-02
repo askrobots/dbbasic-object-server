@@ -609,8 +609,11 @@ def test_invalid_policy_when_enforced_lets_the_admin_token_read_run_and_repair(f
     assert status == 200 and len(payload["records"]) == 2, payload
     entry = object_permission_audit.get_permission_audit(forced_box.data_dir)[-1]
     assert "JSON" in entry["error"] and entry["decision"]["allowed"] is True
+    # Search lists every collection name, and a broken policy file keeps a name from
+    # quietly becoming known or unknown (object_collections), so the admin token gets
+    # the 503 too -- with the detail, and never a crash.
     status, _, payload = request("/api/search", query_string="q=note", headers=ADMIN)
-    assert status == 200 and payload["total_count"] == 2, payload
+    assert status == 503 and "JSON" in payload["error_detail"], payload
     status, _, payload = request(
         "/permissions/policy", method="PUT", body=json.dumps(POLICY).encode(), headers=ADMIN
     )

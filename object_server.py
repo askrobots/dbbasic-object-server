@@ -9599,7 +9599,16 @@ async def _handle_search(
     results: dict[str, list[dict[str, str]]] = {}
     warnings: list[str] = []
     total = 0
-    for summary in object_schemas.list_schemas(base_dir=_data_dir()):
+    try:
+        # Lists every collection name, policy rules included, and so raises
+        # while the policy file is broken (object_collections keeps a name
+        # from quietly becoming known or unknown then). Reached only by the
+        # admin token in that state; it gets the 503 with the detail.
+        schema_summaries = object_schemas.list_schemas(base_dir=_data_dir())
+    except (OSError, ValueError) as exc:
+        await _send_policy_unavailable(send, headers, _policy_unavailable_error(exc))
+        return
+    for summary in schema_summaries:
         name = summary["name"]
         if requested is not None and name not in requested:
             continue

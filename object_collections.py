@@ -102,14 +102,7 @@ def collection_names(
     away. Nothing is cached here: every call reads the disk.
     """
     sources = iter_object_sources(roots)
-    try:
-        rules = object_permission_store.load_policy(base_dir).rules
-    except (OSError, ValueError):
-        # A broken policy file only hides the collections its rules alone
-        # name. Raising here turned every search and collection lookup into
-        # a crash, the admin token's included, while the owner was trying to
-        # repair the policy (the permission check answers the broken file).
-        rules = ()
+    policy = object_permission_store.load_policy(base_dir)
     names = {
         collection
         for collection in (collection_for_object_id(source.object_id) for source in sources)
@@ -117,7 +110,7 @@ def collection_names(
     }
     names.update(
         rule.collection
-        for rule in rules
+        for rule in policy.rules
         if rule.collection is not None and validate_collection_name(rule.collection)
     )
     names.update(_iter_record_collections(base_dir))
