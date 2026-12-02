@@ -85,7 +85,7 @@ In `docker-compose.yml` it is the `object-daemon` service:
   the command differs (`python object_daemon.py`). It publishes no port.
 - **Starts after `object-server` is healthy**, so the server's first boot
   owns creating the data directory and the generated admin token.
-- **Its own health check.** The image's `HEALTHCHECK` curls port 8001,
+- **Its own health check.** The image's `HEALTHCHECK` asks port 8001,
   which the daemon does not serve, so the service overrides it: a running
   daemon rewrites `.daemon_heartbeat` in the data directory every 30
   seconds, and the check passes while that file is under two minutes old.
@@ -245,6 +245,20 @@ purpose.
 
 Details: [`single-vm-deployment.md`](single-vm-deployment.md#user-objects-and-external-identity)
 and [`permissions-model.md`](permissions-model.md#identity-sources).
+
+## How the Image Is Built
+
+The code is copied into `/opt/dbbasic-object-server` and run from there; it is
+not pip-installed (an editable install put a finder on every interpreter
+start, about 8 ms each, including every sandbox worker boot). Only the
+dependencies (`uvicorn`, `websockets`) are installed, in a layer before the
+source, so a code change rebuilds only the layers after it. The top-level
+modules are compiled at build time, so a start does not compile them and a
+read-only root filesystem works (keep `/data` writable). There is no `curl`
+in the image: the `HEALTHCHECK` is a one-line Python (`http.client`) request
+to `/health`, and `docker-compose.yml` uses the same command. From a shell
+in the container, run Python from `/opt/dbbasic-object-server` (the default
+working directory) so the modules import.
 
 ## Performance Defaults
 

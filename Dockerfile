@@ -6,12 +6,6 @@
 # into this image versus what must live on a mounted volume.
 FROM python:3.14-slim AS app
 
-# curl is added deliberately, only so the HEALTHCHECK below can make a plain
-# HTTP call to /health without pulling in a Python HTTP client at build time.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
-
 # Non-root service user, mirroring the `dbbasic` service user that
 # scripts/install.sh creates for the bare-VM systemd unit -- the process
 # does not run as root in the container either.
@@ -25,6 +19,19 @@ RUN useradd --system --create-home --home-dir /home/dbbasic --shell /usr/sbin/no
 # Object Isolation"). The entrypoint starts it, then drops to `dbbasic` for
 # the server. No capabilities beyond Docker's defaults are needed.
 
+# The code is NOT pip-installed. The server, the daemon and the tests all run
+# from the source tree (`uvicorn object_server:app` puts the working directory
+# on sys.path; `python object_daemon.py` puts the script's directory there),
+# and the pyproject's py-modules list is not even the full set of modules the
+# server imports. An editable install added a finder to every interpreter
+# start (about 8 ms each, paid again by every sandbox worker boot) for no
+# import that the working directory did not already give. Only the
+# dependencies are installed.
+#
+# Owned by the service user from the start: the server writes into the
+# packages directory at runtime, and chown-ing a copied tree afterwards would
+# store the whole tree a second time as a layer.
+RUN install -d -o dbbasic -g dbbasic /opt/dbbasic-object-server
 WORKDIR /opt/dbbasic-object-server
 
 # Install the runtime dependencies (the `server` extra) in their own layer,
@@ -34,17 +41,23 @@ WORKDIR /opt/dbbasic-object-server
 RUN python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir "uvicorn>=0.30.0" "websockets>=12.0"
 
-COPY . .
 # .dockerignore keeps git history, tests, docs, caches, and any local
 # data/objects/ runtime state out of this layer -- see its comments.
-RUN python -m pip install --no-cache-dir -e ".[server]" \
-    && chmod +x scripts/docker-entrypoint.sh \
-    && install -D -o root -g root -m 0755 scripts/docker-entrypoint.sh /usr/local/bin/dbbasic-entrypoint \
-    && install -D -o root -g root -m 0644 object_sandbox_launcher.py \
-        /usr/local/lib/dbbasic/object_sandbox_launcher.py
-# Root runs only those two root-owned copies (and the root-owned interpreter,
-# with -I -S): the checkout below is owned by `dbbasic`, and a file the
+COPY --chown=dbbasic:dbbasic . .
+# Root runs only these two root-owned copies (and the root-owned interpreter,
+# with -I -S): the checkout above is owned by `dbbasic`, and a file the
 # server can edit must never be something root executes.
+COPY --chown=root:root --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/dbbasic-entrypoint
+COPY --chown=root:root --chmod=0644 object_sandbox_launcher.py /usr/local/lib/dbbasic/object_sandbox_launcher.py
+
+# Compile the bytecode now, as the service user (so the files are its own),
+# so a cold start never compiles and a read-only root filesystem loses
+# nothing. Timestamp-checked: an edited source file is still picked up.
+# `-l`: the top-level modules only; objects under packages/ are read as
+# source by the sandbox, not imported.
+USER dbbasic
+RUN python -m compileall -q -j 0 -l .
+USER root
 
 # Persistent state lives outside the checkout, the same separation
 # docs/single-vm-deployment.md keeps between /opt (code) and /var/lib (data).
@@ -58,7 +71,7 @@ ENV DBBASIC_OBJECTS_DIR=/data/objects \
 # layer's ownership into the new volume on first run, so the app never has
 # to write into a root-owned directory.
 RUN mkdir -p /data/objects /data/state \
-    && chown -R dbbasic:dbbasic /data /opt/dbbasic-object-server \
+    && chown -R dbbasic:dbbasic /data \
     && chmod 0700 /data/objects /data/state
 
 # The container starts as root so the entrypoint can start the sandbox
@@ -69,8 +82,10 @@ USER root
 
 EXPOSE 8001
 
+# Exec form, standard library only (no curl in the image): a connection error
+# or a status of 400 or more fails the check, like `curl -f`.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8001/health || exit 1
+    CMD ["python", "-c", "import http.client,sys; c = http.client.HTTPConnection('127.0.0.1', 8001, timeout=4); c.request('GET', '/health'); sys.exit(c.getresponse().status >= 400)"]
 
 ENTRYPOINT ["/usr/local/bin/dbbasic-entrypoint"]
 # Bind 0.0.0.0, unlike the bare-VM unit's 127.0.0.1 -- there, Caddy runs on

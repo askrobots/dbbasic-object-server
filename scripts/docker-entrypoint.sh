@@ -31,8 +31,8 @@ if [ "$(id -u)" = "0" ]; then
   SOCKET="${DBBASIC_SANDBOX_LAUNCHER_SOCKET:-/run/dbbasic-sandbox/launcher.sock}"
   if [ "${DBBASIC_SANDBOX_LAUNCHER:-on}" != "off" ]; then
     # -I -S: root's interpreter ignores the environment, the current
-    # directory and site-packages (the editable install points into a
-    # checkout the server user owns). The launcher is stdlib only. The loop
+    # directory and site-packages (nothing the server user can write is
+    # ever on its path). The launcher is stdlib only. The loop
     # restarts it if it ever exits; until it is back, user objects are
     # refused (its workers die with it), never run without it.
     PYTHON="$(command -v python)"

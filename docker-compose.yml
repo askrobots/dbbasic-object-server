@@ -39,7 +39,8 @@ services:
       # host:container -- change the host side if 8001 is already taken.
       - "8001:8001"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      # Same check as the image's HEALTHCHECK: no curl in the image.
+      test: ["CMD", "python", "-c", "import http.client,sys; c = http.client.HTTPConnection('127.0.0.1', 8001, timeout=4); c.request('GET', '/health'); sys.exit(c.getresponse().status >= 400)"]
       interval: 30s
       timeout: 5s
       start_period: 10s
@@ -70,7 +71,7 @@ services:
       object-server:
         condition: service_healthy
     command: ["python", "object_daemon.py"]
-    # The image's HEALTHCHECK curls port 8001, which the daemon does not
+    # The image's HEALTHCHECK asks port 8001, which the daemon does not
     # serve. A running daemon rewrites .daemon_heartbeat in the data dir
     # every 30s; healthy means it did so in the last two minutes.
     healthcheck:
