@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 
 import object_ids
 import object_permissions
@@ -86,7 +86,24 @@ SESSION_FIELDS = (
     "created_at",
     "expires_at",
     "revoked_at",
+    "roles_from",
 )
+# Where a session's roles come from on each request (IdentitySession.roles_from).
+# A session never carries more than its user currently has: roles are read
+# from users.tsv when the session is presented, not only when it is minted.
+#   user    - minted from a registered user's own roles: the session has the
+#             user's CURRENT roles, so a role granted or removed applies on the
+#             next request.  The user's row going away ends the session.
+#   session - minted for a registered user with roles given explicitly (the
+#             admin route): the session keeps those roles, less any the user no
+#             longer has.  The user's row going away ends the session.
+#   ""      - a row written before this column existed, or a session minted
+#             for a user id with no row (an ad hoc gateway session): while the
+#             user has a row, capped like "session"; with no row, the stored
+#             roles, as before (nothing to compare them with).
+ROLES_FROM_USER = "user"
+ROLES_FROM_SESSION = "session"
+_ROLES_FROM_VALUES = frozenset({"", ROLES_FROM_USER, ROLES_FROM_SESSION})
 
 _LEGACY_SESSION_ID_RE = re.compile(r"^sess_[A-Za-z0-9_-]{12,96}$")
 _IDENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
@@ -105,12 +122,24 @@ _SESSION_CACHE_MAX_PATHS = 64
 _SESSION_CACHE_RACY_NS = 50_000_000
 
 # The same stat-signature scheme for users.tsv, holding only user_id ->
-# is-active.  Every authenticated request asks it (user_standing), so it must
-# not re-parse an unchanged file; it must also never answer from a parse of a
-# file that has since changed, here or in another process.
-_STANDING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, bool]]] = {}
+# (is-active, roles).  Every authenticated request asks it (user_standing,
+# resolve_session_token), so it must not re-parse an unchanged file; it must
+# also never answer from a parse of a file that has since changed, here or in
+# another process.
+_STANDING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, "UserRecord"]]] = {}
 _STANDING_CACHE_LOCK = threading.Lock()
 _STANDING_CACHE_GENERATION = 0
+
+
+class UserRecord(NamedTuple):
+    """What a credential's owner holds now, from users.tsv (see user_record).
+
+    roles is None for a row that does not parse: inactive, and nothing to
+    read roles from.
+    """
+
+    active: bool
+    roles: tuple[str, ...] | None
 
 
 class SessionNotFoundError(LookupError):
@@ -203,6 +232,7 @@ class IdentitySession:
     created_at: str
     expires_at: str
     revoked_at: str | None = None
+    roles_from: str = ""
 
     def is_active(self, now: datetime | None = None) -> bool:
         if self.revoked_at:
@@ -438,13 +468,12 @@ def set_user_roles(
 ) -> dict[str, Any]:
     """Replace one user's roles; return the user and how many sessions were revoked.
 
-    API keys pick a role change up on the next request (the key path reads the
-    user record live).  Sessions do not: a session stamps its roles when it
-    is minted, so a session minted while the user was an admin would stay an
-    admin after the role was taken away.  Every session of this user holding
-    a role outside the new set is therefore revoked; sessions whose roles all
-    survive are left alone, so granting a role does not sign anyone out (they
-    see the new role at their next sign-in).
+    Sessions and API keys both pick a role change up on the next request
+    (resolve_session_token and the key path read the user's row).  Every
+    session of this user that was minted holding a role outside the new set
+    is also revoked, as it was when sessions kept the roles they were minted
+    with; sessions whose roles all survive are left alone, so granting a role
+    signs nobody out and applies at once.
     """
     if not isinstance(roles, (list, tuple)):
         raise InvalidIdentityPayloadError("roles must be a list of strings")
@@ -513,13 +542,40 @@ def user_standing(
     See the STANDING_* constants.  Cheap enough to call on every request: the
     parse is cached against users.tsv's stat signature.
     """
+    record = user_record(user_id, base_dir=base_dir)
+    if record is None:
+        return STANDING_ABSENT
+    return STANDING_ACTIVE if record.active else STANDING_INACTIVE
+
+
+def user_record(
+    user_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> UserRecord | None:
+    """The user's current standing and roles from users.tsv, or None for no row.
+
+    Stat-cached like user_standing (the same cache).  Raises OSError when
+    users.tsv exists but cannot be read.
+    """
     if not isinstance(user_id, str) or not user_id.strip():
-        return STANDING_ABSENT
-    standings = _user_standings(users_path(base_dir))
-    active = standings.get(user_id.strip())
-    if active is None:
-        return STANDING_ABSENT
-    return STANDING_ACTIVE if active else STANDING_INACTIVE
+        return None
+    return _user_standings(users_path(base_dir)).get(user_id.strip())
+
+
+def users_file_present(base_dir: Path | str = DEFAULT_DATA_DIR) -> bool:
+    """False when users.tsv is not there at all (or its directory cannot be searched).
+
+    A credential bound to a registered user (see ROLES_FROM_*) whose user has
+    no row is dead -- unless there is no users file to have a row in: that is
+    a store that cannot be read, not a deleted user, and must not revoke every
+    session on the box.
+    """
+    try:
+        os.stat(users_path(base_dir))
+    except OSError:
+        return False
+    return True
 
 
 def credential_owner_allowed(
@@ -601,6 +657,12 @@ def create_session(
         raise InvalidSessionPayloadError(f"Account is not active: {account.account_id}")
 
     default_roles = user.roles if user is not None else ()
+    if user is None:
+        roles_from = ""
+    elif "roles" in payload:
+        roles_from = ROLES_FROM_SESSION
+    else:
+        roles_from = ROLES_FROM_USER
     default_subscriptions = _merged_strings(
         user.subscriptions if user is not None else (),
         account.subscriptions if account is not None else (),
@@ -621,6 +683,7 @@ def create_session(
         expires_at=_format_timestamp(
             created_at + timedelta(seconds=_ttl_seconds(payload.get("ttl_seconds")))
         ),
+        roles_from=roles_from,
     )
 
     path = sessions_path(base_dir)
@@ -668,18 +731,7 @@ def revoke_session(
         found: IdentitySession | None = None
         for session in sessions:
             if session.session_id == session_id:
-                found = IdentitySession(
-                    session_id=session.session_id,
-                    token_hash=session.token_hash,
-                    user_id=session.user_id,
-                    account_id=session.account_id,
-                    roles=session.roles,
-                    subscriptions=session.subscriptions,
-                    label=session.label,
-                    created_at=session.created_at,
-                    expires_at=session.expires_at,
-                    revoked_at=session.revoked_at or revoked_at,
-                )
+                found = replace(session, revoked_at=session.revoked_at or revoked_at)
                 updated.append(found)
             else:
                 updated.append(session)
@@ -738,6 +790,18 @@ def resolve_session_token(
     session: disabling a user must lock out the sessions they already hold,
     not only refuse new ones.  With require_known_user, a session naming a
     user with no row is refused too.
+
+    The roles on the returned session are the user's current ones (see
+    ROLES_FROM_*), read from users.tsv through the same stat cache, so a role
+    removed or granted applies on the next request.  A session whose user is
+    disabled, or was registered and no longer has a row, is ended here as
+    well as refused (marked revoked, like a sign-out), so re-enabling or
+    re-creating the user does not bring it back.  A row that does not parse
+    refuses the session without ending it: that may be a typo being fixed.
+
+    Raises OSError when users.tsv cannot be read, or when it is missing and
+    the session is bound to a registered user: the caller answers 503 under
+    enforcement rather than guessing.
     """
     if not token:
         return None
@@ -759,11 +823,52 @@ def resolve_session_token(
         return None
     if not session.is_active(checked_at):
         return None
-    if not credential_owner_allowed(
-        session.user_id, base_dir=base_dir, require_known_user=require_known_user
-    ):
+    record = user_record(session.user_id, base_dir=base_dir)
+    if record is None:
+        if session.roles_from:
+            # Minted for a registered user who has no row now: deleted.
+            if not users_file_present(base_dir):
+                raise FileNotFoundError(f"Identity users file is missing: {users_path(base_dir)}")
+            _end_session(session, base_dir=base_dir, now=now)
+            return None
+        if require_known_user:
+            return None
+        return session
+    if not record.active:
+        if record.roles is not None:
+            _end_session(session, base_dir=base_dir, now=now)
         return None
+    current = record.roles or ()
+    if session.roles_from == ROLES_FROM_USER:
+        roles = current
+    else:
+        roles = tuple(role for role in session.roles if role in current)
+    if roles != session.roles:
+        session = replace(session, roles=roles)
     return session
+
+
+def _end_session(
+    session: IdentitySession,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+) -> None:
+    """Mark a session whose user is gone or disabled revoked, best effort.
+
+    The refusal does not depend on this write: the user's row refuses the
+    session on every request anyway.  It is what keeps the session from
+    coming back if the user is re-enabled or re-created.
+    """
+    try:
+        _revoke_sessions_where(
+            lambda stored: stored.session_id == session.session_id
+            and stored.token_hash == session.token_hash,
+            base_dir=base_dir,
+            now=now,
+        )
+    except OSError:
+        pass
 
 
 def hash_token(token: str) -> str:
@@ -961,8 +1066,8 @@ def _read_users(path: Path) -> list[IdentityUser]:
     return users
 
 
-def _user_standings(path: Path) -> dict[str, bool]:
-    """user_id -> is-active for every row of users.tsv, cached by stat signature.
+def _user_standings(path: Path) -> dict[str, UserRecord]:
+    """user_id -> UserRecord for every row of users.tsv, cached by stat signature.
 
     The same scheme as _sessions_snapshot: stat before parse, re-parse when
     the signature moves, never cache a file young enough that a same-size
@@ -1000,15 +1105,16 @@ def _drop_standing_cache(cache_key: str) -> None:
         _STANDING_CACHE.pop(cache_key, None)
 
 
-def _parse_user_standings(path: Path) -> dict[str, bool]:
+def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
     """Read every row that names a user id, including rows _read_users skips.
 
     A row that fails to parse is inactive, not missing, and an id that appears
-    twice is active only if every one of its rows is.
+    twice is active only if every one of its rows is, and holds only the roles
+    every one of its rows gives it.
     """
     if not path.exists():
         return {}
-    standings: dict[str, bool] = {}
+    standings: dict[str, UserRecord] = {}
     with path.open(newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
             if not row:
@@ -1018,10 +1124,17 @@ def _parse_user_standings(path: Path) -> dict[str, bool]:
             if not user_id:
                 continue
             try:
-                active = _user_from_row(row).is_active()
+                user = _user_from_row(row)
+                record = UserRecord(user.is_active(), user.roles)
             except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
-                active = False
-            standings[user_id] = standings.get(user_id, True) and active
+                record = UserRecord(False, None)
+            earlier = standings.get(user_id)
+            if earlier is not None:
+                roles = None
+                if earlier.roles is not None and record.roles is not None:
+                    roles = tuple(role for role in earlier.roles if role in record.roles)
+                record = UserRecord(earlier.active and record.active, roles)
+            standings[user_id] = record
     return standings
 
 
@@ -1122,7 +1235,15 @@ def _session_from_row(row: Mapping[str, str]) -> IdentitySession:
         created_at=created_at,
         expires_at=expires_at,
         revoked_at=_empty_to_none(row.get("revoked_at")),
+        roles_from=_stored_roles_from(row.get("roles_from")),
     )
+
+
+def _stored_roles_from(value: str | None) -> str:
+    """A roles_from this code does not know is the strictest binding: capped
+    by the user's roles, and ended with the user's row."""
+    text = (value or "").strip()
+    return text if text in _ROLES_FROM_VALUES else ROLES_FROM_SESSION
 
 
 def _account_to_row(account: IdentityAccount) -> dict[str, str]:
@@ -1162,6 +1283,7 @@ def _session_to_row(session: IdentitySession) -> dict[str, str]:
         "created_at": session.created_at,
         "expires_at": session.expires_at,
         "revoked_at": session.revoked_at or "",
+        "roles_from": session.roles_from,
     }
 
 

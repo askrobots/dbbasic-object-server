@@ -45,7 +45,7 @@ from object_versions import DEFAULT_DATA_DIR
 
 IDENTITY_DIR = "identity"
 API_KEYS_FILE = "api_keys.tsv"
-API_KEY_FIELDS = ("user_id", "key_id", "name", "token_hash", "created_at", "last_used_at")
+API_KEY_FIELDS = ("user_id", "key_id", "name", "token_hash", "created_at", "last_used_at", "user_bound")
 
 TOKEN_PREFIX = "dbk_"
 _TOKEN_BYTES = 32
@@ -69,6 +69,12 @@ class ApiKeyMeta:
     name: str
     created_at: str
     last_used_at: str
+    # Minted for a user with a row in users.tsv. Such a key ends when that row
+    # goes away (the user was deleted); a key minted for an unregistered id
+    # (allowed unless DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS) cannot tell
+    # "deleted" from "never registered", so it keeps working, as before. Rows
+    # written before this column existed read as not bound.
+    user_bound: bool = False
 
     def public(self) -> dict[str, str]:
         return {
@@ -139,6 +145,7 @@ def create_api_key(
     entry = ApiKeyMeta(
         user_id=normalized_user_id, key_id=key_id, name=normalized_name,
         created_at=stamp, last_used_at="",
+        user_bound=standing == object_identity.STANDING_ACTIVE,
     )
     path = api_keys_path(base_dir)
     with _file_lock(path):
@@ -197,10 +204,17 @@ def resolve_api_key(
     reaches this path). Constant-time hash comparison, same as sessions.
 
     A key whose owner is not active resolves to nobody, checked on every call
-    against users.tsv (object_identity.credential_owner_allowed) -- so a
+    against users.tsv (object_identity.user_record, stat-cached) -- so a
     disable, here or in another process, stops the key on the next request
     even before revocation deletes it. With require_known_user a key naming a
     user id with no row resolves to nobody as well.
+
+    A key whose owner is disabled, or was registered when the key was minted
+    and has no row now (deleted), is also deleted here, best effort, so
+    re-enabling or re-creating the user does not bring it back -- the same
+    as object_identity.resolve_session_token does for sessions. A row that
+    does not parse refuses the key without deleting it. A key carries no
+    roles: the caller reads them from the user's row on every request.
 
     Deliberately does NOT update last_used_at -- that would be a file write on
     every authenticated request. A future daemon/lazy update can add it."""
@@ -220,12 +234,35 @@ def resolve_api_key(
         return None
     for meta, stored_hash in entries:
         if hmac.compare_digest(stored_hash, presented):
-            if not object_identity.credential_owner_allowed(
-                meta.user_id, base_dir=base_dir, require_known_user=require_known_user
-            ):
+            # users.tsv unreadable raises OSError, as it always has; a missing
+            # users.tsv is unreadable too for a key bound to a registered user
+            # (not a deletion of every user at once).
+            record = object_identity.user_record(meta.user_id, base_dir=base_dir)
+            if record is None:
+                if not meta.user_bound:
+                    return None if require_known_user else meta.user_id
+                if not object_identity.users_file_present(base_dir):
+                    raise FileNotFoundError("Identity users file is missing")
+                _end_key(meta, base_dir=base_dir)
+                return None
+            if not record.active:
+                if record.roles is not None:
+                    _end_key(meta, base_dir=base_dir)
                 return None
             return meta.user_id
     return None
+
+
+def _end_key(meta: ApiKeyMeta, *, base_dir: Path | str) -> None:
+    """Delete a key whose owner is gone or disabled, best effort (see resolve_api_key).
+
+    The refusal does not depend on it: the owner's row refuses the key on
+    every request anyway.
+    """
+    try:
+        revoke_api_key(meta.user_id, meta.key_id, base_dir=base_dir)
+    except (OSError, ValueError):
+        pass
 
 
 # --- file IO (mirrors object_service_keys' owner-only 0600 posture) --------
@@ -257,6 +294,7 @@ def _read_entries(path: Path) -> list[tuple[ApiKeyMeta, str]]:
                 user_id=user_id, key_id=key_id, name=(row.get("name") or "").strip(),
                 created_at=(row.get("created_at") or "").strip(),
                 last_used_at=(row.get("last_used_at") or "").strip(),
+                user_bound=(row.get("user_bound") or "").strip() == "1",
             ),
             token_hash,
         ))
@@ -274,6 +312,7 @@ def _write_entries(path: Path, entries: Iterable[tuple[ApiKeyMeta, str]]) -> Non
                 "user_id": meta.user_id, "key_id": meta.key_id, "name": meta.name,
                 "token_hash": token_hash, "created_at": meta.created_at,
                 "last_used_at": meta.last_used_at,
+                "user_bound": "1" if meta.user_bound else "",
             })
     os.chmod(temp_path, 0o600)
     os.replace(temp_path, path)
