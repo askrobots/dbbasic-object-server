@@ -22,8 +22,8 @@ So this is that call, and nothing else::
         return {"status": 404, ...}
 
 It answers exactly what ``GET /collections/{c}/records/{id}`` (or the PUT)
-would answer for the same subject under the active policy, with three
-deliberate differences, all towards refusing:
+would answer for the same subject under the active policy, with two
+deliberate differences, both towards refusing:
 
 - **No identity is anonymous.** ``request["_identity"]`` is set by the
   server on every HTTP execution and cannot be supplied by the client (the
@@ -34,12 +34,16 @@ deliberate differences, all towards refusing:
   forward ``_identity`` with it (site_return_form does).
 - **An unreadable or invalid policy refuses everything**, admins included:
   without the policy there is no way to know who the admin roles are.
-- **Project and record-share grants are not resolved.** The server folds
-  ``project_access`` / ``record_shares`` into the subject before it checks;
-  ``_identity`` does not carry them, so a rule that only matches through
-  ``$accessible_projects`` or ``$shared_records`` does not match here and a
-  sharee is refused. None of the collections these objects gate use those
-  rules today. Resolve them here (not in each object) if one ever does.
+
+Project and record-share grants ARE resolved, by the same function the
+server uses (``with_grants`` below): ``_identity`` carries only the four
+fields, so Access reads the subject's ``project_access``, ``projects`` and
+``record_shares`` rows itself, and a rule that matches through
+``$accessible_projects`` or ``$shared_records`` matches here exactly as it
+does for the record API. Until 2026-12-02 they were not, so a project
+member or a sharee the API allowed was refused here, and an object that
+writes a request's pointer could not ask ``relation_refusal`` without
+refusing them too.
 
 And one difference that goes the OTHER way, for ``update`` and ``delete``.
 The record API asks twice: once at the collection level with no record
@@ -115,12 +119,122 @@ def subject_from_identity(identity: Mapping[str, Any] | None) -> object_permissi
         return object_permissions.PermissionSubject.anonymous()
 
 
+PROJECT_ACCESS_COLLECTION = "project_access"
+PROJECTS_COLLECTION = "projects"
+RECORD_SHARES_COLLECTION = "record_shares"
+
+
+def _rows_where_or_empty(collection: str, field: str, value: Any, *,
+                         base_dir: Path | str) -> list[dict[str, str]]:
+    """The rows of ``collection`` whose ``field`` equals ``value``, read
+    fresh (object_records.read_collection_records_where: the current
+    stat-checked snapshot, never a cache of its own). A collection that is
+    not installed or cannot be read grants nothing."""
+    try:
+        return object_records.read_collection_records_where(
+            collection, field, value, base_dir=base_dir)
+    except (
+        object_collections.CollectionNotFoundError,
+        object_collections.InvalidCollectionNameError,
+        OSError,
+        ValueError,
+    ):
+        return []
+
+
+def with_accessible_projects(
+    subject: object_permissions.PermissionSubject, *, base_dir: Path | str,
+) -> object_permissions.PermissionSubject:
+    """Resolve the subject's project grants and ownership before checks run.
+
+    Grants live in the plain ``project_access`` records collection
+    (project_id, user_id, permission), so sharing is data: browseable,
+    audited, and versioned like every other record. Rules opt in with the
+    ``$accessible_projects`` row-filter value; ``$owned_projects``
+    resolves from the projects collection's owner_id, which is what lets
+    "owners may share their own projects" stay a plain row filter.
+    ``$writable_projects`` narrows accessible grants to rows whose
+    ``permission`` is ``"write"``, for rules and transition guards that
+    need more than read-only membership.
+
+    The one implementation: the server resolves every request's subject
+    with it (object_server._with_accessible_projects) and so does Access.
+    """
+    if subject.user_id is None:
+        return subject
+
+    access_rows = [
+        record
+        for record in _rows_where_or_empty(PROJECT_ACCESS_COLLECTION, "user_id", subject.user_id,
+                                           base_dir=base_dir)
+        if record.get("project_id")
+    ]
+    project_ids = [record["project_id"] for record in access_rows]
+    writable_project_ids = [
+        record["project_id"] for record in access_rows if record.get("permission") == "write"
+    ]
+    owned_project_ids = [
+        record["id"]
+        for record in _rows_where_or_empty(PROJECTS_COLLECTION, "owner_id", subject.user_id,
+                                           base_dir=base_dir)
+        if record.get("id")
+    ]
+    if not project_ids and not owned_project_ids:
+        return subject
+    return subject.with_projects(
+        dict.fromkeys(project_ids),
+        dict.fromkeys(owned_project_ids),
+        dict.fromkeys(writable_project_ids),
+    )
+
+
+def with_shared_records(
+    subject: object_permissions.PermissionSubject, *, base_dir: Path | str,
+) -> object_permissions.PermissionSubject:
+    """Resolve the subject's per-collection record shares before checks run.
+
+    The generic sibling of ``with_accessible_projects``: grants live in the
+    plain ``record_shares`` collection (collection, record_id, user_id,
+    permission), written only by the owner-checked /api/share endpoint. A rule
+    opts a collection into sharing with a ``{"id": "$shared_records"}`` row
+    filter (or ``$writable_shared_records`` for write). Keyed by collection so
+    the collection-aware resolver returns only this collection's shared ids.
+    """
+    if subject.user_id is None:
+        return subject
+    shared: dict[str, list[str]] = {}
+    writable: dict[str, list[str]] = {}
+    for row in _rows_where_or_empty(RECORD_SHARES_COLLECTION, "user_id", subject.user_id,
+                                    base_dir=base_dir):
+        coll, rid = row.get("collection"), row.get("record_id")
+        if not coll or not rid:
+            continue
+        shared.setdefault(coll, []).append(rid)
+        if row.get("permission") == "write":
+            writable.setdefault(coll, []).append(rid)
+    if not shared:
+        return subject
+    return subject.with_shares(
+        {k: list(dict.fromkeys(v)) for k, v in shared.items()},
+        {k: list(dict.fromkeys(v)) for k, v in writable.items()},
+    )
+
+
+def with_grants(
+    subject: object_permissions.PermissionSubject, *, base_dir: Path | str,
+) -> object_permissions.PermissionSubject:
+    """The subject with its project grants and record shares resolved: what
+    the server checks every request with, and what Access checks with."""
+    return with_shared_records(with_accessible_projects(subject, base_dir=base_dir),
+                               base_dir=base_dir)
+
+
 class Access:
     """One subject and the active policy, loaded once per request."""
 
     def __init__(self, identity: Mapping[str, Any] | None, *, base_dir: Path | str):
         self.base_dir = base_dir
-        self.subject = subject_from_identity(identity)
+        self.subject = with_grants(subject_from_identity(identity), base_dir=base_dir)
         try:
             self.policy: object_permissions.PermissionPolicy | None = (
                 object_permission_store.load_policy(base_dir))

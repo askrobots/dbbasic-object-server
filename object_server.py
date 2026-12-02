@@ -15206,106 +15206,32 @@ def _permission_identity(
     return subject, method
 
 
-PROJECT_ACCESS_COLLECTION = "project_access"
-PROJECTS_COLLECTION = "projects"
+PROJECT_ACCESS_COLLECTION = object_access.PROJECT_ACCESS_COLLECTION
+PROJECTS_COLLECTION = object_access.PROJECTS_COLLECTION
+RECORD_SHARES_COLLECTION = object_access.RECORD_SHARES_COLLECTION
 
 
 def _with_accessible_projects(
     subject: object_permissions.PermissionSubject,
 ) -> object_permissions.PermissionSubject:
-    """Resolve the subject's project grants and ownership before checks run.
-
-    Grants live in the plain ``project_access`` records collection
-    (project_id, user_id, permission), so sharing is data: browseable,
-    audited, and versioned like every other record. Rules opt in with the
-    ``$accessible_projects`` row-filter value; ``$owned_projects``
-    resolves from the projects collection's owner_id, which is what lets
-    "owners may share their own projects" stay a plain row filter.
-    ``$writable_projects`` narrows accessible grants to rows whose
-    ``permission`` is ``"write"``, for rules and transition guards that
-    need more than read-only membership.
-    """
-    if subject.user_id is None:
-        return subject
-
-    access_rows = [
-        record
-        for record in _read_records_where_or_empty(PROJECT_ACCESS_COLLECTION, "user_id", subject.user_id)
-        if record.get("project_id")
-    ]
-    project_ids = [record["project_id"] for record in access_rows]
-    writable_project_ids = [
-        record["project_id"] for record in access_rows if record.get("permission") == "write"
-    ]
-    owned_project_ids = [
-        record["id"]
-        for record in _read_records_where_or_empty(PROJECTS_COLLECTION, "owner_id", subject.user_id)
-        if record.get("id")
-    ]
-    if not project_ids and not owned_project_ids:
-        return subject
-    return subject.with_projects(
-        dict.fromkeys(project_ids),
-        dict.fromkeys(owned_project_ids),
-        dict.fromkeys(writable_project_ids),
-    )
-
-
-RECORD_SHARES_COLLECTION = "record_shares"
+    """Resolve the subject's project grants and ownership before checks run:
+    object_access.with_accessible_projects over this box's data dir, the one
+    implementation Access uses too, so an object asks exactly what this
+    server answers."""
+    return object_access.with_accessible_projects(subject, base_dir=_data_dir())
 
 
 def _with_shared_records(
     subject: object_permissions.PermissionSubject,
 ) -> object_permissions.PermissionSubject:
-    """Resolve the subject's per-collection record shares before checks run.
-
-    The generic sibling of ``_with_accessible_projects``: grants live in the
-    plain ``record_shares`` collection (collection, record_id, user_id,
-    permission), written only by the owner-checked /api/share endpoint. A rule
-    opts a collection into sharing with a ``{"id": "$shared_records"}`` row
-    filter (or ``$writable_shared_records`` for write). Keyed by collection so
-    the collection-aware resolver returns only this collection's shared ids.
-    """
-    if subject.user_id is None:
-        return subject
-    shared: dict[str, list[str]] = {}
-    writable: dict[str, list[str]] = {}
-    for row in _read_records_where_or_empty(RECORD_SHARES_COLLECTION, "user_id", subject.user_id):
-        coll, rid = row.get("collection"), row.get("record_id")
-        if not coll or not rid:
-            continue
-        shared.setdefault(coll, []).append(rid)
-        if row.get("permission") == "write":
-            writable.setdefault(coll, []).append(rid)
-    if not shared:
-        return subject
-    return subject.with_shares(
-        {k: list(dict.fromkeys(v)) for k, v in shared.items()},
-        {k: list(dict.fromkeys(v)) for k, v in writable.items()},
-    )
+    """Resolve the subject's per-collection record shares before checks run:
+    object_access.with_shared_records over this box's data dir."""
+    return object_access.with_shared_records(subject, base_dir=_data_dir())
 
 
 def _read_records_or_empty(collection: str) -> list[dict[str, str]]:
     try:
         return object_records.read_collection_records(collection, base_dir=_data_dir())
-    except (
-        object_collections.CollectionNotFoundError,
-        object_collections.InvalidCollectionNameError,
-        OSError,
-        ValueError,
-    ):
-        return []
-
-
-def _read_records_where_or_empty(collection: str, field: str, value: Any) -> list[dict[str, str]]:
-    """`_read_records_or_empty(collection)` narrowed to the rows whose
-    `field` equals `value`, read fresh on every call. Identity resolution
-    runs two to five times per request and only ever wants one user's rows;
-    this copies those rows instead of the whole collection."""
-    try:
-        return object_records.read_collection_records_where(
-            collection, field, value, base_dir=_data_dir()
-        )
     except (
         object_collections.CollectionNotFoundError,
         object_collections.InvalidCollectionNameError,

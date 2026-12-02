@@ -565,7 +565,8 @@ asks), and the detail is computed over the same rows. An admin sees the
 whole queue; a manager whose rule grants the collection sees the rows that
 rule grants; a member with an owner-filtered read sees their own; someone
 with no grant sees nothing. It fails closed wherever `object_access` does:
-no identity, an unreadable policy, project/share grants (not resolved).
+no identity, an unreadable policy. Project and share grants count, as they
+do for the record API.
 A code provider's number, by contrast, is computed with no viewer, so it
 reaches only viewers who may read every row it was folded from
 ([below](#who-sees-a-providers-number)) — which is why a queue that can be

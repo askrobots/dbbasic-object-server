@@ -897,12 +897,14 @@ rows = access.visible("wallet_entries", rows) # the rows the API would list
 ```
 
 It answers what the API would for the same subject under the active policy,
-with three differences, all towards refusing: a request with no `_identity`
+with two differences, both towards refusing: a request with no `_identity`
 is anonymous (an in-process caller that wants authority passes one
-explicitly); an unreadable policy refuses everybody; and project and
-record-share grants are not resolved, so a rule that matches only through
-`$accessible_projects` or `$shared_records` does not match. Field redaction
-is not applied: the object renders the fields it chooses.
+explicitly); and an unreadable policy refuses everybody. Project and
+record-share grants are resolved by the server's own code
+(`object_access.with_grants`), so a rule that matches through
+`$accessible_projects` or `$shared_records` matches for a project member
+or a sharee exactly as it does over the API. Field redaction is not
+applied: the object renders the fields it chooses.
 
 One difference goes the other way, and it matters for `update` and
 `delete`: the record API first asks the collection-level question with no

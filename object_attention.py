@@ -53,7 +53,7 @@ per row), so an admin sees what the provider used to say, a manager the
 rows a manager may read, a member their own, and someone with no grant
 nothing at all. Fail closed in every direction Access already fails
 closed: no identity is anonymous (no counts), an unreadable policy refuses
-every row, project and share grants are not resolved.
+every row. Project and share grants count, as they do for the record API.
 
 **Why counting at read time does not repeat the 675MB incident.** The
 attention rollup exists because folding a dozen collections on every home
