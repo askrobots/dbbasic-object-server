@@ -14531,11 +14531,8 @@ def _note_blocked_permission_enforcement() -> str | None:
         )
     if not _permission_enforcement_requested():
         return None
-    try:
-        problems = _permission_enforcement_problems()
-        problem = _permission_enforcement_problem()
-    except Exception:  # noqa: BLE001 - a diagnostic must not itself take the box down
-        return None
+    # The token check comes first and outside the diagnostics' safety net: an
+    # unexpected error there must not start an enforced box with no way in.
     if not os.environ.get(ADMIN_TOKEN_ENV, ""):
         if not _env_enabled(ALLOW_BLOCKED_ENFORCEMENT_START_ENV):
             refusal = (
@@ -14556,11 +14553,18 @@ def _note_blocked_permission_enforcement() -> str | None:
         )
         _LOG.error(message)
         print(f"[dbbasic] ERROR: {message}", file=sys.stderr)
-        problems = [p for p in problems if not p.startswith("No admin token")]
-    if problems:
+    try:
+        problems = _permission_enforcement_problems()
+        problem = _permission_enforcement_problem()
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not itself take the box down
+        _LOG.error("Permission diagnostics failed at startup: %s", exc)
+        print(f"[dbbasic] ERROR: permission diagnostics failed at startup ({exc}); "
+              "enforcement is on regardless", file=sys.stderr)
+        return None
+    _permission_readiness_baseline(problems)
+    if [p for p in problems if not p.startswith("No admin token")]:
         _LOG.warning(problem)
         print(f"[dbbasic] WARNING: {problem}", file=sys.stderr)
-    _permission_readiness_baseline(_permission_enforcement_problems())
     _note_deny_all_enforcement()
     return None
 

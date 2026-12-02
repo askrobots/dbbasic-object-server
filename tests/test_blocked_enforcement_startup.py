@@ -64,6 +64,19 @@ def test_enforcement_without_an_admin_token_refuses_to_start_and_logs_an_error(n
     assert "ERROR" in capsys.readouterr().err
 
 
+def test_a_failing_diagnostic_does_not_skip_the_missing_token_refusal(no_token, monkeypatch):
+    """The diagnostics are wrapped so they cannot take the box down; the token check
+    sat inside that wrapper, so an unexpected error started an enforced box with no
+    way in over HTTP."""
+    def boom():
+        raise RuntimeError("diagnostic bug")
+
+    monkeypatch.setattr(object_server, "_permission_enforcement_problems", boom)
+    sent = run_lifespan()
+    assert sent[0]["type"] == "lifespan.startup.failed"
+    assert object_server.ADMIN_TOKEN_ENV in sent[0]["message"]
+
+
 def test_override_starts_enforced_without_an_admin_token_and_says_so(no_token, monkeypatch, caplog, capsys):
     monkeypatch.setenv(object_server.ALLOW_BLOCKED_ENFORCEMENT_START_ENV, "true")
     with caplog.at_level(logging.ERROR):
