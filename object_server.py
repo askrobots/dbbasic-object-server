@@ -477,9 +477,12 @@ async def app(scope: dict[str, Any], receive, send) -> None:
         request_headers.get(object_record_changes.CHANGE_REASON_HEADER))
     minted_visitor_token = _mint_visitor_token(path, request_headers)
 
+    response_started = False
+
     async def send_with_metrics(message):
-        nonlocal status_code
+        nonlocal status_code, response_started
         if message["type"] == "http.response.start":
+            response_started = True
             status_code = int(message.get("status", status_code))
             headers = list(message.get("headers", []))
             if not any(
@@ -504,7 +507,12 @@ async def app(scope: dict[str, Any], receive, send) -> None:
         await send(message)
 
     try:
-        await _handle_http(scope, receive, send_with_metrics)
+        try:
+            await _handle_http(scope, receive, send_with_metrics)
+        except IdentityStoreUnavailable:
+            if response_started:
+                raise
+            await _send_identity_store_unavailable(send_with_metrics)
     finally:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
@@ -630,7 +638,11 @@ async def _handle_websocket(scope: dict[str, Any], receive, send) -> None:
         await send({"type": "websocket.close", "code": 1008})
         return
 
-    subject = _permission_subject(headers)
+    try:
+        subject = _permission_subject(headers)
+    except IdentityStoreUnavailable:
+        await send({"type": "websocket.close", "code": 1013})  # try again later
+        return
     if subject.user_id is None and "admin" not in subject.roles:
         await send({"type": "websocket.close", "code": 1008})
         return
@@ -14488,6 +14500,40 @@ def _resolve_api_key_user(token: str | None) -> str | None:
 
 
 IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS = 2
+IDENTITY_STORE_UNAVAILABLE_CODE = "identity_store_unavailable"
+
+
+class IdentityStoreUnavailable(Exception):
+    """A request presented a credential and the identity store could not be read.
+
+    Under enforcement this answers 503 (app() catches it). It used to be
+    swallowed: the session lookup's OSError became "no session", so a
+    signed-in customer was silently treated as a stranger -- a misleading
+    403, or, while the readiness gate still switched enforcement off, every
+    row of every collection. Requests with no credential are not affected:
+    they are anonymous whether the store is readable or not, and the
+    policy decides.
+    """
+
+
+async def _send_identity_store_unavailable(send) -> None:
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": "Sign-in is temporarily unavailable. Try again shortly.",
+            "code": IDENTITY_STORE_UNAVAILABLE_CODE,
+            "retry_after": IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS,
+        },
+        status=503,
+        headers=[("retry-after", str(IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS))],
+    )
+
+
+def _identity_store_failed(exc: BaseException) -> None:
+    """Raise IdentityStoreUnavailable when enforced; otherwise the old reading (no credential)."""
+    if _permission_enforcement_enabled():
+        raise IdentityStoreUnavailable(str(exc)) from exc
 
 
 def _identity_source_principal(
@@ -14620,7 +14666,11 @@ def _permission_identity(
     # so a session token never reaches this path and vice versa. Resolves to the
     # owning user's full authority (roles/account/project grants).
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
-        api_user_id = _resolve_api_key_user(token)
+        try:
+            api_user_id = _resolve_api_key_user(token)
+        except (OSError, ValueError) as exc:
+            _identity_store_failed(exc)
+            raise
         if api_user_id:
             return _subject_for_user(api_user_id), "api_key"
 
@@ -14629,7 +14679,8 @@ def _permission_identity(
     if session_token:
         try:
             session = _resolve_session_token(session_token)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            _identity_store_failed(exc)
             session = None
         if session is not None:
             subject = _with_shared_records(_with_accessible_projects(session.subject()))
@@ -14643,7 +14694,11 @@ def _permission_identity(
     if token:
         principal = _identity_source_principal(headers)
         if principal is not None:
-            subject = _subject_for_principal(principal)
+            try:
+                subject = _subject_for_principal(principal)
+            except (OSError, ValueError) as exc:
+                _identity_store_failed(exc)
+                raise
             if subject is not None:
                 return subject, f"identity_source:{principal.source}"
 
@@ -14653,9 +14708,12 @@ def _permission_identity(
     user_id = _optional_header_text(headers, "x-dbbasic-user-id")
     # A gateway may assert any user id, including one this registry knows and
     # has disabled. The gateway's say-so does not outrank the registry's.
-    if user_id and object_identity.user_standing(user_id, base_dir=_data_dir()) == (
-        object_identity.STANDING_INACTIVE
-    ):
+    try:
+        standing = object_identity.user_standing(user_id, base_dir=_data_dir()) if user_id else None
+    except (OSError, ValueError) as exc:
+        _identity_store_failed(exc)
+        raise
+    if standing == object_identity.STANDING_INACTIVE:
         return object_permissions.PermissionSubject.anonymous(), "anonymous"
     account_id = _optional_header_text(headers, "x-dbbasic-account-id")
     subject = _with_shared_records(

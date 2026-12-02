@@ -516,6 +516,24 @@ def test_invalid_policy_when_enforced_lets_the_admin_token_read_run_and_repair(f
     assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
 
 
+def test_unreadable_identity_store_when_enforced_answers_503_to_a_signed_in_user(forced_box):
+    """A customer with a valid session is not silently turned into a stranger."""
+    _break_users_file(forced_box.data_dir)
+    status, headers, payload = request("/collections/contacts/records", headers=forced_box.alice)
+    assert status == 503, payload
+    assert payload["code"] == "identity_store_unavailable"
+    assert headers[b"retry-after"] == b"2"
+    cookie = [("cookie", f"{object_server.SESSION_COOKIE_NAME}={forced_box.alice_token}")]
+    status, _, payload = request("/objects/secret_runner", headers=cookie)
+    assert status == 503 and payload["code"] == "identity_store_unavailable", payload
+    # no credential: anonymous, and the policy decides
+    status, _, payload = request("/collections/contacts/records")
+    assert status in (401, 403), payload
+    # the admin token never touches the store
+    status, _, payload = request("/collections/contacts/records", headers=ADMIN)
+    assert status == 200 and len(payload["records"]) == 2
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
 def test_unreadable_policy_when_enforced_answers_503_not_500(forced_box):
     path = object_permission_store.policy_path(forced_box.data_dir)
