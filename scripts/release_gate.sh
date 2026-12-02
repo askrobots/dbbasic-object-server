@@ -74,7 +74,7 @@ new_volumes() {   # NAME -> sets DATA_VOL OBJ_VOL
 build_image() {   # TAG CONTEXT_DIR [extra docker build args]
   local tag="$1" ctx="$2"; shift 2
   say "Building image $tag"
-  docker build -q -t "$tag" "$@" "$ctx" >/dev/null
+  docker build -q -t "$tag" --build-arg "BUILD_COMMIT=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)" "$@" "$ctx" >/dev/null
   echo "image $tag" >>"$REGISTRY"
 }
 

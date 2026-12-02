@@ -21,7 +21,12 @@
 
 services:
   object-server:
-    build: .
+    build:
+      context: .
+      args:
+        # Shown by GET /admin/status. Empty (unknown) unless you set it:
+        #   BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     image: dbbasic-object-server
     restart: unless-stopped
     env_file:
@@ -55,7 +60,12 @@ services:
   # object refreshes on a schedule simply goes stale. It publishes no port.
   # See docs/docker-deployment.md "The daemon".
   object-daemon:
-    build: .
+    build:
+      context: .
+      args:
+        # Shown by GET /admin/status. Empty (unknown) unless you set it:
+        #   BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     image: dbbasic-object-server
     restart: unless-stopped
     env_file:

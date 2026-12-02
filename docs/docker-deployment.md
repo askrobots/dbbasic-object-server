@@ -267,6 +267,25 @@ to `/health`, and `docker-compose.yml` uses the same command. From a shell
 in the container, run Python from `/opt/dbbasic-object-server` (the default
 working directory) so the modules import.
 
+### Which commit is running
+
+`GET /admin/status` (admin only; `/health` does not show it) reports
+`build_commit` next to `version`, and the startup line prints it, so a rebuild
+can be confirmed from the server itself. The image cannot find it on its own:
+the build context has no `.git` (a tree made with `git archive` never has
+one), so pass it in:
+
+```
+BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build
+docker build --build-arg BUILD_COMMIT=$(git rev-parse --short HEAD) -t dbbasic-object-server .
+```
+
+The build writes it to a `BUILD_COMMIT` file beside the server code. The
+server reads, in order, the `DBBASIC_BUILD_COMMIT` environment variable, then
+that file, and otherwise reports `null`. A value that is not 7 to 40 hex
+characters is treated as unknown. Compose with no `BUILD_COMMIT` set builds
+with an empty value.
+
 ## Performance Defaults
 
 The image is built on `python:3.14-slim`, and `.env.example` sets

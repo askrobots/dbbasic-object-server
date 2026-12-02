@@ -50,6 +50,15 @@ COPY --chown=dbbasic:dbbasic . .
 COPY --chown=root:root --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/dbbasic-entrypoint
 COPY --chown=root:root --chmod=0644 object_sandbox_launcher.py /usr/local/lib/dbbasic/object_sandbox_launcher.py
 
+# The git commit this image was built from, shown by GET /admin/status and the
+# startup line (object_server._build_commit). Passed in because the build
+# context has no .git (.dockerignore, and a `git archive` tree never has one).
+# Declared late so a new value rebuilds only the layers after it. Empty means
+# unknown; the server ignores anything that is not 7 to 40 hex characters.
+ARG BUILD_COMMIT=""
+RUN printf '%s\n' "$BUILD_COMMIT" > BUILD_COMMIT \
+    && chown dbbasic:dbbasic BUILD_COMMIT
+
 # Compile the bytecode now, as the service user (so the files are its own),
 # so a cold start never compiles and a read-only root filesystem loses
 # nothing. Timestamp-checked: an edited source file is still picked up.

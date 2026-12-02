@@ -30,3 +30,4 @@ venv/
 # a shipped feature, and its output (timestamped JSON, drafts) has no
 # business in a public repo's history.
 /bench/
+BUILD_COMMIT

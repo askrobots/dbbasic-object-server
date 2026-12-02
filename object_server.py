@@ -5013,6 +5013,7 @@ def _admin_status_payload() -> dict[str, Any]:
         "status": health["status"],
         "timestamp": health["timestamp"],
         "version": health["version"],
+        "build_commit": _build_commit(),
         "station_id": health["station_id"],
         # Things an operator must read first. Empty when all is well.
         "alerts": [
@@ -12535,6 +12536,31 @@ def _package_version() -> str:
         return _pyproject_version() or "0.0.1"
 
 
+BUILD_COMMIT_ENV = "DBBASIC_BUILD_COMMIT"
+BUILD_COMMIT_FILE = Path(__file__).resolve().parent / "BUILD_COMMIT"
+_BUILD_COMMIT_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+def _build_commit() -> str | None:
+    """The git commit this build came from (lowercase hex), or None when unknown.
+
+    DBBASIC_BUILD_COMMIT wins; else the BUILD_COMMIT file the Docker build
+    writes beside this module; else None. Never runs git: a `git archive`
+    tree has no .git. Only 7 to 40 hex characters count, so a bad value can
+    never put other text in the startup line or in JSON.
+    """
+    raw = os.environ.get(BUILD_COMMIT_ENV)
+    if raw is None or not raw.strip():
+        try:
+            raw = BUILD_COMMIT_FILE.read_text(encoding="utf-8", errors="replace")[:200]
+        except OSError:
+            return None
+    raw = raw.strip()
+    if _BUILD_COMMIT_RE.fullmatch(raw):
+        return raw.lower()
+    return None
+
+
 def _station_id() -> str:
     return os.environ.get("DBBASIC_STATION_ID") or os.environ.get("STATION_ID") or "standalone"
 
@@ -16314,6 +16340,12 @@ async def _send_execution_error(
     )
 
 
+def _note_build_once() -> None:
+    """Boot line: the version and the commit it was built from."""
+    print(f"[dbbasic] Version {_package_version()} (build {_build_commit() or 'unknown'})",
+          file=sys.stderr)
+
+
 _ANALYTICS_POSTURE_LOGGED = False
 
 
@@ -16385,6 +16417,7 @@ async def _handle_lifespan(receive, send) -> None:
     while True:
         message = await receive()
         if message["type"] == "lifespan.startup":
+            _note_build_once()
             _note_analytics_posture_once()
             _note_reactions_posture()
             _note_wide_permission_rules()
