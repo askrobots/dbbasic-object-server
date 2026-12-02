@@ -1,0 +1,437 @@
+"""A requested enforcement stays enforced when the box drifts after it started.
+
+DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true used to be a request that a
+readiness gate could quietly decline on every request: the gate re-read the
+identity store and the policy each time, and whenever one of its checks
+failed the request ran in shadow mode -- decided, logged, and served anyway.
+A box that started healthy went open the moment its last session expired,
+its last user was disabled, its users file became unreadable, its policy
+file was corrupted or set to `password` mode. Collection reads returned
+every row to anonymous callers and objects with no grant executed.
+
+These tests start a healthy enforced box, break one thing, and check that a
+non-admin request still gets only what the policy grants. Each has a
+lockout twin: the admin token still gets in, /health still answers, and the
+owner can repair the state over HTTP where that is possible at all.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+
+import pytest
+
+import object_identity
+import object_permission_audit
+import object_permission_store
+import object_permissions
+import object_server
+import object_user_files
+from test_object_server import raw_request, request, write_records, write_source
+
+TOKEN = "e" * 32
+ADMIN = [("authorization", f"Token {TOKEN}")]
+
+POLICY = {
+    "access_mode": "role_based",
+    "rules": [
+        {
+            "effect": "allow",
+            "principal": "registered",
+            "actions": ["read"],
+            "collection": "contacts",
+            "row_filter": {"owner_id": "$user_id"},
+            "reason": "own contacts",
+        },
+        {
+            "effect": "allow",
+            "principal": "registered",
+            "actions": ["read"],
+            "collection": "files",
+            "row_filter": {"owner_id": "$user_id"},
+            "reason": "own files",
+        },
+    ],
+}
+
+
+def run_lifespan():
+    sent = []
+    inbox = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+
+    async def receive():
+        return inbox.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(object_server._handle_lifespan(receive, send))
+    return sent[0]
+
+
+class Box:
+    def __init__(self, data_dir, alice_token, alice_session_id, file_id):
+        self.data_dir = data_dir
+        self.alice_token = alice_token
+        self.alice_session_id = alice_session_id
+        self.file_id = file_id
+
+    @property
+    def alice(self):
+        return [("authorization", f"Bearer {self.alice_token}")]
+
+
+def _write_schema(data_dir, name, payload):
+    path = data_dir / "schemas" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload))
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    """A healthy enforced box whose only non-admin sign-in path is one live session."""
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv(object_server.DATA_DIR_ENV, str(data_dir))
+    monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(tmp_path / "objects"))
+    for name in (
+        object_server.PERMISSION_AUDIT_ENV,
+        object_server.ALLOW_BLOCKED_ENFORCEMENT_START_ENV,
+        object_server.PERMISSION_UNREADY_ENFORCEMENT_ENV,
+        object_server.PERMISSION_TRUST_HEADERS_ENV,
+        object_server.SESSION_LOGIN_ENV,
+        object_server.SESSION_LOGIN_TOKEN_ENV,
+        object_server.PASSWORD_LOGIN_ENV,
+        object_server.REQUIRE_KNOWN_IDENTITY_USERS_ENV,
+        "DBBASIC_IDENTITY_VERIFY_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(object_server.ADMIN_TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
+    monkeypatch.setenv(object_server.USER_FILES_ENABLED_ENV, "true")
+
+    object_permission_store.replace_policy(POLICY, base_dir=data_dir)
+    _write_schema(
+        data_dir,
+        "contacts",
+        {
+            "fields": [{"name": "id"}, {"name": "name"}, {"name": "owner_id"}],
+            "search": {"fields": ["name"]},
+        },
+    )
+    write_records(
+        data_dir,
+        "contacts",
+        "id\tname\towner_id\n1\tAlice note\talice\n2\tBob note\tbob\n",
+    )
+    write_records(
+        data_dir,
+        "files",
+        "id\tfilename\tcontent_type\tsize\towner_id\nf1\tbob.txt\ttext/plain\t6\tbob\n",
+    )
+    object_user_files.save_file("bob", "f1", b"bobbin", base_dir=data_dir)
+    write_source(
+        tmp_path / "objects" / "secret" / "runner.py",
+        "def GET(request):\n    return {'ran': True}\n",
+    )
+
+    object_identity.create_user({"user_id": "alice", "email": "alice@example.org"}, base_dir=data_dir)
+    created = object_identity.create_session({"user_id": "alice"}, base_dir=data_dir)
+
+    assert run_lifespan()["type"] == "lifespan.startup.complete"
+    b = Box(data_dir, created["token"], created["session"]["session_id"], "f1")
+    # baseline: healthy, enforced, fenced
+    assert object_server._permission_enforcement_enabled() is True
+    _assert_fenced(b)
+    status, _, payload = request("/collections/contacts/records", headers=b.alice)
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+    return b
+
+
+def _assert_fenced(b, *, check_audit=True):
+    """Anonymous gets nothing the policy does not grant, on every surface."""
+    status, _, payload = request("/collections/contacts/records")
+    assert status != 200 or payload.get("records") == [], (status, payload)
+    status, _, payload = request("/collections/contacts/records/2")
+    assert status != 200, (status, payload)
+    status, _, payload = request("/objects/secret_runner")
+    assert status != 200 and payload != {"ran": True}, (status, payload)
+    status, _, body = raw_request(f"/api/files/{b.file_id}")
+    assert status != 200 and body != b"bobbin", (status, body)
+    status, _, payload = request("/api/search", query_string="q=note")
+    assert status != 200 or payload.get("total_count") == 0, (status, payload)
+    anonymous = object_permissions.PermissionSubject.anonymous()
+    assert object_server._ws_can_subscribe(anonymous, "contacts") is False
+    if check_audit:
+        entries = object_permission_audit.get_permission_audit(b.data_dir)
+        assert entries, "enforced requests are audited"
+        last = entries[-1]
+        assert last["enforced"] is True
+        assert "enforcement_blocked" not in last
+
+
+def _assert_admin_gets_in(b):
+    status, _, payload = request("/health")
+    assert status == 200, payload
+    status, _, payload = request("/permissions/status", headers=ADMIN)
+    assert status == 200, payload
+    status, _, payload = request("/objects/secret_runner", headers=ADMIN)
+    assert status == 200 and payload == {"ran": True}, (status, payload)
+
+
+DRIFT = pytest.mark.xfail(strict=True, reason="enforcement drifts to shadow")
+
+
+def _expire_every_session(monkeypatch):
+    future = object_identity._now() + object_identity.timedelta(days=400)
+    monkeypatch.setattr(object_identity, "_now", lambda: future)
+
+
+# ---- 1. the only session expires -----------------------------------------------------
+
+
+@DRIFT
+def test_drift_last_session_expires_stays_enforced(box, monkeypatch):
+    _expire_every_session(monkeypatch)
+    _assert_fenced(box)
+
+
+def test_last_session_expired_admin_token_still_works_and_can_mint_a_session(box, monkeypatch):
+    _expire_every_session(monkeypatch)
+    _assert_admin_gets_in(box)
+    status, _, created = request(
+        "/identity/sessions",
+        method="POST",
+        body=json.dumps({"user_id": "alice", "ttl_seconds": 3600 * 24 * 800}).encode(),
+        headers=ADMIN,
+    )
+    assert status == 201, created
+    status, _, payload = request(
+        "/collections/contacts/records",
+        headers=[("authorization", f"Bearer {created['token']}")],
+    )
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+
+
+# ---- 2. the only session is revoked --------------------------------------------------
+
+
+@DRIFT
+def test_drift_last_session_revoked_stays_enforced(box):
+    object_identity.revoke_session(box.alice_session_id, base_dir=box.data_dir)
+    _assert_fenced(box)
+
+
+# ---- 3. session login is the only path and its last user is disabled ------------------
+
+
+@pytest.fixture
+def session_login_box(box, monkeypatch):
+    monkeypatch.setenv(object_server.SESSION_LOGIN_ENV, "true")
+    monkeypatch.setenv(object_server.SESSION_LOGIN_TOKEN_ENV, "s" * 32)
+    object_identity.revoke_session(box.alice_session_id, base_dir=box.data_dir)
+    readiness = object_server.object_permission_status.enforcement_readiness(
+        base_dir=box.data_dir, permissions=object_server._permission_readiness_inputs()
+    )
+    assert readiness["can_enable_enforcement"] is True  # session login is the path
+    object_identity.set_user_status("alice", "disabled", base_dir=box.data_dir)
+    return box
+
+
+@DRIFT
+def test_drift_last_user_disabled_with_session_login_stays_enforced(session_login_box):
+    _assert_fenced(session_login_box)
+
+
+def test_last_user_disabled_admin_token_still_works_and_can_re_enable(session_login_box):
+    _assert_admin_gets_in(session_login_box)
+    object_identity.set_user_status("alice", "active", base_dir=session_login_box.data_dir)
+    readiness = object_server.object_permission_status.enforcement_readiness(
+        base_dir=session_login_box.data_dir,
+        permissions=object_server._permission_readiness_inputs(),
+    )
+    assert readiness["can_enable_enforcement"] is True
+
+
+# ---- 4. the identity store becomes unreadable --------------------------------------------
+
+
+def _break_users_file(data_dir):
+    path = object_identity.users_path(data_dir)
+    path.unlink()
+    path.mkdir()
+
+
+def _repair_users_file(data_dir):
+    path = object_identity.users_path(data_dir)
+    path.rmdir()
+    object_identity.create_user({"user_id": "alice"}, base_dir=data_dir)
+
+
+@DRIFT
+def test_drift_identity_store_unreadable_anonymous_gets_policy(box):
+    _break_users_file(box.data_dir)
+    _assert_fenced(box)
+
+
+@DRIFT
+def test_drift_identity_store_unreadable_signed_in_user_gets_503(box):
+    _break_users_file(box.data_dir)
+    status, headers, payload = request("/collections/contacts/records", headers=box.alice)
+    assert status == 503, (status, payload)
+    assert payload["code"] == "identity_store_unavailable"
+    assert headers[b"retry-after"] == str(object_server.IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS).encode()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
+@DRIFT
+def test_drift_identity_store_chmod_000_stays_enforced(box):
+    path = object_identity.users_path(box.data_dir)
+    path.chmod(0)
+    try:
+        _assert_fenced(box)
+    finally:
+        path.chmod(0o600)
+
+
+def test_identity_store_unreadable_admin_token_still_works_and_box_recovers(box):
+    _break_users_file(box.data_dir)
+    _assert_admin_gets_in(box)
+    status, _, payload = request("/permissions/status", headers=ADMIN)
+    assert payload["identity"]["valid"] is False and payload["identity"]["error"]
+    _repair_users_file(box.data_dir)
+    status, _, payload = request("/collections/contacts/records", headers=box.alice)
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+
+
+# ---- 5-7. the policy file becomes invalid or unreadable ----------------------------------
+
+
+def _corrupt_policy(data_dir, text="{not json"):
+    object_permission_store.policy_path(data_dir).write_text(text)
+
+
+@DRIFT
+def test_drift_policy_invalid_json_stays_enforced_on_object_routes(box):
+    _corrupt_policy(box.data_dir)
+    status, _, payload = request("/objects/secret_runner")
+    assert status == 503 and payload != {"ran": True}, (status, payload)
+    assert payload["code"] == "permission_policy_unavailable"
+    assert "JSON" not in payload["error"]  # no parse error for strangers
+
+
+@DRIFT
+def test_drift_policy_invalid_json_stays_enforced_on_collection_routes(box):
+    _corrupt_policy(box.data_dir)
+    _assert_fenced(box, check_audit=False)
+    status, _, payload = request("/api/search", query_string="q=note")
+    assert status == 503 and payload["code"] == "permission_policy_unavailable", payload
+    status, _, payload = request("/collections/contacts/records", headers=box.alice)
+    assert status == 503 and payload["code"] == "permission_policy_unavailable", payload
+    assert "JSON" not in payload["error"]
+
+
+@DRIFT
+def test_drift_policy_invalid_access_mode_stays_enforced(box):
+    _corrupt_policy(box.data_dir, json.dumps({"access_mode": "bogus", "rules": []}))
+    _assert_fenced(box, check_audit=False)
+    status, _, payload = request("/objects/secret_runner")
+    assert status == 503 and payload["code"] == "permission_policy_unavailable", payload
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
+@DRIFT
+def test_drift_policy_unreadable_oserror_answers_503_not_500(box):
+    path = object_permission_store.policy_path(box.data_dir)
+    path.chmod(0)
+    try:
+        status, _, payload = request("/objects/secret_runner")
+        assert status == 503 and payload["code"] == "permission_policy_unavailable", payload
+        status, _, payload = request("/collections/contacts/records")
+        assert status == 503, payload
+    finally:
+        path.chmod(0o600)
+
+
+def test_invalid_policy_admin_token_still_works_and_repairs_with_put(box):
+    _corrupt_policy(box.data_dir)
+    _assert_admin_gets_in(box)
+    status, _, payload = request("/permissions/status", headers=ADMIN)
+    assert payload["policy"]["valid"] is False and "JSON" in payload["policy"]["error"]
+    status, _, payload = request(
+        "/permissions/policy", method="PUT", body=json.dumps(POLICY).encode(), headers=ADMIN
+    )
+    assert status == 200, payload
+    status, _, payload = request("/collections/contacts/records", headers=box.alice)
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+    status, _, _ = request("/objects/secret_runner")
+    assert status == 403
+
+
+# ---- 8. the policy is switched to password mode --------------------------------------------
+
+
+@DRIFT
+def test_drift_policy_switched_to_password_mode_stays_enforced(box):
+    status, _, payload = request(
+        "/permissions/policy",
+        method="PUT",
+        body=json.dumps({**POLICY, "access_mode": "password"}).encode(),
+        headers=ADMIN,
+    )
+    assert status == 200, payload
+    _assert_fenced(box)
+    status, _, payload = request("/objects/secret_runner")
+    assert status == 401, payload
+
+
+def test_password_mode_admin_token_still_works_and_switches_back(box):
+    request(
+        "/permissions/policy",
+        method="PUT",
+        body=json.dumps({**POLICY, "access_mode": "password"}).encode(),
+        headers=ADMIN,
+    )
+    _assert_admin_gets_in(box)
+    status, _, _ = request(
+        "/permissions/policy", method="PUT", body=json.dumps(POLICY).encode(), headers=ADMIN
+    )
+    assert status == 200
+    status, _, payload = request("/collections/contacts/records", headers=box.alice)
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+
+
+# ---- 9. the admin token is unset ------------------------------------------------------
+
+
+@DRIFT
+def test_drift_admin_token_removed_from_env_stays_enforced(box, monkeypatch):
+    monkeypatch.delenv(object_server.ADMIN_TOKEN_ENV)
+    _assert_fenced(box)
+    status, _, payload = request("/permissions/status", headers=ADMIN)
+    assert status == 403, payload
+
+
+@DRIFT
+def test_drift_admin_token_unset_at_start_with_the_override_starts_enforced(box, monkeypatch):
+    monkeypatch.delenv(object_server.ADMIN_TOKEN_ENV)
+    monkeypatch.setenv(object_server.ALLOW_BLOCKED_ENFORCEMENT_START_ENV, "true")
+    assert run_lifespan()["type"] == "lifespan.startup.complete"
+    _assert_fenced(box)
+
+
+# ---- 10. the other surfaces, one representative drift --------------------------------------
+
+
+@DRIFT
+def test_drift_search_record_detail_files_and_websocket_stay_enforced(box, monkeypatch):
+    _expire_every_session(monkeypatch)
+    status, _, payload = request("/api/search", query_string="q=note")
+    assert status != 200 or payload["total_count"] == 0, payload
+    status, _, payload = request("/collections/contacts/records/2")
+    assert status != 200, payload
+    status, _, body = raw_request(f"/api/files/{box.file_id}")
+    assert status != 200 and body != b"bobbin"
+    alice = object_permissions.PermissionSubject(user_id="alice")
+    assert object_server._ws_can_subscribe(alice, "secret_notes") is False
+    assert object_server._ws_can_subscribe(alice, "contacts") is True
