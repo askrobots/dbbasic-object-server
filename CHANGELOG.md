@@ -57,6 +57,11 @@ Early", "Prompt Caching", "Cost Recording"; http-api-contract.md "AI Chat".
   13 cents per million, Sonnet 5.5 10 and 250, Opus 5.5 20 and 500. The
   Sonnet and Opus read rates are published; the rest are derived and
   rounded up. Operators can edit the rows. `32bdd9c`
+- **Checked against the live API**: chat, tool rounds, streaming, builder
+  mode and cache reads all work on Claude Haiku 5.5 and Sonnet 5.5. The
+  check found one fault: a request marking more than 20 tools strict is
+  refused, so at most 20 are marked, the ones that change something
+  first. `2279e2c`
 - **The stable part of each request is cached**: tool definitions and
   instructions are marked for prompt caching, and the shell and Talk send
   the changing local time separately so it no longer makes every request
