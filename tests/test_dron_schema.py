@@ -769,6 +769,11 @@ AGREE = [
     # Once SCHEMA_STRICTER: a value of the wrong type is refused, not coerced.
     ("collection: required given as a string", "collection", set_field(3, required="no"), False, False),
     ("collection: a version given as a string", "collection", put("version", "3"), False, False),
+    # Once SCHEMA_STRICTER: DRON spells each type, enum and choice one way; the
+    # package loader refuses another spelling (with DRON's) and an unknown type.
+    ("collection: an unknown field type", "collection", set_field(3, type="money"), False, False),
+    ("collection: a field type in capitals", "collection", set_field(3, type="INTEGER"), False, False),
+    ("collection: enum as {values: [...]}", "collection", set_field(1, enum={"values": ["a"]}), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -842,6 +847,11 @@ AGREE = [
     # Once SCHEMA_STRICTER: a value of the wrong type is refused, not coerced.
     ("package: nav_optional given as a string", "package", put("nav_optional", "yes"), False, False),
     ("package: a description that is a number", "package", put("description", 5), False, False),
+    # Once SCHEMA_STRICTER: refused with DRON's spelling rather than lower-cased.
+    ("package: a schedule type in capitals", "package",
+     put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "type": "CRON"}]), False, False),
+    ("package: a nav surface in capitals", "package",
+     put("nav", [{"id": "n", "label": "N", "path": "/n", "surface": "Public"}]), False, False),
     # --- permissions ------------------------------------------------------
     ("permissions: not an object", "permissions", lambda p: 5, False, False),
     ("permissions: no rules key", "permissions", lambda p: {}, False, False),
@@ -884,14 +894,8 @@ AGREE = [
 # which side is right and why, and what to do about it.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: an unknown field type", "collection", set_field(3, type="money"),
-     "the loader treats an unknown type as text, which stores money as unchecked text"),
-    ("collection: a field type in capitals", "collection", set_field(3, type="INTEGER"),
-     "the engine lower-cases types; DRON spells them lower-case only"),
     ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}),
      "the loader leaves min to the first write, which then refuses every value of the field"),
-    ("collection: enum as {values: [...]}", "collection", set_field(1, enum={"values": ["a"]}),
-     "the engine reads an object with values as well as a list; DRON defines the list"),
     ("collection: an unknown permission level", "collection", set_field(3, permissions={"default": "maybe"}),
      "load never reads field permissions; the first request touching the field fails instead"),
     ("collection: a relation object with no collection", "collection", set_field(1, relation={"display_field": "name"}),
@@ -914,12 +918,6 @@ SCHEMA_STRICTER = [
     ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}),
      "the string is truthy or not depending on the reader"),
     # package
-    ("package: a schedule type in capitals", "package",
-     put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "type": "CRON"}]),
-     "the loader lower-cases it; DRON spells it lower-case"),
-    ("package: a nav surface in capitals", "package",
-     put("nav", [{"id": "n", "label": "N", "path": "/n", "surface": "Public"}]), "same: lower-cased by the loader"),
-
 ]
 
 LOADER_ONLY = [

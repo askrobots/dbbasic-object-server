@@ -243,6 +243,32 @@ def test_a_whole_number_version_written_as_a_float_still_loads():
     assert object_schemas.normalize_declaration("widgets", _schema_with(version=2.0))["version"] == 2
 
 
+# --- one spelling for each type and choice ------------------------------------
+
+@pytest.mark.parametrize("field,expected", [
+    ({"type": "INTEGER"}, "type 'INTEGER' is not DRON; write 'integer'"),
+    ({"type": "Date"}, "type 'Date' is not DRON; write 'date'"),
+    ({"type": "money"}, "unknown type 'money'"),
+    ({"type": "integr"}, "unknown type 'integr' (did you mean 'integer'?)"),
+    ({"type": "enum", "enum": {"values": ["a", "b"]}}, 'enum {"values": [...]} is not DRON; write the list itself'),
+])
+def test_a_field_type_or_enum_spelt_another_way_is_refused_with_the_dron_spelling(tmp_path, field, expected):
+    message = _refused_install(tmp_path, schema=_schema_with(field))
+    assert "field 'note'" in message and expected in message
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ({"schedules": [{"id": "n", "object_id": "site_widgets", "schedule": "10 6 * * *", "type": "CRON"}]},
+     "schedule n: type 'CRON' is not DRON; write 'cron'"),
+    ({"schedules": [{"id": "n", "object_id": "site_widgets", "schedule": "10 6 * * *", "method": "post"}]},
+     "schedule n: method 'post' is not DRON; write 'POST'"),
+    ({"nav": [{"id": "w", "label": "W", "path": "/w", "surface": "Public"}]},
+     "nav w: surface 'Public' is not DRON; write 'public'"),
+])
+def test_a_manifest_choice_spelt_another_way_is_refused_with_the_dron_spelling(tmp_path, extra, expected):
+    assert expected in _refused_install(tmp_path, manifest_extra=extra)
+
+
 def test_a_stored_schema_keeps_loading_with_a_key_dron_lacks():
     """The normalizer stays lenient: a box must not stop reading its own data
     over a key. Only a package declaration is held to DRON."""

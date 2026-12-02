@@ -1019,6 +1019,23 @@ def _declared_text(payload: Mapping[str, Any], key: str, *, package_id: str) -> 
     return value
 
 
+def _refuse_other_spelling(
+    mapping: Mapping[str, Any], key: str, choices: Iterable[str], *, where: str
+) -> None:
+    """DRON spells a choice one way. The loader used to change the case of
+    whatever it was given ("CRON", "Public"); now that is refused, with the
+    spelling, so the file says what the server reads. Anything that is not a
+    case variant is left to the caller's own check and message."""
+    value = mapping.get(key)
+    if not isinstance(value, str) or value in choices:
+        return
+    for choice in choices:
+        if value.strip().lower() == choice.lower():
+            raise InvalidPackageManifestError(
+                f"Package {where}: {key} {value!r} is not DRON; write {choice!r}"
+            )
+
+
 def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise InvalidPackageManifestError(f"Package manifest must contain an object: {package_id}")
@@ -1247,6 +1264,7 @@ def _normalize_schedules(payload: Any, *, package_id: str) -> list[dict[str, Any
                 f"Invalid package schedule object_id: {object_id}"
             )
 
+        _refuse_other_spelling(mapping, "type", _SCHEDULE_TYPES, where=f"schedule {schedule_id}")
         schedule_type = (_optional_text(mapping.get("type")) or "cron").lower()
         if schedule_type not in _SCHEDULE_TYPES:
             raise InvalidPackageManifestError(
@@ -1256,6 +1274,7 @@ def _normalize_schedules(payload: Any, *, package_id: str) -> list[dict[str, Any
         expression = _required_text(mapping, "schedule", package_id=package_id)
         _validate_schedule_expression(expression, schedule_type, schedule_id=schedule_id)
 
+        _refuse_other_spelling(mapping, "method", _SCHEDULE_METHODS, where=f"schedule {schedule_id}")
         method = (_optional_text(mapping.get("method")) or "POST").upper()
         if method not in _SCHEDULE_METHODS:
             raise InvalidPackageManifestError(
@@ -1506,6 +1525,7 @@ def _normalize_nav(payload: Any, *, package_id: str) -> list[dict[str, Any]]:
                 f"Package nav path may not contain whitespace: {nav_id}"
             )
 
+        _refuse_other_spelling(mapping, "surface", _NAV_SURFACES, where=f"nav {nav_id}")
         surface = (_optional_text(mapping.get("surface")) or "member").lower()
         if surface not in _NAV_SURFACES:
             raise InvalidPackageManifestError(

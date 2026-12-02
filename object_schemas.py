@@ -542,6 +542,12 @@ DECLARED_FIELD_KEYS = frozenset({
     "default", "enum", "read_only", "ui", "layout", "permissions", "placeholder", "help",
     "store", "visible_when", "formula", "rollup", "transitions", "subject",
 })
+# The field types and their aliases; the engine lower-cases whatever it is
+# given and treats anything else as text. DRON spells each one way.
+DECLARED_FIELD_TYPES = frozenset({
+    "text", "textarea", "integer", "int", "number", "float", "currency", "boolean",
+    "bool", "date", "datetime", "timestamp", "enum", "computed", "relation",
+})
 DECLARED_VALIDATION_KEYS = frozenset({
     "min", "max", "exclusive_min", "exclusive_max", "min_length", "max_length",
     "pattern", "required_when",
@@ -648,6 +654,21 @@ def check_declaration(schema: str, payload: Any) -> None:
         name = field.get("name")
         where = f"{schema}: field {name!r}" if isinstance(name, str) else f"{schema}: fields[{index}]"
         _refuse_unknown_keys(field, DECLARED_FIELD_KEYS, where=where, synonyms=FIELD_SYNONYMS)
+        field_type = field.get("type")
+        if "type" in field and field_type not in DECLARED_FIELD_TYPES:
+            if isinstance(field_type, str) and field_type.strip().lower() in DECLARED_FIELD_TYPES:
+                raise ValueError(
+                    f"{where}: type {field_type!r} is not DRON; write {field_type.strip().lower()!r}")
+            hint = _did_you_mean(field_type, DECLARED_FIELD_TYPES) if isinstance(field_type, str) else ""
+            raise ValueError(
+                f"{where}: unknown type {field_type!r}{hint} (an unknown type used to be "
+                "stored as unchecked text)")
+        if "enum" in field and not isinstance(field["enum"], list):
+            if isinstance(field["enum"], Mapping) and "values" in field["enum"]:
+                raise ValueError(
+                    f'{where}: enum {{"values": [...]}} is not DRON; write the list itself, '
+                    '"enum": ["draft", "posted"]')
+            raise ValueError(f"{where}: enum must be a list of the allowed values")
         # bool("no") is True: a flag written as text made the field required.
         for flag in ("required", "read_only"):
             if flag in field and not isinstance(field[flag], bool):
