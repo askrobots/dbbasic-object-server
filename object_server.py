@@ -8332,10 +8332,21 @@ def _webdav_folder(dav_headers: dict[str, str], user_id: str) -> dict[str, objec
     if enforced:
         try:
             policy = object_permission_store.load_policy(_data_dir())
-        except (OSError, ValueError):
-            return {}
+        except (OSError, ValueError) as exc:
+            # Never an empty folder: a sync client reads that as "every file
+            # was deleted" and deletes its copies. It answered 207 with an
+            # empty listing (and 404 for each file) while the policy was broken.
+            raise object_webdav.DavRequestError(503, PERMISSION_POLICY_UNAVAILABLE_MESSAGE) from exc
+    try:
+        records = object_records.read_collection_records(USER_FILES_COLLECTION, base_dir=_data_dir())
+    except (object_collections.CollectionNotFoundError, object_collections.InvalidCollectionNameError):
+        records = []  # no file uploaded yet: a genuinely empty folder
+    except (OSError, ValueError) as exc:
+        raise object_webdav.DavRequestError(
+            503, "Your files are temporarily unavailable. Try again shortly."
+        ) from exc
     mine = []
-    for record in _read_records_or_empty(USER_FILES_COLLECTION):
+    for record in records:
         if record.get("owner_id") != user_id:
             continue
         if enforced and not object_permissions.check_permission(

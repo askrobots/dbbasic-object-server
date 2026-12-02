@@ -188,6 +188,34 @@ def test_only_the_key_owners_files_are_in_the_folder(tmp_path, monkeypatch):
     assert len(records(data_dir)) == 2
 
 
+def test_a_broken_policy_is_a_503_never_an_empty_folder(tmp_path, monkeypatch):
+    """A sync client that sees an empty listing deletes its copies. With the policy
+    file broken the folder answered 207 with no files and 404 for each one."""
+    data_dir = dav_env(tmp_path, monkeypatch)
+    token = key_for(data_dir)
+    dav("/dav/files/keep.txt", token, method="PUT", body=b"keep")
+    assert "keep.txt" in names_in(listing(token))
+    (data_dir / "permissions" / "policy.json").write_text("{ not json")
+    status, _, body = dav("/dav/files/", token, method="PROPFIND", headers=[("depth", "1")])
+    assert status == 503 and b"keep.txt" not in body
+    status, _, body = dav("/dav/files/keep.txt", token)
+    assert status == 503 and body != b"keep"
+    status, _, _ = dav("/dav/files/keep.txt", token, method="DELETE")
+    assert status == 503
+    assert len(records(data_dir)) == 1
+
+
+def test_an_unreadable_files_collection_is_a_503_never_an_empty_folder(tmp_path, monkeypatch):
+    data_dir = dav_env(tmp_path, monkeypatch)
+    token = key_for(data_dir)
+    dav("/dav/files/keep.txt", token, method="PUT", body=b"keep")
+    path = data_dir / "collections" / "files" / "records.tsv"
+    path.rename(path.with_name("records.tsv.bak"))
+    path.mkdir()
+    status, _, body = dav("/dav/files/", token, method="PROPFIND", headers=[("depth", "1")])
+    assert status == 503 and b"<D:multistatus" not in body
+
+
 def test_a_put_to_an_existing_name_replaces_the_bytes_and_keeps_the_record(tmp_path, monkeypatch):
     data_dir = dav_env(tmp_path, monkeypatch)
     token = key_for(data_dir)
