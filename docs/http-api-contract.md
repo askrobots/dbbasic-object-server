@@ -1776,6 +1776,31 @@ model declined), and `"cut_off": true` when it is `max_tokens` (the
 runs). A `pause_turn` stop is resumed by the server within the round
 limit. See `docs/shell-and-ai.md` "When a Turn Stops Early".
 
+**Streaming.** With `"stream": true` the same endpoint answers
+`text/event-stream` (server-sent events) instead of one JSON body:
+
+```text
+event: text
+data: {"text": "Here are "}
+
+event: tool_call
+data: {"name": "global_search", "arguments": {...}, "http_status": 200}
+
+event: done
+data: {"status": "ok", "reply": "...", "model": "...", "usage": {...}, ...}
+```
+
+`text` events carry the model's words as it writes them (every round's,
+including words written before a tool call); `tool_call` events come after
+each tool runs; the last event is exactly one `done` (the same object the
+JSON response would be, sent after the turn is recorded) or `error`
+(`{"status": "error", "error", "http_status"}`, the status the JSON
+endpoint would have used). `done.reply` is the authoritative answer: a
+turn that ends in a refusal may already have streamed words. Refusals that
+happen before the provider is called (flag, session, body, model, tools,
+attachments, missing key) are still plain JSON errors with their status
+codes. A missing or `false` `stream` is the unchanged JSON endpoint.
+
 Requires `DBBASIC_ENABLE_AI_CHAT=true` and a signed-in session; callers
 without a stored key for the model's service get a pointed 400. Timeout
 per provider round: `DBBASIC_AI_TIMEOUT_SECONDS` (default 60); default

@@ -8768,9 +8768,12 @@ async def _handle_ai_chat(
         if isinstance(max_rounds_raw, bool) or not isinstance(max_rounds_raw, int):
             raise object_ai.InvalidChatRequestError("max_rounds must be an integer")
         max_rounds = max_rounds_raw
+        stream = payload.get("stream", False)
+        if not isinstance(stream, bool):
+            raise object_ai.InvalidChatRequestError("stream must be true or false")
         mode = object_ai.chat_mode(tool_names)
         max_tokens = object_ai.resolve_max_tokens(
-            payload.get("max_tokens"), mode=mode,
+            payload.get("max_tokens"), mode=mode, stream=stream,
             cap=_env_int(AI_MAX_TOKENS_CAP_ENV, 0) or None,
         )
         effort = object_ai.resolve_effort(
@@ -8909,25 +8912,134 @@ async def _handle_ai_chat(
         status, response_payload = future.result(timeout=timeout)
         return {"http_status": status, "response": response_payload}
 
-    turn_started = time.monotonic()
-    try:
-        result = await asyncio.to_thread(
-            object_ai.run_chat,
-            send_http=send_http,
-            dispatch_tool=dispatch_tool,
-            service=service,
-            model=model_name,
-            key=key,
-            message=message,
-            system=system if isinstance(system, str) else None,
-            context=context if isinstance(context, str) else None,
-            tools=provider_tools,
-            history=payload.get("history"),
-            attachments=attachment_parts or None,
-            max_rounds=max_rounds,
-            max_tokens=max_tokens,
-            effort=effort,
+    def send_http_stream(url: str, request_headers, request_body: bytes):
+        request = urllib.request.Request(
+            url, data=request_body, method="POST", headers=dict(request_headers)
         )
+        try:
+            response = urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            return exc.code, [exc.read()]
+
+        def lines():
+            # Closed when the parser stops reading (message_stop) or fails;
+            # urlopen's timeout bounds each read, so a stalled stream ends
+            # in an OSError rather than a hung turn.
+            with response:
+                yield from response
+
+        return response.status, lines()
+
+    turn_started = time.monotonic()
+    run_kwargs = dict(
+        send_http=send_http,
+        dispatch_tool=dispatch_tool,
+        service=service,
+        model=model_name,
+        key=key,
+        message=message,
+        system=system if isinstance(system, str) else None,
+        context=context if isinstance(context, str) else None,
+        tools=provider_tools,
+        history=payload.get("history"),
+        attachments=attachment_parts or None,
+        max_rounds=max_rounds,
+        max_tokens=max_tokens,
+        effort=effort,
+    )
+
+    def finish_turn(result: dict[str, Any]) -> dict[str, Any]:
+        """Record the turn (cost, usage, history) and build the response.
+
+        Shared by the JSON and the streamed response, so a streamed turn is
+        priced and recorded by exactly the same code.
+        """
+        # Cost recording is server-authoritative: the client never sees this
+        # write and cannot omit or falsify it. Prices live in the ai_prices
+        # collection (editable live, never hardcoded) -- a missing price row
+        # still records the turn's tokens, just with a null cost, so pricing
+        # gaps never fail a chat that otherwise succeeded.
+        usage = result.get("usage") or {}
+        tokens_in = int(usage.get("input_tokens") or 0)
+        tokens_out = int(usage.get("output_tokens") or 0)
+        price_row = object_ai.select_price_row(
+            _read_ai_prices_or_empty(), provider=service, model=model_name
+        )
+        cost_cents = object_ai.cost_cents_for_usage(usage, price_row)
+        usage["cost_cents"] = cost_cents
+
+        # The TURN record is server-authoritative for the same reason the cost
+        # is: the client used to write its own history row after the reply,
+        # fire-and-forget, which lost any turn whose page died first (a real
+        # one vanished that way during live debugging -- billed in ai_usage,
+        # absent from history) and stamped no timestamp at all. The server
+        # writes it here, before the reply is even sent, so history survives
+        # whatever the page does next. session_id is minted by the page and
+        # merely recorded -- grouping is the client's claim, existence is the
+        # server's fact. Best-effort by design: a history write must never
+        # fail a chat that succeeded.
+        turn_record = {
+            "id": object_ids.new_uuid4(),
+            "input": message[:8000],
+            # run_chat's key is "reply" -- "text" was a straight typo, live
+            # since this write was added, and every source-presence test
+            # passed anyway because none of them checked the RECORDED VALUE,
+            # only that the strings existed somewhere in the file. Every
+            # turn recorded before this fix has output == "" regardless of
+            # what the model actually said; the reply the USER saw was
+            # correct the whole time (the HTTP response spreads **result
+            # directly), so this was invisible everywhere except the log
+            # meant to make turns inspectable -- exactly where a session
+            # review found it.
+            "output": _text_field(result.get("reply"))[:20000],
+            "kind": "ai",
+            "owner_id": session.user_id,
+            "session_id": _text_field(payload.get("session_id"))[:64],
+            "source": _text_field(payload.get("source"))[:16] or "api",
+            "model": f"{service}:{model_name}",
+            "duration_ms": str(int((time.monotonic() - turn_started) * 1000)),
+            "tool_calls": json.dumps([c.get("name") for c in
+                                      (result.get("tool_calls") or []) if c.get("name")]),
+            "created_at": _utc_now_iso(),
+        }
+        try:
+            object_records.create_collection_record(
+                "shell_commands", turn_record, base_dir=_data_dir(), actor=session.user_id)
+        except Exception:
+            pass  # the reply matters more than the record of it
+
+        usage_record = {
+            "id": object_ids.new_uuid4(),
+            "owner_id": session.user_id,
+            "provider": service,
+            "model": model_name,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            # Cached prompt tokens are reported beside tokens_in, not inside
+            # it, and billed at their own rates -- recorded separately so a
+            # cached turn's spend can be re-derived from the row alone.
+            "tokens_cache_read": int(usage.get("cache_read_input_tokens") or 0),
+            "tokens_cache_write": int(usage.get("cache_creation_input_tokens") or 0),
+        }
+        if cost_cents is not None:
+            usage_record["cost_cents"] = cost_cents
+        object_records.create_collection_record(
+            AI_USAGE_COLLECTION,
+            usage_record,
+            base_dir=_data_dir(),
+            roots=get_object_roots(),
+            actor=session.user_id,
+        )
+
+        return {"status": "ok", "model": model, **result}
+
+    if stream:
+        await _stream_ai_chat(send, run_kwargs, send_http_stream, finish_turn,
+                              loop=loop, timeout=timeout)
+        return
+
+    try:
+        result = await asyncio.to_thread(object_ai.run_chat, **run_kwargs)
     except object_ai.InvalidChatRequestError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
@@ -8942,84 +9054,89 @@ async def _handle_ai_chat(
         )
         return
 
-    # Cost recording is server-authoritative: the client never sees this
-    # write and cannot omit or falsify it. Prices live in the ai_prices
-    # collection (editable live, never hardcoded) -- a missing price row
-    # still records the turn's tokens, just with a null cost, so pricing
-    # gaps never fail a chat that otherwise succeeded.
-    usage = result.get("usage") or {}
-    tokens_in = int(usage.get("input_tokens") or 0)
-    tokens_out = int(usage.get("output_tokens") or 0)
-    price_row = object_ai.select_price_row(
-        _read_ai_prices_or_empty(), provider=service, model=model_name
-    )
-    cost_cents = object_ai.cost_cents_for_usage(usage, price_row)
-    usage["cost_cents"] = cost_cents
+    await _send_json(send, finish_turn(result))
 
-    # The TURN record is server-authoritative for the same reason the cost
-    # is: the client used to write its own history row after the reply,
-    # fire-and-forget, which lost any turn whose page died first (a real
-    # one vanished that way during live debugging -- billed in ai_usage,
-    # absent from history) and stamped no timestamp at all. The server
-    # writes it here, before the reply is even sent, so history survives
-    # whatever the page does next. session_id is minted by the page and
-    # merely recorded -- grouping is the client's claim, existence is the
-    # server's fact. Best-effort by design: a history write must never
-    # fail a chat that succeeded.
-    turn_record = {
-        "id": object_ids.new_uuid4(),
-        "input": message[:8000],
-        # run_chat's key is "reply" -- "text" was a straight typo, live
-        # since this write was added, and every source-presence test
-        # passed anyway because none of them checked the RECORDED VALUE,
-        # only that the strings existed somewhere in the file. Every
-        # turn recorded before this fix has output == "" regardless of
-        # what the model actually said; the reply the USER saw was
-        # correct the whole time (the HTTP response spreads **result
-        # directly), so this was invisible everywhere except the log
-        # meant to make turns inspectable -- exactly where a session
-        # review found it.
-        "output": _text_field(result.get("reply"))[:20000],
-        "kind": "ai",
-        "owner_id": session.user_id,
-        "session_id": _text_field(payload.get("session_id"))[:64],
-        "source": _text_field(payload.get("source"))[:16] or "api",
-        "model": f"{service}:{model_name}",
-        "duration_ms": str(int((time.monotonic() - turn_started) * 1000)),
-        "tool_calls": json.dumps([c.get("name") for c in
-                                  (result.get("tool_calls") or []) if c.get("name")]),
-        "created_at": _utc_now_iso(),
-    }
+
+def _sse_event(kind: str, data: Any) -> bytes:
+    return f"event: {kind}\ndata: {json.dumps(data, default=str)}\n\n".encode("utf-8")
+
+
+async def _stream_ai_chat(send, run_kwargs, send_http_stream, finish_turn, *,
+                          loop, timeout: float) -> None:
+    """The streamed form of one chat turn, as server-sent events.
+
+    Events: ``text`` ({"text": delta}) while the model writes,
+    ``tool_call`` (the tool log entry) after each tool runs, then exactly
+    one of ``done`` (the same JSON the non-streamed endpoint returns,
+    written after the turn is recorded) or ``error`` ({"status": "error",
+    "error", "http_status"} -- the status the JSON endpoint would have
+    used). Every check that can refuse a turn (flag, session, origin,
+    body, model, tools, attachments, key) has already run, so those
+    refusals stay ordinary JSON responses with their real status codes.
+
+    The turn runs in a worker thread exactly like the JSON path; text and
+    tool events hop back to the event loop to be written. A browser that
+    goes away mid-turn does not stop it: the provider has been paid
+    either way, so the turn finishes, runs its tools as the JSON path
+    would, and is recorded -- only the writes to the closed connection
+    are dropped.
+    """
+    await send({
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [
+            (b"content-type", b"text/event-stream; charset=utf-8"),
+            (b"cache-control", b"no-cache"),
+            # Proxies (nginx) buffer responses by default, which would hold
+            # every delta until the turn ends.
+            (b"x-accel-buffering", b"no"),
+        ],
+    })
+    client_gone = False
+
+    async def write(kind: str, data: Any) -> None:
+        nonlocal client_gone
+        if client_gone:
+            return
+        try:
+            await send({"type": "http.response.body", "body": _sse_event(kind, data),
+                        "more_body": True})
+        except Exception:  # noqa: BLE001 -- a closed connection must not fail the turn
+            client_gone = True
+
+    def on_event(kind: str, data: dict[str, Any]) -> None:
+        future = asyncio.run_coroutine_threadsafe(write(kind, data), loop)
+        try:
+            future.result(timeout=timeout)
+        except Exception:  # noqa: BLE001 -- see write()
+            pass
+
+    error: tuple[int, str] | None = None
     try:
-        object_records.create_collection_record(
-            "shell_commands", turn_record, base_dir=_data_dir(), actor=session.user_id)
-    except Exception:
-        pass  # the reply matters more than the record of it
+        result = await asyncio.to_thread(
+            object_ai.run_chat, **run_kwargs, stream=True,
+            send_http_stream=send_http_stream, on_event=on_event)
+    except object_ai.InvalidChatRequestError as exc:
+        error = (400, str(exc))
+    except object_ai.AIProviderError as exc:
+        error = (502, str(exc))
+    except (TimeoutError, OSError) as exc:
+        error = (502, f"AI provider request failed: {exc}")
 
-    usage_record = {
-        "id": object_ids.new_uuid4(),
-        "owner_id": session.user_id,
-        "provider": service,
-        "model": model_name,
-        "tokens_in": tokens_in,
-        "tokens_out": tokens_out,
-        # Cached prompt tokens are reported beside tokens_in, not inside
-        # it, and billed at their own rates -- recorded separately so a
-        # cached turn's spend can be re-derived from the row alone.
-        "tokens_cache_read": int(usage.get("cache_read_input_tokens") or 0),
-        "tokens_cache_write": int(usage.get("cache_creation_input_tokens") or 0),
-    }
-    if cost_cents is not None:
-        usage_record["cost_cents"] = cost_cents
-    object_records.create_collection_record(
-        AI_USAGE_COLLECTION,
-        usage_record,
-        base_dir=_data_dir(),
-        roots=get_object_roots(),
-        actor=session.user_id,
-    )
-
-    await _send_json(send, {"status": "ok", "model": model, **result})
+    if error is None:
+        try:
+            done = finish_turn(result)
+        except Exception as exc:  # noqa: BLE001 -- the JSON path would 500 here
+            error = (500, f"The turn ran but could not be recorded: {exc}")
+        else:
+            await write("done", done)
+    if error is not None:
+        await write("error", {"status": "error", "error": error[1], "http_status": error[0]})
+    if not client_gone:
+        try:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _read_ai_prices_or_empty() -> list[dict[str, str]]:

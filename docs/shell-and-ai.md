@@ -110,6 +110,38 @@ message, so conversations resume. The server stays stateless about
 chats: `POST /api/ai/chat` accepts a `history` list, and what to
 remember is the client's choice.
 
+## Streaming
+
+`POST /api/ai/chat` with `"stream": true` answers in server-sent events,
+so the shell and Talk show the reply as it is written instead of after
+the whole turn. It is the same turn, not a second implementation:
+
+1. Every refusal that can happen before the provider is called (flag,
+   session, origin, body, model, tool names, attachments, missing key)
+   runs first and stays a plain JSON error with its real status.
+2. The turn runs in a worker thread through the same `object_ai.run_chat`
+   loop. Anthropic is asked for `stream: true`; its events are parsed as
+   they arrive and each text delta is forwarded to the browser as a
+   `text` event.
+3. When a round asks for tools, each tool's input is assembled from its
+   streamed fragments and parsed only once its block has stopped. Input
+   that does not parse into a JSON object is never dispatched: the model
+   gets an error result (`is_error`) and may retry. Valid calls dispatch
+   through the server's own routing with the caller's credentials, exactly
+   as on the JSON path, and each is reported as a `tool_call` event. Then
+   the next round streams.
+4. When the turn ends, it is priced and recorded by the same code as a JSON
+   turn, and the final `done` event carries the same object the JSON
+   endpoint returns. A failure mid-turn ends with an `error` event instead
+   (and, as on the JSON path, records nothing).
+
+Text events are a preview; `done.reply` is the answer (a refusal can
+arrive after some words streamed). A browser that disconnects mid-turn
+does not stop the turn: the provider is being paid either way, so it
+finishes, runs its tools and is recorded; only the writes to the closed
+connection are dropped. OpenAI turns are not streamed from OpenAI: each
+round's text arrives as one `text` event when the round finishes.
+
 ## When a Turn Stops Early
 
 The server reads each response's `stop_reason` before its content, and
