@@ -843,9 +843,9 @@ Success returns `201` with the same session-plus-one-time-token shape as other
 session mints. Any failure — unknown user, wrong password, disabled user or
 account — returns a uniform `401 Invalid credentials` after a short fixed
 delay, so callers cannot probe which accounts exist. The global rate limiter
-also applies. Password login availability (enabled flag plus at least one
-active user) counts as a non-admin identity path for permission enforcement
-readiness.
+also applies. Password login being enabled counts as a non-admin identity path for
+permission enforcement readiness, whether or not any user exists yet (a
+one-click box has none until its owner completes `/setup`).
 
 Repeated failures lock the identifier: after
 `DBBASIC_LOGIN_LOCKOUT_ATTEMPTS` failed attempts (default 5) within
@@ -1126,10 +1126,14 @@ when `readiness.can_enable_enforcement` is true. If readiness is blocked,
 `enforcement_blocked` is true. The explicit recovery/test override is
 `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`.
 
-Readiness currently requires an admin recovery token, a valid policy, an
-available non-admin identity path for identity-gated modes, and at least one
-allow grant for `role_based` policy. The accepted identity paths are trusted
-proxy headers, guarded session login for existing users, an already-active
+Readiness currently requires an admin recovery token, a readable identity
+store, a valid policy, and an available non-admin identity path for
+identity-gated modes. A `role_based` policy with no allow grants is not a
+blocker: enforced, it denies every non-admin request (the admin token still
+works), and `warnings` says so. The accepted identity paths are trusted
+proxy headers, guarded session login for existing users, password login
+(`DBBASIC_ENABLE_PASSWORD_LOGIN=true`, with or without users yet: the first
+one arrives through `/setup`, signup or the admin token), an already-active
 DBBASIC session, or a configured identity source (a valid
 `DBBASIC_IDENTITY_VERIFY_URL`, reported as `permissions.identity_source_configured`;
 an invalid URL does not count and nothing is fetched at startup).

@@ -74,8 +74,9 @@ def test_enforcement_not_requested_starts_quietly(blocked, monkeypatch, caplog):
 
 
 def test_admin_status_leads_with_the_blocked_enforcement(blocked, monkeypatch):
-    # An admin token alone does not unblock: the default policy grants
-    # non-admins nothing, so the blockers differ but the alert must be there.
+    # An admin token alone does not unblock: no sign-in path is configured
+    # (an empty policy alone would not block; it is enforced as deny-all, see
+    # test_fresh_box_enforcement), so the blockers differ but the alert must be there.
     monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", TOKEN)
     status, _, payload = request("/admin/status", headers=[("authorization", f"Token {TOKEN}")])
     assert status == 200

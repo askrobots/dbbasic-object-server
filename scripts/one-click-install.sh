@@ -12,8 +12,11 @@
 #      puts only its SHA-256 in /etc/dbbasic-setup-code.sha256 (cloud-init). It moves into the data
 #      directory, and until someone uses it at /setup the server answers nothing but /health and /setup
 #      (object_setup.py). No default login, and no password the box could hand out.
-#   2. password login on (setup makes one) and permission enforcement on, with the starter policy. The
-#      server only makes enforcement effective once an admin with a password exists, i.e. after setup.
+#   2. password login on (setup makes one) and permission enforcement on, with the starter policy, saved
+#      before the restart below. Enforcement is effective from that first start: password login counts as
+#      the sign-in path before any user exists, and until setup the gate above answers only /health and
+#      /setup (the admin token still works). A box with enforcement on and no usable sign-in path or admin
+#      token refuses to start rather than run open.
 #   3. HTTPS on the server's IP address, from Let's Encrypt, through Caddy: the setup code and the new
 #      password never cross the network in the clear. The server itself stays on 127.0.0.1:8001.
 #

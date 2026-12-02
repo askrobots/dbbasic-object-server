@@ -335,9 +335,14 @@ DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
 That flag is a request, not a blind switch. The server checks the same
-readiness blockers exposed by `/permissions/status`; if the policy is invalid or
-the default role-based policy has no grants, the route stays in audit/shadow
-mode and `permissions.enforcement_blocked` reports `true`. Because that state
+readiness blockers exposed by `/permissions/status`; if the admin token is
+missing, the policy is invalid, or no sign-in path is configured, the route
+stays in audit/shadow mode (served unenforced) and
+`permissions.enforcement_blocked` reports `true`. A policy with no grants does
+not block: it is enforced as deny-all for everyone but admins, which is how a
+fresh box starts until it has a policy (see
+[permissions-model.md](permissions-model.md#route-enforcement) for the fresh-box
+order). Because that state
 means customers are not fenced the way you asked, the server logs an `ERROR`
 and **refuses to start** while it lasts; fix the blockers, or set
 `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` to start unenforced on

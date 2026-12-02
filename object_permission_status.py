@@ -145,10 +145,11 @@ def readiness_status(
             blockers.append(
                 "Password access mode needs a password verifier before enforcement rollout."
             )
-        if access_mode == "role_based" and policy["allow_rules"] == 0:
-            blockers.append(
-                "Role-based policy has no allow grants; non-admin traffic will be denied."
-            )
+        # A role-based policy with no allow grants is NOT a blocker: enforced, it denies
+        # every non-admin request, which is the safe outcome, and it is the state of
+        # every fresh box before its first policy or package (the admin token is the way
+        # in). It blocked once, and a blocked enforcement used to run every request
+        # unenforced -- the open box this gate exists to prevent. status_warnings says it.
         if (
             identity is not None
             and access_mode in {"registered", "subscription", "role_based", "private"}
@@ -211,6 +212,11 @@ def status_warnings(
         )
     if identity["valid"] and identity["users"]["count"] == 0:
         warnings.append("No identity users are registered yet.")
+    if policy["valid"] and denies_all_non_admin(policy):
+        warnings.append(
+            "Role-based policy has no allow grants; non-admin traffic is denied "
+            "(save a policy with PUT /permissions/policy, or install packages)."
+        )
     if policy["valid"] and policy["access_mode"] == "public":
         warnings.append("Public access mode allows read/execute without identity.")
     return warnings
@@ -249,10 +255,20 @@ def _password_login_available(
     identity: Mapping[str, Any],
     permissions: Mapping[str, Any],
 ) -> bool:
-    return bool(
-        permissions.get("password_login_enabled")
-        and identity["users"]["active"] > 0
-    )
+    """Password login is a sign-in path as soon as it is on, users or not.
+
+    It used to require an active user, which made a one-click box (starter
+    policy, password login, enforcement, no users until the owner opens
+    /setup) "blocked" and, since 7994543, unable to start. The first user
+    arrives through /setup, signup or the admin token; until then
+    enforcement denies non-admins, which is what an empty box should do.
+    """
+    del identity
+    return bool(permissions.get("password_login_enabled"))
+
+
+def denies_all_non_admin(policy: Mapping[str, Any]) -> bool:
+    return policy.get("access_mode") == "role_based" and policy.get("allow_rules") == 0
 
 
 def coverage_status() -> dict[str, list[str]]:

@@ -6296,12 +6296,13 @@ def test_permissions_status_reports_default_policy_blocker(tmp_path, monkeypatch
     assert payload["readiness"] == {
         "can_enable_enforcement": False,
         "blockers": [
-            "Role-based policy has no allow grants; non-admin traffic will be denied.",
             "No non-admin identity path is available; enable trusted headers, "
             "guarded session login, password login, or create an active session "
             "before enforcement.",
         ],
     }
+    # An empty role-based policy is deny-all once enforced: said, not blocked.
+    assert any("no allow grants; non-admin traffic is denied" in w for w in payload["warnings"])
     assert "Permission enforcement is off." in payload["warnings"]
     assert "object execution and mutation routes" in payload["coverage"]["policy_checked"]
 
@@ -6321,12 +6322,13 @@ def test_permissions_status_reports_blocked_enforcement_request(tmp_path, monkey
     assert payload["readiness"] == {
         "can_enable_enforcement": False,
         "blockers": [
-            "Role-based policy has no allow grants; non-admin traffic will be denied.",
             "No non-admin identity path is available; enable trusted headers, "
             "guarded session login, password login, or create an active session "
             "before enforcement.",
         ],
     }
+    # An empty role-based policy is deny-all once enforced: said, not blocked.
+    assert any("no allow grants; non-admin traffic is denied" in w for w in payload["warnings"])
     assert (
         "Permission enforcement was requested but readiness checks blocked rollout."
         in payload["warnings"]

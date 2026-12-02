@@ -98,8 +98,10 @@ If the file does not exist, the server uses a conservative default:
 }
 ```
 
-That default has no allow grants, so enforcement readiness will block until a
-real policy is written. `object_permission_store.starter_policy_payload()`
+That default has no allow grants. With enforcement on it is enforced as
+deny-all: every non-admin request is refused, the admin token still works,
+and `/permissions/status` warns until a real policy is written (by you, or by
+installing packages). `object_permission_store.starter_policy_payload()`
 returns the documented starter policy for a fresh deployment: anonymous
 visitors can execute the public pages (`site_home`, `system_dashboard`,
 `system_write_probe`) and read the `dbbasic_probe` demo records; signed-in
@@ -272,7 +274,29 @@ enforcement is requested but blocked, the server logs an `ERROR` naming each
 blocker and the fix, and fails to start (the ASGI lifespan reports startup
 failed, so uvicorn exits). To start anyway, unenforced, set
 `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true`; the error is still
-logged and `GET /admin/status` leads with it in `alerts`. Not requesting
+logged and `GET /admin/status` leads with it in `alerts`. Be clear what that
+override means: while blocked, requests are checked and audited
+(`enforced: false`, `enforcement_blocked: true`) but **served as if no policy
+existed**, to anonymous callers too.
+
+Only states with no safe way to enforce block. A fresh box is not one of
+them: a policy that grants nothing is enforced as deny-all, and password
+login counts as a sign-in path before any user exists. The supported order
+for a fresh box with enforcement on:
+
+1. set `DBBASIC_ADMIN_TOKEN` (the way in while nobody else can sign in);
+2. turn on a sign-in path: `DBBASIC_ENABLE_PASSWORD_LOGIN=true`, trusted
+   headers, guarded session login, or an identity source;
+3. save a policy before the first start, e.g.
+   `object_permission_store.replace_policy(object_permission_store.starter_policy_payload(), base_dir=DATA_DIR)`
+   as `scripts/one-click-install.sh` does. Skipping it is safe: the box
+   starts deny-all and you save one later with `PUT /permissions/policy` or
+   by installing packages, using the admin token;
+4. start, and make the first admin through `/setup` (a one-click box, which
+   answers only `/health` and `/setup` until then) or with the admin token.
+
+Without step 1 or step 2 the server refuses to start and its message lists
+these steps. Not requesting
 enforcement is unaffected. `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`
 is a different, older override: it enforces despite the blockers.
 
@@ -285,7 +309,6 @@ blockers include:
 - unreadable identity store
 - invalid permission policy
 - `password` mode before a password verifier exists
-- `role_based` mode with no allow grants
 - private, registered, subscription, or role-based modes with no non-admin
   identity path
 
@@ -617,7 +640,9 @@ That endpoint summarizes the active mode flags, identity counts, persisted
 policy shape, covered route groups, blockers, and warnings. It is meant to be
 used before enabling enforcement on a live app. For identity-gated modes, one of
 these non-admin identity paths must exist before enforcement becomes effective:
-trusted proxy headers, guarded session login for existing users, an active
+trusted proxy headers, guarded session login for existing users, password
+login (`DBBASIC_ENABLE_PASSWORD_LOGIN=true`, counted before any user exists:
+the first one arrives through `/setup`, signup or the admin token), an active
 DBBASIC session, or a configured identity source (a valid
 `DBBASIC_IDENTITY_VERIFY_URL`; see below). The startup check counts an identity
 source as a sign-in path, so a deployment whose users sign in only through one is

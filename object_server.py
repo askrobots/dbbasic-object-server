@@ -14305,10 +14305,15 @@ def _permission_enforcement_block_reasons() -> list[str]:
 
 def _permission_enforcement_fix() -> str:
     return (
-        "Fix the listed blockers (e.g. save a permission policy with PUT /permissions/policy "
-        "or configure the admin token and an identity path; GET /permissions/status shows "
-        "each one), or unset "
+        "Fix the listed blockers (GET /permissions/status shows each one), or unset "
         f"{PERMISSION_ENFORCEMENT_ENV} to run without enforcement on purpose. "
+        "A fresh box starts enforced in this order, before the first start: set "
+        f"{ADMIN_TOKEN_ENV}; turn on a sign-in path ({PASSWORD_LOGIN_ENV}=true, "
+        "trusted headers, guarded session login or an identity source); save a policy "
+        "(object_permission_store.replace_policy(object_permission_store."
+        "starter_policy_payload(), base_dir=<data dir>), as scripts/one-click-install.sh "
+        "does; with none, every non-admin request is denied until one is saved); then "
+        "start, and make the first admin through /setup or with the admin token. "
         f"Emergency only: {PERMISSION_UNREADY_ENFORCEMENT_ENV}=true enforces despite the "
         f"blockers, and {ALLOW_BLOCKED_ENFORCEMENT_START_ENV}=true starts the server "
         "anyway, UNENFORCED."
@@ -14340,6 +14345,7 @@ def _note_blocked_permission_enforcement() -> str | None:
     except Exception:  # noqa: BLE001 - a diagnostic must not itself take the box down
         return None
     if problem is None:
+        _note_deny_all_enforcement()
         return None
     _LOG.error(problem)
     print(f"[dbbasic] ERROR: {problem}", file=sys.stderr)
@@ -14351,6 +14357,29 @@ def _note_blocked_permission_enforcement() -> str | None:
         )
         return None
     return f"Refusing to start: {problem}"
+
+
+def _note_deny_all_enforcement() -> None:
+    """At boot: say so when enforcement is on and the policy grants non-admins nothing.
+
+    That is a fresh box before its first policy or package, or a box whose
+    policy was emptied. It is enforced, so it is safe (every non-admin request
+    is denied; the admin token still works), but an operator who expected a
+    site to answer should hear why it does not.
+    """
+    try:
+        if not _permission_enforcement_enabled():
+            return
+        status = object_permission_status.policy_status(base_dir=_data_dir())
+    except Exception:  # noqa: BLE001 - a diagnostic must not itself take the box down
+        return
+    if object_permission_status.denies_all_non_admin(status):
+        print(
+            "[dbbasic] permission enforcement is on and the policy has no allow grants: every "
+            "non-admin request is denied until a policy is saved (PUT /permissions/policy) or "
+            "packages are installed; the admin token still works.",
+            file=sys.stderr,
+        )
 
 
 def _permission_subject(headers: dict[str, str]) -> object_permissions.PermissionSubject:
