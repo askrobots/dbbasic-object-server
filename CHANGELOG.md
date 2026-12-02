@@ -85,6 +85,15 @@ further findings are fixed below.
 - **Smaller ones**: odd characters in a sign-in header are refused instead
   of crashing the request; an AI chat attachment that is someone else's
   file no longer shows its name. `30c588c` `2868f7e`
+- **The admin's own pages keep working while something is broken.** With
+  the policy file invalid, the admin status page and the page that reads
+  the policy crashed for the admin token, just when an operator needs
+  them. The status page now answers with an alert, and reading the policy
+  returns the error and the file's text (admin token only) so it can be
+  repaired. Pages that need the policy or an unreadable users, sessions or
+  keys file answer 503 with the reason for the admin token, never a
+  crash. Every admin page is now tested in every broken state. Reported
+  by the Scroll operator console. `1faa042`
 - **Tests and docs**: websocket, MCP, AI chat tools and the feed are
   tested in each broken state; the docs describe all of the above.
   `eb4318f` `5dd0160` `47c4435`
