@@ -200,12 +200,14 @@ Response:
       "env": "DBBASIC_ENABLE_PACKAGE_INSTALLS"
     },
     "permission_enforcement": {
-      "enabled": false,
-      "requested": false,
-      "blocked": true,
+      "enabled": true,
+      "requested": true,
+      "blocked": false,
+      "mode": "enforced",
       "env": "DBBASIC_ENABLE_PERMISSION_ENFORCEMENT",
-      "blockers": ["Admin recovery token must be configured before enforcement rollout."],
-      "fix": "Fix the listed blockers ..."
+      "problems": ["No non-admin sign-in path: only the admin token and public grants reach this server."],
+      "blockers": ["No non-admin sign-in path: only the admin token and public grants reach this server."],
+      "fix": "GET /permissions/status (admin token) shows each problem. ..."
     },
     "identity": {
       "trusted_headers_enabled": false,
@@ -238,8 +240,9 @@ Response:
     }
   ],
   "permissions": {
-    "enforcement_enabled": false,
-    "audit_enabled": false,
+    "enforcement_enabled": true,
+    "audit_enabled": true,
+    "mode": "enforced",
     "readiness": {
       "ready": false
     },
@@ -249,13 +252,14 @@ Response:
 ```
 
 `alerts` is a list of sentences an operator must read first; it is empty when
-all is well. Today it carries one thing: permission enforcement was requested
-(`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`) but is blocked, so permissions
-are not being enforced. Under `capabilities.permission_enforcement`,
-`blockers` names each reason and `fix` says what to do. A server in that state
-does not start unless `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true`
-(see permissions-model.md), so you see this on a server someone chose to
-start anyway.
+all is well. It carries permission problems while enforcement is on
+("Permission enforcement is ON, and ..."; enforcement stays on, the sentence
+says what the problem does to which callers) and a missing or failing
+scheduled backup. Under `capabilities.permission_enforcement`, `mode` is
+`off`, `audit` or `enforced`, `problems` names each problem and `fix` says
+what to do. `blockers` is a deprecated alias of `problems`, and `blocked` is
+always `false` (a requested enforcement can no longer be blocked); both are
+kept for one release.
 
 If the server is degraded, the route may return `503` with the same response
 shape and `"status": "degraded"`. This route is admin-token gated because it
@@ -534,10 +538,14 @@ Response:
     "enforcement_enabled": true,
     "enforcement_requested": true,
     "enforcement_blocked": false,
-    "audit_enabled": true
+    "audit_enabled": true,
+    "mode": "enforced"
   }
 }
 ```
+
+`mode` is `off`, `audit` or `enforced`. `enforcement_blocked` is deprecated
+and always `false`; it is kept for one release.
 
 Current auth methods are:
 
@@ -1092,6 +1100,7 @@ Response:
     "enforcement_blocked": false,
     "allow_unready_enforcement": false,
     "audit_enabled": true,
+    "mode": "audit",
     "trusted_headers_enabled": false,
     "require_known_identity_users": true,
     "admin_token_configured": true,
@@ -1120,13 +1129,14 @@ Response:
 ```
 
 This endpoint is intentionally read-only. `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`
-requests enforcement, but the server only makes `enforcement_enabled` effective
-when `readiness.can_enable_enforcement` is true. If readiness is blocked,
-`enforcement_requested` is true, `enforcement_enabled` is false, and
-`enforcement_blocked` is true. The explicit recovery/test override is
-`DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`.
+turns enforcement on, always: `enforcement_enabled` equals
+`enforcement_requested`, and `mode` is `enforced`. Readiness is advisory and
+never switches enforcement off (it used to, and the box then served every
+request unenforced). `enforcement_blocked` is deprecated and always `false`;
+`allow_unready_enforcement` reports a `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT`
+setting that no longer does anything. Both are kept for one release.
 
-Readiness currently requires an admin recovery token, a readable identity
+Readiness lists what would hurt with enforcement on. It currently checks for an admin recovery token, a readable identity
 store, a valid policy, and an available non-admin identity path for
 identity-gated modes. A `role_based` policy with no allow grants is not a
 blocker: enforced, it denies every non-admin request (the admin token still
@@ -1209,13 +1219,26 @@ when explicitly requested:
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
-The request becomes effective only when `/permissions/status` reports no
-readiness blockers, unless `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`
-is also set. When enforcement is effective, denied route checks return the
+Enforcement is always effective once requested; readiness problems reported
+by `/permissions/status` never switch it off. Denied route checks return the
 `http_status`, `reason`, and `code` from the permission decision before object
 source, state, logs, versions, execution, or collection-record data work runs.
 
-Audit-only mode records the same decisions without changing responses:
+Two refusals come from the state of the box rather than the policy, and only
+while enforcement is on:
+
+- `503` `{"code": "permission_policy_unavailable", "error": "Permissions are
+  temporarily unavailable; the operator has been alerted."}` when the policy
+  file is invalid or unreadable. Only an admin-token caller also gets
+  `error_detail` (the parse error); the admin token is decided without the
+  policy, so it still reads, runs and can `PUT /permissions/policy`.
+- `503` `{"code": "identity_store_unavailable", "retry_after": 2}` with a
+  `Retry-After: 2` header when a request carries a session or API key and the
+  identity store cannot be read. A request without a credential is anonymous
+  and the policy decides.
+
+Audit-only mode records the same decisions without changing responses (it
+serves exactly what no permission flag serves, admin gates included):
 
 ```text
 DBBASIC_ENABLE_PERMISSION_AUDIT=true
@@ -1676,6 +1699,15 @@ reason, `full_scan_count`, `index_count`, and up to five record ids under
 throttles itself (one row per collection per minute, 200 per process) so it
 cannot push failed-login rows out of the cap. See
 [permissions-model.md](permissions-model.md#row-filter-index).
+
+A fourth kind, `permission_readiness` (`GET /admin/ops?kind=permission_readiness`),
+is written when permission enforcement or audit is on and the set of
+permission problems changes after startup (the last session expired, the
+identity store became unreadable, the policy file broke, or one of those
+cleared). The server re-checks at most once a minute per process; each row
+carries `mode`, the current `problems`, and what `appeared` or `cleared`.
+Problems never switch enforcement off; the row is the record of when the box
+started answering `401`/`403`/`503` for a reason other than the policy.
 
 ## MCP Endpoint
 

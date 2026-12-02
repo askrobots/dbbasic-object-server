@@ -263,26 +263,64 @@ editing mature.
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
-That flag requests enforcement. The server only makes it effective when the
-readiness checks from `/permissions/status` pass.
+**Requested enforcement is always enforced.** With that flag set, every
+request is decided by the policy, from the first request to the last. There
+are three modes, and `permissions.mode` in `/permissions/status`, `/identity`
+and `/admin/status` names the one in force:
 
-**A blocked request is loud, and the server refuses to start.** Asking for
-enforcement and silently not getting it leaves every request unenforced while
-the operator believes customers are fenced to their own data (the sandbox
-simulation found it visible only in `/identity`). So at startup, when
-enforcement is requested but blocked, the server logs an `ERROR` naming each
-blocker and the fix, and fails to start (the ASGI lifespan reports startup
-failed, so uvicorn exits). To start anyway, unenforced, set
-`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true`; the error is still
-logged and `GET /admin/status` leads with it in `alerts`. Be clear what that
-override means: while blocked, requests are checked and audited
-(`enforced: false`, `enforcement_blocked: true`) but **served as if no policy
-existed**, to anonymous callers too.
+| `mode` | Flags | What requests get |
+|---|---|---|
+| `off` | neither | objects open per route rules, collection data admin-gated, no audit |
+| `audit` | `DBBASIC_ENABLE_PERMISSION_AUDIT=true` alone | the same as `off`; every decision is logged with `enforced: false` |
+| `enforced` | `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` | every decision applied (and audited) |
 
-Only states with no safe way to enforce block. A fresh box is not one of
-them: a policy that grants nothing is enforced as deny-all, and password
-login counts as a sign-in path before any user exists. The supported order
-for a fresh box with enforcement on:
+Shadow (audit) mode exists only when you ask for it. It used to be a
+fallback as well: the readiness checks below ran on every request, and while
+any of them failed a requested enforcement was quietly switched off, so the
+request was decided, logged and **served anyway**, to anonymous callers too.
+A box that started fenced went open at runtime when its last session
+expired, its last user was disabled, its users file became unreadable or its
+policy file was corrupted. Nothing does that any more.
+
+**Readiness problems are reported, not acted on by opening.** Each one is
+handled by what the enforced request path does about it:
+
+| Problem | What non-admin requests get | Way back in |
+|---|---|---|
+| no admin token (`DBBASIC_ADMIN_TOKEN`) | the policy's decisions; nobody can use the admin APIs over HTTP | the server refuses to start without one (below) |
+| identity store unreadable (`data/identity/*.tsv`) | a request carrying a session or API key: `503` `identity_store_unavailable` with `Retry-After`; a request without one: what the policy grants anonymous callers | fix the file on the box; the admin token still works for diagnosis |
+| policy invalid or unreadable | `503` `permission_policy_unavailable`; the parse error is shown only to the admin token | `PUT /permissions/policy` with the admin token, or the shell |
+| `password` access mode (no verifier exists) | `401` unless an explicit allow rule matches | `PUT /permissions/policy` with another mode |
+| no non-admin sign-in path (the last session expired, the last user was disabled, none configured) | anonymous: what the policy grants anonymous callers, the rest `401`/`403` | the admin token: create users and mint sessions; `/setup` on a waiting one-click box; turn on a sign-in path and restart |
+
+The admin token is decided before the policy is read, so it reads, runs and
+repairs while the policy file is broken. An admin-role user signed in with a
+session is not the admin token: their role is named in the policy, so they
+wait for the repair like everyone else.
+
+At startup the server logs a `WARNING` naming each problem and the fix, and
+`GET /admin/status` leads with it in `alerts` ("Permission enforcement is ON,
+and ..."). After startup, at most once a minute per process, the server
+re-checks: a new problem is logged as an `ERROR`, a cleared one as `INFO`,
+and each change is an ops-log row (`GET /admin/ops?kind=permission_readiness`).
+
+**The one refusal: no admin token.** Enforcement without
+`DBBASIC_ADMIN_TOKEN` refuses to start (the ASGI lifespan reports startup
+failed, so uvicorn exits): the token is the way in for every other problem,
+and the only way to repair a broken policy over HTTP. For one release,
+`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` starts it anyway,
+**enforced**, with a startup line saying so; the repair for any problem is
+then the shell. It used to start the server unenforced, and no longer does;
+it goes away in a later release. To serve without enforcement on purpose,
+set `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` and
+`DBBASIC_ENABLE_PERMISSION_AUDIT=true`.
+
+`DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT` no longer does anything (it
+used to force enforcement despite the readiness checks, which is now what
+always happens); the server says so at startup. Remove it.
+
+A fresh box is enforced from its first request. The supported order for a
+fresh box with enforcement on:
 
 1. set `DBBASIC_ADMIN_TOKEN` (the way in while nobody else can sign in);
 2. turn on a sign-in path: `DBBASIC_ENABLE_PASSWORD_LOGIN=true`, trusted
@@ -296,44 +334,26 @@ for a fresh box with enforcement on:
 4. start, and make the first admin through `/setup` (a one-click box, which
    answers only `/health` and `/setup` until then) or with the admin token.
 
-Without step 1 or step 2 the server refuses to start and its message lists
-these steps. Not requesting
-enforcement is unaffected. `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`
-is a different, older override: it enforces despite the blockers.
+Without step 1 the server refuses to start. Without step 2 it starts
+enforced with a warning: only the admin token and public grants get in.
 
-If recovery, identity, or
-policy readiness is incomplete, the request stays in audit/shadow mode and
-responses continue to follow the pre-enforcement route behavior. Current
-blockers include:
-
-- no admin recovery token
-- unreadable identity store
-- invalid permission policy
-- `password` mode before a password verifier exists
-- private, registered, subscription, or role-based modes with no non-admin
-  identity path
-
-Operators can see this through:
+Operators can see the state through:
 
 ```json
 {
   "permissions": {
+    "mode": "enforced",
     "enforcement_requested": true,
-    "enforcement_enabled": false,
-    "enforcement_blocked": true
+    "enforcement_enabled": true,
+    "enforcement_blocked": false
   }
 }
 ```
 
-The explicit recovery/test override is:
+`enforcement_blocked` is always `false` now and is kept for one release for
+clients that read it.
 
-```text
-DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true
-```
-
-Do not use that override as a normal production setting.
-
-When enforcement is effective, protected routes call the same decision engine
+When enforcement is on, protected routes call the same decision engine
 before serving or executing data:
 
 ```mermaid
@@ -439,8 +459,13 @@ Audit-only mode logs decisions without blocking the request:
 DBBASIC_ENABLE_PERMISSION_AUDIT=true
 ```
 
-That is useful before turning enforcement on for a live app. Enforcement also
-writes audit entries.
+It serves exactly what `off` serves: collection records, record detail,
+search and user files still need the admin token, as they do with no
+permission flag at all; objects answer per their route rules. (Until this
+release, turning the audit log on skipped those admin gates and served every
+row to anyone, so the observer changed what was served.) That is useful
+before turning enforcement on for a live app. Enforcement also writes audit
+entries.
 
 The audit log is bounded like object logs. When `data/permissions/audit.jsonl`
 reaches `DBBASIC_PERMISSION_AUDIT_MAX_BYTES` (default `10485760`; `0` or less
@@ -638,16 +663,19 @@ Authorization: Token <admin-token>
 ```
 
 That endpoint summarizes the active mode flags, identity counts, persisted
-policy shape, covered route groups, blockers, and warnings. It is meant to be
-used before enabling enforcement on a live app. For identity-gated modes, one of
-these non-admin identity paths must exist before enforcement becomes effective:
+policy shape, covered route groups, readiness, and warnings. Readiness is
+advisory: it says what would hurt if enforcement were on now (or, when it is
+on, what is hurting), and never switches enforcement on or off. It is meant
+to be read before enabling enforcement on a live app. For identity-gated
+modes, one of these non-admin identity paths should exist, or only the admin
+token and public grants get in:
 trusted proxy headers, guarded session login for existing users, password
 login (`DBBASIC_ENABLE_PASSWORD_LOGIN=true`, counted before any user exists:
 the first one arrives through `/setup`, signup or the admin token), an active
 DBBASIC session, or a configured identity source (a valid
 `DBBASIC_IDENTITY_VERIFY_URL`; see below). The startup check counts an identity
-source as a sign-in path, so a deployment whose users sign in only through one is
-not "blocked". A verify URL that is set but invalid (not `http://` or `https://`,
+source as a sign-in path, so a deployment whose users sign in only through one
+reports no problem. A verify URL that is set but invalid (not `http://` or `https://`,
 or empty) does not count, and the server makes no network call at startup to
 check that the verifier answers.
 

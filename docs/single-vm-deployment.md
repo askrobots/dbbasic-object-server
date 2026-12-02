@@ -218,7 +218,6 @@ DBBASIC_RATE_LIMIT_WINDOW_SECONDS=60
 DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS=true
 DBBASIC_ENABLE_PERMISSION_AUDIT=false
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false
-DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=false
 DBBASIC_PERMISSION_TRUST_HEADERS=false
 DBBASIC_ENABLE_SESSION_LOGIN=false
 DBBASIC_SESSION_LOGIN_TOKEN=
@@ -334,27 +333,31 @@ Request blocking only after the persisted policy and auth gateway are confirmed:
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
-That flag is a request, not a blind switch. The server checks the same
-readiness blockers exposed by `/permissions/status`; if the admin token is
-missing, the policy is invalid, or no sign-in path is configured, the route
-stays in audit/shadow mode (served unenforced) and
-`permissions.enforcement_blocked` reports `true`. A policy with no grants does
-not block: it is enforced as deny-all for everyone but admins, which is how a
-fresh box starts until it has a policy (see
-[permissions-model.md](permissions-model.md#route-enforcement) for the fresh-box
-order). Because that state
-means customers are not fenced the way you asked, the server logs an `ERROR`
-and **refuses to start** while it lasts; fix the blockers, or set
-`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` to start unenforced on
-purpose (`GET /admin/status` then shows the reason under `alerts`).
+Once set, enforcement is always effective: every request is decided by the
+policy, and `permissions.mode` in `/permissions/status` reads `enforced`. The
+readiness checks in `/permissions/status` are advisory. A problem while
+enforced never opens the box; it shows in what the affected callers get:
+a corrupt or unreadable policy answers `503 permission_policy_unavailable` to
+everyone but the admin token (which can repair it with
+`PUT /permissions/policy`), an unreadable identity store answers
+`503 identity_store_unavailable` to signed-in callers, and with no sign-in
+path only the admin token and public grants get in. The server logs a
+`WARNING` for each problem at startup, `GET /admin/status` leads with it
+under `alerts`, and a problem that appears later is logged as an `ERROR`
+and recorded in `GET /admin/ops?kind=permission_readiness`. A policy with no
+grants is enforced as deny-all for everyone but admins, which is how a fresh
+box starts until it has a policy (see
+[permissions-model.md](permissions-model.md#route-enforcement) for the
+fresh-box order).
 
-For manual recovery or a narrow test, the readiness guard can be bypassed:
-
-```text
-DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true
-```
-
-Do not leave that override enabled on public staging.
+The one thing enforcement refuses to start without is
+`DBBASIC_ADMIN_TOKEN`, the way in for every other problem. For one release
+`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` starts without it,
+still enforced (it used to start the server unenforced, and no longer does).
+`DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT` no longer does anything;
+remove it. To run without enforcement on purpose, leave
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` and use
+`DBBASIC_ENABLE_PERMISSION_AUDIT=true` to watch decisions.
 
 `DBBASIC_PERMISSION_TRUST_HEADERS=true` is only appropriate when a trusted proxy
 or auth gateway strips client-supplied identity headers and writes fresh

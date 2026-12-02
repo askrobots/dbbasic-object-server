@@ -237,13 +237,18 @@ Per-customer limits for those users, all in `.env` (`0` turns one off):
 cannot fill the shared 8 slots), `DBBASIC_USER_MAX_OBJECTS` (100),
 `DBBASIC_USER_MAX_STATE_BYTES` (5 MiB per object) and
 `DBBASIC_USER_MAX_FILES_BYTES` (100 MiB per user). If you set
-`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` and enforcement is blocked (no
-admin token, an invalid policy, or no sign-in path such as
-`DBBASIC_ENABLE_PASSWORD_LOGIN=true`), the container exits at startup with the
-reason in its log; fix it, or set
-`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` to run unenforced on
-purpose. An empty data directory with no policy yet is not blocked: it starts
-enforced as deny-all, and the admin token bootstraps it.
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`, every request is enforced,
+whatever else is wrong: an invalid policy answers `503` to everyone but the
+admin token (which repairs it with `PUT /permissions/policy`), and with no
+sign-in path such as `DBBASIC_ENABLE_PASSWORD_LOGIN=true` only the admin
+token and public grants get in. Each problem is a `WARNING` in the container
+log at startup and an alert in `GET /admin/status`. The entrypoint always
+provides an admin token, the one thing enforcement refuses to start without.
+An empty data directory with no policy yet starts enforced as deny-all, and
+the admin token bootstraps it. `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT`
+no longer runs the container unenforced; to do that on purpose, set
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` (and
+`DBBASIC_ENABLE_PERMISSION_AUDIT=true` to watch decisions).
 
 Details: [`single-vm-deployment.md`](single-vm-deployment.md#user-objects-and-external-identity)
 and [`permissions-model.md`](permissions-model.md#identity-sources).

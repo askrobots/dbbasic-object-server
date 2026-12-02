@@ -4057,13 +4057,12 @@ The public server can enforce the persisted policy against object routes and col
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
-That flag requests enforcement. The server only makes it effective when the readiness checks from `/permissions/status` pass. If recovery, identity, or policy readiness is incomplete, the request stays in audit/shadow mode and responses continue to follow the pre-enforcement route behavior. Current blockers include:
+That flag turns enforcement on, always: every request is decided by the policy. The readiness checks from `/permissions/status` are advisory; a problem never switches enforcement off (it used to, and the box then served every request unenforced). Each problem is handled by what the enforced request path does: an invalid or unreadable policy answers 503 `permission_policy_unavailable` to everyone but the admin token, an unreadable identity store answers 503 `identity_store_unavailable` to signed-in callers, and with no sign-in path only the admin token and public grants get in. Problems that readiness reports include:
 
 - no admin recovery token
 - unreadable identity store
 - invalid permission policy
 - `password` mode before a password verifier exists
-- `role_based` mode with no allow grants
 - private, registered, subscription, or role-based modes with no non-admin identity path
 
 Operators can see this through:
@@ -4071,20 +4070,17 @@ Operators can see this through:
 ```json
 {
   ""permissions"": {
+    ""mode"": ""enforced"",
     ""enforcement_requested"": true,
-    ""enforcement_enabled"": false,
-    ""enforcement_blocked"": true
+    ""enforcement_enabled"": true,
+    ""enforcement_blocked"": false
   }
 }
 ```
 
-The explicit recovery/test override is:
-
-```text
-DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true
-```
-
-Do not use that override as a normal production setting.
+`enforcement_blocked` is always false now and is kept for one release.
+`DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT` no longer does anything; remove it.
+Enforcement without `DBBASIC_ADMIN_TOKEN` refuses to start.
 
 When enforcement is effective, protected routes call the same decision engine before serving or executing data:
 
@@ -5081,7 +5077,6 @@ DBBASIC_RATE_LIMIT_WINDOW_SECONDS=60
 DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS=true
 DBBASIC_ENABLE_PERMISSION_AUDIT=false
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false
-DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=false
 DBBASIC_PERMISSION_TRUST_HEADERS=false
 DBBASIC_ENABLE_SESSION_LOGIN=false
 DBBASIC_SESSION_LOGIN_TOKEN=
@@ -5168,18 +5163,12 @@ Request blocking only after the persisted policy and auth gateway are confirmed:
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
-That flag is a request, not a blind switch. The server checks the same
-readiness blockers exposed by `/permissions/status`; if the policy is invalid or
-the default role-based policy has no grants, the route stays in audit/shadow
-mode and `permissions.enforcement_blocked` reports `true`.
-
-For manual recovery or a narrow test, the readiness guard can be bypassed:
-
-```text
-DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true
-```
-
-Do not leave that override enabled on public staging.
+Once set, enforcement is always effective: every request is decided by the
+policy, and `permissions.mode` reads `enforced`. The readiness checks in
+`/permissions/status` are advisory and never open the box: an invalid policy
+answers 503 to everyone but the admin token (which can repair it with
+`PUT /permissions/policy`), and `GET /admin/status` leads with the problem
+under `alerts`. Enforcement refuses to start only without `DBBASIC_ADMIN_TOKEN`.
 
 `DBBASIC_PERMISSION_TRUST_HEADERS=true` is only appropriate when a trusted proxy
 or auth gateway strips client-supplied identity headers and writes fresh
@@ -6625,7 +6614,8 @@ Response:
     ""enforcement_enabled"": true,
     ""enforcement_requested"": true,
     ""enforcement_blocked"": false,
-    ""audit_enabled"": true
+    ""audit_enabled"": true,
+    ""mode"": ""enforced""
   }
 }
 ```
@@ -7045,11 +7035,10 @@ Response:
 ```
 
 This endpoint is intentionally read-only. `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`
-requests enforcement, but the server only makes `enforcement_enabled` effective
-when `readiness.can_enable_enforcement` is true. If readiness is blocked,
-`enforcement_requested` is true, `enforcement_enabled` is false, and
-`enforcement_blocked` is true. The explicit recovery/test override is
-`DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`.
+turns enforcement on, always: `enforcement_enabled` equals
+`enforcement_requested`, and `mode` is `enforced`. Readiness is advisory and
+never switches enforcement off. `enforcement_blocked` is deprecated and always
+false, kept for one release.
 
 Readiness currently requires an admin recovery token, a valid policy, an
 available non-admin identity path for identity-gated modes, and at least one
@@ -7128,9 +7117,11 @@ when explicitly requested:
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
-The request becomes effective only when `/permissions/status` reports no
-readiness blockers, unless `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT=true`
-is also set. When enforcement is effective, denied route checks return the
+Enforcement is always effective once requested; readiness problems never
+switch it off. An invalid or unreadable policy answers 503
+`permission_policy_unavailable` to everyone but the admin token, and a request
+carrying a credential the unreadable identity store cannot check answers 503
+`identity_store_unavailable`. Denied route checks return the
 `http_status`, `reason`, and `code` from the permission decision before object
 source, state, logs, versions, execution, or collection-record data work runs.
 
