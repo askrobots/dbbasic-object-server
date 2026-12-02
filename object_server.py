@@ -9178,13 +9178,22 @@ async def _handle_ai_chat(
         }
         if cost_cents is not None:
             usage_record["cost_cents"] = cost_cents
-        object_records.create_collection_record(
-            AI_USAGE_COLLECTION,
-            usage_record,
-            base_dir=_data_dir(),
-            roots=get_object_roots(),
-            actor=session.user_id,
-        )
+        try:
+            object_records.create_collection_record(
+                AI_USAGE_COLLECTION,
+                usage_record,
+                base_dir=_data_dir(),
+                roots=get_object_roots(),
+                actor=session.user_id,
+            )
+        except Exception as exc:
+            # Recording usage is bookkeeping: the provider call already
+            # happened and the user is owed the reply. Say so loudly in the
+            # log (a missing row is lost spend data) but never fail the chat.
+            _LOG.warning(
+                "ai_usage row not recorded for user %s (%s:%s): %s: %s",
+                session.user_id, service, model_name, type(exc).__name__, exc,
+            )
 
         return {"status": "ok", "model": model, **result}
 
