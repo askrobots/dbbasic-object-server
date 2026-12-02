@@ -83,6 +83,24 @@ and OpenAI models get no effort field; they use their own default. The
 server never sends `temperature`, `top_p`, `top_k` or a thinking budget:
 Claude Haiku 5.5 thinks adaptively by default and refuses those.
 
+### Strict Tool Schemas
+
+On the same models (Claude 4.6+), every offered tool whose input schema
+can be *closed* is sent with `"strict": true`, so the provider guarantees
+the call's input matches the schema. Closing means every object lists its
+properties, sets `additionalProperties: false` and has a `required` list;
+the server makes that copy (the MCP catalog is not changed), moving any
+`default` into the description because the server's tool routing applies
+defaults itself.
+
+Five tools take a free-form object and so stay non-strict: `create_record`
+(`record`), `update_record` (`changes`), `list_records` (`where`),
+`execute_object` (`payload`) and `update_schema` (`schema`). Closing those
+would refuse the very fields the tools exist to carry. Every other tool in
+the catalog -- including `create_object`, `update_object_source`,
+`global_search`, `get_record` and `read_page` -- is strict. OpenAI tool
+definitions are unchanged.
+
 ## Conversation Memory
 
 The shell logs every exchange to the `shell_commands` collection (your

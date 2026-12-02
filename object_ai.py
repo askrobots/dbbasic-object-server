@@ -113,6 +113,85 @@ def model_supports_effort(service: str, model: str) -> bool:
     return version is not None and version >= (4, 6)
 
 
+def model_supports_strict_tools(service: str, model: str) -> bool:
+    """Whether to mark eligible tools ``strict``. Same family gate as
+    effort, for the same reason: an id this module cannot place gets the
+    request shape it always got."""
+    return model_supports_effort(service, model)
+
+
+# Strict tool use makes the provider guarantee that a tool call's input
+# matches the tool's input_schema, which needs a CLOSED schema: every
+# object lists its properties, sets additionalProperties: false and has a
+# required list. MCP catalog schemas are written for humans and agents and
+# several take a free-form object (create_record's ``record``,
+# update_record's ``changes``, list_records' ``where``, execute_object's
+# ``payload``, update_schema's ``schema``) -- those cannot be closed
+# without rejecting the very fields the tool exists to carry, so those
+# tools stay non-strict. A closed copy is made only from the keywords
+# below; anything else in a schema leaves its tool non-strict rather than
+# risk a request the provider refuses. ``default`` is dropped from the
+# copy (the server's tool routing applies its own defaults when an
+# optional field is absent) and kept, readable, in the description.
+_STRICT_KEYWORDS = frozenset({"type", "description", "properties", "required", "enum",
+                              "items", "default", "additionalProperties"})
+
+
+def strict_input_schema(schema: Any) -> dict[str, Any] | None:
+    """A strict-ready copy of a tool input schema, or None if it cannot be
+    closed without changing what the tool accepts."""
+    if not isinstance(schema, dict) or set(schema) - _STRICT_KEYWORDS:
+        return None
+    if schema.get("additionalProperties") not in (None, False):
+        return None
+    kind = schema.get("type")
+    out: dict[str, Any] = {key: schema[key] for key in ("type", "enum") if key in schema}
+    description = schema.get("description")
+    if "default" in schema:
+        note = f"Default: {json.dumps(schema['default'])}."
+        if not description or "default" not in description.lower():
+            description = f"{description.rstrip('.')}. {note}" if description else note
+    if description:
+        out["description"] = description
+    if kind == "object":
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            return None   # a free-form object cannot be closed
+        closed = {}
+        for name, prop in properties.items():
+            sub = strict_input_schema(prop)
+            if sub is None:
+                return None
+            closed[name] = sub
+        required = schema.get("required") or []
+        if not isinstance(required, list) or any(name not in properties for name in required):
+            return None
+        out["properties"] = closed
+        out["required"] = list(required)
+        out["additionalProperties"] = False
+    elif kind == "array":
+        items = strict_input_schema(schema.get("items"))
+        if items is None:
+            return None
+        out["items"] = items
+    elif kind not in ("string", "integer", "number", "boolean"):
+        return None
+    return out
+
+
+def with_strict_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Anthropic tool definitions with ``strict: true`` on every tool whose
+    input schema can be closed (strict_input_schema); the rest unchanged."""
+    out = []
+    for tool in tools:
+        closed = strict_input_schema(tool.get("input_schema"))
+        if closed is None:
+            out.append(tool)
+        else:
+            out.append({**tool, "input_schema": closed, "strict": True})
+    return out
+
+
 def resolve_max_tokens(
     requested: Any = None,
     *,
@@ -277,6 +356,8 @@ def run_chat(
     rounds = max(1, min(int(max_rounds), MAX_ROUNDS_LIMIT))
 
     if service == "anthropic":
+        if tools and model_supports_strict_tools(service, model):
+            tools = with_strict_tools(tools)
         provider = _AnthropicProvider(
             key, model, system, tools or [], max_tokens, context=context, cache=cache,
             effort=effort if effort and model_supports_effort(service, model) else None,
