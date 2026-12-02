@@ -5723,21 +5723,29 @@ def test_collection_records_enforcement_returns_payment_required(tmp_path, monke
     assert payload == {"status": "error", "error": "subscription required", "code": "payment_required"}
 
 
-def test_collection_records_audit_mode_logs_without_filtering(tmp_path, monkeypatch):
+def test_collection_records_audit_mode_logs_and_keeps_the_off_mode_admin_gate(tmp_path, monkeypatch):
+    """Audit mode serves what "off" serves. It used to serve every row to anyone
+    (the audit branch skipped the admin gate); the decision is still logged."""
     data_dir = tmp_path / "data"
     write_records(data_dir, "contacts", "id\tname\n1\tAlice\n")
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
     monkeypatch.setenv(object_server.PERMISSION_AUDIT_ENV, "true")
+    monkeypatch.delenv("DBBASIC_ADMIN_TOKEN", raising=False)
 
     status, _, payload = request("/collections/contacts/records")
 
-    assert status == 200
-    assert payload["records"] == [{"id": "1", "name": "Alice"}]
+    assert status == 403
+    assert payload == {"status": "error", "error": "Collection records require DBBASIC_ADMIN_TOKEN."}
     entry = object_permission_audit.get_permission_audit(data_dir)[-1]
     assert entry["collection"] == "contacts"
     assert entry["action"] == "read"
     assert entry["decision"]["allowed"] is False
     assert entry["enforced"] is False
+
+    enable_admin_token(monkeypatch)
+    status, _, payload = request("/collections/contacts/records", headers=auth_headers())
+    assert status == 200
+    assert payload["records"] == [{"id": "1", "name": "Alice"}]  # unfiltered, as in off mode
 
 
 def test_schema_list_requires_admin_token_configuration(tmp_path, monkeypatch):

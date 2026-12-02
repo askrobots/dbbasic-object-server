@@ -8193,13 +8193,11 @@ async def _user_file_allowed(
             method=method,
             record=record,
         )
-        return permission_check is not None
-    gate_error = _admin_token_gate_error(headers, f"Files require {ADMIN_TOKEN_ENV}.")
-    if gate_error is not None:
-        status, message = gate_error
-        await _send_json(send, {"status": "error", "error": message}, status=status)
-        return False
-    return True
+        if permission_check is None:
+            return False
+        if permission_check["enforced"]:
+            return True
+    return not await _send_unenforced_gate_error(send, headers, f"Files require {ADMIN_TOKEN_ENV}.")
 
 
 async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any]) -> bool:
@@ -9579,20 +9577,24 @@ async def _handle_search(
 
     subject = None
     policy = None
-    enforced = False
+    enforced = _permission_enforcement_enabled()
+    # Not enforced (off or audit): the off-mode admin gate decides. In audit
+    # mode a refused request is still decided per collection and logged below.
+    gate_error = None
+    if not enforced:
+        gate_error = _admin_token_gate_error(headers, f"Search requires {ADMIN_TOKEN_ENV}.")
     if _permission_checks_enabled():
         subject = _permission_subject(headers)
-        enforced = _permission_enforcement_enabled()
         policy, policy_error = _load_policy_for_request(headers)
         if policy is None:
-            await _send_policy_unavailable(send, headers, policy_error or "")
-            return
-    else:
-        gate_error = _admin_token_gate_error(headers, f"Search requires {ADMIN_TOKEN_ENV}.")
-        if gate_error is not None:
-            status, message = gate_error
-            await _send_json(send, {"status": "error", "error": message}, status=status)
-            return
+            if enforced:
+                await _send_policy_unavailable(send, headers, policy_error or "")
+                return
+            subject = None  # audit only, nothing to decide against
+    if gate_error is not None and subject is None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
 
     results: dict[str, list[dict[str, str]]] = {}
     warnings: list[str] = []
@@ -9632,6 +9634,8 @@ async def _handle_search(
             )
             if enforced and not decision.allowed:
                 continue
+        if gate_error is not None:
+            continue  # audit mode, refused by the admin gate: logged, nothing read
 
         row_filtered = subject is not None and policy is not None and enforced
         row_read = None
@@ -9661,6 +9665,11 @@ async def _handle_search(
         matches = object_search.search_records(records, search_query, config, limit=limit)
         results[name] = matches
         total += len(matches)
+
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
 
     payload: dict[str, Any] = {
         "status": "ok",
@@ -9784,17 +9793,11 @@ async def _handle_collection_records_get(
         )
         if permission_check is None:
             return
-    else:
-        gate_error = _admin_token_gate_error(
-            headers,
-            f"Collection records require {ADMIN_TOKEN_ENV}.",
-        )
-        if gate_error is not None:
-            status, message = gate_error
-            await _send_json(send, {"status": "error", "error": message}, status=status)
-            return
-
     enforced = permission_check is not None and permission_check["enforced"]
+    if not enforced and await _send_unenforced_gate_error(
+        send, headers, f"Collection records require {ADMIN_TOKEN_ENV}."
+    ):
+        return
 
     row_read = None
     try:
@@ -10655,7 +10658,9 @@ async def _handle_collection_record_get(
     record_id: str,
     headers: dict[str, str],
 ) -> None:
-    if not _permission_checks_enabled():
+    if not _permission_enforcement_enabled():
+        # Off and audit alike (see _send_unenforced_gate_error); audit mode
+        # still logs the decision for the callers who pass.
         gate_error = _admin_token_gate_error(
             headers,
             f"Collection record detail requires {ADMIN_TOKEN_ENV}.",
@@ -15364,6 +15369,28 @@ def _event_retention_query_int(
         return default
     value = _query_int(query, key, default=0, minimum=0, maximum=maximum)
     return value or None
+
+
+async def _send_unenforced_gate_error(
+    send, headers: dict[str, str], missing_token_message: str
+) -> bool:
+    """The "off" mode admin gate, for a request that is not enforced. Sends the
+    refusal and returns True when the caller may not pass.
+
+    Audit mode must serve exactly what "off" serves. The handlers below used
+    to take the permission-check branch whenever checks were on (audit or
+    enforced) and the admin gate only when they were off, so turning the
+    audit LOG on removed the admin gate from collection reads, record detail,
+    search and user files, and served every row to anyone. They now write
+    the audit entry and then apply this gate when the decision is not
+    enforced.
+    """
+    gate_error = _admin_token_gate_error(headers, missing_token_message)
+    if gate_error is None:
+        return False
+    status, message = gate_error
+    await _send_json(send, {"status": "error", "error": message}, status=status)
+    return True
 
 
 def _admin_token_gate_error(

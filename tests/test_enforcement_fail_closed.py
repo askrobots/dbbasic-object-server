@@ -528,6 +528,43 @@ def test_admin_status_alert_names_a_runtime_problem_and_says_enforced(box, monke
     assert payload["permissions"]["mode"] == "enforced"
 
 
+# ---- audit mode serves what "off" serves ----------------------------------------------------
+
+
+@pytest.mark.parametrize("audit", [None, "true"])
+def test_audit_mode_keeps_off_mode_admin_gates(box, monkeypatch, audit):
+    """Turning the audit log on must not change what is served. It used to skip the
+    admin gate on collection reads, record detail, search and user files."""
+    monkeypatch.delenv(object_server.PERMISSION_ENFORCEMENT_ENV)
+    if audit:
+        monkeypatch.setenv(object_server.PERMISSION_AUDIT_ENV, audit)
+    assert object_server._permission_mode() == ("audit" if audit else "off")
+    before = len(object_permission_audit.get_permission_audit(box.data_dir))
+    for who in ([], box.alice):
+        status, _, payload = request("/collections/contacts/records", headers=who)
+        assert status == 401, payload
+        status, _, payload = request("/collections/contacts/records/2", headers=who)
+        assert status == 401, payload
+        status, _, payload = request("/collections/contacts/records/missing", headers=who)
+        assert status == 401, payload  # no 404 before the gate
+        status, _, payload = request("/api/search", query_string="q=note", headers=who)
+        assert status == 401, payload
+        status, _, body = raw_request(f"/api/files/{box.file_id}", headers=who)
+        assert status == 401 and body != b"bobbin"
+    status, _, payload = request("/collections/contacts/records", headers=ADMIN)
+    assert status == 200 and len(payload["records"]) == 2
+    status, _, payload = request("/api/search", query_string="q=note", headers=ADMIN)
+    assert status == 200 and payload["total_count"] == 2
+    after = object_permission_audit.get_permission_audit(box.data_dir)
+    if audit:
+        # still an observer: the refused requests were decided and logged, never enforced
+        assert len(after) > before
+        assert all(entry["enforced"] is False for entry in after[before:])
+        assert all("enforcement_blocked" not in entry for entry in after[before:])
+    else:
+        assert len(after) == before
+
+
 # ---- an unreadable policy, enforced: 503 for non-admins, the admin token still decides ----
 
 
