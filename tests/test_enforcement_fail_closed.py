@@ -771,6 +771,23 @@ def test_broken_policy_record_detail_is_503_without_detail_whatever_the_id(box, 
     assert status == (200 if schema else 400), payload
 
 
+# ---- a token that is not ASCII is refused cleanly ---------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["Bearer \xe9\xe9", "Token \xe9" + "e" * 31, "Bearer dbk_\xe9"])
+def test_a_non_ascii_authorization_header_is_refused_not_a_500(box, value):
+    """hmac.compare_digest raises TypeError for non-ASCII str, which answered 500."""
+    for path in ("/objects/secret_runner", "/collections/contacts/records"):
+        status, _, body = raw_request(path, headers=[("authorization", value)])
+        assert status in (401, 403), (path, status, body)
+        _no_secret(body)
+    status, _, _ = raw_request("/permissions/status", headers=[("authorization", value)])
+    assert status == 401
+    cookie = [("cookie", f"{object_server.SESSION_COOKIE_NAME}=\xe9\xe9")]
+    status, _, _ = raw_request("/objects/secret_runner", headers=cookie)
+    assert status in (401, 403)
+
+
 # ---- only the admin TOKEN acts while the policy cannot be read ------------------------------
 
 

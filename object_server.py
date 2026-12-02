@@ -587,6 +587,16 @@ async def _capture_page_view(
         pass
 
 
+def _secret_equals(given: str, secret: str) -> bool:
+    """Constant-time comparison of a presented credential with a configured one.
+
+    On bytes: hmac.compare_digest refuses a str with non-ASCII characters
+    (TypeError), so a header like "Bearer \u00e9" answered 500 instead of
+    being an ordinary wrong token.
+    """
+    return hmac.compare_digest(given.encode("utf-8"), secret.encode("utf-8"))
+
+
 def _request_is_operator(headers: dict[str, str]) -> bool:
     """True when this request carried the admin token.
 
@@ -602,7 +612,7 @@ def _request_is_operator(headers: dict[str, str]) -> bool:
     request_token = _authorization_token(headers)
     if not request_token:
         return False
-    return hmac.compare_digest(request_token, admin_token)
+    return _secret_equals(request_token, admin_token)
 
 
 def _realtime_enabled() -> bool:
@@ -12335,7 +12345,7 @@ def _station_id() -> str:
 def _rate_limit_identity(scope: dict[str, Any], headers: dict[str, str]) -> str:
     token = _authorization_token(headers)
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
-    if token and admin_token and hmac.compare_digest(token, admin_token):
+    if token and admin_token and _secret_equals(token, admin_token):
         return f"token:{_hash_identity(token)}"
 
     return f"ip:{_client_ip(scope, headers)}"
@@ -14827,7 +14837,7 @@ async def _prewarm_identity_sources(headers: dict[str, str]) -> bool:
     if not token:
         return True
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
-    if admin_token and hmac.compare_digest(token, admin_token):
+    if admin_token and _secret_equals(token, admin_token):
         return True
     if token.startswith(object_api_keys.TOKEN_PREFIX):
         return True
@@ -14876,7 +14886,7 @@ def _permission_identity(
 ) -> tuple[object_permissions.PermissionSubject, str]:
     token = _authorization_token(headers)
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
-    if token and admin_token and hmac.compare_digest(token, admin_token):
+    if token and admin_token and _secret_equals(token, admin_token):
         return object_permissions.PermissionSubject(user_id="admin", roles=("admin",)), "admin_token"
 
     # A durable per-user API key (Authorization: Bearer dbk_...). Prefix-routed
@@ -15079,7 +15089,7 @@ def _current_identity_session(headers: dict[str, str]) -> object_identity.Identi
         return None
 
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
-    if admin_token and hmac.compare_digest(token, admin_token):
+    if admin_token and _secret_equals(token, admin_token):
         return None
 
     try:
@@ -15487,7 +15497,7 @@ def _admin_token_gate_error(
                 return None
         return (401, "Unauthorized")
 
-    if admin_token and hmac.compare_digest(request_token, admin_token):
+    if admin_token and _secret_equals(request_token, admin_token):
         return None
 
     if session_admin_gates and _admin_session_authorized(request_token):
@@ -15525,7 +15535,7 @@ def _session_login_gate_error(headers: dict[str, str]) -> tuple[int, str] | None
         return (403, f"Session login token is not configured. Set {SESSION_LOGIN_TOKEN_ENV}.")
 
     request_token = _authorization_token(headers)
-    if request_token is None or not hmac.compare_digest(request_token, login_token):
+    if request_token is None or not _secret_equals(request_token, login_token):
         return (401, "Unauthorized")
 
     return None
