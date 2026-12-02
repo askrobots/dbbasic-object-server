@@ -1726,7 +1726,16 @@ def _verdict(status: dict[str, Any]) -> str:
 
 if __name__ == "__main__":
     if "--worker" in sys.argv[1:]:
-        raise SystemExit(_worker_main())
+        # Leave without interpreter teardown once the answer is sent: nothing
+        # user code queued (atexit handlers, finalizers) runs after its
+        # result, and the worker does not spend ~3 ms finalizing on the core
+        # the server is waiting to be scheduled on (measured: that teardown
+        # was most of a warm call's latency).
+        code = 1
+        try:
+            code = _worker_main()
+        finally:
+            os._exit(code)
     if "--status" in sys.argv[1:]:
         # Operator check: can this host run user objects? Exit 0 = yes.
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

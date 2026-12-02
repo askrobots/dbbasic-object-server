@@ -654,3 +654,60 @@ def test_system_object_error_keeps_full_traceback(monkeypatch, tmp_path):
     assert result.ok is False
     assert "python_object_runtime" in result.error.message
     assert "system/boom.py" in result.error.message
+
+
+# -- the worker leaves as soon as it has answered ----------------------------------
+
+LATE_WRITER = """
+import atexit, os, time
+
+def _late():
+    fd = object.__getattribute__(_state_manager, "_channel").write_fd
+    os.write(fd, b"LATE")
+    time.sleep(5)
+
+def GET(request):
+    atexit.register(_late)
+    return {"answered": True}
+"""
+
+
+def _raw_worker():
+    import subprocess
+
+    return subprocess.Popen(
+        [sys.executable, "-I", "-B", object_sandbox.__file__, "--worker"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=object_sandbox.scrubbed_env(), cwd="/", bufsize=0,
+    )
+
+
+def _read_frame(stream):
+    header = stream.read(4)
+    (length,) = object_sandbox._LENGTH.unpack(header)
+    return json.loads(stream.read(length))
+
+
+def test_nothing_user_code_queued_runs_after_the_result():
+    """The worker exits with os._exit right after its result: an atexit
+    handler user code registered never runs, so it cannot write after the
+    answer or keep the worker busy (interpreter teardown also cost ~3 ms of
+    CPU on the core the server was waiting for)."""
+    proc = _raw_worker()
+    try:
+        limits = {"cpu": 10, "as": 512 * 1024 * 1024, "nofile": 32}
+        proc.stdin.write(object_sandbox._encode({"t": "boot", "mode": object_sandbox.UNSAFE_DEV, "limits": limits}))
+        assert _read_frame(proc.stdout)["t"] == "ready"
+        proc.stdin.write(object_sandbox._encode({
+            "t": "run", "object_id": "u_7_late", "method": "GET", "path": "late.py",
+            "payload": {}, "source": LATE_WRITER,
+        }))
+        result = _read_frame(proc.stdout)
+        assert result["ok"] is True and result["result"] == {"answered": True}
+        started = time.monotonic()
+        assert proc.wait(timeout=3) == 0
+        assert time.monotonic() - started < 2
+        assert proc.stdout.read() == b""
+    finally:
+        proc.kill()
+        proc.wait()
