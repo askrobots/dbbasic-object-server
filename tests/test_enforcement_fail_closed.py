@@ -769,3 +769,24 @@ def test_broken_policy_record_detail_is_503_without_detail_whatever_the_id(box, 
     # the admin token still reads by id (with a schema; without one the lookup needs the policy)
     status, _, payload = request("/collections/contacts/records/2", headers=ADMIN)
     assert status == (200 if schema else 400), payload
+
+
+# ---- only the admin TOKEN acts while the policy cannot be read ------------------------------
+
+
+def test_session_admin_gates_refuse_while_the_policy_cannot_be_read(box, monkeypatch):
+    """The policy names which roles are admin. Falling back to the default
+    (admin, superuser) when it cannot be read let a session user whose identity
+    roles say "admin" through the admin gates even if the real policy says otherwise."""
+    monkeypatch.setenv(object_server.SESSION_ADMIN_GATES_ENV, "true")
+    object_permission_store.replace_policy({**POLICY, "admin_roles": ["owner"]}, base_dir=box.data_dir)
+    object_identity.create_user({"user_id": "mallory", "roles": ["admin"]}, base_dir=box.data_dir)
+    created = object_identity.create_session({"user_id": "mallory"}, base_dir=box.data_dir)
+    mallory = [("authorization", f"Bearer {created['token']}")]
+    status, _, _ = request("/permissions/status", headers=mallory)
+    assert status == 401  # healthy: "admin" is not an admin role here
+    _corrupt_policy(box.data_dir)
+    status, _, _ = request("/permissions/status", headers=mallory)
+    assert status == 401
+    status, _, _ = request("/permissions/status", headers=ADMIN)
+    assert status == 200

@@ -15503,7 +15503,11 @@ def _admin_session_authorized(token: str) -> bool:
     try:
         policy = object_permission_store.load_policy(_data_dir())
     except (OSError, ValueError):
-        policy = object_permissions.PermissionPolicy()
+        # The policy says which roles are admin. Falling back to the default
+        # (admin, superuser) let a session whose identity roles say "admin"
+        # through every admin gate while the real policy could not be read,
+        # even when it names other admin roles. Only the admin TOKEN acts then.
+        return False
 
     return object_permissions.subject_has_admin_role(session.subject(), policy)
 
