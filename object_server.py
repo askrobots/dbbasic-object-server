@@ -8211,9 +8211,7 @@ async def _handle_user_file(
     # Under enforcement: the collection-level decision first, then a file the
     # caller may not touch answers exactly like a missing one (it answered
     # 403 for an existing id and 404 for a missing one).
-    if enforced and await _collection_permission_check(
-        send, headers, action, collection=USER_FILES_COLLECTION, method=method
-    ) is None:
+    if not await _user_files_collection_allowed(send, headers, action, method=method):
         return
 
     try:
@@ -8229,6 +8227,7 @@ async def _handle_user_file(
     if not await _user_file_allowed(
         send, headers, action, record=record, method=method,
         deny_as_not_found="File not found" if enforced else None,
+        collection_checked=True,
     ):
         return
 
@@ -8277,6 +8276,26 @@ async def _handle_user_file(
     await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
 
 
+async def _user_files_collection_allowed(
+    send, headers: dict[str, str], action: str, *, method: str
+) -> bool:
+    """The first question every way into someone's files asks, under
+    enforcement: may this subject do `action` on the files collection at
+    all? It is asked with no record, so the owner fallback cannot answer
+    it -- the same question the record routes ask before they look a row
+    up. Sends the refusal and returns False when not allowed.
+
+    /api/files asked it and WebDAV did not, so under a policy with no rules
+    a mounted folder still listed, served and deleted the owner's files
+    that /api/files refused them.
+    """
+    if not _permission_enforcement_enabled():
+        return True
+    return await _collection_permission_check(
+        send, headers, action, collection=USER_FILES_COLLECTION, method=method
+    ) is not None
+
+
 async def _user_file_allowed(
     send,
     headers: dict[str, str],
@@ -8285,10 +8304,19 @@ async def _user_file_allowed(
     record: dict[str, Any] | None,
     method: str,
     deny_as_not_found: str | None = None,
+    collection_checked: bool = False,
 ) -> bool:
     """The permission decision for one file (a policy check, or the admin
     token when permission checks are off). Sends the refusal and returns
-    False when not allowed."""
+    False when not allowed.
+
+    Asks the collection-level question first (_user_files_collection_allowed)
+    unless the caller already did, for this action, before looking the file
+    up (collection_checked=True)."""
+    if not collection_checked and not await _user_files_collection_allowed(
+        send, headers, action, method=method
+    ):
+        return False
     if _permission_checks_enabled():
         permission_check = await _collection_permission_check(
             send,
@@ -8349,6 +8377,9 @@ WEBDAV_MAX_FILE_BYTES_ENV = "DBBASIC_WEBDAV_MAX_FILE_BYTES"
 DEFAULT_WEBDAV_MAX_FILE_BYTES = 52_428_800
 _WEBDAV_ALLOW = "OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MOVE, COPY"
 _WEBDAV_REALM = 'Basic realm="DBBASIC files", charset="UTF-8"'
+# The verbs that read the caller's folder (to list it or find a file in it),
+# and so need read on the files collection like the JSON list route does.
+_WEBDAV_FOLDER_METHODS = frozenset({"PROPFIND", "PROPPATCH", "GET", "HEAD", "PUT", "DELETE", "MOVE", "COPY"})
 
 
 def _webdav_enabled() -> bool:
@@ -8515,6 +8546,12 @@ async def _handle_webdav(send, method: str, path: str, body: bytes, headers: dic
         )
         return
     dav_headers, user_id = identity
+    if method in _WEBDAV_FOLDER_METHODS and not await _user_files_collection_allowed(
+        send, dav_headers, object_permissions.READ, method=method
+    ):
+        # Refused, never an empty folder: a sync client deletes its copies
+        # of files it is told are gone. 403 like the JSON list route.
+        return
     try:
         kind, name = object_webdav.split_path(path)
         if method == "PROPFIND":
@@ -8601,7 +8638,9 @@ async def _webdav_get(send, dav_headers, user_id, kind, name, *, head: bool) -> 
         )
         return
     f = _webdav_file(folder, name)
-    if not await _user_file_allowed(send, dav_headers, object_permissions.READ, record=f.record, method="GET"):
+    if not await _user_file_allowed(
+        send, dav_headers, object_permissions.READ, record=f.record, method="GET", collection_checked=True
+    ):
         return
     common = [
         ("etag", f.etag),
@@ -8700,9 +8739,14 @@ async def _webdav_put(send, dav_headers, user_id, kind, name, body) -> None:
 async def _webdav_delete(send, dav_headers, user_id, kind, name) -> None:
     if kind != "file":
         raise object_webdav.DavRequestError(403, "The folder itself cannot be deleted.")
+    # decided before the lookup, as DELETE /api/files/{id} is
+    if not await _user_files_collection_allowed(send, dav_headers, object_permissions.DELETE, method="DELETE"):
+        return
     f = _webdav_file(_webdav_folder(dav_headers, user_id), name)
     _webdav_preconditions(dav_headers, f)
-    if not await _user_file_allowed(send, dav_headers, object_permissions.DELETE, record=f.record, method="DELETE"):
+    if not await _user_file_allowed(
+        send, dav_headers, object_permissions.DELETE, record=f.record, method="DELETE", collection_checked=True
+    ):
         return
     if await _remove_user_file(send, dav_headers, f.record):
         await _send_response(send, status=204, headers=[], body=b"")
@@ -8718,6 +8762,12 @@ async def _webdav_move_or_copy(send, dav_headers, user_id, kind, name, *, copy: 
         raise object_webdav.DavRequestError(403, "Files can only move or copy within /dav/files/.")
     dest_name = object_webdav.check_new_name(dest_name or "")
     overwrite = object_webdav.parse_overwrite(dav_headers.get("overwrite"))
+    # a rename is a record update: decided before the lookup, as the record
+    # route decides it
+    if not copy and await _record_write_denied_before_lookup(
+        send, dav_headers, object_permissions.UPDATE, collection=USER_FILES_COLLECTION
+    ):
+        return
     folder = _webdav_folder(dav_headers, user_id)
     source = _webdav_file(folder, name)
     found = object_webdav.lookup(folder, dest_name)
@@ -8734,7 +8784,10 @@ async def _webdav_move_or_copy(send, dav_headers, user_id, kind, name, *, copy: 
     content_type = _webdav_content_type(dest_name, source.content_type)
 
     if copy:
-        if not await _user_file_allowed(send, dav_headers, object_permissions.READ, record=source.record, method="GET"):
+        if not await _user_file_allowed(
+            send, dav_headers, object_permissions.READ, record=source.record, method="GET",
+            collection_checked=True,
+        ):
             return
         try:
             content = object_user_files.read_file(user_id, source.record_id, base_dir=_data_dir())
@@ -8749,10 +8802,6 @@ async def _webdav_move_or_copy(send, dav_headers, user_id, kind, name, *, copy: 
             await _send_response(send, status=204 if target else 201, headers=[], body=b"")
         return
 
-    if await _record_write_denied_before_lookup(
-        send, dav_headers, object_permissions.UPDATE, collection=USER_FILES_COLLECTION
-    ):
-        return
     if target is not None and not await _remove_user_file(send, dav_headers, target.record):
         return
     updated = await _gated_record_update(

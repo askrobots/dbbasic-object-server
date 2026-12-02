@@ -323,6 +323,17 @@ is decided at the collection level before the record is looked up, and a row
 the caller may not read answers the same `404` as an id that does not exist,
 so the status tells nobody which ids exist.
 
+A person's files have two ways in, `/api/files` and the WebDAV folder
+`/dav/files/`, and under enforcement both ask the same questions in the
+same order: may this subject do the action on the `files` collection at all
+(no record, so no owner fallback), and only then may they do it to this
+file. Every WebDAV verb that reads the folder (`PROPFIND`, `PROPPATCH`,
+`GET`, `HEAD`, `PUT`, `DELETE`, `MOVE`, `COPY`) needs `read` on the
+collection first; then `DELETE` needs `delete`, a rename or a replacing
+`PUT` `update`, a new file `create`. A folder the caller may not read is a
+`403`, never an empty listing. Under a policy with no `files` rules the
+owner is refused on both, as on the record routes ([Ownership](#ownership)).
+
 At startup the server logs a `WARNING` naming each problem and the fix, and
 `GET /admin/status` leads with it in `alerts` ("Permission enforcement is ON,
 and ..."). After startup, at most once a minute per process, the server
@@ -1060,6 +1071,8 @@ Where that answer reaches:
   that need review" lets a support user update their own settled runs,
   through the fallback. Do not rely on the first question as access
   control; it exists so a missing id cannot be told from a forbidden one.
+- Files (`/api/files/{id}` and the WebDAV folder): the same as the record
+  API. With no `files` rule for the action, the owner is refused there too.
 - "Owner" is whoever those fields name. A grant row that names its grantee
   in `user_id` makes the grantee its owner.
 
