@@ -22,6 +22,53 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### The shell's AI answers as it writes, on current Claude models, and its spend record counts cached tokens (2026-12-02)
+
+The AI in the shell and on the Talk page now runs on Claude Haiku 5.5 by
+default and shows its answer word by word instead of after the whole turn.
+Tools still run between rounds with the person's own permissions, and every
+turn is still priced and recorded by the server, the same way, whether it
+streamed or not. Builder mode (the tools that write object source) gets a
+bigger answer budget: at the old 1024-token limit, a model that thinks
+before it answers had little room left for the object it was writing. When
+the model declines, runs out of room or pauses, the person is told which,
+rather than shown a half answer as if it were whole.
+
+The spend record was undercounting cached turns: Anthropic reports cached
+prompt tokens beside the ordinary input count, not inside it, so a turn
+that hit the cache was recorded as nearly free. Cached tokens are now
+recorded and priced at their own rates. Where a rate is not known, the
+turn's cost is left blank (its tokens are still recorded) rather than
+guessed. A Claude Haiku 5.5 turn whose prompt goes over 100K tokens,
+where the per-token rate is five times higher, is also left unpriced: the
+price table holds one rate per model, so it records no cost rather than
+the wrong one. Docs: shell-and-ai.md "Streaming", "When a Turn Stops
+Early", "Prompt Caching", "Cost Recording"; http-api-contract.md "AI Chat".
+
+- **Claude Haiku 5.5 is the default model** in the server, the shell, Talk
+  and the stored preference, with price rows for the Claude 5.5 models;
+  stored model choices keep working. `ecd5a7f`
+- **Cached prompt tokens are recorded and priced**, with blank (not zero)
+  cache rates leaving the cost unknown. `1e9c886`
+- **The stable part of each request is cached**: tool definitions and
+  instructions are marked for prompt caching, and the shell and Talk send
+  the changing local time separately so it no longer makes every request
+  unique. `1d8660f`
+- **Builder mode gets 8192 output tokens and high effort**; conversation
+  gets 4096 and low effort. Both are configurable, and effort is sent only
+  to models that accept it. `51ff31c`
+- **Tool calls are schema-checked by the provider** for every tool whose
+  input can be described exactly; the five that take free-form records,
+  changes, filters or payloads stay unchecked. `9a08eab`
+- **Refusals, cut-off answers and paused turns say so**, and a tool call
+  cut off mid-argument is never run. `de3510e`
+- **Answers stream to the page** as server-sent events, with tools run
+  between rounds and the turn recorded before the final event; a tool call
+  whose streamed input did not assemble is refused, not guessed. The JSON
+  endpoint is unchanged. `c8ddc2b` `e8b20c0` `a4aae9f`
+- **The public /docs copy** of the shell and AI guide and the chat API
+  section match. `f101ea7`
+
 ### Customers' own objects answer about five times faster on current kernels, behind the same wall (2026-12-02)
 
 Every call to a customer's own object (`u_<id>_*`) ran in a freshly booted,
