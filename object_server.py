@@ -805,6 +805,7 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
         return
 
     _maybe_append_metrics_snapshot()
+    _permission_readiness_watch()
 
     if path == "/health":
         if _is_detailed_health(query) and await _send_rate_limit_if_needed(scope, headers, send):
@@ -14493,8 +14494,95 @@ def _note_blocked_permission_enforcement() -> str | None:
     if problems:
         _LOG.warning(problem)
         print(f"[dbbasic] WARNING: {problem}", file=sys.stderr)
+    _permission_readiness_baseline(_permission_enforcement_problems())
     _note_deny_all_enforcement()
     return None
+
+
+PERMISSION_READINESS_WATCH_SECONDS = 60.0
+_PERMISSION_READINESS_LOCK = threading.Lock()
+# data dir -> (monotonic time of the last check, the problems seen then)
+_PERMISSION_READINESS_STATE: dict[str, tuple[float, tuple[str, ...]]] = {}
+
+
+def _permission_readiness_baseline(problems: list[str]) -> None:
+    """Remember what startup already reported, so the watcher reports only changes."""
+    with _PERMISSION_READINESS_LOCK:
+        _PERMISSION_READINESS_STATE[str(_data_dir())] = (time.monotonic(), tuple(problems))
+
+
+def _permission_readiness_watch(now: float | None = None) -> None:
+    """Report a change in the permission problems, at most once a minute per process.
+
+    The readiness checks used to run on every request (three identity-file
+    reads per call, one to three calls per request) and to switch
+    enforcement off when one failed. They no longer decide anything, but a
+    box that drifts -- its last session expires, users.tsv becomes
+    unreadable, someone edits the policy -- should still say so where an
+    operator looks: an ERROR in the log (stderr too) when a problem appears,
+    INFO when it clears, and an ops-log row (GET /admin/ops?kind=
+    permission_readiness) for each change. Only when enforcement or audit is
+    on. A process that did not run the startup lifespan (which reports the
+    problems it starts with) takes its first check as the baseline, and
+    /admin/status alerts show the current problems either way. Never raises.
+    """
+    if not _permission_checks_enabled():
+        return
+    key = str(_data_dir())
+    now = time.monotonic() if now is None else now
+    with _PERMISSION_READINESS_LOCK:
+        previous = _PERMISSION_READINESS_STATE.get(key)
+        if previous is not None and now - previous[0] < PERMISSION_READINESS_WATCH_SECONDS:
+            return
+        # Claim the slot before the (slow) check so concurrent requests skip it.
+        _PERMISSION_READINESS_STATE[key] = (now, previous[1] if previous else ())
+    try:
+        if _permission_enforcement_requested():
+            problems = tuple(_permission_enforcement_problems())
+        else:
+            problems = tuple(
+                object_permission_status.enforcement_readiness(
+                    base_dir=_data_dir(), permissions=_permission_readiness_inputs()
+                ).get("blockers")
+                or ()
+            )
+    except Exception:  # noqa: BLE001 - a diagnostic must not take a request down
+        return
+    with _PERMISSION_READINESS_LOCK:
+        _PERMISSION_READINESS_STATE[key] = (now, problems)
+    if previous is None:
+        return
+    before = previous[1]
+    if problems == before:
+        return
+    appeared = [p for p in problems if p not in before]
+    cleared = [p for p in before if p not in problems]
+    mode = _permission_mode()
+    for item in appeared:
+        if mode == "enforced":
+            message = f"Permission enforcement is ON, and a problem appeared: {item}"
+            _LOG.error(message)
+            print(f"[dbbasic] ERROR: {message}", file=sys.stderr)
+        else:
+            message = f"Permission audit: enforcing now would hit a problem: {item}"
+            _LOG.warning(message)
+            print(f"[dbbasic] WARNING: {message}", file=sys.stderr)
+    for item in cleared:
+        _LOG.info("Permission problem cleared: %s", item)
+        print(f"[dbbasic] permission problem cleared: {item}", file=sys.stderr)
+    try:
+        object_ops_log.append_event(
+            object_ops_log.PERMISSION_READINESS,
+            {
+                "mode": mode,
+                "problems": list(problems),
+                "appeared": appeared or None,
+                "cleared": cleared or None,
+            },
+            base_dir=_data_dir(),
+        )
+    except (OSError, ValueError):
+        pass
 
 
 def _note_deny_all_enforcement() -> None:

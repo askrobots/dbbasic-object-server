@@ -33,7 +33,12 @@ DEFAULT_MAX_ROWS = 5000
 EXECUTION_ERROR = "execution_error"
 AUTH = "auth"
 ROW_FILTER_SHADOW = "row_filter_shadow"
-VALID_KINDS = frozenset({EXECUTION_ERROR, AUTH, ROW_FILTER_SHADOW})
+# A change in the permission problems while enforcement or audit is on
+# (object_server._permission_readiness_watch). Written on transitions only,
+# at most once a minute per process, so it cannot crowd login failures out
+# of the capped window.
+PERMISSION_READINESS = "permission_readiness"
+VALID_KINDS = frozenset({EXECUTION_ERROR, AUTH, ROW_FILTER_SHADOW, PERMISSION_READINESS})
 
 _LOCK = threading.Lock()
 

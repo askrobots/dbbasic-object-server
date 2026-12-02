@@ -447,6 +447,87 @@ def test_status_mode_field_off_audit_enforced(box, monkeypatch, enforce, audit, 
     assert health["config"]["permission_mode"] == mode
 
 
+# ---- readiness is diagnostics: watched, never a switch -------------------------------------
+
+
+def test_enforcement_does_not_read_the_identity_store_to_decide(box, monkeypatch):
+    def boom(**_kwargs):
+        raise AssertionError("readiness must not run per request")
+
+    monkeypatch.setattr(object_server.object_permission_status, "enforcement_readiness", boom)
+    monkeypatch.setattr(object_server, "_permission_readiness_watch", lambda: None)
+    assert object_server._permission_enforcement_enabled() is True
+    status, _, _ = request("/collections/contacts/records")
+    assert status in (401, 403)
+    status, _, payload = request("/collections/contacts/records", headers=box.alice)
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+
+
+def test_requests_run_the_readiness_watch(box, monkeypatch):
+    calls = []
+    monkeypatch.setattr(object_server, "_permission_readiness_watch", lambda: calls.append(1))
+    request("/health")
+    request("/collections/contacts/records")
+    assert len(calls) == 2
+
+
+def _readiness_rows(data_dir):
+    return [
+        row for row in object_server.object_ops_log.read_events(base_dir=data_dir)
+        if row["kind"] == "permission_readiness"
+    ]
+
+
+def test_readiness_watch_logs_once_per_transition_and_at_most_once_a_minute(box, monkeypatch, caplog, capsys):
+    import logging
+
+    t0 = object_server.time.monotonic()
+    watch = object_server._permission_readiness_watch
+    capsys.readouterr()
+    with caplog.at_level(logging.INFO, logger="dbbasic.object_server"):
+        watch(now=t0 + 1)
+        assert _readiness_rows(box.data_dir) == []  # healthy since startup
+
+        real_now = object_identity._now
+        _expire_every_session(monkeypatch)
+        watch(now=t0 + 2)  # inside the minute: not even checked
+        assert _readiness_rows(box.data_dir) == []
+
+        watch(now=t0 + 70)
+        rows = _readiness_rows(box.data_dir)
+        assert len(rows) == 1
+        assert rows[0]["mode"] == "enforced"
+        assert rows[0]["appeared"] == [object_server.object_permission_status.NO_SIGN_IN_PATH_PROBLEM]
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1 and "Permission enforcement is ON" in errors[0].getMessage()
+        assert "[dbbasic] ERROR: Permission enforcement is ON" in capsys.readouterr().err
+
+        watch(now=t0 + 140)  # same problem: no new row, no new error
+        assert len(_readiness_rows(box.data_dir)) == 1
+
+        monkeypatch.setattr(object_identity, "_now", real_now)
+        watch(now=t0 + 210)
+        rows = _readiness_rows(box.data_dir)
+        assert len(rows) == 2
+        cleared = [row for row in rows if row.get("cleared")]
+        assert len(cleared) == 1 and cleared[0]["problems"] == []
+        status, _, payload = request(
+            "/admin/ops", query_string="kind=permission_readiness", headers=ADMIN
+        )
+        assert status == 200 and len(payload["events"]) == 2, payload
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+
+def test_admin_status_alert_names_a_runtime_problem_and_says_enforced(box, monkeypatch):
+    _expire_every_session(monkeypatch)
+    status, _, payload = request("/admin/status", headers=ADMIN)
+    assert status == 200
+    alert = payload["alerts"][0]
+    assert alert.startswith("Permission enforcement is ON") and "No non-admin sign-in path" in alert
+    assert payload["capabilities"]["permission_enforcement"]["blocked"] is False
+    assert payload["permissions"]["mode"] == "enforced"
+
+
 # ---- an unreadable policy, enforced: 503 for non-admins, the admin token still decides ----
 
 
