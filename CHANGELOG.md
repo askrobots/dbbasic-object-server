@@ -22,7 +22,7 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
-### Customers' own objects answer about five times faster, behind the same wall (2026-12-02)
+### Customers' own objects answer about five times faster on current kernels, behind the same wall (2026-12-02)
 
 Every call to a customer's own object (`u_<id>_*`) ran in a freshly booted,
 walled-off process. Measured in the production setup, most of a call's 6-13
@@ -33,7 +33,11 @@ warm parent: a process booted behind the same wall, as the same separate
 user, that never runs their code and never sees their data, and forks one
 fresh process per call. A call takes about 1.6 ms (p95 under 2.5 ms) instead
 of 6-13 ms (p95 20-37 ms), and four customers at once get about 920 calls a
-second instead of about 150.
+second instead of about 150. Warm parents are on by default only on kernels
+whose Landlock can keep one customer's code from signalling another
+customer's processes (ABI 6 or later: Ubuntu 24.04's 6.12+ HWE kernels, not
+its stock 6.8); elsewhere calls take the old path, now somewhat faster, unless
+the operator opts in.
 
 What a call can see or leave behind does not change: each call is still a
 new process that is killed when it ends, nothing from one call (module
@@ -55,6 +59,11 @@ parents" and "Cost".
   parent its channel, kills everything a finished process left behind
   (including processes that tried to slip out of its reach) and cleans up
   after processes whose parent died. `25f4623` `81db6a0`
+- **On an older kernel one customer's code could have stopped or killed
+  another customer's warm parent**, slowing that customer down. Warm parents
+  are therefore off by default where Landlock cannot scope signals (ABI below
+  6); `DBBASIC_USER_CODE_WARM_PARENTS=on` turns them on anyway, and the
+  startup banner and `/admin/status` say which applies and why. `16ad528`
 - The isolation and latency documentation describes warm parents, their
   limits and the new measurements. `5a8a734`
 
