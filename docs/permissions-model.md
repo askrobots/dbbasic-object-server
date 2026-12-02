@@ -289,7 +289,8 @@ for a fresh box with enforcement on:
    headers, guarded session login, or an identity source;
 3. save a policy before the first start, e.g.
    `object_permission_store.replace_policy(object_permission_store.starter_policy_payload(), base_dir=DATA_DIR)`
-   as `scripts/one-click-install.sh` does. Skipping it is safe: the box
+   if you want the starter grants (a one-click box does not: its policy is the
+   rules its starting apps ship). Skipping it is safe: the box
    starts deny-all and you save one later with `PUT /permissions/policy` or
    by installing packages, using the admin token;
 4. start, and make the first admin through `/setup` (a one-click box, which

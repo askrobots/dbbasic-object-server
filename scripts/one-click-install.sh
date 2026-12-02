@@ -12,11 +12,13 @@
 #      puts only its SHA-256 in /etc/dbbasic-setup-code.sha256 (cloud-init). It moves into the data
 #      directory, and until someone uses it at /setup the server answers nothing but /health and /setup
 #      (object_setup.py). No default login, and no password the box could hand out.
-#   2. password login on (setup makes one) and permission enforcement on, with the starter policy, saved
-#      before the restart below. Enforcement is effective from that first start: password login counts as
+#   2. password login on (setup makes one) and permission enforcement on, set before the restart below.
+#      The box's policy is the rules its starting apps ship (each package writes its own); no separate
+#      starter policy is saved. Enforcement is effective from that first start: password login counts as
 #      the sign-in path before any user exists, and until setup the gate above answers only /health and
-#      /setup (the admin token still works). A box with enforcement on and no usable sign-in path or admin
-#      token refuses to start rather than run open.
+#      /setup (the admin token still works). A policy with no allow grants is enforced as deny-all, so
+#      even a box with no policy file starts. A box with enforcement on and no usable sign-in path or
+#      admin token refuses to start rather than run open.
 #   3. HTTPS on the server's IP address, from Let's Encrypt, through Caddy: the setup code and the new
 #      password never cross the network in the clear. The server itself stays on 127.0.0.1:8001.
 #
@@ -104,11 +106,6 @@ set_env DBBASIC_ENABLE_PASSWORD_LOGIN true
 set_env DBBASIC_ENABLE_PERMISSION_ENFORCEMENT true
 set_env DBBASIC_COOKIE_SECURE true
 set_env DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS true     # Caddy writes X-Forwarded-For itself
-if [[ ! -f "${DATA_DIR}/permissions/policy.json" ]]; then
-  ( cd "${CODE_DIR}" && sudo -u "${SERVICE_USER}" .venv/bin/python -c \
-      'import sys, object_permission_store as s; s.replace_policy(s.starter_policy_payload(), base_dir=sys.argv[1])' \
-      "${DATA_DIR}" )
-fi
 systemctl restart dbbasic-object-server dbbasic-object-daemon
 
 say "Caddy, for HTTPS on this server's address"

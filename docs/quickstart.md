@@ -35,6 +35,7 @@ the apps to start with (home and menu, projects, notes, tasks,
 files), with two
 differences: HTTPS comes on the server's bare IP address (a Let's
 Encrypt IP certificate) until you add a domain, and no admin is created.
+Its permission policy is the rules those apps ship, enforced from the first start.
 The server answers only `/health` and `/setup` until you open `/setup` with
 the one-time setup code the installer showed you and choose your own email
 and password (`object_setup.py` says why it works that way). Lost the code?

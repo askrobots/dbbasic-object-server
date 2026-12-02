@@ -6,8 +6,8 @@ mode) while the operator believed customers were fenced. But two fresh-box
 states were "blocked" only because the readiness gate was written for a
 running site, and both are states every new box passes through:
 
-- the one-click install (scripts/one-click-install.sh): starter policy,
-  password login on, enforcement on, an admin token, and no users yet; the
+- the one-click install (scripts/one-click-install.sh): the starting apps' package
+  rules, password login on, enforcement on, an admin token, and no users yet; the
   first admin arrives through /setup. "No non-admin identity path" counted
   users, so the box never came up.
 - an empty data directory (no policy file) that the operator bootstraps
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import urllib.parse
 
 import pytest
@@ -98,7 +99,7 @@ def _session_cookie(set_cookie: bytes) -> tuple[str, str]:
 def one_click_box(tmp_path, monkeypatch):
     """The one-click installer's exact state after its last step, before anyone opens /setup."""
     data_dir = _clean_env(monkeypatch, tmp_path)
-    # what the installer does, in its order: setup code hash in, starter policy saved, env written
+    # what the installer does, in its order: setup code hash in, policy saved (a stand-in for the apps' rules), env written
     code = object_setup.new_code()
     path = object_setup.code_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,3 +266,29 @@ def test_empty_box_with_no_sign_in_mechanism_refuses_and_names_the_bootstrap_ord
     assert "No non-admin identity path" in message
     assert object_server.PASSWORD_LOGIN_ENV in message
     assert "starter_policy_payload" in message and "before the first start" in message
+
+
+# ---- the one-click script saves no starter policy; its policy is the starting apps' rules -----------
+
+
+def test_one_click_script_no_longer_saves_a_starter_policy():
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "one-click-install.sh").read_text()
+    assert "starter_policy_payload" not in script
+    assert "replace_policy" not in script
+
+
+def test_one_click_starting_apps_alone_leave_a_non_empty_all_package_policy(tmp_path):
+    from pathlib import Path
+    import object_packages
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "scripts" / "one-click-install.sh").read_text()
+    apps = re.findall(r'"(app-[a-z-]+)"', re.search(r'for app in \(([^)]*)\):', script).group(1))
+    for app in apps:
+        object_packages.install_package(app, root=root / "packages", base_dir=tmp_path,
+                                        object_roots=[tmp_path / "objects"], allow_replace=True)
+    policy = object_permission_store.load_policy(base_dir=tmp_path) \
+        if hasattr(object_permission_store, "load_policy") else None
+    data = json.loads((tmp_path / "permissions" / "policy.json").read_text())
+    rules = (data.get("policy") or data)["rules"]
+    assert rules and all(rule.get("package") for rule in rules)
