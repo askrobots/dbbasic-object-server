@@ -435,3 +435,28 @@ def test_drift_search_record_detail_files_and_websocket_stay_enforced(box, monke
     alice = object_permissions.PermissionSubject(user_id="alice")
     assert object_server._ws_can_subscribe(alice, "secret_notes") is False
     assert object_server._ws_can_subscribe(alice, "contacts") is True
+
+
+# ---- the mode word -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("enforce", "audit", "mode"),
+    [(None, None, "off"), (None, "true", "audit"), ("true", None, "enforced"), ("true", "true", "enforced")],
+)
+def test_status_mode_field_off_audit_enforced(box, monkeypatch, enforce, audit, mode):
+    for name, value in ((object_server.PERMISSION_ENFORCEMENT_ENV, enforce),
+                        (object_server.PERMISSION_AUDIT_ENV, audit)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    _, _, status = request("/permissions/status", headers=ADMIN)
+    assert status["permissions"]["mode"] == mode
+    _, _, identity = request("/identity")
+    assert identity["permissions"]["mode"] == mode
+    _, _, admin = request("/admin/status", headers=ADMIN)
+    assert admin["permissions"]["mode"] == mode
+    assert admin["capabilities"]["permission_enforcement"]["mode"] == mode
+    _, _, health = request("/health", query_string="capacity=true", headers=ADMIN)
+    assert health["config"]["permission_mode"] == mode

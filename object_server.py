@@ -1535,6 +1535,7 @@ async def _handle_identity(send, method: str, headers: dict[str, str]) -> None:
                 "enforcement_requested": _permission_enforcement_requested(),
                 "enforcement_blocked": _permission_enforcement_blocked(),
                 "audit_enabled": _permission_audit_enabled(),
+                "mode": _permission_mode(),
             },
         },
     )
@@ -3488,6 +3489,7 @@ def _health_payload(*, include_metrics: bool) -> dict[str, Any]:
             "permission_enforcement_blocked": _permission_enforcement_blocked(),
             "permission_allow_unready_enforcement": _permission_unready_enforcement_allowed(),
             "permission_audit_enabled": _permission_audit_enabled(),
+            "permission_mode": _permission_mode(),
             "permission_trust_headers": _env_enabled(PERMISSION_TRUST_HEADERS_ENV),
             "require_known_identity_users": _env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
             "event_keep_count": _event_keep_count(),
@@ -4969,6 +4971,7 @@ def _admin_status_payload() -> dict[str, Any]:
         "permissions": {
             "enforcement_enabled": permissions["permissions"]["enforcement_enabled"],
             "audit_enabled": permissions["permissions"]["audit_enabled"],
+            "mode": permissions["permissions"]["mode"],
             "readiness": permissions["readiness"],
             "warnings": permissions["warnings"],
         },
@@ -5022,6 +5025,7 @@ def _admin_capabilities_payload() -> dict[str, Any]:
             "enabled": _permission_enforcement_enabled(),
             "requested": _permission_enforcement_requested(),
             "blocked": _permission_enforcement_blocked(),
+            "mode": _permission_mode(),
             "env": PERMISSION_ENFORCEMENT_ENV,
             "blockers": _permission_enforcement_block_reasons(),
             "fix": _permission_enforcement_fix() if _permission_enforcement_blocked() else None,
@@ -5174,6 +5178,7 @@ def _permissions_status_payload() -> dict[str, Any]:
         "enforcement_blocked": _permission_enforcement_blocked(),
         "allow_unready_enforcement": _permission_unready_enforcement_allowed(),
         "audit_enabled": _permission_audit_enabled(),
+        "mode": _permission_mode(),
     }
     return object_permission_status.build_permissions_status(
         base_dir=_data_dir(),
@@ -14279,6 +14284,22 @@ def _permission_audit_enabled() -> bool:
 
 def _permission_enforcement_requested() -> bool:
     return _env_enabled(PERMISSION_ENFORCEMENT_ENV)
+
+
+def _permission_mode() -> str:
+    """"off", "audit" or "enforced": the one word for what requests get.
+
+    Two flags express three modes: DBBASIC_ENABLE_PERMISSION_ENFORCEMENT
+    (enforced; it always audits too) and DBBASIC_ENABLE_PERMISSION_AUDIT
+    alone (audit: decisions are logged, requests are served as "off" serves
+    them). The status payloads carry the word so nobody has to work it out
+    from enabled/requested/blocked.
+    """
+    if _permission_enforcement_enabled():
+        return "enforced"
+    if _permission_checks_enabled():
+        return "audit"
+    return "off"
 
 
 def _permission_unready_enforcement_allowed() -> bool:

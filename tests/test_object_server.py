@@ -279,6 +279,7 @@ def test_identity_endpoint_returns_anonymous_subject(monkeypatch):
             "enforcement_requested": False,
             "enforcement_blocked": False,
             "audit_enabled": False,
+            "mode": "off",
         },
     }
 
