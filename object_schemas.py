@@ -622,6 +622,12 @@ def check_declaration(schema: str, payload: Any) -> None:
     if not isinstance(payload, Mapping):
         return  # the normalizer refuses it, with its own message
     _refuse_unknown_keys(payload, DECLARED_ROOT_KEYS, where=schema)
+    # Values the normalizer would coerce rather than refuse: int("3") and
+    # int(2.7) both load, so a version written as text was silently read.
+    version = payload.get("version")
+    if "version" in payload and (isinstance(version, bool) or not isinstance(version, int)):
+        if not (isinstance(version, float) and version.is_integer()):
+            raise ValueError(f"{schema}: version {version!r} must be a whole number such as 2")
     for key, allowed in _DECLARED_ROOT_OBJECTS.items():
         value = payload.get(key)
         if not isinstance(value, Mapping):
@@ -642,6 +648,10 @@ def check_declaration(schema: str, payload: Any) -> None:
         name = field.get("name")
         where = f"{schema}: field {name!r}" if isinstance(name, str) else f"{schema}: fields[{index}]"
         _refuse_unknown_keys(field, DECLARED_FIELD_KEYS, where=where, synonyms=FIELD_SYNONYMS)
+        # bool("no") is True: a flag written as text made the field required.
+        for flag in ("required", "read_only"):
+            if flag in field and not isinstance(field[flag], bool):
+                raise ValueError(f"{where}: {flag} must be true or false, not {field[flag]!r}")
         validation = field.get("validation")
         if isinstance(validation, Mapping):
             _refuse_unknown_keys(

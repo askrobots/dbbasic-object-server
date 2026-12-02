@@ -215,6 +215,34 @@ def test_a_manifest_key_dron_does_not_define_refuses_the_install_and_says_where(
     assert expected in _refused_install(tmp_path, manifest_extra=extra)
 
 
+# --- values of the wrong type are refused, not coerced ------------------------
+
+@pytest.mark.parametrize("schema,expected", [
+    # bool("no") is True: this made the field required.
+    (_schema_with({"required": "no"}), "field 'note': required must be true or false, not 'no'"),
+    (_schema_with({"read_only": "yes"}), "field 'note': read_only must be true or false"),
+    (_schema_with(version="3"), "version '3' must be a whole number"),
+    (_schema_with(version=2.7), "version 2.7 must be a whole number"),
+])
+def test_a_schema_value_of_the_wrong_type_is_refused_not_coerced(tmp_path, schema, expected):
+    assert expected in _refused_install(tmp_path, schema=schema)
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ({"nav_optional": "no"}, "nav_optional must be true or false, not 'no'"),
+    ({"description": 5}, "description must be text"),
+])
+def test_a_manifest_value_of_the_wrong_type_is_refused_not_coerced(tmp_path, extra, expected):
+    assert expected in _refused_install(tmp_path, manifest_extra=extra)
+
+
+def test_a_whole_number_version_written_as_a_float_still_loads():
+    """JSON Schema's integer includes 2.0, so DRON does too."""
+    import object_schemas
+
+    assert object_schemas.normalize_declaration("widgets", _schema_with(version=2.0))["version"] == 2
+
+
 def test_a_stored_schema_keeps_loading_with_a_key_dron_lacks():
     """The normalizer stays lenient: a box must not stop reading its own data
     over a key. Only a package declaration is held to DRON."""

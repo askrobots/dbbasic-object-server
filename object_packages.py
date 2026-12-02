@@ -999,6 +999,26 @@ def _refuse_unknown_manifest_keys(package_id: str, payload: Mapping[str, Any]) -
                     )
 
 
+def _declared_flag(payload: Mapping[str, Any], key: str, *, package_id: str) -> bool:
+    """A manifest true/false. bool("no") is True, so text is refused, not read."""
+    value = payload.get(key, False)
+    if not isinstance(value, bool):
+        raise InvalidPackageManifestError(
+            f"Package {package_id} {MANIFEST_FILE}: {key} must be true or false, not {value!r}"
+        )
+    return value
+
+
+def _declared_text(payload: Mapping[str, Any], key: str, *, package_id: str) -> str | None:
+    """Optional manifest text. Anything else used to become nothing without a word."""
+    value = payload.get(key)
+    if value is not None and not isinstance(value, str):
+        raise InvalidPackageManifestError(
+            f"Package {package_id} {MANIFEST_FILE}: {key} must be text, not {value!r}"
+        )
+    return value
+
+
 def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise InvalidPackageManifestError(f"Package manifest must contain an object: {package_id}")
@@ -1020,7 +1040,7 @@ def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
         "id": manifest_id,
         "name": _required_text(payload, "name", package_id=package_id),
         "version": version,
-        "description": _optional_text(payload.get("description")),
+        "description": _optional_text(_declared_text(payload, "description", package_id=package_id)),
         "compatibility": _mapping_field(payload.get("compatibility"), package_id=package_id),
         "dependencies": _normalize_dependencies(payload.get("dependencies", []), package_id=package_id),
         "objects": _normalize_objects(payload.get("objects", []), package_id=package_id),
@@ -1052,7 +1072,7 @@ def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
         # from the record itself (site_packing_slip). Saying so in the
         # manifest is the point -- "this app has no front page" becomes a
         # reviewable claim rather than an omission nobody notices.
-        "nav_optional": bool(payload.get("nav_optional", False)),
+        "nav_optional": _declared_flag(payload, "nav_optional", package_id=package_id),
     }
 
 

@@ -766,6 +766,9 @@ AGREE = [
     ("collection: the readonly alias", "collection", set_field(3, readonly=True), False, False),
     ("collection: the computed flag", "collection", set_field(3, computed=True), False, False),
     ("collection: a views key that does nothing", "collection", put("views", {"columns": ["note"]}), False, False),
+    # Once SCHEMA_STRICTER: a value of the wrong type is refused, not coerced.
+    ("collection: required given as a string", "collection", set_field(3, required="no"), False, False),
+    ("collection: a version given as a string", "collection", put("version", "3"), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -836,6 +839,9 @@ AGREE = [
     # used to ship nothing and install cleanly).
     ("package: a section nobody reads", "package", put("widgets", []), False, False),
     ("package: an unknown key in an entry", "package", put("objects", [{"id": "site_x", "path": "a.py", "kind": "page"}]), False, False),
+    # Once SCHEMA_STRICTER: a value of the wrong type is refused, not coerced.
+    ("package: nav_optional given as a string", "package", put("nav_optional", "yes"), False, False),
+    ("package: a description that is a number", "package", put("description", 5), False, False),
     # --- permissions ------------------------------------------------------
     ("permissions: not an object", "permissions", lambda p: 5, False, False),
     ("permissions: no rules key", "permissions", lambda p: {}, False, False),
@@ -882,12 +888,8 @@ SCHEMA_STRICTER = [
      "the loader treats an unknown type as text, which stores money as unchecked text"),
     ("collection: a field type in capitals", "collection", set_field(3, type="INTEGER"),
      "the engine lower-cases types; DRON spells them lower-case only"),
-    ("collection: required given as a string", "collection", set_field(3, required="no"),
-     "the loader reads any truthy value as required, so the string \"no\" makes the field required"),
     ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}),
      "the loader leaves min to the first write, which then refuses every value of the field"),
-    ("collection: a version given as a string", "collection", put("version", "3"),
-     "the loader int()s it (and truncates 2.7 to 2)"),
     ("collection: enum as {values: [...]}", "collection", set_field(1, enum={"values": ["a"]}),
      "the engine reads an object with values as well as a list; DRON defines the list"),
     ("collection: an unknown permission level", "collection", set_field(3, permissions={"default": "maybe"}),
@@ -912,10 +914,6 @@ SCHEMA_STRICTER = [
     ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}),
      "the string is truthy or not depending on the reader"),
     # package
-    ("package: nav_optional given as a string", "package", put("nav_optional", "yes"),
-     "the loader bool()s it, so even \"no\" means true"),
-    ("package: a description that is a number", "package", put("description", 5),
-     "the loader turns a non-string description into nothing without a word"),
     ("package: a schedule type in capitals", "package",
      put("schedules", [{"id": "n", "object_id": "x", "schedule": "10 6 * * *", "type": "CRON"}]),
      "the loader lower-cases it; DRON spells it lower-case"),
