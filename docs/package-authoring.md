@@ -99,20 +99,32 @@ Rules the server enforces:
   validated with the same rules as the rest of the server.
 - All paths are package-relative. Absolute paths, null bytes, and `..`
   traversal are rejected at parse time.
-- **Unknown manifest sections and keys are DROPPED, not rejected.** The
-  loader skips a section or a key it does not know and installs the rest, so
-  a misspelt `schedule` (for `schedules`), a `nav` entry's `lable`, or a
-  rule's `rowfilter` ships nothing and says nothing: the install succeeds.
-  The same is true of schema files (an unknown key is dropped when the schema
-  is loaded) and permission fragments. What does catch a typo is the DRON
-  JSON Schema, [below](#editor-help-the-dron-schemas), through your editor or
-  through `tests/test_dron_schema.py`, which validates every shipped manifest,
-  schema and rules file against it (it needs no `jsonschema` package; it
-  carries its own small validator). A package of your own is checked the same
-  way once it sits under `packages/`: `python -m pytest tests/test_dron_schema.py
-  -k your-package-id`. What the loader does refuse at install time (a bad
-  path, an unparseable cron, a malformed `unique`, `locked_when` or
-  `required_when`, a duplicate id) is listed with each section.
+- **A key DRON does not define refuses the install.** A misspelt section
+  (`schedule` for `schedules`), a `nav` entry's `lable`, a schema field's
+  `requird` or a rule's `row_filtr` is refused when the package is loaded,
+  before anything is written, and the message names the file, the entry or
+  rule, the key and the closest spelling: `Package permission rule is
+  invalid: permissions/rules.json rule 3: unknown key 'row_filtr' (did you
+  mean 'row_filter'?)`. (Until this was tightened such a key was dropped and
+  the install succeeded; a rule whose `row_filter` was misspelt covered every
+  row.) The same goes for values the loader used to coerce or re-case
+  (`"required": "no"`, a text `version`, `"nav_optional": "no"`, `"type":
+  "Integer"`, `"effect": "Allow"`, `"surface": "Public"`), for an unknown
+  field type, and, in permission rules and transition guards, for an unknown
+  action, principal, operator or `$`-variable (`$userid`) and a boolean filter
+  value (write `"true"`). The engine-only synonyms (`readonly`, `readOnly`,
+  `computed: true`, `validation.regex`, `validation.required`,
+  `validation.choices`, `validation.in`, `{"values": [...]}`) are refused with
+  the DRON spelling. Schemas already stored on a box, and the deployment's own
+  policy file, are read as before: only a package declaration is held to DRON.
+  The DRON JSON Schema, [below](#editor-help-the-dron-schemas), catches the
+  same mistakes earlier, in your editor or through `tests/test_dron_schema.py`,
+  which validates every shipped manifest, schema and rules file against it (it
+  needs no `jsonschema` package; it carries its own small validator). A package
+  of your own is checked the same way once it sits under `packages/`:
+  `python -m pytest tests/test_dron_schema.py -k your-package-id`. The few
+  things only the schema refuses today (a `min` that is not a number, a rollup
+  op that is not one, and the like) are listed in that test.
 
 ## What Install Actually Does Today
 
@@ -747,9 +759,9 @@ made per collection before any erasure code is written.
 Everything a package declares (schemas, manifest, permission rules) is
 described by JSON Schema files in [`dron/`](../dron/), the formal side of
 [DRON](dron.md). Point an editor at them and it completes keys, shows each
-key's description on hover, and underlines the mistakes the server would
-silently ignore (a misspelt `row_filter`, `maxlength` for
-`validation.max_length`, `"surface": "private"`).
+key's description on hover, and underlines the mistakes the installer would
+refuse (a misspelt `row_filter`, `maxlength` for `validation.max_length`,
+`"surface": "private"`) before you get as far as installing.
 
 | File | Schema |
 |---|---|
@@ -1095,8 +1107,8 @@ with Sandbox(["deals"]) as box:
 ```
 
 Putting your package under `packages/` also lets the DRON test check it
-(`python -m pytest tests/test_dron_schema.py -k deals`), which is how a
-misspelt key is found, since the loader drops what it does not know.
+(`python -m pytest tests/test_dron_schema.py -k deals`), which finds a
+misspelt key before an install does (the installer refuses one too).
 
 ## What A Record Looks Like On The Wire
 

@@ -896,7 +896,10 @@ AGREE = [
 
 # Cases where the loader accepts and the schema refuses (SCHEMA_STRICTER) and
 # where the loader refuses and the schema cannot (LOADER_ONLY). Each carries
-# which side is right and why, and what to do about it.
+# which side is right and why, and what to do about it. What is left in
+# SCHEMA_STRICTER is value checks the package loader does not make yet; the
+# classes it does make (unknown keys, unknown names, coercion, synonyms) were
+# moved to AGREE as they were fixed, with a note saying so.
 SCHEMA_STRICTER = [
     # collection
     ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}),
@@ -917,7 +920,6 @@ SCHEMA_STRICTER = [
      "the hook then never resolves"),
     ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}),
      "the list falls back to rows with a notice"),
-    # package
 ]
 
 LOADER_ONLY = [

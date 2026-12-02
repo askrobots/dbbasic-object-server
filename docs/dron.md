@@ -126,28 +126,36 @@ in the same commit as any change to the files in `dron/`.
 ## Known gaps in 0.1
 
 Where the Python loaders are laxer than the schema, the schema is the intended
-definition and the loader is the thing to tighten (none was changed while this
-was written). The main ones, each pinned in `tests/test_dron_schema.py`:
+definition and the loader is the thing to tighten.
 
-- Unknown keys are dropped without a word (collection root, field, manifest
-  sections and entries, permission rules). A misspelt `row_filter` in a rule
-  drops the filter and widens the rule. A misspelt manifest section ships
-  nothing and installs cleanly; `docs/package-authoring.md` says so now, and
-  names this test as the way to catch it.
-- Permission rules accept any action, any principal and any operator at load;
-  a typo is a rule that never applies, or (an unknown operator) a request that
-  fails later. `$userid` is read as a literal that never matches.
-- Values are coerced where they should be refused: `required: "no"` is true,
-  `nav_optional: "no"` is true, a string `version` is truncated, a boolean
-  row-filter value never matches because stored booleans are `"true"`.
-- Synonyms the engine honours but DRON does not define: `regex`, `readonly`,
-  `readOnly`, a `computed` flag, `validation.required`, `validation.choices`,
-  `validation.in`, an `{"values": [...]}` enum, capitalised types and
-  effects.
-- Two shipped files carry a key that does nothing: `denominations.json` says
-  `maxlength` (the limit is `validation.max_length`) and `unit_prices.json`
-  has a root `label`. They are listed in the test and left as they are,
-  because correcting the first would start enforcing a length.
+The package loader now refuses, at install and before anything is written,
+what the schema refuses in these classes, naming the file, the entry or rule,
+the key and the DRON spelling: unknown keys (collection root, field,
+validation, the closed objects, manifest sections and entries, permission
+rules and their files); unknown actions, principals, operators and
+`$`-variables in rules and transition guards; values of the wrong type that
+used to be coerced (`required: "no"`, `nav_optional: "no"`, a text or
+fractional `version`, a boolean row-filter value, a text capability); the
+synonyms the engine honours but DRON does not define (`regex`, `readonly`,
+`readOnly`, a `computed` flag, `validation.required`, `.not_null`,
+`.choices`, `.in`, a `{"values": [...]}` enum, capitalised types, effects,
+schedule types, methods and nav surfaces) and unknown field types. No shipped
+file used a synonym. The two shipped dead keys (`denominations.json`'s
+`maxlength`, `unit_prices.json`'s root `label`) were removed, not converted:
+`validation.max_length` would have started enforcing a length.
+
+What is still open, each pinned in `tests/test_dron_schema.py`:
+
+- A few value checks only the schema makes: a validation `min` that is not a
+  number, a field permission level that is not one, a relation object with no
+  collection, a formula on a field that is not computed, a `sum` rollup with
+  no field or an unknown rollup op, a hook name that is not an object id, a
+  `list_mode` that is not one. Each is refused later (at a write, a request or
+  a render) or silently never applies.
+- The engine still honours the synonyms, and the loose values, in a schema
+  already stored on a box (an operator's own, or one saved through the schema
+  API) and in the deployment's own policy file: a box must not stop reading its
+  own data over a key. Only a package declaration is held to DRON.
 - Not described yet: the deployment policy document (`access_mode`, `roles`,
   `user_roles`), and the shape of object source files. (Seeded view and route
   records are described; the view blocks by `dron-view.schema.json`, the route
