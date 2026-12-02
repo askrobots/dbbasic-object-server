@@ -7,6 +7,7 @@ engine; objects can still read/write TSV files, APIs, SQL, or other backends.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -516,6 +517,145 @@ def _normalize_schema(
         if key in payload:
             normalized[key] = _json_compatible(payload[key], field_name=f"{schema}.{key}")
     return normalized
+
+
+# --- what a package may DECLARE (DRON 0.1, dron/dron-collection.schema.json) ---
+#
+# _normalize_schema keeps the keys it knows and drops the rest without a
+# word. It has to stay that forgiving for what is already on a box (a schema
+# an operator saved, the normalized copy every install writes, which adds
+# `source` and `field_count`), because a box must not stop reading its own
+# data over a key. A package schema is different: it is a declaration about
+# to be installed, and a dropped key there is a rule the author believes in
+# and the server never applies ("maxlength" for validation.max_length, a
+# misspelt "requied"). check_declaration refuses it, naming the key, before
+# anything is written; object_packages calls it on every package schema.
+
+DECLARED_ROOT_KEYS = frozenset({
+    "$schema", "name", "collection", "title", "description", "version", "storage",
+    "fields", "unique", "locked_when", "locked_checks", "subject_exempt", "permissions",
+    "ui", "layout", "views", "forms", "search", "table", "diagram", "validation",
+    "flow", "blocks", "capabilities", "hooks",
+})
+DECLARED_FIELD_KEYS = frozenset({
+    "name", "type", "required", "label", "description", "relation", "validation",
+    "default", "enum", "read_only", "ui", "layout", "permissions", "placeholder", "help",
+    "store", "visible_when", "formula", "rollup", "transitions", "subject",
+})
+DECLARED_VALIDATION_KEYS = frozenset({
+    "min", "max", "exclusive_min", "exclusive_max", "min_length", "max_length",
+    "pattern", "required_when",
+})
+# Spellings the engine still honours in a stored schema but DRON does not
+# define, with the DRON spelling to use instead. Refused in a declaration
+# like any unknown key, with the right spelling in the message.
+FIELD_SYNONYMS = {
+    "readonly": "read_only",
+    "readOnly": "read_only",
+    "computed": '"type": "computed"',
+}
+VALIDATION_SYNONYMS = {
+    "regex": "pattern",
+    "required": '"required": true on the field',
+    "not_null": '"required": true on the field',
+    "choices": '"type": "enum" with an "enum" list on the field',
+    "in": '"type": "enum" with an "enum" list on the field',
+}
+# Root-level objects whose keys DRON closes, and the closed objects inside them.
+_DECLARED_ROOT_OBJECTS = {
+    "hooks": frozenset({"before_write"}),
+    "search": frozenset({"fields", "result_fields"}),
+    "capabilities": frozenset({"attachments", "comments", "shareable"}),
+    "blocks": frozenset({"feed"}),
+    "views": frozenset({
+        "list_mode", "list_fields", "detail_fields", "filter_fields", "board", "tree",
+        "calendar", "related",
+    }),
+}
+_DECLARED_NESTED_OBJECTS = {
+    ("blocks", "feed"): frozenset({
+        "owner_field", "time_field", "visibility_field", "visibility_true_value",
+        "summary_fields", "link_field",
+    }),
+    ("views", "board"): frozenset({"group_field"}),
+    ("views", "tree"): frozenset({"parent_field"}),
+    ("views", "calendar"): frozenset({"date_field"}),
+}
+_DECLARED_VIEWS_RELATED_KEYS = frozenset({"collection", "fk_field"})
+_DECLARED_FIELD_OBJECTS = {
+    "relation": frozenset({"collection", "display_field", "requires"}),
+    "rollup": frozenset({"collection", "fk_field", "op", "field", "where"}),
+    "visible_when": frozenset({"field", "equals", "in"}),
+}
+
+
+def _did_you_mean(value: str, choices: Iterable[str]) -> str:
+    match = difflib.get_close_matches(value, sorted(choices), n=1, cutoff=0.6)
+    return f" (did you mean {match[0]!r}?)" if match else ""
+
+
+def _refuse_unknown_keys(
+    payload: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    where: str,
+    synonyms: Mapping[str, str] | None = None,
+) -> None:
+    for key in payload:
+        if key in allowed:
+            continue
+        if synonyms and key in synonyms:
+            raise ValueError(
+                f"{where}: {key!r} is not DRON; write {synonyms[key]} instead"
+            )
+        raise ValueError(f"{where}: unknown key {key!r}{_did_you_mean(str(key), allowed)}")
+
+
+def check_declaration(schema: str, payload: Any) -> None:
+    """Refuse a collection declaration DRON refuses; raise ValueError naming the key path.
+
+    Run before `normalize_schema` on a package's schema file (see the note
+    above DECLARED_ROOT_KEYS for why the normalizer itself stays lenient).
+    Shapes the normalizer already checks (unique, locked_when, locked_checks,
+    transitions) are left to it.
+    """
+    if not isinstance(payload, Mapping):
+        return  # the normalizer refuses it, with its own message
+    _refuse_unknown_keys(payload, DECLARED_ROOT_KEYS, where=schema)
+    for key, allowed in _DECLARED_ROOT_OBJECTS.items():
+        value = payload.get(key)
+        if not isinstance(value, Mapping):
+            continue
+        _refuse_unknown_keys(value, allowed, where=f"{schema}: {key}")
+        for (parent, child), nested in _DECLARED_NESTED_OBJECTS.items():
+            if parent == key and isinstance(value.get(child), Mapping):
+                _refuse_unknown_keys(value[child], nested, where=f"{schema}: {key}.{child}")
+        if key == "views" and isinstance(value.get("related"), list):
+            for index, entry in enumerate(value["related"]):
+                if isinstance(entry, Mapping):
+                    _refuse_unknown_keys(
+                        entry, _DECLARED_VIEWS_RELATED_KEYS, where=f"{schema}: views.related[{index}]")
+    fields = payload.get("fields")
+    for index, field in enumerate(fields if isinstance(fields, list) else []):
+        if not isinstance(field, Mapping):
+            continue
+        name = field.get("name")
+        where = f"{schema}: field {name!r}" if isinstance(name, str) else f"{schema}: fields[{index}]"
+        _refuse_unknown_keys(field, DECLARED_FIELD_KEYS, where=where, synonyms=FIELD_SYNONYMS)
+        validation = field.get("validation")
+        if isinstance(validation, Mapping):
+            _refuse_unknown_keys(
+                validation, DECLARED_VALIDATION_KEYS, where=f"{where} validation",
+                synonyms=VALIDATION_SYNONYMS)
+        for key, allowed in _DECLARED_FIELD_OBJECTS.items():
+            if isinstance(field.get(key), Mapping):
+                _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
+
+
+def normalize_declaration(schema: str, payload: Any) -> dict[str, Any]:
+    """A package's schema file: held to DRON, then normalized."""
+    check_declaration(schema, payload)
+    return normalize_schema(schema, payload, source="manual")
 
 
 _UNIQUE_KEYS = frozenset({"fields", "scope", "ignore_case", "message"})

@@ -419,6 +419,21 @@ def test_the_accountable_plan_window_is_a_setting(box):
 BEFORE = "9f84876"      # app-finance 0.18.1 / app-intake 0.5.2, the last release before categories
 
 
+def _drop_dead_keys(packages: Path) -> None:
+    """Take out of an old package tree the two keys that never did anything
+    (denominations.json's field `maxlength`, unit_prices.json's root `label`).
+    The installer now refuses a key DRON does not define, and they were taken
+    out of the shipped files for that reason; removing them changes nothing
+    the old version did, because the loader dropped both."""
+    for path in packages.glob("*/schemas/*.json"):
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        changed = schema.pop("label", None) is not None
+        for field in schema.get("fields", []):
+            changed = field.pop("maxlength", None) is not None or changed
+        if changed:
+            path.write_text(json.dumps(schema), encoding="utf-8")
+
+
 def test_an_upgrade_leaves_expenses_written_before_it_working(tmp_path, monkeypatch):
     """Install the packages as they shipped before 0.19.0, write expenses the
     old way (a submitted one, an approved one, a draft from a confirmed
@@ -438,6 +453,7 @@ def test_an_upgrade_leaves_expenses_written_before_it_working(tmp_path, monkeypa
     import io
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
         tar.extractall(old, filter="data")
+    _drop_dead_keys(old / "packages")
     names = ("app-nav", "app-settings", "app-views", "app-entities", "app-intake", "app-finance")
     monkeypatch.setenv("DBBASIC_ENABLE_EVENT_HANDLERS", "true")
     object_handlers.invalidate()

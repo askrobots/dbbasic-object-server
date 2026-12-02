@@ -524,8 +524,10 @@ def test_the_manifests_name_the_files_the_package_really_ships():
 # --------------------------------------------------------------------------
 
 def collection_loader_refuses(payload) -> str | None:
+    """What the package installer does with a schema file (object_packages):
+    hold it to DRON, then normalize it."""
     try:
-        object_schemas.normalize_schema("widgets", payload)
+        object_schemas.normalize_declaration("widgets", payload)
     except ValueError as exc:
         return str(exc)
     return None
@@ -754,6 +756,16 @@ AGREE = [
      set_field(3, read_only=True, validation={"required_when": {"status": "posted"}}), False, False),
     ("collection: required_when on a computed field", "collection",
      add_field(name="c", type="computed", validation={"required_when": {"status": "posted"}}), False, False),
+    # Once SCHEMA_STRICTER: the package loader now runs
+    # object_schemas.check_declaration before normalizing, so a key DRON does
+    # not define (a typo, a dead key, an engine-only synonym) refuses the install.
+    ("collection: a key the loader drops", "collection", put("colour", "red"), False, False),
+    ("collection: a field key the loader drops", "collection", set_field(3, maxlength=10), False, False),
+    ("collection: the regex alias", "collection", set_field(3, validation={"regex": "a+"}), False, False),
+    ("collection: the required alias in validation", "collection", set_field(3, validation={"required": True}), False, False),
+    ("collection: the readonly alias", "collection", set_field(3, readonly=True), False, False),
+    ("collection: the computed flag", "collection", set_field(3, computed=True), False, False),
+    ("collection: a views key that does nothing", "collection", put("views", {"columns": ["note"]}), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -861,10 +873,6 @@ AGREE = [
 # which side is right and why, and what to do about it.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: a key the loader drops", "collection", put("colour", "red"),
-     "the loader keeps only the keys it knows and silently drops the rest, so a typo does nothing; DRON refuses it"),
-    ("collection: a field key the loader drops", "collection", set_field(3, maxlength=10),
-     "maxlength is not a key; the length limit is validation.max_length. shipped denominations.json makes this mistake"),
     ("collection: an unknown field type", "collection", set_field(3, type="money"),
      "the loader treats an unknown type as text, which stores money as unchecked text"),
     ("collection: a field type in capitals", "collection", set_field(3, type="INTEGER"),
@@ -873,14 +881,6 @@ SCHEMA_STRICTER = [
      "the loader reads any truthy value as required, so the string \"no\" makes the field required"),
     ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}),
      "the loader leaves min to the first write, which then refuses every value of the field"),
-    ("collection: the regex alias", "collection", set_field(3, validation={"regex": "a+"}),
-     "the engine honours regex as a synonym of pattern; DRON defines one spelling"),
-    ("collection: the required alias in validation", "collection", set_field(3, validation={"required": True}),
-     "the engine honours validation.required; DRON says required on the field"),
-    ("collection: the readonly alias", "collection", set_field(3, readonly=True),
-     "read_only, readonly and readOnly all work; DRON defines read_only"),
-    ("collection: the computed flag", "collection", set_field(3, computed=True),
-     "a truthy computed key makes a field computed; DRON says type: computed"),
     ("collection: a version given as a string", "collection", put("version", "3"),
      "the loader int()s it (and truncates 2.7 to 2)"),
     ("collection: enum as {values: [...]}", "collection", set_field(1, enum={"values": ["a"]}),
@@ -906,8 +906,6 @@ SCHEMA_STRICTER = [
      "the list falls back to rows with a notice"),
     ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}),
      "the string is truthy or not depending on the reader"),
-    ("collection: a views key that does nothing", "collection", put("views", {"columns": ["note"]}),
-     "views keys other than the documented ones are never read"),
     # package
     ("package: a section nobody reads", "package", put("widgets", []),
      "docs/package-authoring.md says unknown manifest sections are rejected; the loader ignores them (a typo such as \"schedule\" ships nothing)"),

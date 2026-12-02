@@ -539,6 +539,9 @@ def test_a_fresh_seed_of_a_checked_collection_is_written_row_by_row(tmp_path, mo
     (package / "objects" / "hook").mkdir(parents=True)
     (package / "objects" / "hook" / "checks.py").write_text(CHECKS)
     spends_schema = object_schemas.get_schema("spends", base_dir=data)
+    # A stored schema carries what the normalizer adds (`source`,
+    # `field_count`); a package declaration is DRON, which has neither.
+    spends_schema = {k: v for k, v in spends_schema.items() if k not in ("source", "field_count")}
     (package / "schemas" / "spends.json").write_text(json.dumps(spends_schema))
     (package / "seed" / "spends.tsv").write_text(
         "id\tbudget_id\tamount\nseed1\tb1\t600\nseed2\tb1\t300\nseed3\tb1\t200\n")

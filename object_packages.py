@@ -417,9 +417,9 @@ def install_package(
         except json.JSONDecodeError as exc:
             raise PackageInstallError(f"Package schema contains invalid JSON: {entry['path']}") from exc
         try:
-            normalized = object_schemas.normalize_schema(entry["collection"], payload, source="manual")
+            normalized = object_schemas.normalize_declaration(entry["collection"], payload)
         except ValueError as exc:
-            raise PackageInstallError(f"Package schema is invalid: {entry['path']}") from exc
+            raise PackageInstallError(f"Package schema is invalid: {entry['path']}: {exc}") from exc
         schema_writes.append((entry, planned, normalized))
 
     seed_writes = []
@@ -2086,6 +2086,16 @@ def _schema_change(
     file_status = _package_file_status(package_dir, entry["path"])
     if not file_status["exists"]:
         warnings.append(f"Missing package schema file: {entry['path']}")
+    else:
+        # Judged in the plan, not only at install, so a dry run says what is
+        # wrong and the install is refused before anything is written.
+        try:
+            payload = json.loads(_package_file(package_dir, entry["path"]).read_text(encoding="utf-8"))
+            object_schemas.normalize_declaration(entry["collection"], payload)
+        except json.JSONDecodeError:
+            warnings.append(f"Package schema contains invalid JSON: {entry['path']}")
+        except ValueError as exc:
+            warnings.append(f"Package schema is invalid: {entry['path']}: {exc}")
     installed = (base_dir / "schemas" / f"{entry['collection']}.json").is_file()
     return {
         "collection": entry["collection"],

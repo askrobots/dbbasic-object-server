@@ -129,3 +129,81 @@ def test_every_variable_operator_and_principal_dron_defines_is_accepted(tmp_path
     object_permissions.check_rule_declaration({**GOOD_RULE, "effect": "deny", "principal": "owner_fallback"})
     for action in sorted(object_permissions.RULE_ACTIONS):
         object_permissions.check_rule_declaration({**GOOD_RULE, "actions": [action]})
+
+
+# --- collection schemas ------------------------------------------------------
+
+def _schema_with(field=None, **root):
+    fields = [{"name": "id"}, {"name": "note", **(field or {})}]
+    return {"name": "widgets", "fields": fields, **root}
+
+
+@pytest.mark.parametrize("schema,expected", [
+    (_schema_with(colour="red"), "widgets: unknown key 'colour'"),
+    (_schema_with(titel="Widgets"), "unknown key 'titel' (did you mean 'title'?)"),
+    (_schema_with({"requird": True}), "widgets: field 'note': unknown key 'requird' (did you mean 'required'?)"),
+    # A dead key: the limit is validation.max_length.
+    (_schema_with({"maxlength": 8}), "field 'note': unknown key 'maxlength'"),
+    (_schema_with({"validation": {"max_lenght": 8}}),
+     "field 'note' validation: unknown key 'max_lenght' (did you mean 'max_length'?)"),
+    (_schema_with(views={"list_mode": "board", "colums": ["note"]}), "widgets: views: unknown key 'colums'"),
+    (_schema_with(views={"board": {"group_by": "note"}}), "views.board: unknown key 'group_by'"),
+    (_schema_with(hooks={"before_wirte": "hook_widgets"}),
+     "hooks: unknown key 'before_wirte' (did you mean 'before_write'?)"),
+    (_schema_with({"relation": {"collection": "gadgets", "display": "name"}}),
+     "field 'note' relation: unknown key 'display'"),
+])
+def test_a_schema_key_dron_does_not_define_refuses_the_install_and_says_where(tmp_path, schema, expected):
+    message = _refused_install(tmp_path, schema=schema)
+    assert "schemas/widgets.json" in message
+    assert expected in message
+
+
+@pytest.mark.parametrize("field,spelling", [
+    ({"readonly": True}, "write read_only instead"),
+    ({"readOnly": True}, "write read_only instead"),
+    ({"computed": True}, 'write "type": "computed" instead'),
+    ({"validation": {"regex": "a+"}}, "write pattern instead"),
+    ({"validation": {"required": True}}, 'write "required": true on the field instead'),
+    ({"validation": {"choices": ["a"]}}, 'write "type": "enum" with an "enum" list on the field instead'),
+    ({"validation": {"in": ["a"]}}, 'write "type": "enum" with an "enum" list on the field instead'),
+])
+def test_an_engine_synonym_is_refused_with_the_dron_spelling(tmp_path, field, spelling):
+    message = _refused_install(tmp_path, schema=_schema_with(field))
+    assert "is not DRON" in message and spelling in message
+
+
+def test_a_refused_upgrade_leaves_the_installed_version_exactly_as_it_was(tmp_path):
+    """The case a deployed box meets: v1 is installed, v2 carries a mistake."""
+    import shutil
+
+    packages, data, objects = tmp_path / "packages", tmp_path / "data", tmp_path / "objects"
+    objects.mkdir()
+    _write_package(packages)
+    object_packages.install_package("widgets", root=packages, base_dir=data, object_roots=[objects])
+    before = _snapshot(data, objects)
+    shutil.rmtree(packages / "widgets")
+    _write_package(packages, schema=_schema_with({"requird": True}),
+                   rules={"rules": [{**GOOD_RULE, "row_filtr": {}}]})
+    with pytest.raises(object_packages.PackageInstallError, match="requird"):
+        object_packages.install_package("widgets", root=packages, base_dir=data,
+                                        object_roots=[objects], allow_replace=True)
+    assert _snapshot(data, objects) == before
+
+
+def test_a_dry_run_reports_the_schema_refusal(tmp_path):
+    packages, data = tmp_path / "packages", tmp_path / "data"
+    _write_package(packages, schema=_schema_with({"maxlength": 8}))
+    plan = object_packages.dry_run_package("widgets", root=packages, base_dir=data, object_roots=[tmp_path])
+    assert not plan["safe_to_install"]
+    assert any("unknown key 'maxlength'" in warning for warning in plan["warnings"])
+
+
+def test_a_stored_schema_keeps_loading_with_a_key_dron_lacks():
+    """The normalizer stays lenient: a box must not stop reading its own data
+    over a key. Only a package declaration is held to DRON."""
+    import object_schemas
+
+    stored = object_schemas.normalize_schema("widgets", _schema_with({"readonly": True}))
+    assert stored["fields"][1]["readonly"] is True
+    assert object_schemas.normalize_schema("widgets", stored) == stored
