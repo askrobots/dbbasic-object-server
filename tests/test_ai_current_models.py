@@ -74,3 +74,28 @@ def test_docs_name_the_current_default():
         assert CURRENT_DEFAULT in text, doc
     seed = (PACKAGES / "app-docs" / "seed" / "doc_pages.tsv").read_text()
     assert "DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-5-5" in seed
+
+
+def _seed_page(slug):
+    csv.field_size_limit(10**9)
+    path = PACKAGES / "app-docs" / "seed" / "doc_pages.tsv"
+    with path.open(newline="", encoding="utf-8") as handle:
+        return next(r for r in csv.DictReader(handle, delimiter="\t") if r["id"] == slug)["content"]
+
+
+def test_public_docs_site_carries_the_current_shell_and_ai_page():
+    """/docs serves seeded copies of docs/. The shell-and-ai copy differs
+    from the file only by its dropped title and site-style links, so a
+    section added to one and not the other is drift."""
+    import re
+
+    doc = (REPO / "docs" / "shell-and-ai.md").read_text()
+    body = doc.split("\n", 2)[2]
+    body = body.replace("cloud voice paths above (", "cloud voice paths below (")
+    body = re.sub(r"\]\(([a-z0-9-]+)\.md\)", r"](/docs/\1)", body)
+    assert _seed_page("shell-and-ai").strip() == body.strip()
+
+    contract = (REPO / "docs" / "http-api-contract.md").read_text()
+    start, end = "## AI Chat (The Shell's Brain)", "## Text-to-Speech"
+    section = contract[contract.index(start):contract.index(end)]
+    assert section in _seed_page("http-api-contract")

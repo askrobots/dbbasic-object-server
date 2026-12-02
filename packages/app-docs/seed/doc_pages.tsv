@@ -3521,6 +3521,51 @@ routing **with your credentials**: the AI can do exactly what you could
 do yourself — row filters, field redaction, and the audit trail apply.
 An AI acting for a user is never more powerful than the user.
 
+### Output Budget and Effort Per Mode
+
+A subset that includes `create_object` or `update_object_source` is
+**builder mode**; anything else is **conversation mode**. The mode picks
+two defaults:
+
+| | Conversation | Builder |
+|---|---|---|
+| `max_tokens` | 4096 | 8192 (16384 when streaming) |
+| effort | `low` (`DBBASIC_AI_EFFORT`) | `high` (`DBBASIC_AI_BUILDER_EFFORT`) |
+
+A request may ask for its own `max_tokens` (capped at 8192, or 16384 when
+streaming, since a streamed answer starts arriving at once instead of
+holding one response open) and its own `effort` (`low`, `medium`, `high`,
+`xhigh`, `max`). `DBBASIC_AI_MAX_TOKENS_CAP` sets an operator cap that
+bounds both paths. Output tokens include the model's thinking, so the old
+default of 1024 left little room for an answer, and none for a builder
+answer that writes a whole object.
+
+Effort is sent as `output_config: {""effort"": ...}` only to models that
+accept it: current Claude ids from 4.6 on (`claude-haiku-5-5`,
+`claude-sonnet-5`, `claude-opus-4-8`, ...). `claude-haiku-4-5`, any id the
+server cannot read as a current Claude id (including dated snapshot ids),
+and OpenAI models get no effort field; they use their own default. The
+server never sends `temperature`, `top_p`, `top_k` or a thinking budget:
+Claude Haiku 5.5 thinks adaptively by default and refuses those.
+
+### Strict Tool Schemas
+
+On the same models (Claude 4.6+), every offered tool whose input schema
+can be *closed* is sent with `""strict"": true`, so the provider guarantees
+the call's input matches the schema. Closing means every object lists its
+properties, sets `additionalProperties: false` and has a `required` list;
+the server makes that copy (the MCP catalog is not changed), moving any
+`default` into the description because the server's tool routing applies
+defaults itself.
+
+Five tools take a free-form object and so stay non-strict: `create_record`
+(`record`), `update_record` (`changes`), `list_records` (`where`),
+`execute_object` (`payload`) and `update_schema` (`schema`). Closing those
+would refuse the very fields the tools exist to carry. Every other tool in
+the catalog -- including `create_object`, `update_object_source`,
+`global_search`, `get_record` and `read_page` -- is strict. OpenAI tool
+definitions are unchanged.
+
 ## Conversation Memory
 
 The shell logs every exchange to the `shell_commands` collection (your
@@ -3529,6 +3574,88 @@ session replays recent history and sends prior AI turns back with each
 message, so conversations resume. The server stays stateless about
 chats: `POST /api/ai/chat` accepts a `history` list, and what to
 remember is the client's choice.
+
+## Streaming
+
+`POST /api/ai/chat` with `""stream"": true` answers in server-sent events,
+so the shell and Talk show the reply as it is written instead of after
+the whole turn. It is the same turn, not a second implementation:
+
+1. Every refusal that can happen before the provider is called (flag,
+   session, origin, body, model, tool names, attachments, missing key)
+   runs first and stays a plain JSON error with its real status.
+2. The turn runs in a worker thread through the same `object_ai.run_chat`
+   loop. Anthropic is asked for `stream: true`; its events are parsed as
+   they arrive and each text delta is forwarded to the browser as a
+   `text` event.
+3. When a round asks for tools, each tool's input is assembled from its
+   streamed fragments and parsed only once its block has stopped. Input
+   that does not parse into a JSON object is never dispatched: the model
+   gets an error result (`is_error`) and may retry. Valid calls dispatch
+   through the server's own routing with the caller's credentials, exactly
+   as on the JSON path, and each is reported as a `tool_call` event. Then
+   the next round streams.
+4. When the turn ends, it is priced and recorded by the same code as a JSON
+   turn, and the final `done` event carries the same object the JSON
+   endpoint returns. A failure mid-turn ends with an `error` event instead
+   (and, as on the JSON path, records nothing).
+
+Text events are a preview; `done.reply` is the answer (a refusal can
+arrive after some words streamed). A browser that disconnects mid-turn
+does not stop the turn: the provider is being paid either way, so it
+finishes, runs its tools and is recorded; only the writes to the closed
+connection are dropped. OpenAI turns are not streamed from OpenAI: each
+round's text arrives as one `text` event when the round finishes.
+
+The shell and Talk pages ask for a stream: the shell fills the pending
+line and Talk fills the caption as the words arrive, then both render the
+final `done` reply exactly as before (Talk speaks only that final reply,
+never a partial one). A response that is not `text/event-stream` -- a
+refusal made before the provider call, or a proxy that answers JSON -- is
+read as the JSON reply it always was.
+
+## When a Turn Stops Early
+
+The server reads each response's `stop_reason` before its content, and
+the chat response carries it (`stop_reason`) so a surface can tell the
+cases apart:
+
+- **`refusal`**: the model declined. Whatever content came with it is
+  not an answer and is not shown; `reply` says the model declined and
+  names the provider's category and explanation, which also come back as
+  `refusal: {category, explanation}`. No tool from that response runs.
+- **`max_tokens`**: the answer hit the output limit. `reply` is the
+  partial text followed by a note that it was cut off, and `cut_off` is
+  `true`. A tool call in the same response is **not** run: its input may
+  stop mid-argument. (OpenAI's `length` is treated the same way.)
+- **`pause_turn`**: the provider paused a long turn. The paused content
+  is sent back unchanged and the turn resumes, counting as a round. If
+  the round limit comes first, `reply` says so and `truncated` is `true`.
+
+A refused or cut-off turn still spent tokens, so its usage and cost are
+recorded like any other.
+
+## Prompt Caching
+
+Anthropic requests mark their stable prefix for prompt caching. A request
+renders as tools, then system, then messages, and a cached entry is a
+prefix of that, so the breakpoints (`cache_control: {""type"":
+""ephemeral""}`) go on the parts that are identical turn after turn: the
+last tool definition and the `system` text. Text that changes every turn
+-- the local time, the last web page read -- goes in the request's
+`context` field instead, which is sent as a second system block *after*
+the cached one. A timestamp inside `system` would make every request's
+prefix unique: each turn would pay to write a cache entry nobody reads.
+
+The simpler top-level `cache_control` (cache up to the last block) is not
+used on purpose: a turn's last block is the new user message, and the next
+turn's history carries that message without its context, so what one turn
+wrote is not what the next turn sends.
+
+A prefix shorter than the model's minimum cacheable length is not cached
+(no error; the cache token counts are 0). OpenAI requests are unchanged:
+`system` and `context` are joined into its one system message, and OpenAI
+caches on its own.
 
 ## Cost Recording
 
@@ -3539,12 +3666,49 @@ never a hardcoded table -- so a price change is a data edit, not a
 deploy), and computes the cost in integer cents: `tokens *
 per_million_cents // 1_000_000`, input and output added separately, no
 float division on money. The result -- `tokens_in`, `tokens_out`,
-`cost_cents`, `model`, `provider` -- lands in the `ai_usage` collection,
-written by the chat handler itself with the caller's user id as actor, so
-the record can't be skipped or forged the way a client-written log could
-be. A model with no matching price row still gets its tokens recorded;
-only the cost is null. The same numbers come back in the chat response's
-`usage` object so a surface can show them immediately.
+`tokens_cache_read`, `tokens_cache_write`, `cost_cents`, `model`,
+`provider` -- lands in the `ai_usage` collection, written by the chat
+handler itself with the caller's user id as actor, so the record can't be
+skipped or forged the way a client-written log could be. The same numbers
+come back in the chat response's `usage` object (`input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`,
+`largest_prompt_tokens`, `cost_cents`) so a surface can show them
+immediately.
+
+Cached prompt tokens (see Prompt Caching above) are reported by Anthropic
+*beside* `input_tokens`, not inside it, and are billed at their own rates:
+`ai_prices` has `cache_read_per_million_cents` and
+`cache_write_per_million_cents` for them. A blank cache rate means
+*unknown*, not free.
+
+The cost is null -- tokens still recorded -- when the turn cannot be priced
+honestly:
+
+- no `ai_prices` row matches the model;
+- the turn read or wrote prompt cache and the matching cache rate is blank;
+- the row sets `price_max_prompt_tokens` and one request's whole prompt
+  (uncached + cache read + cache write) went over it.
+
+The last rule exists for models whose rate rises above a prompt size.
+Claude Haiku 5.5 costs $0.10 in / $0.50 out per million tokens for
+prompts up to 100K tokens and $0.50 / $2.50 beyond. A price row holds one
+rate, so the seeded Haiku 5.5 row covers prompts up to 100,000 tokens and a
+turn with a bigger request is left unpriced rather than recorded at a fifth
+of its real cost. Pricing the higher tier would need a second rate on the
+row and per-request (not per-turn) cost math; it is not implemented.
+
+Seeded rates (cents per million tokens; blank = not known, so not filled):
+
+| Model | In | Out | Cache read | Cache write | Priced up to |
+|---|---|---|---|---|---|
+| `claude-haiku-5-5` | 10 | 50 | | | 100,000 |
+| `claude-sonnet-5-5` | 200 | 1000 | 10 | | |
+| `claude-opus-5-5` | 400 | 2000 | 20 | | |
+
+The older rows (`claude-haiku-4-5`, `claude-sonnet-5`, `claude-opus-4-8`,
+`gpt-5-mini`, `gpt-5`) stay, with blank cache rates. Upgrading
+`app-settings` on an existing server merges the new rows by id and leaves
+rows already there untouched.
 
 ## Coding Without Coding
 
@@ -4876,6 +5040,10 @@ DBBASIC_ENABLE_PACKAGE_RESTORE=false
 DBBASIC_ENABLE_AI_CHAT=false
 DBBASIC_AI_TIMEOUT_SECONDS=60
 DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-5-5
+# Effort for conversation tool subsets and for builder mode
+# (low|medium|high|xhigh|max); sent only to Claude 4.6+ models.
+DBBASIC_AI_EFFORT=low
+DBBASIC_AI_BUILDER_EFFORT=high
 DBBASIC_ENABLE_TTS=false
 DBBASIC_TTS_CLOUD_TIMEOUT_SECONDS=30
 # STT costs real money on every utterance (not just occasional replies
@@ -7429,9 +7597,52 @@ a tool, the server dispatches it through its own routing **with the
 caller's credentials**, so the AI can do exactly what the caller could do
 directly — permission checks, row filters, and the audit trail all apply.
 
+Optional fields: `system` (stable instructions, prompt-cached on
+Anthropic), `context` (per-request system text such as the local time,
+sent after the cached part so it never breaks the cache), `history`,
+`attachments`, `session_id`, `source`, `max_tokens` (positive integer,
+capped at 8192, 16384 when streaming, or `DBBASIC_AI_MAX_TOKENS_CAP`),
+`effort` (`low`|`medium`|`high`|`xhigh`|`max`, sent only to Claude 4.6+
+models). Defaults depend on the tool subset: one that includes
+`create_object` or `update_object_source` is builder mode (8192 tokens,
+effort `high` via `DBBASIC_AI_BUILDER_EFFORT`); anything else is
+conversation mode (4096 tokens, effort `low` via `DBBASIC_AI_EFFORT`).
+
 Response: `{""reply"", ""model"", ""rounds"", ""tool_calls"": [{name, arguments,
-http_status}], ""usage"": {input_tokens, output_tokens}}`, plus
-`""truncated"": true` when the round limit stopped a tool loop.
+http_status}], ""usage"": {input_tokens, output_tokens,
+cache_read_input_tokens, cache_creation_input_tokens,
+largest_prompt_tokens, cost_cents}, ""stop_reason""}`, plus `""truncated"":
+true` when the round limit stopped a tool loop, `""refusal"": {category,
+explanation}` when `stop_reason` is `refusal` (the `reply` then says the
+model declined), and `""cut_off"": true` when it is `max_tokens` (the
+`reply` is the partial answer plus a note; no tool from that response
+runs). A `pause_turn` stop is resumed by the server within the round
+limit. See `docs/shell-and-ai.md` ""When a Turn Stops Early"".
+
+**Streaming.** With `""stream"": true` the same endpoint answers
+`text/event-stream` (server-sent events) instead of one JSON body:
+
+```text
+event: text
+data: {""text"": ""Here are ""}
+
+event: tool_call
+data: {""name"": ""global_search"", ""arguments"": {...}, ""http_status"": 200}
+
+event: done
+data: {""status"": ""ok"", ""reply"": ""..."", ""model"": ""..."", ""usage"": {...}, ...}
+```
+
+`text` events carry the model's words as it writes them (every round's,
+including words written before a tool call); `tool_call` events come after
+each tool runs; the last event is exactly one `done` (the same object the
+JSON response would be, sent after the turn is recorded) or `error`
+(`{""status"": ""error"", ""error"", ""http_status""}`, the status the JSON
+endpoint would have used). `done.reply` is the authoritative answer: a
+turn that ends in a refusal may already have streamed words. Refusals that
+happen before the provider is called (flag, session, body, model, tools,
+attachments, missing key) are still plain JSON errors with their status
+codes. A missing or `false` `stream` is the unchanged JSON endpoint.
 
 Requires `DBBASIC_ENABLE_AI_CHAT=true` and a signed-in session; callers
 without a stored key for the model's service get a pointed 400. Timeout

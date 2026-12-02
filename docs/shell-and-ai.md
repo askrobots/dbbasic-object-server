@@ -72,8 +72,9 @@ A request may ask for its own `max_tokens` (capped at 8192, or 16384 when
 streaming, since a streamed answer starts arriving at once instead of
 holding one response open) and its own `effort` (`low`, `medium`, `high`,
 `xhigh`, `max`). `DBBASIC_AI_MAX_TOKENS_CAP` sets an operator cap that
-bounds both paths. Output tokens include the model's thinking, which is
-why 1024 (the old default) cut builder answers off mid-source.
+bounds both paths. Output tokens include the model's thinking, so the old
+default of 1024 left little room for an answer, and none for a builder
+answer that writes a whole object.
 
 Effort is sent as `output_config: {"effort": ...}` only to models that
 accept it: current Claude ids from 4.6 on (`claude-haiku-5-5`,
