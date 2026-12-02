@@ -117,7 +117,35 @@ def test_valid_requests_parse_to_known_fields_only(pipes):
     spawn = launcher.parse_request(
         json.dumps({"v": 1, "op": "spawn", "env": {"LANG": "C.UTF-8", "LC_ALL": "C", "TZ": "UTC"}}).encode(),
         [to_r, from_w])
-    assert spawn == {"op": "spawn", "env": {"LANG": "C.UTF-8", "LC_ALL": "C", "TZ": "UTC", "PATH": "/usr/bin:/bin"}}
+    assert spawn == {"op": "spawn", "channel": "pipes",
+                     "env": {"LANG": "C.UTF-8", "LC_ALL": "C", "TZ": "UTC", "PATH": "/usr/bin:/bin"}}
+
+
+def test_a_socket_spawn_needs_exactly_one_connected_unix_stream_socket(pipes):
+    """The fork server's channel: one connected AF_UNIX stream socket, and
+    nothing else is mistaken for one."""
+    to_r, _to_w, _from_r, from_w = pipes
+    body = json.dumps({"v": 1, "op": "spawn", "channel": "socket"}).encode()
+    a, b = socket.socketpair()
+    c, d = socket.socketpair()
+    dgram_a, dgram_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    inet = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        assert launcher.parse_request(body, [b.fileno()]) == {"op": "spawn", "channel": "socket",
+                                                              "env": {"PATH": "/usr/bin:/bin"}}
+        for fds in ([], [b.fileno(), d.fileno()], [to_r], [to_r, from_w], [dgram_b.fileno()],
+                    [listener.fileno()], [inet.fileno()]):
+            with pytest.raises(launcher.Refused, match="exactly one fd"):
+                launcher.parse_request(body, fds)
+        # ... and a pipe spawn still takes pipes only, never the socket
+        with pytest.raises(launcher.Refused, match="two fds"):
+            launcher.parse_request(json.dumps({"v": 1, "op": "spawn"}).encode(), [b.fileno(), b.fileno()])
+        with pytest.raises(launcher.Refused, match="unknown channel"):
+            launcher.parse_request(json.dumps({"v": 1, "op": "spawn", "channel": "tty"}).encode(), [b.fileno()])
+    finally:
+        for sock in (a, b, c, d, dgram_a, dgram_b, listener, inet):
+            sock.close()
 
 
 def test_launcher_and_server_agree_on_the_environment_allow_list():
@@ -220,6 +248,108 @@ def test_only_the_fixed_worker_entry_point_is_ever_started(monkeypatch, pipes):
         assert kwargs["start_new_session"] and kwargs["close_fds"]
         assert kwargs["env"] == {"LANG": "C", "PATH": "/usr/bin:/bin"}
     b.close()
+
+
+def test_a_socket_channel_becomes_the_workers_stdin_and_stdout(monkeypatch):
+    import array
+
+    _FakePopen.calls = []
+    monkeypatch.setattr(launcher.subprocess, "Popen", _FakePopen)
+    run = _launcher(monkeypatch)
+    a, b = socket.socketpair()
+    server_end, worker_end = socket.socketpair()
+    with a, server_end, worker_end:
+        a.sendmsg([frame({"v": 1, "op": "spawn", "channel": "socket"})],
+                  [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [worker_end.fileno()]))])
+        assert run.accept(b) is not None
+        assert _reply(a)["ok"] is True
+        [(argv, kwargs)] = _FakePopen.calls
+        assert argv[-1] == "--worker"
+        assert kwargs["stdin"] == kwargs["stdout"]
+        assert kwargs["preexec_fn"] == run._drop_privileges
+    b.close()
+
+
+needs_proc = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not hasattr(os, "pidfd_open"),
+    reason="needs Linux /proc and pidfd_open")
+
+SESSION_TREE = r'''
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)  # its own group, as a fork server's child: killpg of the leader misses it
+    print(os.getpid(), flush=True)
+    time.sleep(60)
+    os._exit(0)
+time.sleep(60)
+'''
+
+
+@needs_proc
+def test_kill_session_reaches_a_process_in_its_own_group():
+    """A fork server's child sits in a group of its own, out of reach of
+    killpg on the worker; the session sweep still reaches it."""
+    import subprocess
+
+    leader = subprocess.Popen([sys.executable, "-c", SESSION_TREE], stdout=subprocess.PIPE,
+                              start_new_session=True, text=True)
+    try:
+        child = int(leader.stdout.readline())
+        assert launcher._session_of(child) == leader.pid
+        assert os.getpgid(child) != leader.pid
+        os.killpg(leader.pid, 9)
+        leader.wait(5)
+        os.kill(child, 0)  # survived the group kill
+        assert launcher.kill_session(leader.pid) == 1
+        deadline = time.monotonic() + 5
+        while launcher._session_of(child) is not None and time.monotonic() < deadline:
+            try:
+                with open(f"/proc/{child}/stat") as handle:
+                    if handle.read().split(")")[-1].split()[0] == "Z":
+                        break  # dead, waiting for its (sub)reaper
+            except OSError:
+                break
+            time.sleep(0.02)
+        else:
+            if launcher._session_of(child) is not None:
+                pytest.fail("the child outlived the session sweep")
+    finally:
+        leader.kill()
+        leader.wait()
+    assert launcher.kill_session(1) == 0 and launcher.kill_session(0) == 0  # never init, never "all"
+
+
+@needs_proc
+def test_orphans_are_reaped_but_a_tracked_worker_is_left_to_its_popen(monkeypatch):
+    import subprocess
+
+    run = _launcher(monkeypatch)
+    tracked = subprocess.Popen([sys.executable, "-c", "pass"])
+    orphan = os.fork()
+    if orphan == 0:
+        os._exit(7)
+    tracked_conn = object()
+    run.workers[tracked_conn] = tracked
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        run.reap_orphans()
+        try:
+            if os.waitpid(orphan, os.WNOHANG) == (0, 0):
+                time.sleep(0.02)
+                continue
+        except ChildProcessError:
+            break  # reaped by reap_orphans
+        pytest.fail("the orphan was left for the test to reap")
+    else:
+        pytest.fail("the orphan was never reaped")
+    tracked.wait(5)
+    assert tracked.returncode == 0  # its own Popen got the real status
+
+
+def test_status_advertises_the_socket_channel(monkeypatch):
+    run = _launcher(monkeypatch)
+    assert run.status()["channels"] == ["pipes", "socket"]
 
 
 def test_a_stranger_gets_no_reply_and_no_worker(monkeypatch, capsys):

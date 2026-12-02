@@ -23,9 +23,13 @@ What it does, all of it
 2. Reads ONE request (length-prefixed JSON, at most 4 KiB, a 2 second
    deadline), with exactly two pipe fds attached (``SCM_RIGHTS``): the read
    end the worker will use as stdin and the write end it will use as stdout.
-   Only known fields are accepted (``v``, ``op``, ``env``); env keys come
-   from the same allow-list the server's scrubbed environment uses. Anything
-   else is refused and logged.
+   Only known fields are accepted (``v``, ``op``, ``env``, ``channel``); env
+   keys come from the same allow-list the server's scrubbed environment uses.
+   ``"channel": "socket"`` instead attaches exactly ONE fd, a connected
+   ``AF_UNIX`` stream socket, which becomes the worker's fd 0 and 1: a
+   per-user warm parent (object_sandbox's fork server) needs a channel that
+   can carry the per-call pipe fds it hands its children. Anything else is
+   refused and logged.
 3. Starts the fixed worker entry point -- ``<python> -I -B <object_sandbox.py>
    --worker``, both paths given on THIS process's command line by root's
    configuration, never by the request -- in a new session, with fd 0/1 the
@@ -40,8 +44,11 @@ What it does, all of it
 4. Replies ``{"ok": true, "pid": N, "netns": bool}`` and keeps the
    connection open. The connection IS the worker's lifetime: when the server
    closes it (or sends anything, or dies), the launcher SIGKILLs the
-   worker's process group and reaps it. The server cannot signal a process
-   of another uid, so killing is the launcher's job.
+   worker's process group and every other process still in its session, and
+   reaps it. The server cannot signal a process of another uid, so killing
+   is the launcher's job. The launcher is a child subreaper: a sandbox
+   process orphaned by its parent's death comes back to it and is reaped,
+   instead of piling up as a zombie under the container's PID 1.
 
 The worker then boots exactly as before (rlimits, Landlock, the pipe
 protocol); the launcher never sees user code or the protocol.
@@ -56,6 +63,13 @@ Why these choices
   of its workers with it.
 - **Single-threaded selector loop**: no threads, so forking is safe; a spawn
   is a fork + exec (about a millisecond).
+- **The session, not just the process group, is what gets killed.** A
+  worker is a session leader. A fork server's children put themselves in a
+  group of their own before any user code runs (a group leader cannot
+  ``setsid()``), so every process a worker ever created stays in its
+  session; killing the group alone would miss them. Each is signalled
+  through a pidfd after re-checking its session, so a reused pid is never
+  hit.
 - **Nothing root executes is writable by the server**: deployments run this
   file and the interpreter from root-owned copies (``python -I -S``), since a
   launcher the server could edit would be root code the server controls.
@@ -92,6 +106,7 @@ _LENGTH = struct.Struct(">I")
 _CLONE_NEWNET = 0x40000000
 _PR_SET_NO_NEW_PRIVS = 38
 _PR_SET_PDEATHSIG = 1
+_PR_SET_CHILD_SUBREAPER = 36
 
 # Must match object_sandbox._ENV_ALLOW / _ENV_ALLOW_PREFIX (a test checks).
 ENV_ALLOW = ("PATH", "LANG", "TZ", "PYTHONHASHSEED", "PYTHONDONTWRITEBYTECODE")
@@ -144,9 +159,29 @@ def _is_pipe_end(fd: int, writable: bool) -> bool:
     return mode == (os.O_WRONLY if writable else os.O_RDONLY)
 
 
+def _is_stream_socket(fd: int) -> bool:
+    """A connected AF_UNIX stream socket (not a listener, not datagrams)."""
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            return False
+        probe = socket.socket(fileno=os.dup(fd))
+    except OSError:
+        return False
+    try:
+        if probe.family != socket.AF_UNIX or probe.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+            return False
+        probe.getpeername()  # ENOTCONN for a listener or an unconnected socket
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
 def parse_request(body: bytes, fds: list[int]) -> dict:
     """Validate one request. ``spawn`` needs exactly [read end, write end] of
-    two pipes; ``status`` takes no fds. Anything else is ``Refused``."""
+    two pipes, or with ``"channel": "socket"`` exactly one connected AF_UNIX
+    stream socket; ``status`` takes no fds. Anything else is ``Refused``."""
     if len(body) > MAX_REQUEST_BYTES:
         raise Refused(f"request of {len(body)} bytes exceeds {MAX_REQUEST_BYTES}")
     try:
@@ -161,11 +196,19 @@ def parse_request(body: bytes, fds: list[int]) -> dict:
             raise Refused("status takes no fields and no fds")
         return {"op": "status"}
     if op == "spawn":
-        if not set(request) <= {"v", "op", "env"}:
-            raise Refused(f"unknown spawn fields {sorted(set(request) - {'v', 'op', 'env'})}")
-        if len(fds) != 2 or not _is_pipe_end(fds[0], writable=False) or not _is_pipe_end(fds[1], writable=True):
-            raise Refused("spawn needs exactly two fds: a pipe's read end, then a pipe's write end")
-        return {"op": "spawn", "env": _validate_env(request.get("env", {}))}
+        known = {"v", "op", "env", "channel"}
+        if not set(request) <= known:
+            raise Refused(f"unknown spawn fields {sorted(set(request) - known)}")
+        channel = request.get("channel", "pipes")
+        if channel == "socket":
+            if len(fds) != 1 or not _is_stream_socket(fds[0]):
+                raise Refused("a socket spawn needs exactly one fd: a connected AF_UNIX stream socket")
+        elif channel == "pipes":
+            if len(fds) != 2 or not _is_pipe_end(fds[0], writable=False) or not _is_pipe_end(fds[1], writable=True):
+                raise Refused("spawn needs exactly two fds: a pipe's read end, then a pipe's write end")
+        else:
+            raise Refused(f"unknown channel {str(channel)[:40]!r}")
+        return {"op": "spawn", "env": _validate_env(request.get("env", {})), "channel": channel}
     raise Refused(f"unknown op {str(op)[:40]!r}")
 
 
@@ -307,7 +350,8 @@ class Launcher:
     def status(self) -> dict:
         return {"ok": True, "v": PROTOCOL_VERSION, "sandbox_uid": self.sandbox_uid,
                 "sandbox_gid": self.sandbox_gid, "netns": self.netns,
-                "inet_sockets": self.inet, "interfaces": self.interfaces}
+                "inet_sockets": self.inet, "interfaces": self.interfaces,
+                "channels": ["pipes", "socket"]}
 
     def _drop_privileges(self) -> None:
         """preexec_fn: runs in the forked child, before exec. Raising here
@@ -335,8 +379,9 @@ class Launcher:
             raise OSError("PR_SET_PDEATHSIG failed")
 
     def spawn(self, fds: list[int], env: dict[str, str]) -> subprocess.Popen:
+        stdin, stdout = (fds[0], fds[0]) if len(fds) == 1 else (fds[0], fds[1])
         return subprocess.Popen(
-            self.argv, stdin=fds[0], stdout=fds[1], stderr=subprocess.DEVNULL,
+            self.argv, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
             env=env, cwd="/", close_fds=True, start_new_session=True,
             preexec_fn=self._drop_privileges,
         )
@@ -380,15 +425,37 @@ class Launcher:
         return proc
 
     def finish(self, conn: socket.socket, proc: subprocess.Popen) -> None:
-        """The server is done with this worker (or gone): kill and reap."""
+        """The server is done with this worker (or gone): kill and reap it
+        and everything left in its session."""
         self.workers.pop(conn, None)
         if proc.poll() is None:  # not reaped, so the pid is still ours
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        kill_session(proc.pid)
         proc.wait()
         conn.close()
+        self.reap_orphans()
+
+    def reap_orphans(self) -> None:
+        """Reap sandbox processes that came back to this subreaper when their
+        own parent died. A worker's pid is left to its Popen (reaping it
+        here would let a reused pid be mistaken for it)."""
+        for proc in list(self.workers.values()):
+            proc.poll()
+        tracked = {proc.pid for proc in self.workers.values()}
+        while True:
+            try:
+                info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                return
+            if info is None or info.si_pid in tracked:
+                return
+            try:
+                os.waitpid(info.si_pid, 0)
+            except ChildProcessError:
+                return
 
     def serve(self, listener: socket.socket) -> None:
         selector = selectors.DefaultSelector()
@@ -407,8 +474,7 @@ class Launcher:
                 else:
                     selector.unregister(key.fileobj)
                     self.finish(key.fileobj, key.data)
-            for proc in list(self.workers.values()):
-                proc.poll()  # reap workers that exited by themselves
+            self.reap_orphans()  # and workers that exited by themselves
 
     def shutdown(self) -> None:
         for conn, proc in list(self.workers.items()):
@@ -418,6 +484,50 @@ class Launcher:
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
+
+
+def _session_of(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    # pid (comm) state ppid pgrp session ...; comm may contain anything but ")"
+    fields = data[data.rfind(b")") + 2:].split()
+    try:
+        return int(fields[3])
+    except (IndexError, ValueError):
+        return None
+
+
+def kill_session(sid: int) -> int:
+    """SIGKILL every process whose session is ``sid`` (a worker that was
+    started with start_new_session). Each is opened as a pidfd and its
+    session re-checked before the signal, so a pid that was reused in the
+    meantime is never signalled. Returns how many were signalled."""
+    if sid <= 1 or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return 0
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return 0
+    killed = 0
+    for name in names:
+        if not name.isdigit() or _session_of(int(name)) != sid:
+            continue
+        try:
+            pidfd = os.pidfd_open(int(name))
+        except OSError:
+            continue
+        try:
+            if _session_of(int(name)) == sid:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                killed += 1
+        except OSError:
+            pass
+        finally:
+            os.close(pidfd)
+    return killed
 
 
 def _listen(path: str, server_gid: int) -> socket.socket:
@@ -469,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     netns = False if args.no_netns else probe_network_namespace()
+    # Orphaned sandbox processes come back here to be reaped (reap_orphans).
+    _libc().prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     launcher = Launcher(server_uid=server.pw_uid, sandbox_uid=sandbox.pw_uid, sandbox_gid=sandbox.pw_gid,
                         python=args.python, script=args.worker, netns=netns)
     listener = _listen(args.socket, server.pw_gid)
