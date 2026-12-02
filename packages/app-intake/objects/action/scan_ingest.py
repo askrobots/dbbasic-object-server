@@ -24,6 +24,7 @@ import base64
 import hashlib
 import os
 
+import object_access
 import object_ids
 import object_records
 import object_user_files
@@ -44,11 +45,38 @@ def _text(value):
     return str(value if value is not None else "").strip()
 
 
-def POST(request):
+def _owner(request, base):
+    """Whose scan this is: (owner, refusal).
+
+    Over HTTP the server sets `_identity` (a client cannot), and the scan
+    is the caller's. An `owner_id` in the body naming somebody else is
+    refused unless the caller is an admin, the same answer the record API
+    gives a create that names another owner: it used to win over the
+    identity, so any signed-in user could file a scan -- and store its
+    bytes -- under anybody's account. A request with no `_identity` at
+    all is an in-process call, which names its owner itself.
+    """
+    asked = _text(request.get("owner_id"))
+    if "_identity" not in request:
+        return asked, None
     identity = request.get("_identity") or {}
-    owner = (_text(request.get("owner_id"))
-             or _text(identity.get("user_id"))
-             or _text(identity.get("id")))
+    caller = _text(identity.get("user_id")) or _text(identity.get("id"))
+    if not asked or asked == caller:
+        return caller, None
+    access = object_access.Access(identity, base_dir=base)
+    if identity.get("auth_method") == "admin_token" or access.is_admin:
+        return asked, None
+    return "", {"status": 403, "code": "forbidden", "field": "owner_id",
+                "error": ("owner_id names another user. A scan you send in is "
+                          "yours: leave owner_id out (or send your own id). "
+                          "Nothing was stored.")}
+
+
+def POST(request):
+    base = _base_dir()
+    owner, refusal = _owner(request, base)
+    if refusal:
+        return refusal
     if not owner:
         return {"status": 401,
                 "error": "Ingest needs an owner: a scan belongs to somebody."}
@@ -78,7 +106,6 @@ def POST(request):
     if hint not in HINTS:
         return {"status": 400, "error": f"category_hint must be one of {', '.join(HINTS)}"}
 
-    base = _base_dir()
     # The schema's unique key on content_sha256 (per owner) is the authority
     # on duplicates, inside the write lock. This read stays for what that
     # refusal cannot do: answer "already received" with the earlier scan's id
@@ -125,7 +152,9 @@ def POST(request):
             "owner_id": owner,
             "entity_id": _text(request.get("entity_id")),
         },
-        base_dir=base, actor=ACTOR)
+        # file_id is read-only in the schema: only this action names the
+        # bytes a scan stands for, and the processor reads nothing else.
+        base_dir=base, actor=ACTOR, preserve_read_only=True)
 
     return {"ok": True, "scan_id": scan_id, "size": size, "status_of_scan": "pending",
             "note": "stored; reading happens on the next intake pass"}

@@ -70,6 +70,31 @@ def _text(value):
     return str(value if value is not None else "").strip()
 
 
+NOT_ITS_DOCUMENT = ("this scan does not point at the document intake stored "
+                    "for it, so it was not read")
+
+
+def _stored_document(base, scan):
+    """The bytes intake stored for THIS scan, under its owner, or None.
+
+    The processor runs as the system and reads storage directly, so it is
+    the only gate between a scan row and a file's bytes. It reads exactly
+    one file: `scan-{id}` under the scan's owner, which is the name
+    action_scan_ingest gives the bytes it stores and the only name it
+    gives. file_id is read-only in the schema, but a row written below
+    the record API (an import, a restore, a hand edit) could still name
+    another of the owner's files, or a path that happens to exist, and
+    the text read would land on a row its writer can see. Anything else
+    is refused without being opened. Files uploaded through /api/files
+    are never named scan-*, so their policy is never in question here.
+    """
+    scan_id = _text(scan.get("id"))
+    owner = _text(scan.get("owner_id"))
+    if not (scan_id and owner) or _text(scan.get("file_id")) != f"scan-{scan_id}":
+        return None
+    return object_user_files.read_file(owner, f"scan-{scan_id}", base_dir=base)
+
+
 def _read_text(base, scan, engine):
     """Whatever text we can get, and how we got it.
 
@@ -103,8 +128,9 @@ def _read_text(base, scan, engine):
         try:
             import io
 
-            content = object_user_files.read_file(
-                _text(scan.get("owner_id")), _text(scan.get("file_id")), base_dir=base)
+            content = _stored_document(base, scan)
+            if content is None:
+                return "", "", NOT_ITS_DOCUMENT, False
             image = Image.open(io.BytesIO(content))
             return pytesseract.image_to_string(image), "tesseract", "", False
         except Exception as exc:
@@ -120,10 +146,11 @@ def _read_text(base, scan, engine):
             return "", "", ("ai_vision engine selected but object_ai has no "
                             "document reader on this build"), True
         try:
-            content = object_user_files.read_file(
-                _text(scan.get("owner_id")), _text(scan.get("file_id")), base_dir=base)
+            content = _stored_document(base, scan)
         except Exception as exc:
             return "", "", f"could not read the stored document: {str(exc)[:120]}", False
+        if content is None:
+            return "", "", NOT_ITS_DOCUMENT, False
         try:
             return (_text(reader(content, kind=_text(scan.get("category_hint")))),
                     "ai_vision", "", False)
