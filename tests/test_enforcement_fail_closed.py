@@ -460,3 +460,72 @@ def test_status_mode_field_off_audit_enforced(box, monkeypatch, enforce, audit, 
     assert admin["capabilities"]["permission_enforcement"]["mode"] == mode
     _, _, health = request("/health", query_string="capacity=true", headers=ADMIN)
     assert health["config"]["permission_mode"] == mode
+
+
+# ---- an unreadable policy, enforced: 503 for non-admins, the admin token still decides ----
+
+
+@pytest.fixture
+def forced_box(box, monkeypatch):
+    """Enforcement forced on whatever readiness says (what every enforced box gets after the switch)."""
+    monkeypatch.setenv(object_server.PERMISSION_UNREADY_ENFORCEMENT_ENV, "true")
+    return box
+
+
+def test_invalid_policy_when_enforced_answers_503_without_the_parse_error(forced_box):
+    _corrupt_policy(forced_box.data_dir)
+    for path in ("/objects/secret_runner", "/collections/contacts/records",
+                 "/collections/contacts/records/2"):
+        status, _, payload = request(path)
+        assert status == 503, (path, payload)
+        assert payload["code"] == "permission_policy_unavailable"
+        assert "JSON" not in json.dumps(payload) and "error_detail" not in payload
+    status, _, payload = request("/api/search", query_string="q=note")
+    assert status == 503 and payload["code"] == "permission_policy_unavailable"
+    status, _, payload = request(
+        "/collections/contacts/records",
+        method="POST",
+        body=json.dumps({"name": "x", "owner_id": "bob"}).encode(),
+        headers=forced_box.alice + [("content-type", "application/json")],
+    )
+    assert status == 503, payload
+    status, _, payload = request(
+        "/collections/contacts/records/2",
+        method="PUT",
+        body=json.dumps({"name": "x"}).encode(),
+        headers=forced_box.alice + [("content-type", "application/json")],
+    )
+    assert status == 503, payload
+
+
+def test_invalid_policy_when_enforced_lets_the_admin_token_read_run_and_repair(forced_box):
+    _corrupt_policy(forced_box.data_dir)
+    status, _, payload = request("/objects/secret_runner", headers=ADMIN)
+    assert status == 200 and payload == {"ran": True}
+    status, _, payload = request("/collections/contacts/records", headers=ADMIN)
+    assert status == 200 and len(payload["records"]) == 2, payload
+    entry = object_permission_audit.get_permission_audit(forced_box.data_dir)[-1]
+    assert "JSON" in entry["error"] and entry["decision"]["allowed"] is True
+    status, _, payload = request("/api/search", query_string="q=note", headers=ADMIN)
+    assert status == 200 and payload["total_count"] == 2, payload
+    status, _, payload = request(
+        "/permissions/policy", method="PUT", body=json.dumps(POLICY).encode(), headers=ADMIN
+    )
+    assert status == 200, payload
+    status, _, payload = request("/collections/contacts/records", headers=forced_box.alice)
+    assert status == 200 and [r["id"] for r in payload["records"]] == ["1"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
+def test_unreadable_policy_when_enforced_answers_503_not_500(forced_box):
+    path = object_permission_store.policy_path(forced_box.data_dir)
+    path.chmod(0)
+    try:
+        status, _, payload = request("/objects/secret_runner")
+        assert status == 503 and payload["code"] == "permission_policy_unavailable", payload
+        status, _, payload = request("/collections/contacts/records")
+        assert status == 503, payload
+        status, _, payload = request("/objects/secret_runner", headers=ADMIN)
+        assert status == 200, payload
+    finally:
+        path.chmod(0o600)

@@ -401,6 +401,6 @@ def test_a_removed_or_unreadable_policy_never_leaves_the_old_rules_in_force(serv
     policy_file(served).unlink()
     assert read_status() == 403, "no policy file: the default has no rule that allows this"
     policy_file(served).write_text("{ not json")
-    assert read_status() == 500, "a policy that cannot be read must fail the request, not allow it"
+    assert read_status() == 503, "a policy that cannot be read must fail the request, not allow it"
     write_policy(served, rule("registered", "contacts", "read", "create"))
     assert read_status() == 200

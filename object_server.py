@@ -723,7 +723,7 @@ def _ws_can_subscribe(subject, collection: str) -> bool:
         return True
     try:
         policy = object_permission_store.load_policy(_data_dir())
-    except ValueError:
+    except (OSError, ValueError):
         return False
     decision = object_permissions.check_permission(
         subject, object_permissions.READ, policy=policy, collection=collection
@@ -749,7 +749,7 @@ def _realtime_publish(collection: str, record_id: str, action: str, record) -> N
     if enforced:
         try:
             policy = object_permission_store.load_policy(_data_dir())
-        except ValueError:
+        except (OSError, ValueError):
             return  # cannot filter safely -> do not push
 
     event = {
@@ -8300,7 +8300,7 @@ def _webdav_folder(dav_headers: dict[str, str], user_id: str) -> dict[str, objec
     if enforced:
         try:
             policy = object_permission_store.load_policy(_data_dir())
-        except ValueError:
+        except (OSError, ValueError):
             return {}
     mine = []
     for record in _read_records_or_empty(USER_FILES_COLLECTION):
@@ -9566,14 +9566,9 @@ async def _handle_search(
     if _permission_checks_enabled():
         subject = _permission_subject(headers)
         enforced = _permission_enforcement_enabled()
-        try:
-            policy = object_permission_store.load_policy(_data_dir())
-        except ValueError as exc:
-            await _send_json(
-                send,
-                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-                status=500,
-            )
+        policy, policy_error = _load_policy_for_request(headers)
+        if policy is None:
+            await _send_policy_unavailable(send, headers, policy_error or "")
             return
     else:
         gate_error = _admin_token_gate_error(headers, f"Search requires {ADMIN_TOKEN_ENV}.")
@@ -11087,16 +11082,22 @@ async def _record_write_denied_before_lookup(
         return False
 
     subject = _permission_subject(headers)
+    policy, policy_error = _load_policy_for_request(headers)
+    if policy is None:
+        # This returned False ("not denied") and let the write go on to the
+        # record lookup; a pre-check that cannot decide must refuse.
+        await _send_policy_unavailable(send, headers, policy_error or "")
+        return True
     try:
-        policy = object_permission_store.load_policy(_data_dir())
         decision = object_permissions.check_permission(
             subject,
             action,
             policy=policy,
             collection=collection,
         )
-    except ValueError:
-        return False
+    except ValueError as exc:
+        await _send_policy_unavailable(send, headers, _policy_unavailable_error(exc))
+        return True
 
     if decision.allowed:
         return False
@@ -13505,6 +13506,59 @@ def _permissions_gate_error(headers: dict[str, str]) -> tuple[int, str] | None:
     return _admin_token_gate_error(headers, f"Permissions API requires {ADMIN_TOKEN_ENV}.")
 
 
+PERMISSION_POLICY_UNAVAILABLE_CODE = "permission_policy_unavailable"
+PERMISSION_POLICY_UNAVAILABLE_MESSAGE = (
+    "Permissions are temporarily unavailable; the operator has been alerted."
+)
+
+
+def _policy_unavailable_error(exc: BaseException) -> str:
+    if isinstance(exc, OSError):
+        return f"Permission policy could not be read: {exc}"
+    return f"Permission policy is invalid: {exc}"
+
+
+def _load_policy_for_request(
+    headers: dict[str, str],
+) -> tuple[object_permissions.PermissionPolicy | None, str | None]:
+    """The policy a permission check runs against, or (None, error) when it cannot be read.
+
+    An invalid or unreadable policy file must not open the box, and must not
+    lock out the one caller who can repair it either. The admin token's
+    authority never came from the policy (it is the recovery path for a
+    broken one), so an admin-token request is decided against the default
+    policy, whose admin roles let it through, and the owner can still read,
+    run things and PUT /permissions/policy. Everyone else gets a 503
+    (_send_policy_unavailable) until the file is fixed. An admin-role user
+    signed in with a session is not the admin token: their role is named in
+    the policy, so they wait for the repair like everyone else.
+    """
+    try:
+        return object_permission_store.load_policy(_data_dir()), None
+    except (OSError, ValueError) as exc:
+        error = _policy_unavailable_error(exc)
+        if _request_is_operator(headers):
+            return object_permissions.PermissionPolicy(), error
+        return None, error
+
+
+async def _send_policy_unavailable(send, headers: dict[str, str], error: str) -> None:
+    """503 for a policy that cannot be read; the parse error only for the admin token.
+
+    It used to be a 500 carrying the parse error to every caller. A stranger
+    has no use for the detail, and the operator reads it in
+    GET /permissions/status anyway.
+    """
+    payload: dict[str, Any] = {
+        "status": "error",
+        "error": PERMISSION_POLICY_UNAVAILABLE_MESSAGE,
+        "code": PERMISSION_POLICY_UNAVAILABLE_CODE,
+    }
+    if _request_is_operator(headers):
+        payload["error_detail"] = error
+    await _send_json(send, payload, status=503)
+
+
 async def _send_permission_denied_if_needed(
     send,
     headers: dict[str, str],
@@ -13520,16 +13574,20 @@ async def _send_permission_denied_if_needed(
     enforced = _permission_enforcement_enabled()
     collection = _object_collection(object_id)
 
-    try:
-        policy = object_permission_store.load_policy(_data_dir())
-        decision = object_permissions.check_permission(
-            subject,
-            action,
-            policy=policy,
-            collection=collection,
-            object_id=object_id,
-        )
-    except ValueError as exc:
+    policy, policy_error = _load_policy_for_request(headers)
+    decision = None
+    if policy is not None:
+        try:
+            decision = object_permissions.check_permission(
+                subject,
+                action,
+                policy=policy,
+                collection=collection,
+                object_id=object_id,
+            )
+        except ValueError as exc:
+            policy_error = _policy_unavailable_error(exc)
+    if decision is None:
         _append_permission_audit_entry(
             action=action,
             object_id=object_id,
@@ -13537,14 +13595,10 @@ async def _send_permission_denied_if_needed(
             method=method,
             subject=subject,
             enforced=enforced,
-            error=f"Permission policy is invalid: {exc}",
+            error=policy_error,
         )
         if enforced:
-            await _send_json(
-                send,
-                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-                status=500,
-            )
+            await _send_policy_unavailable(send, headers, policy_error or "")
             return True
         return False
 
@@ -13556,6 +13610,7 @@ async def _send_permission_denied_if_needed(
         subject=subject,
         enforced=enforced,
         decision=decision,
+        error=policy_error,
     )
 
     if not enforced or decision.allowed:
@@ -13585,16 +13640,20 @@ async def _collection_permission_check(
     subject = _permission_subject(headers)
     enforced = _permission_enforcement_enabled()
 
-    try:
-        policy = object_permission_store.load_policy(_data_dir())
-        decision = object_permissions.check_permission(
-            subject,
-            action,
-            policy=policy,
-            collection=collection,
-            record=record,
-        )
-    except ValueError as exc:
+    policy, policy_error = _load_policy_for_request(headers)
+    decision = None
+    if policy is not None:
+        try:
+            decision = object_permissions.check_permission(
+                subject,
+                action,
+                policy=policy,
+                collection=collection,
+                record=record,
+            )
+        except ValueError as exc:
+            policy_error = _policy_unavailable_error(exc)
+    if decision is None:
         _append_permission_audit_entry(
             action=action,
             object_id=None,
@@ -13602,19 +13661,15 @@ async def _collection_permission_check(
             method=method,
             subject=subject,
             enforced=enforced,
-            error=f"Permission policy is invalid: {exc}",
+            error=policy_error,
         )
         if enforced:
-            await _send_json(
-                send,
-                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-                status=500,
-            )
+            await _send_policy_unavailable(send, headers, policy_error or "")
             return None
         return {
             "subject": subject,
             "policy": object_permissions.PermissionPolicy(access_mode="public"),
-            "decision": object_permissions.PermissionDecision.deny(str(exc)),
+            "decision": object_permissions.PermissionDecision.deny(policy_error or ""),
             "enforced": enforced,
         }
 
@@ -13626,6 +13681,7 @@ async def _collection_permission_check(
         subject=subject,
         enforced=enforced,
         decision=decision,
+        error=policy_error,
     )
 
     if enforced and not decision.allowed:
@@ -15155,7 +15211,7 @@ def _admin_session_authorized(token: str) -> bool:
 
     try:
         policy = object_permission_store.load_policy(_data_dir())
-    except ValueError:
+    except (OSError, ValueError):
         policy = object_permissions.PermissionPolicy()
 
     return object_permissions.subject_has_admin_role(session.subject(), policy)
