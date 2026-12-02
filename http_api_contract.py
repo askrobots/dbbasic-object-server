@@ -54,6 +54,11 @@ ADMIN_COLLECTION_COMPACT_PATH = "/admin/collections/{collection}/compact"
 ADMIN_CHANGES_PATH = "/admin/changes"
 ADMIN_OPS_PATH = "/admin/ops"
 ADMIN_BACKUPS_PATH = "/admin/backups"
+# Scheduled backups to a destination off the box (object_backup_schedule):
+# status, "back up now" and "restore-test the newest snapshot now".
+ADMIN_SCHEDULED_BACKUPS_PATH = "/admin/backups/scheduled"
+ADMIN_SCHEDULED_BACKUPS_RUN_PATH = "/admin/backups/scheduled/run"
+ADMIN_SCHEDULED_BACKUPS_TEST_PATH = "/admin/backups/scheduled/test"
 ADMIN_FILES_PATH = "/admin/files"
 ADMIN_OBJECT_FILES_PATH = "/admin/files/{object_id}"
 ADMIN_RECONCILES_PATH = "/admin/reconciles"

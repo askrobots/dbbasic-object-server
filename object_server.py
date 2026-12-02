@@ -78,6 +78,7 @@ import object_schema_versions
 import object_stock
 import object_ai
 import object_backup_index
+import object_backup_schedule
 import object_realtime
 import object_schemas
 import object_search
@@ -1067,6 +1068,12 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
 
         if path == http_api_contract.ADMIN_BACKUPS_PATH:
             await _handle_admin_backups(send, method, headers)
+            return
+
+        if path in (http_api_contract.ADMIN_SCHEDULED_BACKUPS_PATH,
+                    http_api_contract.ADMIN_SCHEDULED_BACKUPS_RUN_PATH,
+                    http_api_contract.ADMIN_SCHEDULED_BACKUPS_TEST_PATH):
+            await _handle_admin_scheduled_backups(send, method, path, headers)
             return
 
         admin_backups_prefix = f"{http_api_contract.ADMIN_BACKUPS_PATH}/"
@@ -4939,13 +4946,17 @@ def _admin_status_payload() -> dict[str, Any]:
     permissions = _permissions_status_payload()
 
     enforcement_problem = _permission_enforcement_problem()
+    scheduled_backups = _scheduled_backups_payload()
+    backup_alert = _scheduled_backup_alert(scheduled_backups)
     return {
         "status": health["status"],
         "timestamp": health["timestamp"],
         "version": health["version"],
         "station_id": health["station_id"],
         # Things an operator must read first. Empty when all is well.
-        "alerts": [enforcement_problem] if enforcement_problem else [],
+        "alerts": [alert for alert in (enforcement_problem, backup_alert) if alert],
+        # Last backup and restore test, their ages, and what is wrong.
+        "scheduled_backups": scheduled_backups,
         "health": health,
         "inventory": {
             "objects": health["objects"]["count"],
@@ -12347,7 +12358,89 @@ def _backup_schedule_payload() -> dict[str, Any]:
     intent so clients can show it. On-demand create/download always work.
     """
     schedule = os.environ.get(BACKUP_SCHEDULE_ENV, "").strip()
-    return {"scheduled": bool(schedule), "schedule": schedule or None, "env": BACKUP_SCHEDULE_ENV}
+    return {"scheduled": bool(schedule), "schedule": schedule or None, "env": BACKUP_SCHEDULE_ENV,
+            # The daemon's own scheduled backups (object_backup_schedule),
+            # reported in full under /admin/status "scheduled_backups".
+            "destination_configured": object_backup_schedule.config()["enabled"],
+            "destination_env": object_backup_schedule.DESTINATION_ENV}
+
+
+def _scheduled_backups_payload() -> dict[str, Any]:
+    """object_backup_schedule.status for this box, never raising: a status
+    page that fails because the backup status could not be read would hide
+    exactly the thing it exists to show, so an unreadable status is itself
+    reported as a problem."""
+    try:
+        return object_backup_schedule.status(_data_dir())
+    except Exception as exc:  # noqa: BLE001
+        return {"enabled": object_backup_schedule.config()["enabled"], "healthy": False,
+                "problems": [{"id": "status_unreadable",
+                              "message": f"backup status could not be read: {exc}"}],
+                "warnings": []}
+
+
+def _scheduled_backup_alert(payload: Mapping[str, Any]) -> str | None:
+    problems = payload.get("problems") or []
+    if not problems:
+        return None
+    return "BACKUPS NEED ATTENTION: " + "; ".join(str(p.get("message")) for p in problems)
+
+
+async def _handle_admin_scheduled_backups(
+    send,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+) -> None:
+    """Scheduled backups: GET the status; POST .../run to back up now, POST
+    .../test to restore-test the newest snapshot now. Admin only.
+
+    A POST starts the work on a thread and answers 202 at once: a large box
+    takes minutes, longer than a proxy waits, and the result belongs in the
+    status (GET this route, /admin/status) where every other surface reads
+    it, not in one HTTP response somebody may never see. 409 when backups
+    are off or a run is already going.
+    """
+    gate_error = _admin_token_gate_error(headers, f"Backups require {ADMIN_TOKEN_ENV}.")
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+
+    if path == http_api_contract.ADMIN_SCHEDULED_BACKUPS_PATH:
+        if method != "GET":
+            await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+            return
+        await _send_json(send, {"status": "ok", "scheduled_backups": _scheduled_backups_payload()})
+        return
+
+    if method != "POST":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    if not object_backup_schedule.config()["enabled"]:
+        await _send_json(send, {
+            "status": "error",
+            "error": f"Scheduled backups are off; set {object_backup_schedule.DESTINATION_ENV} "
+                     "to a directory outside the data directory (a mounted disk, NFS, or a "
+                     "folder another tool syncs away)."}, status=409)
+        return
+    kind = "backup" if path == http_api_contract.ADMIN_SCHEDULED_BACKUPS_RUN_PATH else "restore_test"
+    if kind == "restore_test" and not object_backup_schedule.list_snapshots(
+            object_backup_schedule.config()["destination"]):
+        await _send_json(send, {"status": "error",
+                                "error": "There is no snapshot at the destination to test."},
+                         status=409)
+        return
+    thread = object_backup_schedule.start_in_background(kind, _data_dir())
+    if thread is None:
+        await _send_json(send, {"status": "error",
+                                "error": "A backup or restore test is already running."},
+                         status=409)
+        return
+    _append_ops_auth_event(event=f"scheduled_{kind}_started",
+                           identifier=_record_change_actor(headers))
+    await _send_json(send, {"status": "ok", "started": kind,
+                            "scheduled_backups": _scheduled_backups_payload()}, status=202)
 
 
 async def _handle_admin_backups(

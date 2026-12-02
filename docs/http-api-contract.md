@@ -2015,10 +2015,25 @@ so clients gate their buttons off real capability. Restore over HTTP is
 not exposed yet (`can_restore: false`); use the `object_backup.py restore`
 CLI, which is deliberately a deliberate, on-box operation.
 
-**Automatic backups are a config option, not on by default.** A scheduled
-run is an external timer (systemd/cron) calling `object_backup.py create`;
-`DBBASIC_BACKUP_SCHEDULE` records the operator's intent so clients can show
-it. On-demand create and download always work regardless.
+**Scheduled backups that leave the box are a config option, off by
+default.** Set `DBBASIC_BACKUP_DESTINATION` and the daemon writes a
+snapshot there on an interval and restore-tests every one; see
+[scheduled-backups.md](scheduled-backups.md). The snapshot holds exactly
+what the archive above holds. The admin surface:
+
+```http
+GET    /admin/backups/scheduled        -> {scheduled_backups: {enabled, healthy, problems, last_good_backup, last_restore_test, ...}}
+POST   /admin/backups/scheduled/run    -> 202 {started: "backup", scheduled_backups}   (back up now, then restore-test it)
+POST   /admin/backups/scheduled/test   -> 202 {started: "restore_test", scheduled_backups}   (restore-test the newest snapshot now)
+```
+
+Both POSTs start the work on a thread and answer at once; the outcome is
+read back from the status (here, `/admin/status` `scheduled_backups`, and
+`alerts`). 409 when backups are off, there is nothing to test, or a run is
+already going. `capabilities.backups.destination_configured` says whether
+a destination is set. `DBBASIC_BACKUP_SCHEDULE` (an external timer calling
+`object_backup.py create`) still works and is still only recorded for
+display. On-demand create and download always work regardless.
 
 ## Realtime Push (Websocket)
 
