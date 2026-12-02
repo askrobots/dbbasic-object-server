@@ -12208,11 +12208,36 @@ def _object_count() -> int:
     return sum(1 for _ in iter_object_sources())
 
 
+def _pyproject_version(path: Path | None = None) -> str | None:
+    """The `version = "..."` line of the [project] table of the pyproject.toml
+    beside this file, or None. A small parse so Python 3.10 (no tomllib) works."""
+    path = path or Path(__file__).resolve().parent / "pyproject.toml"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    in_project = False
+    for line in lines:
+        text = line.strip()
+        if text.startswith("["):
+            in_project = text == "[project]"
+        elif in_project:
+            key, sep, value = text.partition("=")
+            if sep and key.strip() == "version":
+                value = value.split("#", 1)[0].strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    return value[1:-1] or None
+                return None
+    return None
+
+
 def _package_version() -> str:
+    # Installed metadata wins. The Docker image runs from the source tree
+    # without installing it, so then the pyproject.toml beside this file says.
     try:
         return importlib_metadata.version("dbbasic-object-server")
     except importlib_metadata.PackageNotFoundError:
-        return "0.0.1"
+        return _pyproject_version() or "0.0.1"
 
 
 def _station_id() -> str:
