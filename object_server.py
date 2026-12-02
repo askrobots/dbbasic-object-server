@@ -4991,6 +4991,7 @@ def _admin_status_payload() -> dict[str, Any]:
 
 
 def _admin_capabilities_payload() -> dict[str, Any]:
+    enforcement_problems = _permission_enforcement_problems()
     return {
         "source_writes": {
             "enabled": _env_enabled(SOURCE_WRITES_ENV),
@@ -5036,11 +5037,14 @@ def _admin_capabilities_payload() -> dict[str, Any]:
         "permission_enforcement": {
             "enabled": _permission_enforcement_enabled(),
             "requested": _permission_enforcement_requested(),
+            # Deprecated, always False: requested enforcement is always effective.
             "blocked": _permission_enforcement_blocked(),
             "mode": _permission_mode(),
             "env": PERMISSION_ENFORCEMENT_ENV,
-            "blockers": _permission_enforcement_block_reasons(),
-            "fix": _permission_enforcement_fix() if _permission_enforcement_blocked() else None,
+            "problems": enforcement_problems,
+            # Deprecated alias of `problems`, kept one release.
+            "blockers": enforcement_problems,
+            "fix": _permission_enforcement_fix() if enforcement_problems else None,
         },
         "permission_audit": {
             "enabled": _permission_audit_enabled(),
@@ -14332,18 +14336,22 @@ def _permission_checks_enabled() -> bool:
 
 
 def _permission_enforcement_enabled() -> bool:
-    if not _permission_enforcement_requested():
-        return False
-    if _permission_unready_enforcement_allowed():
-        return True
-    try:
-        readiness = object_permission_status.enforcement_readiness(
-            base_dir=_data_dir(),
-            permissions=_permission_readiness_inputs(),
-        )
-    except (OSError, ValueError):
-        return False
-    return bool(readiness.get("can_enable_enforcement"))
+    """A requested enforcement is always effective.
+
+    This used to return True only when the readiness checks passed, and it
+    ran on every request (re-reading the identity store and the policy one to
+    three times each). When a check failed -- the last session expired, the
+    last user was disabled, users.tsv became unreadable, the policy file was
+    corrupted or set to `password` mode -- the request ran in shadow mode:
+    decided, logged with enforced: false, and served anyway. A box that
+    started fenced went open at runtime, silently. Readiness is now
+    diagnostics only (_permission_enforcement_problems, the status payloads,
+    the readiness watcher); each problem is handled by what the enforced
+    request path does about it: 503 for an unreadable policy or identity
+    store, the policy's own 401/403 otherwise. Shadow mode exists only when
+    the operator asks for it (DBBASIC_ENABLE_PERMISSION_AUDIT alone).
+    """
+    return _permission_enforcement_requested()
 
 
 def _permission_audit_enabled() -> bool:
@@ -14375,27 +14383,37 @@ def _permission_unready_enforcement_allowed() -> bool:
 
 
 def _permission_enforcement_blocked() -> bool:
-    return _permission_enforcement_requested() and not _permission_enforcement_enabled()
+    """Always False: a requested enforcement can no longer be blocked.
+
+    Kept one release so clients that read `enforcement_blocked` / `blocked`
+    from the status payloads keep working (docs/http-api-contract.md marks
+    the field deprecated).
+    """
+    return False
 
 
-def _permission_enforcement_block_reasons() -> list[str]:
-    """Why a requested enforcement is not on (empty when it is on or not asked for)."""
-    if not _permission_enforcement_blocked():
+def _permission_enforcement_problems() -> list[str]:
+    """What is wrong while enforcement is on, and what each does to requests.
+
+    Empty when enforcement is not requested or nothing is wrong. Nothing here
+    switches enforcement off; see _permission_enforcement_enabled.
+    """
+    if not _permission_enforcement_requested():
         return []
     try:
-        readiness = object_permission_status.enforcement_readiness(
-            base_dir=_data_dir(),
+        base_dir = _data_dir()
+        return object_permission_status.enforced_problems(
+            object_permission_status.policy_status(base_dir=base_dir),
+            identity=object_permission_status.identity_status(base_dir=base_dir),
             permissions=_permission_readiness_inputs(),
         )
     except (OSError, ValueError) as exc:
-        return [f"readiness could not be computed: {exc}"]
-    return list(readiness.get("blockers") or ["readiness checks did not pass"])
+        return [f"The permission status could not be computed: {exc}"]
 
 
 def _permission_enforcement_fix() -> str:
     return (
-        "Fix the listed blockers (GET /permissions/status shows each one), or unset "
-        f"{PERMISSION_ENFORCEMENT_ENV} to run without enforcement on purpose. "
+        "GET /permissions/status (admin token) shows each problem. "
         "A fresh box starts enforced in this order, before the first start: set "
         f"{ADMIN_TOKEN_ENV}; turn on a sign-in path ({PASSWORD_LOGIN_ENV}=true, "
         "trusted headers, guarded session login or an identity source); save a policy "
@@ -14403,49 +14421,80 @@ def _permission_enforcement_fix() -> str:
         "starter_policy_payload(), base_dir=<data dir>), if you want the starter grants "
         "by hand; with none, every non-admin request is denied until one is saved); then "
         "start, and make the first admin through /setup or with the admin token. "
-        f"Emergency only: {PERMISSION_UNREADY_ENFORCEMENT_ENV}=true enforces despite the "
-        f"blockers, and {ALLOW_BLOCKED_ENFORCEMENT_START_ENV}=true starts the server "
-        "anyway, UNENFORCED."
+        f"To serve without enforcement on purpose, set {PERMISSION_ENFORCEMENT_ENV}=false "
+        f"({PERMISSION_AUDIT_ENV}=true logs every decision without applying it)."
     )
 
 
 def _permission_enforcement_problem() -> str | None:
-    """The loud sentence for a blocked enforcement, or None when nothing is wrong.
+    """The alert sentence for an enforced box with problems, or None when nothing is wrong.
 
-    Asking for DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true and getting no
-    enforcement is the worst kind of failure: the operator believes customers
-    are fenced to their own data, and every request quietly runs unenforced.
-    The sandbox simulation (2026-12-01) found it showed only in /identity.
+    It used to read "enforcement is BLOCKED, so permissions are NOT being
+    enforced", and that was true: the box was serving everything. Now the
+    box stays fenced, and the sentence says what the problem does to which
+    callers (503s, 401s, only the admin token gets in), never that requests
+    run open.
     """
-    reasons = _permission_enforcement_block_reasons()
-    if not reasons:
+    problems = _permission_enforcement_problems()
+    if not problems:
         return None
     return (
-        f"{PERMISSION_ENFORCEMENT_ENV}=true but enforcement is BLOCKED, so permissions are "
-        f"NOT being enforced: {'; '.join(reasons)} {_permission_enforcement_fix()}"
+        f"Permission enforcement is ON ({PERMISSION_ENFORCEMENT_ENV}=true: every request is "
+        f"decided by the policy), and: {' '.join(problems)} {_permission_enforcement_fix()}"
     )
 
 
 def _note_blocked_permission_enforcement() -> str | None:
-    """At boot: log an ERROR for a blocked enforcement. Returns the message
-    when the server must refuse to start (no override set), else None."""
+    """At boot: say what enforcement is doing. Returns the message when the
+    server must refuse to start, else None.
+
+    The only refusal left is enforcement without an admin token: the token
+    is the way in for every other problem (a corrupt policy, an unreadable
+    identity store, no sign-in path), and nothing else works when the policy
+    or the store is broken. Every other problem starts the box, enforced,
+    with a WARNING. A box that used to start in shadow mode because of one
+    of them (with DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT) hears here
+    that it is now enforced.
+    """
+    if _env_enabled(PERMISSION_UNREADY_ENFORCEMENT_ENV):
+        print(
+            f"[dbbasic] {PERMISSION_UNREADY_ENFORCEMENT_ENV} is no longer needed: requested "
+            "enforcement is always enforced. Remove it.",
+            file=sys.stderr,
+        )
+    if not _permission_enforcement_requested():
+        return None
     try:
+        problems = _permission_enforcement_problems()
         problem = _permission_enforcement_problem()
     except Exception:  # noqa: BLE001 - a diagnostic must not itself take the box down
         return None
-    if problem is None:
-        _note_deny_all_enforcement()
-        return None
-    _LOG.error(problem)
-    print(f"[dbbasic] ERROR: {problem}", file=sys.stderr)
-    if _env_enabled(ALLOW_BLOCKED_ENFORCEMENT_START_ENV):
-        print(
-            f"[dbbasic] ERROR: starting anyway because {ALLOW_BLOCKED_ENFORCEMENT_START_ENV}=true; "
-            "the server is running WITHOUT permission enforcement.",
-            file=sys.stderr,
+    if not os.environ.get(ADMIN_TOKEN_ENV, ""):
+        if not _env_enabled(ALLOW_BLOCKED_ENFORCEMENT_START_ENV):
+            refusal = (
+                f"Refusing to start: {PERMISSION_ENFORCEMENT_ENV}=true needs {ADMIN_TOKEN_ENV}, "
+                "the way in when nobody else can sign in (and the only way to repair a broken "
+                f"policy over HTTP). Set it and start again. {_permission_enforcement_fix()}"
+            )
+            _LOG.error(refusal)
+            print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
+            return refusal
+        message = (
+            f"starting ENFORCED without {ADMIN_TOKEN_ENV} because "
+            f"{ALLOW_BLOCKED_ENFORCEMENT_START_ENV}=true: nobody can use the permissions, "
+            "identity or package APIs over HTTP, and the repair for any problem is the shell. "
+            "This override no longer runs requests unenforced. To serve without enforcement "
+            f"on purpose, set {PERMISSION_ENFORCEMENT_ENV}=false and {PERMISSION_AUDIT_ENV}=true. "
+            f"{ALLOW_BLOCKED_ENFORCEMENT_START_ENV} goes away in a later release."
         )
-        return None
-    return f"Refusing to start: {problem}"
+        _LOG.error(message)
+        print(f"[dbbasic] ERROR: {message}", file=sys.stderr)
+        problems = [p for p in problems if not p.startswith("No admin token")]
+    if problems:
+        _LOG.warning(problem)
+        print(f"[dbbasic] WARNING: {problem}", file=sys.stderr)
+    _note_deny_all_enforcement()
+    return None
 
 
 def _note_deny_all_enforcement() -> None:
@@ -14984,8 +15033,6 @@ def _append_permission_audit_entry(
         "enforced": enforced,
         "enforcement_requested": _permission_enforcement_requested(),
     }
-    if entry["enforcement_requested"] and not enforced:
-        entry["enforcement_blocked"] = True
     if decision is not None:
         entry["decision"] = object_permissions.decision_to_dict(decision)
     if error is not None:

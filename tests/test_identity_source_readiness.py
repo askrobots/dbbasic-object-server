@@ -52,26 +52,36 @@ def enforced(tmp_path, monkeypatch):
 
 
 def _blockers():
-    return object_server._permission_enforcement_block_reasons()
+    """Readiness blockers: advisory now (enforcement stays on); see test_enforcement_fail_closed."""
+    return object_server.object_permission_status.enforcement_readiness(
+        base_dir=object_server._data_dir(), permissions=object_server._permission_readiness_inputs()
+    )["blockers"]
 
 
-def test_without_an_identity_source_the_old_blocker_stands(enforced):
-    assert object_server._permission_enforcement_blocked() is True
+def _problems():
+    return object_server._permission_enforcement_problems()
+
+
+def test_without_an_identity_source_the_old_blocker_stands_as_a_problem(enforced):
     assert _blockers() == [NO_PATH]
+    assert _problems() == [object_server.object_permission_status.NO_SIGN_IN_PATH_PROBLEM]
+    # a problem is reported, never acted on by opening
+    assert object_server._permission_enforcement_enabled() is True
+    assert object_server._permission_enforcement_blocked() is False
 
 
 def test_identity_source_counts_as_a_sign_in_path(enforced, monkeypatch):
     monkeypatch.setenv(VERIFY, "https://auth.example.com/verify/")
-    assert object_server._permission_enforcement_blocked() is False
     assert _blockers() == []
+    assert _problems() == []
     assert object_server._permission_enforcement_problem() is None
 
 
 @pytest.mark.parametrize("bad", ["ftp://auth.example.com/verify/", "auth.example.com/verify", "   "])
 def test_invalid_verify_url_does_not_count(enforced, monkeypatch, bad):
     monkeypatch.setenv(VERIFY, bad)
-    assert object_server._permission_enforcement_blocked() is True
     assert _blockers() == [NO_PATH]
+    assert _problems() == [object_server.object_permission_status.NO_SIGN_IN_PATH_PROBLEM]
 
 
 def test_status_lists_the_identity_source_and_drops_the_no_sessions_warning(enforced, monkeypatch):

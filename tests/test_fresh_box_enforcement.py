@@ -18,8 +18,13 @@ Neither blocker describes a box that would run open if enforced: an empty
 policy enforced means non-admins are denied, which is the safe outcome; a
 sign-in path with no users yet means the first user is still to come. So
 both now start with enforcement EFFECTIVE, the admin token (and /setup) as
-the way in. What stays a refusal: no admin token, an unreadable identity
-store or invalid policy, and no sign-in mechanism configured at all.
+the way in.
+
+Since then requested enforcement is always effective (readiness is
+diagnostics only, test_enforcement_fail_closed), so the one refusal left is
+no admin token. A box with no sign-in mechanism configured at all starts
+too, enforced, with a WARNING naming the fresh-box order: only the admin
+token and public grants get in, which is safe.
 """
 from __future__ import annotations
 
@@ -120,7 +125,7 @@ def test_one_click_box_starts_with_enforcement_effective_before_anyone_signs_up(
     assert run_lifespan()["type"] == "lifespan.startup.complete"
     assert object_server._permission_enforcement_enabled() is True
     assert object_server._permission_enforcement_blocked() is False
-    assert object_server._permission_enforcement_block_reasons() == []
+    assert object_server._permission_enforcement_problems() == []
 
 
 def test_waiting_one_click_box_answers_anonymous_only_on_health_and_setup(one_click_box):
@@ -253,19 +258,30 @@ def test_one_click_box_without_an_admin_token_still_refuses(one_click_box, monke
     monkeypatch.delenv(object_server.ADMIN_TOKEN_ENV)
     sent = run_lifespan()
     assert sent["type"] == "lifespan.startup.failed"
-    assert "Admin recovery token" in sent["message"]
+    assert object_server.ADMIN_TOKEN_ENV in sent["message"] and "Set it and start again" in sent["message"]
 
 
-def test_empty_box_with_no_sign_in_mechanism_refuses_and_names_the_bootstrap_order(empty_box, monkeypatch):
-    """No password login, trusted headers, session login or identity source: a misconfiguration, not a
-    fresh box waiting for its first user. The refusal says how a fresh box is meant to be started."""
+def test_empty_box_with_no_sign_in_mechanism_starts_enforced_and_names_the_bootstrap_order(
+    empty_box, monkeypatch, capsys
+):
+    """No password login, trusted headers, session login or identity source: probably a
+    misconfiguration, but enforced it is safe (the admin token and public grants only). It used
+    to refuse to start; now it starts with a WARNING that says how a fresh box is meant to be
+    started, and the admin token can still make users, mint sessions and save a policy."""
     monkeypatch.delenv(object_server.PASSWORD_LOGIN_ENV)
     sent = run_lifespan()
-    assert sent["type"] == "lifespan.startup.failed"
-    message = sent["message"]
-    assert "No non-admin identity path" in message
-    assert object_server.PASSWORD_LOGIN_ENV in message
-    assert "starter_policy_payload" in message and "before the first start" in message
+    assert sent["type"] == "lifespan.startup.complete"
+    err = capsys.readouterr().err
+    assert "WARNING" in err and "Permission enforcement is ON" in err
+    assert "No non-admin sign-in path" in err
+    assert object_server.PASSWORD_LOGIN_ENV in err
+    assert "starter_policy_payload" in err and "before the first start" in err
+    status, _, payload = request("/collections/contacts/records")
+    assert status == 403, payload
+    status, _, payload = request("/collections/contacts/records", headers=ADMIN)
+    assert status == 200 and payload["records"] == [{"id": "1", "name": "Alice"}]
+    status, _, payload = request("/health")
+    assert status == 200
 
 
 # ---- the one-click script saves no starter policy; its policy is the starting apps' rules -----------

@@ -179,7 +179,6 @@ def _assert_admin_gets_in(b):
     assert status == 200 and payload == {"ran": True}, (status, payload)
 
 
-DRIFT = pytest.mark.xfail(strict=True, reason="enforcement drifts to shadow")
 
 
 def _expire_every_session(monkeypatch):
@@ -190,7 +189,6 @@ def _expire_every_session(monkeypatch):
 # ---- 1. the only session expires -----------------------------------------------------
 
 
-@DRIFT
 def test_drift_last_session_expires_stays_enforced(box, monkeypatch):
     _expire_every_session(monkeypatch)
     _assert_fenced(box)
@@ -216,7 +214,6 @@ def test_last_session_expired_admin_token_still_works_and_can_mint_a_session(box
 # ---- 2. the only session is revoked --------------------------------------------------
 
 
-@DRIFT
 def test_drift_last_session_revoked_stays_enforced(box):
     object_identity.revoke_session(box.alice_session_id, base_dir=box.data_dir)
     _assert_fenced(box)
@@ -238,7 +235,6 @@ def session_login_box(box, monkeypatch):
     return box
 
 
-@DRIFT
 def test_drift_last_user_disabled_with_session_login_stays_enforced(session_login_box):
     _assert_fenced(session_login_box)
 
@@ -268,13 +264,11 @@ def _repair_users_file(data_dir):
     object_identity.create_user({"user_id": "alice"}, base_dir=data_dir)
 
 
-@DRIFT
 def test_drift_identity_store_unreadable_anonymous_gets_policy(box):
     _break_users_file(box.data_dir)
     _assert_fenced(box)
 
 
-@DRIFT
 def test_drift_identity_store_unreadable_signed_in_user_gets_503(box):
     _break_users_file(box.data_dir)
     status, headers, payload = request("/collections/contacts/records", headers=box.alice)
@@ -284,7 +278,6 @@ def test_drift_identity_store_unreadable_signed_in_user_gets_503(box):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
-@DRIFT
 def test_drift_identity_store_chmod_000_stays_enforced(box):
     path = object_identity.users_path(box.data_dir)
     path.chmod(0)
@@ -311,7 +304,6 @@ def _corrupt_policy(data_dir, text="{not json"):
     object_permission_store.policy_path(data_dir).write_text(text)
 
 
-@DRIFT
 def test_drift_policy_invalid_json_stays_enforced_on_object_routes(box):
     _corrupt_policy(box.data_dir)
     status, _, payload = request("/objects/secret_runner")
@@ -320,7 +312,6 @@ def test_drift_policy_invalid_json_stays_enforced_on_object_routes(box):
     assert "JSON" not in payload["error"]  # no parse error for strangers
 
 
-@DRIFT
 def test_drift_policy_invalid_json_stays_enforced_on_collection_routes(box):
     _corrupt_policy(box.data_dir)
     _assert_fenced(box, check_audit=False)
@@ -331,7 +322,6 @@ def test_drift_policy_invalid_json_stays_enforced_on_collection_routes(box):
     assert "JSON" not in payload["error"]
 
 
-@DRIFT
 def test_drift_policy_invalid_access_mode_stays_enforced(box):
     _corrupt_policy(box.data_dir, json.dumps({"access_mode": "bogus", "rules": []}))
     _assert_fenced(box, check_audit=False)
@@ -340,7 +330,6 @@ def test_drift_policy_invalid_access_mode_stays_enforced(box):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod 000 file")
-@DRIFT
 def test_drift_policy_unreadable_oserror_answers_503_not_500(box):
     path = object_permission_store.policy_path(box.data_dir)
     path.chmod(0)
@@ -371,7 +360,6 @@ def test_invalid_policy_admin_token_still_works_and_repairs_with_put(box):
 # ---- 8. the policy is switched to password mode --------------------------------------------
 
 
-@DRIFT
 def test_drift_policy_switched_to_password_mode_stays_enforced(box):
     status, _, payload = request(
         "/permissions/policy",
@@ -404,7 +392,6 @@ def test_password_mode_admin_token_still_works_and_switches_back(box):
 # ---- 9. the admin token is unset ------------------------------------------------------
 
 
-@DRIFT
 def test_drift_admin_token_removed_from_env_stays_enforced(box, monkeypatch):
     monkeypatch.delenv(object_server.ADMIN_TOKEN_ENV)
     _assert_fenced(box)
@@ -412,7 +399,6 @@ def test_drift_admin_token_removed_from_env_stays_enforced(box, monkeypatch):
     assert status == 403, payload
 
 
-@DRIFT
 def test_drift_admin_token_unset_at_start_with_the_override_starts_enforced(box, monkeypatch):
     monkeypatch.delenv(object_server.ADMIN_TOKEN_ENV)
     monkeypatch.setenv(object_server.ALLOW_BLOCKED_ENFORCEMENT_START_ENV, "true")
@@ -423,7 +409,6 @@ def test_drift_admin_token_unset_at_start_with_the_override_starts_enforced(box,
 # ---- 10. the other surfaces, one representative drift --------------------------------------
 
 
-@DRIFT
 def test_drift_search_record_detail_files_and_websocket_stay_enforced(box, monkeypatch):
     _expire_every_session(monkeypatch)
     status, _, payload = request("/api/search", query_string="q=note")
@@ -467,7 +452,7 @@ def test_status_mode_field_off_audit_enforced(box, monkeypatch, enforce, audit, 
 
 @pytest.fixture
 def forced_box(box, monkeypatch):
-    """Enforcement forced on whatever readiness says (what every enforced box gets after the switch)."""
+    """The old override set: a no-op now, kept to show it changes nothing."""
     monkeypatch.setenv(object_server.PERMISSION_UNREADY_ENFORCEMENT_ENV, "true")
     return box
 

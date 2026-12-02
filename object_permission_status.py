@@ -119,13 +119,71 @@ def enforcement_readiness(
     return readiness_status(policy, identity=identity, permissions=permissions)
 
 
+NO_SIGN_IN_PATH_PROBLEM = (
+    "No non-admin sign-in path: only the admin token and public grants reach this server."
+)
+PASSWORD_MODE_PROBLEM = (
+    "Password access mode has no verifier; non-admin requests not matched by an allow "
+    "rule are refused."
+)
+
+
+def enforced_problems(
+    policy: Mapping[str, Any],
+    *,
+    identity: Mapping[str, Any],
+    permissions: Mapping[str, Any],
+) -> list[str]:
+    """What an enforced box does about each readiness blocker, one sentence each.
+
+    Readiness used to be a switch: any blocker turned a requested
+    enforcement off, per request, and the box served everything. It is now
+    diagnostics only. Enforcement stays on, and each of these says what the
+    affected callers get instead, so the operator can tell a fenced box with
+    a problem from an open one. Same order and conditions as readiness_status.
+    """
+    problems: list[str] = []
+    if not permissions.get("admin_token_configured", False):
+        problems.append(
+            "No admin token (DBBASIC_ADMIN_TOKEN): nobody can use the permissions, identity "
+            "or package APIs over HTTP; set it and restart."
+        )
+    if not identity["valid"]:
+        problems.append(
+            f"The identity store is unreadable ({identity.get('error')}): signed-in users get "
+            "503 identity_store_unavailable until it is fixed on disk; requests without a "
+            "credential get only what the policy grants anonymous callers."
+        )
+    if not policy["valid"]:
+        problems.append(
+            f"The permission policy cannot be used ({policy.get('error')}): non-admin requests "
+            "get 503 permission_policy_unavailable until it is repaired (PUT /permissions/policy "
+            "with the admin token)."
+        )
+        return problems
+    access_mode = policy["access_mode"]
+    if access_mode == "password":
+        problems.append(PASSWORD_MODE_PROBLEM)
+    if access_mode in {"registered", "subscription", "role_based", "private"} and (
+        identity["valid"]
+        and not _has_non_admin_identity_path(identity=identity, permissions=permissions)
+    ):
+        problems.append(NO_SIGN_IN_PATH_PROBLEM)
+    return problems
+
+
 def readiness_status(
     policy: Mapping[str, Any],
     *,
     identity: Mapping[str, Any] | None = None,
     permissions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return blockers that make permission enforcement unsafe to enable."""
+    """Return what would hurt if permission enforcement were on now.
+
+    Advisory only. These were once blockers that switched a requested
+    enforcement off (and the box open); enforcement no longer reads them.
+    enforced_problems says what each one does to requests while enforced.
+    """
     blockers: list[str] = []
     runtime = dict(permissions or {})
 
@@ -180,15 +238,12 @@ def status_warnings(
         permissions.get("enforcement_requested", permissions.get("enforcement_enabled", False))
     )
     enforcement_enabled = bool(permissions.get("enforcement_enabled", False))
-    if permissions.get("enforcement_blocked"):
-        warnings.append(
-            "Permission enforcement was requested but readiness checks blocked rollout."
-        )
-    elif not enforcement_requested and not enforcement_enabled:
+    if not enforcement_requested and not enforcement_enabled:
         warnings.append("Permission enforcement is off.")
     if permissions.get("allow_unready_enforcement"):
         warnings.append(
-            "Unready permission enforcement override is enabled; use only for manual recovery or tests."
+            "DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT no longer does anything: requested "
+            "enforcement is always enforced. Remove it."
         )
     if not permissions["audit_enabled"]:
         warnings.append("Permission audit is off; enable audit mode before enforcement rollout.")
@@ -219,6 +274,8 @@ def status_warnings(
         )
     if policy["valid"] and policy["access_mode"] == "public":
         warnings.append("Public access mode allows read/execute without identity.")
+    if policy["valid"] and policy["access_mode"] == "password":
+        warnings.append(PASSWORD_MODE_PROBLEM)
     return warnings
 
 

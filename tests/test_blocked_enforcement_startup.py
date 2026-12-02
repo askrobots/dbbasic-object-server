@@ -1,11 +1,17 @@
-"""Asking for permission enforcement and silently not getting it.
+"""What a box says at startup when enforcement is requested and something is wrong.
 
-DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true without a usable policy (or admin
-token) leaves enforcement blocked: every request runs unenforced while the
-operator believes customers are fenced to their own data. It used to show only
-in /identity. Now the server logs an ERROR naming the reason and the fix,
-refuses to start unless DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true, and
-/admin/status leads with it.
+DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true used to be a request that a
+readiness gate could decline: with no admin token, no usable policy or no
+sign-in path, every request ran unenforced (shadow mode) while the operator
+believed customers were fenced. So the server refused to start in that
+state unless DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true, which
+started it open.
+
+Requested enforcement is now always effective. The one refusal left is a
+missing admin token, because the token is the way in for every other
+problem. The override now starts the box ENFORCED without a token, and says
+so. Other problems start the box enforced with a WARNING, and /admin/status
+leads with an alert that says enforcement is ON and what the problem does.
 """
 from __future__ import annotations
 
@@ -35,8 +41,8 @@ def run_lifespan():
 
 
 @pytest.fixture
-def blocked(tmp_path, monkeypatch):
-    """Enforcement requested, no admin token and no policy: blocked."""
+def no_token(tmp_path, monkeypatch):
+    """Enforcement requested, no admin token and no policy."""
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(tmp_path / "objects"))
     monkeypatch.delenv("DBBASIC_ADMIN_TOKEN", raising=False)
@@ -46,26 +52,36 @@ def blocked(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_blocked_enforcement_refuses_to_start_and_logs_an_error(blocked, caplog, capsys):
+def test_enforcement_without_an_admin_token_refuses_to_start_and_logs_an_error(no_token, caplog, capsys):
     with caplog.at_level(logging.ERROR):
         sent = run_lifespan()
     assert sent[0]["type"] == "lifespan.startup.failed"
     message = sent[0]["message"]
-    assert "BLOCKED" in message and "Admin recovery token" in message
-    assert object_server.ALLOW_BLOCKED_ENFORCEMENT_START_ENV in message  # the fix is named
-    assert any(r.levelno == logging.ERROR and "BLOCKED" in r.getMessage() for r in caplog.records)
+    assert message.startswith("Refusing to start:")
+    assert object_server.ADMIN_TOKEN_ENV in message and "Set it and start again" in message
+    assert "UNENFORCED" not in message and "BLOCKED" not in message
+    assert any(r.levelno == logging.ERROR and "Refusing to start" in r.getMessage() for r in caplog.records)
     assert "ERROR" in capsys.readouterr().err
 
 
-def test_override_starts_anyway_but_still_logs_the_error(blocked, monkeypatch, caplog):
+def test_override_starts_enforced_without_an_admin_token_and_says_so(no_token, monkeypatch, caplog, capsys):
     monkeypatch.setenv(object_server.ALLOW_BLOCKED_ENFORCEMENT_START_ENV, "true")
     with caplog.at_level(logging.ERROR):
         sent = run_lifespan()
     assert sent[0]["type"] == "lifespan.startup.complete"
-    assert any("BLOCKED" in r.getMessage() for r in caplog.records)
+    err = capsys.readouterr().err
+    assert "starting ENFORCED without DBBASIC_ADMIN_TOKEN" in err
+    assert "no longer runs requests unenforced" in err
+    assert f"{object_server.PERMISSION_ENFORCEMENT_ENV}=false" in err  # the way to go unenforced on purpose
+    assert "goes away in a later release" in err
+    assert object_server._permission_enforcement_enabled() is True
+    assert object_server._permission_mode() == "enforced"
+    # enforced: an anonymous caller gets the default (deny-all) policy, not the data
+    status, _, payload = request("/collections/anything/records")
+    assert status in (401, 403, 404), payload
 
 
-def test_enforcement_not_requested_starts_quietly(blocked, monkeypatch, caplog):
+def test_enforcement_not_requested_starts_quietly(no_token, monkeypatch, caplog):
     monkeypatch.delenv(object_server.PERMISSION_ENFORCEMENT_ENV)
     with caplog.at_level(logging.ERROR):
         sent = run_lifespan()
@@ -73,22 +89,35 @@ def test_enforcement_not_requested_starts_quietly(blocked, monkeypatch, caplog):
     assert not caplog.records
 
 
-def test_admin_status_leads_with_the_blocked_enforcement(blocked, monkeypatch):
-    # An admin token alone does not unblock: no sign-in path is configured
-    # (an empty policy alone would not block; it is enforced as deny-all, see
-    # test_fresh_box_enforcement), so the blockers differ but the alert must be there.
+def test_admin_status_alert_says_enforced_and_names_the_problem(no_token, monkeypatch):
+    # An admin token but no sign-in path: enforced, only the admin token and
+    # public grants get in. That is a problem worth an alert, not an open box.
     monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", TOKEN)
     status, _, payload = request("/admin/status", headers=[("authorization", f"Token {TOKEN}")])
     assert status == 200
     perm = payload["capabilities"]["permission_enforcement"]
-    assert perm["blocked"] is True
-    assert payload["alerts"] and "BLOCKED" in payload["alerts"][0]
-    assert perm["blockers"] and perm["fix"]
+    assert perm["blocked"] is False and perm["enabled"] is True and perm["mode"] == "enforced"
+    assert perm["problems"] and perm["blockers"] == perm["problems"] and perm["fix"]
+    alert = payload["alerts"][0]
+    assert alert.startswith("Permission enforcement is ON")
+    assert "No non-admin sign-in path" in alert
+    assert "NOT being enforced" not in alert and "BLOCKED" not in alert
 
 
-def test_admin_status_alerts_when_the_admin_token_is_missing_reason_named(blocked):
-    reasons = object_server._permission_enforcement_block_reasons()
-    assert any("Admin recovery token" in r for r in reasons)
+def test_problems_name_the_missing_admin_token(no_token):
+    problems = object_server._permission_enforcement_problems()
+    assert any(p.startswith("No admin token") for p in problems)
+
+
+def test_allow_unready_is_a_noop_and_says_so_at_start(no_token, monkeypatch, capsys):
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", TOKEN)
+    monkeypatch.setenv(object_server.PERMISSION_UNREADY_ENFORCEMENT_ENV, "true")
+    assert run_lifespan()[0]["type"] == "lifespan.startup.complete"
+    assert "DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT is no longer needed" in capsys.readouterr().err
+    status, _, payload = request("/permissions/status", headers=[("authorization", f"Token {TOKEN}")])
+    assert status == 200
+    assert payload["permissions"]["allow_unready_enforcement"] is True  # kept one release
+    assert any("no longer does anything" in w for w in payload["warnings"])
 
 
 def test_healthy_server_has_no_alerts_and_starts(tmp_path, monkeypatch):

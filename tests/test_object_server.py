@@ -4806,10 +4806,13 @@ def test_collection_record_writes_in_audit_mode_still_require_admin_token(tmp_pa
     assert entry["correlation_id"] == correlation_id
 
 
-def test_collection_records_enforcement_request_with_default_policy_stays_in_shadow_mode(
+def test_collection_records_enforcement_request_with_default_policy_is_enforced_not_shadow(
     tmp_path,
     monkeypatch,
 ):
+    """No admin token, no sign-in path, no policy: readiness problems, which used to
+    switch the request into shadow mode and serve every row. Requested enforcement is
+    now always effective: the default policy denies."""
     data_dir = tmp_path / "data"
     write_records(data_dir, "contacts", "id\tname\n1\tAlice\n")
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
@@ -4817,18 +4820,16 @@ def test_collection_records_enforcement_request_with_default_policy_stays_in_sha
 
     status, _, payload = request("/collections/contacts/records")
 
-    assert status == 200
-    assert payload["status"] == "ok"
-    assert payload["collection"] == "contacts"
-    assert payload["records"] == [{"id": "1", "name": "Alice"}]
+    assert status == 403
+    assert payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
     entries = object_permission_audit.get_permission_audit(data_dir)
     assert entries[-1]["action"] == "read"
     assert entries[-1]["collection"] == "contacts"
     assert entries[-1]["object_id"] is None
     assert entries[-1]["decision"]["allowed"] is False
-    assert entries[-1]["enforced"] is False
+    assert entries[-1]["enforced"] is True
     assert entries[-1]["enforcement_requested"] is True
-    assert entries[-1]["enforcement_blocked"] is True
+    assert "enforcement_blocked" not in entries[-1]
 
 
 def test_collection_records_enforcement_can_force_default_policy(tmp_path, monkeypatch):
@@ -6308,7 +6309,8 @@ def test_permissions_status_reports_default_policy_blocker(tmp_path, monkeypatch
     assert "object execution and mutation routes" in payload["coverage"]["policy_checked"]
 
 
-def test_permissions_status_reports_blocked_enforcement_request(tmp_path, monkeypatch):
+def test_permissions_status_reports_an_unready_enforcement_request_as_enforced(tmp_path, monkeypatch):
+    """Readiness blockers are advisory: the request is enforced, and status says so."""
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
     enable_admin_token(monkeypatch)
@@ -6316,9 +6318,10 @@ def test_permissions_status_reports_blocked_enforcement_request(tmp_path, monkey
     status, _, payload = request("/permissions/status", headers=auth_headers())
 
     assert status == 200
-    assert payload["permissions"]["enforcement_enabled"] is False
+    assert payload["permissions"]["enforcement_enabled"] is True
     assert payload["permissions"]["enforcement_requested"] is True
-    assert payload["permissions"]["enforcement_blocked"] is True
+    assert payload["permissions"]["enforcement_blocked"] is False
+    assert payload["permissions"]["mode"] == "enforced"
     assert payload["permissions"]["audit_enabled"] is True
     assert payload["readiness"] == {
         "can_enable_enforcement": False,
@@ -6330,10 +6333,7 @@ def test_permissions_status_reports_blocked_enforcement_request(tmp_path, monkey
     }
     # An empty role-based policy is deny-all once enforced: said, not blocked.
     assert any("no allow grants; non-admin traffic is denied" in w for w in payload["warnings"])
-    assert (
-        "Permission enforcement was requested but readiness checks blocked rollout."
-        in payload["warnings"]
-    )
+    assert not any("blocked" in w for w in payload["warnings"])
 
 
 def test_permissions_status_reports_identity_counts_and_ready_policy(tmp_path, monkeypatch):
@@ -6749,10 +6749,11 @@ def test_permission_enforcement_is_disabled_by_default(tmp_path, monkeypatch):
     assert object_permission_audit.get_permission_audit(data_dir) == []
 
 
-def test_permission_enforcement_request_with_default_policy_stays_in_shadow_mode(
+def test_permission_enforcement_request_with_default_policy_is_enforced_not_shadow(
     tmp_path,
     monkeypatch,
 ):
+    """It used to execute (shadow mode, because readiness failed); it is denied now."""
     root = tmp_path / "objects"
     data_dir = tmp_path / "data"
     write_source(root / "site" / "home.py", "def GET(request):\n    return {'ok': True}\n")
@@ -6762,16 +6763,16 @@ def test_permission_enforcement_request_with_default_policy_stays_in_shadow_mode
 
     status, _, payload = request("/objects/site_home")
 
-    assert status == 200
-    assert payload == {"ok": True}
+    assert status == 403
+    assert payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
     entries = object_permission_audit.get_permission_audit(data_dir)
     assert entries[-1]["action"] == "execute"
     assert entries[-1]["object_id"] == "site_home"
     assert entries[-1]["collection"] == "site"
     assert entries[-1]["decision"]["allowed"] is False
-    assert entries[-1]["enforced"] is False
+    assert entries[-1]["enforced"] is True
     assert entries[-1]["enforcement_requested"] is True
-    assert entries[-1]["enforcement_blocked"] is True
+    assert "enforcement_blocked" not in entries[-1]
 
 
 def test_permission_enforcement_can_force_default_policy(tmp_path, monkeypatch):
@@ -6869,10 +6870,12 @@ def test_permission_enforcement_uses_trusted_subject_headers(tmp_path, monkeypat
     assert entry["decision"]["reason"] == "sales can execute site home"
 
 
-def test_permission_enforcement_without_admin_recovery_token_stays_in_shadow_mode(
+def test_permission_enforcement_without_admin_recovery_token_is_still_enforced(
     tmp_path,
     monkeypatch,
 ):
+    """No admin token refuses at startup; if the process runs anyway (the override, or a
+    token removed from the environment), requests are enforced, not run in shadow."""
     root = tmp_path / "objects"
     data_dir = tmp_path / "data"
     write_source(root / "site" / "home.py", "def GET(request):\n    return {'ok': True}\n")
@@ -6901,13 +6904,13 @@ def test_permission_enforcement_without_admin_recovery_token_stays_in_shadow_mod
         headers=[("x-dbbasic-user-id", "8"), ("x-dbbasic-roles", "support")],
     )
 
-    assert status == 200
-    assert payload == {"ok": True}
+    assert status == 403
+    assert payload != {"ok": True}
     entry = object_permission_audit.get_permission_audit(data_dir)[-1]
     assert entry["decision"]["allowed"] is False
-    assert entry["enforced"] is False
+    assert entry["enforced"] is True
     assert entry["enforcement_requested"] is True
-    assert entry["enforcement_blocked"] is True
+    assert "enforcement_blocked" not in entry
 
 
 def test_permission_audit_shadow_mode_logs_without_blocking(tmp_path, monkeypatch):
