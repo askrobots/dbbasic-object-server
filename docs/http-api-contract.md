@@ -1048,6 +1048,27 @@ Response:
 }
 ```
 
+When the policy file cannot be loaded (it does not parse, names an unknown
+access mode, or cannot be read), the admin token still gets a `200` it can use
+to repair the file, never a `500`:
+
+```json
+{
+  "status": "ok",
+  "policy": null,
+  "error": "Permission policy is invalid: Permission policy file contains invalid JSON",
+  "raw": "{ broken",
+  "raw_truncated": false
+}
+```
+
+`error` is the parse or read error. `raw` is the file's text, at most the
+first 64 KB (`raw_truncated` is `true` when more follows); it is left out
+when the file cannot be read at all (a directory in its place, no
+permission). A caller without the admin token never gets this body: it is
+refused as before (`401`/`403`, or `503` `permission_policy_unavailable`
+without detail). Fix the file with `PUT /permissions/policy`.
+
 Update:
 
 ```http
@@ -1235,8 +1256,20 @@ while enforcement is on:
   `error_detail` (the parse error). An admin-token request whose policy load
   fails is decided against the built-in default policy instead, so it still
   reads, runs and can `PUT /permissions/policy` (a few admin reads that need
-  the policy themselves, such as a collection with no schema file or search,
-  answer the admin a 400 or the 503 with `error_detail` until it is fixed).
+  the policy themselves answer the admin a 503 `permission_policy_unavailable`
+  with `error_detail` until it is fixed: collection and schema listings and
+  detail, collection change history, `GET /permissions/unshipped`, and search.
+  Which names are collections depends on the policy's rules, so they are never
+  guessed). `GET /admin/status` and `GET /permissions/status` answer `200`
+  and report the problem: `alerts` leads with "Permission policy file is
+  invalid: ..." (or "could not be read"), `permissions.policy.valid` is
+  `false` with `error`, the mode stays `enforced`, and the `inventory` counts
+  that need the policy (`collections`, `schemas`, `packages`) are `null` and
+  listed in `inventory.unavailable` (absent when nothing is). `GET /permissions/policy` answers `200`
+  with `policy: null`, `error` and `raw` (see above). An identity file
+  (`users.tsv`, `sessions.tsv`, `api_keys.tsv`) that cannot be read answers
+  the identity routes `503` `identity_store_unavailable`, with
+  `error_detail` for the admin token only, never a `500`.
   WebDAV answers the same 503 rather than an empty folder, and `/api/feed`
   passes it through rather than an empty feed.
 - `503` `{"code": "identity_store_unavailable", "retry_after": 2}` with a

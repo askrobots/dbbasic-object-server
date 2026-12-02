@@ -1577,7 +1577,11 @@ async def _handle_identity_accounts(
         return
 
     if method == "GET":
-        accounts = object_identity.list_accounts(base_dir=_data_dir())
+        try:
+            accounts = object_identity.list_accounts(base_dir=_data_dir())
+        except OSError as exc:
+            await _send_identity_store_error(send, exc, headers)
+            return
         await _send_json(
             send,
             {
@@ -1655,6 +1659,9 @@ async def _handle_identity_users(
             )
         except object_identity.InvalidIdentityPayloadError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        except OSError as exc:
+            await _send_identity_store_error(send, exc, headers)
             return
 
         await _send_json(
@@ -1750,6 +1757,9 @@ async def _handle_identity_user_api_keys(
             keys = object_api_keys.list_api_keys(user_id, base_dir=_data_dir())
         except object_api_keys.InvalidApiKeyError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        except OSError as exc:
+            await _send_identity_store_error(send, exc, headers)
             return
         await _send_json(send, {"status": "ok", "user_id": user_id, "keys": keys})
         return
@@ -1960,6 +1970,9 @@ async def _handle_identity_user(
     except object_identity.UserNotFoundError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
         return
+    except OSError as exc:
+        await _send_identity_store_error(send, exc, headers)
+        return
 
     await _send_json(send, {"status": "ok", "user": user})
 
@@ -2136,7 +2149,11 @@ async def _handle_identity_sessions(
         return
 
     if method == "GET":
-        sessions = object_identity.list_sessions(base_dir=_data_dir())
+        try:
+            sessions = object_identity.list_sessions(base_dir=_data_dir())
+        except OSError as exc:
+            await _send_identity_store_error(send, exc, headers)
+            return
         await _send_json(
             send,
             {
@@ -4965,9 +4982,28 @@ async def _handle_daemon_queue_message(
 
 def _admin_status_payload() -> dict[str, Any]:
     health = _health_payload(include_metrics=True)
-    collections = object_collections.list_collections(base_dir=_data_dir())
-    schemas = object_schemas.list_schemas(base_dir=_data_dir())
-    packages = _admin_package_summaries()
+    # A broken permission policy must not take the console's status page down:
+    # the parts that need the policy (collection and schema names, package
+    # plans) are marked unavailable instead of guessed, and the alert says why.
+    policy_error = _policy_read_error()
+    unavailable: list[str] = []
+    collections: list[Any] | None
+    schemas: list[Any] | None
+    try:
+        collections = object_collections.list_collections(base_dir=_data_dir())
+        schemas = object_schemas.list_schemas(base_dir=_data_dir())
+    except (OSError, ValueError):
+        if policy_error is None:
+            raise
+        collections = schemas = None
+        unavailable += ["collections", "schemas"]
+    try:
+        packages = _admin_package_summaries()
+    except (OSError, ValueError):
+        if policy_error is None:
+            raise
+        packages = []
+        unavailable.append("packages")
     permissions = _permissions_status_payload()
 
     enforcement_problem = _permission_enforcement_problem()
@@ -4979,15 +5015,22 @@ def _admin_status_payload() -> dict[str, Any]:
         "version": health["version"],
         "station_id": health["station_id"],
         # Things an operator must read first. Empty when all is well.
-        "alerts": [alert for alert in (enforcement_problem, backup_alert) if alert],
+        "alerts": [
+            alert
+            for alert in (_policy_file_alert(policy_error), enforcement_problem, backup_alert)
+            if alert
+        ],
         # Last backup and restore test, their ages, and what is wrong.
         "scheduled_backups": scheduled_backups,
         "health": health,
         "inventory": {
             "objects": health["objects"]["count"],
-            "collections": len(collections),
-            "schemas": len(schemas),
-            "packages": len(packages),
+            "collections": None if collections is None else len(collections),
+            "schemas": None if schemas is None else len(schemas),
+            "packages": None if "packages" in unavailable else len(packages),
+            # Counts that need the permission policy are null while it cannot
+            # be read, and named here (the key is absent on a healthy box).
+            **({"unavailable": unavailable} if unavailable else {}),
         },
         "capabilities": _admin_capabilities_payload(),
         "packages": packages,
@@ -4995,10 +5038,34 @@ def _admin_status_payload() -> dict[str, Any]:
             "enforcement_enabled": permissions["permissions"]["enforcement_enabled"],
             "audit_enabled": permissions["permissions"]["audit_enabled"],
             "mode": permissions["permissions"]["mode"],
+            "policy": permissions["policy"],
             "readiness": permissions["readiness"],
             "warnings": permissions["warnings"],
         },
     }
+
+
+def _policy_read_error() -> str | None:
+    """Why the permission policy cannot be read right now, or None when it can."""
+    try:
+        object_permission_store.load_policy(_data_dir())
+    except (OSError, ValueError) as exc:
+        return _policy_unavailable_error(exc)
+    return None
+
+
+def _policy_file_alert(policy_error: str | None) -> str | None:
+    """The alert for a policy file that cannot be used, in any permission mode."""
+    if policy_error is None:
+        return None
+    detail = policy_error.split(": ", 1)[1] if ": " in policy_error else policy_error
+    what = "could not be read" if policy_error.startswith("Permission policy could not") else "is invalid"
+    return (
+        f"Permission policy file {what}: {detail}. Non-admin requests get 503 "
+        "permission_policy_unavailable while enforcement is on; repair it with "
+        "PUT /permissions/policy (admin token); GET /permissions/policy returns the "
+        "file's text."
+    )
 
 
 def _admin_capabilities_payload() -> dict[str, Any]:
@@ -5242,12 +5309,10 @@ async def _handle_permissions_policy(
     if method == "GET":
         try:
             policy = object_permission_store.load_policy(_data_dir())
-        except ValueError as exc:
-            await _send_json(
-                send,
-                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-                status=500,
-            )
+        except (OSError, ValueError) as exc:
+            # The console opens this to repair the file: answer with what is
+            # wrong and (when the file can be read) its text, never a 500.
+            await _send_json(send, _broken_policy_payload(exc))
             return
 
         await _send_json(
@@ -5285,6 +5350,31 @@ async def _handle_permissions_policy(
         return
 
     await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+
+
+POLICY_RAW_MAX_BYTES = 64 * 1024
+
+
+def _broken_policy_payload(exc: BaseException) -> dict[str, Any]:
+    """GET /permissions/policy for a policy that cannot be loaded (admin token only).
+
+    policy is null, error says why, raw is the file's first 64 KB as text
+    (raw_truncated says whether more follows); raw is left out when the file
+    cannot be read at all.
+    """
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "policy": None,
+        "error": _policy_unavailable_error(exc),
+    }
+    try:
+        with open(object_permission_store.policy_path(_data_dir()), "rb") as handle:
+            data = handle.read(POLICY_RAW_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return payload
+    payload["raw"] = data[:POLICY_RAW_MAX_BYTES].decode("utf-8", errors="replace")
+    payload["raw_truncated"] = len(data) > POLICY_RAW_MAX_BYTES
+    return payload
 
 
 async def _handle_permissions_check(
@@ -5362,19 +5452,8 @@ async def _handle_permissions_unshipped(
             roots=_package_roots(),
             base_dir=_data_dir(),
         )
-    except ValueError as exc:
-        await _send_json(
-            send,
-            {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-            status=500,
-        )
-        return
-    except OSError as exc:
-        await _send_json(
-            send,
-            {"status": "error", "error": f"Could not read permission policy: {exc}"},
-            status=500,
-        )
+    except (OSError, ValueError) as exc:
+        await _send_policy_unavailable(send, headers, _policy_unavailable_error(exc))
         return
 
     await _send_json(send, {"status": "ok", **report})
@@ -9754,8 +9833,8 @@ async def _handle_collections(
 
     try:
         collections = object_collections.list_collections(base_dir=_data_dir())
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
+    except (OSError, ValueError) as exc:
+        await _send_collection_names_error(send, headers, exc)
         return
 
     await _send_json(
@@ -9766,6 +9845,35 @@ async def _handle_collections(
             "count": len(collections),
         },
     )
+
+
+async def _send_collection_names_error(send, headers: dict[str, str], exc: BaseException) -> None:
+    """Which names are collections depends on the permission policy's rules.
+
+    While the policy cannot be read the answer is a 503 permission_policy_unavailable
+    (with error_detail for the admin token), never a guess that would make a
+    collection quietly known or unknown. Any other failure stays a 500.
+    """
+    error = _policy_read_error()
+    if error is not None:
+        await _send_policy_unavailable(send, headers, error)
+        return
+    await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
+
+
+async def _send_if_collection_missing(send, collection: str, headers: dict[str, str]) -> bool:
+    """True when the collection does not exist or cannot be checked; the answer is sent."""
+    try:
+        object_collections.get_collection(collection, base_dir=_data_dir())
+    except object_collections.InvalidCollectionNameError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+    except object_collections.CollectionNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+    except (OSError, ValueError) as exc:
+        await _send_collection_names_error(send, headers, exc)
+    else:
+        return False
+    return True
 
 
 async def _handle_collection_get(
@@ -9795,8 +9903,8 @@ async def _handle_collection_get(
     except object_collections.CollectionNotFoundError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
         return
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
+    except (OSError, ValueError) as exc:
+        await _send_collection_names_error(send, headers, exc)
         return
 
     await _send_json(
@@ -10013,8 +10121,10 @@ async def _handle_collection_changes(
         await _send_json(send, {"status": "error", "error": message}, status=status)
         return
 
+    if await _send_if_collection_missing(send, collection, headers):
+        return
+
     try:
-        object_collections.get_collection(collection, base_dir=_data_dir())
         limit = _query_int(query, "limit", default=100, minimum=1, maximum=1000)
         offset = _query_int(query, "offset", default=0, minimum=0)
         changes = object_record_changes.list_record_changes(
@@ -10057,8 +10167,10 @@ async def _handle_collection_record_changes(
         await _send_json(send, {"status": "error", "error": message}, status=status)
         return
 
+    if await _send_if_collection_missing(send, collection, headers):
+        return
+
     try:
-        object_collections.get_collection(collection, base_dir=_data_dir())
         limit = _query_int(query, "limit", default=100, minimum=1, maximum=1000)
         offset = _query_int(query, "offset", default=0, minimum=0)
         changes = object_record_changes.list_record_changes(
@@ -11265,8 +11377,8 @@ async def _handle_schemas(
 
     try:
         schemas = object_schemas.list_schemas(base_dir=_data_dir())
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
+    except (OSError, ValueError) as exc:
+        await _send_collection_names_error(send, headers, exc)
         return
 
     await _send_json(
@@ -14785,6 +14897,24 @@ async def _send_identity_store_unavailable(send) -> None:
         status=503,
         headers=[("retry-after", str(IDENTITY_UNAVAILABLE_RETRY_AFTER_SECONDS))],
     )
+
+
+async def _send_identity_store_error(
+    send, exc: BaseException, headers: dict[str, str]
+) -> None:
+    """503 for a read of an identity file that cannot be read, never a 500.
+
+    The file problem (error_detail) goes to the admin token only; a signed-in
+    user listing their own API keys gets the bare 503.
+    """
+    payload: dict[str, Any] = {
+        "status": "error",
+        "error": "The identity store could not be read.",
+        "code": IDENTITY_STORE_UNAVAILABLE_CODE,
+    }
+    if _request_is_operator(headers):
+        payload["error_detail"] = f"Identity store could not be read: {exc}"
+    await _send_json(send, payload, status=503)
 
 
 def _identity_store_failed(exc: BaseException) -> None:

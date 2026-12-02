@@ -76,14 +76,17 @@ def policy_status(*, base_dir: Path | str) -> dict[str, Any]:
     """Return a compact summary of the active permission policy."""
     try:
         policy_file_exists = object_permission_store.policy_path(base_dir).exists()
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         return _empty_policy_status(error=str(exc), policy_file_exists=False)
 
     try:
         policy = object_permission_store.load_policy(base_dir)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
+        # A file that cannot be read (a directory, no permission) is as
+        # unusable as one that does not parse: report it, never raise.
+        what = "could not be read" if isinstance(exc, OSError) else "is invalid"
         return _empty_policy_status(
-            error=f"Permission policy is invalid: {exc}",
+            error=f"Permission policy {what}: {exc}",
             policy_file_exists=policy_file_exists,
         )
 

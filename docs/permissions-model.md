@@ -297,6 +297,20 @@ Every request loads the policy, the admin token's included. When the load
 fails, an admin-token request is decided against the built-in default policy
 instead (whose admin roles let it through), so the owner still reads, runs
 and repairs while the policy file is broken; everyone else gets the `503`.
+What the console sees with the admin token on a broken policy:
+
+- `GET /admin/status` and `GET /permissions/status`: `200`, with a leading
+  alert "Permission policy file is invalid: <error>" (or "could not be read"),
+  `permissions.policy.valid: false`, mode still `enforced`; counts that need
+  the policy are `null` (`inventory.unavailable` lists them).
+- `GET /permissions/policy`: `200` with `{"policy": null, "error": "...",
+  "raw": "<file text, first 64 KB>", "raw_truncated": false}`; `raw` is
+  omitted when the file cannot be read at all. A non-admin gets the `503`
+  with no detail. Repair with `PUT /permissions/policy`.
+- Routes whose answer depends on the policy's rules (collection and schema
+  listings, collection detail and change history, `GET /permissions/unshipped`,
+  search) answer `503` `permission_policy_unavailable` with `error_detail`, so
+  a collection never quietly becomes known or unknown.
 An admin-role user signed in with a session is not the admin token: which
 roles are admin is named in the policy, so they wait for the repair like
 everyone else, and with `DBBASIC_ENABLE_SESSION_ADMIN_GATES` their session
