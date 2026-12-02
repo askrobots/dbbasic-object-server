@@ -142,6 +142,13 @@ finishes, runs its tools and is recorded; only the writes to the closed
 connection are dropped. OpenAI turns are not streamed from OpenAI: each
 round's text arrives as one `text` event when the round finishes.
 
+The shell and Talk pages ask for a stream: the shell fills the pending
+line and Talk fills the caption as the words arrive, then both render the
+final `done` reply exactly as before (Talk speaks only that final reply,
+never a partial one). A response that is not `text/event-stream` -- a
+refusal made before the provider call, or a proxy that answers JSON -- is
+read as the JSON reply it always was.
+
 ## When a Turn Stops Early
 
 The server reads each response's `stop_reason` before its content, and

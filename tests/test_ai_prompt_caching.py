@@ -99,4 +99,4 @@ def test_shell_and_talk_send_the_time_as_context_not_inside_system():
         assert re.search(r'context: "Current local date/time: " \+ new Date\(\)', source)
         assert not re.search(r'system:[^\n]*new Date\(\)', source)
         assert '" Current local date/time: " + new Date()' not in source
-    assert "readerContextNote()});" in TALK_SOURCE
+    assert "readerContextNote()}," in TALK_SOURCE

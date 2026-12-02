@@ -1464,6 +1464,52 @@ async function api(method, path, payload) {
   return [res.ok, await res.json()];
 }
 
+// One AI turn, streamed. Asks /api/ai/chat for server-sent events and
+// hands each text delta to onText as the model writes; resolves to the
+// same [ok, body] pair api() gives, where body is the final `done` (or
+// `error`) event -- the authoritative reply, which can differ from the
+// streamed preview (a refusal may arrive after some words). Any answer
+// that is not an event stream (a refusal before the provider was called,
+// or a server/proxy that replied JSON) is read as the JSON it always was.
+async function chatTurn(payload, onText) {
+  const res = await fetch("/api/ai/chat", {
+    method: "POST", credentials: "same-origin",
+    headers: {"content-type": "application/json",
+              accept: "text/event-stream, application/json"},
+    body: JSON.stringify(Object.assign({}, payload, {stream: true})),
+  });
+  const type = res.headers.get("content-type") || "";
+  if (!type.startsWith("text/event-stream") || !res.body) return [res.ok, await res.json()];
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let final = null;
+  const handle = (block) => {
+    let event = "message", data = "";
+    for (const line of block.split("\\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) data += line.slice(5).trim();
+    }
+    if (!data) return;
+    const parsed = JSON.parse(data);
+    if (event === "text") { if (onText) onText(parsed.text || ""); }
+    else if (event === "done") final = [true, parsed];
+    else if (event === "error") final = [false, parsed];
+  };
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, {stream: true});
+    let cut;
+    while ((cut = buffer.indexOf("\\n\\n")) >= 0) {
+      handle(buffer.slice(0, cut));
+      buffer = buffer.slice(cut + 2);
+    }
+  }
+  if (buffer.trim()) handle(buffer);
+  return final || [false, {error: "The reply stopped before the turn finished."}];
+}
+
 async function loadPrefs() {
   const res = await fetch(`/collections/shell_preferences/records/${OWNER_ID}`,
                           {credentials: "same-origin", headers: {accept: "application/json"}});
@@ -1591,7 +1637,16 @@ async function submitTurn(input) {
     // before this field existed in the schema won't have it, and
     // undefined.split() would throw here and silently kill the turn.
     const tools = String(pref("tools", DEFAULT_TOOLS)).split(",").map((t) => t.trim()).filter(Boolean);
-    [ok, body] = await api("POST", "/api/ai/chat",
+    // The caption fills in as the reply is written; the final reply (and
+    // the only thing spoken) still comes from the finished turn below.
+    let streamed = "";
+    const showDelta = (text) => {
+      if (!streamed) stopThinking();
+      streamed += text;
+      const shown = stripViewMarker(streamed);
+      capAssistant.textContent = stripForSpeech(shown) || shown;
+    };
+    [ok, body] = await chatTurn(
       {message: input,
        model: String(pref("talk_model", "")).trim() || pref("ai_model", DEFAULT_MODEL),
        tools, history: aiHistory.slice(-20),
@@ -1599,7 +1654,8 @@ async function submitTurn(input) {
        // The time and the last page read change every turn; they ride as
        // `context` so the stable TALK_SYSTEM prefix can be cached.
        system: TALK_SYSTEM,
-       context: "Current local date/time: " + new Date().toString() + "." + readerContextNote()});
+       context: "Current local date/time: " + new Date().toString() + "." + readerContextNote()},
+      showDelta);
   } finally {
     // Cleared before the reply renders, not after: a fetch that throws
     // must release the gate too, or one failed turn wedges the page shut
