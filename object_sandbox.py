@@ -976,28 +976,30 @@ def _fork_server_main(channel: _WorkerChannel, config: dict[str, Any]) -> int:
     me = os.getpid()
     running: dict[int, int] = {}  # call id -> child pid, not yet reaped
     finished: dict[int, int] = {}  # call id -> wait status of a child that exited by itself
+    # One child is forked ahead of time, between calls, and has done all of
+    # its setup (fds, group, rlimits, nested Landlock); it waits on a private
+    # socket for the two pipes of the next call, so a call does not wait for
+    # a fork.
+    standby: list = []  # [pid, our end of its handoff socket], or empty
 
-    def reap_exited() -> None:
-        while running:
-            try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                return
-            if pid == 0:
-                return
-            for call_id, child in list(running.items()):
-                if child == pid:
-                    finished[call_id] = status
-                    del running[call_id]
+    def fork_child() -> tuple[int, Any]:
+        ours, theirs = socket.socketpair()
+        gc.freeze()  # keep this process's objects shared with every child (copy-on-write)
+        try:
+            pid = os.fork()
+        except OSError:
+            ours.close()
+            theirs.close()
+            return -1, None
+        if pid == 0:
+            _fork_child_main(theirs.fileno(), config, me, strict)  # never returns
+        theirs.close()
+        return pid, ours
 
-    def kill_and_reap(call_id) -> int | None:
-        if call_id in finished:
-            return finished.pop(call_id)
-        pid = running.pop(call_id, None)
-        if pid is None:
-            return None
-        # Still unreaped, so the pid is still this child's. It leads its own
-        # process group; it cannot fork, but the group goes too.
+    def kill_pid(pid: int) -> int | None:
+        # Only ever called for a child not yet reaped, so the pid is still
+        # that child's. It leads its own group; it cannot fork, but the
+        # group goes too.
         for kill in (os.killpg, os.kill):
             try:
                 kill(pid, signal.SIGKILL)
@@ -1008,7 +1010,64 @@ def _fork_server_main(channel: _WorkerChannel, config: dict[str, Any]) -> int:
         except ChildProcessError:
             return None
 
+    def drop_standby() -> None:
+        if standby:
+            pid, ours = standby
+            del standby[:]
+            ours.close()
+            kill_pid(pid)
+
+    def reap_exited() -> None:
+        while True:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            if standby and standby[0] == pid:
+                standby[1].close()
+                del standby[:]
+            for call_id, child in list(running.items()):
+                if child == pid:
+                    finished[call_id] = status
+                    del running[call_id]
+
+    def kill_and_reap(call_id) -> int | None:
+        if call_id in finished:
+            return finished.pop(call_id)
+        pid = running.pop(call_id, None)
+        return kill_pid(pid) if pid is not None else None
+
+    def hand_over(fds: list[int]) -> int:
+        """Give a call's pipes to the standby child (or a fresh one)."""
+        import array
+
+        for _attempt in range(2):
+            if standby:
+                pid, ours = standby
+                del standby[:]
+            else:
+                pid, ours = fork_child()
+                if pid < 0:
+                    return -1
+            try:
+                ours.sendmsg([b"\0"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+                return pid
+            except OSError:
+                kill_pid(pid)  # it died waiting: never hand a call to anything else
+            finally:
+                ours.close()
+        return -1
+
+    def refill() -> None:
+        if not standby:
+            pid, ours = fork_child()
+            if pid > 0:
+                standby[:] = [pid, ours]
+
     try:
+        refill()
         while True:
             try:
                 message, fds = _recv_control(sock)
@@ -1022,13 +1081,7 @@ def _fork_server_main(channel: _WorkerChannel, config: dict[str, Any]) -> int:
                 if (valid_id and call_id not in running and call_id not in finished and len(fds) == 2
                         and _is_pipe_end(fds[0], writable=False) and _is_pipe_end(fds[1], writable=True)):
                     reap_exited()
-                    gc.freeze()  # keep this process's objects shared with every child (copy-on-write)
-                    try:
-                        pid = os.fork()
-                    except OSError:
-                        pid = -1
-                    if pid == 0:
-                        _fork_child_main(fds, config, me, strict)  # never returns
+                    pid = hand_over(fds)
                     if pid > 0:
                         running[call_id] = pid
                 for fd in fds:
@@ -1040,26 +1093,46 @@ def _fork_server_main(channel: _WorkerChannel, config: dict[str, Any]) -> int:
                 status = kill_and_reap(call_id)
                 reap_exited()
                 channel.send({"t": "reaped", "id": call_id, "status": status})
+                refill()  # between calls, so no call waits for this fork
             else:  # "exit", or anything this side does not expect
                 for fd in fds:
                     os.close(fd)
                 return 0
     finally:
+        drop_standby()
         for call_id in list(running):
             kill_and_reap(call_id)
 
 
-def _fork_child_main(fds: list[int], config: dict[str, Any], parent: int, strict: bool) -> None:
+def _receive_call_pipes(handoff: int) -> list[int]:
+    """The two pipe fds of this child's call, sent by its fork server."""
+    import array
+    import socket
+
+    with socket.socket(fileno=handoff) as sock:
+        _msg, ancdata, flags, _addr = sock.recvmsg(1, socket.CMSG_SPACE(3 * 4))
+    fds: list[int] = []
+    for level, kind, cdata in ancdata:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            got = array.array("i")
+            got.frombytes(cdata[: len(cdata) - (len(cdata) % got.itemsize)])
+            fds.extend(got)
+    if (len(fds) != 2 or flags & getattr(socket, "MSG_CTRUNC", 0)
+            or not _is_pipe_end(fds[0], writable=False) or not _is_pipe_end(fds[1], writable=True)):
+        raise OSError("no call pipes from the fork server")
+    return fds
+
+
+def _fork_child_main(handoff: int, config: dict[str, Any], parent: int, strict: bool) -> None:
     """In the forked child: become a fresh single-use worker for ONE call,
-    then exit. Everything here runs before any byte of the call is read."""
+    then exit. All of the setup runs before the call's pipes even exist."""
     import signal
 
     code = 1
     try:
-        read_fd, write_fd = fds
-        # Nothing of the fork server's but these two pipes (and the ruleset,
-        # closed below): its control channel above all.
-        keep = {0, 1, 2, read_fd, write_fd, _CHILD_RULESET}
+        # Nothing of the fork server's but the handoff socket (and the
+        # ruleset, closed below): its control channel above all.
+        keep = {0, 1, 2, handoff, _CHILD_RULESET}
         for fd in range(3, max(int(config["limits"]["nofile"]), max(keep)) + 1):
             if fd not in keep:
                 try:
@@ -1080,6 +1153,7 @@ def _fork_child_main(fds: list[int], config: dict[str, Any], parent: int, strict
             os.close(_CHILD_RULESET)
         elif strict:
             raise OSError("no nested Landlock ruleset for this child")
+        read_fd, write_fd = _receive_call_pipes(handoff)
         code = _serve_one(_WorkerChannel(read_fd, write_fd))
     except BaseException:
         pass
@@ -1499,9 +1573,12 @@ class _Worker:
         return not readable  # the launcher only ever closes on its side when it is gone
 
     def send(self, message: dict[str, Any], deadline: float) -> None:
+        self.send_frame(_encode(message), deadline)
+
+    def send_frame(self, frame: bytes, deadline: float) -> None:
         import select
 
-        view = memoryview(_encode(message))
+        view = memoryview(frame)
         while view:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1705,6 +1782,9 @@ class _ForkServerFailed(Exception):
     """The fast path is unusable for this call; take a spare instead."""
 
 
+_PREWRITE_MAX = 16 * 1024  # well inside any pipe buffer (64 KiB on Linux, 16 KiB minimum on macOS)
+
+
 class _ForkedChild(_Worker):
     """One call's child of a fork server: the same pipe protocol as a
     single-use worker, already booted. Killing it means asking its fork
@@ -1726,6 +1806,7 @@ class _ForkedChild(_Worker):
         os.set_blocking(write_fd, False)
         self._buffer = bytearray()
         self.ready = True
+        self.run_sent = False
         self.info = {"fork_server": True}
         self._status = None
         self._done = False
@@ -1802,9 +1883,18 @@ class _ForkServer:
             raise _ForkServerFailed("fork server answered out of turn")
         return reply
 
-    def fork(self) -> _ForkedChild:
+    def fork(self, first: bytes = b"") -> _ForkedChild:
+        """A child for one call. ``first`` (the encoded run request, when it
+        fits in a pipe buffer) is written to the child's pipe before the
+        fork server's answer is read, so the child is already working while
+        that answer travels. If the answer is a refusal no child ever got
+        the pipe, so nothing ran and the caller may use a spare instead."""
         to_child_r, to_child_w = os.pipe()
         from_child_r, from_child_w = os.pipe()
+        written = False
+        if first and len(first) <= _PREWRITE_MAX:
+            os.write(to_child_w, first)  # fits the pipe buffer: never blocks
+            written = True
         try:
             with self.lock:
                 if self.dead or self.closed:
@@ -1825,7 +1915,9 @@ class _ForkServer:
         finally:
             os.close(to_child_r)
             os.close(from_child_w)
-        return _ForkedChild(self, call_id, from_child_r, to_child_w)
+        child = _ForkedChild(self, call_id, from_child_r, to_child_w)
+        child.run_sent = written
+        return child
 
     def reap(self, call_id: int) -> int | None:
         status = None
@@ -2284,13 +2376,26 @@ def run_user_object(
     deadline = time.monotonic() + timeout
     session = _Session(object_id, path, base_dir, identity, deadline, max_bytes)
 
+    run = {
+        "t": "run",
+        "object_id": object_id,
+        "method": method,
+        "named": bool(named_method),
+        "path": str(path),
+        "payload": payload,
+        "source": source,
+    }
+    try:
+        run_frame = _encode(run)
+    except (TypeError, ValueError, RecursionError) as exc:  # payload that cannot cross the wire
+        return fail(_WORKER_ERROR_TYPE, f"Request can't be sent to an object worker: {exc}")
     config = _boot_config()
     worker = None
     owner = _fork_server_owner(object_id, path)
     server = _FORK_SERVERS.get(owner, config)
     if server is not None:
         try:
-            worker = server.fork()
+            worker = server.fork(run_frame)
         except _ForkServerFailed:
             _FORK_SERVERS.failed(owner, server)  # fail closed: today's single-use spare below
             worker = None
@@ -2305,15 +2410,8 @@ def run_user_object(
         except _BootRefused as exc:
             _log_refusal(str(exc))
             return fail(ISOLATION_ERROR_TYPE, f"User objects cannot run on this server: {exc}.")
-        worker.send({
-            "t": "run",
-            "object_id": object_id,
-            "method": method,
-            "named": bool(named_method),
-            "path": str(path),
-            "payload": payload,
-            "source": source,
-        }, deadline)
+        if not getattr(worker, "run_sent", False):
+            worker.send_frame(run_frame, deadline)
         while True:
             message = worker.recv(deadline, max_bytes)
             kind = message.get("t")

@@ -274,6 +274,52 @@ def test_a_protocol_violation_kills_the_child_not_the_warm_parent(tmp_path, monk
     assert run(root, "u_7_who").result["ppid"] == parent
 
 
+def _children_of(pid):
+    import subprocess
+
+    if sys.platform.startswith("linux"):
+        found = set()
+        for task in os.listdir(f"/proc/{pid}/task"):
+            with open(f"/proc/{pid}/task/{task}/children") as handle:
+                found.update(int(x) for x in handle.read().split())
+        return found
+    done = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    return {int(x) for x in done.stdout.split()}
+
+
+def test_the_child_forked_ahead_is_replaced_when_it_dies(tmp_path, monkeypatch):
+    """The fork server keeps one child forked ahead of the next call. If it
+    is gone when the call comes, the call gets a freshly forked one."""
+    monkeypatch.setenv(object_sandbox.ISOLATION_ENV, object_sandbox.UNSAFE_DEV)
+    _data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_7_who", WHO)
+    parent = _warm(root, "u_7_who", "7")
+    if object_sandbox._FORK_SERVERS._servers["7"].worker.process is None:
+        pytest.skip("the fork server runs as the sandbox user: this process cannot signal its child")
+    deadline = time.monotonic() + 5
+    while not _children_of(parent) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    [standby] = _children_of(parent)
+    os.kill(standby, 9)
+    result = run(root, "u_7_who")
+    assert result.ok and result.result["ppid"] == parent and result.result["pid"] != standby
+    assert run(root, "u_7_who").ok
+
+
+def test_a_large_request_still_reaches_the_child(tmp_path, monkeypatch, mode):
+    """Small run requests are written into the child's pipe before the fork
+    server answers; one larger than that head start goes the ordinary way."""
+    _data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_7_who", WHO)
+    parent = _warm(root, "u_7_who", "7")
+    big = "# " + "x" * (object_sandbox._PREWRITE_MAX * 3) + "\n" + WHO
+    write_object(root, "u_7_big", big)
+    for payload in ({}, {"blob": "y" * (object_sandbox._PREWRITE_MAX * 2)}):
+        result = run(root, "u_7_big", "GET", payload)
+        assert result.ok, result.error
+        assert result.result["ppid"] == parent
+
+
 def test_a_failed_warm_parent_falls_back_to_a_single_use_spare(tmp_path, monkeypatch, mode):
     """Fail closed: a fork server that stops answering is retired, the call
     runs on today's single-use path, and that user stays there for a while."""
