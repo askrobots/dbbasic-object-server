@@ -540,6 +540,33 @@ def test_readiness_watch_logs_once_per_transition_and_at_most_once_a_minute(box,
     assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
 
 
+def test_a_failed_first_watch_is_no_baseline_and_logs_nothing_later(box, monkeypatch, caplog):
+    """A worker that skipped the lifespan and whose first check raised kept an empty
+    baseline, then reported every existing problem as "appeared" a minute later."""
+    import logging
+
+    _expire_every_session(monkeypatch)  # a problem that exists from the start
+    object_server._PERMISSION_READINESS_STATE.pop(str(box.data_dir), None)  # no lifespan here
+    real = object_server._permission_enforcement_problems
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("transient")
+        return real()
+
+    monkeypatch.setattr(object_server, "_permission_enforcement_problems", flaky)
+    t0 = object_server.time.monotonic()
+    with caplog.at_level(logging.INFO, logger="dbbasic.object_server"):
+        object_server._permission_readiness_watch(now=t0)        # raises inside: no baseline
+        object_server._permission_readiness_watch(now=t0 + 70)   # first good check: the baseline
+        object_server._permission_readiness_watch(now=t0 + 140)  # unchanged
+    assert len(calls) == 3
+    assert _readiness_rows(box.data_dir) == []
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
 def test_admin_status_alert_names_a_runtime_problem_and_says_enforced(box, monkeypatch):
     _expire_every_session(monkeypatch)
     status, _, payload = request("/admin/status", headers=ADMIN)

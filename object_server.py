@@ -14605,7 +14605,8 @@ def _note_blocked_permission_enforcement() -> str | None:
 PERMISSION_READINESS_WATCH_SECONDS = 60.0
 _PERMISSION_READINESS_LOCK = threading.Lock()
 # data dir -> (monotonic time of the last check, the problems seen then)
-_PERMISSION_READINESS_STATE: dict[str, tuple[float, tuple[str, ...]]] = {}
+# (None: checked, but no baseline yet -- the first check failed.)
+_PERMISSION_READINESS_STATE: dict[str, tuple[float, tuple[str, ...] | None]] = {}
 
 
 def _permission_readiness_baseline(problems: list[str]) -> None:
@@ -14638,7 +14639,9 @@ def _permission_readiness_watch(now: float | None = None) -> None:
         if previous is not None and now - previous[0] < PERMISSION_READINESS_WATCH_SECONDS:
             return
         # Claim the slot before the (slow) check so concurrent requests skip it.
-        _PERMISSION_READINESS_STATE[key] = (now, previous[1] if previous else ())
+        # A check that then raises leaves no baseline (None), never an empty
+        # one, or every existing problem would read as "appeared" next time.
+        _PERMISSION_READINESS_STATE[key] = (now, previous[1] if previous else None)
     try:
         if _permission_enforcement_requested():
             problems = tuple(_permission_enforcement_problems())
@@ -14653,8 +14656,8 @@ def _permission_readiness_watch(now: float | None = None) -> None:
         return
     with _PERMISSION_READINESS_LOCK:
         _PERMISSION_READINESS_STATE[key] = (now, problems)
-    if previous is None:
-        return
+    if previous is None or previous[1] is None:
+        return  # this check is the baseline
     before = previous[1]
     if problems == before:
         return
