@@ -8335,6 +8335,62 @@ async def _user_file_allowed(
     return not await _send_unenforced_gate_error(send, headers, f"Files require {ADMIN_TOKEN_ENV}.")
 
 
+class _HeldResponse:
+    """A `send` that keeps the response instead of sending it, for a caller
+    that reuses a helper which answers the client itself but must report the
+    outcome its own way."""
+
+    def __init__(self) -> None:
+        self.status: int | None = None
+        self.headers: list[tuple[bytes, bytes]] = []
+        self.body = b""
+
+    async def __call__(self, message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+            self.headers = list(message.get("headers") or [])
+        elif message["type"] == "http.response.body":
+            self.body += message.get("body", b"")
+
+    async def replay(self, send) -> None:
+        await send({"type": "http.response.start", "status": self.status, "headers": self.headers})
+        await send({"type": "http.response.body", "body": self.body})
+
+
+async def _user_attachment_readable(
+    headers: dict[str, str], record: dict[str, Any] | None
+) -> "bool | _HeldResponse":
+    """May this caller's chat turn read a file's bytes? The same decisions,
+    in the same order, as GET /api/files/{id} under enforcement: with
+    record=None the collection-level read (asked once, before any lookup,
+    so the owner fallback cannot answer it), then with each record the file
+    itself. The owner fallback alone therefore does not let a file out to
+    an AI provider when the policy grants nothing on files.
+
+    Returns True or False; or, when the decision could not be made (the
+    policy is unreadable: 503), the held response for the caller to send.
+    With enforcement off or in audit mode it is True: the chat route's own
+    owner-only rule decides there, as it always has (the off-mode admin
+    token gate of /api/files is for the raw file route, not a signed-in
+    owner's chat).
+    """
+    if not _permission_enforcement_enabled():
+        return True
+    held = _HeldResponse()
+    if record is None:
+        allowed = await _user_files_collection_allowed(
+            held, headers, object_permissions.READ, method="GET"
+        )
+    else:
+        allowed = await _user_file_allowed(
+            held, headers, object_permissions.READ, record=record, method="GET",
+            deny_as_not_found="File not found", collection_checked=True,
+        )
+    if allowed:
+        return True
+    return held if held.status == 503 else False
+
+
 async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any]) -> bool:
     """Delete a file's record, then its bytes (already authorized). Sends
     the error and returns False when the files hook refuses the delete, or
@@ -9003,6 +9059,11 @@ async def _handle_ai_chat(
     # the content), so it waits to be decided rather than being implied.
     # The refusal says so.
     #
+    # Owning the file is not enough under enforcement: sending its bytes to
+    # a provider is a read, so it also needs what GET /api/files/{id} needs
+    # (_user_attachment_readable). Without that, a policy granting nothing
+    # on files still let the owner fallback feed the file to the provider.
+    #
     # Every problem is reported at once (the blockers idiom): a user who
     # attached four files does not want them peeled back one error at a
     # time.
@@ -9019,7 +9080,22 @@ async def _handle_ai_chat(
             )
             return
         problems: list[str] = []
-        for fid in attachment_ids[: object_ai.MAX_ATTACHMENTS_PER_TURN + 1]:
+        # asked before any file is looked up, as GET /api/files/{id} asks it
+        files_readable = await _user_attachment_readable(headers, None)
+        if files_readable is not True and files_readable is not False:
+            # the policy could not be read (503): the server's problem, not
+            # the attachments'
+            await files_readable.replay(send)
+            return
+        if files_readable is False:
+            # the same for every id, existing or not, so it says nothing
+            # about which files exist
+            problems.append(
+                "Attachments are read as files, and the permission policy "
+                "does not let you read files."
+            )
+        checked_ids = attachment_ids[: object_ai.MAX_ATTACHMENTS_PER_TURN + 1] if files_readable else []
+        for fid in checked_ids:
             # Someone else's file answers exactly like a missing one: naming
             # it ("<filename>: not your file") let any signed-in user read
             # other people's filenames by guessing ids.
@@ -9038,6 +9114,13 @@ async def _handle_ai_chat(
                 problems.append(not_found)
                 continue
             if str(record.get("owner_id") or "") != str(session.user_id):
+                problems.append(not_found)
+                continue
+            readable = await _user_attachment_readable(headers, record)
+            if readable is not True:
+                if readable is not False:
+                    await readable.replay(send)  # 503, as above
+                    return
                 problems.append(not_found)
                 continue
             try:

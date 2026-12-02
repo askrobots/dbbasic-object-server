@@ -1071,8 +1071,13 @@ Where that answer reaches:
   that need review" lets a support user update their own settled runs,
   through the fallback. Do not rely on the first question as access
   control; it exists so a missing id cannot be told from a forbidden one.
-- Files (`/api/files/{id}` and the WebDAV folder): the same as the record
-  API. With no `files` rule for the action, the owner is refused there too.
+- Files (`/api/files/{id}`, the WebDAV folder, and a file attached to an
+  AI chat turn, `POST /api/ai/chat` with `attachments`): the same as the
+  record API. With no `files` rule for the action, the owner is refused
+  there too. An attachment is a `read`; a refused one fails the turn with
+  a 400 before anything is sent to the provider, and a file refused on
+  its record reads like a missing one. Attachments are owner-only on top
+  of that, whatever the policy says.
 - "Owner" is whoever those fields name. A grant row that names its grantee
   in `user_id` makes the grantee its owner.
 
