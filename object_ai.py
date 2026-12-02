@@ -18,11 +18,34 @@ a network and the server owns timeouts and threading.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, Mapping
 
 DEFAULT_MAX_ROUNDS = 6
 MAX_ROUNDS_LIMIT = 12
-DEFAULT_MAX_TOKENS = 1024
+
+# Output budget per provider round. 1024 was too low once models think
+# before answering (thinking counts against max_tokens) and once builder
+# mode writes whole objects: a create_object call whose source is cut off
+# mid-function arrives as a truncated tool call. Conversation keeps a
+# smaller default; builder mode (a tool subset that can write object
+# source) gets more. A caller may ask for any value up to the cap.
+DEFAULT_MAX_TOKENS = 4096
+BUILDER_MAX_TOKENS = 8192
+# Non-streaming requests hold one HTTP response open until the whole
+# answer exists, so their cap is lower than a streamed request's, whose
+# bytes start arriving at once. An operator can set its own cap
+# (DBBASIC_AI_MAX_TOKENS_CAP), which then bounds both.
+MAX_TOKENS_CAP = 8192
+STREAM_MAX_TOKENS_CAP = 16384
+
+# A tool subset containing any of these can write object source: that is
+# "builder mode", which gets a larger output budget and more effort.
+BUILDER_TOOLS = frozenset({"create_object", "update_object_source"})
+
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_CONVERSATION_EFFORT = "low"
+DEFAULT_BUILDER_EFFORT = "high"
 
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
@@ -50,6 +73,78 @@ class AIProviderError(RuntimeError):
 
 class InvalidChatRequestError(ValueError):
     """Raised when a chat request payload is not usable."""
+
+
+def chat_mode(tool_names: list[str] | None) -> str:
+    """"builder" when the tool subset can write object source, else
+    "conversation"."""
+    return "builder" if BUILDER_TOOLS.intersection(tool_names or ()) else "conversation"
+
+
+_CLAUDE_ID = re.compile(r"^claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d+))?$")
+
+
+def claude_version(model: str) -> tuple[int, int] | None:
+    """(major, minor) of a current-style Claude id, or None.
+
+    ``claude-haiku-5-5`` -> (5, 5); ``claude-sonnet-5`` -> (5, 0). Anything
+    else -- an older naming scheme, a dated snapshot id, a typo -- is None,
+    and callers treat None as "do not send newer request fields".
+    """
+    match = _CLAUDE_ID.match(model or "")
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2) or 0)
+
+
+def model_supports_effort(service: str, model: str) -> bool:
+    """Whether to send ``output_config.effort`` (and strict tools).
+
+    The Claude 4.6+ family accepts both; claude-haiku-4-5 and older do
+    not, and OpenAI has its own, different knob (reasoning_effort, which
+    this module only touches for the gpt-5.6 tool-use case). An id this
+    function cannot read gets neither: an unknown field is a 400 that
+    fails the whole turn, and leaving it out only means the model uses
+    its own default.
+    """
+    if service != "anthropic":
+        return False
+    version = claude_version(model)
+    return version is not None and version >= (4, 6)
+
+
+def resolve_max_tokens(
+    requested: Any = None,
+    *,
+    mode: str = "conversation",
+    stream: bool = False,
+    cap: int | None = None,
+) -> int:
+    """The max_tokens to send: the caller's ask, or the mode's default,
+    never above the cap."""
+    limit = STREAM_MAX_TOKENS_CAP if stream else MAX_TOKENS_CAP
+    if cap is not None:
+        limit = cap
+    if requested is None:
+        default = BUILDER_MAX_TOKENS if mode == "builder" else DEFAULT_MAX_TOKENS
+        if stream and mode == "builder":
+            default = STREAM_MAX_TOKENS_CAP
+        return min(default, limit)
+    if isinstance(requested, bool) or not isinstance(requested, int) or requested < 1:
+        raise InvalidChatRequestError("max_tokens must be a positive integer")
+    return min(requested, limit)
+
+
+def resolve_effort(requested: Any = None, *, mode: str = "conversation",
+                   conversation_default: str = DEFAULT_CONVERSATION_EFFORT,
+                   builder_default: str = DEFAULT_BUILDER_EFFORT) -> str:
+    """The effort level for this turn: the caller's ask, else the mode's
+    default. Whether it is SENT depends on the model (run_chat decides)."""
+    if requested is None:
+        return builder_default if mode == "builder" else conversation_default
+    if requested not in EFFORT_LEVELS:
+        raise InvalidChatRequestError(f"effort must be one of: {', '.join(EFFORT_LEVELS)}")
+    return requested
 
 
 def split_model(model: str) -> tuple[str, str]:
@@ -155,6 +250,7 @@ def run_chat(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     context: str | None = None,
     cache: bool = True,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     """Run one chat turn, looping through tool calls until a final reply.
 
@@ -166,6 +262,10 @@ def run_chat(
     system text that changes every turn (the local time, the last page
     read). They are kept apart so the stable part can be cached: see
     _AnthropicProvider.request.
+
+    ``effort`` is sent as ``output_config.effort`` only to models that
+    accept it (model_supports_effort); for any other model it is dropped,
+    never sent and refused.
     """
     if not isinstance(message, str) or not message.strip():
         raise InvalidChatRequestError("message is required")
@@ -177,8 +277,10 @@ def run_chat(
     rounds = max(1, min(int(max_rounds), MAX_ROUNDS_LIMIT))
 
     if service == "anthropic":
-        provider = _AnthropicProvider(key, model, system, tools or [], max_tokens,
-                                      context=context, cache=cache)
+        provider = _AnthropicProvider(
+            key, model, system, tools or [], max_tokens, context=context, cache=cache,
+            effort=effort if effort and model_supports_effort(service, model) else None,
+        )
     else:
         provider = _OpenAIProvider(key, model, _join_system(system, context),
                                    tools or [], max_tokens)
@@ -420,8 +522,10 @@ CACHE_CONTROL = {"type": "ephemeral"}
 
 
 class _AnthropicProvider:
-    def __init__(self, key, model, system, tools, max_tokens, *, context=None, cache=True):
+    def __init__(self, key, model, system, tools, max_tokens, *, context=None, cache=True,
+                 effort=None):
         self.key = key
+        self.effort = effort
         self.model = model
         self.system = system
         self.context = context
@@ -460,6 +564,11 @@ class _AnthropicProvider:
             "max_tokens": self.max_tokens,
             "messages": self.messages,
         }
+        # Inside output_config, not top level. Temperature, top_p, top_k
+        # and a thinking budget are never sent: current models think
+        # adaptively by default and refuse those fields when not default.
+        if self.effort:
+            payload["output_config"] = {"effort": self.effort}
         system_blocks = self._system_blocks()
         if system_blocks:
             payload["system"] = system_blocks

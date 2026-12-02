@@ -57,6 +57,32 @@ routing **with your credentials**: the AI can do exactly what you could
 do yourself — row filters, field redaction, and the audit trail apply.
 An AI acting for a user is never more powerful than the user.
 
+### Output Budget and Effort Per Mode
+
+A subset that includes `create_object` or `update_object_source` is
+**builder mode**; anything else is **conversation mode**. The mode picks
+two defaults:
+
+| | Conversation | Builder |
+|---|---|---|
+| `max_tokens` | 4096 | 8192 (16384 when streaming) |
+| effort | `low` (`DBBASIC_AI_EFFORT`) | `high` (`DBBASIC_AI_BUILDER_EFFORT`) |
+
+A request may ask for its own `max_tokens` (capped at 8192, or 16384 when
+streaming, since a streamed answer starts arriving at once instead of
+holding one response open) and its own `effort` (`low`, `medium`, `high`,
+`xhigh`, `max`). `DBBASIC_AI_MAX_TOKENS_CAP` sets an operator cap that
+bounds both paths. Output tokens include the model's thinking, which is
+why 1024 (the old default) cut builder answers off mid-source.
+
+Effort is sent as `output_config: {"effort": ...}` only to models that
+accept it: current Claude ids from 4.6 on (`claude-haiku-5-5`,
+`claude-sonnet-5`, `claude-opus-4-8`, ...). `claude-haiku-4-5`, any id the
+server cannot read as a current Claude id (including dated snapshot ids),
+and OpenAI models get no effort field; they use their own default. The
+server never sends `temperature`, `top_p`, `top_k` or a thinking budget:
+Claude Haiku 5.5 thinks adaptively by default and refuses those.
+
 ## Conversation Memory
 
 The shell logs every exchange to the `shell_commands` collection (your

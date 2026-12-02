@@ -1757,7 +1757,13 @@ directly — permission checks, row filters, and the audit trail all apply.
 Optional fields: `system` (stable instructions, prompt-cached on
 Anthropic), `context` (per-request system text such as the local time,
 sent after the cached part so it never breaks the cache), `history`,
-`attachments`, `session_id`, `source`.
+`attachments`, `session_id`, `source`, `max_tokens` (positive integer,
+capped at 8192, 16384 when streaming, or `DBBASIC_AI_MAX_TOKENS_CAP`),
+`effort` (`low`|`medium`|`high`|`xhigh`|`max`, sent only to Claude 4.6+
+models). Defaults depend on the tool subset: one that includes
+`create_object` or `update_object_source` is builder mode (8192 tokens,
+effort `high` via `DBBASIC_AI_BUILDER_EFFORT`); anything else is
+conversation mode (4096 tokens, effort `low` via `DBBASIC_AI_EFFORT`).
 
 Response: `{"reply", "model", "rounds", "tool_calls": [{name, arguments,
 http_status}], "usage": {input_tokens, output_tokens,

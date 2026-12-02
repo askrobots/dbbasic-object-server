@@ -186,6 +186,10 @@ DBBASIC_ENABLE_PACKAGE_RESTORE=false
 DBBASIC_ENABLE_AI_CHAT=false
 DBBASIC_AI_TIMEOUT_SECONDS=60
 DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-5-5
+# Effort for conversation tool subsets and for builder mode
+# (low|medium|high|xhigh|max); sent only to Claude 4.6+ models.
+DBBASIC_AI_EFFORT=low
+DBBASIC_AI_BUILDER_EFFORT=high
 DBBASIC_ENABLE_TTS=false
 DBBASIC_TTS_CLOUD_TIMEOUT_SECONDS=30
 # STT costs real money on every utterance (not just occasional replies

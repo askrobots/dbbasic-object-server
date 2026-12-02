@@ -8668,10 +8668,18 @@ def _env_int(name: str, default: int) -> int:
 AI_CHAT_ENABLED_ENV = "DBBASIC_ENABLE_AI_CHAT"
 AI_CHAT_TIMEOUT_ENV = "DBBASIC_AI_TIMEOUT_SECONDS"
 AI_DEFAULT_MODEL_ENV = "DBBASIC_AI_DEFAULT_MODEL"
+AI_EFFORT_ENV = "DBBASIC_AI_EFFORT"
+AI_BUILDER_EFFORT_ENV = "DBBASIC_AI_BUILDER_EFFORT"
+AI_MAX_TOKENS_CAP_ENV = "DBBASIC_AI_MAX_TOKENS_CAP"
 DEFAULT_AI_MODEL = "anthropic:claude-haiku-5-5"
 DEFAULT_AI_TIMEOUT_SECONDS = 60.0
 AI_PRICES_COLLECTION = "ai_prices"
 AI_USAGE_COLLECTION = "ai_usage"
+
+
+def _env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw if raw in choices else default
 
 
 def _text_field(value) -> str:
@@ -8760,6 +8768,18 @@ async def _handle_ai_chat(
         if isinstance(max_rounds_raw, bool) or not isinstance(max_rounds_raw, int):
             raise object_ai.InvalidChatRequestError("max_rounds must be an integer")
         max_rounds = max_rounds_raw
+        mode = object_ai.chat_mode(tool_names)
+        max_tokens = object_ai.resolve_max_tokens(
+            payload.get("max_tokens"), mode=mode,
+            cap=_env_int(AI_MAX_TOKENS_CAP_ENV, 0) or None,
+        )
+        effort = object_ai.resolve_effort(
+            payload.get("effort"), mode=mode,
+            conversation_default=_env_choice(
+                AI_EFFORT_ENV, object_ai.EFFORT_LEVELS, object_ai.DEFAULT_CONVERSATION_EFFORT),
+            builder_default=_env_choice(
+                AI_BUILDER_EFFORT_ENV, object_ai.EFFORT_LEVELS, object_ai.DEFAULT_BUILDER_EFFORT),
+        )
     except (object_ai.InvalidChatRequestError, ValueError) as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
@@ -8905,6 +8925,8 @@ async def _handle_ai_chat(
             history=payload.get("history"),
             attachments=attachment_parts or None,
             max_rounds=max_rounds,
+            max_tokens=max_tokens,
+            effort=effort,
         )
     except object_ai.InvalidChatRequestError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
