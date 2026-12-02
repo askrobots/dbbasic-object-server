@@ -57,6 +57,7 @@ object only adds up numbers other people already agreed to.
 import os
 from datetime import date, timedelta
 
+import object_access
 import object_collections
 import object_ids
 import object_rates
@@ -223,8 +224,48 @@ def _lookup(base, collection, record_id, field):
     return _text((row or {}).get(field))
 
 
+def _owner(request, base):
+    """Whose invoice this is: (owner, refusal). None for an in-process
+    call, which names its owner itself (or takes the first entry's).
+
+    Over HTTP the server sets `_identity` (a client cannot), and the
+    invoice is the caller's, the rule the record API applies to a create:
+    an `owner_id` in the body naming somebody else is refused unless the
+    caller is an admin. It used to win outright, and with no owner_id the
+    first billed entry's owner (the person who logged the hours) owned the
+    client's invoice and its lines, so a manager's run handed somebody else
+    an invoice their own-rows grant lets them update.
+    """
+    asked = _text(request.get("owner_id"))
+    if "_identity" not in request:
+        return None, None
+    identity = request.get("_identity") or {}
+    caller = _text(identity.get("user_id"))
+    if not asked or asked == caller:
+        return caller, None
+    access = object_access.Access(identity, base_dir=base)
+    if identity.get("auth_method") == "admin_token" or access.is_admin:
+        return asked, None
+    return "", {"status": 403, "code": "forbidden", "field": "owner_id",
+                "error": ("owner_id names another user. An invoice you raise is "
+                          "yours: leave owner_id out (or send your own id). "
+                          "Nothing was billed.")}
+
+
 def POST(request):
     base = _base_dir()
+    owner, refusal = _owner(request, base)
+    if refusal:
+        return refusal
+    # invoices.customer_id declares relation.requires read: the record API
+    # lets a caller name only a contact they may read. Asked before
+    # anything is read or written; a hidden contact and a missing one get
+    # its one 400.
+    refusal = object_access.Access(request.get("_identity"), base_dir=base).relation_refusal(
+        "invoices", {"customer_id": _text(request.get("customer_id"))})
+    if refusal:
+        status, answer = refusal
+        return {**answer, "status": status}
     project_id = _text(request.get("project_id"))
     through = _text(request.get("through_date"))[:10] or date.today().isoformat()
     dry_run = _truthy(request.get("dry_run"))
@@ -269,8 +310,9 @@ def POST(request):
                      or "Customer")
     due_days = _int(_setting(base, "billing.invoice_due_days", "14"), 14)
     invoice_id = object_ids.new_uuid4()
-    owner = (_text(request.get("owner_id"))
-             or _text((entries or expenses)[0].get("owner_id")))
+    if owner is None:
+        owner = (_text(request.get("owner_id"))
+                 or _text((entries or expenses)[0].get("owner_id")))
     marker = f"time_logs:{project_id or 'all'}:{through}"
 
     header = {

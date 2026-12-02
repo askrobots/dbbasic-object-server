@@ -211,3 +211,70 @@ def test_whoever_may_read_the_project_may_still_put_an_expense_on_it(
     assert response.status == 200, _text(response)
     expense = site.row("expenses", _json(response)["expense_id"])
     assert (expense["owner_id"], expense["project_id"]) == (who, project_id)
+
+
+# --- action_generate_tm_invoice: owner_id and customer_id from the body ----------------------
+#
+# Measured before: a manager's run with owner_id naming another user made
+# that user the owner of the client invoice and its lines (200), with no
+# owner_id the first billed entry's owner got it, and customer_id named any
+# contact, a hidden and a missing one alike accepted.
+
+def _tm_box(make_site):
+    site = make_site("app-invoices", "app-timers", "app-projects", "app-contacts")
+    users = _users(site, "dana", "eve")
+    users["boss"] = site.user("boss", roles=["manager"])
+    site.create("projects", {"id": "proj-acme", "name": "Acme", "owner_id": "boss"})
+    site.create("contacts", {"id": "c-boss", "first_name": "Acme", "owner_id": "boss"})
+    site.create("contacts", {"id": "c-eve", "first_name": "Friend", "owner_id": "eve"})
+    site.create("time_logs", {"id": "t1", "project_id": "proj-acme",
+                              "started_at": "2026-06-15T09:00:00Z",
+                              "ended_at": "2026-06-15T10:00:00Z",
+                              "is_running": "false", "billable": "true",
+                              "status": "approved", "duration_seconds": "3600",
+                              "hourly_rate_cents": "15000", "amount_cents": "15000",
+                              "owner_id": "dana"})
+    return site, users
+
+
+def _bill(site, headers, **fields):
+    return site.execute("action_generate_tm_invoice",
+                        {"project_id": "proj-acme", "through_date": "2026-06-30", **fields},
+                        headers)
+
+
+def test_a_managers_tm_invoice_is_the_managers(make_site):
+    site, users = _tm_box(make_site)
+    response = _bill(site, users["boss"], customer_id="c-boss")
+    assert response.status == 200, _text(response)
+    (invoice,) = site.rows("invoices")
+    assert (invoice["owner_id"], invoice["customer_id"]) == ("boss", "c-boss")
+    assert {line["owner_id"] for line in site.rows("invoice_lines")} == {"boss"}
+
+
+def test_a_manager_cannot_hand_the_invoice_to_somebody_else(make_site):
+    site, users = _tm_box(make_site)
+    response = _bill(site, users["boss"], owner_id="eve")
+    assert response.status == 403, _text(response)
+    assert _json(response)["field"] == "owner_id"
+    assert site.rows("invoices") == [] and site.rows("invoice_lines") == []
+    assert site.row("time_logs", "t1")["status"] == "approved"
+
+
+def test_a_manager_cannot_bill_a_contact_they_may_not_read(make_site):
+    site, users = _tm_box(make_site)
+    hidden = _bill(site, users["boss"], customer_id="c-eve")
+    missing = _bill(site, users["boss"], customer_id="c-nobody")
+    for response, value in ((hidden, "c-eve"), (missing, "c-nobody")):
+        assert response.status == 400, _text(response)
+        assert _json(response)["error"] == _missing("customer_id", "contacts", value)
+    assert site.rows("invoices") == []
+    assert site.row("time_logs", "t1")["status"] == "approved"
+
+
+def test_an_admin_may_raise_the_invoice_for_anybody(make_site):
+    site, _users_ = _tm_box(make_site)
+    response = _bill(site, site.admin, owner_id="eve", customer_id="c-eve")
+    assert response.status == 200, _text(response)
+    (invoice,) = site.rows("invoices")
+    assert (invoice["owner_id"], invoice["customer_id"]) == ("eve", "c-eve")
