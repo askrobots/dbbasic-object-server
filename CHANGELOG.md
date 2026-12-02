@@ -22,6 +22,42 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### Customers' own objects answer about five times faster, behind the same wall (2026-12-02)
+
+Every call to a customer's own object (`u_<id>_*`) ran in a freshly booted,
+walled-off process. Measured in the production setup, most of a call's 6-13
+ms was waiting, not work: for the replacement process to be started, for the
+used one to finish shutting down, and under steady traffic for a new one to
+finish booting (about 42 ms each). Now a customer who called recently has a
+warm parent: a process booted behind the same wall, as the same separate
+user, that never runs their code and never sees their data, and forks one
+fresh process per call. A call takes about 1.6 ms (p95 under 2.5 ms) instead
+of 6-13 ms (p95 20-37 ms), and four customers at once get about 920 calls a
+second instead of about 150.
+
+What a call can see or leave behind does not change: each call is still a
+new process that is killed when it ends, nothing from one call (module
+state, the environment, files, processes, the random generator, another
+visitor's request) reaches the next, even for the same customer, and one
+customer's warm parent is never used for another. If a warm parent cannot be
+started or misbehaves, calls go the old way. Docs: runtime-contract.md "Warm
+parents" and "Cost".
+
+- **A customer's call no longer waits for a whole process to start.** Each
+  recent customer has a warm parent that forks one walled process per call,
+  keeps one forked ahead, and imports what a failing call needs once.
+  `9035137` `3bb421c` `021eaa6`
+- **The old path is faster too**, for a customer's first call: the next
+  process is started in the background, a finished one leaves at once, and a
+  process boots without about 9 ms of imports it rarely needs. `39fe592`
+  `4741fd8` `7df6f96`
+- **The one part that runs as the system administrator** can hand a warm
+  parent its channel, kills everything a finished process left behind
+  (including processes that tried to slip out of its reach) and cleans up
+  after processes whose parent died. `25f4623` `81db6a0`
+- The isolation and latency documentation describes warm parents, their
+  limits and the new measurements. `5a8a734`
+
 ### An app with a typo in its rules no longer installs as if it were right (2026-12-01)
 
 An app declares its data, its permission rules and its menu in a few JSON
