@@ -199,6 +199,22 @@ def test_a_dry_run_reports_the_schema_refusal(tmp_path):
     assert any("unknown key 'maxlength'" in warning for warning in plan["warnings"])
 
 
+# --- the manifest ------------------------------------------------------------
+
+@pytest.mark.parametrize("extra,expected", [
+    # A misspelt section used to ship nothing and install cleanly.
+    ({"schedule": [{"id": "n", "object_id": "site_widgets", "schedule": "10 6 * * *"}]},
+     "dbbasic-package.json: unknown section 'schedule' (did you mean 'schedules'?)"),
+    ({"permisions": [{"path": "permissions/rules.json"}]}, "unknown section 'permisions' (did you mean 'permissions'?)"),
+    ({"nav": [{"id": "w", "label": "W", "path": "/w", "surfce": "admin"}]},
+     "dbbasic-package.json nav entry 1: unknown key 'surfce' (did you mean 'surface'?)"),
+    ({"schedules": [{"id": "n", "object_id": "site_widgets", "cron": "10 6 * * *"}]},
+     "schedules entry 1: unknown key 'cron'"),
+])
+def test_a_manifest_key_dron_does_not_define_refuses_the_install_and_says_where(tmp_path, extra, expected):
+    assert expected in _refused_install(tmp_path, manifest_extra=extra)
+
+
 def test_a_stored_schema_keeps_loading_with_a_key_dron_lacks():
     """The normalizer stays lenient: a box must not stop reading its own data
     over a key. Only a package declaration is held to DRON."""

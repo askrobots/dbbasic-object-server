@@ -951,9 +951,58 @@ def _load_package(package_id: str, package_dir: Path) -> dict[str, Any]:
     return _normalize_manifest(package_id, payload)
 
 
+# What a manifest may say (DRON 0.1, dron/dron-package.schema.json). Every
+# section and entry used to be read key by key and the rest ignored, so a
+# misspelt section ("schedule" for "schedules") installed nothing and
+# reported success, and a misspelt entry key was a setting never applied.
+_MANIFEST_SECTIONS = frozenset({
+    "$schema", "id", "name", "version", "description", "compatibility", "dependencies",
+    "objects", "schemas", "permissions", "seed", "migrations", "connectors", "schedules",
+    "nav", "nav_optional", "attention",
+})
+_MANIFEST_ENTRY_KEYS = {
+    "dependencies": frozenset({"id", "version"}),
+    "objects": frozenset({"id", "path"}),
+    "schemas": frozenset({"collection", "path"}),
+    "permissions": frozenset({"path"}),
+    "seed": frozenset({"collection", "path"}),
+    "migrations": frozenset({"id", "path"}),
+    "connectors": frozenset({"collection", "module", "entry"}),
+    "schedules": frozenset({"id", "object_id", "schedule", "type", "method", "payload", "description"}),
+    "nav": frozenset({"id", "label", "path", "blurb", "surface", "group", "order"}),
+    "attention": frozenset({
+        "id", "label", "path", "collection", "where", "detail", "object_id", "reads",
+        "nav_id", "group", "severity",
+    }),
+}
+
+
+def _refuse_unknown_manifest_keys(package_id: str, payload: Mapping[str, Any]) -> None:
+    for key in payload:
+        if key not in _MANIFEST_SECTIONS:
+            raise InvalidPackageManifestError(
+                f"Package {package_id} {MANIFEST_FILE}: unknown section {key!r}"
+                f"{object_permissions.did_you_mean(str(key), _MANIFEST_SECTIONS)}"
+            )
+    for section, allowed in _MANIFEST_ENTRY_KEYS.items():
+        entries = payload.get(section)
+        if not isinstance(entries, list):
+            continue  # the section's own normalizer refuses it
+        for number, entry in enumerate(entries, start=1):
+            if not isinstance(entry, Mapping):
+                continue
+            for key in entry:
+                if key not in allowed:
+                    raise InvalidPackageManifestError(
+                        f"Package {package_id} {MANIFEST_FILE} {section} entry {number}: "
+                        f"unknown key {key!r}{object_permissions.did_you_mean(str(key), allowed)}"
+                    )
+
+
 def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise InvalidPackageManifestError(f"Package manifest must contain an object: {package_id}")
+    _refuse_unknown_manifest_keys(package_id, payload)
 
     manifest_id = _required_text(payload, "id", package_id=package_id)
     if manifest_id != package_id:

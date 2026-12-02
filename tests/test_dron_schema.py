@@ -831,6 +831,11 @@ AGREE = [
      put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "t", "format": "cents"}}]), False, False),
     ("package: show_zero not a bool", "package",
      put("attention", [{"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "a"}, "detail": {"op": "count", "text": "t", "show_zero": "yes"}}]), False, False),
+    # Once SCHEMA_STRICTER: object_packages._normalize_manifest now refuses a
+    # section or entry key DRON does not define (a typo such as "schedule"
+    # used to ship nothing and install cleanly).
+    ("package: a section nobody reads", "package", put("widgets", []), False, False),
+    ("package: an unknown key in an entry", "package", put("objects", [{"id": "site_x", "path": "a.py", "kind": "page"}]), False, False),
     # --- permissions ------------------------------------------------------
     ("permissions: not an object", "permissions", lambda p: 5, False, False),
     ("permissions: no rules key", "permissions", lambda p: {}, False, False),
@@ -907,10 +912,6 @@ SCHEMA_STRICTER = [
     ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}),
      "the string is truthy or not depending on the reader"),
     # package
-    ("package: a section nobody reads", "package", put("widgets", []),
-     "docs/package-authoring.md says unknown manifest sections are rejected; the loader ignores them (a typo such as \"schedule\" ships nothing)"),
-    ("package: an unknown key in an entry", "package", put("objects", [{"id": "site_x", "path": "a.py", "kind": "page"}]),
-     "entries are read key by key; the loader ignores the rest"),
     ("package: nav_optional given as a string", "package", put("nav_optional", "yes"),
      "the loader bool()s it, so even \"no\" means true"),
     ("package: a description that is a number", "package", put("description", 5),
