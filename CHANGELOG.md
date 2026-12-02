@@ -22,6 +22,73 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### A server asked to enforce permissions could quietly stop enforcing them (2026-12-02)
+
+The most serious fix in this section. With permission enforcement switched
+on, the server re-checked on every request whether it was "ready" to
+enforce, and when a check failed it served the request anyway, to
+strangers too, only logging what it would have decided. So a server that
+started fenced could later serve every record and run every object for
+anyone: when the last signed-in session expired on a server where
+sessions were the only way to sign in, when the last such user was
+disabled, when the users file or the policy file became unreadable or
+invalid, or when the policy was set to its `password` mode. Found by
+reading the code after a new server refused to start, confirmed by
+running each state, fixed, and then attacked by a separate reviewer whose
+further findings are fixed below.
+
+**What changes when you upgrade:**
+
+- A server with enforcement switched on that was in fact running
+  unenforced now enforces. Expect refusals (401, 403, 503) where pages
+  used to answer. Check the alerts in `GET /admin/status` and the new
+  `permissions.mode` field afterwards. To run unenforced on purpose, set
+  `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` and
+  `DBBASIC_ENABLE_PERMISSION_AUDIT=true`.
+- Audit-only servers (audit on, enforcement off) lose anonymous reads:
+  collection reads, record detail, search and user files need the admin
+  token again, exactly as with no permission setting, and WebDAV with API
+  keys does not work in that mode.
+- A record or a file asked for by id that the caller may not read answers
+  404, the same as one that does not exist. It used to answer 403, which
+  told strangers which ids exist.
+- `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT` no longer means "run
+  open". For one release it starts the server enforced without an admin
+  token (no way in over HTTP until a token is set), then it goes away.
+  `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT` does nothing; remove it.
+- Startup refuses only when there is no admin token. An invalid policy, an
+  unreadable users file or no way to sign in now start with a warning,
+  enforced.
+
+**The fixes:**
+
+- **Enforcement that is switched on is always in effect.** Readiness is a
+  report, not a switch. `b27210c` `c7a7372`
+- **A broken or unreadable policy answers 503** to everyone but the admin
+  token, without the parse error; the admin token can still repair it with
+  `PUT /permissions/policy`. WebDAV and the feed answer the same 503
+  instead of an empty folder or feed, and a signed-in admin is refused
+  admin pages until the policy is repaired. `67849ee` `41d01ff` `aea2f39`
+  `51eec90` `dca2bc2`
+- **A sign-in that cannot be checked is told to try again** (503 with
+  Retry-After) instead of being treated as a stranger: sessions, trusted
+  headers and API keys, when the users or keys file is unreadable.
+  `4d31215` `9711e4d`
+- **Records and files by id no longer reveal which ids exist.** `193e698`
+- **Audit mode serves exactly what "off" serves.** `124b4e3`
+- **The missing-admin-token refusal runs before anything that could fail.**
+  `dcbb953`
+- **The status says the mode in one word** (`off`, `audit`, `enforced`),
+  and problems that appear or clear while running are logged and listed
+  under `/admin/ops?kind=permission_readiness`. `ae847aa` `6c58f2a`
+  `a0b966a`
+- **Smaller ones**: odd characters in a sign-in header are refused instead
+  of crashing the request; an AI chat attachment that is someone else's
+  file no longer shows its name. `30c588c` `2868f7e`
+- **Tests and docs**: websocket, MCP, AI chat tools and the feed are
+  tested in each broken state; the docs describe all of the above.
+  `eb4318f` `5dd0160` `47c4435`
+
 ### Reinstalling packages after an upgrade failed for seven of them on the first pass (2026-12-02)
 
 Found by the new release gate on its first run. Upgrade a server from the
