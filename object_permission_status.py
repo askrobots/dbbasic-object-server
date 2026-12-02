@@ -198,6 +198,7 @@ def status_warnings(
     elif (
         identity["valid"]
         and identity["sessions"]["active"] == 0
+        and not permissions.get("identity_source_configured")
         and not _session_login_available(identity=identity, permissions=permissions)
         and not _password_login_available(identity=identity, permissions=permissions)
     ):
@@ -221,6 +222,8 @@ def _has_non_admin_identity_path(
     permissions: Mapping[str, Any],
 ) -> bool:
     if permissions.get("trusted_headers_enabled"):
+        return True
+    if permissions.get("identity_source_configured"):
         return True
     if _session_login_available(identity=identity, permissions=permissions):
         return True

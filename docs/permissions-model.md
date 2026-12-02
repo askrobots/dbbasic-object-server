@@ -506,7 +506,9 @@ The first source is `http_verify`:
 DBBASIC_IDENTITY_VERIFY_URL=http://app-internal:8000/api/auth/verify/
 ```
 
-Off when unset. For a request carrying `Authorization: Token ...` (or
+Off when unset. Setting a valid URL also counts as a user sign-in path in the
+enforcement readiness check (`/permissions/status` shows
+`permissions.identity_source_configured`). For a request carrying `Authorization: Token ...` (or
 `Bearer ...`) it sends that header verbatim in a `GET` with
 `Accept: application/json` to the URL (3 s socket timeout, 64 KiB response
 cap, no redirects followed, no proxy), and maps an HTTP 200 JSON body
@@ -615,8 +617,13 @@ That endpoint summarizes the active mode flags, identity counts, persisted
 policy shape, covered route groups, blockers, and warnings. It is meant to be
 used before enabling enforcement on a live app. For identity-gated modes, one of
 these non-admin identity paths must exist before enforcement becomes effective:
-trusted proxy headers, guarded session login for existing users, or an active
-DBBASIC session.
+trusted proxy headers, guarded session login for existing users, an active
+DBBASIC session, or a configured identity source (a valid
+`DBBASIC_IDENTITY_VERIFY_URL`; see below). The startup check counts an identity
+source as a sign-in path, so a deployment whose users sign in only through one is
+not "blocked". A verify URL that is set but invalid (not `http://` or `https://`,
+or empty) does not count, and the server makes no network call at startup to
+check that the verifier answers.
 
 ## Access Modes
 

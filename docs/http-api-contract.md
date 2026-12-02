@@ -1129,8 +1129,10 @@ when `readiness.can_enable_enforcement` is true. If readiness is blocked,
 Readiness currently requires an admin recovery token, a valid policy, an
 available non-admin identity path for identity-gated modes, and at least one
 allow grant for `role_based` policy. The accepted identity paths are trusted
-proxy headers, guarded session login for existing users, or an already-active
-DBBASIC session.
+proxy headers, guarded session login for existing users, an already-active
+DBBASIC session, or a configured identity source (a valid
+`DBBASIC_IDENTITY_VERIFY_URL`, reported as `permissions.identity_source_configured`;
+an invalid URL does not count and nothing is fetched at startup).
 
 ## Permissions Check
 

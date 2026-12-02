@@ -5054,6 +5054,7 @@ def _admin_capabilities_payload() -> dict[str, Any]:
             "session_admin_gates_enabled": _env_enabled(SESSION_ADMIN_GATES_ENV),
             "session_admin_gates_env": SESSION_ADMIN_GATES_ENV,
             "password_login_enabled": _env_enabled(PASSWORD_LOGIN_ENV),
+            "identity_source_configured": bool(object_identity_sources.configured_sources()),
             "password_login_env": PASSWORD_LOGIN_ENV,
             "signup_enabled": _signup_available(),
             "signup_env": object_signup.SIGNUP_ENV,
@@ -5178,6 +5179,8 @@ def _permission_readiness_inputs() -> dict[str, Any]:
         "session_login_enabled": _env_enabled(SESSION_LOGIN_ENV),
         "session_login_token_configured": bool(os.environ.get(SESSION_LOGIN_TOKEN_ENV, "")),
         "password_login_enabled": _env_enabled(PASSWORD_LOGIN_ENV),
+        # A valid DBBASIC_IDENTITY_VERIFY_URL (no network call: it only parses).
+        "identity_source_configured": bool(object_identity_sources.configured_sources()),
     }
 
 
