@@ -401,6 +401,21 @@ def test_the_cli_runs_tests_and_reports(box, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["healthy"] is True
 
 
+def test_a_run_whose_process_died_does_not_show_as_running(box):
+    import subprocess
+    import sys
+
+    child = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                           capture_output=True, text=True, check=True)
+    dead_pid = int(child.stdout)
+    sched._record(box["data"], running={"kind": "backup", "started_at": "2026-01-01T00:00:00Z",
+                                        "pid": dead_pid})
+    assert sched.status(box["data"], env=box["env"])["running"] is None
+    sched._record(box["data"], running={"kind": "backup", "started_at": "2026-01-01T00:00:00Z",
+                                        "pid": os.getpid()})
+    assert sched.status(box["data"], env=box["env"])["running"]["kind"] == "backup"
+
+
 def test_status_history_is_bounded(box):
     for _ in range(sched.HISTORY_LIMIT + 5):
         sched._record(box["data"], event={"kind": "backup", "ok": True})

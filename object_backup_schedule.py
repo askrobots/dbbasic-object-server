@@ -1021,6 +1021,25 @@ def _age_seconds(value: Any, now: datetime) -> float | None:
     return None if moment is None else max(0.0, (now - moment).total_seconds())
 
 
+def _live_run(running: Any) -> dict[str, Any] | None:
+    """The recorded in-progress run, or None if the process that started it
+    is gone. A daemon killed mid-backup cannot clear its own marker, and a
+    page saying "running since Tuesday" would be a lie that looks calm."""
+    if not isinstance(running, dict):
+        return None
+    try:
+        pid = int(running.get("pid"))
+    except (TypeError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except (PermissionError, OSError):
+        pass  # exists but belongs to another user, or cannot be asked: keep it
+    return running
+
+
 def stale_after_seconds(interval_seconds: int) -> int:
     """How old the last good backup (or restore test) may be before it is a
     problem: two intervals plus an hour, so one slow or skipped run is not
@@ -1050,7 +1069,7 @@ def status(data_dir: Path | str, *, env: Mapping[str, str] | None = None,
         "keep": settings["keep"],
         "after_command": bool(settings["after_command"]),
         "env": settings["env"],
-        "running": state.get("running"),
+        "running": _live_run(state.get("running")),
         "last_backup": state.get("last_backup"),
         "last_good_backup": state.get("last_good_backup"),
         "last_restore_test": state.get("last_restore_test"),
