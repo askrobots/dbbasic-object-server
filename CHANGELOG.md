@@ -22,6 +22,19 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### A site whose users sign in through another app could be refused at startup (2026-12-02)
+
+A server can let another application check its users' sign-ins
+(`DBBASIC_IDENTITY_VERIFY_URL`). The startup check that refuses to run with
+permission enforcement requested but no way for users to sign in did not
+count that as a way to sign in, so a site whose users all came through the
+other application was judged blocked and would not start. Found while
+preparing a site of exactly that shape.
+
+- **A configured identity source counts as a sign-in path** in the startup
+  check and in the permissions status. A verify address that is set but
+  not valid does not count, and nothing is fetched at startup. `2327c56`
+
 ### The shell's AI answers as it writes, on current Claude models, and its spend record counts cached tokens (2026-12-02)
 
 The AI in the shell and on the Talk page now runs on Claude Haiku 5.5 by
