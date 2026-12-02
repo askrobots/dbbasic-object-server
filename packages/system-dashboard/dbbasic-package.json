@@ -1,8 +1,8 @@
 {
   "id": "system-dashboard",
   "name": "System Dashboard",
-  "version": "0.8.1",
-  "description": "Identity-aware staging dashboard with live admin metrics, served by a DBBASIC object. 0.6.0 adds the scheduler board (/scheduler): a Flower-style admin page over the daemon's scheduled tasks -- task table with Run now / Pause controls (mutates the scheduler trigger's state, which the daemon reads) joined with scheduler_runs, the append-only per-execution history (result JSON, error + type, duration) that object_daemon.process_scheduler records best-effort. Ships the one `urgent` attention provider on this server: scheduler runs that failed in the last 24 hours, shown only to a viewer who may read every scheduler run (`reads`). Every other queue is work waiting for a person; this one is the machine reporting that it stopped doing its own, and a failed nightly pass is invisible by construction -- an aging run that did not happen looks exactly like a night with no overdue invoices.",
+  "version": "0.9.0",
+  "description": "Identity-aware staging dashboard with live admin metrics, served by a DBBASIC object. 0.6.0 adds the scheduler board (/scheduler): a Flower-style admin page over the daemon's scheduled tasks -- task table with Run now / Pause controls (mutates the scheduler trigger's state, which the daemon reads) joined with scheduler_runs, the append-only per-execution history (result JSON, error + type, duration) that object_daemon.process_scheduler records best-effort. Ships the one `urgent` attention provider on this server: scheduler runs that failed in the last 24 hours, shown only to a viewer who may read every scheduler run (`reads`). Every other queue is work waiting for a person; this one is the machine reporting that it stopped doing its own, and a failed nightly pass is invisible by construction -- an aging run that did not happen looks exactly like a night with no overdue invoices. 0.9.0 adds /backups, the scheduled-backup page (last good backup, last restore test and what it checked, Back up now / Test now through the admin API), and a second `urgent` provider, backup_problems: a scheduled backup or restore test that failed or went stale, shown to admins only because it names no `reads`. It reads zero while backups are off; that is said in words on the page and in /admin/status rather than as an alarm on every fresh install.",
   "compatibility": {
     "object_server": ">=0.0.1"
   },
@@ -19,6 +19,14 @@
     {
       "id": "system_scheduler_attention",
       "path": "objects/system/scheduler_attention.py"
+    },
+    {
+      "id": "system_backups",
+      "path": "objects/system/backups.py"
+    },
+    {
+      "id": "system_backup_attention",
+      "path": "objects/system/backup_attention.py"
     }
   ],
   "schemas": [
@@ -48,6 +56,15 @@
       "surface": "operator",
       "group": "System",
       "order": 620
+    },
+    {
+      "id": "backups",
+      "label": "Backups",
+      "path": "/backups",
+      "blurb": "Scheduled backups off the box, their restore tests, and back up now",
+      "surface": "operator",
+      "group": "System",
+      "order": 630
     }
   ],
   "attention": [
@@ -62,6 +79,15 @@
       "reads": [
         "scheduler_runs"
       ]
+    },
+    {
+      "id": "backup_problems",
+      "object_id": "system_backup_attention",
+      "label": "Backup problems",
+      "path": "/backups",
+      "nav_id": "backups",
+      "group": "System",
+      "severity": "urgent"
     }
   ]
 }

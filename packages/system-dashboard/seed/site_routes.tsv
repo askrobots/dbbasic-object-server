@@ -1,2 +1,3 @@
 id	pattern	object_id	priority
 route_scheduler	/scheduler	system_scheduler	10
+route_backups	/backups	system_backups	10

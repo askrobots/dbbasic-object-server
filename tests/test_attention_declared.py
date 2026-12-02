@@ -540,7 +540,9 @@ def test_a_registered_access_mode_reads_every_row(box):
 def test_every_shipped_provider_says_what_it_reads():
     """A provider entry without `reads` is shown to admins only -- safe, and
     silently narrower than its package meant. Every shipped one names the
-    collections it folds."""
+    collections it folds, except backup_problems, whose empty `reads` is
+    the point: it folds no collection, and whether this box's backups work
+    is an admin's business."""
     root = object_packages.Path(object_packages.__file__).parent / "packages"
     providers = {}
     for manifest in sorted(root.glob("*/dbbasic-package.json")):
@@ -555,6 +557,7 @@ def test_every_shipped_provider_says_what_it_reads():
         "products_to_reorder": ["reorder_suggestions"],
         "pickup_orders_overdue": ["orders"],
         "scheduler_failures": ["scheduler_runs"],
+        "backup_problems": [],
     }
 
 

@@ -234,6 +234,10 @@ def test_repository_system_dashboard_package_installs_and_executes(tmp_path):
         # provider on this server.
         {"id": "system_scheduler_attention",
          "path": "objects/system/scheduler_attention.py"},
+        # 0.9.0: the scheduled-backup page and its urgent provider.
+        {"id": "system_backups", "path": "objects/system/backups.py"},
+        {"id": "system_backup_attention",
+         "path": "objects/system/backup_attention.py"},
     ]
     assert plan["safe_to_install"] is True
     assert plan["objects"][0]["action"] == "create"

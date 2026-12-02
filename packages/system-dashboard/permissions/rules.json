@@ -14,6 +14,13 @@
       "actions": ["execute"],
       "object_id": "system_scheduler",
       "reason": "the scheduler page is public execute like every page object; it renders a sign-in/admin prompt to everyone else and gates all data and every POST action on an admin identity itself"
+    },
+    {
+      "effect": "allow",
+      "principal": "public",
+      "actions": ["execute"],
+      "object_id": "system_backups",
+      "reason": "the backups page is public execute like every page object; it renders a sign-in/admin prompt to everyone else and shows status only to an admin identity. Its buttons call the admin API with the visitor's own session, so the page holds no power the visitor lacks"
     }
   ]
 }

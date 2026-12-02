@@ -198,6 +198,16 @@ async function refresh() {
     const enfValue = el("tile-enforcement").querySelector(".value");
     enfValue.textContent = enforced ? "ON" : "off";
     enfValue.className = "value " + (enforced ? "ok" : "warn");
+    const backups = status.scheduled_backups || {};
+    const backupValue = el("tile-backups").querySelector(".value");
+    const backupProblems = backups.problems || [];
+    backupValue.textContent = !backups.enabled ? "off" : (backups.healthy ? "OK" : "FAILING");
+    backupValue.className = "value " + (!backups.enabled ? "warn" : (backups.healthy ? "ok" : "bad"));
+    const lastGood = (backups.last_good_backup || {}).finished_at;
+    el("tile-backups").querySelector(".sub").textContent = !backups.enabled
+      ? "nothing leaves this box"
+      : (backupProblems.length ? backupProblems[0].message
+         : "last " + (lastGood || "").replace("T", " ").slice(0, 16));
 
     const users = await fetchJson("/admin/identity/users");
     setTile("tile-users", fmt(users.count), "registered users");
@@ -296,6 +306,7 @@ def GET(request):
 {_tile("tile-users", "Users")}
 {_tile("tile-sessions", "Sessions")}
 {_tile("tile-enforcement", "Enforcement")}
+{_tile("tile-backups", '<a href="/backups" style="color:inherit">Backups</a>')}
 </div>
 <section>
 <h2>Response Time</h2>

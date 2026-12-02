@@ -372,12 +372,13 @@ def test_every_shipped_declaration_normalizes_and_uses_the_house_groups():
 def test_only_a_broken_machine_is_urgent():
     """Severity is a scale nobody calibrates if everything claims the top
     of it. `urgent` is reserved for the server reporting that it stopped
-    doing its own work, not for work that is merely late."""
+    doing its own work, not for work that is merely late: scheduled passes
+    that failed, and scheduled backups that failed or went stale."""
     urgent = {entry["id"]
               for manifest in _manifests().values()
               for entry in manifest.get("attention") or []
               if entry.get("severity") == "urgent"}
-    assert urgent == {"scheduler_failures"}
+    assert urgent == {"scheduler_failures", "backup_problems"}
 
 
 def test_app_nav_owns_the_two_collections_and_declares_no_queue():
