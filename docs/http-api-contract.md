@@ -1768,8 +1768,13 @@ conversation mode (4096 tokens, effort `low` via `DBBASIC_AI_EFFORT`).
 Response: `{"reply", "model", "rounds", "tool_calls": [{name, arguments,
 http_status}], "usage": {input_tokens, output_tokens,
 cache_read_input_tokens, cache_creation_input_tokens,
-largest_prompt_tokens, cost_cents}}`, plus `"truncated": true` when the
-round limit stopped a tool loop.
+largest_prompt_tokens, cost_cents}, "stop_reason"}`, plus `"truncated":
+true` when the round limit stopped a tool loop, `"refusal": {category,
+explanation}` when `stop_reason` is `refusal` (the `reply` then says the
+model declined), and `"cut_off": true` when it is `max_tokens` (the
+`reply` is the partial answer plus a note; no tool from that response
+runs). A `pause_turn` stop is resumed by the server within the round
+limit. See `docs/shell-and-ai.md` "When a Turn Stops Early".
 
 Requires `DBBASIC_ENABLE_AI_CHAT=true` and a signed-in session; callers
 without a stored key for the model's service get a pointed 400. Timeout

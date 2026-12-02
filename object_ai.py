@@ -372,18 +372,44 @@ def run_chat(
     tool_log: list[dict[str, Any]] = []
     usage = new_usage()
 
+    def finish(parsed, rounds_used, reply, **extra):
+        result = {
+            "reply": reply,
+            "rounds": rounds_used,
+            "tool_calls": tool_log,
+            "usage": usage,
+            "stop_reason": parsed.get("stop_reason"),
+        }
+        result.update(extra)
+        return result
+
     for round_index in range(rounds):
         status, body = send_http(*provider.request())
         parsed = provider.parse(status, body)
         add_usage(usage, parsed["usage"])
 
+        # stop_reason is read BEFORE the content. A refusal's content is
+        # not an answer, and a max_tokens stop can end inside a tool call
+        # whose input is incomplete -- running that tool would act on
+        # arguments the model never finished writing.
+        stop_reason = parsed.get("stop_reason")
+        if stop_reason == "refusal":
+            details = parsed.get("stop_details") or {}
+            refusal = {"category": details.get("category"),
+                       "explanation": details.get("explanation")}
+            return finish(parsed, round_index + 1, refusal_message(refusal), refusal=refusal)
+        if stop_reason == "max_tokens":
+            return finish(parsed, round_index + 1,
+                          cut_off_message(parsed["text"], provider.max_tokens), cut_off=True)
+        if stop_reason == "pause_turn":
+            # The provider paused a long turn and expects the paused
+            # content sent back as-is to resume it. No tool runs here;
+            # the resumed round may still ask for tools.
+            provider.resume_paused(parsed)
+            continue
+
         if not parsed["tool_calls"]:
-            return {
-                "reply": parsed["text"],
-                "rounds": round_index + 1,
-                "tool_calls": tool_log,
-                "usage": usage,
-            }
+            return finish(parsed, round_index + 1, parsed["text"])
 
         results = []
         for call in parsed["tool_calls"]:
@@ -400,13 +426,39 @@ def run_chat(
             results.append((call, result))
         provider.add_tool_results(parsed, results)
 
-    return {
-        "reply": parsed["text"] or "(stopped after reaching the tool-call round limit)",
-        "rounds": rounds,
-        "tool_calls": tool_log,
-        "usage": usage,
-        "truncated": True,
-    }
+    if parsed.get("stop_reason") == "pause_turn":
+        reply = (parsed["text"] + "\n\n" if parsed["text"] else "") + PAUSED_AT_LIMIT_NOTE
+    else:
+        reply = parsed["text"] or "(stopped after reaching the tool-call round limit)"
+    return finish(parsed, rounds, reply, truncated=True)
+
+
+PAUSED_AT_LIMIT_NOTE = (
+    "(The model paused a long-running turn and the round limit was reached "
+    "before it finished. Ask it to continue.)"
+)
+
+
+def refusal_message(refusal: dict[str, Any]) -> str:
+    """What the user reads when the model declines. Names the provider's
+    category and explanation when it gave them, so "it said no" is not
+    mistaken for "it broke"."""
+    message = "The model declined to answer this request"
+    category = refusal.get("category")
+    explanation = refusal.get("explanation")
+    if category:
+        message += f" ({category})"
+    if explanation:
+        return f"{message}: {explanation}"
+    return message + "."
+
+
+def cut_off_message(text: str, max_tokens: int) -> str:
+    """The partial answer plus a plain note that it was cut, so a reply
+    that stops mid-sentence is never taken for a complete one."""
+    note = (f"(The answer was cut off at the {max_tokens}-token output limit. "
+            "Ask for the rest, or for a shorter answer.)")
+    return f"{text}\n\n{note}" if text else note
 
 
 USAGE_TOKEN_KEYS = (
@@ -678,6 +730,8 @@ class _AnthropicProvider:
         raw_usage = payload.get("usage") or {}
         self._last_content = content
         return {
+            "stop_reason": payload.get("stop_reason"),
+            "stop_details": payload.get("stop_details"),
             "text": "\n".join(part for part in text_parts if part),
             "tool_calls": tool_calls,
             "usage": {
@@ -688,6 +742,9 @@ class _AnthropicProvider:
                 "cache_read_input_tokens": raw_usage.get("cache_read_input_tokens") or 0,
             },
         }
+
+    def resume_paused(self, parsed) -> None:
+        self.messages.append({"role": "assistant", "content": self._last_content})
 
     def add_tool_results(self, parsed, results) -> None:
         self.messages.append({"role": "assistant", "content": self._last_content})
@@ -740,6 +797,7 @@ class _OpenAIProvider:
         if not choices:
             raise AIProviderError("Provider returned no choices")
         message = choices[0].get("message") or {}
+        finish_reason = choices[0].get("finish_reason")
         raw_calls = message.get("tool_calls") or []
         tool_calls = []
         for item in raw_calls:
@@ -754,6 +812,10 @@ class _OpenAIProvider:
         raw_usage = payload.get("usage") or {}
         self._last_message = message
         return {
+            # "length" is OpenAI's name for running out of output tokens;
+            # mapped so the shared loop gives both providers the same
+            # cut-off handling.
+            "stop_reason": "max_tokens" if finish_reason == "length" else finish_reason,
             "text": message.get("content") or "",
             "tool_calls": tool_calls,
             "usage": {

@@ -110,6 +110,27 @@ message, so conversations resume. The server stays stateless about
 chats: `POST /api/ai/chat` accepts a `history` list, and what to
 remember is the client's choice.
 
+## When a Turn Stops Early
+
+The server reads each response's `stop_reason` before its content, and
+the chat response carries it (`stop_reason`) so a surface can tell the
+cases apart:
+
+- **`refusal`**: the model declined. Whatever content came with it is
+  not an answer and is not shown; `reply` says the model declined and
+  names the provider's category and explanation, which also come back as
+  `refusal: {category, explanation}`. No tool from that response runs.
+- **`max_tokens`**: the answer hit the output limit. `reply` is the
+  partial text followed by a note that it was cut off, and `cut_off` is
+  `true`. A tool call in the same response is **not** run: its input may
+  stop mid-argument. (OpenAI's `length` is treated the same way.)
+- **`pause_turn`**: the provider paused a long turn. The paused content
+  is sent back unchanged and the turn resumes, counting as a round. If
+  the round limit comes first, `reply` says so and `truncated` is `true`.
+
+A refused or cut-off turn still spent tokens, so its usage and cost are
+recorded like any other.
+
 ## Prompt Caching
 
 Anthropic requests mark their stable prefix for prompt caching. A request
