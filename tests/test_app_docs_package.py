@@ -23,6 +23,8 @@ import pytest
 
 import object_packages
 
+pytestmark = pytest.mark.node  # needs the `node` binary; `pytest -m node` selects these (scripts/release_gate.sh node)
+
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_DOCS_DIR = PACKAGES_ROOT / "app-docs"
 

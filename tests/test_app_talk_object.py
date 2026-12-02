@@ -13,12 +13,16 @@ import json
 import re
 import shutil
 import subprocess
+
+import pytest
 from pathlib import Path
 
 import object_execution
 import object_packages
 import object_permissions
 import python_object_runtime
+
+pytestmark = pytest.mark.node  # needs the `node` binary; `pytest -m node` selects these (scripts/release_gate.sh node)
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_SHELL_DIR = PACKAGES_ROOT / "app-shell"
@@ -273,7 +277,7 @@ def test_talk_marker_example_renders_verbatim_identical_in_shell_js(tmp_path):
     contains the exact same example text as talk.py's TALK_SYSTEM."""
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     example_id = "26b247ed-3b1a-4206-b060-1d92847194de"
     expected = f'Example reply: "Here are your open tasks. [[view:{example_id}]]"'
@@ -563,7 +567,7 @@ def test_talk_auto_mode_reliably_reaches_openai_engine(tmp_path):
     """
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     # Pull each function verbatim (brace-counted scan to its own closing
     # brace) rather than hand-copying logic into the test -- a future edit
@@ -643,7 +647,7 @@ def test_reader_context_note_grounds_followups_in_real_links(tmp_path):
     """
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     match = re.search(r"function readerContextNote\(\) \{(.*?)\n\}", TALK_SOURCE, re.S)
     assert match, "readerContextNote() not found in talk.py"
@@ -741,7 +745,7 @@ def test_talk_cloud_voice_toggle_resolves_and_saves_both_engines_together(tmp_pa
     """
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     def extract_function(name):
         start = TALK_SOURCE.index(f"function {name}(")
@@ -883,7 +887,7 @@ def test_talk_headphones_mode_rms_matches_the_browser_paths_technique(tmp_path):
     math -- getByteTimeDomainData -> normalize to [-1, 1] -> RMS."""
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     match = re.search(r"function headphonesRms\(analyser, data\) \{(.*?)\n\}", TALK_SOURCE, re.S)
     assert match, "headphonesRms() not found in talk.py"
@@ -937,7 +941,7 @@ def test_talk_headphones_toggle_hidden_unless_cloud_stt_and_saves_live_without_r
     the already-running initCloudMic click handler."""
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     def extract_function(name):
         start = TALK_SOURCE.index(f"function {name}(")
@@ -1039,7 +1043,7 @@ def test_talk_stop_speaking_is_shared_by_natural_end_and_interrupt(tmp_path):
     """
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     def extract_function(name):
         start = TALK_SOURCE.index(f"function {name}(")
@@ -1290,7 +1294,7 @@ def test_talk_helper_functions_behave_correctly_under_node():
     helpers, run against the actual evaluated script when node is available."""
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     html = _render_talk_html()
     script = _extract_inline_script(html)
@@ -1396,7 +1400,7 @@ def test_talk_pick_voice_prefers_named_then_local_english_else_default():
 def test_talk_voice_picking_behaves_correctly_under_node(tmp_path):
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     html = _render_talk_html()
     script = _extract_inline_script(html)

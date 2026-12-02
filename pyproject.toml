@@ -93,6 +93,7 @@ addopts = [
 markers = [
     "conformance: heavy correctness/charset/i18n/durability conformance suites; run deliberately, not per-commit (see plan/database-test-strategy.md)",
     "bench: performance/scale benchmarks; a tracked trend, not a pass/fail gate",
+    "node: tests that run JavaScript under the `node` binary; they skip with \"node not installed\" where it is missing, and scripts/release_gate.sh node runs them where it is present",
     "e2e: real-server, real-Chromium browser tests over the generated UI (see tests/e2e); slower and needs Playwright's browser binaries, run deliberately via `pytest -m e2e tests/e2e` (also its own CI job, .github/workflows/e2e.yml)",
 ]
 

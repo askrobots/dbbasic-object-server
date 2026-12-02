@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.node  # needs the `node` binary; `pytest -m node` selects these (scripts/release_gate.sh node)
+
 MARKDOWN_PATH = (
     Path(__file__).resolve().parents[1]
     / "packages" / "app-theme" / "objects" / "site" / "markdown.py"

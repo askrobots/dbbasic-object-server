@@ -12,6 +12,8 @@ import json
 import re
 import shutil
 import subprocess
+
+import pytest
 from pathlib import Path
 
 from test_object_server import (
@@ -29,6 +31,8 @@ import object_packages
 import object_permissions
 import object_server
 import python_object_runtime
+
+pytestmark = pytest.mark.node  # needs the `node` binary; `pytest -m node` selects these (scripts/release_gate.sh node)
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_VIEWS_DIR = PACKAGES_ROOT / "app-views"
@@ -162,7 +166,7 @@ def test_form_read_only_textarea_delegates_to_shared_markdown_renderer(tmp_path)
     """
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     source = _form_source()
 
@@ -236,7 +240,7 @@ def test_view_render_page_loads_markdown_script():
 def test_view_render_markdown_block_delegates_to_shared_renderer(tmp_path):
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node not installed")
 
     source = _view_render_source()
 

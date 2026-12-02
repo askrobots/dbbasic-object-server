@@ -28,6 +28,8 @@ import object_records
 import object_schemas
 import object_server
 
+pytestmark = pytest.mark.node  # needs the `node` binary; `pytest -m node` selects these (scripts/release_gate.sh node)
+
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
 APP_THEME_DIR = PACKAGES_ROOT / "app-theme"
 LIST_PATH = APP_THEME_DIR / "objects" / "site" / "list.py"

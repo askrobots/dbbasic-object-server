@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.node  # needs the `node` binary; `pytest -m node` selects these (scripts/release_gate.sh node)
+
 SITE = Path(__file__).resolve().parents[1] / "packages" / "app-shell" / "objects" / "site"
 
 
