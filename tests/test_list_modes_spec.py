@@ -319,11 +319,10 @@ def test_default_group_field_chain_behaves_under_node():
       none: defaultGroupField({fields: [{name: "title", type: "text"}]}),
     }));
     """
-    result = subprocess.run(
-        [shutil.which("node") or "node", "-e", probe], capture_output=True, text=True
-    )
-    if shutil.which("node") is None:
+    node = shutil.which("node")
+    if node is None:
         pytest.skip("node not on PATH")
+    result = subprocess.run([node, "-e", probe], capture_output=True, text=True)
     assert result.returncode == 0, f"node probe failed:\n{result.stderr}"
     out = json.loads(result.stdout)
     assert out["flowWins"] == "stage"
