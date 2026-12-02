@@ -11687,6 +11687,8 @@ async def _handle_feed(
         b"",
         authorization=authorization,
     )
+    if await _send_if_unavailable(send, follows_status, follows_payload):
+        return
 
     following_ids: list[str] = []
     if follows_status == 200 and isinstance(follows_payload, dict):
@@ -11729,6 +11731,8 @@ async def _handle_feed(
             b"",
             authorization=authorization,
         )
+        if await _send_if_unavailable(send, source_status, source_payload):
+            return
         if source_status != 200 or not isinstance(source_payload, dict):
             # One bad/missing/disallowed source degrades to fewer sources,
             # never an error -- same isolation 14's rollup definitions use
@@ -11758,6 +11762,25 @@ async def _handle_feed(
     window = items[offset : offset + limit]
     response.update({"items": window, "count": len(window), "total": total})
     await _send_json(send, response)
+
+
+async def _send_if_unavailable(send, status: int, payload: Any) -> bool:
+    """Pass a sub-read's 503 through (policy or identity store unavailable).
+
+    The feed degrades a refused or missing source to "fewer items", but a 503
+    is not a refusal: it means the box cannot decide right now, and an empty
+    200 would tell the caller there is nothing new. Its body carries no parse
+    error for a non-admin caller (the sub-read already decided that).
+    """
+    if status != 503:
+        return False
+    body = payload if isinstance(payload, dict) else {"status": "error", "error": str(payload)}
+    headers = None
+    retry_after = body.get("retry_after")
+    if retry_after is not None:
+        headers = [("retry-after", str(retry_after))]
+    await _send_json(send, body, status=503, headers=headers)
+    return True
 
 
 def _feed_enabled() -> bool:

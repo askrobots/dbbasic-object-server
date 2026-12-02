@@ -200,6 +200,21 @@ def test_feed_disabled_returns_empty_with_flag(tmp_path, monkeypatch):
     assert payload == {"status": "ok", "items": [], "count": 0, "enabled": False}
 
 
+def test_feed_with_a_broken_policy_answers_the_503_not_an_empty_feed(tmp_path, monkeypatch):
+    """An empty 200 says "nothing new"; the sub-reads were refused because the
+    policy cannot be read, and the caller should hear that."""
+    data_dir = setup_feed_env(tmp_path, monkeypatch)
+    write_base_fixture(data_dir)
+    headers = viewer_session_headers("v1")
+    (data_dir / "permissions" / "policy.json").write_text("{ not json")
+
+    status, _, payload = request("/api/feed", headers=headers)
+
+    assert status == 503, payload
+    assert payload["code"] == "permission_policy_unavailable"
+    assert "items" not in payload and "error_detail" not in payload
+
+
 def test_feed_viewer_follows_nobody_returns_empty(tmp_path, monkeypatch):
     data_dir = setup_feed_env(tmp_path, monkeypatch)
     write_base_fixture(data_dir)  # v1 follows a1; v2 follows no one
