@@ -759,6 +759,15 @@ for pkg in $(ls packages); do
 done
 ```
 
+The loop's order does not matter. A package whose queues or doors are written
+into another package's collection (app-nav's `attention_sources`) installs
+cleanly even when that package is still the old release's, because those rows
+are held back until `app-nav` is installed and refreshes its schema; `app-nav`
+sorts late in this loop, so read `install.warnings` of the earlier installs as
+"waiting for app-nav", not as failures, and expect `registered_for_others` in
+the app-nav response. The release gate's `upgrade` stage (CONTRIBUTING.md)
+runs exactly this loop from the previous tag.
+
 (swap `app-shell` for whichever package changed; `DBBASIC_ENABLE_PACKAGE_INSTALLS`
 must be `true`). Check the response's `install.objects[].status` — `"updated"`
 means a real change landed, `"unchanged"` means nothing to sync. Read

@@ -782,7 +782,7 @@ def install_package(
     # is on disk, and the row is what the daemon will start executing.
     installed_attention = _apply_attention(
         package["attention"], plan["attention"], package_id=package_id,
-        base_dir=base, roots=roots
+        base_dir=base, roots=roots, root=root
     )
 
     object_package_baselines.record_baseline(
@@ -824,6 +824,16 @@ def install_package(
     seed_warnings.extend(declaration_warnings)
     skipped_nav = [item for item in installed_nav if item.get("status") == "skipped"]
     skipped_attention = [item for item in installed_attention if item.get("status") == "skipped"]
+    deferred_attention = [item for item in skipped_attention if item.get("stale_schema_owner")]
+    skipped_attention = [item for item in skipped_attention if not item.get("stale_schema_owner")]
+    if deferred_attention:
+        owner = deferred_attention[0]["stale_schema_owner"]
+        seed_warnings.append(
+            f"{package_id} declares {len(deferred_attention)} attention source"
+            f"{'' if len(deferred_attention) == 1 else 's'} not registered yet: the installed "
+            f"{ATTENTION_COLLECTION} schema is older than the one {owner} ships in this tree. "
+            f"Installing {owner} registers them; until then this app has no attention count."
+        )
     if skipped_nav or skipped_attention:
         seed_warnings.append(
             f"{package_id} declares {len(skipped_nav)} nav entr"
@@ -1935,6 +1945,55 @@ def _attention_change(
     }
 
 
+def _stale_schema_owner(
+    collection: str,
+    *,
+    installing: str,
+    root: Path | str | None,
+    base_dir: Path,
+) -> str | None:
+    """The installed package that owns `collection`'s schema when this tree
+    ships a different one for it, else None.
+
+    A package may write rows into a collection another package owns
+    (app-nav's `attention_sources`, written by whichever package declares a
+    queue). Those rows are written under the schema the box has installed,
+    and after an upgrade that is the OLD one until the owner is reinstalled:
+    2026.11v3's attention_sources required `object_id`, which the declared
+    counts that came after it do not have. Install order, which an
+    alphabetical deploy loop leaves to the package names, must not decide
+    whether such a row can be written, and the old schema is not the judge
+    of a row written for the new one -- so a caller that finds an owner here
+    defers its rows (the owner's install writes them, see
+    _register_installed_declarations) instead of refusing the whole install.
+    Judged by the owner's recorded baseline against the schema its manifest
+    ships under `root`, so an operator's own edit to the live schema is
+    neither seen nor overwritten.
+    """
+    if root is None:
+        return None
+    baselines = object_package_baselines.list_baselines(base_dir=base_dir)
+    for owner_id, baseline in sorted(baselines.items()):
+        if owner_id == installing or not validate_package_id(owner_id):
+            continue
+        installed_body = (baseline.get("schema_bodies") or {}).get(collection)
+        if installed_body is None:
+            continue
+        owner_dir = Path(root) / owner_id
+        try:
+            owner = _load_package(owner_id, owner_dir)
+            for entry in owner["schemas"]:
+                if entry["collection"] != collection:
+                    continue
+                payload = json.loads(_package_file(owner_dir, entry["path"]).read_text(encoding="utf-8"))
+                shipped = object_schemas.normalize_declaration(collection, payload)
+                return None if shipped == installed_body else owner_id
+        except (InvalidPackageManifestError, InvalidPackageIdError, PackageInstallError,
+                OSError, ValueError):
+            continue
+    return None
+
+
 def _apply_attention(
     attention: Iterable[Mapping[str, Any]],
     planned: Iterable[Mapping[str, Any]],
@@ -1942,6 +2001,7 @@ def _apply_attention(
     package_id: str,
     base_dir: Path,
     roots: Iterable[Path] | None = None,
+    root: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Register the package's queues in the `attention_sources` collection.
 
@@ -1963,6 +2023,14 @@ def _apply_attention(
     A missing `attention_sources` collection is reported and skipped
     rather than raised. The home screen is not a dependency of being
     installable.
+
+    A box upgraded from an older release can hold an older
+    `attention_sources` schema than the one app-nav ships in this tree
+    (`object_id` was required before declared counts). Given `root`, rows
+    are then deferred -- status `skipped`, with `stale_schema_owner` -- rather
+    than judged by a schema the owner is about to replace; app-nav's install
+    registers them (_register_installed_declarations). Against a current
+    schema a real validation error still raises and refuses the install.
     """
     entries = list(attention)
     plans = list(planned)
@@ -1974,6 +2042,15 @@ def _apply_attention(
         return [
             {**plan, "status": "skipped",
              "reason": f"{ATTENTION_COLLECTION} collection is not installed"}
+            for plan in plans
+        ]
+    owner = _stale_schema_owner(ATTENTION_COLLECTION, installing=package_id,
+                                root=root, base_dir=base_dir)
+    if owner is not None:
+        return [
+            {**plan, "status": "skipped", "stale_schema_owner": owner,
+             "reason": f"the installed {ATTENTION_COLLECTION} schema is older than the one "
+                       f"{owner} ships; installing {owner} registers this"}
             for plan in plans
         ]
 
@@ -2091,7 +2168,8 @@ def _register_installed_declarations(
             missing = [entry for entry in other_attention
                        if live is not None and entry["id"] not in live]
             for item in _apply_attention(missing, [{"id": entry["id"]} for entry in missing],
-                                         package_id=other_id, base_dir=base_dir, roots=roots):
+                                         package_id=other_id, base_dir=base_dir, roots=roots,
+                                         root=root):
                 registered.append({"package": other_id, "kind": "attention", **item})
     return registered, warnings
 

@@ -363,6 +363,19 @@ to the package's manifest, only when that is the installed version, and
 otherwise names the package in `warnings` (reinstall it).
 `tests/test_install_order_nav.py` checks both orders.
 
+The same holds on an upgraded box whose `app-nav` is still the previous
+release's. Its installed `attention_sources` schema can be older than the one
+this tree ships (before declared counts it required `object_id`), and a row
+written under the old schema would be refused, failing the install of the
+package that declares the count. An install that finds the owner's installed
+schema behind the one in this tree does not write those attention rows: they
+are `skipped` with `stale_schema_owner` naming the package, the install
+succeeds, and `warnings` says the rows wait for it. Installing `app-nav`
+refreshes the schema and registers them (`registered_for_others`). A real
+validation error against a current schema still refuses the install.
+`tests/test_install_order_after_upgrade.py` installs `app-nav` from the
+previous tag, then a package from this tree.
+
 ### Depend on app-nav
 
 **The rule: a package that declares `nav` or `attention` lists `"app-nav"` in
