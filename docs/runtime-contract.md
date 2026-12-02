@@ -198,7 +198,23 @@ rlimits, Landlock), so a busy server's spares could not keep up and calls
 waited for one. A user who called recently therefore has a **fork server**:
 a worker booted exactly as above, as the sandbox user and behind the same
 wall, that never runs user code. Each call of that user is one child it
-forks:
+forks.
+
+**Warm parents need Landlock ABI >= 6 by default.** A warm parent lives
+for many calls and runs as the shared sandbox uid. Only from ABI 6 does
+Landlock scope signals, so that a call cannot signal any process outside
+its own domain; below it one user's code could SIGKILL another user's warm
+parent (sending that user to the spare path for 60 seconds) or SIGSTOP it
+(their next call waits the 2-second control timeout first) -- targeted
+interference with another customer, which spares, living for one call, do
+not invite. So `DBBASIC_USER_CODE_WARM_PARENTS=auto` (the default) turns warm
+parents on only at ABI >= 6. Ubuntu 24.04's HWE kernels (6.12 and later,
+6.14 at the time of writing) qualify; its stock 6.8 kernel (ABI 4) does not,
+and there every call takes a spare as before. `DBBASIC_USER_CODE_WARM_PARENTS=on`
+opts in below ABI 6 anyway: calls are as fast, at the cost just described
+(no data becomes reachable, and ptrace stays blocked). `off` never uses them.
+The startup banner, `object_sandbox.py --status` and `GET /admin/status`
+(`warm_parents.status`) say which applies and why.
 
 - **Never shared between users.** One fork server per user (the `u_<id>_`
   of the object, which must agree with the source file's `users/<id>/`
@@ -226,7 +242,8 @@ forks:
 - **Fail closed.** A fork server that cannot be started, answers late (2 s)
   or wrongly, or dies is retired (the launcher then kills its whole session,
   children included), and that user's calls take spares for 60 seconds. With
-  `DBBASIC_USER_CODE_WARM_USERS=0`, or a launcher without the socket
+  `DBBASIC_USER_CODE_WARM_USERS=0`, `DBBASIC_USER_CODE_WARM_PARENTS=off`, a
+  Landlock ABI below 6 (unless opted in) or a launcher without the socket
   channel, every call takes a spare as before.
 - **Bounded.** Up to `DBBASIC_USER_CODE_WARM_USERS` (8) users have one; past
   that the least recently used is retired. One idle for
@@ -328,6 +345,7 @@ daemon print the verdict at startup.
 |---|---|---|
 | `DBBASIC_USER_CODE_ISOLATION` | (unset: `landlock`) | `unsafe-dev` runs without the wall (development only) |
 | `DBBASIC_USER_CODE_POOL_SIZE` | 2 | already-sandboxed spare workers kept booted (refilled in the background) |
+| `DBBASIC_USER_CODE_WARM_PARENTS` | `auto` | `auto`: warm parents only where Landlock ABI >= 6 scopes signals; `on`: also below (see "Warm parents" for the cost); `off`: never |
 | `DBBASIC_USER_CODE_WARM_USERS` | 8 | users with a warm parent (fork server) at once; `0` turns warm parents off |
 | `DBBASIC_USER_CODE_WARM_IDLE_SECONDS` | 600 | a warm parent unused this long is retired |
 | `DBBASIC_USER_CODE_TIMEOUT_SECONDS` | 30 | wall clock per request when `DBBASIC_OBJECT_TIMEOUT_SECONDS` is 0 |
@@ -387,6 +405,9 @@ Python 3.14), with the launcher (separate uid) as in production: a trivial
 `GET` through uvicorn over HTTP/1.1 keep-alive, 300 sequential calls, then 5
 seconds of back-to-back calls from 1 and from 4 users at once (each user its
 own object). Two runs each; the ranges cover both.
+
+Warm parents were on (ABI 10). On a kernel below ABI 6 they are off by
+default and the left column applies, with the spare-path improvements.
 
 | | before (spares only) | with warm parents |
 |---|---|---|
@@ -453,10 +474,11 @@ ABI >= 6) it also cannot connect to abstract UNIX sockets.
 - **Signals between concurrent workers** on ABI < 6: they share the sandbox
   uid, so one user's object can kill another user's worker that is running
   at the same moment (that request fails; no data is reachable). The same
-  goes for another user's warm parent, which lives longer: killing it sends
-  that user's calls to spares for a while; stopping it makes their next call
-  wait the 2-second control timeout before it is retired. A child can also
-  signal its own warm parent on ABI < 6 (only its own user's calls suffer).
+  goes for another user's warm parent when an operator has opted in to warm
+  parents below ABI 6 (`DBBASIC_USER_CODE_WARM_PARENTS=on`; they are off
+  there by default): killing it sends that user's calls to spares for a
+  while; stopping it makes their next call wait the 2-second control timeout
+  before it is retired.
   Landlock refuses ptrace across these domains on every ABI. A PID namespace
   or a uid per worker would close this; neither is built.
 - **A warm parent's children share its network namespace** (one per user,

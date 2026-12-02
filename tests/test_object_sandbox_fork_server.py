@@ -348,6 +348,63 @@ def test_a_failed_warm_parent_falls_back_to_a_single_use_spare(tmp_path, monkeyp
     assert "7" not in object_sandbox._FORK_SERVERS._servers  # still cooling down: no new one yet
 
 
+NEW_LAUNCHER = {"ok": True, "v": 1, "sandbox_uid": 64999, "sandbox_gid": 64999, "netns": False,
+                "inet_sockets": True, "interfaces": ["lo"], "channels": ["pipes", "socket"]}
+
+
+@pytest.mark.parametrize("setting, abi, mode, on, says", [
+    # auto (the default): only where Landlock scopes signals
+    ("", 4, "landlock", False, "off: Landlock ABI 4 cannot scope signals; set DBBASIC_USER_CODE_WARM_PARENTS=on"),
+    ("auto", 5, "landlock", False, "or use a kernel with ABI >= 6"),
+    ("auto", 6, "landlock", True, "on: Landlock ABI 6 scopes signals"),
+    ("", 10, "landlock", True, "on: Landlock ABI 10 scopes signals"),
+    ("", 0, object_sandbox.UNSAFE_DEV, True, "on (unsafe-dev, no wall)"),
+    # explicit opt-in below ABI 6 says what it costs
+    ("on", 4, "landlock", True, "on by opt-in (DBBASIC_USER_CODE_WARM_PARENTS=on) although Landlock ABI 4"),
+    ("ON", 4, "landlock", True, "another user's code can kill or stop a warm parent"),
+    # off always wins; an unknown value means auto
+    ("off", 10, "landlock", False, "off (DBBASIC_USER_CODE_WARM_PARENTS=off)"),
+    ("off", 0, object_sandbox.UNSAFE_DEV, False, "off (DBBASIC_USER_CODE_WARM_PARENTS=off)"),
+    ("yes please", 4, "landlock", False, "off: Landlock ABI 4"),
+])
+def test_warm_parents_need_signal_scoping_unless_opted_in(setting, abi, mode, on, says):
+    """Below Landlock ABI 6 a child could signal another user's long-lived
+    warm parent (same sandbox uid): off by default there (stock Ubuntu 24.04,
+    kernel 6.8, is ABI 4)."""
+    decided, why = object_sandbox.warm_parent_decision(setting, 8, mode, abi, dict(NEW_LAUNCHER))
+    assert decided is on
+    assert says in why
+
+
+def test_warm_users_zero_and_an_old_launcher_still_mean_off():
+    decide = object_sandbox.warm_parent_decision
+    assert decide("on", 0, "landlock", 10, dict(NEW_LAUNCHER)) == (
+        False, "off (DBBASIC_USER_CODE_WARM_USERS=0): every call takes a single-use spare")
+    old = {k: v for k, v in NEW_LAUNCHER.items() if k != "channels"}
+    on, why = decide("on", 8, "landlock", 10, old)
+    assert on is False and "too old" in why
+
+
+def test_status_and_banner_say_why_warm_parents_are_off_on_abi_4(monkeypatch):
+    monkeypatch.delenv(object_sandbox.ISOLATION_ENV, raising=False)
+    monkeypatch.delenv(object_sandbox.WARM_PARENTS_ENV, raising=False)
+    monkeypatch.setattr(object_sandbox, "launcher_info", lambda: dict(NEW_LAUNCHER))
+    monkeypatch.setattr(object_sandbox, "landlock_abi", lambda: 4)
+    monkeypatch.setattr(object_sandbox, "protect_private_dirs", lambda: None)
+    monkeypatch.setattr(object_sandbox.os, "geteuid", lambda: 1000)
+    status = object_sandbox.isolation_status()
+    assert status["warm_parents"]["enabled"] is False
+    assert "Landlock ABI 4 cannot scope signals" in status["warm_parents"]["status"]
+    assert "warm parents off: Landlock ABI 4" in object_sandbox._verdict(status)
+    config = dict(object_sandbox._boot_config(), separated=True)
+    assert object_sandbox._FORK_SERVERS.supported(config) is False
+    assert object_sandbox._FORK_SERVERS.get("7", config) is None
+    assert object_sandbox._FORK_SERVERS._starting == set()
+    monkeypatch.setenv(object_sandbox.WARM_PARENTS_ENV, "on")
+    assert object_sandbox._FORK_SERVERS.supported(config) is True
+    assert "opt-in" in object_sandbox.isolation_status()["warm_parents"]["status"]
+
+
 def test_no_warm_parents_when_turned_off_or_the_launcher_is_too_old(tmp_path, monkeypatch, mode):
     _data_dir, root = configure(monkeypatch, tmp_path)
     config = object_sandbox._boot_config()

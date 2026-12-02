@@ -41,6 +41,9 @@ spawn path. It runs here:
    Landlock domain, its own process group) and is SIGKILLed and reaped after
    the call. A fork server belongs to one user and is never used for
    another; when one cannot be started or misbehaves, calls take a spare.
+   By default only where Landlock scopes signals (ABI >= 6): below that,
+   another user's code could signal a long-lived warm parent
+   (``warm_parent_decision``; DBBASIC_USER_CODE_WARM_PARENTS=on opts in).
 
 Why these choices
 -----------------
@@ -143,9 +146,14 @@ BOOT_TIMEOUT_SECONDS = 10.0
 # Warm parents (fork servers): one per user who called recently, each a
 # booted sandbox worker that forks one fresh child per call. 0 turns the
 # fast path off (every call takes a single-use spare, as before).
+WARM_PARENTS_ENV = "DBBASIC_USER_CODE_WARM_PARENTS"  # auto (default) | on | off
 WARM_USERS_ENV = "DBBASIC_USER_CODE_WARM_USERS"
 WARM_IDLE_ENV = "DBBASIC_USER_CODE_WARM_IDLE_SECONDS"
 DEFAULT_WARM_USERS = 8
+# Warm parents live for many calls. Below this ABI Landlock cannot scope
+# signals, so one user's code could signal (kill, stop) another user's warm
+# parent, which shares the sandbox uid: "auto" turns them off there.
+WARM_PARENTS_MIN_LANDLOCK_ABI = 6
 DEFAULT_WARM_IDLE_SECONDS = 600.0
 FORK_SERVER_MAX_CALLS = 1000  # then it is replaced (a fresh hash seed and memory layout)
 FORK_SERVER_CONTROL_SECONDS = 2.0  # a fork or reap answer later than this retires it
@@ -1357,7 +1365,7 @@ def isolation_status() -> dict[str, Any]:
         "sandbox_uid": launcher.get("sandbox_uid") if launcher else None,
         "network_namespace": bool(launcher and launcher.get("netns")),
         "udp": _udp_status(abi, launcher),
-        "warm_parents": _warm_parent_status(launcher),
+        "warm_parents": _warm_parent_status(launcher, abi),
         "launcher_socket": launcher_socket(),
         "reason": "",
     }
@@ -1985,14 +1993,15 @@ class _ForkServers:
         return _env_number(WARM_IDLE_ENV, DEFAULT_WARM_IDLE_SECONDS, minimum=1)
 
     def supported(self, config: dict[str, Any]) -> bool:
-        """The launcher must offer the socket channel (an older one does
-        not: every call then takes a spare, as before)."""
+        """Whether warm parents may be used now (``warm_parent_decision``)."""
         if not hasattr(os, "fork"):
             return False
-        if not config.get("separated"):
-            return isolation_mode() == UNSAFE_DEV  # no launcher: dev machines only, like the spares
-        info = launcher_info() or {}
-        return "socket" in (info.get("channels") or [])
+        if not config.get("separated") and isolation_mode() != UNSAFE_DEV:
+            return False  # no launcher: dev machines only, like the spares
+        on, _why = warm_parent_decision(
+            os.environ.get(WARM_PARENTS_ENV, ""), self.capacity(), isolation_mode(), landlock_abi(),
+            launcher_info() if config.get("separated") else None)
+        return on
 
     def running(self) -> int:
         with self._lock:
@@ -2495,15 +2504,44 @@ class SandboxedObject:
         return _unwrap(result)
 
 
-def _warm_parent_status(launcher: dict[str, Any] | None) -> dict[str, Any]:
-    capacity = _FORK_SERVERS.capacity()
+def warm_parent_decision(setting: str, capacity: int, mode: str, abi: int,
+                         launcher: dict[str, Any] | None) -> tuple[bool, str]:
+    """Are warm parents (per-user fork servers) on, and why. Pure, so the
+    gate is tested for every kernel without that kernel.
+
+    ``setting`` is DBBASIC_USER_CODE_WARM_PARENTS: ``auto`` (the default)
+    turns them on only where Landlock scopes signals (ABI >= 6), because a
+    warm parent lives for many calls and below that ABI another user's code
+    running as the same sandbox uid could kill or stop it. ``on`` opts in
+    anyway; ``off`` never uses them."""
+    setting = (setting or "auto").strip().lower()
+    if setting not in ("auto", "on", "off"):
+        setting = "auto"
+    spares = "every call takes a single-use spare"
+    if setting == "off":
+        return False, f"off ({WARM_PARENTS_ENV}=off): {spares}"
     if capacity <= 0:
-        why = f"off ({WARM_USERS_ENV}=0): every call takes a single-use spare"
-    elif launcher is not None and "socket" not in (launcher.get("channels") or []):
-        why = "off: the sandbox launcher is too old to hand a fork server its channel; calls take spares"
-    else:
-        why = f"one fork server per recent user, up to {capacity} users"
-    return {"max_users": capacity, "running": _FORK_SERVERS.running(), "status": why}
+        return False, f"off ({WARM_USERS_ENV}=0): {spares}"
+    if launcher is not None and "socket" not in (launcher.get("channels") or []):
+        return False, ("off: the sandbox launcher is too old to hand a fork server its channel; "
+                       f"{spares}")
+    users = f"one fork server per recent user, up to {capacity} users"
+    if mode == UNSAFE_DEV:
+        return True, f"on ({UNSAFE_DEV}, no wall): {users}"
+    if abi >= WARM_PARENTS_MIN_LANDLOCK_ABI:
+        return True, f"on: Landlock ABI {abi} scopes signals; {users}"
+    if setting == "on":
+        return True, (f"on by opt-in ({WARM_PARENTS_ENV}=on) although Landlock ABI {abi} cannot scope "
+                      f"signals: another user's code can kill or stop a warm parent; {users}")
+    return False, (f"off: Landlock ABI {abi} cannot scope signals; set {WARM_PARENTS_ENV}=on to opt in, "
+                   f"or use a kernel with ABI >= {WARM_PARENTS_MIN_LANDLOCK_ABI}; {spares}")
+
+
+def _warm_parent_status(launcher: dict[str, Any] | None, abi: int | None = None) -> dict[str, Any]:
+    capacity = _FORK_SERVERS.capacity()
+    on, why = warm_parent_decision(os.environ.get(WARM_PARENTS_ENV, ""), capacity, isolation_mode(),
+                                   landlock_abi() if abi is None else abi, launcher)
+    return {"enabled": on, "max_users": capacity, "running": _FORK_SERVERS.running(), "status": why}
 
 
 def _verdict(status: dict[str, Any]) -> str:
@@ -2513,7 +2551,7 @@ def _verdict(status: dict[str, Any]) -> str:
         return "user objects run WITHOUT the kernel wall (development only)"
     return (f"user objects run isolated: separate uid {status['sandbox_uid']}, Landlock ABI "
             f"{status['landlock_abi']}, network namespace {'yes' if status['network_namespace'] else 'no'}; "
-            f"UDP {status['udp']}")
+            f"UDP {status['udp']}; warm parents {status['warm_parents']['status']}")
 
 
 if __name__ == "__main__":
