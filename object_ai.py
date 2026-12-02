@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 DEFAULT_MAX_ROUNDS = 6
 MAX_ROUNDS_LIMIT = 12
@@ -63,6 +63,13 @@ _REASONING_EFFORT_NONE_MODELS = ("gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol")
 
 # send_http(url, headers, body_bytes) -> (status, response_bytes)
 SendHttp = Callable[[str, Mapping[str, str], bytes], tuple[int, bytes]]
+# send_http_stream(url, headers, body_bytes) -> (status, iterable of byte
+# lines). The server owns the connection; the iterable is read once, in
+# order, and the module never holds more than one event in memory.
+SendHttpStream = Callable[[str, Mapping[str, str], bytes], tuple[int, Iterable[bytes]]]
+# on_event(kind, data): "text" {"text": delta} as the model writes, and
+# "tool_call" (the tool log entry) after each tool runs.
+OnEvent = Callable[[str, dict[str, Any]], None]
 # dispatch_tool(name, arguments) -> {"http_status": int, "response": Any}
 DispatchTool = Callable[[str, dict[str, Any]], dict[str, Any]]
 
@@ -330,6 +337,9 @@ def run_chat(
     context: str | None = None,
     cache: bool = True,
     effort: str | None = None,
+    stream: bool = False,
+    send_http_stream: SendHttpStream | None = None,
+    on_event: OnEvent | None = None,
 ) -> dict[str, Any]:
     """Run one chat turn, looping through tool calls until a final reply.
 
@@ -345,6 +355,17 @@ def run_chat(
     ``effort`` is sent as ``output_config.effort`` only to models that
     accept it (model_supports_effort); for any other model it is dropped,
     never sent and refused.
+
+    ``stream`` asks Anthropic for server-sent events through
+    ``send_http_stream`` and reports text to ``on_event`` as it arrives.
+    Everything else -- the round loop, tool dispatch, stop handling, the
+    returned dict -- is the same code as a non-streamed turn. OpenAI turns
+    are not streamed from the provider: the whole reply is reported as one
+    text event when its round finishes.
+
+    Text events are a preview. A round that ends in refusal may already
+    have streamed words; the returned ``reply`` is the authoritative
+    answer and a caller shows it once the turn ends.
     """
     if not isinstance(message, str) or not message.strip():
         raise InvalidChatRequestError("message is required")
@@ -354,6 +375,12 @@ def run_chat(
             f"{MAX_ATTACHMENTS_PER_TURN} per message."
         )
     rounds = max(1, min(int(max_rounds), MAX_ROUNDS_LIMIT))
+    if stream and service == "anthropic" and send_http_stream is None:
+        raise ValueError("stream=True needs send_http_stream")
+
+    def emit(kind: str, data: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(kind, data)
 
     if service == "anthropic":
         if tools and model_supports_strict_tools(service, model):
@@ -383,9 +410,17 @@ def run_chat(
         result.update(extra)
         return result
 
+    streaming_provider = stream and service == "anthropic"
     for round_index in range(rounds):
-        status, body = send_http(*provider.request())
-        parsed = provider.parse(status, body)
+        if streaming_provider:
+            status, lines = send_http_stream(*provider.request(stream=True))
+            parsed = provider.parse_stream(status, lines,
+                                           lambda text: emit("text", {"text": text}))
+        else:
+            status, body = send_http(*provider.request())
+            parsed = provider.parse(status, body)
+            if stream and parsed["text"]:
+                emit("text", {"text": parsed["text"]})
         add_usage(usage, parsed["usage"])
 
         # stop_reason is read BEFORE the content. A refusal's content is
@@ -413,16 +448,26 @@ def run_chat(
 
         results = []
         for call in parsed["tool_calls"]:
-            result = dispatch_tool(call["name"], call["arguments"])
+            if call.get("invalid"):
+                # Streamed input that did not assemble into a JSON object.
+                # Never dispatched: the model gets an error result naming
+                # the problem and may retry in the next round.
+                result = {"http_status": 400, "is_error": True,
+                          "response": {"error": f"Tool input was not usable: {call['invalid']}"}}
+            else:
+                result = dispatch_tool(call["name"], call["arguments"])
             entry = {
                 "name": call["name"],
                 "arguments": call["arguments"],
                 "http_status": result.get("http_status"),
             }
+            if call.get("invalid"):
+                entry["error"] = "invalid_arguments"
             summary = _tool_result_summary(call["name"], result.get("response"))
             if summary is not None:
                 entry["result"] = summary
             tool_log.append(entry)
+            emit("tool_call", entry)
             results.append((call, result))
         provider.add_tool_results(parsed, results)
 
@@ -459,6 +504,50 @@ def cut_off_message(text: str, max_tokens: int) -> str:
     note = (f"(The answer was cut off at the {max_tokens}-token output limit. "
             "Ask for the rest, or for a shorter answer.)")
     return f"{text}\n\n{note}" if text else note
+
+
+def iter_sse(lines: Iterable[bytes]) -> Iterator[tuple[str, str]]:
+    """(event, data) pairs from server-sent-event byte lines.
+
+    Framing per the SSE format: ``event:`` and ``data:`` fields, multiple
+    data lines joined by newlines, a blank line ends an event, and lines
+    starting with ``:`` are comments. Bytes are decoded per line; a line
+    split across reads is the transport's job to deliver whole (urllib's
+    response iterator does).
+    """
+    event = ""
+    data: list[str] = []
+    for raw in lines:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if data:
+                yield event or "message", "\n".join(data)
+            event, data = "", []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            event = value
+        elif field == "data":
+            data.append(value)
+    if data:
+        yield event or "message", "\n".join(data)
+
+
+def _tool_input_from_json(raw: str) -> tuple[dict[str, Any], str | None]:
+    """A finished tool block's assembled JSON -> (input, problem)."""
+    if not raw.strip():
+        return {}, None   # a tool with no arguments streams no fragments
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}, "the streamed arguments were not valid JSON"
+    if not isinstance(value, dict):
+        return {}, "the streamed arguments were not a JSON object"
+    return value, None
 
 
 USAGE_TOKEN_KEYS = (
@@ -691,12 +780,14 @@ class _AnthropicProvider:
                    if parts else message)
         self.messages.append({"role": "user", "content": content})
 
-    def request(self) -> tuple[str, dict[str, str], bytes]:
+    def request(self, stream: bool = False) -> tuple[str, dict[str, str], bytes]:
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "messages": self.messages,
         }
+        if stream:
+            payload["stream"] = True
         # Inside output_config, not top level. Temperature, top_p, top_k
         # and a thinking budget are never sent: current models think
         # adaptively by default and refuse those fields when not default.
@@ -715,18 +806,115 @@ class _AnthropicProvider:
         return ANTHROPIC_URL, headers, json.dumps(payload).encode("utf-8")
 
     def parse(self, status: int, body: bytes) -> dict[str, Any]:
-        payload = _json_or_error(status, body)
+        return self._parsed(_json_or_error(status, body), invalid={})
+
+    def parse_stream(self, status: int, lines: Iterable[bytes],
+                     on_text: Callable[[str], None]) -> dict[str, Any]:
+        """Assemble a streamed message into the same dict parse() returns.
+
+        Text deltas go to ``on_text`` as they arrive. Tool input arrives
+        as partial JSON fragments and is parsed only when its block stops:
+        a fragment is not JSON on its own, and a tool must never run on
+        arguments the model has not finished writing. Input that does not
+        parse into an object marks the call invalid instead of guessing.
+        Thinking blocks are rebuilt with their signature, because they are
+        sent back unchanged with the next round's tool results.
+        """
+        if status >= 400:
+            _json_or_error(status, b"".join(lines))   # raises with the provider's message
+            raise AIProviderError(f"Provider error (HTTP {status})")
+        message: dict[str, Any] = {"content": [], "usage": {}}
+        blocks: dict[int, dict[str, Any]] = {}
+        partial_json: dict[int, list[str]] = {}
+        invalid: dict[str, str] = {}
+        finished = False
+        for event, data in iter_sse(lines):
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError as exc:
+                raise AIProviderError("Provider stream sent an unreadable event") from exc
+            kind = payload.get("type") or event
+            if kind == "message_start":
+                started = payload.get("message") or {}
+                message["usage"] = dict(started.get("usage") or {})
+            elif kind == "content_block_start":
+                index = payload.get("index", len(blocks))
+                block = dict(payload.get("content_block") or {})
+                blocks[index] = block
+                if block.get("type") == "tool_use":
+                    partial_json[index] = []
+                elif block.get("type") == "text" and block.get("text"):
+                    on_text(block["text"])
+            elif kind == "content_block_delta":
+                index = payload.get("index")
+                block = blocks.get(index)
+                delta = payload.get("delta") or {}
+                if block is None:
+                    continue
+                delta_type = delta.get("type")
+                if delta_type == "text_delta":
+                    piece = delta.get("text") or ""
+                    block["text"] = (block.get("text") or "") + piece
+                    if piece:
+                        on_text(piece)
+                elif delta_type == "input_json_delta":
+                    partial_json.setdefault(index, []).append(delta.get("partial_json") or "")
+                elif delta_type == "thinking_delta":
+                    block["thinking"] = (block.get("thinking") or "") + (delta.get("thinking") or "")
+                elif delta_type == "signature_delta":
+                    block["signature"] = delta.get("signature")
+            elif kind == "content_block_stop":
+                index = payload.get("index")
+                block = blocks.get(index)
+                if block is not None and block.get("type") == "tool_use":
+                    raw = "".join(partial_json.pop(index, []))
+                    block["input"], problem = _tool_input_from_json(raw)
+                    if problem:
+                        invalid[str(block.get("id"))] = problem
+            elif kind == "message_delta":
+                delta = payload.get("delta") or {}
+                if "stop_reason" in delta:
+                    message["stop_reason"] = delta.get("stop_reason")
+                if delta.get("stop_details") is not None:
+                    message["stop_details"] = delta.get("stop_details")
+                if payload.get("stop_details") is not None:
+                    message["stop_details"] = payload.get("stop_details")
+                # message_delta usage values are cumulative for the
+                # message, so they replace message_start's, not add to them.
+                message["usage"].update(payload.get("usage") or {})
+            elif kind == "message_stop":
+                finished = True
+                break
+            elif kind == "error":
+                detail = payload.get("error") or {}
+                if isinstance(detail, dict):
+                    detail = detail.get("message") or json.dumps(detail)
+                raise AIProviderError(f"Provider error (stream): {str(detail)[:300]}")
+        if not finished:
+            raise AIProviderError("Provider stream ended before the message was complete")
+        # A block still open at the end never stopped; its input is unfinished.
+        for index in list(partial_json):
+            block = blocks[index]
+            block["input"] = {}
+            invalid[str(block.get("id"))] = "the stream ended before the input was complete"
+        message["content"] = [blocks[index] for index in sorted(blocks)]
+        return self._parsed(message, invalid=invalid)
+
+    def _parsed(self, payload: dict[str, Any], *, invalid: dict[str, str]) -> dict[str, Any]:
         content = payload.get("content") or []
         text_parts = [item.get("text", "") for item in content if item.get("type") == "text"]
-        tool_calls = [
-            {
+        tool_calls = []
+        for item in content:
+            if item.get("type") != "tool_use":
+                continue
+            call = {
                 "id": item.get("id"),
                 "name": item.get("name"),
                 "arguments": item.get("input") or {},
             }
-            for item in content
-            if item.get("type") == "tool_use"
-        ]
+            if str(item.get("id")) in invalid:
+                call["invalid"] = invalid[str(item.get("id"))]
+            tool_calls.append(call)
         raw_usage = payload.get("usage") or {}
         self._last_content = content
         return {
@@ -750,13 +938,14 @@ class _AnthropicProvider:
         self.messages.append({"role": "assistant", "content": self._last_content})
         result_blocks = []
         for call, result in results:
-            result_blocks.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": call["id"],
-                    "content": json.dumps(result.get("response"), default=str)[:8000],
-                }
-            )
+            block = {
+                "type": "tool_result",
+                "tool_use_id": call["id"],
+                "content": json.dumps(result.get("response"), default=str)[:8000],
+            }
+            if result.get("is_error"):
+                block["is_error"] = True
+            result_blocks.append(block)
         self.messages.append({"role": "user", "content": result_blocks})
 
 
