@@ -22,6 +22,30 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### A brand-new server would not start with permission enforcement on (2026-12-02)
+
+Two days earlier the server learned to refuse to start when enforcement
+was asked for but could not take effect, because running open while the
+operator believes customers are fenced is the worst failure. That check
+was wrong for a new server: it counted password sign-in only once a user
+existed, and a new server has none until its owner finishes setup. So a
+freshly installed server, the one-click installer's included, refused to
+start. Sites that already had users were not affected. Found by the Scroll
+operator console's test of a fresh server.
+
+- **A new server starts with enforcement actually on.** Password sign-in
+  counts as a way to sign in before any user exists. While setup is
+  waiting only the health and setup pages answer; the admin token gets
+  through. `0b75c1c`
+- **A policy that grants nothing is enforced as deny-all**, not treated as
+  a reason to run unenforced: an empty server starts closed and is set up
+  with the admin token, and a running server whose policy is deleted or
+  emptied now denies non-admins instead of serving everything. The
+  permissions status warns about it. `0b75c1c`
+- **The refusal message gives the order to set up a new server**, for the
+  cases that still refuse (no admin token, no way to sign in, an invalid
+  policy). `0b75c1c`
+
 ### Two tests that failed for reasons unrelated to the code (2026-12-02)
 
 - **The shell and Talk example-sync test passes again where `node` is
