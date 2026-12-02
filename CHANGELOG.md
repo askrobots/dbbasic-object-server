@@ -22,6 +22,14 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### A test that failed about once in two thousand runs (2026-12-02)
+
+- **The packing slip price check ignores the random shipment id.** The
+  slip prints the shipment's id, and the test looked for the price digits
+  "1200" anywhere on the page, so a random id that happened to contain
+  them failed the run. Reproduced by running the test 6,000 times; the
+  check still catches a price in any cell. `10a0944`
+
 ### Backups leave the box on a schedule, and every one is restore-tested (2026-12-02)
 
 Until now a backup happened when somebody ran the command, and nothing
