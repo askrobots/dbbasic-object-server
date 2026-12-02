@@ -688,6 +688,77 @@ def _read_frame(stream):
     return json.loads(stream.read(length))
 
 
+class _FakeWorker:
+    """Stands in for a launched spare: construction can be held up."""
+
+    gate = None
+    made: list = []
+
+    def __init__(self, config, launched=False):
+        if _FakeWorker.gate is not None:
+            assert _FakeWorker.gate.wait(10)
+        self.config_key = json.dumps(config, sort_keys=True)
+        self.killed = False
+        _FakeWorker.made.append(self)
+
+    def alive(self):
+        return not self.killed
+
+    def kill(self):
+        self.killed = True
+
+
+def _fake_pool(monkeypatch, size):
+    import threading
+
+    monkeypatch.setenv(object_sandbox.POOL_SIZE_ENV, str(size))
+    monkeypatch.setattr(object_sandbox, "_Worker", _FakeWorker)
+    monkeypatch.setattr(object_sandbox, "_boot_config", lambda: {"t": "boot", "separated": True})
+    _FakeWorker.made = []
+    _FakeWorker.gate = threading.Event()
+    return object_sandbox._SandboxPool()
+
+
+def _wait_for(predicate, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_spares_refill_off_the_request_path(monkeypatch):
+    """Taking a spare never waits for its replacement to start (a launcher
+    round trip): the refill happens on a background thread."""
+    pool = _fake_pool(monkeypatch, 2)
+    _FakeWorker.gate.set()
+    first = pool.acquire()  # cold: starts its own worker, then refills in the background
+    assert _wait_for(lambda: len(pool._idle) == 2)
+    _FakeWorker.gate.clear()  # every further start now blocks
+    started = time.monotonic()
+    second = pool.acquire()
+    assert time.monotonic() - started < 1
+    assert second is not first and second in _FakeWorker.made
+    assert len(pool._idle) == 1
+    _FakeWorker.gate.set()
+    assert _wait_for(lambda: len(pool._idle) == 2)
+    pool.shutdown()
+
+
+def test_a_refill_in_flight_at_shutdown_leaves_no_spare_behind(monkeypatch):
+    pool = _fake_pool(monkeypatch, 1)
+    _FakeWorker.gate.set()
+    pool.acquire()
+    assert _wait_for(lambda: len(pool._idle) == 1)
+    _FakeWorker.gate.clear()
+    pool.acquire()  # the refill thread is now blocked starting a spare
+    pool.shutdown()
+    _FakeWorker.gate.set()
+    assert _wait_for(lambda: all(w.killed for w in _FakeWorker.made[2:]) and len(_FakeWorker.made) == 3)
+    assert pool._idle == []
+
+
 def test_nothing_user_code_queued_runs_after_the_result():
     """The worker exits with os._exit right after its result: an atexit
     handler user code registered never runs, so it cannot write after the

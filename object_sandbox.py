@@ -1282,7 +1282,11 @@ class _BootRefused(Exception):
 
 
 class _SandboxPool:
-    """Pre-started, already-sandboxed spares. Each serves ONE request."""
+    """Pre-started, already-sandboxed spares. Each serves ONE request.
+
+    Spares are refilled by a background thread, never on the request path:
+    starting one is a launcher round trip (~2-3 ms measured) that the caller
+    used to wait for before its own request could run."""
 
     def __init__(self) -> None:
         import threading
@@ -1290,6 +1294,8 @@ class _SandboxPool:
         self._lock = threading.Lock()
         self._idle: list[_Worker] = []
         self._registered = False
+        self._refilling = False
+        self._generation = 0  # bumped by shutdown(): a refill in flight discards what it started
 
     def _target_size(self) -> int:
         return int(_env_number(POOL_SIZE_ENV, DEFAULT_POOL_SIZE, minimum=0))
@@ -1315,22 +1321,46 @@ class _SandboxPool:
             old.kill()
         if worker is None:
             worker = _Worker(config, launched=config["separated"])
-        self._replenish(config)
+        self._refill_in_background(config)
         return worker
 
-    def _replenish(self, config: dict[str, Any]) -> None:
-        target = self._target_size()
-        while True:
+    def _refill_in_background(self, config: dict[str, Any]) -> None:
+        import threading
+
+        with self._lock:
+            if self._refilling or len(self._idle) >= self._target_size():
+                return
+            self._refilling = True
+            generation = self._generation
+        threading.Thread(target=self._replenish, args=(config, generation),
+                         name="dbbasic-sandbox-refill", daemon=True).start()
+
+    def _replenish(self, config: dict[str, Any], generation: int) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if generation != self._generation or len(self._idle) >= self._target_size():
+                        return
+                try:
+                    spare = _Worker(config, launched=config["separated"])
+                except OSError:
+                    return  # the next request starts its own worker and tries again
+                with self._lock:
+                    if generation == self._generation:
+                        self._idle.append(spare)
+                        continue
+                spare.kill()
+                return
+        finally:
             with self._lock:
-                if len(self._idle) >= target:
-                    return
-            spare = _Worker(config, launched=config["separated"])
-            with self._lock:
-                self._idle.append(spare)
+                if generation == self._generation:
+                    self._refilling = False
 
     def shutdown(self) -> None:
         with self._lock:
             idle, self._idle = self._idle, []
+            self._generation += 1
+            self._refilling = False
         for worker in idle:
             worker.kill()
 
