@@ -22,6 +22,22 @@ that is missing from the Unreleased section below.
 
 Everything after the `2026.11v3` tag.
 
+### The Docker image starts faster and carries less (2026-12-02)
+
+Measured on the same machine before and after: Python inside the image
+starts in about 7 ms instead of 14 (every sandbox worker pays that), the
+server answers its first health check 0.58 s after the container starts
+instead of 0.82 s, and the image is 28 MB smaller. Behaviour is the same;
+the sandbox tests pass inside the new image.
+
+- **The image no longer installs the code as an editable package**, compiles
+  bytecode at build time, checks health with Python instead of `curl`, and
+  installs dependencies before copying the source, so a code change does
+  not reinstall them. `0daef2f`
+- **The server reads its version from the `pyproject.toml` beside it** when
+  the package is not installed, so the image does not depend on installed
+  metadata. `7f5cca8`
+
 ### A site whose users sign in through another app could be refused at startup (2026-12-02)
 
 A server can let another application check its users' sign-ins
