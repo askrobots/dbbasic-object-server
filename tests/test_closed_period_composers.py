@@ -33,7 +33,7 @@ object_materialize (generic, so it is refused and reports the period).
 import json
 import pathlib
 import threading
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -312,7 +312,10 @@ def test_a_wallet_entry_in_a_closed_stretch_books_after_it(tmp_path, monkeypatch
     """A wallet entry is dated when it is written (created_at), so the
     closed stretch here is the one ending today."""
     data_dir = wallets.setup_books(tmp_path, monkeypatch)
-    today = date.today()
+    # The server stamps created_at in UTC (object_records._apply_auto_created_at),
+    # so "today" must be the UTC date too, or the test fails every evening west of
+    # Greenwich, when the local date is still yesterday's.
+    today = datetime.now(timezone.utc).date()
     start, end = (today - timedelta(days=3)).isoformat(), today.isoformat()
     tomorrow = (today + timedelta(days=1)).isoformat()
     close(data_dir, start=start, end=end, owner="dan")
