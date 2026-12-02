@@ -138,6 +138,9 @@ Found by a simulated customer probing the wall around customer code.
 - **One test of the wall was stricter than the wall needed to be:** it treated
   "no access" as a failure where "not permitted" was expected; both are refusals.
   `0b1db70`
+- **A test of the books failed every evening in American time zones**
+  because it used the local date while the server uses UTC; it now uses UTC
+  like the server. `6eff59e`
 
 ### Code written by users runs behind a wall (2026-12-01)
 
