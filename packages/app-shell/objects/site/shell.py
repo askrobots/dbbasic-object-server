@@ -561,8 +561,11 @@ async function run(input) {
              " You can also READ WEB PAGES with the read_page tool when the user gives a " +
              "URL or asks you to read/summarize a page: it returns the page text and its " +
              "links numbered in order. Offer the links as \\"link 1, link 2, ...\\" so the " +
-             "user can say \\"open link N\\" and you read_page that link's url next." +
-             " Current local date/time: " + new Date().toString() + "."});
+             "user can say \\"open link N\\" and you read_page that link's url next.",
+     // Changes every turn, so it rides apart from the system text above:
+     // the server caches that stable part, and a timestamp inside it
+     // would make every request's prefix unique.
+     context: "Current local date/time: " + new Date().toString() + "."});
   finish(out, ok ? body.reply : body.error,
          {err: !ok, tools: ok ? body.tool_calls : null, markdown: ok});
   if (ok && pendingAttach.length) { pendingAttach = []; renderAttachBar(); }

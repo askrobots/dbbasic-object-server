@@ -1596,7 +1596,10 @@ async function submitTurn(input) {
        model: String(pref("talk_model", "")).trim() || pref("ai_model", DEFAULT_MODEL),
        tools, history: aiHistory.slice(-20),
        session_id: SESSION_ID, source: "talk",
-       system: TALK_SYSTEM + " Current local date/time: " + new Date().toString() + "." + readerContextNote()});
+       // The time and the last page read change every turn; they ride as
+       // `context` so the stable TALK_SYSTEM prefix can be cached.
+       system: TALK_SYSTEM,
+       context: "Current local date/time: " + new Date().toString() + "." + readerContextNote()});
   } finally {
     // Cleared before the reply renders, not after: a fetch that throws
     // must release the gate too, or one failed turn wedges the page shut

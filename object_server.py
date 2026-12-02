@@ -8736,6 +8736,10 @@ async def _handle_ai_chat(
     model = payload.get("model") or os.environ.get(AI_DEFAULT_MODEL_ENV, DEFAULT_AI_MODEL)
     tool_names = payload.get("tools") or []
     system = payload.get("system")
+    # Per-request system text (the local time, the last page read). Kept
+    # out of `system` so the stable instructions can be prompt-cached; see
+    # object_ai's CACHE_CONTROL comment.
+    context = payload.get("context")
 
     if not isinstance(tool_names, list) or not all(
         isinstance(name, str) and name for name in tool_names
@@ -8896,6 +8900,7 @@ async def _handle_ai_chat(
             key=key,
             message=message,
             system=system if isinstance(system, str) else None,
+            context=context if isinstance(context, str) else None,
             tools=provider_tools,
             history=payload.get("history"),
             attachments=attachment_parts or None,

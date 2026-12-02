@@ -153,12 +153,19 @@ def run_chat(
     attachments: list[dict[str, Any]] | None = None,
     max_rounds: int = DEFAULT_MAX_ROUNDS,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    context: str | None = None,
+    cache: bool = True,
 ) -> dict[str, Any]:
     """Run one chat turn, looping through tool calls until a final reply.
 
     ``history`` is prior conversation turns ({"role": "user"|"assistant",
     "content": ...}) so a caller can resume a conversation it logged —
     the server itself stays stateless about chats.
+
+    ``system`` is the stable instruction text; ``context`` is per-request
+    system text that changes every turn (the local time, the last page
+    read). They are kept apart so the stable part can be cached: see
+    _AnthropicProvider.request.
     """
     if not isinstance(message, str) or not message.strip():
         raise InvalidChatRequestError("message is required")
@@ -170,9 +177,11 @@ def run_chat(
     rounds = max(1, min(int(max_rounds), MAX_ROUNDS_LIMIT))
 
     if service == "anthropic":
-        provider = _AnthropicProvider(key, model, system, tools or [], max_tokens)
+        provider = _AnthropicProvider(key, model, system, tools or [], max_tokens,
+                                      context=context, cache=cache)
     else:
-        provider = _OpenAIProvider(key, model, system, tools or [], max_tokens)
+        provider = _OpenAIProvider(key, model, _join_system(system, context),
+                                   tools or [], max_tokens)
 
     for turn in normalize_history(history):
         provider.messages.append(turn)
@@ -382,14 +391,61 @@ def _content_with_parts_openai(message: str, parts: list[dict[str, Any]]):
     return content
 
 
+def _join_system(system: str | None, context: str | None) -> str | None:
+    joined = "\n\n".join(part for part in (system, context) if part)
+    return joined or None
+
+
+# Prompt caching. A request renders as tools -> system -> messages, and a
+# cache entry is a PREFIX of that: anything that differs between two
+# requests ends the shared prefix at that point. So the breakpoints go on
+# the parts that are the same turn after turn -- the last tool definition
+# and the stable system text -- and the volatile per-request text
+# (``context``: the local time, the last page read) is a separate system
+# block AFTER the cached one. Before this, the shell put the current time
+# at the end of its system string, which would have made every request's
+# system text unique and every cache write a wasted 25% surcharge.
+#
+# Why explicit breakpoints and not the simpler top-level cache_control
+# (which caches up to the last cacheable block): the last block of a turn
+# is the new user message, and the next turn's history carries that
+# message as plain text without its context, so the prefix written at the
+# end of one turn is not the prefix the next turn sends. Every turn would
+# pay a cache write over the whole conversation and rarely read it back.
+# tools + system is the part that IS identical every turn.
+#
+# A prefix shorter than the model's minimum cacheable length is simply not
+# cached -- no error, cache token counts stay 0.
+CACHE_CONTROL = {"type": "ephemeral"}
+
+
 class _AnthropicProvider:
-    def __init__(self, key, model, system, tools, max_tokens):
+    def __init__(self, key, model, system, tools, max_tokens, *, context=None, cache=True):
         self.key = key
         self.model = model
         self.system = system
+        self.context = context
+        self.cache = cache
         self.tools = tools
         self.max_tokens = max_tokens
         self.messages: list[dict[str, Any]] = []
+
+    def _system_blocks(self) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        if self.system:
+            block: dict[str, Any] = {"type": "text", "text": self.system}
+            if self.cache:
+                block["cache_control"] = dict(CACHE_CONTROL)
+            blocks.append(block)
+        if self.context:
+            blocks.append({"type": "text", "text": self.context})
+        return blocks
+
+    def _tool_definitions(self) -> list[dict[str, Any]]:
+        tools = [dict(tool) for tool in self.tools]
+        if tools and self.cache:
+            tools[-1]["cache_control"] = dict(CACHE_CONTROL)
+        return tools
 
     def start(self, message: str, parts: list[dict[str, Any]] | None = None) -> None:
         # A plain string when there are no parts, so a text-only chat's
@@ -404,10 +460,11 @@ class _AnthropicProvider:
             "max_tokens": self.max_tokens,
             "messages": self.messages,
         }
-        if self.system:
-            payload["system"] = self.system
+        system_blocks = self._system_blocks()
+        if system_blocks:
+            payload["system"] = system_blocks
         if self.tools:
-            payload["tools"] = self.tools
+            payload["tools"] = self._tool_definitions()
         headers = {
             "x-api-key": self.key,
             "anthropic-version": ANTHROPIC_VERSION,

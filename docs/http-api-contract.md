@@ -1754,9 +1754,16 @@ a tool, the server dispatches it through its own routing **with the
 caller's credentials**, so the AI can do exactly what the caller could do
 directly — permission checks, row filters, and the audit trail all apply.
 
+Optional fields: `system` (stable instructions, prompt-cached on
+Anthropic), `context` (per-request system text such as the local time,
+sent after the cached part so it never breaks the cache), `history`,
+`attachments`, `session_id`, `source`.
+
 Response: `{"reply", "model", "rounds", "tool_calls": [{name, arguments,
-http_status}], "usage": {input_tokens, output_tokens}}`, plus
-`"truncated": true` when the round limit stopped a tool loop.
+http_status}], "usage": {input_tokens, output_tokens,
+cache_read_input_tokens, cache_creation_input_tokens,
+largest_prompt_tokens, cost_cents}}`, plus `"truncated": true` when the
+round limit stopped a tool loop.
 
 Requires `DBBASIC_ENABLE_AI_CHAT=true` and a signed-in session; callers
 without a stored key for the model's service get a pointed 400. Timeout

@@ -66,6 +66,28 @@ message, so conversations resume. The server stays stateless about
 chats: `POST /api/ai/chat` accepts a `history` list, and what to
 remember is the client's choice.
 
+## Prompt Caching
+
+Anthropic requests mark their stable prefix for prompt caching. A request
+renders as tools, then system, then messages, and a cached entry is a
+prefix of that, so the breakpoints (`cache_control: {"type":
+"ephemeral"}`) go on the parts that are identical turn after turn: the
+last tool definition and the `system` text. Text that changes every turn
+-- the local time, the last web page read -- goes in the request's
+`context` field instead, which is sent as a second system block *after*
+the cached one. A timestamp inside `system` would make every request's
+prefix unique: each turn would pay to write a cache entry nobody reads.
+
+The simpler top-level `cache_control` (cache up to the last block) is not
+used on purpose: a turn's last block is the new user message, and the next
+turn's history carries that message without its context, so what one turn
+wrote is not what the next turn sends.
+
+A prefix shorter than the model's minimum cacheable length is not cached
+(no error; the cache token counts are 0). OpenAI requests are unchanged:
+`system` and `context` are joined into its one system message, and OpenAI
+caches on its own.
+
 ## Cost Recording
 
 Every chat turn is priced server-side, not by the caller. `POST
@@ -84,7 +106,7 @@ come back in the chat response's `usage` object (`input_tokens`,
 `largest_prompt_tokens`, `cost_cents`) so a surface can show them
 immediately.
 
-Cached prompt tokens are reported by Anthropic
+Cached prompt tokens (see Prompt Caching above) are reported by Anthropic
 *beside* `input_tokens`, not inside it, and are billed at their own rates:
 `ai_prices` has `cache_read_per_million_cents` and
 `cache_write_per_million_cents` for them. A blank cache rate means
