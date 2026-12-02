@@ -6,10 +6,9 @@
   "fields": [
     {"name": "id"},
     {"name": "code", "type": "text", "required": true, "label": "Code",
-     "maxlength": 20,
      "help": "USD, JPY, BTC, USDC, XAU, or your own (GIFT-ACME, POINTS). Compared case-insensitively."},
     {"name": "name", "type": "text", "required": true, "label": "Name"},
-    {"name": "symbol", "type": "text", "label": "Symbol", "maxlength": 8,
+    {"name": "symbol", "type": "text", "label": "Symbol",
      "help": "Optional display prefix ($, EUR). Purely cosmetic -- the code is the identity."},
     {"name": "kind", "type": "enum", "default": "fiat", "label": "Kind",
      "enum": ["fiat", "crypto", "stablecoin", "metal", "commodity", "points", "other"],

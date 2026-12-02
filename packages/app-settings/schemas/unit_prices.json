@@ -1,6 +1,5 @@
 {
   "collection": "unit_prices",
-  "label": "Unit Prices",
   "fields": [
     {"name": "id", "type": "text"},
     {"name": "kind", "type": "enum", "enum": ["image", "video", "audio"], "required": true},

@@ -379,16 +379,15 @@ def _ids(paths):
     return [str(path.relative_to(PACKAGES)) for path in paths]
 
 
-# Shipped declarations the schema refuses TODAY, each with what is wrong. Each
-# is a key the loader silently drops, so it does nothing: nothing here changes
-# what the server does, and fixing the file would (it would start enforcing
-# what the author evidently meant), so these are reported, not edited. The
+# Shipped declarations the schema refuses TODAY, each with what is wrong. The
 # test pins this list exactly: a new violation fails, and so does a fixed one
-# still listed.
-KNOWN_SHIPPED_DRIFT: dict[str, str] = {
-    "app-finance/schemas/denominations.json": "maxlength",
-    "app-settings/schemas/unit_prices.json": "label",
-}
+# still listed. It is empty, and should stay so: the package loader is being
+# held to DRON, so a shipped file listed here would fail to install, and every
+# deployed box reinstalls these packages on upgrade. The last two
+# entries were dead keys the loader used to drop: denominations.json's
+# `maxlength` (removed, not converted to validation.max_length, which would have
+# started enforcing a length) and unit_prices.json's root `label`.
+KNOWN_SHIPPED_DRIFT: dict[str, str] = {}
 
 
 def _drift_for(relative: str, errors: list[str]) -> bool:
