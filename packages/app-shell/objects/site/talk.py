@@ -139,7 +139,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
 const stage = document.getElementById("stage");
 const capUser = document.getElementById("capUser");
 const capAssistant = document.getElementById("capAssistant");
-let prefs = {id: OWNER_ID, ai_model: "anthropic:claude-sonnet-5",
+let prefs = {id: OWNER_ID, ai_model: "anthropic:claude-haiku-5-5",
              tools: "global_search,list_collections,list_records,get_record,create_record,update_record,read_page",
              talk_wake_word: "computer", talk_end_word: "over",
              talk_endpoint: "silence", talk_silence_ms: "1400", talk_tts: "auto",
@@ -185,7 +185,7 @@ const DEFAULT_END_WORD = "over";
 const DEFAULT_ENDPOINT = "silence";
 const DEFAULT_SILENCE_MS = 1400;
 const DEFAULT_TOOLS = "global_search,list_collections,list_records,get_record,create_record,update_record,read_page";
-const DEFAULT_MODEL = "anthropic:claude-sonnet-5";
+const DEFAULT_MODEL = "anthropic:claude-haiku-5-5";
 const DEFAULT_TALK_TTS = "auto";
 const DEFAULT_TALK_TTS_ENGINE = "local";
 const DEFAULT_TALK_STT_ENGINE = "browser";

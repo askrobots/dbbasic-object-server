@@ -34,7 +34,7 @@ In the shell:
 ```
 /key anthropic sk-ant-...     store a key (masked, never logged)
 /keys                          which services have keys
-/model anthropic:claude-haiku-4-5     pick a model (service:model)
+/model anthropic:claude-haiku-5-5     pick a model (service:model)
 /model openai:gpt-5-mini              or the other provider
 ```
 

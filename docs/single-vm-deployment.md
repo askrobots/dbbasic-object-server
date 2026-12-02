@@ -185,7 +185,7 @@ DBBASIC_ENABLE_PACKAGE_RESTORE=false
 # docs/shell-and-ai.md and docs/secrets-and-credentials.md.
 DBBASIC_ENABLE_AI_CHAT=false
 DBBASIC_AI_TIMEOUT_SECONDS=60
-DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-4-5
+DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-5-5
 DBBASIC_ENABLE_TTS=false
 DBBASIC_TTS_CLOUD_TIMEOUT_SECONDS=30
 # STT costs real money on every utterance (not just occasional replies

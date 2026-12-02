@@ -6,7 +6,7 @@ caller-chosen subset of the server's MCP tools, and every tool call is
 dispatched back through the server's own routing so permission checks
 and audit apply exactly as if the caller made the request directly.
 
-Models are named ``service:model`` (``anthropic:claude-haiku-4-5``,
+Models are named ``service:model`` (``anthropic:claude-haiku-5-5``,
 ``openai:gpt-5-mini``). Handing the model only a few named tools keeps
 the context small enough for fast, inexpensive models — the tool subset
 is configuration, not code.
@@ -56,7 +56,7 @@ def split_model(model: str) -> tuple[str, str]:
     """Split 'service:model' and validate the service."""
     if not isinstance(model, str) or ":" not in model:
         raise InvalidChatRequestError(
-            "model must be 'service:model', like anthropic:claude-haiku-4-5"
+            "model must be 'service:model', like anthropic:claude-haiku-5-5"
         )
     service, _, name = model.partition(":")
     if service not in SUPPORTED_SERVICES or not name:

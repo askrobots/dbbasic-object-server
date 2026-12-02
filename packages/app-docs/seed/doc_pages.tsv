@@ -3498,7 +3498,7 @@ In the shell:
 ```
 /key anthropic sk-ant-...     store a key (masked, never logged)
 /keys                          which services have keys
-/model anthropic:claude-haiku-4-5     pick a model (service:model)
+/model anthropic:claude-haiku-5-5     pick a model (service:model)
 /model openai:gpt-5-mini              or the other provider
 ```
 
@@ -4875,7 +4875,7 @@ DBBASIC_ENABLE_PACKAGE_RESTORE=false
 # docs/shell-and-ai.md and docs/secrets-and-credentials.md.
 DBBASIC_ENABLE_AI_CHAT=false
 DBBASIC_AI_TIMEOUT_SECONDS=60
-DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-4-5
+DBBASIC_AI_DEFAULT_MODEL=anthropic:claude-haiku-5-5
 DBBASIC_ENABLE_TTS=false
 DBBASIC_TTS_CLOUD_TIMEOUT_SECONDS=30
 # STT costs real money on every utterance (not just occasional replies
@@ -7416,7 +7416,7 @@ POST /api/ai/chat
 Authorization: Bearer <session-token>   (or the session cookie)
 
 {""message"": ""find my notes about the flywheel"",
- ""model"": ""anthropic:claude-haiku-4-5"",
+ ""model"": ""anthropic:claude-haiku-5-5"",
  ""tools"": [""global_search"", ""get_record""],
  ""max_rounds"": 6}
 ```

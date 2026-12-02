@@ -1741,7 +1741,7 @@ POST /api/ai/chat
 Authorization: Bearer <session-token>   (or the session cookie)
 
 {"message": "find my notes about the flywheel",
- "model": "anthropic:claude-haiku-4-5",
+ "model": "anthropic:claude-haiku-5-5",
  "tools": ["global_search", "get_record"],
  "max_rounds": 6}
 ```

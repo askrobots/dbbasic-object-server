@@ -11,8 +11,8 @@
       "name": "ai_model",
       "type": "text",
       "label": "AI Model",
-      "default": "anthropic:claude-sonnet-5",
-      "help": "service:model, like anthropic:claude-haiku-4-5 or openai:gpt-5-mini"
+      "default": "anthropic:claude-haiku-5-5",
+      "help": "service:model, like anthropic:claude-haiku-5-5 or openai:gpt-5-mini"
     },
     {
       "name": "tools",

@@ -87,7 +87,7 @@ function freshSessionId() {
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const log = document.getElementById("log");
-let prefs = {id: OWNER_ID, ai_model: "anthropic:claude-sonnet-5",
+let prefs = {id: OWNER_ID, ai_model: "anthropic:claude-haiku-5-5",
              tools: "global_search,list_collections,list_records,get_record,create_record,update_record,read_page",
              voice_enabled: "false", talk_tts: "auto"};
 let aiHistory = [];
