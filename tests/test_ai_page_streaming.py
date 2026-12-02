@@ -128,3 +128,14 @@ def test_chat_turn_reassembles_events_split_across_reads(page, tmp_path):
     assert out["error"] == [False, {"status": "error", "error": "boom"}]
     assert out["json"] == [False, {"status": "error", "error": "No anthropic key"}]
     assert out["cut"][0] is False and "stopped" in out["cut"][1]["error"]
+
+
+@pytest.mark.parametrize("page", ["shell", "talk"])
+def test_page_script_parses_under_node(page):
+    """The whole evaluated script must be valid JavaScript: a syntax error
+    anywhere breaks the page in every browser."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    result = subprocess.run([node, "--check", "-"], input=re.sub(r"</?script[^>]*>", "", _script(page)), capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

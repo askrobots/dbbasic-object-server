@@ -290,8 +290,14 @@ def test_talk_marker_example_renders_verbatim_identical_in_shell_js(tmp_path):
 
     script = module._SCRIPT
     start = script.index('system: "You are the shell')
-    end = script.index("});", start)
-    expr = script[start + len("system: "):end]
+    # The system prompt is a chain of string literals joined by `+`. Match
+    # exactly that chain, so fields the request object carries after it
+    # (context:, callbacks) can never leak into the probe.
+    literal = r'"(?:[^"\\\n]|\\.)*"'
+    chain = re.compile(rf"{literal}(?:\s*\+\s*{literal})*")
+    match = chain.match(script, start + len("system: "))
+    assert match, "could not find the system-prompt string expression in shell.py"
+    expr = match.group(0)
 
     probe_path = tmp_path / "shell_system_probe.js"
     probe_path.write_text(f"const d = {expr};\nconsole.log(JSON.stringify(d));\n")
