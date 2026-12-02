@@ -130,6 +130,8 @@ def test_no_disallowed_org_names_leak_into_the_package():
         re.IGNORECASE,
     )
     for path in APP_ACTIVITY_DIR.rglob("*"):
+        if "__pycache__" in path.parts:
+            continue  # compiled bytes can match a name by chance
         if path.is_dir():
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")

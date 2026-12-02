@@ -135,6 +135,8 @@ def test_seeded_cross_links_resolve_to_seeded_slugs_only():
 def test_no_disallowed_org_names_leak_into_the_package():
     banned = re.compile(r"\bq9\b|askrobots|\bwold\b", re.IGNORECASE)
     for path in sorted(APP_DOCS_DIR.rglob("*")):
+        if "__pycache__" in path.parts:
+            continue  # compiled bytes can match a name by chance
         if path.is_file():
             hits = banned.findall(path.read_text(errors="replace"))
             assert not hits, f"{path} contains banned names: {hits}"

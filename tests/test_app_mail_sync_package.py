@@ -149,5 +149,7 @@ def test_only_the_sync_writes_the_cursor_and_the_transport_rows():
 def test_no_internal_names_leak_into_the_package():
     banned = re.compile("|".join([r"\b" + "q" + "9" + r"\b", "ask" + "robots"]), re.IGNORECASE)
     for path in PACKAGE_DIR.rglob("*"):
+        if "__pycache__" in path.parts:
+            continue  # compiled bytes can match a name by chance
         if path.is_file():
             assert not banned.search(path.read_text(errors="ignore")), path

@@ -814,6 +814,8 @@ _TOUCHED_DIRS = [
 def test_no_disallowed_org_names_in_touched_packages():
     for directory in _TOUCHED_DIRS:
         for path in directory.rglob("*"):
+            if "__pycache__" in path.parts:
+                continue  # compiled bytes can match a name by chance
             if path.is_dir():
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
