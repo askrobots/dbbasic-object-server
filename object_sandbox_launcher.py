@@ -433,9 +433,11 @@ class Launcher:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        kill_session(proc.pid)
         proc.wait()
         conn.close()
+        # Whatever the worker left in its session has been reparented to
+        # this subreaper by now: kill it, wait for it to die, reap it.
+        kill_session(proc.pid)
         self.reap_orphans()
 
     def reap_orphans(self) -> None:
@@ -500,18 +502,21 @@ def _session_of(pid: int) -> int | None:
         return None
 
 
-def kill_session(sid: int) -> int:
+def kill_session(sid: int, wait: float = 1.0) -> int:
     """SIGKILL every process whose session is ``sid`` (a worker that was
     started with start_new_session). Each is opened as a pidfd and its
     session re-checked before the signal, so a pid that was reused in the
-    meantime is never signalled. Returns how many were signalled."""
+    meantime is never signalled; then wait up to ``wait`` seconds for them
+    to exit (so the caller can reap them). Returns how many were signalled."""
+    import select
+
     if sid <= 1 or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         return 0
     try:
         names = os.listdir("/proc")
     except OSError:
         return 0
-    killed = 0
+    signalled: list[int] = []
     for name in names:
         if not name.isdigit() or _session_of(int(name)) != sid:
             continue
@@ -522,12 +527,19 @@ def kill_session(sid: int) -> int:
         try:
             if _session_of(int(name)) == sid:
                 signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                killed += 1
+                signalled.append(pidfd)
+                continue
         except OSError:
             pass
-        finally:
-            os.close(pidfd)
-    return killed
+        os.close(pidfd)
+    deadline = time.monotonic() + wait
+    pending = list(signalled)
+    while pending and time.monotonic() < deadline:
+        exited, _w, _x = select.select(pending, [], [], max(0.0, deadline - time.monotonic()))
+        pending = [fd for fd in pending if fd not in exited]
+    for pidfd in signalled:
+        os.close(pidfd)
+    return len(signalled)
 
 
 def _listen(path: str, server_gid: int) -> socket.socket:

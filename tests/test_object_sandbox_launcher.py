@@ -302,18 +302,13 @@ def test_kill_session_reaches_a_process_in_its_own_group():
         leader.wait(5)
         os.kill(child, 0)  # survived the group kill
         assert launcher.kill_session(leader.pid) == 1
-        deadline = time.monotonic() + 5
-        while launcher._session_of(child) is not None and time.monotonic() < deadline:
-            try:
-                with open(f"/proc/{child}/stat") as handle:
-                    if handle.read().split(")")[-1].split()[0] == "Z":
-                        break  # dead, waiting for its (sub)reaper
-            except OSError:
-                break
-            time.sleep(0.02)
-        else:
-            if launcher._session_of(child) is not None:
-                pytest.fail("the child outlived the session sweep")
+        # kill_session waits for what it killed: dead on return (gone, or a
+        # zombie waiting for its reaper -- the launcher reaps right after).
+        try:
+            with open(f"/proc/{child}/stat") as handle:
+                assert handle.read().split(")")[-1].split()[0] == "Z"
+        except FileNotFoundError:
+            pass
     finally:
         leader.kill()
         leader.wait()
