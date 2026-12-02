@@ -33,6 +33,14 @@ spawn path. It runs here:
    process group). Spares are pre-started and already sandboxed, so the boot
    cost is off the request path; a worker that ever held user code is never
    reused, for anyone.
+5. **Warm parents.** A user who called recently has a fork server: a worker
+   booted exactly as above (sandbox uid, rlimits, Landlock) that never runs
+   user code and never sees a request's data. Each call of that user is a
+   child it forks, handed two fresh pipes as fds, which then behaves as the
+   single-use worker of point 4 (RLIMIT_NPROC=0 and RLIMIT_CPU set, a nested
+   Landlock domain, its own process group) and is SIGKILLed and reaped after
+   the call. A fork server belongs to one user and is never used for
+   another; when one cannot be started or misbehaves, calls take a spare.
 
 Why these choices
 -----------------
@@ -60,10 +68,13 @@ Why these choices
   bit by bit rather than from a table, so a newer kernel's new right (for
   example control over UNIX-socket resolution) is denied without a code
   change. Only READ_FILE/READ_DIR are ever granted.
-- **One process per request** rather than one per user: per-user reuse would
-  keep module globals alive between callers of the same object, and the
-  saving is small once spares are pre-started (see docs/runtime-contract.md
-  "User Object Isolation" for the measured numbers).
+- **One process per request**, forked from a per-user warm parent rather than
+  reused: reusing a process would keep module globals alive between callers
+  of the same object. A boot costs ~45 ms of CPU, so under load spares could
+  not keep up (a call waited for one); a fork costs well under a
+  millisecond. The parent holds nothing of any call: the per-call pipes go
+  to it as fds and the data travels only on them, so a child's memory holds
+  no earlier caller's payload (docs/runtime-contract.md "Warm parents").
 - **stdlib modules with C dependencies are imported before the wall** (see
   ``_PRELOAD_MODULES``): after Landlock the shared libraries they link (for
   example libcrypto) are unreadable, so ``import hashlib`` would fail later.
@@ -128,6 +139,17 @@ DEFAULT_MAX_OPEN_FILES = 32
 DEFAULT_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_HELPER_CALLS = 10_000
 BOOT_TIMEOUT_SECONDS = 10.0
+
+# Warm parents (fork servers): one per user who called recently, each a
+# booted sandbox worker that forks one fresh child per call. 0 turns the
+# fast path off (every call takes a single-use spare, as before).
+WARM_USERS_ENV = "DBBASIC_USER_CODE_WARM_USERS"
+WARM_IDLE_ENV = "DBBASIC_USER_CODE_WARM_IDLE_SECONDS"
+DEFAULT_WARM_USERS = 8
+DEFAULT_WARM_IDLE_SECONDS = 600.0
+FORK_SERVER_MAX_CALLS = 1000  # then it is replaced (a fresh hash seed and memory layout)
+FORK_SERVER_CONTROL_SECONDS = 2.0  # a fork or reap answer later than this retires it
+FORK_SERVER_COOLDOWN_SECONDS = 60.0  # after a failure, that user takes the spare path for this long
 
 # With the launcher (uid separation): TCP control is the floor. A worker
 # that runs as the server's own uid additionally needs signal scoping (6).
@@ -322,7 +344,10 @@ def _supported_rights(abi: int) -> tuple[int, int, int]:
     return found[0], found[1], found[2]
 
 
-def _apply_landlock(read_paths: list[str], abi: int) -> dict[str, int]:
+def _build_ruleset(read_paths: list[str], abi: int) -> tuple[int, dict[str, int]]:
+    """A Landlock ruleset fd that handles every right this kernel accepts and
+    grants only reads beneath ``read_paths``. The caller restricts with it
+    (``_restrict_self``) and closes it."""
     import ctypes
 
     libc = _syscall()
@@ -353,13 +378,29 @@ def _apply_landlock(read_paths: list[str], abi: int) -> dict[str, int]:
                     raise OSError(ctypes.get_errno(), f"landlock_add_rule failed for {path}")
             finally:
                 os.close(fd)
-        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS) failed")
-        if libc.syscall(_SYS_RESTRICT_SELF, ruleset_fd, ctypes.c_uint32(0)) != 0:
-            raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+    except BaseException:
+        os.close(ruleset_fd)
+        raise
+    return ruleset_fd, {"abi": abi, "fs": fs, "net": net, "scoped": scoped}
+
+
+def _restrict_self(ruleset_fd: int) -> None:
+    import ctypes
+
+    libc = _syscall()
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS) failed")
+    if libc.syscall(_SYS_RESTRICT_SELF, ruleset_fd, ctypes.c_uint32(0)) != 0:
+        raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+
+
+def _apply_landlock(read_paths: list[str], abi: int) -> dict[str, int]:
+    ruleset_fd, info = _build_ruleset(read_paths, abi)
+    try:
+        _restrict_self(ruleset_fd)
     finally:
         os.close(ruleset_fd)
-    return {"abi": abi, "fs": fs, "net": net, "scoped": scoped}
+    return info
 
 
 def _overlaps(path: str, others: list[str]) -> bool:
@@ -630,7 +671,11 @@ def _schedule_helpers(channel, module):
     return _schedule, _unschedule
 
 
-def _set_rlimits(limits: dict[str, int], strict: bool) -> None:
+def _set_rlimits(limits: dict[str, int], strict: bool, fork_server: bool = False) -> None:
+    """The worker's rlimits. A fork server (it never runs user code) keeps
+    RLIMIT_NPROC and RLIMIT_CPU: it must fork, and it lives for many calls.
+    Each of its children sets both before reading anything
+    (``_set_call_rlimits``); the rest are inherited."""
     import resource
     import signal
 
@@ -639,11 +684,21 @@ def _set_rlimits(limits: dict[str, int], strict: bool) -> None:
         ("RLIMIT_CORE", 0, 0),
         ("RLIMIT_FSIZE", 0, 0),
         ("RLIMIT_NOFILE", limits["nofile"], limits["nofile"]),
-        ("RLIMIT_CPU", limits["cpu"], limits["cpu"] + 1),
-        ("RLIMIT_NPROC", 0, 0),
     ]
+    if not fork_server:
+        wanted += [("RLIMIT_CPU", limits["cpu"], limits["cpu"] + 1), ("RLIMIT_NPROC", 0, 0)]
     if sys.platform.startswith("linux"):
         wanted.append(("RLIMIT_AS", limits["as"], limits["as"]))
+    _setrlimits(wanted, strict)
+
+
+def _set_call_rlimits(limits: dict[str, int], strict: bool) -> None:
+    _setrlimits([("RLIMIT_CPU", limits["cpu"], limits["cpu"] + 1), ("RLIMIT_NPROC", 0, 0)], strict)
+
+
+def _setrlimits(wanted: list, strict: bool) -> None:
+    import resource
+
     for name, soft, hard in wanted:
         try:
             resource.setrlimit(getattr(resource, name), (soft, hard))
@@ -654,6 +709,7 @@ def _set_rlimits(limits: dict[str, int], strict: bool) -> None:
 
 def _worker_boot(channel: _WorkerChannel, config: dict[str, Any]) -> dict[str, Any]:
     landlock = config.get("mode") != UNSAFE_DEV
+    fork_server = config.get("fork_server") is True
     for name in _PRELOAD_MODULES:
         try:
             __import__(name)
@@ -674,11 +730,18 @@ def _worker_boot(channel: _WorkerChannel, config: dict[str, Any]) -> dict[str, A
                           f"this kernel has {abi}")
         _syscall()  # load libc before NOFILE/AS tighten and before the wall
         read_paths = _python_read_paths([str(p) for p in config.get("deny", [])])
-        _set_rlimits(config["limits"], strict=True)
+        _set_rlimits(config["limits"], strict=True, fork_server=fork_server)
+        if fork_server:
+            # The same wall again, kept for the children: each one restricts
+            # itself with it, so it lives in a domain nested inside this
+            # one and Landlock refuses it ptrace (and, on ABI >= 6, signals)
+            # against this process.
+            global _CHILD_RULESET
+            _CHILD_RULESET, _info = _build_ruleset(read_paths, abi)
         info = _apply_landlock(read_paths, abi)
         info["read_paths"] = read_paths
         return info
-    _set_rlimits(config["limits"], strict=False)
+    _set_rlimits(config["limits"], strict=False, fork_server=fork_server)
     return {"abi": 0}
 
 
@@ -786,6 +849,25 @@ def _worker_execute(channel: _WorkerChannel, request: dict[str, Any]) -> dict[st
     return {"t": "result", "ok": True, "result": output}
 
 
+def _serve_one(channel: _WorkerChannel) -> int:
+    """Read ONE run request, execute it, send the result."""
+    try:
+        request = channel.recv()
+    except BaseException:
+        return 0
+    if request.get("t") != "run":
+        return 2
+    try:
+        response = _worker_execute(channel, request)
+    except BaseException as exc:  # a broken proxy round trip, EOF, ...
+        response = {"t": "result", "ok": False, "error": {"type": type(exc).__name__, "message": str(exc), "traceback": ""}}
+    try:
+        channel.send(response)
+    except BaseException:
+        return 4
+    return 0
+
+
 def _worker_main() -> int:
     # The protocol gets private fds; 0/1/2 point at /dev/null so print() and
     # input() in user code cannot corrupt the stream or spam server logs.
@@ -808,21 +890,201 @@ def _worker_main() -> int:
             pass
         return 3
     channel.send({"t": "ready", **{k: v for k, v in info.items() if k != "read_paths"}})
+    if config.get("fork_server") is True:
+        return _fork_server_main(channel, config)
+    return _serve_one(channel)
+
+
+# -- fork server (one per user; see "Warm parents" in docs/runtime-contract.md)
+#
+# A fork server is a booted worker -- sandbox uid, rlimits, Landlock -- that
+# never runs user code and never sees a request's data. Per call the server
+# sends it ONE control message, {"t": "fork", "id": N}, with two fresh pipe
+# fds attached (SCM_RIGHTS); it forks a child that takes those pipes as its
+# own channel and speaks the ordinary single-use protocol with the server
+# directly. Source, payload, helper calls and results travel only on the
+# child's pipes, so nothing of one call is ever in the fork server's memory
+# to be copied into the next child. After the result the server sends
+# {"t": "reap", "id": N}: the fork server SIGKILLs and reaps that child.
+
+_CHILD_RULESET = -1
+_PR_SET_PDEATHSIG = 1
+_PR_SET_DUMPABLE = 4
+_MAX_CONTROL_BYTES = 4096
+
+
+def _is_pipe_end(fd: int, writable: bool) -> bool:
+    import fcntl
+    import stat
+
     try:
-        request = channel.recv()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    except OSError:
+        return False
+    return mode == (os.O_WRONLY if writable else os.O_RDONLY)
+
+
+def _recv_control(sock) -> tuple[dict[str, Any], list[int]]:
+    """One framed control message and the fds attached to it (at most two).
+    Raises EOFError when the server is gone, ValueError when it is malformed."""
+    import array
+    import socket
+
+    data = bytearray()
+    fds: list[int] = []
+    try:
+        while True:
+            need = 4 if len(data) < 4 else 4 + _LENGTH.unpack(bytes(data[:4]))[0]
+            if len(data) >= 4 and need - 4 > _MAX_CONTROL_BYTES:
+                raise ValueError("oversize control message")
+            if len(data) == need and len(data) > 4:
+                return json.loads(bytes(data[4:]).decode("utf-8")), fds
+            msg, ancdata, flags, _addr = sock.recvmsg(need - len(data), socket.CMSG_SPACE(3 * 4))
+            for level, kind, cdata in ancdata:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    got = array.array("i")
+                    got.frombytes(cdata[: len(cdata) - (len(cdata) % got.itemsize)])
+                    fds.extend(got)
+            if flags & getattr(socket, "MSG_CTRUNC", 0) or len(fds) > 2:
+                raise ValueError("too many fds")
+            if not msg:
+                raise EOFError("server closed the control channel")
+            data.extend(msg)
     except BaseException:
-        return 0
-    if request.get("t") != "run":
-        return 2
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def _fork_server_main(channel: _WorkerChannel, config: dict[str, Any]) -> int:
+    import gc
+    import signal
+    import socket
+
+    strict = config.get("mode") != UNSAFE_DEV
+    if sys.platform.startswith("linux"):
+        # Not dumpable: no process of the sandbox uid may ptrace it or read
+        # its memory through /proc (Landlock forbids /proc anyway).
+        if _syscall().prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 and strict:
+            return 3
+    sock = socket.socket(fileno=os.dup(channel.read_fd))
+    me = os.getpid()
+    running: dict[int, int] = {}  # call id -> child pid, not yet reaped
+    finished: dict[int, int] = {}  # call id -> wait status of a child that exited by itself
+
+    def reap_exited() -> None:
+        while running:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            for call_id, child in list(running.items()):
+                if child == pid:
+                    finished[call_id] = status
+                    del running[call_id]
+
+    def kill_and_reap(call_id) -> int | None:
+        if call_id in finished:
+            return finished.pop(call_id)
+        pid = running.pop(call_id, None)
+        if pid is None:
+            return None
+        # Still unreaped, so the pid is still this child's. It leads its own
+        # process group; it cannot fork, but the group goes too.
+        for kill in (os.killpg, os.kill):
+            try:
+                kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            return os.waitpid(pid, 0)[1]
+        except ChildProcessError:
+            return None
+
     try:
-        response = _worker_execute(channel, request)
-    except BaseException as exc:  # a broken proxy round trip, EOF, ...
-        response = {"t": "result", "ok": False, "error": {"type": type(exc).__name__, "message": str(exc), "traceback": ""}}
+        while True:
+            try:
+                message, fds = _recv_control(sock)
+            except (EOFError, OSError, ValueError):
+                return 0
+            kind = message.get("t") if isinstance(message, dict) else None
+            call_id = message.get("id") if isinstance(message, dict) else None
+            valid_id = isinstance(call_id, int) and not isinstance(call_id, bool)
+            if kind == "fork":
+                pid = -1
+                if (valid_id and call_id not in running and call_id not in finished and len(fds) == 2
+                        and _is_pipe_end(fds[0], writable=False) and _is_pipe_end(fds[1], writable=True)):
+                    reap_exited()
+                    gc.freeze()  # keep this process's objects shared with every child (copy-on-write)
+                    try:
+                        pid = os.fork()
+                    except OSError:
+                        pid = -1
+                    if pid == 0:
+                        _fork_child_main(fds, config, me, strict)  # never returns
+                    if pid > 0:
+                        running[call_id] = pid
+                for fd in fds:
+                    os.close(fd)
+                channel.send({"t": "forked", "id": call_id, "ok": pid > 0})
+            elif kind == "reap" and valid_id:
+                for fd in fds:
+                    os.close(fd)
+                status = kill_and_reap(call_id)
+                reap_exited()
+                channel.send({"t": "reaped", "id": call_id, "status": status})
+            else:  # "exit", or anything this side does not expect
+                for fd in fds:
+                    os.close(fd)
+                return 0
+    finally:
+        for call_id in list(running):
+            kill_and_reap(call_id)
+
+
+def _fork_child_main(fds: list[int], config: dict[str, Any], parent: int, strict: bool) -> None:
+    """In the forked child: become a fresh single-use worker for ONE call,
+    then exit. Everything here runs before any byte of the call is read."""
+    import signal
+
+    code = 1
     try:
-        channel.send(response)
+        read_fd, write_fd = fds
+        # Nothing of the fork server's but these two pipes (and the ruleset,
+        # closed below): its control channel above all.
+        keep = {0, 1, 2, read_fd, write_fd, _CHILD_RULESET}
+        for fd in range(3, max(int(config["limits"]["nofile"]), max(keep)) + 1):
+            if fd not in keep:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        # A group of its own: as a group leader it can never setsid() out of
+        # the fork server's session, which the launcher sweeps on exit.
+        os.setpgid(0, 0)
+        if sys.platform.startswith("linux"):
+            if _syscall().prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0 and strict:
+                raise OSError("PR_SET_PDEATHSIG failed")
+            if os.getppid() != parent:
+                raise OSError("the fork server died before this child started")
+        _set_call_rlimits(config["limits"], strict)
+        if _CHILD_RULESET >= 0:
+            _restrict_self(_CHILD_RULESET)
+            os.close(_CHILD_RULESET)
+        elif strict:
+            raise OSError("no nested Landlock ruleset for this child")
+        code = _serve_one(_WorkerChannel(read_fd, write_fd))
     except BaseException:
-        return 4
-    return 0
+        pass
+    finally:
+        os._exit(code)
 
 
 # ---------------------------------------------------------------------------
@@ -1019,6 +1281,7 @@ def isolation_status() -> dict[str, Any]:
         "sandbox_uid": launcher.get("sandbox_uid") if launcher else None,
         "network_namespace": bool(launcher and launcher.get("netns")),
         "udp": _udp_status(abi, launcher),
+        "warm_parents": _warm_parent_status(launcher),
         "launcher_socket": launcher_socket(),
         "reason": "",
     }
@@ -1107,11 +1370,13 @@ class _Worker:
     one answers, otherwise (``unsafe-dev`` only: isolation_status refuses
     the walled mode without a launcher) as a child of this process."""
 
-    def __init__(self, config: dict[str, Any], launched: bool = False):
+    def __init__(self, config: dict[str, Any], launched: bool = False, channel: str = "pipes"):
         self.config_key = json.dumps(config, sort_keys=True)
         self.process = None
         self.conn = None
+        self.sock = None
         self.launched = launched
+        self.channel = channel
         if launched:
             self._start_launched()
         else:
@@ -1123,9 +1388,37 @@ class _Worker:
         # A boot message fits in the pipe buffer, so this never blocks.
         self.send(config, time.monotonic() + BOOT_TIMEOUT_SECONDS)
 
+    def _adopt_socket(self, sock) -> None:
+        """Our end of a socket channel: distinct fds to read, write and
+        sendmsg on, each closed exactly once by kill()."""
+        import socket
+
+        fd = sock.detach()
+        self.write_fd = fd
+        self.read_fd = os.dup(fd)
+        self.sock = socket.socket(fileno=os.dup(fd))
+
     def _start_local(self) -> None:
         import subprocess
 
+        if self.channel == "socket":
+            import socket
+
+            ours, theirs = socket.socketpair()
+            try:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-I", "-B", os.path.abspath(__file__), "--worker"],
+                    stdin=theirs.fileno(), stdout=theirs.fileno(), stderr=subprocess.DEVNULL,
+                    env=scrubbed_env(), cwd="/", close_fds=True, start_new_session=True,
+                )
+            except BaseException:
+                ours.close()
+                raise
+            finally:
+                theirs.close()
+            self.pid = self.process.pid
+            self._adopt_socket(ours)
+            return
         self.process = subprocess.Popen(
             [sys.executable, "-I", "-B", os.path.abspath(__file__), "--worker"],
             stdin=subprocess.PIPE,
@@ -1145,6 +1438,30 @@ class _Worker:
         """Hand the launcher the worker's ends of two pipes (SCM_RIGHTS);
         keep ours. The connection stays open for the worker's lifetime:
         closing it is how this process asks the launcher to kill it."""
+        if self.channel == "socket":
+            import socket
+
+            ours, theirs = socket.socketpair()
+            try:
+                conn, reply = _launcher_call(
+                    {"v": _LAUNCHER_PROTOCOL, "op": "spawn", "env": scrubbed_env(), "channel": "socket"},
+                    fds=(theirs.fileno(),),
+                )
+            except BaseException:
+                ours.close()
+                raise
+            finally:
+                theirs.close()
+            pid = reply.get("pid")
+            if reply.get("ok") is not True or not isinstance(pid, int) or isinstance(pid, bool):
+                conn.close()
+                ours.close()
+                raise OSError(f"sandbox launcher refused: {str(reply.get('error') or 'malformed reply')[:200]}")
+            conn.settimeout(None)
+            self.conn = conn
+            self.pid = pid
+            self._adopt_socket(ours)
+            return
         to_worker_r, to_worker_w = os.pipe()
         from_worker_r, from_worker_w = os.pipe()
         try:
@@ -1250,12 +1567,7 @@ class _Worker:
             if self.conn is not None:
                 self.conn.close()
                 self.conn = None
-            for fd in (self.write_fd, self.read_fd):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self.write_fd = self.read_fd = -1
+            self._close_channel()
             return
         try:
             os.killpg(self.process.pid, signal.SIGKILL)
@@ -1264,15 +1576,30 @@ class _Worker:
                 self.process.kill()
             except OSError:
                 pass
+        if self.channel == "socket":
+            self._close_channel()
         for stream in (self.process.stdin, self.process.stdout):
             try:
-                stream.close()
+                if stream is not None:
+                    stream.close()
             except OSError:
                 pass
         try:
             self.process.wait(timeout=5)
         except Exception:
             pass
+
+    def _close_channel(self) -> None:
+        for fd in (self.write_fd, self.read_fd):
+            try:
+                if fd >= 0:
+                    os.close(fd)
+            except OSError:
+                pass
+        self.write_fd = self.read_fd = -1
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
 
     def exit_code(self) -> int | None:
         if self.process is None:
@@ -1306,8 +1633,8 @@ class _SandboxPool:
     def _target_size(self) -> int:
         return int(_env_number(POOL_SIZE_ENV, DEFAULT_POOL_SIZE, minimum=0))
 
-    def acquire(self) -> _Worker:
-        config = _boot_config()
+    def acquire(self, config: dict[str, Any] | None = None) -> _Worker:
+        config = config or _boot_config()
         key = json.dumps(config, sort_keys=True)
         worker = None
         stale: list[_Worker] = []
@@ -1374,9 +1701,316 @@ class _SandboxPool:
 _POOL = _SandboxPool()
 
 
+class _ForkServerFailed(Exception):
+    """The fast path is unusable for this call; take a spare instead."""
+
+
+class _ForkedChild(_Worker):
+    """One call's child of a fork server: the same pipe protocol as a
+    single-use worker, already booted. Killing it means asking its fork
+    server to SIGKILL and reap it (this process cannot signal the sandbox
+    uid)."""
+
+    def __init__(self, server: "_ForkServer", call_id: int, read_fd: int, write_fd: int):
+        self.server = server
+        self.call_id = call_id
+        self.config_key = server.config_key
+        self.process = None
+        self.conn = None
+        self.sock = None
+        self.launched = True
+        self.channel = "pipes"
+        self.pid = None
+        self.read_fd = read_fd
+        self.write_fd = write_fd
+        os.set_blocking(write_fd, False)
+        self._buffer = bytearray()
+        self.ready = True
+        self.info = {"fork_server": True}
+        self._status = None
+        self._done = False
+
+    def alive(self) -> bool:
+        return not self._done
+
+    def kill(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._close_channel()  # EOF first, so a child blocked on its pipe stops at once
+        self._status = self.server.reap(self.call_id)
+
+    def exit_code(self) -> int | None:
+        if self._status is None:
+            return None
+        if os.WIFEXITED(self._status):
+            return os.WEXITSTATUS(self._status)
+        if os.WIFSIGNALED(self._status):
+            return -os.WTERMSIG(self._status)
+        return None
+
+
+class _ForkServer:
+    """The server side of one user's warm parent: a sandbox worker booted
+    with ``fork_server`` on a socket channel. It is only ever used for the
+    user it was started for."""
+
+    def __init__(self, owner: str, config: dict[str, Any]):
+        import threading
+
+        self.owner = owner
+        self.config_key = json.dumps(config, sort_keys=True)
+        self.worker = _Worker(dict(config, fork_server=True), launched=config["separated"], channel="socket")
+        self.lock = threading.Lock()
+        self.next_id = 0
+        self.calls = 0
+        self.active = 0
+        self.dead = False
+        self.retiring = False
+        self.closed = False
+        self.last_used = time.monotonic()
+
+    def wait_ready(self, deadline: float) -> None:
+        self.worker.wait_ready(deadline)
+        if self.worker.info.get("abi", 0) == 0 and isolation_mode() != UNSAFE_DEV:
+            raise SandboxProtocolError("fork server booted without the wall")
+
+    def _control(self, message: dict[str, Any], fds: tuple[int, ...] = ()) -> dict[str, Any]:
+        """One control round trip; the caller holds self.lock. Any failure
+        marks this fork server dead (it is then retired, never retried)."""
+        import array
+        import socket
+
+        deadline = time.monotonic() + FORK_SERVER_CONTROL_SECONDS
+        try:
+            if self.worker.sock is None:
+                raise _WorkerGone()
+            if fds:
+                data = _encode(message)
+                sent = self.worker.sock.sendmsg(
+                    [data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+                if sent != len(data):
+                    raise _WorkerGone()
+            else:
+                self.worker.send(message, deadline)
+            reply = self.worker.recv(deadline, 65536)
+        except (OSError, _WorkerGone, _SandboxTimeout, SandboxProtocolError) as exc:
+            self.dead = True
+            raise _ForkServerFailed(f"{type(exc).__name__}: {exc}") from exc
+        if reply.get("id") != message.get("id"):
+            self.dead = True
+            raise _ForkServerFailed("fork server answered out of turn")
+        return reply
+
+    def fork(self) -> _ForkedChild:
+        to_child_r, to_child_w = os.pipe()
+        from_child_r, from_child_w = os.pipe()
+        try:
+            with self.lock:
+                if self.dead or self.closed:
+                    raise _ForkServerFailed("fork server is gone")
+                self.next_id += 1
+                call_id = self.next_id
+                reply = self._control({"t": "fork", "id": call_id}, (to_child_r, from_child_w))
+                if reply.get("t") != "forked" or reply.get("ok") is not True:
+                    self.dead = True
+                    raise _ForkServerFailed("fork server could not fork")
+                self.calls += 1
+                self.active += 1
+                self.last_used = time.monotonic()
+        except BaseException:
+            os.close(to_child_w)
+            os.close(from_child_r)
+            raise
+        finally:
+            os.close(to_child_r)
+            os.close(from_child_w)
+        return _ForkedChild(self, call_id, from_child_r, to_child_w)
+
+    def reap(self, call_id: int) -> int | None:
+        status = None
+        with self.lock:
+            self.active -= 1
+            if not self.dead and not self.closed:
+                try:
+                    reply = self._control({"t": "reap", "id": call_id})
+                    if reply.get("t") != "reaped":
+                        self.dead = True
+                    elif isinstance(reply.get("status"), int):
+                        status = reply["status"]
+                except _ForkServerFailed:
+                    pass
+            close_now = self.dead or (self.retiring and self.active <= 0)
+        if close_now:
+            self.close()
+        return status
+
+    def retire(self) -> None:
+        """Stop using it; close it once its running calls are reaped."""
+        with self.lock:
+            self.retiring = True
+            close_now = self.active <= 0 or self.dead
+        if close_now:
+            self.close()
+
+    def close(self) -> None:
+        """Kill it and anything it still runs (the launcher kills the whole
+        session when the connection closes)."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+        self.worker.kill()
+
+
+class _ForkServers:
+    """At most one fork server per user, never shared between users: a
+    user's calls fork from a parent that only that user's calls ever used.
+    Started in the background on a user's first call (that call takes a
+    spare), retired when idle, after FORK_SERVER_MAX_CALLS calls, when the
+    configuration changes, or on any failure (that user then takes the
+    spare path for FORK_SERVER_COOLDOWN_SECONDS). The least recently used
+    one is retired when more users than DBBASIC_USER_CODE_WARM_USERS have
+    one."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._servers: dict[str, _ForkServer] = {}
+        self._starting: set[str] = set()
+        self._cooldown: dict[str, float] = {}
+        self._generation = 0
+        self._registered = False
+        self._unsupported_logged = False
+
+    def capacity(self) -> int:
+        return int(_env_number(WARM_USERS_ENV, DEFAULT_WARM_USERS, minimum=0))
+
+    def _idle_seconds(self) -> float:
+        return _env_number(WARM_IDLE_ENV, DEFAULT_WARM_IDLE_SECONDS, minimum=1)
+
+    def supported(self, config: dict[str, Any]) -> bool:
+        """The launcher must offer the socket channel (an older one does
+        not: every call then takes a spare, as before)."""
+        if not hasattr(os, "fork"):
+            return False
+        if not config.get("separated"):
+            return isolation_mode() == UNSAFE_DEV  # no launcher: dev machines only, like the spares
+        info = launcher_info() or {}
+        return "socket" in (info.get("channels") or [])
+
+    def running(self) -> int:
+        with self._lock:
+            return len(self._servers)
+
+    def get(self, owner: str | None, config: dict[str, Any]) -> _ForkServer | None:
+        """This user's ready fork server, or None (and, when there is none
+        yet, start one in the background for the user's next call)."""
+        if owner is None or self.capacity() <= 0 or not self.supported(config):
+            return None
+        key = json.dumps(config, sort_keys=True)
+        now = time.monotonic()
+        idle = self._idle_seconds()
+        retire: list[_ForkServer] = []
+        found = None
+        with self._lock:
+            if not self._registered:
+                import atexit
+
+                atexit.register(self.shutdown)
+                self._registered = True
+            for name, server in list(self._servers.items()):
+                if (server.dead or server.config_key != key or server.calls >= FORK_SERVER_MAX_CALLS
+                        or now - server.last_used > idle):
+                    retire.append(self._servers.pop(name))
+            found = self._servers.get(owner)
+            start = (found is None and owner not in self._starting
+                     and self._cooldown.get(owner, 0.0) <= now)
+            if start:
+                self._starting.add(owner)
+                generation = self._generation
+        for server in retire:
+            server.retire()
+        if start:
+            import threading
+
+            threading.Thread(target=self._start, args=(owner, config, generation),
+                             name="dbbasic-sandbox-fork-server", daemon=True).start()
+        return found
+
+    def _start(self, owner: str, config: dict[str, Any], generation: int) -> None:
+        server = None
+        try:
+            server = _ForkServer(owner, config)
+            server.wait_ready(time.monotonic() + BOOT_TIMEOUT_SECONDS)
+        except (OSError, _BootRefused, _WorkerGone, _SandboxTimeout, SandboxProtocolError) as exc:
+            if server is not None:
+                server.close()
+            with self._lock:
+                self._starting.discard(owner)
+                self._cooldown[owner] = time.monotonic() + FORK_SERVER_COOLDOWN_SECONDS
+                first = not self._unsupported_logged
+                self._unsupported_logged = True
+            if first:
+                print(f"[dbbasic] user-code fork server not started ({type(exc).__name__}: {exc}); "
+                      "user objects take single-use spares", file=sys.stderr, flush=True)
+            return
+        evict: list[_ForkServer] = []
+        with self._lock:
+            self._starting.discard(owner)
+            if generation != self._generation:
+                evict.append(server)
+            else:
+                old = self._servers.pop(owner, None)
+                if old is not None:
+                    evict.append(old)
+                self._servers[owner] = server
+                while len(self._servers) > max(self.capacity(), 1):
+                    victim = min((s for o, s in self._servers.items() if o != owner),
+                                 key=lambda s: s.last_used, default=None)
+                    if victim is None:
+                        break
+                    evict.append(self._servers.pop(victim.owner))
+        for old in evict:
+            old.retire()
+
+    def failed(self, owner: str, server: _ForkServer) -> None:
+        with self._lock:
+            if self._servers.get(owner) is server:
+                del self._servers[owner]
+            self._cooldown[owner] = time.monotonic() + FORK_SERVER_COOLDOWN_SECONDS
+        server.retire()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            servers, self._servers = list(self._servers.values()), {}
+            self._generation += 1
+            self._starting.clear()
+            self._cooldown.clear()
+        for server in servers:
+            server.close()
+
+
+_FORK_SERVERS = _ForkServers()
+
+
+def _fork_server_owner(object_id: str, path: Any) -> str | None:
+    """The user a call belongs to, for choosing its fork server; None (the
+    spare path) unless the object id and its file agree on one user."""
+    import object_runtime_helpers
+
+    by_id = object_runtime_helpers._user_namespace(object_id) if isinstance(object_id, str) else None
+    by_path = object_runtime_helpers._path_namespace(path) if path is not None else None
+    if by_id is None or (by_path is not None and by_path != by_id):
+        return None
+    return by_id
+
+
 def shutdown() -> None:
-    """Kill every pre-started spare (tests, server shutdown)."""
+    """Kill every pre-started spare and fork server (tests, server shutdown)."""
     _POOL.shutdown()
+    _FORK_SERVERS.shutdown()
 
 
 _REFUSAL_LOGGED: set[str] = set()
@@ -1650,10 +2284,21 @@ def run_user_object(
     deadline = time.monotonic() + timeout
     session = _Session(object_id, path, base_dir, identity, deadline, max_bytes)
 
-    try:
-        worker = _POOL.acquire()
-    except OSError as exc:
-        return fail(_WORKER_ERROR_TYPE, f"Failed to start a user-code worker: {type(exc).__name__}: {exc}")
+    config = _boot_config()
+    worker = None
+    owner = _fork_server_owner(object_id, path)
+    server = _FORK_SERVERS.get(owner, config)
+    if server is not None:
+        try:
+            worker = server.fork()
+        except _ForkServerFailed:
+            _FORK_SERVERS.failed(owner, server)  # fail closed: today's single-use spare below
+            worker = None
+    if worker is None:
+        try:
+            worker = _POOL.acquire(config)
+        except OSError as exc:
+            return fail(_WORKER_ERROR_TYPE, f"Failed to start a user-code worker: {type(exc).__name__}: {exc}")
     try:
         try:
             worker.wait_ready(min(deadline, time.monotonic() + BOOT_TIMEOUT_SECONDS))
@@ -1748,6 +2393,17 @@ class SandboxedObject:
                                      base_dir=self.base_dir,
                                      identity=(payload or {}).get("_identity"))
         return _unwrap(result)
+
+
+def _warm_parent_status(launcher: dict[str, Any] | None) -> dict[str, Any]:
+    capacity = _FORK_SERVERS.capacity()
+    if capacity <= 0:
+        why = f"off ({WARM_USERS_ENV}=0): every call takes a single-use spare"
+    elif launcher is not None and "socket" not in (launcher.get("channels") or []):
+        why = "off: the sandbox launcher is too old to hand a fork server its channel; calls take spares"
+    else:
+        why = f"one fork server per recent user, up to {capacity} users"
+    return {"max_users": capacity, "running": _FORK_SERVERS.running(), "status": why}
 
 
 def _verdict(status: dict[str, Any]) -> str:
