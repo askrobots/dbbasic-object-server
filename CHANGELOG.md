@@ -49,6 +49,25 @@ refused none are sent. A refused file reads the same as a missing one.
 Nothing changes with enforcement off. Found while fixing the WebDAV
 gap. `8c2183b`
 
+### A timer or an expense could be attached to someone else's task or project (2026-12-02)
+
+Two more of the same kind as the scan fix below. Starting a timer took
+the task from the request without asking whether the caller may see it,
+so a signed-in user could log time against another person's private
+task. Confirming a scan took the project the same way, so a draft
+expense could be put on someone else's project. In both, a real id and a
+made-up one answered differently (one of them with a server error), which
+told the caller which ids exist. Both now ask the same question the
+record API asks, before anything is written, and give the same refusal
+either way. Confirming also re-checks the books a scan points at, for
+scans stored before that fix. To make this possible without locking out
+honest users, the check that packaged apps use now understands project
+membership and shared records exactly as the record API does: a project
+member or a person a task is shared with is still allowed. A side effect:
+the counts on attention badges now include rows you can see through a
+project or a share, the same rows the lists already showed. `b7612d6`
+`a9ddaac` (tests first in `c300f31`)
+
 ### A person whose access was taken away could keep it until they signed out (2026-12-02)
 
 A session copied the user's roles at sign-in and went on using that copy.
