@@ -13,6 +13,7 @@ noun now.
 """
 
 import pathlib
+import re
 import shutil
 import sys
 
@@ -610,9 +611,16 @@ def test_the_packing_slip_says_what_is_in_the_box_and_never_what_it_cost(
     assert "SO-0001" in body
     assert "Ada Lovelace" in body
 
-    assert "$" not in body
-    assert "1200" not in body and "12.00" not in body
-    assert "unit_price" not in body and "_cents" not in body
+    # The page prints the shipment's random uuid ("shipment 1abc...-..."); a
+    # uuid is hex, so "1200" turns up in one about once in 2000 pages. Blank
+    # the ids out so only the words and numbers a packer reads are checked --
+    # a price in any cell would still be caught.
+    visible = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                     r"[0-9a-f]{12}", "<id>", body)
+    assert "<id>" in visible                    # the blanking really ran
+    assert "$" not in visible
+    assert "1200" not in visible and "12.00" not in visible
+    assert "unit_price" not in visible and "_cents" not in visible
     assert "@media print" in body
 
 
