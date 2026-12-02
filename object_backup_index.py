@@ -5,9 +5,10 @@ configured backups directory. This module lists them, creates a new
 full-runtime backup on demand, and resolves a backup id to a safe path
 for download. It is the data layer behind the admin backup endpoints.
 
-A backup contains the whole runtime data directory — records, identity,
-credentials, service keys — so the HTTP surface that uses this module is
-strictly admin-gated. Nothing here is public.
+A backup contains the runtime data directory — every record, file and
+user, though not password hashes, sessions, API keys or service keys
+(object_backup.RUNTIME_DATA_FILES) — so the HTTP surface that uses this
+module is strictly admin-gated. Nothing here is public.
 """
 
 from __future__ import annotations

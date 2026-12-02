@@ -126,6 +126,8 @@ flowchart TB
   and recovery-by-replay.
 - [backup-restore.md](backup-restore.md) — archive format, verification, and
   safe read-only restore preview.
+- [scheduled-backups.md](scheduled-backups.md) — scheduled backups that leave
+  the box, the automatic restore test, and how to restore for real.
 - [per-tenant-storage-direction.md](per-tenant-storage-direction.md) — the
   direction for isolating one tenant's data, and what is not decided yet.
 

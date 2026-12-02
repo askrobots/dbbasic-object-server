@@ -199,13 +199,20 @@ Scroll's Backup screen) — see
 - `POST /admin/backups` — create a full-runtime backup now.
 - `GET /admin/backups/{id}/download` — stream the archive.
 
-All admin-gated (a backup contains credentials and service keys, so never
-public). Restore is deliberately absent from this surface — use the CLI
-above.
+All admin-gated (a backup holds every record, file and user on the box,
+so never public; password hashes, sessions, API keys and service keys are
+left out, see [the HTTP contract](http-api-contract.md#backups)). Restore
+is deliberately absent from this surface — use the CLI above.
 
 ## Scheduling
 
-Automatic backups are a **config option, off by default**. The run itself
+**For backups that leave the box, use [scheduled backups](scheduled-backups.md):**
+set `DBBASIC_BACKUP_DESTINATION` and the daemon writes a hard-linked
+snapshot there on an interval, keeps a bounded number, and restore-tests
+every one, with failures reported in `/admin/status`, the dashboard's
+attention band and the daemon log.
+
+The older recipe below still works. The run itself
 is an external timer (systemd or cron) invoking `object_backup.py create`
 on a cadence with retention; `DBBASIC_BACKUP_SCHEDULE` records the
 operator's intent so `/admin/status` and Scroll can display it. A sample
