@@ -1495,6 +1495,44 @@ rule grants; a member with an owner-filtered read sees their own; someone
 with no grant sees nothing. It fails closed wherever `object_access` does:
 no identity, an unreadable policy. Project and share grants count, as they
 do for the record API.
+
+**Counted from the fields the viewer may read**, when permissions are
+enforced (`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT`). Reading a row is not
+reading all of it: a rule's `fields` / `denied_fields` or a schema field's
+`permissions` can hide a field from someone who reads the row. Each row is
+therefore judged as the record API would serve it to the viewer
+(`object_access.Access.readable`), and:
+
+- a `where` condition on a field the viewer cannot read in a row is
+  **false for that row**, whatever the operator (`ne` included). The count
+  becomes ""rows where this field, which you can see, matches"": a support
+  agent who reads every ticket but not `salary_band` sees `0` for a queue
+  declared `""where"": {""status"": ""open"", ""salary_band"": ""A""}`, not the
+  number of band-A tickets. If a queue is meant for people who cannot read
+  the field it filters on, filter on a field they can read;
+- a `sum` or `max_age_days` adds nothing from a row whose `field` the
+  viewer cannot read, and a detail part's own `where` follows the rule
+  above. When a field is hidden on some rows only (a field hidden from the
+  row's `owner`), the sentence covers the rows where it is readable;
+- a detail part that depends on a hidden field in **every** counted row is
+  left out, even with `""show_zero"": true`: ""0.00 awaiting approval"" would
+  be a statement about a field the viewer cannot read. The other parts of
+  the sentence are kept.
+
+With enforcement off or audit-only nothing is redacted anywhere, and
+counts and sentences are the row-level ones described above, unchanged. If
+the mode cannot be determined, nothing is counted. A viewer who reads
+every field a declaration names sees the same numbers either way. Being an
+admin is not the same thing: the schema can hide a field from an admin as
+from anyone. Among the shipped packages (audited 2026-12-03) exactly two
+queues change, `thread_comments_to_moderate` and
+`profile_comments_to_moderate`: their `status` is hidden from everyone but
+the comment's owner and the `moderator` role, so with enforcement on an
+admin who is not also a moderator is no longer shown those counts (the
+record API does not show them `status` either). Moderators, and admins who
+are also moderators, see what they did. The threshold a `{""setting"": ...}` reads from `app_settings` is
+the box's configuration, the same for every viewer, and is not redacted.
+
 A code provider's number, by contrast, is computed with no viewer, so it
 reaches only viewers who may read every row it was folded from
 ([below](#who-sees-a-providers-number)) — which is why a queue that can be
@@ -1544,6 +1582,19 @@ closed:
 - an entry with no `reads`, a `reads` that does not parse, or a stored
   count whose source row is gone: admins only;
 - a listed collection the box does not have holds no rows and is skipped.
+- with permissions enforced, a listed collection whose **schema** could
+  hide any field from the viewer in some row hides the number from them,
+  admins included (`object_field_permissions.may_hide_a_field`). The rule
+  check above looks at rules only, and a provider does not say which
+  fields it folds, so any field the record API would redact for this
+  viewer might be one it counted or described. ""Could hide"" is decided
+  without a row and fails closed: a field hidden from a principal the
+  viewer matches, hidden from `owner` (anyone can own a row), hidden by
+  `default` unless a role or other row-independent principal the viewer
+  matches grants read or edit, or a `permissions` that does not parse. With
+  enforcement off no field is redacted and this check is skipped; if the
+  mode cannot be determined the number is shown to nobody. No shipped
+  provider reads a collection with field permissions today.
 
 `attention_counts` itself is readable by nobody but an admin: the menu
 reads it in process (`action_nav_entries`), and app-nav retracts the
@@ -4235,6 +4286,13 @@ Three properties make it safe:
    threaded through `_record_matches_filter → _resolve_filter_value`, so a share
    on a *task* never matches a same-id row in another collection. (Covered by
    `test_shared_records_filter_is_collection_scoped`.)
+
+Revoking (`DELETE /api/share/{id}`) is allowed to the record's owner, the
+grant's granter or an admin. After that check it is a delete like any other
+(docs/dron-write-semantics.md, S30): a `before_write` hook declared on
+`record_shares` is asked, `locked_when` and `locked_checks` apply, a grant
+that changed since it was looked up is not removed (`409 conflict`, retry),
+and the change is published as a record change event.
 
 Verified end to end: a grantee reads a shared record (`200`), a non-grantee is
 denied (`403`), and a non-owner cannot create a grant (`403`).
@@ -7025,15 +7083,18 @@ save that would otherwise write it back.
 
 The stored file is different. A policy written by hand on disk, or left by an
 older release, is read exactly as before: **nothing is refused and no decision
-changes on upgrade.** Instead each mistake is reported, with what the engine is
+changes on upgrade** (unless you turn on the setting described under ""Not
+applying an allow that is wider than written"" below). Instead each mistake is
+reported, with what the engine is
 doing with it today and how to fix it:
 
 - an `/admin/status` alert (""Permission policy file has N mistake(s) that let
   it allow MORE than written: rule 3 (package app-notes) key 'rowfilter': the
   engine ignores this key, so this allow applies to every row ..."");
 - `policy.findings` in `GET /permissions/status`, one entry per mistake
-  (`index`, `package`, `key`, `message`, `today`, `fix`, `serious`), and a
-  warning for each serious one;
+  (`index`, `package`, `key`, `message`, `today`, `fix`, `serious`, and
+  `applied` on a serious one about an allow rule), and a warning for each
+  serious one;
 - `findings` in `GET /permissions/unshipped`;
 - a `[dbbasic] SERIOUS permission policy mistake, rule N key ...` startup
   line per mistake while permission checks are on;
@@ -7060,8 +7121,55 @@ the stored file). Fix the rule or remove it in the same save; any other edit
 waits until then. For an ignored `rulez` or `admin_role`, write the `rules` or
 `admin_roles` you meant. Smaller (non-serious) findings never block a save.
 
-Whether a stored rule that can only widen access should instead fail closed
-when read is an owner decision not made yet (`docs/dron.md`).
+A package install does not erase a serious finding either. Installing (or
+retiring a package's rules) rewrites the policy file, and it used to write
+every rule as the engine reads it, so a misspelt `rowfilter` came back as a
+plain allow on every row and the alert went away. A stored rule with a
+serious finding is now written back exactly as the file held it, mistake
+included. The engine reads it the same way, so no decision changes, and the
+finding stays reported until you fix the rule with your own save.
+
+### Not applying an allow that is wider than written
+
+`DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` (default: off; `1`, `true`, `yes`
+or `on` turns it on) changes what the engine does with one kind of serious
+finding. While it is on, **every stored allow rule with a serious finding
+grants nothing**: decisions are made as if the rule were not in the policy.
+That is an allow whose narrowing key (`row_filter`, `collection`, `object_id`,
+`fields`, `denied_fields`, `valid_from`, `expires_at`) is misspelt and so
+ignored, or is null. The own-rows allow with a misspelt `row_filter` then
+shows its users none of the rows, their own included, instead of all of them:
+the engine does not guess what the key was meant to say. Rules written
+correctly in the same policy grant as before.
+
+The rule is not removed. It stays in the file and in `GET /permissions/policy`,
+a save still has to fix or remove it, and a package install that rewrites the
+policy writes the rule back as the file held it. Fix the key as the finding's
+`fix` says and save, and the rule grants what was written.
+
+The finding says which of the two applies, in `today`, in the `/admin/status`
+alert and in the `/permissions/status` warning, and a serious finding on an
+allow rule carries `applied`:
+
+- setting on: ""... ; this rule is not applied"", `""applied"": false`;
+- setting off: ""... ; this rule applies more widely than written; set
+  DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS to stop applying it"",
+  `""applied"": true`.
+
+With the setting off no decision changes. Rules a package installs carry no
+findings, so they are unaffected either way. If the findings cannot be worked
+out while the setting is on, the policy is treated as one that cannot be read:
+requests are refused the way they are for a policy file that does not parse,
+and `/admin/status` says so.
+
+**Deny rules are never touched by this setting.** A deny with a finding (one
+that can never apply, or one whose dropped key makes it apply more widely) is
+applied, or not, exactly as before, on and off. Whether a deny that never
+applies should also fail closed when read is still the owner's open decision
+(`docs/dron.md`). The serious findings that are not about a rule (an ignored
+`rules` or `admin_roles` key) are not changed either. The default is off in
+this release and may turn on in a later one; set the variable to `false` to
+keep today's behaviour whatever the default becomes.
 
 Identity subjects can come from trusted headers, the admin token, or DBBASIC
 session tokens. The session tokens are backed by a small local registry:
@@ -8626,6 +8734,23 @@ touched only such fields produces nothing for them.
   they can read notifies them of nothing. An unknown recipient id, an
   inactive user, or an unreadable policy delivers nothing. The check is made
   when the daemon processes the change, not when the rule is written.
+- **Declared attention counts** (a package's `attention` entry with
+  `collection` + `where`, shown on the home page and the menu), with
+  enforcement on. The count, and the sums, ages and sub-counts of its
+  detail sentence, are computed from each row as the viewer may read it. A
+  row they may not read is not counted. A `where` condition on a field they
+  cannot read is false for that row, so the count means ""rows where this
+  field, which you can see, matches"" and is `0` for someone who cannot read
+  the field at all. A sum or age adds nothing from a row whose field is
+  hidden, and a detail part that depends on a field hidden in every counted
+  row is left out of the sentence, zero or not. With enforcement off the
+  counts are row-level, as before; if the mode cannot be determined nothing
+  is counted. Counts are computed on each page view, so there is no stored
+  number to go stale. A code provider's number (`object_id`) is not
+  per-viewer: it is shown only to a viewer who reads every row of each
+  collection in its `reads`, and, with enforcement on, from whom no schema
+  field permission of those collections could hide a field
+  ([package-authoring.md](/docs/package-authoring#who-sees-a-providers-number)).
 - **`GET /api/activity`** (a user's own recent changes): with enforcement on,
   an entry's title comes from the fields the caller may read; a row they may
   not read is titled by its id.
@@ -9531,6 +9656,11 @@ DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS=true
 DBBASIC_ENABLE_PERMISSION_AUDIT=false
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false
 DBBASIC_PERMISSION_TRUST_HEADERS=false
+# true = a stored allow rule whose narrowing key was dropped (a misspelt or
+# null row_filter, collection, ...) grants nothing instead of applying more
+# widely than written. Deny rules are untouched. Off by default; the default
+# may turn on in a later release (`docs/permissions-model.md`).
+DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS=false
 DBBASIC_ENABLE_SESSION_LOGIN=false
 DBBASIC_SESSION_LOGIN_TOKEN=
 DBBASIC_ENABLE_PASSWORD_LOGIN=false
@@ -9679,6 +9809,15 @@ start, with a one-line `Refusing to start: ...` error, unless
 `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` (audit alone refuses too), so a
 lost or mistyped enforcement flag cannot bring the box up open. Unset, it
 changes nothing.
+
+`DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS=true` stops the engine applying a
+stored allow rule that `/admin/status` reports as allowing more than written
+(a misspelt or null `row_filter`, `collection` and the like): the rule grants
+nothing until it is fixed. Before turning it on, read the alert and
+`GET /permissions/status`: every rule named there as an allow that ""applies
+more widely than written"" will stop granting, which can lock its users out of
+that collection until you fix the key. Deny rules are not affected. Unset or
+`false`, it changes nothing (`docs/permissions-model.md`).
 
 `DBBASIC_PERMISSION_TRUST_HEADERS=true` is only appropriate when a trusted proxy
 or auth gateway strips client-supplied identity headers and writes fresh
@@ -12570,12 +12709,17 @@ finding:
   ""key"": ""rowfilter"",
   ""message"": ""unknown key 'rowfilter' (did you mean 'row_filter'?)"",
   ""serious"": true,
-  ""today"": ""the engine ignores this key, so this allow applies to every row, not only the rows the filter was meant to pick"",
-  ""fix"": ""rename it to 'row_filter' and save the policy""
+  ""today"": ""the engine ignores this key, so this allow applies to every row, not only the rows the filter was meant to pick; this rule applies more widely than written; set DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS to stop applying it"",
+  ""fix"": ""rename it to 'row_filter' and save the policy"",
+  ""applied"": true
 }
 ```
 
 `serious` is `true` when the mistake makes the policy allow more than written.
+`applied` is present only on a serious finding about an allow rule: `true`
+while the engine applies the rule as it reads it, `false` (and `today` ends
+""this rule is not applied"") while `DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS`
+is on and the rule grants nothing (`docs/permissions-model.md`).
 
 ## Permissions Status
 
