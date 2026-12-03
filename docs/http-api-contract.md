@@ -727,7 +727,61 @@ re-enabling it. That failure is logged as `account_sessions_not_ended`.
 Not for unpaid bills: a billing lapse is the account's subscription being
 removed, which stops `subscription:` rules matching on the next request and
 still lets the customer sign in to pay. See "Disabling an account, and a
-billing lapse" in [permissions-model.md](permissions-model.md).
+billing lapse" in [permissions-model.md](permissions-model.md), and "Account
+Subscriptions" below for the route that does it.
+
+### Account Subscriptions
+
+Replace one account's subscriptions: the supported way for an operator or a
+billing integration to change what an account pays for. Same gate as
+"Account Status" (the admin token, or an admin-role session when
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES=true`); `POST` and `PUT` are both
+accepted, other methods are `405`; there is no `/admin/identity/...` alias.
+
+```http
+PUT /identity/accounts/{account_id}/subscriptions
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"subscriptions": ["pro", "team"]}
+```
+
+```json
+{"status": "ok", "account": {"account_id": "acme", "subscriptions": ["pro", "team"], "...": "..."},
+ "before": ["pro"], "after": ["pro", "team"], "changed": true}
+```
+
+The body's only field is `subscriptions`, the whole list (not a delta, so a
+retry is harmless); `[]` removes them all, which is how a billing lapse is
+recorded. It must be a JSON list of at most 64 names, each 1-64 characters:
+a letter or digit, then letters, digits and `_ . : @ + -` (no spaces or
+commas), with no name twice. Anything else, a missing field or any other
+field is `400` and changes nothing; an unknown account is `404`; an account
+row that does not parse is `400` ("fix it by hand") and nothing is written.
+The file is written atomically (a temporary file renamed over
+`accounts.tsv`); if it cannot be written the answer is
+`503 identity_store_unavailable` and the file is as it was. Rows of other
+accounts, including ones that do not parse, are kept as they are. A
+duplicated row for the account is rewritten in full, every copy.
+
+Nothing is revoked or ended. Sessions read the account's row on every
+request, so every signed-in member has the new list on their next request
+and nobody is signed out. A member's session has their own `subscriptions`
+(on their user row) plus the account's, without duplicates, so taking a name
+off the account does not take it from a user who holds it on their own row;
+a session minted with explicit `subscriptions` keeps only those of them the
+user still holds. API keys never carry the account's subscriptions (only the
+user's own), so this route does not change what a key can do.
+
+Every call that reaches the store writes one ops `auth` line, also from the
+CLI and from code calling `object_identity.set_account_subscriptions`
+directly: event `account_subscriptions_set`, the account as `identifier`,
+the actor as `user_id` and `auth_method` (`admin_token`, `admin_session`,
+`cli`, or what the caller passes), `before` and `after` lists, `changed`, and
+label `before=... after=...`. The ops log keeps the last 5000 lines; copy
+them elsewhere if billing needs a longer audit trail. The CLI:
+`python object_identity_cli.py set-account-subscriptions --account-id acme
+--subscriptions pro,team` (`--subscriptions ""` removes them all).
 
 ### User Status, Roles And Offboarding
 

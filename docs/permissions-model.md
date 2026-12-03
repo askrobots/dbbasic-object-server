@@ -695,7 +695,7 @@ a hand edit of the file:
 | first password (signup confirmation, first-time setup, `create-superuser`) | nothing to revoke | not touched |
 | the user's account disabled (`PUT /identity/accounts/{id}/status`, `disable-account`) | refused on the next request and ended | refused on the next request, **kept** |
 | the account re-enabled | old sessions stay ended: sign in again | work again, unchanged |
-| the account's subscription removed (a billing lapse) | still signed in; `subscription:` rules stop matching on the next request | the same |
+| the account's subscription removed (a billing lapse) | still signed in; `subscription:` rules stop matching on the next request | unaffected: keys never carry the account's subscriptions |
 
 Password changes revoke at the moment of the change, in the one function
 that writes the password (`object_credentials`), so it does not depend on
@@ -755,12 +755,19 @@ Two different operations, for two different situations:
   on the next request `subscription:` rules stop matching, while the user
   stays signed in, can sign in fresh, keeps the account (`account:` rules,
   `$account_id` filters) and their API keys. Putting the subscription back
-  applies on the next request, with no new sign-in. There is no HTTP route
-  or CLI command that edits an account's subscriptions yet: today it is an
-  edit of the `subscriptions` column (a JSON list) of the account's row in
-  `data/identity/accounts.tsv`, by hand or by the billing integration, which
-  the server picks up on the next request because it re-reads the file
-  whenever it changes. Plan the rules so that what a lapsed customer still
+  applies on the next request, with no new sign-in. Use
+  `PUT /identity/accounts/{id}/subscriptions` `{"subscriptions": [...]}` (the
+  whole list; `[]` for none) or `object_identity_cli.py
+  set-account-subscriptions --account-id {id} --subscriptions pro,team`:
+  input is validated, the write is atomic, and each change leaves an
+  `account_subscriptions_set` ops line with who did it and the list before
+  and after ([http-api-contract.md](http-api-contract.md), "Account
+  Subscriptions"). A hand edit of the `subscriptions` column of
+  `data/identity/accounts.tsv` is still picked up on the next request, but
+  is neither validated nor recorded. A member's subscriptions are their own
+  (user row) plus the account's, so a name the user holds on their own row
+  survives its removal from the account; API keys carry only the user's own.
+  Plan the rules so that what a lapsed customer still
   needs (their invoices, the billing page) is granted to `registered` or
   `account:` principals, not only to `subscription:` ones.
 

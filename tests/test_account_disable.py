@@ -156,8 +156,8 @@ def set_status(account_id, status, **auth):
 
 
 def change_account(data, account_id, **fields):
-    """Another process, or the billing integration: no route changes an
-    account's subscriptions."""
+    """A write by another process or by hand (the supported way is
+    set_account_subscriptions; test_account_subscriptions.py)."""
     path = object_identity.accounts_path(data)
     accounts = [
         replace(account, **fields) if account.account_id == account_id else account

@@ -117,6 +117,12 @@ _ROLES_FROM_VALUES = frozenset({"", ROLES_FROM_USER, ROLES_FROM_SESSION})
 
 _LEGACY_SESSION_ID_RE = re.compile(r"^sess_[A-Za-z0-9_-]{12,96}$")
 _IDENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
+# What set_account_subscriptions accepts (validate_subscription_names).
+MAX_ACCOUNT_SUBSCRIPTIONS = 64
+MAX_SUBSCRIPTION_NAME_LENGTH = 64
+_SUBSCRIPTION_NAME_RE = re.compile(
+    rf"^[A-Za-z0-9][A-Za-z0-9_.:@+-]{{0,{MAX_SUBSCRIPTION_NAME_LENGTH - 1}}}$"
+)
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
 _FILE_LOCKS_LOCK = threading.Lock()
 
@@ -417,34 +423,11 @@ def set_account_status(
     path = accounts_path(base_dir)
     updated_at = _format_timestamp(now or _now())
     with _file_lock(path):
-        # Edited as raw rows and written back whole: a rewrite through
-        # _read_accounts would silently drop every row that does not parse,
-        # and an account with no row refuses nobody.
-        fieldnames: list[str] = list(ACCOUNT_FIELDS)
-        rows: list[dict[str, Any]] = []
-        if path.exists():
-            with path.open(newline="") as handle:
-                reader = csv.DictReader(handle, delimiter="\t")
-                fieldnames += [name for name in reader.fieldnames or () if name not in fieldnames]
-                for row in reader:
-                    if row:
-                        row.pop(None, None)
-                        rows.append(row)
-        matching = [
-            row for row in rows
-            if isinstance(row.get("account_id"), str) and row["account_id"].strip() == normalized
-        ]
-        if not matching:
-            raise AccountNotFoundError(f"Account not found: {normalized}")
+        fieldnames, rows, matching = _account_rows_for(path, normalized)
         for row in matching:
             row["status"] = new_status
             row["updated_at"] = updated_at
-        try:
-            found = _account_from_row(matching[0])
-        except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError) as exc:
-            raise InvalidIdentityPayloadError(
-                f"The accounts.tsv row for {normalized} does not parse ({exc}); fix it by hand"
-            ) from exc
+        found = _parsed_account_row(matching[0], normalized)
         _write_account_rows(path, fieldnames, rows)
 
     sessions_revoked = 0
@@ -463,6 +446,164 @@ def set_account_status(
         except (OSError, ValueError) as exc:
             raise AccountSessionsNotEndedError(normalized, exc) from exc
     return {"account": found.public_payload(), "sessions_revoked": sessions_revoked}
+
+
+def set_account_subscriptions(
+    account_id: str,
+    subscriptions: Any,
+    *,
+    actor: str,
+    actor_method: str,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Replace an account's subscriptions; return the account, before and after.
+
+    The supported way to change what an account pays for (billing): the
+    whole list is given, not a delta, so a retry is harmless.  subscriptions
+    must be a list of names (validate_subscription_names: at most
+    MAX_ACCOUNT_SUBSCRIPTIONS, each a plain name of at most
+    MAX_SUBSCRIPTION_NAME_LENGTH characters, no duplicates); an empty list
+    removes them all, which is how a billing lapse is recorded.
+
+    Nothing is revoked or ended.  Sessions read the account's row on every
+    request (resolve_session_token, _current_subscriptions), so the change
+    applies to every signed-in member on their next request.  API keys never
+    carry the account's subscriptions (only the user's own), so they are not
+    affected either way.
+
+    Written atomically (temp file and rename, under the accounts lock), as
+    raw rows so a row that does not parse is never dropped; a target row that
+    does not parse is refused ("fix it by hand") and nothing is written.  An
+    unchanged list writes nothing.  Every call that reaches the store appends
+    one ops `auth` line, event account_subscriptions_set, naming the account,
+    the actor and actor_method, with the list before and after, so any caller
+    (the route, the CLI, a billing integration calling this) is audited.
+    The ops line is best effort: the change has already been made.
+    """
+    actor_text = _required_text(actor, "actor")
+    method_text = _required_text(actor_method, "actor_method")
+    new = validate_subscription_names(subscriptions)
+    normalized = _identity_id(account_id, "account_id")
+    path = accounts_path(base_dir)
+    updated_at = _format_timestamp(now or _now())
+    with _file_lock(path):
+        fieldnames, rows, matching = _account_rows_for(path, normalized)
+        # Every row for the id is rewritten (a duplicate row is read as the
+        # intersection of its rows' subscriptions: _parse_account_records),
+        # so every one must parse; "before" is what the resolvers saw.
+        held = [_parsed_account_row(row, normalized).subscriptions for row in matching]
+        old = tuple(name for name in held[0] if all(name in other for other in held[1:]))
+        changed = any(names != new for names in held)
+        if changed:
+            encoded = json.dumps(list(new), separators=(",", ":"))
+            for row in matching:
+                row["subscriptions"] = encoded
+                row["updated_at"] = updated_at
+            _write_account_rows(path, fieldnames, rows)
+        found = _parsed_account_row(matching[0], normalized)
+    _append_ops_event(
+        "account_subscriptions_set",
+        identifier=normalized,
+        user_id=actor_text,
+        auth_method=method_text,
+        label=f"before={','.join(old) or '-'} after={','.join(new) or '-'}",
+        before=list(old),
+        after=list(new),
+        changed=changed,
+        base_dir=base_dir,
+    )
+    return {
+        "account": found.public_payload(),
+        "before": list(old),
+        "after": list(new),
+        "changed": changed,
+    }
+
+
+def validate_subscription_names(value: Any) -> tuple[str, ...]:
+    """A list of subscription names as set_account_subscriptions accepts it.
+
+    A JSON list (or tuple) of strings, at most MAX_ACCOUNT_SUBSCRIPTIONS of
+    them, each matching _SUBSCRIPTION_NAME_RE (a letter or digit, then
+    letters, digits and _ . : @ + -, at most MAX_SUBSCRIPTION_NAME_LENGTH in
+    all: no spaces, commas or control characters, so a name reads the same
+    in a policy principal, a CSV header and the CLI), with no duplicates.
+    Raises InvalidIdentityPayloadError, naming the first problem.
+    """
+    if not isinstance(value, (list, tuple)):
+        raise InvalidIdentityPayloadError("subscriptions must be a list of names")
+    if len(value) > MAX_ACCOUNT_SUBSCRIPTIONS:
+        raise InvalidIdentityPayloadError(
+            f"subscriptions has {len(value)} names; at most {MAX_ACCOUNT_SUBSCRIPTIONS} are allowed"
+        )
+    seen: set[str] = set()
+    for name in value:
+        if not isinstance(name, str):
+            raise InvalidIdentityPayloadError("subscriptions must be a list of names")
+        if not _SUBSCRIPTION_NAME_RE.fullmatch(name):
+            raise InvalidIdentityPayloadError(
+                "each subscription name must be 1-"
+                f"{MAX_SUBSCRIPTION_NAME_LENGTH} characters: a letter or digit, then letters, "
+                "digits and _ . : @ + -"
+            )
+        if name in seen:
+            raise InvalidIdentityPayloadError(f"subscriptions lists {name} twice")
+        seen.add(name)
+    return tuple(value)
+
+
+def _account_rows_for(
+    path: Path, account_id: str
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """(fieldnames, every row, the rows for account_id) of accounts.tsv, raw.
+
+    Edited as raw rows and written back whole (_write_account_rows): a
+    rewrite through _read_accounts would silently drop every row that does
+    not parse.  Raises AccountNotFoundError when no row names the id.  The
+    caller holds the accounts lock.
+    """
+    fieldnames: list[str] = list(ACCOUNT_FIELDS)
+    rows: list[dict[str, Any]] = []
+    if path.exists():
+        with path.open(newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            fieldnames += [name for name in reader.fieldnames or () if name not in fieldnames]
+            for row in reader:
+                if row:
+                    row.pop(None, None)
+                    rows.append(row)
+    matching = [
+        row for row in rows
+        if isinstance(row.get("account_id"), str) and row["account_id"].strip() == account_id
+    ]
+    if not matching:
+        raise AccountNotFoundError(f"Account not found: {account_id}")
+    return fieldnames, rows, matching
+
+
+def _parsed_account_row(row: Mapping[str, Any], account_id: str) -> IdentityAccount:
+    try:
+        return _account_from_row(row)
+    except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError) as exc:
+        raise InvalidIdentityPayloadError(
+            f"The accounts.tsv row for {account_id} does not parse ({exc}); fix it by hand"
+        ) from exc
+
+
+def _append_ops_event(event: str, *, base_dir: Path | str, **details: Any) -> None:
+    """One ops `auth` line from this module, best effort (as object_server's)."""
+    import object_correlation
+    import object_ops_log
+
+    try:
+        object_ops_log.append_event(
+            object_ops_log.AUTH,
+            {"event": event, **details, "correlation_id": object_correlation.current_correlation_id()},
+            base_dir=base_dir,
+        )
+    except (OSError, ValueError):
+        pass
 
 
 def account_record(

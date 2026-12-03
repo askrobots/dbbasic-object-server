@@ -49,6 +49,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     enable_account.add_argument("--account-id", required=True)
 
+    set_subscriptions = subcommands.add_parser(
+        "set-account-subscriptions",
+        help="replace an account's subscriptions (billing); applies on its users' next request, nobody is signed out",
+    )
+    set_subscriptions.add_argument("--account-id", required=True)
+    set_subscriptions.add_argument(
+        "--subscriptions",
+        required=True,
+        help='comma-separated names, the whole list ("" removes them all)',
+    )
+
     create_user = subcommands.add_parser("create-user", help="create a user")
     create_user.add_argument("--user-id", required=True)
     create_user.add_argument("--email")
@@ -113,6 +124,23 @@ def main(argv: list[str] | None = None) -> int:
                 "signed out (API keys kept, refused while disabled)"
                 if disable
                 else f"Enabled account {account_id}; its users can sign in and its API keys work again"
+            )
+            return 0
+
+        if args.command == "set-account-subscriptions":
+            result = object_identity.set_account_subscriptions(
+                args.account_id,
+                _split_roles(args.subscriptions),
+                actor=_cli_actor(),
+                actor_method="cli",
+                base_dir=base_dir,
+            )
+            before = ",".join(result["before"]) or "(none)"
+            after = ",".join(result["after"]) or "(none)"
+            print(
+                f"Account {result['account']['account_id']} subscriptions: {before} -> {after}"
+                if result["changed"]
+                else f"Account {result['account']['account_id']} subscriptions unchanged: {after}"
             )
             return 0
 
@@ -242,6 +270,15 @@ def _user_payload(args: argparse.Namespace, *, roles: list[str]) -> dict[str, ob
     if args.account_id:
         payload["account_id"] = args.account_id
     return payload
+
+
+def _cli_actor() -> str:
+    """Who ran the command, for the ops line: the OS user, or just "cli"."""
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        user = ""
+    return f"cli:{user}" if user else "cli"
 
 
 def _split_roles(value: str | None) -> list[str]:

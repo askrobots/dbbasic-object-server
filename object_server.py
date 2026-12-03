@@ -1627,6 +1627,9 @@ async def _handle_identity_account(
     if action == "status" and target_account_id:
         await _handle_identity_account_status(send, method, target_account_id, body, headers)
         return
+    if action == "subscriptions" and target_account_id:
+        await _handle_identity_account_subscriptions(send, method, target_account_id, body, headers)
+        return
 
     if "/" in account_id or not account_id:
         await _send_json(send, {"status": "error", "error": "Invalid account id"}, status=400)
@@ -1719,6 +1722,57 @@ async def _handle_identity_account_status(
         method=actor_method,
         label=f"status={result['account']['status']} sessions_revoked={result['sessions_revoked']}",
     )
+    await _send_json(send, {"status": "ok", **result})
+
+
+async def _handle_identity_account_subscriptions(
+    send,
+    method: str,
+    account_id: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """Replace one account's subscriptions (object_identity.set_account_subscriptions).
+
+    The caller has already passed the admin gate (_handle_identity_account),
+    the same gate as the status route. POST or PUT {"subscriptions": [...]},
+    the whole list; unknown fields refused. The function writes the
+    account_subscriptions_set ops line (actor, before, after) itself.
+    """
+    if method not in {"POST", "PUT"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    if "/" in account_id:
+        await _send_json(send, {"status": "error", "error": "Invalid account id"}, status=400)
+        return
+    actor_session = _current_identity_session(headers)
+    actor = actor_session.user_id if actor_session is not None else "admin_token"
+    actor_method = "admin_session" if actor_session is not None else "admin_token"
+    try:
+        payload = _parse_json_body(body)
+        unsupported = sorted(set(payload) - {"subscriptions"})
+        if unsupported:
+            raise object_identity.InvalidIdentityPayloadError(
+                f"Unsupported fields: {', '.join(unsupported)}"
+            )
+        if "subscriptions" not in payload:
+            raise object_identity.InvalidIdentityPayloadError("subscriptions is required")
+        result = object_identity.set_account_subscriptions(
+            account_id,
+            payload["subscriptions"],
+            actor=actor,
+            actor_method=actor_method,
+            base_dir=_data_dir(),
+        )
+    except object_identity.AccountNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except OSError as exc:
+        await _send_identity_store_error(send, exc, headers)
+        return
     await _send_json(send, {"status": "ok", **result})
 
 
