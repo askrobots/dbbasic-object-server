@@ -504,6 +504,78 @@ def test_a_written_twin_of_a_stored_mistake_is_not_given_the_mistake(tmp_path, m
     assert len(object_permission_store.stored_policy_findings(box.data)) == 1
 
 
+@pytest.mark.parametrize("setting", [None, "true"])
+def test_an_install_keeps_a_misspelt_policy_key_its_finding_and_every_decision(tmp_path, monkeypatch, setting):
+    """`rulez` and `admin_role` are keys the engine ignores, so the loaded
+    policy does not carry them and an install used to write the file without
+    them: the finding and its alert vanished. They are written back as the
+    file held them; the engine goes on ignoring them."""
+    box = FailClosedBox(tmp_path, monkeypatch, setting)
+    box.write_by_hand({"access_mode": "role_based", "rulez": [OWN_ROWS], "admin_role": ["boss"],
+                       "rules": [LEADS_OWN, NEWS_PUBLIC]})
+    before = box.answers()
+    findings = object_permission_store.stored_policy_findings(box.data)
+    assert sorted((f["index"], f["key"], f["serious"]) for f in findings) == [
+        (None, "admin_role", True), (None, "rulez", True)]
+    loaded = object_permission_store.load_policy(box.data)
+
+    _install_notes(box)
+
+    assert box.answers() == before  # byte for byte
+    stored = json.loads(box.file_text())
+    assert stored["rulez"] == [OWN_ROWS] and stored["admin_role"] == ["boss"]
+    assert len(stored["rules"]) > 2
+    after = object_permission_store.load_policy(box.data)
+    assert after.rules[:2] == loaded.rules and after.admin_roles == loaded.admin_roles
+    kept = object_permission_store.stored_policy_findings(box.data)  # in the file's (now sorted) key order
+    assert sorted(kept, key=lambda f: f["key"]) == sorted(findings, key=lambda f: f["key"])
+    status, admin_status = box.call("/admin/status", headers=box.admin)
+    [alert] = [a for a in admin_status["alerts"] if "Permission policy file has" in a]
+    assert "'rulez'" in alert and "'admin_role'" in alert
+
+    # A second pass (retraction and merge both run) changes nothing more.
+    object_packages.install_package("app-notes", root=PACKAGES_ROOT, base_dir=box.data,
+                                    object_roots=[box.objects], allow_replace=True)
+    again = json.loads(box.file_text())
+    assert again["rulez"] == [OWN_ROWS] and again["admin_role"] == ["boss"]
+    assert box.answers() == before
+
+    # The operator's own save is written as given: nothing is carried over,
+    # and it is still refused until it writes what the keys were meant as.
+    status, body = box.call("/permissions/policy", headers=box.admin)
+    assert "rulez" not in body["policy"]
+    assert box.call("/permissions/policy", "PUT", body["policy"], box.admin)[0] == 400
+    assert json.loads(box.file_text()) == again
+    body["policy"]["rules"].append(OWN_ROWS)
+    body["policy"]["admin_roles"] = ["boss"]
+    assert box.call("/permissions/policy", "PUT", body["policy"], box.admin)[0] == 200
+    fixed = json.loads(box.file_text())
+    assert "rulez" not in fixed and "admin_role" not in fixed
+    assert object_permission_store.stored_policy_findings(box.data) == []
+
+
+def test_an_unknown_policy_key_that_is_not_serious_is_dropped_as_it_always_was(tmp_path, monkeypatch):
+    box = FailClosedBox(tmp_path, monkeypatch)
+    box.write_by_hand({**policy(NEWS_PUBLIC), "comment": "written by hand", "rulez": [OWN_ROWS]})
+    assert sorted((f["key"], f["serious"]) for f in object_permission_store.stored_policy_findings(box.data)) == [
+        ("comment", False), ("rulez", True)]
+    loaded = object_permission_store.load_policy(box.data)
+    object_permission_store.save_policy(loaded, box.data)
+    assert json.loads(box.file_text()) == {**object_permissions.policy_to_dict(loaded), "rulez": [OWN_ROWS]}
+
+    box.write_by_hand({**policy(NEWS_PUBLIC), "comment": "written by hand"})
+    object_permission_store.save_policy(loaded, box.data)
+    assert json.loads(box.file_text()) == object_permissions.policy_to_dict(loaded)
+
+
+def test_a_save_that_is_the_operators_own_does_not_carry_a_policy_key_over(tmp_path, monkeypatch):
+    box = FailClosedBox(tmp_path, monkeypatch)
+    box.write_by_hand({"access_mode": "role_based", "rulez": [OWN_ROWS]})
+    loaded = object_permission_store.load_policy(box.data)
+    object_permission_store.save_policy(loaded, box.data, keep_stored_mistakes=False)
+    assert json.loads(box.file_text()) == object_permissions.policy_to_dict(loaded)
+
+
 # ---- on, and the findings cannot be worked out: no policy ---------------------
 
 

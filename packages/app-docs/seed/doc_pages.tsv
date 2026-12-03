@@ -7129,6 +7129,13 @@ serious finding is now written back exactly as the file held it, mistake
 included. The engine reads it the same way, so no decision changes, and the
 finding stays reported until you fix the rule with your own save.
 
+The same holds for a misspelt top-level key with a serious finding (`rulez`,
+`admin_role`): an install writes the key back under the same name with the
+same value. The engine goes on ignoring it, so the rules under `rulez` still
+do not apply and the default admin roles still do; the finding and its alert
+stay until your own save writes the `rules` or `admin_roles` you meant. An
+unknown key whose finding is not serious is dropped by an install, as before.
+
 ### Not applying an allow that is wider than written
 
 `DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` (default: off; `1`, `true`, `yes`

@@ -179,6 +179,14 @@ def save_policy(
     holds whatever DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS says, and with
     it on it is also what keeps a stopped rule stopped.
 
+    The same goes for a top-level key the engine ignores with a SERIOUS
+    finding (a misspelt `rulez` or `admin_role`): it is written back under
+    the same name with the same value. `policy` cannot carry a key the
+    engine never read, so without this every such save would drop it, and
+    its finding and alert with it. The engine goes on ignoring it, so no
+    decision changes. An unknown key whose finding is not serious is
+    dropped, as always.
+
     A rule load_policy marked not_applied MUST be written in its stored
     form: if that cannot be found again, nothing is written and ValueError
     is raised. A rule that is not marked and has no stored form with a
@@ -192,7 +200,7 @@ def save_policy(
     temp_path = path.with_name(f".{path.name}.tmp")
     payload = object_permissions.policy_to_dict(policy)
     if keep_stored_mistakes:
-        as_stored = _serious_rules_as_stored(base_dir)
+        as_stored, ignored_keys = _serious_mistakes_as_stored(base_dir)
         keys = [object_permissions.canonical_rule_key(rule) for rule in payload["rules"]]
         stopped = [index for index, rule in enumerate(policy.rules)
                    if rule.not_applied and rule.effect == "allow"]
@@ -210,34 +218,49 @@ def save_policy(
         for index in range(len(keys)):
             if index not in stopped and as_stored.get(keys[index]):
                 payload["rules"][index] = as_stored[keys[index]].pop(0)
+        for key, value in ignored_keys.items():
+            payload.setdefault(key, value)
 
     temp_path.write_text(_json_dump(payload))
     temp_path.replace(path)
     return path
 
 
-def _serious_rules_as_stored(base_dir: Path | str) -> dict[str | None, list[Any]]:
-    """{the rule as the engine reads it: [the rule as the file holds it, in
-    file order]} for the stored rules with a serious finding, allow or deny.
-    Empty when there is no stored policy or it cannot be judged."""
+def _serious_mistakes_as_stored(
+    base_dir: Path | str,
+) -> tuple[dict[str | None, list[Any]], dict[str, Any]]:
+    """What the stored file holds with a serious finding, as the file holds it:
+
+    - {the rule as the engine reads it: [the rule as stored, in file
+      order]} for the rules, allow or deny;
+    - {key: value} for the top-level keys the engine ignores (`rulez`,
+      `admin_role`).
+
+    Both empty when there is no stored policy or it cannot be judged."""
     found: dict[str | None, list[Any]] = {}
+    ignored_keys: dict[str, Any] = {}
     try:
         stored = read_stored_payload(base_dir)
         if stored is None:
-            return found
-        indexes = sorted({
-            finding["index"]
+            return found, ignored_keys
+        serious = [
+            finding
             for finding in object_permissions.stored_policy_findings(stored, fail_closed=False)
-            if finding["serious"] and finding["index"] is not None
-        })
+            if finding["serious"]
+        ]
+        for finding in serious:
+            key = finding["key"]
+            if finding["index"] is None and key in stored and key not in object_permissions.POLICY_KEYS:
+                ignored_keys[key] = stored[key]
+        indexes = sorted({finding["index"] for finding in serious if finding["index"] is not None})
         for index in indexes:
             rule = stored["rules"][index]
             key = object_permissions.canonical_rule_key(rule)
             if key is not None:
                 found.setdefault(key, []).append(rule)
     except Exception:  # noqa: BLE001 -- nothing kept: a stopped rule then refuses the save
-        return {}
-    return found
+        return {}, {}
+    return found, ignored_keys
 
 
 def replace_policy(
