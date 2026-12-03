@@ -20,6 +20,48 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Access modes no longer open users' own objects to others
+
+Under the `public`, `registered` and `subscription` access modes, a site
+route pointing at a user's object (`u_<id>_<name>`) ran it for anyone the
+mode let in. The docs always said a user object is reachable only by its
+owner, the operator, or a rule naming it; now that holds in every mode.
+Others get 403 "user object is not shared with this caller" unless a rule
+names the object, for example
+`{"effect": "allow", "principal": "public", "actions": ["read", "execute"], "object_id": "u_42_report"}`.
+System and package objects are decided exactly as before.
+`POST /permissions/check` now answers for an object with the same decision
+the gate makes, so a preview can no longer say "allowed" where the request
+would be refused. (adc10de, ebdba2d)
+
+### DRON patterns mean the same in every engine
+
+A field's `validation.pattern` is now a DRON regular expression: a dialect
+Python and ECMAScript (browsers, JSON Schema validators) read alike, matched
+against the whole value. A package pattern outside it (lookbehind, inline
+flags, backreferences, `\b` and the like) is refused at install with the
+fix in the message; stored schemas keep working. `$` no longer matches
+before a trailing newline, `\d` and `\w` are ASCII, and `\s` is ECMAScript's
+white space, so three shipped fields that use `\s` now treat a few rare
+control and Unicode space characters as browsers do. The dialect is in
+docs/dron.md, "Regular expressions". (d3b12a0, 0b5372a, 8241b32)
+
+### Smaller changes
+
+- The sandbox launcher reports how a worker it reaped ended, so the
+  worker-death warning carries the exit status and the memory hint for
+  launcher-owned workers too. Replace the root-owned
+  `object_sandbox_launcher.py` and restart the launcher to get it; an older
+  launcher keeps working and reports "exit status unknown". (886f530)
+- A misspelt top-level policy key such as `rulez` or `admin_role` survives a
+  package install, so its finding and alert stay until it is fixed.
+  (e54d09f)
+- Seven more unreachable cross-origin cookie checks removed; a test pins the
+  global refusal for each route. (f204543)
+- `scripts/test_versions.sh` runs the CI Python versions locally in
+  containers, sharded: about 3 minutes a version instead of 15. (ef4bd9c)
+- Changelog and generated docs pages kept in step with each batch. (926ceaa)
+
 ### A collection's allow rules no longer open users' own objects
 
 A user's object (`u_<id>_<name>`) was checked as a member of the collection
