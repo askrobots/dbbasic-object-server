@@ -15912,16 +15912,62 @@ def _registry_refuses(user_id: str | None, asserted_account_id: str | None) -> b
     return object_identity.account_refuses(asserted_account_id, base_dir=base_dir)
 
 
+# (source, user id) -> monotonic time of the last ops row about it. Bounded,
+# so a stream of colliding identities can neither grow memory nor crowd the
+# login failures the lockout counts out of the ops log's capped window.
+IDENTITY_SOURCE_OPS_EVENT_SECONDS = 60.0
+_IDENTITY_SOURCE_OPS_SEEN: dict[tuple[str, str, str], float] = {}
+_IDENTITY_SOURCE_OPS_LOCK = threading.Lock()
+_IDENTITY_SOURCE_OPS_MAX = 1024
+
+
+def _note_identity_source_event(
+    event: str, principal: object_identity_sources.Principal, label: str | None = None
+) -> None:
+    """One AUTH ops row per (event, source, user id) a minute: the user id and
+    source only -- never the token or its hash. Never raises."""
+    key = (event, principal.source, principal.user_id)
+    now = time.monotonic()
+    with _IDENTITY_SOURCE_OPS_LOCK:
+        last = _IDENTITY_SOURCE_OPS_SEEN.get(key)
+        if last is not None and now - last < IDENTITY_SOURCE_OPS_EVENT_SECONDS:
+            return
+        if key not in _IDENTITY_SOURCE_OPS_SEEN and len(_IDENTITY_SOURCE_OPS_SEEN) >= _IDENTITY_SOURCE_OPS_MAX:
+            _IDENTITY_SOURCE_OPS_SEEN.pop(next(iter(_IDENTITY_SOURCE_OPS_SEEN)))
+        _IDENTITY_SOURCE_OPS_SEEN.pop(key, None)
+        _IDENTITY_SOURCE_OPS_SEEN[key] = now
+    _append_ops_auth_event(
+        event,
+        user_id=principal.user_id,
+        method=f"identity_source:{principal.source}",
+        label=label,
+    )
+
+
+def _identity_source_collides(principal: object_identity_sources.Principal) -> bool:
+    """True when a local user has this user id and is not linked to this
+    source (users.tsv `identity_source`): the upstream would otherwise act as
+    that local user -- their u_<id>_ objects, grants and shares. Raises
+    OSError when users.tsv cannot be read."""
+    record = object_identity.user_record(principal.user_id, base_dir=_data_dir())
+    return record is not None and record.identity_source != principal.source
+
+
 def _subject_for_principal(
     principal: object_identity_sources.Principal,
 ) -> object_permissions.PermissionSubject | None:
     """The same subject shape a session or trusted-header user gets.
 
-    A user id the local registry knows and has disabled is refused, exactly
-    as the trusted-header path refuses it: the upstream's say-so does not
-    outrank this box's registry. So is one whose local account, or the
-    account the upstream names, is disabled here (_registry_refuses).
+    A user id that names a local user is refused unless that user is linked
+    to this source (_identity_source_collides); the refusal is an ops-log
+    row. A user id the local registry knows and has disabled is refused,
+    exactly as the trusted-header path refuses it: the upstream's say-so
+    does not outrank this box's registry. So is one whose local account, or
+    the account the upstream names, is disabled here (_registry_refuses).
     """
+    if _identity_source_collides(principal):
+        _note_identity_source_event("identity_source_collision", principal)
+        return None
     if _registry_refuses(principal.user_id, principal.account_id):
         return None
     return _with_shared_records(

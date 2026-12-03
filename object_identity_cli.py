@@ -66,6 +66,21 @@ def main(argv: list[str] | None = None) -> int:
     create_user.add_argument("--display-name")
     create_user.add_argument("--account-id")
     create_user.add_argument("--roles", help="comma-separated roles")
+    create_user.add_argument(
+        "--identity-source",
+        help="link this user to an identity source by name (e.g. http_verify) so that "
+        "source's identity for the same user id is accepted as this user",
+    )
+
+    set_identity_source = subcommands.add_parser(
+        "set-identity-source",
+        help="link a user to an identity source (or --unlink); unlinked users refuse "
+        "remote identities naming their id",
+    )
+    set_identity_source.add_argument("--user-id", required=True)
+    link = set_identity_source.add_mutually_exclusive_group(required=True)
+    link.add_argument("--source", help="identity source name, e.g. http_verify")
+    link.add_argument("--unlink", action="store_true")
 
     create_superuser = subcommands.add_parser(
         "create-superuser",
@@ -150,6 +165,17 @@ def main(argv: list[str] | None = None) -> int:
                 base_dir=base_dir,
             )
             print(f"Created user {user['user_id']}")
+            return 0
+
+        if args.command == "set-identity-source":
+            user = object_identity.set_user_identity_source(
+                args.user_id, None if args.unlink else args.source, base_dir=base_dir
+            )
+            print(
+                f"User {user['user_id']} linked to identity source {user['identity_source']}"
+                if user["identity_source"]
+                else f"User {user['user_id']} is not linked to any identity source"
+            )
             return 0
 
         if args.command == "create-superuser":
@@ -269,6 +295,8 @@ def _user_payload(args: argparse.Namespace, *, roles: list[str]) -> dict[str, ob
         payload["display_name"] = args.display_name
     if args.account_id:
         payload["account_id"] = args.account_id
+    if getattr(args, "identity_source", None):
+        payload["identity_source"] = args.identity_source
     return payload
 
 

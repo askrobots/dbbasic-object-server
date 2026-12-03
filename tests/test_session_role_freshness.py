@@ -528,6 +528,8 @@ def test_a_remote_user_disabled_or_stripped_here_is_refused_on_the_next_request(
     """The local registry still outranks the upstream, inside the cache TTL."""
     upstream.answers["Token remote-7"] = {"user_id": 7, "roles": ["staff"]}
     add_user("7", [])
+    assert remote_who("remote-7") == (None, [])  # a local user, not linked: refused
+    object_identity.set_user_identity_source("7", upstream.source.name, base_dir=data)
     assert remote_who("remote-7") == ("7", ["staff"])  # local row roles do not cap upstream roles
     object_identity._update_user("7", lambda u: replace(u, status="disabled"), base_dir=data, now=None)
     assert remote_who("remote-7") == (None, [])

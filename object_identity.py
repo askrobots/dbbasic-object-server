@@ -78,6 +78,12 @@ USER_FIELDS = (
     "subscriptions",
     "created_at",
     "updated_at",
+    # The identity source (object_identity_sources, e.g. "http_verify") this
+    # local user is the same person as. Empty -- the default -- means the
+    # row is local only: a remote identity naming this user id is refused,
+    # because the upstream's numeric ids and this registry's ids share the
+    # u_<id>_ namespace, roles and grants. Set by an operator only.
+    "identity_source",
 )
 SESSION_FIELDS = (
     "session_id",
@@ -159,6 +165,8 @@ class UserRecord(NamedTuple):
     roles: tuple[str, ...] | None
     account_id: str | None = None
     subscriptions: tuple[str, ...] | None = None
+    # The identity source the row is linked to (USER_FIELDS), or None.
+    identity_source: str | None = None
 
 
 class AccountRecord(NamedTuple):
@@ -294,6 +302,7 @@ class IdentityUser:
     subscriptions: tuple[str, ...]
     created_at: str
     updated_at: str
+    identity_source: str | None = None
 
     def public_payload(self) -> dict[str, Any]:
         return {
@@ -306,6 +315,7 @@ class IdentityUser:
             "subscriptions": list(self.subscriptions),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "identity_source": self.identity_source,
         }
 
     def is_active(self) -> bool:
@@ -729,6 +739,7 @@ def create_user(
         subscriptions=_string_tuple(payload.get("subscriptions", ()), "subscriptions"),
         created_at=created_at,
         updated_at=created_at,
+        identity_source=_optional_identity_id(payload.get("identity_source"), "identity_source"),
     )
 
     path = users_path(base_dir)
@@ -931,6 +942,26 @@ def set_user_roles(
         now=now,
     )
     return {"user": found.public_payload(), "sessions_revoked": revoked}
+
+
+def set_user_identity_source(
+    user_id: str,
+    source: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Link a local user to an identity source by name (None or "" unlinks).
+
+    Linked, a remote identity from that source naming this user id is
+    accepted as this user (still subject to the row's status and account);
+    unlinked, it is refused. Nothing else about the user changes.
+    """
+    linked = _optional_identity_id(source, "identity_source")
+    found = _update_user(
+        user_id, lambda user: replace(user, identity_source=linked), base_dir=base_dir, now=now
+    )
+    return found.public_payload()
 
 
 def offboard_user(
@@ -1657,7 +1688,10 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
                 continue
             try:
                 user = _user_from_row(row)
-                record = UserRecord(user.is_active(), user.roles, user.account_id, user.subscriptions)
+                record = UserRecord(
+                    user.is_active(), user.roles, user.account_id, user.subscriptions,
+                    user.identity_source,
+                )
             except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
                 record = UserRecord(False, None)
             earlier = standings.get(user_id)
@@ -1667,6 +1701,9 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
                     _both(earlier.roles, record.roles),
                     earlier.account_id if earlier.account_id == record.account_id else None,
                     _both(earlier.subscriptions, record.subscriptions),
+                    earlier.identity_source
+                    if earlier.identity_source == record.identity_source
+                    else None,
                 )
             standings[user_id] = record
     return standings
@@ -1794,6 +1831,7 @@ def _user_from_row(row: Mapping[str, str]) -> IdentityUser:
         subscriptions=_json_string_tuple(row.get("subscriptions", "[]"), "subscriptions"),
         created_at=created_at,
         updated_at=updated_at,
+        identity_source=_optional_identity_id(row.get("identity_source"), "identity_source"),
     )
 
 
@@ -1852,6 +1890,7 @@ def _user_to_row(user: IdentityUser) -> dict[str, str]:
         "subscriptions": json.dumps(list(user.subscriptions), separators=(",", ":")),
         "created_at": user.created_at,
         "updated_at": user.updated_at,
+        "identity_source": user.identity_source or "",
     }
 
 

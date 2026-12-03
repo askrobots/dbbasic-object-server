@@ -574,8 +574,25 @@ A principal becomes the same `PermissionSubject` a session user gets (user
 id, account id, roles, then project grants and record shares), so the
 permission engine, owner fallback, audit log and the `_identity` an object
 sees treat it exactly like a local user; `GET /identity` reports
-`auth.method` as `identity_source:<name>`. A user id the local registry
-knows and has disabled is refused, as for trusted headers.
+`auth.method` as `identity_source:<name>`.
+
+**A remote identity may not take over a local user.** When the upstream's
+`user_id` names a user in this box's registry (`users.tsv`; users are keyed
+by user id here, and the verify answer carries no email), the identity is
+refused unless that local user is explicitly linked to the source -- the
+user's `identity_source` field equals the source name (`http_verify`).
+Unlinked is the default for every user. Link one with
+`identity_source` in `POST /identity/users`, or from the shell:
+
+```text
+python -m object_identity_cli set-identity-source --user-id 7 --source http_verify
+python -m object_identity_cli set-identity-source --user-id 7 --unlink
+```
+
+A refusal is an `auth` ops-log row, `event: identity_source_collision`, with
+the user id and `auth_method: identity_source:<name>` (never the token or its
+hash), at most one a minute per source and user id. A linked user id the
+local registry has disabled is refused too, as for trusted headers.
 
 **A source can never make anyone admin.** `admin`, `superuser` and every
 role in the policy's `admin_roles` are stripped from what a source says
@@ -693,9 +710,10 @@ credential is sent to it, and whatever it answers for this audience is
 believed. Only `https` URLs (or `http` to loopback) are accepted; anything
 else configures no source.
 
-Because the verify service's user ids share the numeric id space with the
-local identity registry, a box should use one or the other as the owner of
-`u_<id>_` objects, not both.
+The verify service's user ids share the id space with the local identity
+registry (and so the `u_<id>_` objects, grants and shares). A box can use
+both only for ids that do not collide, or for local users an operator has
+linked to the source (above).
 
 The server can also mint DBBASIC identity sessions:
 
@@ -880,7 +898,8 @@ Users from an identity source (above) have no local session and no stored
 roles here: their roles are the upstream's latest answer, trusted for
 `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s by default, at most 3600), or
 until `POST /admin/identity/sources/forget` drops it. That TTL is the bound on
-a role the upstream removed. A local row for the same id that is disabled,
+a role the upstream removed. A local row for the same id refuses them unless it
+is linked to the source (`identity_source`, above). A linked row that is disabled,
 or that names a local account that is disabled, refuses them on the next
 request, and so does an account id the upstream names when that account has
 a local row that is disabled; local roles do not cap or add to theirs. The

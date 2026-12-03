@@ -632,6 +632,14 @@ password before creating the user, replacing any such row, and take it back
 if creating the user then fails, so no admin is left without the password
 that was chosen for it.
 
+An optional `identity_source` (a source name such as `http_verify`; default
+none) links the user to an [identity source](permissions-model.md#identity-sources):
+only a linked user may be signed in by that source's answer for the same user
+id. Every user payload carries `identity_source` (`null` when unlinked). The
+shell sets or clears it on an existing user with
+`python -m object_identity_cli set-identity-source --user-id 7 --source http_verify`
+(or `--unlink`).
+
 Single-record reads are:
 
 ```http

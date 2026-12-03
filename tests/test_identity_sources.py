@@ -658,6 +658,106 @@ def test_a_good_source_says_nothing_at_startup(monkeypatch, capsys, stub):
     assert "Identity source" not in capsys.readouterr().err
 
 
+# --- a remote identity naming a local user -----------------------------------
+
+import object_identity  # noqa: E402
+import object_identity_cli  # noqa: E402
+import object_ops_log  # noqa: E402
+
+
+def _data(box):
+    return box.parent / "data"
+
+
+def _collisions(box):
+    return object_ops_log.read_events(
+        base_dir=_data(box), kind=object_ops_log.AUTH, event="identity_source_collision"
+    )
+
+
+@pytest.fixture
+def fresh_ops_throttle(monkeypatch):
+    monkeypatch.setattr(object_server, "_IDENTITY_SOURCE_OPS_SEEN", {})
+
+
+def test_a_remote_identity_naming_an_unlinked_local_user_is_refused(box, stub, fresh_ops_throttle):
+    object_identity.create_user({"user_id": "1", "roles": ["editor"]}, base_dir=_data(box))
+    _, _, payload = request("/identity", headers=tok("tok-user-1"))
+    assert payload["subject"]["user_id"] is None
+    assert request("/objects", query_string="format=json", headers=tok("tok-user-1"))[0] == 401
+    # Someone else from the same source is unaffected.
+    assert request("/identity", headers=tok("tok-user-2"))[2]["subject"]["user_id"] == "2"
+
+    events = _collisions(box)
+    assert len(events) == 1  # the second refusal inside a minute is not another row
+    [event] = events
+    assert event["user_id"] == "1" and event["auth_method"] == "identity_source:http_verify"
+    dumped = json.dumps(event)
+    assert "tok-user-1" not in dumped
+    assert object_identity_sources.HttpVerifySource.cache_key("Token tok-user-1") not in dumped
+
+
+def test_a_local_user_linked_to_the_source_is_accepted(box, stub):
+    object_identity.create_user(
+        {"user_id": "1", "identity_source": "http_verify"}, base_dir=_data(box)
+    )
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] == "1"
+    assert _collisions(box) == []
+
+
+def test_a_link_to_another_source_or_an_unlink_refuses(box, stub, fresh_ops_throttle):
+    object_identity.create_user({"user_id": "1", "identity_source": "other_idp"}, base_dir=_data(box))
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
+    object_identity.set_user_identity_source("1", "http_verify", base_dir=_data(box))
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] == "1"
+    object_identity.set_user_identity_source("1", None, base_dir=_data(box))
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
+
+
+def test_duplicate_rows_that_disagree_are_not_linked(box, stub):
+    data = _data(box)
+    object_identity.create_user({"user_id": "1", "identity_source": "http_verify"}, base_dir=data)
+    path = object_identity.users_path(data)
+    lines = path.read_text().splitlines()
+    lines.append(lines[1].rsplit("\t", 1)[0] + "\t")  # same user, no link
+    path.write_text("\n".join(lines) + "\n")
+    assert object_identity.user_record("1", base_dir=data).identity_source is None
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
+
+
+def test_a_remote_user_cannot_stamp_records_as_an_unlinked_local_user(box, stub):
+    object_identity.create_user({"user_id": "1"}, base_dir=_data(box))
+    assert object_server._signed_in_user_id({"authorization": "Token tok-user-1"}) is None
+
+
+def test_users_file_without_the_column_reads_as_unlinked(tmp_path):
+    path = object_identity.users_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    header = [f for f in object_identity.USER_FIELDS if f != "identity_source"]
+    path.write_text(
+        "\t".join(header) + "\n"
+        + "\t".join(["7", "", "", "", "active", "[]", "[]",
+                     "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]) + "\n"
+    )
+    record = object_identity.user_record("7", base_dir=tmp_path)
+    assert record.active and record.identity_source is None
+    assert object_identity.get_user("7", base_dir=tmp_path)["identity_source"] is None
+
+
+def test_cli_links_and_unlinks(tmp_path, capsys):
+    base = ["--data-dir", str(tmp_path)]
+    assert object_identity_cli.main(base + ["create-user", "--user-id", "7",
+                                            "--identity-source", "http_verify"]) == 0
+    assert object_identity.user_record("7", base_dir=tmp_path).identity_source == "http_verify"
+    assert object_identity_cli.main(base + ["set-identity-source", "--user-id", "7", "--unlink"]) == 0
+    assert object_identity.user_record("7", base_dir=tmp_path).identity_source is None
+    assert object_identity_cli.main(base + ["set-identity-source", "--user-id", "7",
+                                            "--source", "http_verify"]) == 0
+    assert "linked to identity source http_verify" in capsys.readouterr().out
+    assert object_identity_cli.main(base + ["set-identity-source", "--user-id", "7",
+                                            "--source", "../x"]) == 1
+
+
 # --- per-user objects ---------------------------------------------------------
 
 HELLO = "def GET(request):\n    return {'hello': 'v1'}\n"
