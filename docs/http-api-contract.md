@@ -2774,7 +2774,14 @@ the field's type refuses is `400` with `"code": "invalid_filter"` and the
 offending name in `"param"`. The ordered operators compare date and datetime
 values as UTC instants (no offset is UTC, a date alone is UTC midnight), so
 `?created_at.gte=2026-01-01` matches the server's `...Z` stamps; a row whose
-value is blank matches no ordered filter. In particular **there is no `?search=` parameter**:
+value is blank matches no ordered filter.
+Whether a field may be read can also differ from
+row to row (an own-rows rule with no field list beside a role rule that lists
+fields, or a schema field hidden from a row's owner): a filter on a field
+matches a row only when the caller may read that field on that row, so a row
+that comes back with the field removed is never in a filter's answer, whatever
+the operator (`ne` included). An admin role is not narrowed this way.
+In particular **there is no `?search=` parameter**:
 `GET /collections/contacts/records?search=ann` is refused as an unknown field,
 and the error says so. Text search is a separate route,
 `GET /api/search?q=ann&collections=contacts`, over the fields the schema lists

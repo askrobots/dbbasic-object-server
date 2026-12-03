@@ -10803,6 +10803,20 @@ async def _handle_collection_records_get(
             return
 
     if normalized_where:
+        if enforced:
+            # Which fields may be filtered on was decided above for the
+            # collection as a whole; what a caller may see is decided per
+            # row. A row whose filtered field this caller cannot read on
+            # THAT row never matches, so the filter cannot tell them the
+            # value the row's redaction hides.
+            records = _rows_with_readable_fields(
+                records,
+                normalized_where.keys(),
+                collection=collection,
+                subject=permission_check["subject"],
+                policy=permission_check["policy"],
+                now=row_read.now if row_read is not None else None,
+            )
         # The field filter: an ADDITIONAL AND over the row filter's own
         # output only (never the original `records`), which is what
         # structurally guarantees it can narrow the readable set but
@@ -15367,6 +15381,55 @@ def _filter_records_for_permission(
         else:
             allowed_records.append(dict(record))
     return allowed_records
+
+
+def _rows_with_readable_fields(
+    records: list[dict[str, str]],
+    field_names,
+    *,
+    collection: str,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Keep only the rows on which `subject` may read every one of
+    `field_names`, by the same read decision and redaction a GET of each
+    row makes.
+
+    A field filter is checked for the collection as a whole first
+    (_filterable_field_predicate), but redaction is per row: an own-rows
+    rule with no field list beside a role rule with one leaves a field
+    readable on the caller's rows and hidden on the rest. Matching the
+    filter against a row the caller sees with the field removed would
+    answer "this row's hidden value is X" by whether the row came back.
+
+    Admins keep the bypass _filterable_field_predicate gives them.
+    """
+    if object_permissions.subject_has_admin_role(subject, policy):
+        return records
+    names = set(field_names)
+    kept: list[dict[str, str]] = []
+    for record in records:
+        decision = object_permissions.check_permission(
+            subject,
+            object_permissions.READ,
+            policy=policy,
+            collection=collection,
+            record=record,
+            now=now,
+        )
+        if not decision.allowed:
+            continue
+        # A filtered field the row does not store is still judged: present
+        # it (empty) so redaction says whether it would be shown.
+        probe = {name: "" for name in names}
+        probe.update(record)
+        visible = _apply_record_field_policy(
+            probe, decision, collection=collection, subject=subject, policy=policy
+        )
+        if names.issubset(visible.keys()):
+            kept.append(record)
+    return kept
 
 
 def _redact_records_for_permission(
