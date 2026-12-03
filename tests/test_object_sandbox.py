@@ -759,6 +759,60 @@ def test_a_refill_in_flight_at_shutdown_leaves_no_spare_behind(monkeypatch):
     assert pool._idle == []
 
 
+class _PausingLock:
+    """The pool's lock, except that the refill thread is held back just before
+    its ``pause_at``-th hold until the test lets it go."""
+
+    def __init__(self, pause_at):
+        import threading
+
+        self._inner = threading.Lock()
+        self._pause_at = pause_at
+        self._holds = 0
+        self.release = threading.Event()
+
+    def __enter__(self):
+        import threading
+
+        if threading.current_thread().name == "dbbasic-sandbox-refill":
+            self._holds += 1
+            if self._holds == self._pause_at:
+                self.release.wait(5)
+        self._inner.acquire()
+
+    def __exit__(self, *exc):
+        self._inner.release()
+
+
+def test_a_spare_taken_just_as_the_refill_finishes_is_still_replaced(monkeypatch):
+    """The refill thread decided it was done (the pool was full) and had not
+    yet cleared its "refilling" flag when a request took the spare: that
+    request saw a refill "still running", started none, and the pool stayed
+    empty until a later request paid for a cold start. On a free-threaded
+    build the window is hit often enough to have failed CI (the test above)."""
+    import threading
+
+    pool = _fake_pool(monkeypatch, 1)
+    _FakeWorker.gate.set()
+    pausing = _PausingLock(pause_at=4)  # holds: top of the loop, append, top again (done), flag cleared
+    pool._lock = pausing
+    decided = threading.Event()
+    target = pool._target_size
+
+    def sized():
+        if threading.current_thread().name == "dbbasic-sandbox-refill" and pool._idle:
+            decided.set()  # the refill thread is looking at a full pool: it stops
+        return target()
+
+    pool._target_size = sized
+    pool.acquire()  # cold start; the refill thread then fills the pool and stops
+    assert decided.wait(5)
+    pool.acquire()  # takes that spare, in the window before the flag is cleared
+    pausing.release.set()
+    assert _wait_for(lambda: len(pool._idle) == 1), "the spare taken was never replaced"
+    pool.shutdown()
+
+
 def _boot_and_run(source, object_id="u_7_probe", memory=512 * 1024 * 1024):
     proc = _raw_worker()
     try:

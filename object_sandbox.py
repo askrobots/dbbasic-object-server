@@ -1838,10 +1838,20 @@ class _SandboxPool:
                          name="dbbasic-sandbox-refill", daemon=True).start()
 
     def _replenish(self, config: dict[str, Any], generation: int) -> None:
+        stopped = False
         try:
             while True:
                 with self._lock:
                     if generation != self._generation or len(self._idle) >= self._target_size():
+                        # Deciding to stop and clearing the flag are one hold
+                        # of the lock: a request that takes the spare this
+                        # moment must either see the refill still running (it
+                        # re-checks the count) or see it finished (and start
+                        # one), never "running" for a thread that has already
+                        # decided it is done, which left the pool short.
+                        if generation == self._generation:
+                            self._refilling = False
+                        stopped = True
                         return
                 try:
                     spare = _Worker(config, launched=config["separated"])
@@ -1854,9 +1864,10 @@ class _SandboxPool:
                 spare.kill()
                 return
         finally:
-            with self._lock:
-                if generation == self._generation:
-                    self._refilling = False
+            if not stopped:
+                with self._lock:
+                    if generation == self._generation:
+                        self._refilling = False
 
     def shutdown(self) -> None:
         with self._lock:
