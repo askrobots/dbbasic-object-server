@@ -1783,7 +1783,14 @@ the relation check and the record API would otherwise have checked:
   enforcement on. Ask it inside the action too, from the rules that already
   name the roles (`object_corrections.staff_refusal(access, object_id,
   doing=...)` counts only role grants, admins and denies), so it holds with
-  enforcement off and a plain user is refused.
+  enforcement off and a plain user is refused. Where only some of the
+  action's roles may do the expensive part, ask
+  `object_corrections.role_grants(access, action, collection=...,
+  record=...)`: the same role-only question for any action, with the owner
+  fallback off, so owning the row never reads as holding the role.
+  app-disputes' resolve action pays out only for a role that may update
+  every dispute (manager, owner), while a cashier may close their own as
+  `no_action`.
 - **The record's state.** Only the states the action is for: a counter
   payment only for an issued invoice (not a draft, a void, a quote or a
   credit note) with money open, whichever way the record was named.
@@ -1795,7 +1802,12 @@ the relation check and the record API would otherwise have checked:
   (`object_corrections.denied_by_rule`), and do not widen the role's read
   grants to make the lookup work. Either way a refused record gets the
   answer a missing one gets, without echoing the id, so the action is no
-  oracle for ids.
+  oracle for ids. When the action pays out of a record the caller may only
+  read, check that the records it combines belong together: app-disputes
+  pays out of an order only through that order's own bill and payments,
+  of the order's own account (`orders.invoice_id` is not a validated
+  pointer), instead of asking for an update right on the order that no
+  staff role should hold.
 - **Limits.** Anything the caller may do alone only up to a setting (a
   refund amount, a waste quantity) needs an approval above it that names
   the item it approves and is spent once; an approval that names no item is
