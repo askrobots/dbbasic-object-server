@@ -158,3 +158,40 @@ def test_a_grant_that_changed_after_it_was_judged_is_not_removed(tmp_path, monke
     status, _, payload = revoke(owner, grant_id)
     assert status == 409 and payload["code"] == "conflict"
     assert [row["id"] for row in grants(data_dir)] == [grant_id]
+
+
+def test_a_cross_origin_cookie_share_or_revoke_is_refused_by_the_global_check(tmp_path, monkeypatch):
+    """Neither handler has a cross-origin check of its own (the ones they
+    had could never run): app() refuses the request for every route, with
+    this status and body, before a handler is reached."""
+    data_dir, owner, _ = share_env(tmp_path, monkeypatch)
+    grant_id = grant(owner)
+    cookie = ("cookie", f"dbbasic_session={owner}")
+    body = json.dumps({"collection": "notes", "record_id": "n1", "user_id": "12"}).encode()
+
+    reached = []
+    for name in ("_handle_share", "_handle_share_revoke"):
+        real = getattr(object_server, name)
+
+        async def spy(*args, _real=real, _name=name, **kwargs):
+            reached.append(_name)
+            return await _real(*args, **kwargs)
+
+        monkeypatch.setattr(object_server, name, spy)
+
+    for origin in (("origin", "https://evil.example.com"), ("referer", "https://evil.example.com/page")):
+        headers = [cookie, ("host", "desk.example.com"), origin]
+        for path, method, sent in (("/api/share", "POST", body), (f"/api/share/{grant_id}", "DELETE", b"")):
+            status, _, payload = request(path, method=method, body=sent, headers=headers)
+            assert status == 403
+            assert payload == {"status": "error", "error": "Cross-origin cookie request rejected"}
+    assert reached == []
+    assert [row["id"] for row in grants(data_dir)] == [grant_id]
+
+    # The same cookie from the box's own origin is the owner at work.
+    same = [cookie, ("host", "desk.example.com"), ("origin", "https://desk.example.com")]
+    status, _, payload = request("/api/share", method="POST", body=body, headers=same)
+    assert status == 201, payload
+    status, _, payload = request(f"/api/share/{grant_id}", method="DELETE", headers=same)
+    assert (status, payload) == (200, {"status": "ok"})
+    assert reached == ["_handle_share", "_handle_share_revoke"]

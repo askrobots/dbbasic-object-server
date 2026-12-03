@@ -8733,13 +8733,9 @@ async def _handle_share(send, method: str, query, body: bytes, headers: dict[str
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
         return
 
-    if (
-        _session_cookie_token(headers)
-        and not _authorization_token(headers)
-        and not _cookie_request_origin_allowed(headers)
-    ):
-        await _send_json(send, {"status": "error", "error": "Cross-origin cookie writes are not allowed."}, status=403)
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     payload = _parse_json_body(body) or {}
     collection = str(payload.get("collection") or "").strip()
@@ -8790,13 +8786,9 @@ async def _handle_share_revoke(send, method: str, grant_id: str, headers: dict[s
     if requester is None:
         await _send_json(send, {"status": "error", "error": "Sharing requires a signed-in session."}, status=401)
         return
-    if (
-        _session_cookie_token(headers)
-        and not _authorization_token(headers)
-        and not _cookie_request_origin_allowed(headers)
-    ):
-        await _send_json(send, {"status": "error", "error": "Cross-origin cookie writes are not allowed."}, status=403)
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
     if not grant_id or "/" in grant_id:
         await _send_json(send, {"status": "error", "error": "Invalid grant id"}, status=400)
         return
