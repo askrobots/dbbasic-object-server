@@ -164,9 +164,10 @@ def test_reinstalling_preserves_the_operators_mute(package):
 
 def test_reinstalling_updates_a_changed_declaration(package):
     install(package)
+    # nav_id left out (DRON refuses a blank one) clears the door
     write_manifest(package, version="1.1.0", attention=[{
-        **MANIFEST["attention"][0], "label": "Renamed", "path": "/elsewhere",
-        "nav_id": "", "group": "System", "severity": "urgent"}])
+        **{k: v for k, v in MANIFEST["attention"][0].items() if k != "nav_id"},
+        "label": "Renamed", "path": "/elsewhere", "group": "System", "severity": "urgent"}])
     result = install(package, allow_replace=True)
 
     assert result["attention"][0]["action"] == "update"

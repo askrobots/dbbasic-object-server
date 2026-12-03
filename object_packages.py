@@ -1105,7 +1105,7 @@ def _refuse_loose_manifest_values(package_id: str, payload: Mapping[str, Any]) -
     for where, entry in entries("nav"):
         check_text(where, entry, "blurb", blank_ok=True)
         check_text(where, entry, "group", blank_ok=True)
-        if "order" in entry and (isinstance(entry["order"], bool) or not isinstance(entry["order"], int)):
+        if "order" in entry and (entry["order"] is None or entry["order"] == ""):
             refuse(where, f"order must be a whole number such as 10, not {entry['order']!r} "
                           "(leave the key out for the default)")
         if "surface" in entry:
