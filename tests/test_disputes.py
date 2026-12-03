@@ -692,6 +692,9 @@ def test_the_review_freeze_is_named_as_a_decision_rather_than_forgotten():
 # writer typed. So mallory raised a dispute of her own about the shop's payment
 # and resolved it: the refund came off the shop's payment, or the credit --
 # measured against what the shop was paid -- landed in her own wallet.
+# Mallory is a cashier: owning the dispute no longer lets anybody pay one out
+# (that takes a role that may update every dispute), so each is refused at
+# that gate. What a manager may pay out from is tested further down.
 
 def _mallorys_dispute(data_dir, **fields):
     record = {"order_id": "", "customer_email": "mallory", "opened_by": "mallory",
@@ -705,8 +708,7 @@ def test_a_dispute_naming_somebody_elses_payment_refunds_nothing(tmp_path, monke
     _mallorys_dispute(data_dir, payment_id="pay-1")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="refund",
                       amount_cents="1200", _identity={"user_id": "mallory", "roles": ["cashier"]})
-    assert refused["status"] == 409
-    assert "No payment to refund against" in refused["error"]
+    assert refused["status"] == 403 and refused["code"] == "payout_needs_manager"
     assert refunds(data_dir) == []
     assert object_records.get_collection_record(
         "disputes", "dis-m", base_dir=data_dir)["status"] == "open"
@@ -721,7 +723,7 @@ def test_a_dispute_about_an_order_whose_invoice_is_somebody_elses_refunds_nothin
     _mallorys_dispute(data_dir, order_id="ord-m", kind="delivery")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="refund",
                       amount_cents="1200", _identity={"user_id": "mallory", "roles": ["cashier"]})
-    assert refused["status"] == 409
+    assert refused["status"] == 403
     assert refunds(data_dir) == []
 
 
@@ -733,8 +735,7 @@ def test_credit_is_not_measured_in_somebody_elses_money(tmp_path, monkeypatch):
     _mallorys_dispute(data_dir, payment_id="pay-1")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="credit",
                       amount_cents="3600", _identity={"user_id": "mallory", "roles": ["cashier"]})
-    assert refused["status"] == 409 and refused["code"] == "credit_over_ceiling"
-    assert refused["ceiling_cents"] == "0"
+    assert refused["status"] == 403 and refused["code"] == "payout_needs_manager"
     assert entries(data_dir) == []
 
 
@@ -746,7 +747,7 @@ def test_a_replacement_of_somebody_elses_order_is_not_raised(tmp_path, monkeypat
     _mallorys_dispute(data_dir, order_id="ord-1", kind="delivery")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="replacement",
                       _identity={"user_id": "mallory", "roles": ["cashier"]})
-    assert refused["status"] == 409
+    assert refused["status"] == 403
     assert [row["id"] for row in orders(data_dir)] == ["ord-1"]
 
 
@@ -768,11 +769,11 @@ def test_the_shop_still_compensates_its_own_payment(tmp_path, monkeypatch):
 
 def test_a_cashier_closes_a_dispute_of_their_own_but_cannot_pay_out_under_the_shipped_rules(
         tmp_path, monkeypatch):
-    """The bound on a payout is the resolver's own update rights on the order
-    and its payments, not the execute grant (which every staff role holds).
-    With the rules app-orders and app-payments really ship, only role:manager
-    may update a payment, so a cashier who owns the dispute can end it as
-    no_action but a refund or a credit is refused and writes nothing."""
+    """The execute grant (which every staff role holds) is not a payout
+    grant: a refund, replacement or credit needs a role that may update
+    every dispute, which the shipped rules give to manager and owner. So a
+    cashier who owns the dispute can end it as no_action but a refund or a
+    credit is refused and writes nothing."""
     data_dir, objects_root = shop_with_a_dispute(
         tmp_path, monkeypatch, payment_id="pay-1", owner_id="cara", opened_by="cara")
     install_rules(data_dir, "app-orders", "app-payments")
@@ -781,11 +782,10 @@ def test_a_cashier_closes_a_dispute_of_their_own_but_cannot_pay_out_under_the_sh
 
     refused = resolve(objects_root, dispute_id="dis-1", resolution_kind="refund",
                       amount_cents="1200", _identity=cashier)
-    assert refused["status"] == 409
-    assert "No payment to refund against" in refused["error"]
+    assert refused["status"] == 403 and refused["code"] == "payout_needs_manager"
     credit = resolve(objects_root, dispute_id="dis-1", resolution_kind="credit",
                      amount_cents="1200", _identity=cashier)
-    assert credit["status"] == 409
+    assert credit["status"] == 403
     assert refunds(data_dir) == [] and entries(data_dir) == []
     assert object_records.get_collection_record(
         "disputes", "dis-1", base_dir=data_dir)["status"] == "open"

@@ -74,9 +74,23 @@ closing the dispute, and one older than ten minutes is taken over.
 about (the dispute's payment, or the received payments on the order's
 invoice), less refunds against those payments and credits other disputes
 about the same order already issued -- money received, the same unit the
-refund ceiling is measured in. It used to have none: a 36.00 order could be
-resolved with 999,999.00 of spendable credit. An admin may go over it
-deliberately (`over_ceiling: true`), nobody by typo.
+refund ceiling is measured in, and never more than the order's own total.
+It used to have none: a 36.00 order could be resolved with 999,999.00 of
+spendable credit. An admin may go over it deliberately (`over_ceiling:
+true`), nobody by typo.
+
+**The action is the grant for the payout, so it checks its own scope.**
+Who: staff by role (object_corrections.staff_refusal); update on the
+dispute (its owner, or a manager or owner for any dispute); and for a
+refund, replacement or credit a ROLE that may update every dispute
+(object_corrections.role_grants), never just owning the row. What from:
+_scope reads the order as the caller (staff roles read every order), then
+checks under this action's authority that the order's bill and payments
+are the order's own account's and that a payment the dispute names is on
+that order. It used to ask for update on the order and its payments
+instead, which no shipped role holds on orders, so nobody but an admin
+could pay out a dispute about a shop order -- and the fix is not to give
+managers a general right to edit orders.
 
 The three rules about what a resolution must SAY are hook_disputes', and
 this object holds them by ASKING that hook in process -- twice: once
@@ -110,6 +124,10 @@ WITHDRAWN = "withdrawn"
 # RULES about them live in hook_disputes and are asked for, never copied.
 RESOLUTION_KINDS = ("refund", "replacement", "credit", "no_action")
 NEEDS_A_REASON = "no_action"
+# The endings that give something away. Only a role that may update EVERY
+# dispute (role:manager, role:owner in this package's rules) or an admin
+# may choose one; owning the dispute is not enough.
+PAYOUT_KINDS = ("refund", "replacement", "credit")
 
 
 def _base_dir():
@@ -176,50 +194,112 @@ def _rows(collection, base):
         return None
 
 
-def _order_of(base, dispute):
-    order_id = _text(dispute.get("order_id"))
-    if not order_id:
-        return {}
+def _int_or_none(value):
     try:
-        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
-        return object_records.get_collection_record("orders", order_id,
-                                                    base_dir=base)
-    except Exception:
-        return {}
+        return int(_text(value))
+    except ValueError:
+        return None
 
 
-def _payment_for(base, dispute, order):
+def _mismatch(what):
+    return {"status": 409, "code": "order_mismatch",
+            "error": (f"{what}, so nothing was issued and the dispute is still "
+                      f"open. A dispute pays out only from its own order and "
+                      f"that order's own bill and payments.")}
+
+
+def _no_order():
+    return {"status": 409, "code": "order_not_found",
+            "error": ("This dispute's order cannot be found, so there is "
+                      "nothing to pay out from; nothing was issued and the "
+                      "dispute is still open.")}
+
+
+def _scope(base, access, dispute):
+    """What a payout may come out of, read under this action's own checks.
+
+    Returns (order, payments, refusal). ``payments`` are the payments the
+    compensation may be measured against or refunded from.
+
+    The action is the grant (docs/package-authoring.md, "An action that is
+    the grant"): a manager resolves a dispute about a shop order without any
+    right to edit orders or the orders' bills, so this checks for itself
+    what that update right used to stand in for:
+
+    - the order is one the caller may READ (staff roles read every order;
+      a deny rule the box wrote for them still wins), read as the caller;
+    - the order and its bill are one account's: the bill the order names
+      belongs to the order's owner and, when it says which order it bills,
+      to this order -- orders.invoice_id is not a validated pointer, so an
+      order of one account could name another's bill;
+    - a payment counts only if it is on that bill and owned like it;
+    - a payment the dispute names must be one of those when the dispute
+      names an order, and one the caller may read when it names none.
+
+    A refused or missing record gets one answer, without the id.
+    """
+    payment_id = _text(dispute.get("payment_id"))
+    order = {}
+    payments = []
+    if _text(dispute.get("order_id")):
+        order = access.get("orders", _text(dispute.get("order_id")))
+        if order is None:
+            return {}, [], _no_order()
+        account = _text(order.get("owner_id"))
+        invoice_id = _text(order.get("invoice_id"))
+        if invoice_id:
+            try:
+                # access: the order's own bill, read under this action's authority after the staff and payout checks; its owner is compared with the order's below
+                invoice = object_records.get_collection_record(
+                    "invoices", invoice_id, base_dir=base)
+            except (object_records.RecordNotFoundError,
+                    object_records.InvalidRecordIdError,
+                    object_collections.CollectionNotFoundError):
+                invoice = {}
+            except Exception as exc:
+                raise Unreadable(f"invoices: {str(exc)[:120]}") from exc
+            if invoice:
+                if _text(invoice.get("owner_id")) != account:
+                    return {}, [], _mismatch(
+                        "This dispute's order and the bill it names belong to "
+                        "different accounts")
+                source = _text(invoice.get("source_order_id"))
+                if source and source != _text(order.get("id")):
+                    return {}, [], _mismatch(
+                        "The bill this dispute's order names is another "
+                        "order's bill")
+                payments = [row for row in _history(base, "payments")
+                            if _text(row.get("invoice_id")) == invoice_id
+                            and _text(row.get("owner_id")) == account
+                            and access.can("read", "payments", row)]
+        if payment_id:
+            named = [row for row in payments if _text(row.get("id")) == payment_id]
+            if not named:
+                return {}, [], _mismatch(
+                    "The payment this dispute names is not a payment on its "
+                    "order")
+            payments = named
+    elif payment_id:
+        payment = access.get("payments", payment_id)
+        payments = [payment] if payment is not None else []
+    return order, payments, None
+
+
+def _payment_for(dispute, payments):
     """The payment this refund compensates.
 
-    A payment dispute names its own payment and that wins outright -- the
-    customer is arguing about one charge and refunding a different one
-    would be a new problem. Otherwise the order points at an invoice and
-    payments point at the same invoice, which is the join app-shop's
-    checkout leaves behind; the earliest non-bounced payment wins,
+    A payment dispute names its own payment and that wins outright (_scope
+    has already narrowed ``payments`` to it) -- the customer is arguing
+    about one charge and refunding a different one would be a new problem.
+    Otherwise the earliest non-bounced payment on the order's bill wins,
     deterministically. Splitting one refund across several payments is
     deliberately NOT built here for the same reason app-returns does not
     build it: it needs a rule about which money goes back first, and
     inventing that rule inside a disputes action would be picking an
     accounting policy by accident.
     """
-    payment_id = _text(dispute.get("payment_id"))
-    if payment_id:
-        try:
-            # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
-            return object_records.get_collection_record("payments", payment_id,
-                                                        base_dir=base)
-        except Exception:
-            return None
-
-    invoice_id = _text(order.get("invoice_id"))
-    if not invoice_id:
-        return None
-    payments = _rows("payments", base)
-    if payments is None:
-        return None
     candidates = [row for row in payments
-                  if _text(row.get("invoice_id")) == invoice_id
-                  and _text(row.get("status") or "received") != "bounced"]
+                  if _text(row.get("status") or "received") != "bounced"]
     candidates.sort(key=lambda row: (_text(row.get("received_on")),
                                      _text(row.get("id"))))
     return candidates[0] if candidates else None
@@ -462,7 +542,9 @@ def POST(request):
     # object is the only gate -- it used to let any signed-in user close
     # (and compensate) anyone's dispute (bug-reports/2026-11-28-06-14-26).
     # Asked first, before even the already-resolved answer, which carries
-    # the resolution; refused reads exactly like missing.
+    # the resolution; refused reads exactly like missing. Under the
+    # shipped rules that is the dispute's owner, or role:manager or
+    # role:owner for any dispute.
     if not access.can("update", "disputes", dispute):
         return {"status": 404, "error": f"No such dispute: {dispute_id}"}
 
@@ -489,6 +571,22 @@ def POST(request):
         return {"status": 400,
                 "error": (f"Unknown resolution_kind {kind or '(blank)'!r}; "
                           f"expected one of {', '.join(RESOLUTION_KINDS)}.")}
+
+    # Who may GIVE something away. Updating the dispute is enough to close
+    # it as no_action; a refund, replacement or credit also needs a ROLE
+    # that may update every dispute (role:manager and role:owner in this
+    # package's rules) or an admin. A cashier holds update only on the
+    # disputes they opened, through the registered owner-row grant, which
+    # role_grants does not count. This, not a right to edit orders or
+    # payments, is the payout authority: what it pays out from is read and
+    # checked by _scope under this action's own authority.
+    if kind in PAYOUT_KINDS and not object_corrections.role_grants(
+            access, "update", collection="disputes", record=dispute):
+        return {"status": 403, "code": "payout_needs_manager",
+                "error": ("Only a manager or the owner may resolve a dispute "
+                          "with a refund, a replacement or store credit. You "
+                          "can close it as no_action with a reason, or ask a "
+                          "manager to settle it.")}
 
     # The same three rules the hook enforces, asked of the hook's own
     # checker rather than restated -- trusted server-side writes bypass
@@ -618,7 +716,7 @@ class Unreadable(Exception):
     pass
 
 
-def _credit_ceiling(base, dispute, order, access):
+def _credit_ceiling(base, dispute, order, payments):
     """The most store credit this dispute may issue: what the customer
     actually paid for the thing argued about, minus what has already gone
     back for it -- refunds against those payments, and credits issued by
@@ -626,30 +724,26 @@ def _credit_ceiling(base, dispute, order, access):
 
     The credit path used to have no ceiling at all (a 36.00 order was
     "resolved" with 999,999.00 of spendable credit). Measured in money
-    RECEIVED, not in orders.total_cents, on purpose: the money is what a
-    credit compensates, it is what the refund path's ceiling is measured in
-    (hook_refunds), and it needs no decision about what an order's total
-    includes. An order nobody has paid for has a ceiling of zero: it is
-    corrected by amending its invoice, not by handing out credit.
+    RECEIVED, on purpose: the money is what a credit compensates, it is
+    what the refund path's ceiling is measured in (hook_refunds). An order
+    nobody has paid for has a ceiling of zero: it is corrected by amending
+    its invoice, not by handing out credit. And never more than the order's
+    own total, when it states one: money received over the total (a double
+    payment) is the payment's to refund, not the dispute's to credit.
 
-    Only payments the resolver may act on count (_may_compensate): a
-    ceiling measured in somebody else's money let a dispute about their
-    payment credit the resolver's own wallet.
+    Only the payments _scope let through count: a ceiling measured in
+    somebody else's money let a dispute about their payment credit the
+    resolver's own wallet.
     """
     dispute_id = _text(dispute.get("id"))
     payment_id = _text(dispute.get("payment_id"))
-    invoice_id = _text(order.get("invoice_id"))
-    payments = _history(base, "payments")
-    if payment_id:
-        paid_with = [row for row in payments if _text(row.get("id")) == payment_id]
-    else:
-        paid_with = [row for row in payments
-                     if invoice_id and _text(row.get("invoice_id")) == invoice_id]
-    paid_with = [row for row in paid_with
-                 if _text(row.get("status") or "received") == "received"
-                 and _may_compensate(access, "payments", row)]
+    paid_with = [row for row in payments
+                 if _text(row.get("status") or "received") == "received"]
     payment_ids = {_text(row.get("id")) for row in paid_with}
     paid = sum(_cents(row.get("amount_cents")) for row in paid_with)
+    total = _int_or_none(order.get("total_cents")) if order else None
+    if total is not None and total > 0:
+        paid = min(paid, total)
 
     refunded = sum(_cents(row.get("amount_cents"))
                    for row in _history(base, "refunds")
@@ -674,32 +768,15 @@ def _truthy(value):
     return _text(value).lower() in ("true", "1", "yes", "on")
 
 
-def _may_compensate(access, collection, row):
-    """Whether the resolver may act on the order or payment this dispute's
-    compensation comes out of: the question the orders or payments API
-    would answer for an update of that row.
-
-    Being allowed to update the DISPUTE is not that. A dispute is the
-    resolver's own row, and the order, the payment and (through the
-    order's invoice_id, which is not a validated pointer at all) the
-    invoice it names were whatever its writer typed. A registered user
-    raised a dispute of her own naming somebody else's payment and
-    resolved it: a refund came off that payment, or store credit up to
-    what it paid landed in her own wallet. Asked here because every write
-    below is a trusted server-side write; disputes.json requires update
-    on order_id, shipment_id and payment_id over the API, which does not
-    reach rows written before it, or an order's invoice_id."""
-    return bool(row) and access.can("update", collection, row)
-
-
 def _compose_and_close(base, request, access, dispute, kind, note, claim):
     dispute_id = _text(dispute.get("id"))
-    order = _order_of(base, dispute)
-    if order and not _may_compensate(access, "orders", order):
-        # Refused reads exactly like no order: a replacement then has
-        # nothing to copy and a credit nothing to measure against.
-        order = {}
-    owner = (_text(dispute.get("owner_id"))
+    order, payments = {}, []
+    if kind in PAYOUT_KINDS:
+        order, payments, refusal = _scope(base, access, dispute)
+        if refusal:
+            return refusal
+    owner = (_text(order.get("owner_id"))
+             or _text(dispute.get("owner_id"))
              or _text(order.get("owner_id"))
              or _text((request.get("_identity") or {}).get("user_id")))
     actor_user = (_text((request.get("_identity") or {}).get("user_id"))
@@ -727,9 +804,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                         "error": ("A refund of nothing is not a refund: pass "
                                   "amount_cents, or resolve this as no_action "
                                   "with a reason if no money is going back.")}
-            payment = _payment_for(base, dispute, order)
-            if payment is not None and not _may_compensate(access, "payments", payment):
-                payment = None  # refused reads exactly like none to refund
+            payment = _payment_for(dispute, payments)
             if payment is None:
                 return {"status": 409,
                         "error": ("No payment to refund against. Money can "
@@ -743,7 +818,8 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                 "amount_cents": str(amount),
                 "reason": f"{_marker(dispute_id)} {note}".strip()[:300],
                 "refunded_on": when,
-                "owner_id": owner,
+                # The money's account, not whoever typed the dispute.
+                "owner_id": _text(payment.get("owner_id")) or owner,
             }
             # DEFER to the existing ceiling rather than growing a second
             # opinion about it, and surface its words unchanged so the
@@ -841,7 +917,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   "why."),
                         "missing_app": "app-billing"}
             try:
-                ceiling, basis = _credit_ceiling(base, dispute, order, access)
+                ceiling, basis = _credit_ceiling(base, dispute, order, payments)
             except Unreadable as exc:
                 return {"status": 503,
                         "error": (f"What was paid and already given back for "

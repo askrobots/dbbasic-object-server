@@ -169,9 +169,8 @@ def test_without_an_order_the_disputes_email_names_the_customer(tmp_path, monkey
 def test_a_signed_in_customer_cannot_credit_themselves_from_their_own_payment(
         tmp_path, monkeypatch):
     """A registered customer may write their own dispute, and may own the
-    payment row, but payments are not theirs to update (app-payments opts
-    the owner fallback out), so nothing they paid counts toward a ceiling
-    they can spend."""
+    payment row, but owning the dispute is not a payout grant: even with a
+    cashier's role they are refused before any ceiling is measured."""
     data_dir, root = td.setup_env(tmp_path, monkeypatch)
     # The rules these packages ship, installed as a real server has them:
     # the opt-out that matters is app-payments' owner_fallback deny.
@@ -198,7 +197,7 @@ def test_a_signed_in_customer_cannot_credit_themselves_from_their_own_payment(
                customer_email="cust", opened_by="cust", owner_id="cust")
     _wallet(data_dir, "wal-c", "cust")
     refused = _credit(root, amount_cents="3600", _identity={"user_id": "cust", "roles": ["cashier"]})
-    assert refused["status"] == 409 and refused["ceiling_cents"] == "0", refused
+    assert refused["status"] == 403 and refused["code"] == "payout_needs_manager", refused
     assert td.entries(data_dir) == []
 
 

@@ -662,21 +662,45 @@ def staff_refusal(access: Any, object_id: str, *, doing: str) -> dict | None:
     the server's enforcement setting and the box's access mode are. An
     unreadable policy refuses.
     """
+    if role_grants(access, "execute", object_id=object_id):
+        return None
+    return {"status": 403, "error": f"Only the shop's staff {doing}."}
+
+
+def role_grants(access: Any, action: str, *, object_id: str | None = None,
+                collection: str | None = None,
+                record: Mapping[str, Any] | None = None) -> bool:
+    """Does a ROLE grant (or admin) allow the caller ``action`` here?
+
+    The question staff_refusal asks, for any action: only the installed
+    rules whose principal is a role, plus every deny, under role-based
+    mode. A registered or public grant, an owner-row grant and the owner
+    fallback do not count, so "this cashier owns the row" never reads as
+    "this cashier holds the role that may act on every row". Signed-out
+    callers and an unreadable policy get False.
+    """
     policy = getattr(access, "policy", None)
     if policy is None or not getattr(access, "signed_in", False):
-        return {"status": 403, "error": f"Only the shop's staff {doing}."}
+        return False
+    # The owner fallback is switched off for this one question: a row the
+    # caller owns is not a role grant.
+    no_fallback = object_permissions.PermissionRule(
+        effect="deny", actions=frozenset({action.lower()}),
+        principal=object_permissions.OWNER_FALLBACK,
+        collection=collection, object_id=object_id,
+        reason="role grants only")
     by_role = dataclasses.replace(
         policy, access_mode="role_based",
         rules=tuple(rule for rule in policy.rules
-                    if rule.effect == "deny" or rule.principal.startswith("role:")))
+                    if rule.effect == "deny" or rule.principal.startswith("role:"))
+        + (no_fallback,))
     try:
         decision = object_permissions.check_permission(
-            access.subject, "execute", policy=by_role, object_id=object_id)
+            access.subject, action, policy=by_role, object_id=object_id,
+            collection=collection, record=record)
     except (TypeError, ValueError):
-        return {"status": 403, "error": f"Only the shop's staff {doing}."}
-    if decision.allowed:
-        return None
-    return {"status": 403, "error": f"Only the shop's staff {doing}."}
+        return False
+    return bool(decision.allowed)
 
 
 def denied_by_rule(access: Any, action: str, collection: str, record: Mapping[str, Any]) -> bool:
