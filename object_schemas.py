@@ -849,6 +849,7 @@ def check_declaration(schema: str, payload: Any) -> None:
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
+        _check_field_values(field, where=where)
         _check_computed(field, where=where)
         if "relation" in field:
             _check_relation(field["relation"], where=where)
@@ -889,6 +890,55 @@ def _check_validation_text_rules(validation: Mapping[str, Any], *, where: str) -
             raise ValueError(
                 f"{where}: pattern {pattern!r} is not a valid regular expression "
                 f"({PATTERN_DIALECT}: {exc})") from None
+
+
+def _check_field_values(field: Mapping[str, Any], *, where: str) -> None:
+    """The plain values of a field are the kind DRON gives them. The loader
+    stored a label that was a number, a default that was a list, a ui that was
+    text and a validation that was not an object, and the engine then ignored
+    or tripped over them."""
+    for key in ("label", "help", "placeholder", "description"):
+        if key in field and not isinstance(field[key], str):
+            raise ValueError(f"{where}: {key} must be text, not {field[key]!r}")
+    if "default" in field and not (
+        field["default"] is None or isinstance(field["default"], (str, int, float, bool))
+    ):
+        raise ValueError(
+            f"{where}: default must be one text, number or true/false value (or null), "
+            f"not {field['default']!r}")
+    for key in ("ui", "layout", "validation"):
+        if key in field and not isinstance(field[key], Mapping):
+            raise ValueError(f"{where}: {key} must be an object, not {field[key]!r}")
+    if "enum" in field and isinstance(field["enum"], list):
+        values = field["enum"]
+        if not values:
+            raise ValueError(f"{where}: enum must list at least one allowed value")
+        for index, value in enumerate(values):
+            if not isinstance(value, (str, int, float, bool)):
+                raise ValueError(
+                    f"{where}: enum value {value!r} must be text, a number or true/false")
+            if any(type(value) is type(other) and value == other for other in values[:index]):
+                raise ValueError(f"{where}: enum value {value!r} is listed twice")
+    if "store" in field and field["store"] != "extra":
+        raise ValueError(f'{where}: store must be "extra" (the only value DRON defines), not {field["store"]!r}')
+    if "visible_when" in field:
+        _check_visible_when(field["visible_when"], where=where)
+
+
+def _check_visible_when(rule: Any, *, where: str) -> None:
+    here = f"{where} visible_when"
+    if not isinstance(rule, Mapping):
+        raise ValueError(
+            f'{here} must be an object such as {{"field": "kind", "equals": "asset"}}, not {rule!r}')
+    if "field" not in rule:
+        raise ValueError(f"{here}: no field (the field whose value decides whether this one shows)")
+    _require_field_name(rule["field"], where=here, key="field", why="name another field of this collection")
+    if "equals" in rule and not isinstance(rule["equals"], str):
+        raise ValueError(f"{here}: equals must be text, not {rule['equals']!r}")
+    if "in" in rule:
+        listed = rule["in"]
+        if not (isinstance(listed, list) and all(isinstance(item, str) for item in listed)):
+            raise ValueError(f"{here}: in must be a list of text values, not {listed!r}")
 
 
 FIELD_NAME_RULE = "letters, digits and underscores, not starting with a digit, 1 to 64 characters"

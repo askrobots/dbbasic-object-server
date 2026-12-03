@@ -660,6 +660,49 @@ def test_every_section_shape_dron_defines_is_accepted():
                          "summary_fields": ["note"], "link_field": "note"}}))
 
 
+@pytest.mark.parametrize("field,expected", [
+    ({"label": 5}, "widgets: field 'note': label must be text, not 5"),
+    ({"label": ["Note"]}, "field 'note': label must be text, not ['Note']"),
+    ({"help": 1}, "field 'note': help must be text, not 1"),
+    ({"placeholder": None}, "field 'note': placeholder must be text, not None"),
+    ({"description": {"a": 1}}, "field 'note': description must be text, not {'a': 1}"),
+    ({"default": ["a"]},
+     "field 'note': default must be one text, number or true/false value (or null), not ['a']"),
+    ({"default": {"a": 1}}, "field 'note': default must be one text"),
+    ({"ui": "wide"}, "field 'note': ui must be an object, not 'wide'"),
+    ({"layout": []}, "field 'note': layout must be an object, not []"),
+    ({"validation": "required"}, "field 'note': validation must be an object, not 'required'"),
+    ({"enum": []}, "field 'note': enum must list at least one allowed value"),
+    ({"enum": ["a", ["b"]]}, "field 'note': enum value ['b'] must be text, a number or true/false"),
+    ({"enum": ["a", "a"]}, "field 'note': enum value 'a' is listed twice"),
+    ({"store": "main"}, 'field \'note\': store must be "extra" (the only value DRON defines), not \'main\''),
+    ({"visible_when": "status"},
+     'field \'note\' visible_when must be an object such as {"field": "kind", "equals": "asset"}, not \'status\''),
+    ({"visible_when": {"equals": "x"}},
+     "field 'note' visible_when: no field (the field whose value decides whether this one shows)"),
+    ({"visible_when": {"field": "a b", "equals": "x"}}, "field 'note' visible_when: field 'a b' is not a field name"),
+    ({"visible_when": {"field": "id", "equals": 1}}, "field 'note' visible_when: equals must be text, not 1"),
+    ({"visible_when": {"field": "id", "in": "a"}}, "field 'note' visible_when: in must be a list of text values, not 'a'"),
+])
+def test_a_field_value_of_the_wrong_kind_refuses_the_install_and_says_where(tmp_path, field, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(field))
+    assert "schemas/widgets.json" in message
+    assert expected in message
+
+
+def test_the_field_values_dron_defines_are_accepted():
+    import object_schemas
+
+    for field in (
+        {"label": "Note", "help": "h", "placeholder": "p", "description": "d"},
+        {"default": "x"}, {"default": 3}, {"default": True}, {"default": None},
+        {"ui": {"rows": 4}, "layout": {"width": "half"}, "validation": {}},
+        {"enum": ["a", 2, True], "type": "enum"}, {"store": "extra"},
+        {"visible_when": {"field": "id", "equals": "x"}}, {"visible_when": {"field": "id", "in": ["a", "b"]}},
+    ):
+        object_schemas.normalize_declaration("widgets", _schema_with(field))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -677,6 +720,8 @@ def test_every_section_shape_dron_defines_is_accepted():
     pytest.param(_schema_with(hooks="hook_widgets", capabilities=["comments"], ui="compact",
                               views={"list_fields": "note", "related": "gadgets"}),
                  id="a section of the wrong shape"),
+    pytest.param(_schema_with({"label": 5, "default": ["a"], "ui": "wide", "visible_when": {"equals": "x"}}),
+                 id="a field value of the wrong kind"),
     pytest.param(_schema_with({"relation": {"collection": "gadgets", "display_field": "full name"}}),
                  id="a relation display field that is not a name"),
     pytest.param(_schema_with({"type": "integer", "validation": {"exclusive_min": "1_0"}}),
