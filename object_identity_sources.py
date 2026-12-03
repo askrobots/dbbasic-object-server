@@ -39,8 +39,14 @@ What was rejected:
   header value, so a memory dump or a debug print of the cache does not hand
   out credentials. Tokens are never logged.
 - Following redirects and honouring HTTP(S)_PROXY. Both would send the
-  caller's credential somewhere the operator did not name. The opener here
-  has no proxy handler and refuses redirects.
+  caller's credential somewhere the operator did not name. The fetch here
+  is plain http.client: it never follows a redirect (a 3xx is "could not
+  check") and never consults proxy settings.
+- A per-read timeout alone. An upstream that drips a byte every couple of
+  seconds would hold one of the 8 verify slots for minutes and, eight at a
+  time, shut every new token out. The timeout is a deadline for the whole
+  exchange (connect, TLS, headers, body): past it the socket is shut down
+  and the slot is free again.
 - Plain http to anything but loopback. Every caller's credential crosses
   that wire, and so does the answer we believe: `https` is required unless
   the host is 127.0.0.0/8, ::1 or `localhost` (checked when the source is
@@ -56,15 +62,16 @@ What was rejected:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
@@ -313,11 +320,6 @@ def check_transport(url: str) -> bool:
     return loopback
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
-        return None
-
-
 def _default_fetch(
     url: str,
     authorization: str,
@@ -328,26 +330,51 @@ def _default_fetch(
     """GET `url` forwarding the caller's Authorization header verbatim, plus
     `extra_headers` (the shared secret and audience).
 
-    Returns (status, body, content_type). Raises on transport errors, a URL
-    that is not https/loopback, and oversized bodies. `timeout` is urllib's
-    per-socket-operation timeout.
+    Returns (status, body, content_type); the body is read only for a 200.
+    Raises on transport errors, a URL that is not https/loopback, an
+    oversized body, and the deadline: `timeout` bounds the whole exchange,
+    not each socket read. No redirect is followed and no proxy is used.
     """
     check_transport(url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    parsed = urllib.parse.urlsplit(url)
     headers = dict(extra_headers or {})
     headers.update({"Authorization": authorization, "Accept": "application/json"})
-    request = urllib.request.Request(url, method="GET", headers=headers)
+    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    if parsed.scheme == "https":
+        connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+            parsed.hostname, parsed.port, timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    else:
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+    expired = threading.Event()
+
+    def _expire() -> None:
+        expired.set()
+        sock = connection.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    watchdog = threading.Timer(timeout, _expire)
+    watchdog.daemon = True
+    watchdog.start()
     try:
-        response = opener.open(request, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        exc.close()
-        return status, b"", ""
-    with response:
+        connection.request("GET", target, headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            return response.status, b"", ""
         body = response.read(max_bytes + 1)
+        if expired.is_set():
+            raise TimeoutError("identity verify deadline passed")
         if len(body) > max_bytes:
             raise ValueError("identity verify response too large")
-        return response.status, body, response.headers.get("Content-Type", "") or ""
+        return response.status, body, response.getheader("Content-Type", "") or ""
+    finally:
+        watchdog.cancel()
+        connection.close()
 
 
 Fetch = Callable[..., "tuple[int, bytes, str]"]

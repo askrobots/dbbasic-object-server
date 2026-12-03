@@ -649,7 +649,7 @@ A configured source also counts as a user sign-in path in the
 enforcement readiness check (`/permissions/status` shows
 `permissions.identity_source_configured`). For a request carrying `Authorization: Token ...` (or
 `Bearer ...`) it sends that header verbatim in a `GET` with
-`Accept: application/json` to the URL (3 s socket timeout, 64 KiB response
+`Accept: application/json` to the URL (a 3 s deadline for the whole exchange -- connect, TLS, headers and body -- 64 KiB response
 cap, no redirects followed, no proxy), and maps an HTTP 200 JSON body naming
 this server as its audience to a principal.
 
@@ -689,7 +689,8 @@ principal) for 10 s. The lookup runs in a thread before routing so a slow
 upstream never blocks the event loop.
 
 **A credential the server could not check is a 503, not "anonymous".** When
-all 8 verify slots are busy, or the verify service is unreachable, times out
+all 8 verify slots are busy (each is held for at most the 3 s deadline, so a
+slow upstream cannot keep them), or the verify service is unreachable, times out
 or answers 5xx (or anything other than 200/401/403), a request that carried an
 `Authorization` token meant for the sources is answered `503` with
 `Retry-After: 2`. Such failures are never cached, so users are recognised

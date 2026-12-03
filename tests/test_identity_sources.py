@@ -893,6 +893,75 @@ def test_no_cached_answer_outlives_60_seconds(stub, monkeypatch):
     assert stub.calls == 2
 
 
+# --- a slow upstream cannot hold the verify slots -----------------------------------
+
+
+class _Drip:
+    """A raw TCP upstream that answers one byte at a time, each well inside a
+    per-read timeout, so only a deadline for the whole exchange stops it."""
+
+    def __init__(self, phase):
+        import socket as _socket
+
+        self.phase = phase
+        self.listener = _socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}/v"
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        self.listener.settimeout(0.2)
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self._drip, args=(conn,), daemon=True).start()
+
+    def _drip(self, conn):
+        body = json.dumps({"audience": AUDIENCE, "user_id": 1, "pad": "x" * 200}).encode()
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
+        try:
+            conn.recv(65536)
+            if self.phase == "body":
+                conn.sendall(head)
+                data = body
+            else:
+                data = head + body
+            for i in range(len(data)):
+                if self.stop.is_set():
+                    break
+                conn.sendall(data[i:i + 1])
+                time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.stop.set()
+        self.listener.close()
+        self.thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_a_dripping_upstream_is_cut_off_at_the_deadline(phase):
+    drip = _Drip(phase)
+    try:
+        source = object_identity_sources.HttpVerifySource(url=drip.url, audience=AUDIENCE, timeout=0.5)
+        started = time.monotonic()
+        with pytest.raises(object_identity_sources.IdentityUnavailable):
+            source.resolve({"authorization": "Token tok-user-1"})
+        assert time.monotonic() - started < 3.0
+        # The slot came back: all 8 are free again.
+        assert source._inflight._value == object_identity_sources.MAX_CONCURRENT_VERIFICATIONS
+        assert source._cache == {}
+    finally:
+        drip.close()
+
+
 # --- per-user objects ---------------------------------------------------------
 
 HELLO = "def GET(request):\n    return {'hello': 'v1'}\n"
