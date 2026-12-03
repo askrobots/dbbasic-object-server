@@ -7684,6 +7684,21 @@ nothing in the upstream's answer extends it), a definite refusal (401, 403, or a
 principal) for 10 s. The lookup runs in a thread before routing so a slow
 upstream never blocks the event loop.
 
+An upstream that answers `200` without this server's audience, or with
+something that is not a JSON object, refuses every user it vouches for, which from outside looks like ""everyone is logged out"".
+The sign of it: an `auth` ops-log row, `event:
+identity_source_audience_refused`, `auth_method: identity_source:<name>` and
+`label: reason=audience_missing refused=<n>` (the answer has no `audience`
+key -- an upstream not yet updated to echo it) or `reason=audience_mismatch`
+(the key is there but is not this server's name) or `reason=not_json` (the
+`200` is not a JSON object: an HTML page such as a login page the upstream
+redirected to, a list, text that does not parse), at most one row a minute
+per source and reason, `<n>` counting the answers refused since the previous
+row. `GET /admin/status` lists an alert saying the same in plain words for
+ten minutes after the last such answer; it clears at once when the upstream
+answers with the right audience. Neither quotes a token, a user, the URL or
+the audience value.
+
 **A credential the server could not check is a 503, not ""anonymous"".** When
 all 8 verify slots are busy (each is held for at most the 3 s deadline, so a
 slow upstream cannot keep them), or the verify service is unreachable, times out
@@ -8466,6 +8481,13 @@ PermissionRule.allow(
     reason=""shared by owner"",
 )
 ```
+
+A user object is shared only this way, by `object_id`. An object is
+checked under the collection its name starts with (`tools_export` under
+`tools`), but a user object `u_<id>_<name>` is in no collection's scope:
+an allow rule that names a collection never grants on it, whatever the
+owner called it (`u_42_tools_export` is not opened by a grant on `tools`).
+Deny rules that name the collection still apply to it, as they always did.
 
 Account sharing uses the same shape:
 
@@ -9299,6 +9321,15 @@ default (`0`); set it to keep that many long-lived worker processes warm:
 DBBASIC_OBJECT_TIMEOUT_SECONDS=5
 DBBASIC_WORKER_POOL_SIZE=2
 ```
+
+A pooled worker hands its result back as JSON. An object that returns a value
+JSON cannot hold (bytes, a set, a tuple as a dict key) is answered `500` with
+`Execution failed: object returned a value that is not JSON: bytes at body`
+-- the type and the key path -- and the worker writes one line to the server
+log with the object id and the type, never the value. The worker stays up. Without
+the pool the answer is the same `500` and log line, given by the server when
+it builds the JSON answer (a `bytes` body beside a `content_type` is not JSON
+and is served as before, though not through the pool).
 
 What stays the same: objects still run outside the server process, a call that
 exceeds the timeout still returns the same `504` (the worker is replaced and
@@ -10996,9 +11027,11 @@ and the timeout are unchanged. Set the pool to `0` to turn it off; see
 
 The default image is the server (the server itself is stdlib-only; the image
 adds just `uvicorn`, `websockets` and `croniter`). Objects ported from older
-servers sometimes import a few third-party libraries (images, YAML, HTTP).
-For those, build the `tools` target, which adds pinned `pillow`, `pyyaml` and
-`requests` on top of the same server (about 40 MB more):
+servers sometimes import a few third-party libraries (images, YAML, HTTP,
+Markdown). For those, build the `tools` target, which adds pinned `pillow`,
+`pyyaml`, `requests` and `markdown` on top of the same server (about 40 MB
+more). An object that imports one of them on the default image answers 500
+`No module named '...'`:
 
 ```bash
 docker build --target tools -t dbbasic-object-server:tools .
@@ -11031,6 +11064,12 @@ docker compose exec -u dbbasic object-server python object_sandbox.py --status
 The `verdict` line says whether user objects run and how: the sandbox uid,
 whether each worker has its own network namespace, the Landlock ABI, and
 whether UDP is controlled.
+
+The `-u dbbasic` matters. The launcher answers only the server's own user, so
+the same command as root (the default for `docker compose exec`) cannot see
+it. The verdict then reads `cannot tell as this user: run this as the service
+user (docker compose exec -u dbbasic ...` rather than `REFUSED`, and the
+command still exits 1: it has not checked anything.
 
 ### How the container starts
 
@@ -14079,9 +14118,45 @@ Response:
       }
     }
   ],
-  ""count"": 1
+  ""count"": 1,
+  ""user_objects"": [
+    {
+      ""owner"": ""42"",
+      ""object_count"": 1,
+      ""file_count"": 0,
+      ""state_object_count"": 0,
+      ""log_object_count"": 0,
+      ""objects"": [
+        {
+          ""object_id"": ""u_42_tools_export"",
+          ""path"": ""users/42/tools_export.py"",
+          ""owner"": ""42"",
+          ""kind"": ""user"",
+          ""state_count"": 0,
+          ""has_logs"": false,
+          ""file_count"": 0
+        }
+      ]
+    }
+  ]
 }
 ```
+
+A system or package object belongs to the collection its id starts with
+(`site_home` to `site`). A user object `u_<id>_<name>` is a member of no
+collection, whatever its name: it is not counted in any entry of
+`collections` (`object_count`, `file_count`, `owners`, `kinds`, the detail
+route's `objects`) and is not governed by a collection's allow rules (see
+[permissions-model.md ""Sharing""](/docs/permissions-model#sharing)). User objects
+are summarised per owner under `user_objects` (empty when there are none);
+`owner` is the user id as a string, as in `GET /objects`. `count` counts
+`collections` only. Before this, `u_42_tools_export` was listed inside
+`tools` with owners `[""42"", ""system""]`.
+
+Which names are collections has not changed: the name a user object's
+`<name>` starts with is still a known collection (`u_42_deals` keeps `deals`
+listed, now with `object_count` 0 unless system objects share the name), so
+record and schema routes for it answer as before.
 
 Read one collection with object details:
 

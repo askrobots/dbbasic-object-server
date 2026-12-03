@@ -20,6 +20,79 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A collection's allow rules no longer open users' own objects
+
+A user's object (`u_<id>_<name>`) was checked as a member of the collection
+its name spells, so an allow rule on `tools` also governed `u_1_tools_x`.
+The object route refused non-owners first, but a site route pointing at a
+user object did not: with `allow public execute` on `tools`, an anonymous
+caller could run user 1's object. Allow rules that name a collection no
+longer apply to user objects; the owner, rules naming the `object_id`
+(sharing), rules naming no resource and the access mode still do. Deny rules
+still apply by collection. A site route to a user object now needs a rule
+naming that object. `/collections` and `/admin/collections` list user
+objects per owner under a new `user_objects` key instead of inside a system
+collection. (6f011a9, 3cf56d2)
+
+### Attention counts use only fields the viewer may read
+
+With permission enforcement on, a declared count, sum, age or detail sentence
+is built only from fields the viewer may read in each row, and a number that
+package code computes is hidden from a viewer when a schema could hide a
+field it reads. With enforcement off nothing changes. One shipped effect: an
+admin without the `moderator` role no longer sees the two comment-moderation
+counts, matching the record API, which already hides comment status from
+them. Field permissions are now parsed once per schema instead of once per
+row. (56232df, 57dd936, cc0dfca, 3a84167)
+
+### A stored allow rule wider than written can be switched off
+
+`DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` (off by default) stops applying a
+stored allow rule whose mistake makes it wider than written, such as a
+misspelt `row_filter`. The rule stays in the file and in the alert until it
+is fixed. Deny rules are never affected. A package install now keeps such a
+rule exactly as stored, typo included, so its finding and alert survive the
+install; decisions are unchanged either way. (b20da2b, 689a1c8, f77e277)
+
+### Clearer failures
+
+- The identity upstream answering without the expected `audience` (an
+  upstream not yet updated) still refuses every sign-in, but now writes an
+  `auth` row to the ops log and raises an `/admin/status` alert saying what
+  the upstream must return.
+- A warm or spare user-code worker that dies logs why (exit status or signal,
+  memory limit, and a hint when the memory limit looks like the cause),
+  rate-limited, and the fallback to the single-use path is logged.
+- An object returning a value JSON cannot hold, such as bytes or a set,
+  answers 500 naming the type and where it is, instead of
+  "exited without a result".
+- `object_sandbox.py --status` run as the wrong user says to rerun it as the
+  service user instead of "REFUSED".
+- The migration tool waits out the old server's rate limit (HTTP 429), and
+  reports objects it could not re-read as "could not verify" (exit 3) instead
+  of as mismatches.
+
+(ee11de4, 5c4212e, c3af70e, 93480a6, 4b2cfaa, bdcaef6, 174fa13)
+
+### Smaller changes
+
+- Revoking a share runs the delete hook, removes only the row it judged, and
+  publishes the change event, like any other delete. Its answers are
+  unchanged. Unreachable cross-origin checks were removed from
+  `DELETE /api/files` and the share routes; tests pin the global refusal.
+  (a2b235f, 24c6306, 897b93b)
+- `/admin/status`, `/collections` and `/admin/files` no longer resolve every
+  stored file's path: about 3 s down to 0.1–0.2 s with 11,000 files. (cbce3f2)
+- The tools image includes `markdown`. (dcd2d7d)
+- The conformance replay can record one intended change for every step that
+  issues a request, used for the new keys on `/permissions/status` and
+  `/collections`. (368d2f9)
+- The built-in /docs pages are generated from `docs/` by
+  `scripts/sync_app_docs.py`, and a test fails when they drift; the install
+  pages now give the commands `install.sh` runs. Reinstall app-docs 0.1.1.
+  Docs no longer cite line numbers, and a test keeps it that way.
+  (afa6c7a, a7f539d, 3fb8890, 88bbf18, e1c40f1, 4620a24)
+
 ### A mistyped permission policy is refused when saved, and reported when stored
 
 Saving the policy (`PUT /permissions/policy`, or installing the starter
