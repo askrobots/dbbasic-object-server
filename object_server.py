@@ -9006,32 +9006,30 @@ async def _user_attachment_readable(
 
 
 async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any]) -> bool:
-    """Delete a file's record, then its bytes (already authorized). Sends
+    """Delete a file's record through the write path, then its bytes. Sends
     the error and returns False when the files hook refuses the delete, or
-    the record is gone or unreadable."""
+    the record is gone or unreadable.
+
+    The caller has already asked both permission questions through the
+    files' own decision (_user_files_collection_allowed, _user_file_allowed),
+    shared with the file reads. Kept difference: a file delete publishes no
+    change event, where a record API delete does.
+    """
     file_id = str(record.get("id") or "")
-    if not await _delete_allowed_by_hook(
-        send, headers, collection=USER_FILES_COLLECTION, existing=record
-    ):
-        return False
-    try:
-        object_records.delete_collection_record(
-            USER_FILES_COLLECTION, file_id, base_dir=_data_dir(), actor=_record_change_actor(headers),
-            # Authorized on `record`, read before the lock (see
-            # _gated_update): refuse if the locked row is another.
-            judged_rev=object_records.compute_record_rev(record),
-        )
-    except object_records.VersionConflictError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc), "code": "conflict"}, status=409)
-        return False
-    except object_records.RecordLockedError as exc:
-        await _send_record_locked(send, exc)
-        return False
-    except object_records.CheckRefusedError as exc:
-        await _send_check_refused(send, exc)
-        return False
-    except (LookupError, ValueError) as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+    outcome = await _gated_delete(
+        headers,
+        collection=USER_FILES_COLLECTION,
+        record_id=file_id,
+        now=datetime.now(timezone.utc),
+        existing=record,
+        collection_asked=True,
+        row_asked=True,
+        publish=False,
+        shape_answer=False,
+        storage_answers=_FILE_DELETE_STORAGE_ANSWERS,
+    )
+    if isinstance(outcome, _WriteRefusal):
+        await outcome.replay(send)
         return False
     try:
         object_user_files.delete_file(str(record.get("owner_id") or ""), file_id, base_dir=_data_dir())
@@ -12088,6 +12086,97 @@ async def _gated_update(
     )
 
 
+async def _gated_delete(
+    headers: dict[str, str],
+    *,
+    collection: str,
+    record_id: str,
+    now: datetime,
+    existing: dict[str, Any] | None = None,
+    collection_asked: bool = False,
+    row_asked: bool = False,
+    publish: bool = True,
+    shape_answer: bool = True,
+    storage_answers: tuple = (),
+) -> "_WriteRefusal | _WriteDone":
+    """A delete of one record, S30 of docs/dron-write-semantics.md: the
+    collection question, the lookup, the row permission, the hook, then
+    under the lock the row again, the judged row (S52), `locked_when`,
+    `locked_checks`, the tombstone.
+
+    `existing` is the row the route already looked up. collection_asked /
+    row_asked: the route asked that question itself, through the files'
+    own decision (_user_files_collection_allowed, _user_file_allowed),
+    before steps of its own. `storage_answers` come before the record
+    API's answers to a storage exception (S61).
+    """
+    out = _WriteRefusal()
+    if not collection_asked and await _record_write_denied_before_lookup(
+        out, headers, object_permissions.DELETE, collection=collection, now=now
+    ):
+        return out
+
+    if existing is None:
+        try:
+            existing = object_records.get_collection_record(collection, record_id, base_dir=_data_dir())
+        except ValueError as exc:
+            await _send_json(out, {"status": "error", "error": str(exc)}, status=400)
+            return out
+        except (object_collections.CollectionNotFoundError, object_records.RecordNotFoundError) as exc:
+            await _send_json(out, {"status": "error", "error": str(exc)}, status=404)
+            return out
+
+    if not row_asked and await _authorize_collection_write(
+        out,
+        headers,
+        object_permissions.DELETE,
+        collection=collection,
+        method="DELETE",
+        record=existing,
+        gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
+        now=now,
+    ) is None:
+        return out
+
+    if not await _delete_allowed_by_hook(out, headers, collection=collection, existing=existing):
+        return out
+
+    # The permission and the hook judged `existing`, read before the lock:
+    # refuse (409 conflict) if the row under the lock is another (S52).
+    judged_rev = object_records.compute_record_rev(existing)
+    record = await _storage_write(
+        out,
+        storage_answers + _DELETE_STORAGE_ANSWERS,
+        lambda: object_records.delete_collection_record(
+            collection,
+            record_id,
+            base_dir=_data_dir(),
+            actor=_record_change_actor(headers),
+            judged_rev=judged_rev,
+        ),
+    )
+    if record is None:
+        return out
+    return await _write_landed(
+        headers, collection=collection, record_id=record_id, record=record, now=now,
+        publish=publish, shape_answer=shape_answer,
+    )
+
+
+# How the file routes answered a storage failure of a file's delete before
+# they shared the record API's write path, tried first. Kept differences:
+# the record API answers an invalid id or another ValueError 400 and a disk
+# error 500 with a JSON body; a file delete answered both 404 and let a disk
+# error propagate. Neither is about who may delete what.
+_FILE_DELETE_STORAGE_ANSWERS: tuple = (
+    (object_records.VersionConflictError, _conflict_refusal),
+    (object_records.RecordLockedError, _locked_refusal),
+    (object_records.CheckRefusedError, _check_refusal),
+    ((LookupError, ValueError), _plain_refusal(404)),
+    (OSError, None),
+)
+
+
 async def _refuse_denied_fields(
     send,
     collection: str,
@@ -12131,99 +12220,18 @@ async def _handle_collection_record_delete(
     record_id: str,
     headers: dict[str, str],
 ) -> None:
-    if await _record_write_denied_before_lookup(
-        send,
-        headers,
-        object_permissions.DELETE,
-        collection=collection,
-    ):
-        return
-
-    try:
-        existing = object_records.get_collection_record(
-            collection,
-            record_id,
-            base_dir=_data_dir(),
-        )
-    except object_collections.InvalidCollectionNameError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except object_records.InvalidRecordIdError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except (object_collections.CollectionNotFoundError, object_records.RecordNotFoundError) as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
-        return
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-
-    permission_check = await _authorize_collection_write(
-        send,
-        headers,
-        object_permissions.DELETE,
-        collection=collection,
-        method="DELETE",
-        record=existing,
-        gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
+    outcome = await _gated_delete(
+        headers, collection=collection, record_id=record_id, now=datetime.now(timezone.utc)
     )
-    if permission_check is None:
+    if isinstance(outcome, _WriteRefusal):
+        await outcome.replay(send)
         return
-
-    if not await _delete_allowed_by_hook(send, headers, collection=collection, existing=existing):
-        return
-
-    try:
-        record = object_records.delete_collection_record(
-            collection,
-            record_id,
-            base_dir=_data_dir(),
-            actor=_record_change_actor(headers),
-            # The permission and the hook judged `existing`, read before the
-            # lock: refuse (409 conflict) if the row under the lock is another.
-            judged_rev=object_records.compute_record_rev(existing),
-        )
-    except object_records.RecordNotFoundError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
-        return
-    except object_records.VersionConflictError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc), "code": "conflict"}, status=409)
-        return
-    except object_records.RecordLockedError as exc:
-        await _send_record_locked(send, exc)
-        return
-    except object_records.CheckRefusedError as exc:
-        await _send_check_refused(send, exc)
-        return
-    except object_records.InvalidRecordIdError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except OSError as exc:
-        await _send_json(
-            send,
-            {"status": "error", "error": f"Could not delete collection record: {exc}"},
-            status=500,
-        )
-        return
-
-    # See the matching comment in _handle_collection_record_create: the
-    # attributed change is already durably appended by
-    # object_records.delete_collection_record; this just re-reads it for
-    # publish.
-    change = _record_change_for_publish(collection, record_id)
-    if change is not None:
-        _publish_record_change_event(change, record=record)
-
-    answer, _readable = _record_for_write_answer(record, headers, collection=collection)
     await _send_json(
         send,
         {
             "status": "ok",
             "collection": collection,
-            "record": answer,
+            "record": outcome.answer,
             "deleted": True,
         },
     )
