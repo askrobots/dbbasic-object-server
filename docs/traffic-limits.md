@@ -186,7 +186,10 @@ A pooled worker hands its result back as JSON. An object that returns a value
 JSON cannot hold (bytes, a set, a tuple as a dict key) is answered `500` with
 `Execution failed: object returned a value that is not JSON: bytes at body`
 -- the type and the key path -- and the worker writes one line to the server
-log with the object id and the type, never the value. The worker stays up.
+log with the object id and the type, never the value. The worker stays up. Without
+the pool the answer is the same `500` and log line, given by the server when
+it builds the JSON answer (a `bytes` body beside a `content_type` is not JSON
+and is served as before, though not through the pool).
 
 What stays the same: objects still run outside the server process, a call that
 exceeds the timeout still returns the same `504` (the worker is replaced and

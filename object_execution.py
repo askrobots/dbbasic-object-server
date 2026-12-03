@@ -473,3 +473,65 @@ def _utc_timestamp() -> str:
 
 def _format_seconds(seconds: float) -> str:
     return f"{seconds:g}"
+
+
+# ---------------------------------------------------------------------------
+# A result JSON cannot hold (bytes, a set, a tuple as a dict key). Shared by
+# the warm-pool worker, which sends its reply as JSON, and the server, which
+# encodes a JSON answer from the result.
+# ---------------------------------------------------------------------------
+
+_UNENCODABLE_WALK_LIMIT = 100_000
+
+
+def _find_unencodable(value: Any) -> tuple[str, str] | None:
+    """(type name, key path) of the first value json.dumps would refuse, or
+    None when this walk finds none. Decides nothing: it is only called after
+    json.dumps has already refused, to say where."""
+    budget = [_UNENCODABLE_WALK_LIMIT]
+
+    def walk(item: Any, path: str, depth: int) -> tuple[str, str] | None:
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 200:
+            return None
+        if item is None or isinstance(item, (str, int, float)):
+            return None
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if not (key is None or isinstance(key, (str, int, float))):
+                    return f"{type(key).__name__} key", path
+                part = str(key)[:60]
+                found = walk(child, f"{path}.{part}" if path else part, depth + 1)
+                if found is not None:
+                    return found
+            return None
+        if isinstance(item, (list, tuple)):
+            for index, child in enumerate(item):
+                found = walk(child, f"{path}[{index}]", depth + 1)
+                if found is not None:
+                    return found
+            return None
+        return type(item).__name__, path
+
+    return walk(value, "", 0)
+
+
+def unencodable_result_message(value: Any, exc: BaseException) -> tuple[str, str]:
+    """(message, type name) for a result json.dumps refused with `exc`: the
+    type that could not be encoded and its key path, never the value."""
+    try:
+        found = _find_unencodable(value)
+    except Exception:  # noqa: BLE001 -- a hostile __iter__/items: fall back
+        found = None
+    if found is not None:
+        type_name, where = found
+        type_name = type_name[:80]
+        message = f"object returned a value that is not JSON: {type_name}"
+        message += f" at {where[:300]}" if where else " at the top level"
+        return message, type_name
+    reason = (
+        "it could not be encoded"
+        if isinstance(exc, TypeError)
+        else "it refers to itself or nests too deeply"
+    )
+    return f"object returned a value that is not JSON: {reason}", type(exc).__name__

@@ -8364,8 +8364,29 @@ async def _execute_object_method(
             user_token.release()
 
     if result.ok:
-        await _send_object_response(send, result.result)
-        return
+        try:
+            response = _normalize_object_response(result.result)
+        except _UnencodableObjectResult as exc:
+            # The object returned a value JSON cannot hold: the same 500 the
+            # warm-pool worker gives, and one log line with the object id
+            # and the type only -- never the value.
+            print(
+                f"object server: {object_id!r} returned a value that is not JSON ({exc.type_name})",
+                file=sys.stderr,
+                flush=True,
+            )
+            result = dataclasses.replace(
+                result,
+                ok=False,
+                result=None,
+                error=object_execution.ObjectExecutionError(
+                    type=object_execution.WORKER_ERROR_TYPE, message=str(exc), traceback=""
+                ),
+            )
+        else:
+            status, response_headers, response_body = response
+            await _send_response(send, status=status, headers=response_headers, body=response_body)
+            return
 
     _append_ops_execution_error(object_id, method, result, headers)
     await _send_execution_error(send, result)
@@ -17506,9 +17527,20 @@ async def _send_json(
     )
 
 
-async def _send_object_response(send, payload: Any) -> None:
-    status, headers, body = _normalize_object_response(payload)
-    await _send_response(send, status=status, headers=headers, body=body)
+class _UnencodableObjectResult(Exception):
+    """An object's JSON answer holds a value JSON cannot (bytes, a set)."""
+
+    def __init__(self, message: str, type_name: str) -> None:
+        super().__init__(message)
+        self.type_name = type_name
+
+
+def _object_json_body(payload: Any) -> bytes:
+    try:
+        return json.dumps(payload).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        message, type_name = object_execution.unencodable_result_message(payload, exc)
+        raise _UnencodableObjectResult(message, type_name) from exc
 
 
 def _normalize_object_response(payload: Any) -> tuple[int, list[tuple[str, str]], bytes]:
@@ -17547,10 +17579,10 @@ def _normalize_object_response(payload: Any) -> tuple[int, list[tuple[str, str]]
             if isinstance(candidate, bool) or not isinstance(candidate, int):
                 continue
             if 100 <= candidate <= 599:
-                body = json.dumps(payload).encode("utf-8")
+                body = _object_json_body(payload)
                 return candidate, [("content-type", "application/json; charset=utf-8")], body
 
-    body = json.dumps(payload).encode("utf-8")
+    body = _object_json_body(payload)
     return 200, [("content-type", "application/json; charset=utf-8")], body
 
 

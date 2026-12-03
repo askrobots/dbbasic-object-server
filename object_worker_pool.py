@@ -162,60 +162,12 @@ def _worker_main() -> None:
             return
 
 
-_UNENCODABLE_WALK_LIMIT = 100_000
-
-
-def _find_unencodable(value: Any) -> tuple[str, str] | None:
-    """(type name, key path) of the first value json.dumps would refuse, or
-    None when this walk finds none. Decides nothing: it is only called after
-    json.dumps has already refused, to say where."""
-    budget = [_UNENCODABLE_WALK_LIMIT]
-
-    def walk(item: Any, path: str, depth: int) -> tuple[str, str] | None:
-        budget[0] -= 1
-        if budget[0] < 0 or depth > 200:
-            return None
-        if item is None or isinstance(item, (str, int, float)):
-            return None
-        if isinstance(item, dict):
-            for key, child in item.items():
-                if not (key is None or isinstance(key, (str, int, float))):
-                    return f"{type(key).__name__} key", path
-                part = str(key)[:60]
-                found = walk(child, f"{path}.{part}" if path else part, depth + 1)
-                if found is not None:
-                    return found
-            return None
-        if isinstance(item, (list, tuple)):
-            for index, child in enumerate(item):
-                found = walk(child, f"{path}[{index}]", depth + 1)
-                if found is not None:
-                    return found
-            return None
-        return type(item).__name__, path
-
-    return walk(value, "", 0)
-
-
 def _unencodable_result_response(response: dict[str, Any], exc: BaseException) -> dict[str, Any]:
     """The reply for a result that cannot travel as JSON: the same envelope,
     an error naming the type and where it sits, and one stderr line (which
     reaches the server log) with the object id and the type only -- never
     the value."""
-    found = None
-    try:
-        found = _find_unencodable(response.get("result"))
-    except Exception:  # noqa: BLE001 -- a hostile __iter__/items: fall back
-        found = None
-    if found is not None:
-        type_name, where = found
-        type_name = type_name[:80]
-        message = f"object returned a value that is not JSON: {type_name}"
-        message += f" at {where[:300]}" if where else " at the top level"
-    else:
-        type_name = type(exc).__name__
-        reason = "it refers to itself or nests too deeply" if not isinstance(exc, TypeError) else "it could not be encoded"
-        message = f"object returned a value that is not JSON: {reason}"
+    message, type_name = object_execution.unencodable_result_message(response.get("result"), exc)
     object_id = str(response.get("object_id") or "")
     try:
         print(
