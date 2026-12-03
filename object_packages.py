@@ -1048,6 +1048,125 @@ def _refuse_unknown_manifest_keys(package_id: str, payload: Mapping[str, Any]) -
                     )
 
 
+_MANIFEST_LIST_SECTIONS = (
+    "dependencies", "objects", "schemas", "permissions", "seed", "migrations", "connectors",
+    "schedules", "nav", "attention",
+)
+_ATTENTION_OPERATORS = ("eq", "ne", "in", "gte", "lte", "gt", "lt", "older_than_days")
+_CONNECTOR_ENTRY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _refuse_loose_manifest_values(package_id: str, payload: Mapping[str, Any]) -> None:
+    """Refuse what dron/dron-package.schema.json refuses and the normalizers
+    below used to read as absent or as a default: a null section, a value
+    of the wrong kind for an optional key, a blank where a choice is
+    required. Install and dry run only; a manifest already installed is
+    not read through here."""
+    def refuse(where: str, message: str) -> None:
+        raise InvalidPackageManifestError(f"Package {package_id} {MANIFEST_FILE}{where}: {message}")
+
+    def check_text(where: str, mapping: Mapping[str, Any], key: str, *, blank_ok: bool) -> None:
+        if key not in mapping:
+            return
+        value = mapping[key]
+        if not isinstance(value, str):
+            refuse(where, f"{key} must be text, not {value!r} (leave the key out to say nothing)")
+        if not blank_ok and not value.strip():
+            refuse(where, f"{key} must not be blank (leave the key out to say nothing)")
+
+    for section in _MANIFEST_LIST_SECTIONS:
+        if section in payload and payload[section] is None:
+            refuse("", f"{section} must be a list, not null (leave the section out, or write [])")
+    if "description" in payload and not isinstance(payload["description"], str):
+        refuse("", f"description must be text, not {payload['description']!r} (leave the key out to say nothing)")
+    compatibility = payload.get("compatibility", {})
+    if compatibility is None:
+        refuse("", "compatibility must be an object, not null (leave the key out, or write {})")
+    if isinstance(compatibility, Mapping):
+        for key, value in compatibility.items():
+            if not isinstance(value, str):
+                refuse("", f"compatibility {key!r} must be text such as '>=0.1', not {value!r}")
+
+    def entries(section: str):
+        value = payload.get(section)
+        if isinstance(value, list):
+            for number, entry in enumerate(value, start=1):
+                if isinstance(entry, Mapping):
+                    yield f" {section} entry {number}", entry
+
+    for where, entry in entries("schedules"):
+        check_text(where, entry, "description", blank_ok=True)
+    for where, entry in entries("connectors"):
+        if "entry" in entry:
+            check_text(where, entry, "entry", blank_ok=False)
+            if not _CONNECTOR_ENTRY_RE.fullmatch(entry["entry"]):
+                refuse(where, f"entry {entry['entry']!r} must be a function name: letters, digits and "
+                              "underscores, not starting with a digit")
+    for where, entry in entries("nav"):
+        check_text(where, entry, "blurb", blank_ok=True)
+        check_text(where, entry, "group", blank_ok=True)
+        if "order" in entry and (isinstance(entry["order"], bool) or not isinstance(entry["order"], int)):
+            refuse(where, f"order must be a whole number such as 10, not {entry['order']!r} "
+                          "(leave the key out for the default)")
+        if "surface" in entry:
+            check_text(where, entry, "surface", blank_ok=False)
+    for where, entry in entries("attention"):
+        check_text(where, entry, "group", blank_ok=True)
+        check_text(where, entry, "nav_id", blank_ok=False)
+        if "severity" in entry:
+            check_text(where, entry, "severity", blank_ok=False)
+            if entry["severity"] != entry["severity"].strip() or (
+                    entry["severity"].lower() in _ATTENTION_SEVERITIES
+                    and entry["severity"] not in _ATTENTION_SEVERITIES):
+                refuse(where, f"severity {entry['severity']!r} is not DRON; write one of "
+                              f"{', '.join(_ATTENTION_SEVERITIES)}")
+        if "reads" in entry and not isinstance(entry["reads"], list):
+            refuse(where, f"reads must be a list of collection names, not {entry['reads']!r} "
+                          "(leave the key out, or write [])")
+        _refuse_loose_attention_filters(where, entry, refuse, check_text)
+
+
+def _refuse_loose_attention_filters(where: str, entry: Mapping[str, Any], refuse, check_text) -> None:
+    def operators(label: str, where_clause: Any) -> None:
+        if not isinstance(where_clause, Mapping):
+            return  # object_attention refuses it, with its own message
+        for field, expected in where_clause.items():
+            for condition in expected if isinstance(expected, list) else [expected]:
+                if not isinstance(condition, Mapping):
+                    continue
+                op = condition.get("op")
+                if not isinstance(op, str) or op not in _ATTENTION_OPERATORS:
+                    if isinstance(op, str) and op.strip().lower() in _ATTENTION_OPERATORS:
+                        hint = f"; write {op.strip().lower()!r}"
+                    else:
+                        hint = f"; write one of {', '.join(_ATTENTION_OPERATORS)}"
+                    refuse(where, f"{label} {field}: op {op!r} is not DRON{hint}"
+                                  if "op" in condition else
+                                  f"{label} {field}: a condition needs an op, one of "
+                                  f"{', '.join(_ATTENTION_OPERATORS)}")
+
+    if "where" in entry:
+        operators("where", entry["where"])
+    if "detail" in entry:
+        detail = entry["detail"]
+        if detail is None or detail in ("", [], {}):
+            refuse(where, f"detail must be a part or a list of parts, not {detail!r} "
+                          "(leave the key out for no detail)")
+        for number, part in enumerate(detail if isinstance(detail, list) else [detail], start=1):
+            if not isinstance(part, Mapping):
+                continue  # object_attention refuses it, with its own message
+            label = f"detail part {number}"
+            if "op" in part and not isinstance(part["op"], str):
+                refuse(where, f"{label}: op must be text, one of count, sum, max_age_days, not {part['op']!r}")
+            if "format" in part:
+                fmt = part["format"]
+                if not isinstance(fmt, str) or not fmt.strip():
+                    refuse(where, f"{label}: format must be one of integer, cents, dollars, hours, "
+                                  f"not {fmt!r} (leave the key out for integer)")
+            if "where" in part:
+                operators(f"{label} where", part["where"])
+
+
 def _declared_flag(payload: Mapping[str, Any], key: str, *, package_id: str) -> bool:
     """A manifest true/false. bool("no") is True, so text is refused, not read."""
     value = payload.get(key, False)
@@ -1090,6 +1209,7 @@ def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
         raise InvalidPackageManifestError(f"Package manifest must contain an object: {package_id}")
     _refuse_unreadable_dron_version(package_id, payload)
     _refuse_unknown_manifest_keys(package_id, payload)
+    _refuse_loose_manifest_values(package_id, payload)
 
     manifest_id = _required_text(payload, "id", package_id=package_id)
     if manifest_id != package_id:

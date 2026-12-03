@@ -229,6 +229,111 @@ def test_a_manifest_key_dron_does_not_define_refuses_the_install_and_says_where(
     assert expected in _refused_install(tmp_path, manifest_extra=extra)
 
 
+# --- manifest values the schema refuses and the loader used to read as absent ---
+
+_NAV = {"id": "w", "label": "W", "path": "/w"}
+_ATT = {"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "draft"}}
+_PROVIDER = {"id": "p", "label": "P", "path": "/p", "object_id": "site_widgets"}
+_SCHED = {"id": "n", "object_id": "site_widgets", "schedule": "10 6 * * *"}
+
+
+def _refused_manifest(tmp_path: Path, **package) -> str:
+    """A manifest refusal stops the dry run the same way it stops the install
+    (the manifest is read before any plan is made); nothing is written."""
+    (tmp_path / "install").mkdir()
+    message = _refused_install(tmp_path / "install", **package)
+    packages, data = tmp_path / "plan" / "packages", tmp_path / "plan" / "data"
+    _write_package(packages, **package)
+    with pytest.raises(object_packages.InvalidPackageManifestError) as refused:
+        object_packages.dry_run_package("widgets", root=packages, base_dir=data, object_roots=[tmp_path / "plan"])
+    assert str(refused.value) == message
+    assert not data.exists(), "a dry run wrote something"
+    return message
+
+
+def _att(**keys):
+    return {"attention": [{**_ATT, **keys}]}
+
+
+@pytest.mark.parametrize("section", [
+    "attention", "nav", "objects", "schemas", "seed", "permissions", "schedules", "connectors",
+    "dependencies", "migrations",
+])
+def test_a_null_manifest_section_refuses_the_install(tmp_path, section):
+    # Read as an empty list: the author wrote the section and got nothing.
+    message = _refused_manifest(tmp_path, manifest_extra={section: None})
+    assert f"dbbasic-package.json: {section} must be a list, not null" in message
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ({"description": None}, "dbbasic-package.json: description must be text, not None"),
+    ({"compatibility": None}, "dbbasic-package.json: compatibility must be an object, not null"),
+    ({"compatibility": {"object_server": 1}}, "compatibility 'object_server' must be text such as '>=0.1', not 1"),
+    ({"schedules": [{**_SCHED, "description": 5}]}, "schedules entry 1: description must be text, not 5"),
+    ({"connectors": [{"collection": "widgets", "module": "objects/x.py", "entry": ""}]},
+     "connectors entry 1: entry must not be blank"),
+    ({"connectors": [{"collection": "widgets", "module": "objects/x.py", "entry": 3}]},
+     "connectors entry 1: entry must be text, not 3"),
+    ({"connectors": [{"collection": "widgets", "module": "objects/x.py", "entry": " run "}]},
+     "connectors entry 1: entry ' run ' must be a function name"),
+    ({"nav": [{**_NAV, "blurb": 5}]}, "nav entry 1: blurb must be text, not 5"),
+    ({"nav": [{**_NAV, "group": None}]}, "nav entry 1: group must be text, not None"),
+    ({"nav": [{**_NAV, "order": None}]}, "nav entry 1: order must be a whole number such as 10, not None"),
+    ({"nav": [{**_NAV, "order": ""}]}, "nav entry 1: order must be a whole number such as 10, not ''"),
+    ({"nav": [{**_NAV, "surface": None}]}, "nav entry 1: surface must be text, not None"),
+    ({"nav": [{**_NAV, "surface": ""}]}, "nav entry 1: surface must not be blank"),
+    (_att(group=3), "attention entry 1: group must be text, not 3"),
+    (_att(nav_id=""), "attention entry 1: nav_id must not be blank"),
+    (_att(nav_id=None), "attention entry 1: nav_id must be text, not None"),
+    (_att(severity=None), "attention entry 1: severity must be text, not None"),
+    (_att(severity=""), "attention entry 1: severity must not be blank"),
+    (_att(severity="Urgent"), "attention entry 1: severity 'Urgent' is not DRON; write one of normal, warning, urgent"),
+    ({"attention": [{**_PROVIDER, "reads": ""}]}, "attention entry 1: reads must be a list of collection names, not ''"),
+    ({"attention": [{**_PROVIDER, "reads": None}]}, "attention entry 1: reads must be a list of collection names, not None"),
+    (_att(detail=None), "attention entry 1: detail must be a part or a list of parts, not None"),
+    (_att(detail=[]), "attention entry 1: detail must be a part or a list of parts, not []"),
+    (_att(detail={}), "attention entry 1: detail must be a part or a list of parts, not {}"),
+    (_att(detail=""), "attention entry 1: detail must be a part or a list of parts, not ''"),
+    (_att(detail=[{"op": "sum", "field": "qty", "text": "{value}", "format": None}]),
+     "attention entry 1: detail part 1: format must be one of integer, cents, dollars, hours, not None"),
+    (_att(detail={"op": "count", "text": "n", "format": 0}),
+     "detail part 1: format must be one of integer, cents, dollars, hours, not 0"),
+    (_att(detail={"op": "count", "text": "n", "format": ""}),
+     "detail part 1: format must be one of integer, cents, dollars, hours, not ''"),
+    (_att(detail={"op": 0, "text": "n"}), "detail part 1: op must be text, one of count, sum, max_age_days, not 0"),
+    (_att(where={"status": {"op": None, "value": "x"}}),
+     "attention entry 1: where status: op None is not DRON; write one of eq, ne, in, gte, lte, gt, lt, older_than_days"),
+    (_att(where={"status": {"op": "", "value": "x"}}), "where status: op '' is not DRON; write one of eq"),
+    (_att(where={"status": {"op": 0, "value": "x"}}), "where status: op 0 is not DRON; write one of eq"),
+    (_att(where={"status": {"value": "x"}}), "where status: a condition needs an op, one of eq, ne"),
+    (_att(where={"status": "draft", "n": [{"op": "GT", "value": "1"}]}), "where n: op 'GT' is not DRON; write 'gt'"),
+    (_att(detail={"op": "count", "text": "n", "where": {"owner_id": {"op": [], "value": "x"}}}),
+     "detail part 1 where owner_id: op [] is not DRON; write one of eq"),
+])
+def test_a_manifest_value_the_schema_refuses_refuses_the_install_and_says_where(tmp_path, extra, expected):
+    message = _refused_manifest(tmp_path, manifest_extra=extra)
+    assert "dbbasic-package.json" in message
+    assert expected in message
+
+
+def test_the_manifest_values_dron_allows_still_install(tmp_path):
+    extra = {
+        "description": "", "compatibility": {"object_server": ">=0.1"}, "dependencies": [], "seed": [],
+        "schedules": [{**_SCHED, "description": ""}],
+        "nav": [{**_NAV, "blurb": "", "group": "", "order": 0, "surface": "hidden"}],
+        "attention": [
+            {**_ATT, "group": "", "severity": "urgent", "nav_id": "w",
+             "where": {"status": {"op": "in", "value": ["a"]}, "age": {"op": "older_than_days", "value": 3}},
+             "detail": [{"op": "count", "text": "n", "format": "integer"}]},
+            {**_PROVIDER, "reads": []},
+        ],
+    }
+    packages, data, objects = tmp_path / "packages", tmp_path / "data", tmp_path / "objects"
+    objects.mkdir()
+    _write_package(packages, manifest_extra=extra)
+    object_packages.install_package("widgets", root=packages, base_dir=data, object_roots=[objects])
+
+
 # --- values of the wrong type are refused, not coerced ------------------------
 
 @pytest.mark.parametrize("schema,expected", [

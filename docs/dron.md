@@ -154,7 +154,11 @@ tightens one place where the schema was looser than the engine: in a field's
 `read` and `hidden` (the engine reads a list nowhere else and raised at the
 first request that touched the field). 0.2 has not been released, so this is
 part of it and the version was not raised again. Nothing in 0.1 or in a shipped
-package used a list under any other key. The engine's version is `object_packages.DRON_VERSION`. Each
+package used a list under any other key. Likewise, the manifest values listed
+under "Known gaps in 0.2" as refused at install (a null section, an attention
+`severity` or where-operator of the wrong kind, and so on) were read as absent
+or as a default before; they are refused now, and no shipped manifest used
+one. The engine's version is `object_packages.DRON_VERSION`. Each
 schema file says "DRON 0.2" in its description; raise it there, in
 `DRON_VERSION`, in the scaffold and on this page in the same commit as any
 change to the files in `dron/`, and say here what the change means.
@@ -215,6 +219,22 @@ render) or silently never applied:
   `blocks.feed` without `owner_field` and `time_field`; a `message` of a
   `unique` or `locked_when` entry that is not text.
 
+The manifest is held to the same rule: a `null` for `attention`, `nav`,
+`objects`, `schemas`, `seed`, `permissions`, `schedules`, `connectors`,
+`dependencies`, `migrations`, `description` or `compatibility` (leave the key
+out); a `compatibility` value that is not text; a `schedules[].description`,
+`nav` `blurb` or `group`, or `attention` `group` that is not text; a `nav`
+`order` that is not a whole number, or a `nav` `surface`, `attention`
+`nav_id`, `severity` or `connectors[].entry` that is blank, not text or not
+spelt as DRON spells it; an `attention` `reads` that is not a list; an
+`attention` `detail` that is null, blank or empty, a detail `format` or `op`
+that is not one of the allowed texts; and a where-operator that is missing,
+not text or not spelt as DRON spells it (`GT` for `gt`), in a count's `where`
+or a detail part's `where`. A manifest refusal stops the dry run with the same
+text instead of listing it in `warnings` (the manifest is read before any plan
+is made). Mutating every shipped manifest finds no value the schema refuses
+and the loader accepts.
+
 The refusal names the file, the field or entry, the key and the allowed values,
 and the package dry run reports it in `warnings` with the same reason. No
 shipped package used any of them, so none was changed. `SCHEMA_STRICTER` in
@@ -232,16 +252,6 @@ What is still open:
   differently, so a pattern that must travel should stay to plain character
   classes, anchors, alternation and counted repetition. Choosing a dialect
   (for instance a stated subset) is a decision for DRON 0.3.
-- Some manifest values the loader accepts and the schema refuses are not
-  closed yet (found by mutating every shipped manifest; each is read as absent
-  or as written, and none is used wrongly by a shipped package): a `null`
-  for `attention`, `nav`, `objects`, `schemas`, `seed`, `permissions`,
-  `schedules`, `connectors`, `dependencies`, `migrations`, `description` or
-  `compatibility`; an `attention` entry's `group`, `nav_id`, `reads`,
-  `severity` (not one of the schema's), `detail.format` or a where-operator
-  that is not the kind the schema gives; a `nav` entry's `blurb`, `group`,
-  `order` or `surface`; a `schedules[].description`; a `connectors[].entry`; a
-  `compatibility` value that is not text.
 - The engine still honours the synonyms, and the loose values, in a schema
   already stored on a box (an operator's own, or one saved through the schema
   API) and in the deployment's own policy file: a box must not stop reading its

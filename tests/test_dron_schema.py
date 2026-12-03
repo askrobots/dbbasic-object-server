@@ -1183,6 +1183,71 @@ LOADER_ONLY += [
 ]
 
 
+# Round 4: manifest values the loader used to read as absent or as a default.
+_MANIFEST_NULLS = ("attention", "nav", "objects", "schemas", "seed", "permissions", "schedules",
+                   "connectors", "dependencies", "migrations", "description", "compatibility")
+_ATT = {"id": "a", "label": "A", "path": "/a", "collection": "widgets", "where": {"status": "draft"}}
+
+
+def _entry_with(section, base_entry, **keys):
+    return put(section, [{**base_entry, **keys}])
+
+
+AGREE += [(f"package: a null {name}", "package", put(name, None), False, False) for name in _MANIFEST_NULLS]
+AGREE += [
+    ("package: a compatibility value that is not text", "package", put("compatibility", {"object_server": 1}), False, False),
+    ("package: a schedule description that is not text", "package",
+     _entry_with("schedules", {"id": "n", "object_id": "x", "schedule": "10 6 * * *"}, description=5), False, False),
+    ("package: a connector entry that is blank", "package",
+     _entry_with("connectors", {"collection": "widgets", "module": "a.py"}, entry=""), False, False),
+    ("package: a connector entry that is not text", "package",
+     _entry_with("connectors", {"collection": "widgets", "module": "a.py"}, entry=3), False, False),
+    ("package: a nav blurb that is not text", "package", _entry_with("nav", {"id": "n", "label": "N", "path": "/n"}, blurb=5), False, False),
+    ("package: a nav group that is null", "package", _entry_with("nav", {"id": "n", "label": "N", "path": "/n"}, group=None), False, False),
+    ("package: a nav order that is null", "package", _entry_with("nav", {"id": "n", "label": "N", "path": "/n"}, order=None), False, False),
+    ("package: a nav order that is blank", "package", _entry_with("nav", {"id": "n", "label": "N", "path": "/n"}, order=""), False, False),
+    ("package: a nav surface that is null", "package", _entry_with("nav", {"id": "n", "label": "N", "path": "/n"}, surface=None), False, False),
+    ("package: a nav surface that is blank", "package", _entry_with("nav", {"id": "n", "label": "N", "path": "/n"}, surface=""), False, False),
+    ("package: an attention group that is not text", "package", _entry_with("attention", _ATT, group=3), False, False),
+    ("package: an attention nav_id that is blank", "package", _entry_with("attention", _ATT, nav_id=""), False, False),
+    ("package: an attention nav_id that is null", "package", _entry_with("attention", _ATT, nav_id=None), False, False),
+    ("package: an attention severity that is null", "package", _entry_with("attention", _ATT, severity=None), False, False),
+    ("package: an attention severity that is blank", "package", _entry_with("attention", _ATT, severity=""), False, False),
+    ("package: an attention severity in another case", "package", _entry_with("attention", _ATT, severity="Urgent"), False, False),
+    ("package: an attention severity that is not one", "package", _entry_with("attention", _ATT, severity="dire"), False, False),
+    ("package: attention reads that is blank", "package",
+     put("attention", [{"id": "p", "label": "P", "path": "/p", "object_id": "x", "reads": ""}]), False, False),
+    ("package: attention reads that is null", "package",
+     put("attention", [{"id": "p", "label": "P", "path": "/p", "object_id": "x", "reads": None}]), False, False),
+    ("package: attention reads that is empty", "package",
+     put("attention", [{"id": "p", "label": "P", "path": "/p", "object_id": "x", "reads": []}]), True, True),
+    ("package: attention detail that is null", "package", _entry_with("attention", _ATT, detail=None), False, False),
+    ("package: attention detail that is empty", "package", _entry_with("attention", _ATT, detail=[]), False, False),
+    ("package: attention detail that is an empty object", "package", _entry_with("attention", _ATT, detail={}), False, False),
+    ("package: attention detail that is blank", "package", _entry_with("attention", _ATT, detail=""), False, False),
+    ("package: a detail format that is null", "package",
+     _entry_with("attention", _ATT, detail=[{"op": "count", "text": "n", "format": None}]), False, False),
+    ("package: a detail format that is 0", "package",
+     _entry_with("attention", _ATT, detail=[{"op": "count", "text": "n", "format": 0}]), False, False),
+    ("package: a detail format that is blank", "package",
+     _entry_with("attention", _ATT, detail=[{"op": "count", "text": "n", "format": ""}]), False, False),
+    ("package: a detail op that is not text", "package",
+     _entry_with("attention", _ATT, detail=[{"op": 0, "text": "n"}]), False, False),
+    ("package: a where operator that is null", "package",
+     _entry_with("attention", _ATT, where={"status": {"op": None, "value": "x"}}), False, False),
+    ("package: a where operator that is blank", "package",
+     _entry_with("attention", _ATT, where={"status": {"op": "", "value": "x"}}), False, False),
+    ("package: a where operator that is a number", "package",
+     _entry_with("attention", _ATT, where={"status": {"op": 0, "value": "x"}}), False, False),
+    ("package: a where condition with no operator", "package",
+     _entry_with("attention", _ATT, where={"status": {"value": "x"}}), False, False),
+    ("package: a where operator in capitals", "package",
+     _entry_with("attention", _ATT, where={"status": "draft", "n": [{"op": "GT", "value": "1"}]}), False, False),
+    ("package: a detail where operator that is a list", "package",
+     _entry_with("attention", _ATT, detail=[{"op": "count", "text": "n", "where": {"o": {"op": [], "value": "x"}}}]), False, False),
+]
+
+
 @pytest.mark.parametrize("label,kind,change,loader_accepts,schema_accepts", _case_params(AGREE))
 def test_the_loader_and_the_schema_agree(label, kind, change, loader_accepts, schema_accepts):
     payload = _payload(kind, change)
