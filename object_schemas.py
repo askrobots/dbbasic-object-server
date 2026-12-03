@@ -867,12 +867,340 @@ def check_declaration(schema: str, payload: Any) -> None:
         _check_guard_variables(field.get("transitions"), where=where)
 
 
-# The regular-expression dialect of `validation.pattern`. DRON has not chosen
-# one: this engine compiles and matches with Python's `re` (a whole-value match,
-# `re.fullmatch`), and a second engine may read a few constructs differently.
-# The check below can therefore only say "Python's `re` refuses this"; the
-# message and docs/dron.md say so.
-PATTERN_DIALECT = "Python re syntax"
+# The regular-expression dialect of `validation.pattern` (docs/dron.md,
+# "Regular expressions"). A pattern is written in a subset that Python's `re`
+# and ECMAScript (with the `u` flag, which JSON Schema names) read alike, and
+# its meaning is fixed here, not left to the engine underneath:
+#
+#   - the WHOLE value must match (ECMAScript: `^(?:pattern)$`);
+#   - `$` is the end of the value only (Python's `$` also matches before a
+#     final newline, so it is compiled as `\Z`);
+#   - `.` is any character but the four line ends ECMAScript names
+#     (Python's leaves out only `\n`);
+#   - `\d` and `\w` are ASCII (`re.ASCII`); `\s` is ECMAScript's white space,
+#     which neither of Python's two readings of `\s` is, so it is spelt out.
+#
+# `portable_pattern_source` is both the check and the translation: it raises
+# PatternNotPortable with the reason, or returns the source Python compiles.
+PATTERN_DIALECT = "DRON regular expression"
+PATTERN_DIALECT_DOC = 'docs/dron.md, "Regular expressions"'
+
+# ECMAScript's WhiteSpace and LineTerminator, as the body of a Python class.
+_PATTERN_SPACE = (
+    r"\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+_PATTERN_DOT = r"[^\n\r\u2028\u2029]"
+# The characters a backslash may make literal: ECMAScript's syntax characters
+# and `/`. Inside a class, `-` too.
+_PATTERN_SYNTAX_CHARACTERS = "^$\\.*+?()[]{}|/"
+_PATTERN_COUNT_RE = re.compile(r"\{([0-9]+)(,([0-9]*))?\}")
+_PATTERN_HEX = frozenset("0123456789abcdefABCDEF")
+_PATTERN_ESCAPES_REFUSED = {
+    "b": "\\b (a word boundary) is not in the dialect",
+    "B": "\\B (not a word boundary) is not in the dialect",
+    "A": "\\A is not in the dialect; write ^",
+    "Z": "\\Z is not in the dialect; write $",
+    "z": "\\z is not in the dialect; write $",
+    "k": "a named backreference (\\k) is not in the dialect",
+    "p": "a Unicode property (\\p) is not in the dialect; write the characters or ranges",
+    "P": "a Unicode property (\\P) is not in the dialect; write the characters or ranges",
+    "c": "a control escape (\\c) is not in the dialect; write \\xHH",
+    "N": "a named character (\\N) is not in the dialect; write \\uXXXX",
+    "U": "\\U is not in the dialect; write the character itself",
+    "a": "\\a is not in the dialect; write \\x07",
+    "e": "\\e is not in the dialect; write \\x1b",
+}
+
+
+class PatternNotPortable(ValueError):
+    """A pattern outside the DRON regular-expression dialect; the text is the reason."""
+
+
+def _pattern_character(code: int) -> str:
+    """One literal character, written so that nothing in it is special to `re`."""
+    char = chr(code)
+    if char.isascii() and char.isalnum():
+        return char
+    if code <= 0xFF:
+        return f"\\x{code:02x}"
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
+
+
+def _pattern_escape(pattern: str, at: int, *, in_class: bool) -> tuple[str, Any, int]:
+    """Read the escape whose backslash is at `at`. Returns (kind, value, next
+    index): kind "char" with a code point, or "set" with one of d D w W s S."""
+    if at + 1 >= len(pattern):
+        raise PatternNotPortable("it ends in a backslash with nothing after it")
+    char = pattern[at + 1]
+    if char in "dDwWsS":
+        return "set", char, at + 2
+    if char in "tnrfv":
+        return "char", ord({"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v"}[char]), at + 2
+    if char in "xu":
+        width = 2 if char == "x" else 4
+        digits = pattern[at + 2:at + 2 + width]
+        if len(digits) != width or not set(digits) <= _PATTERN_HEX:
+            if char == "u" and pattern[at + 2:at + 3] == "{":
+                raise PatternNotPortable(
+                    f"\\u{{...}} at position {at} is not in the dialect; write \\uXXXX or the character itself")
+            raise PatternNotPortable(
+                f"\\{char} at position {at} must be followed by exactly {width} hexadecimal digits")
+        code = int(digits, 16)
+        if 0xD800 <= code <= 0xDFFF:
+            raise PatternNotPortable(
+                f"\\u{digits} at position {at} is half of a surrogate pair; write the character itself")
+        return "char", code, at + 2 + width
+    if char in _PATTERN_SYNTAX_CHARACTERS or (in_class and char == "-"):
+        return "char", ord(char), at + 2
+    if char in "0123456789":
+        if char == "0":
+            raise PatternNotPortable(f"\\0 at position {at} is not in the dialect; write \\x00")
+        raise PatternNotPortable(f"a backreference (\\{char} at position {at}) is not in the dialect")
+    if in_class and char == "b":
+        raise PatternNotPortable(f"\\b at position {at} is not in the dialect; write \\x08 for a backspace")
+    if char in _PATTERN_ESCAPES_REFUSED:
+        raise PatternNotPortable(f"{_PATTERN_ESCAPES_REFUSED[char]} (position {at})")
+    if char.isascii() and char.isalnum():
+        raise PatternNotPortable(f"the escape \\{char} at position {at} is not in the dialect")
+    raise PatternNotPortable(
+        f"the escape \\{char} at position {at} is not in the dialect; write {char!r} without the backslash")
+
+
+def _pattern_class(pattern: str, at: int) -> tuple[str, int]:
+    """Read the class whose `[` is at `at`. Returns (Python source, next index)."""
+    index = at + 1
+    out = ["["]
+    if pattern.startswith("^", index):
+        out.append("^")
+        index += 1
+    if pattern.startswith("]", index):
+        raise PatternNotPortable(
+            f"the class at position {at} is empty, or starts with a ]; write \\] for a literal ]")
+    first = True
+    while True:
+        if index >= len(pattern):
+            raise PatternNotPortable(f"the [ at position {at} is never closed")
+        char = pattern[index]
+        if char == "]":
+            out.append("]")
+            return "".join(out), index + 1
+        if 0xD800 <= ord(char) <= 0xDFFF:
+            raise PatternNotPortable(f"half of a surrogate pair at position {index} is not a character")
+        if char == "[":
+            raise PatternNotPortable(f"a literal [ inside a class is written \\[ (position {index})")
+        if char in "&|~" and pattern.startswith(char, index + 1):
+            raise PatternNotPortable(
+                f"{char}{char} inside a class (position {index}) is not in the dialect")
+        if char == "-" and not first and index + 1 < len(pattern) and pattern[index + 1] != "]":
+            raise PatternNotPortable(
+                f"a literal - inside a class is written first, last or as \\- (position {index})")
+        if char == "\\":
+            kind, value, index = _pattern_escape(pattern, index, in_class=True)
+        else:
+            kind, value, index = "char", ord(char), index + 1
+        first = False
+        is_range = (pattern.startswith("-", index) and index + 1 < len(pattern)
+                    and pattern[index + 1] != "]")
+        if kind == "set":
+            if is_range:
+                raise PatternNotPortable(
+                    f"\\{value} cannot start a range; write the - last or as \\- (position {index})")
+            if value == "S":
+                raise PatternNotPortable(
+                    "\\S inside a class is not in the dialect; write \\S outside a class, or [^\\s]")
+            out.append(_PATTERN_SPACE if value == "s" else f"\\{value}")
+            continue
+        if not is_range:
+            out.append(_pattern_character(value))
+            continue
+        dash = index
+        index += 1
+        if pattern[index] == "[":
+            raise PatternNotPortable(f"a literal [ inside a class is written \\[ (position {index})")
+        if pattern[index] == "\\":
+            kind, high, index = _pattern_escape(pattern, index, in_class=True)
+        else:
+            kind, high, index = "char", ord(pattern[index]), index + 1
+        if kind == "set":
+            raise PatternNotPortable(
+                f"\\{high} cannot end a range; write the - last or as \\- (position {dash})")
+        if high < value:
+            raise PatternNotPortable(
+                f"the range {chr(value)}-{chr(high)} at position {dash - 1} is out of order")
+        out.append(f"{_pattern_character(value)}-{_pattern_character(high)}")
+
+
+def _pattern_group_opening(pattern: str, at: int) -> tuple[str, str]:
+    """The `(` at `at`: (the text that opens the group, "group" or "lookahead")."""
+    if not pattern.startswith("?", at + 1):
+        return "(", "group"
+    mark = pattern[at + 2:at + 3]
+    if mark == ":":
+        return "(?:", "group"
+    if mark in ("=", "!"):
+        return "(?" + mark, "lookahead"
+    if mark == "<" and pattern[at + 3:at + 4] in ("=", "!"):
+        raise PatternNotPortable(f"a lookbehind ({pattern[at:at + 4]} at position {at}) is not in the dialect")
+    if mark in ("<", "P", "'"):
+        raise PatternNotPortable(f"a named group (position {at}) is not in the dialect; write ( or (?:")
+    if mark == "#":
+        raise PatternNotPortable(f"a comment (?#...) (position {at}) is not in the dialect")
+    if mark == ">":
+        raise PatternNotPortable(f"an atomic group (?>...) (position {at}) is not in the dialect")
+    if mark == "(":
+        raise PatternNotPortable(f"a conditional (?(...) (position {at}) is not in the dialect")
+    if mark == "":
+        raise PatternNotPortable(f"the ( at position {at} is never closed")
+    raise PatternNotPortable(
+        f"an inline flag ({pattern[at:at + 3]} at position {at}) is not in the dialect; "
+        "write both cases, as in [Aa]")
+
+
+def portable_pattern_source(pattern: str) -> str:
+    """The Python `re` source (to compile with `re.ASCII`) that gives `pattern`
+    its DRON meaning. Raises PatternNotPortable, with the reason, for a pattern
+    outside the dialect."""
+    out: list[str] = []
+    groups: list[tuple[str, int]] = []
+    # What stands just before: "atom" (something a quantifier may repeat),
+    # "quantifier", "lazy", or "" / "anchor" / "lookahead" (nothing to repeat).
+    before = ""
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if 0xD800 <= ord(char) <= 0xDFFF:
+            raise PatternNotPortable(f"half of a surrogate pair at position {index} is not a character")
+        count = _PATTERN_COUNT_RE.match(pattern, index) if char == "{" else None
+        if char in "*+?" or count:
+            if before == "quantifier" and char == "?":
+                out.append("?")
+                before = "lazy"
+                index += 1
+                continue
+            if before == "quantifier" and char == "+":
+                raise PatternNotPortable(
+                    f"a possessive quantifier (the + at position {index}) is not in the dialect")
+            if before != "atom":
+                what = {"anchor": "an anchor cannot be repeated",
+                        "lookahead": "a lookahead cannot be repeated",
+                        "": f"write \\{char} for a literal {char}"}.get(before, "it follows another quantifier")
+                raise PatternNotPortable(
+                    f"the {char} at position {index} has nothing to repeat ({what})")
+            if count:
+                low, high = count.group(1), count.group(3)
+                if high and int(high) < int(low):
+                    raise PatternNotPortable(
+                        f"the count {count.group(0)} at position {index} has its numbers out of order")
+                out.append(count.group(0))
+                index = count.end()
+            else:
+                out.append(char)
+                index += 1
+            before = "quantifier"
+            continue
+        if char == "{":
+            raise PatternNotPortable(
+                f"the {{ at position {index} is not a count such as {{2}}, {{2,}} or {{2,5}}; "
+                "write \\{ for a literal {")
+        if char in "}]":
+            raise PatternNotPortable(f"a literal {char} is written \\{char} (position {index})")
+        if char == "\\":
+            kind, value, index = _pattern_escape(pattern, index, in_class=False)
+            if kind == "char":
+                out.append(_pattern_character(value))
+            elif value in "sS":
+                out.append(f"[{'^' if value == 'S' else ''}{_PATTERN_SPACE}]")
+            else:
+                out.append(f"\\{value}")
+            before = "atom"
+            continue
+        if char == "[":
+            source, index = _pattern_class(pattern, index)
+            out.append(source)
+            before = "atom"
+            continue
+        if char == "(":
+            opening, kind = _pattern_group_opening(pattern, index)
+            groups.append((kind, index))
+            out.append(opening)
+            index += len(opening)
+            before = ""
+            continue
+        if char == ")":
+            if not groups:
+                raise PatternNotPortable(f"the ) at position {index} closes nothing; write \\) for a literal )")
+            kind, _ = groups.pop()
+            out.append(")")
+            index += 1
+            # ECMAScript refuses a repeated lookahead; Python allows it.
+            before = "atom" if kind == "group" else "lookahead"
+            continue
+        if char == "|":
+            out.append("|")
+            before = ""
+        elif char == "^":
+            out.append("^")
+            before = "anchor"
+        elif char == "$":
+            out.append("\\Z")
+            before = "anchor"
+        elif char == ".":
+            out.append(_PATTERN_DOT)
+            before = "atom"
+        else:
+            out.append(_pattern_character(ord(char)))
+            before = "atom"
+        index += 1
+    if groups:
+        raise PatternNotPortable(f"the ( at position {groups[-1][1]} is never closed")
+    return "".join(out)
+
+
+def pattern_problem(pattern: Any) -> str | None:
+    """Why `pattern` is not a DRON regular expression, or None when it is one."""
+    if not isinstance(pattern, str):
+        return f"it must be text, not {pattern!r}"
+    try:
+        source = portable_pattern_source(pattern)
+    except PatternNotPortable as exc:
+        return str(exc)
+    try:
+        re.compile(source, re.ASCII)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return f"it does not compile ({exc})"
+    return None
+
+
+_PATTERN_CACHE: dict[str, "re.Pattern[str]"] = {}
+_PATTERN_CACHE_LIMIT = 512
+
+
+def compile_pattern(pattern: str) -> "re.Pattern[str]":
+    """The compiled form the engine matches a value against, with `fullmatch`.
+
+    A pattern in the dialect gets the dialect's meaning. One outside it can
+    only come from a schema already stored on the box or saved through the
+    schema API (a package declaring it is refused at install): it is read with
+    Python's `re` exactly as it was before the dialect existed, so a box keeps
+    reading its own schemas. Raises `re.error` for a pattern `re` refuses."""
+    compiled = _PATTERN_CACHE.get(pattern)
+    if compiled is None:
+        try:
+            compiled = re.compile(portable_pattern_source(pattern), re.ASCII)
+        except (PatternNotPortable, re.error, OverflowError, RecursionError):
+            compiled = re.compile(pattern)
+        if len(_PATTERN_CACHE) >= _PATTERN_CACHE_LIMIT:
+            _PATTERN_CACHE.clear()
+        _PATTERN_CACHE[pattern] = compiled
+    return compiled
+
+
+def pattern_matches(pattern: str, value: str) -> bool:
+    """Whether the whole of `value` matches `pattern` (docs/dron.md, "Regular
+    expressions"). Raises `re.error` for a pattern that cannot be compiled."""
+    return compile_pattern(pattern).fullmatch(value) is not None
 
 
 def _check_validation_text_rules(validation: Mapping[str, Any], *, where: str) -> None:
@@ -893,12 +1221,11 @@ def _check_validation_text_rules(validation: Mapping[str, Any], *, where: str) -
         pattern = validation["pattern"]
         if not isinstance(pattern, str):
             raise ValueError(f"{where}: pattern must be text holding a regular expression, not {pattern!r}")
-        try:
-            re.compile(pattern)
-        except re.error as exc:
+        problem = pattern_problem(pattern)
+        if problem:
             raise ValueError(
-                f"{where}: pattern {pattern!r} is not a valid regular expression "
-                f"({PATTERN_DIALECT}: {exc})") from None
+                f"{where}: pattern {pattern!r} is not a {PATTERN_DIALECT}: {problem}. "
+                f"The dialect is in {PATTERN_DIALECT_DOC}")
 
 
 def _check_field_values(field: Mapping[str, Any], *, where: str) -> None:

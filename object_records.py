@@ -5818,7 +5818,7 @@ def _validate_field_rules(field: dict[str, Any], value: str) -> None:
         if not isinstance(pattern, str):
             raise InvalidRecordPayloadError(f"Record field '{name}' validation pattern must be a string")
         try:
-            matches = re.fullmatch(pattern, value)
+            matches = object_schemas.pattern_matches(pattern, value)
         except re.error as exc:
             raise InvalidRecordPayloadError(
                 f"Record field '{name}' validation pattern is invalid"

@@ -71,6 +71,15 @@ PLAIN = frozenset({
 SUPPORTED = ANNOTATIONS | SCHEMA_VALUED | SCHEMA_MAP | SCHEMA_LIST | PLAIN
 
 
+def _search(pattern: str, instance: str) -> bool:
+    """JSON Schema's `pattern`: a search, read as ECMAScript reads it. Every
+    pattern in the files is in the DRON dialect (a test below holds that), so
+    it is given the dialect's meaning: `$` is the end of the text, not also
+    the place before a final newline as in Python's `re`."""
+    source = object_schemas.portable_pattern_source(pattern)
+    return re.compile(source, re.ASCII).search(instance) is not None
+
+
 class SchemaError(Exception):
     """The schema itself uses something this validator does not implement."""
 
@@ -142,13 +151,13 @@ class Validator:
                 errors.append(f"{path}: shorter than {schema['minLength']} characters")
             if "maxLength" in schema and len(instance) > schema["maxLength"]:
                 errors.append(f"{path}: longer than {schema['maxLength']} characters")
-            if "pattern" in schema and not re.search(schema["pattern"], instance):
+            if "pattern" in schema and not _search(schema["pattern"], instance):
                 errors.append(f"{path}: {instance!r} does not match {schema['pattern']}")
             if schema.get("format") == "regex":
-                try:
-                    re.compile(instance)
-                except re.error:
-                    errors.append(f"{path}: not a valid regular expression")
+                # The schema names the dialect in words: DRON's (docs/dron.md).
+                problem = object_schemas.pattern_problem(instance)
+                if problem:
+                    errors.append(f"{path}: not a DRON regular expression: {problem}")
             elif "format" in schema:
                 raise SchemaError(f"unsupported format {schema['format']!r}")
 
@@ -286,6 +295,8 @@ def _scratch(schema: dict, instance) -> list[str]:
     ({"minProperties": 1}, {}, False),
     ({"pattern": "^a"}, "ba", False),
     ({"pattern": "a"}, "ba", True),
+    ({"pattern": "^a$"}, "a\n", False),
+    ({"pattern": "^[0-9]+$"}, "١٢", False),
     ({"minLength": 2}, "a", False),
     ({"minimum": 1}, 0, False),
     ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, [], False),
@@ -342,7 +353,7 @@ def test_each_dron_schema_uses_only_what_the_validator_implements_and_resolves(n
         if "$ref" in node:
             VALIDATOR._resolve(node["$ref"], (name, document))
         if "pattern" in node:
-            re.compile(node["pattern"])
+            assert object_schemas.pattern_problem(node["pattern"]) is None, f"{name} {location}"
 
 
 @pytest.mark.parametrize("name", SCHEMA_FILES)
@@ -963,6 +974,14 @@ AGREE = [
     ("collection: a pattern that is not a regular expression", "collection", set_field(3, validation={"pattern": "("}), False, False),
     ("collection: a pattern with an unclosed class", "collection", set_field(3, validation={"pattern": "[a-"}), False, False),
     ("collection: a pattern that is not text", "collection", set_field(3, validation={"pattern": 5}), False, False),
+    # Python's `re` compiles these; they are outside the dialect two engines read alike.
+    ("collection: a pattern with an inline flag", "collection", set_field(3, validation={"pattern": "(?i)[a-z]+"}), False, False),
+    ("collection: a pattern with a lookbehind", "collection", set_field(3, validation={"pattern": "(?<=a)b"}), False, False),
+    ("collection: a pattern with a named group", "collection", set_field(3, validation={"pattern": "(?P<y>[0-9]{4})"}), False, False),
+    ("collection: a pattern with a backreference", "collection", set_field(3, validation={"pattern": "([a-z])\\1"}), False, False),
+    ("collection: a pattern with a word boundary", "collection", set_field(3, validation={"pattern": "\\bword\\b"}), False, False),
+    ("collection: a pattern with a possessive quantifier", "collection", set_field(3, validation={"pattern": "[a-z]++"}), False, False),
+    ("collection: a pattern with an unescaped brace", "collection", set_field(3, validation={"pattern": "{value}"}), False, False),
     # Once SCHEMA_STRICTER: names the engine looks up, and one computation per field.
     ("collection: a field with both formula and rollup", "collection",
      add_field(name="t", type="computed", formula="qty + 1", rollup={'collection': 'gadgets', 'fk_field': 'w', 'op': 'sum', 'field': 'c'}), False, False),

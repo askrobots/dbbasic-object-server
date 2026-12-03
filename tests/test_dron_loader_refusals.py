@@ -635,13 +635,27 @@ def test_every_list_mode_dron_defines_is_accepted():
     ({"max_length": True}, "validation: max_length must be a whole number of at least 0 such as 3, not True"),
     ({"max_length": [20]}, "validation: max_length must be a whole number of at least 0 such as 3, not [20]"),
     ({"max_length": ""}, "validation: max_length must be a whole number of at least 0 such as 3, not ''"),
-    ({"pattern": "("}, "field 'note' validation: pattern '(' is not a valid regular expression (Python re syntax: "),
-    ({"pattern": "[a-"}, "validation: pattern '[a-' is not a valid regular expression (Python re syntax: "),
+    ({"pattern": "("}, "field 'note' validation: pattern '(' is not a DRON regular expression: "
+                       "the ( at position 0 is never closed. The dialect is in docs/dron.md, \"Regular expressions\""),
+    ({"pattern": "[a-"}, "validation: pattern '[a-' is not a DRON regular expression: the [ at position 0 is never closed"),
+    # Python's `re` compiles each of these; a second engine reads it differently or not at all.
+    ({"pattern": "(?i)[a-z]+"}, "validation: pattern '(?i)[a-z]+' is not a DRON regular expression: an inline flag "
+                                "((?i at position 0) is not in the dialect; write both cases, as in [Aa]"),
+    ({"pattern": "(?<=a)b"}, "is not a DRON regular expression: a lookbehind ((?<= at position 0) is not in the dialect"),
+    ({"pattern": "(?P<year>[0-9]{4})"}, "is not a DRON regular expression: a named group (position 0) is not in the dialect"),
+    ({"pattern": "([a-z])\\1"}, "is not a DRON regular expression: a backreference (\\1 at position 7) is not in the dialect"),
+    ({"pattern": "[a-z]++"}, "is not a DRON regular expression: a possessive quantifier (the + at position 6) is not in the dialect"),
+    ({"pattern": "\\bword\\b"}, "is not a DRON regular expression: \\b (a word boundary) is not in the dialect (position 0)"),
+    ({"pattern": "[a-z]+\\Z"}, "is not a DRON regular expression: \\Z is not in the dialect; write $ (position 6)"),
+    ({"pattern": "{value}"}, "is not a DRON regular expression: the { at position 0 is not a count such as {2}, {2,} or {2,5}; "
+                             "write \\{ for a literal {"),
     ({"pattern": 5}, "validation: pattern must be text holding a regular expression, not 5"),
 ])
 def test_a_length_or_pattern_the_engine_would_misread_refuses_the_install_and_says_where(tmp_path, rules, expected):
-    # Every write of the field was refused (an uncompilable pattern), or the
-    # value was cut or reinterpreted (2.5 read as 2, "3" as 3, True as 1).
+    # Every write of the field was refused (an uncompilable pattern), the
+    # value was cut or reinterpreted (2.5 read as 2, "3" as 3, True as 1), or
+    # the pattern is outside the dialect two engines read alike
+    # (tests/test_dron_regex.py has the whole table).
     message = _refused_install_and_dry_run(tmp_path, schema=_schema_with({"validation": rules}))
     assert "schemas/widgets.json" in message
     assert expected in message
