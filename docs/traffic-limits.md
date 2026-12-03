@@ -182,6 +182,12 @@ DBBASIC_OBJECT_TIMEOUT_SECONDS=5
 DBBASIC_WORKER_POOL_SIZE=2
 ```
 
+A pooled worker hands its result back as JSON. An object that returns a value
+JSON cannot hold (bytes, a set, a tuple as a dict key) is answered `500` with
+`Execution failed: object returned a value that is not JSON: bytes at body`
+-- the type and the key path -- and the worker writes one line to the server
+log with the object id and the type, never the value. The worker stays up.
+
 What stays the same: objects still run outside the server process, a call that
 exceeds the timeout still returns the same `504` (the worker is replaced and
 the pool keeps serving), errors come back in the same shape, and a source edit
