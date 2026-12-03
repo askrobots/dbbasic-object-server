@@ -207,10 +207,11 @@ data/identity/sessions.tsv
 ```
 
 Accounts carry tenant/subscription defaults. Users carry account membership,
-roles, and user-level subscriptions. A session minted for a registered user can
-inherit that account, role, and subscription data, giving permission checks the
-same subject shape whether the request came from Scroll, a gateway, or a future
-DBBASIC login object.
+roles, and user-level subscriptions. A session minted for a registered user
+takes that account, role, and subscription data from the user's current rows on
+every request (see "When a role change, disable or delete takes effect"),
+giving permission checks the same subject shape whether the request came from
+Scroll, a gateway, or a future DBBASIC login object.
 
 New DBBASIC-created accounts, users, sessions, shared links, record IDs, and
 change/audit IDs should use UUIDv4 values. Imported systems can keep their old
@@ -705,13 +706,31 @@ session is presented again finds the session alive, with the new row's roles
 Roles granted through the policy's `user_roles` map are policy, not identity,
 and always applied on the next request.
 
-Which roles a session has depends on how it was minted:
+Subscriptions and account membership follow the same rules as roles. A
+session's account is the user's current `account_id`, and its subscriptions
+are the user's own plus their account's, read from `users.tsv` and
+`data/identity/accounts.tsv` (stat-cached the same way) on every request. So
+a subscription cancelled on the user or on the account stops matching
+`subscription:` rules on the next request; a user moved to another account
+is in the new one (`account:` rules, `$account_id` row filters) on the next
+request, and a user taken out of one has no account. An account that is
+disabled, or whose row is gone, contributes no subscriptions (a disabled
+account still does not end its users' sessions; disable the users for that).
+API keys read the user's row on every request too and have the user's own
+subscriptions and account; they do not add the account's subscriptions.
 
-- **From the user's roles** (every sign-in route, and `POST /identity/sessions`
-  without `roles`): the user's current roles.
-- **With explicit `roles`** (`POST /identity/sessions` for a registered user):
-  those roles less any the user no longer has. A narrowed session stays
-  narrow; nothing the user does not hold gets through.
+Which roles, subscriptions and account a session has depends on how it was
+minted:
+
+- **From the user's row** (every sign-in route, and `POST /identity/sessions`
+  without `roles` or `subscriptions`): the user's current roles, account and
+  subscriptions.
+- **With explicit `roles` or `subscriptions`** (`POST /identity/sessions` for
+  a registered user): the roles and subscriptions it was minted with less any
+  the user no longer has, and its account only while the user is still in it.
+  A narrowed session stays narrow; nothing the user does not hold gets
+  through; a role, subscription or account the user gains later needs a new
+  session.
 - **For a user id with no row** (an ad hoc gateway session; refused under
   `DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS=true`): the roles it was minted with,
   since there is nothing to compare them with. If a row for that id appears
@@ -719,14 +738,15 @@ Which roles a session has depends on how it was minted:
   id with no roles, as before.
 - **Written by an older server** (a `sessions.tsv` row with no `roles_from`
   column, or an `api_keys.tsv` row with no `user_bound` column): capped by the
-  user's roles while the row exists; a deleted user's old session keeps its
-  stored roles, and an old key the user id with no roles, until they expire or
+  user's roles, subscriptions and account while the row exists, like an
+  explicit session; a deleted user's old session keeps its stored values, and an old key the user id with no roles, until they expire or
   are revoked, because such rows cannot tell "deleted" from "never
   registered". Revoke them (`PUT /identity/users/{id}/status`) or wait out
   the session TTL (at most 30 days, 24 hours by default).
 
 If `users.tsv` cannot be read, or is missing while a credential names a
-registered user, the request is not guessed at: under enforcement it is
+registered user, or `accounts.tsv` cannot be read when a session needs its
+user's account's subscriptions, the request is not guessed at: under enforcement it is
 `503 identity_store_unavailable` with `Retry-After` (see Route Enforcement),
 otherwise it carries no credential. Nothing is revoked, so restoring the file
 restores everyone. A row that does not parse refuses that user's credentials

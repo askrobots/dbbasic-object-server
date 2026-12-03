@@ -835,12 +835,14 @@ This lets Scroll or a login gateway mint a session without duplicating policy
 metadata in every request. If `DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS=true`, the
 server rejects sessions for unknown users.
 
-For a registered user the roles in this response are not the last word: on
-every request the session has the user's current roles (when `roles` was
-omitted) or the `roles` given here less any the user no longer has (when it
-was given, so a narrowed session stays narrow and never exceeds the user). A
-session for a user id with no row keeps the roles given here.
-`GET /identity/session` and `GET /identity` show the roles in effect now.
+For a registered user the roles, subscriptions and account in this response
+are not the last word: on every request the session has the user's current
+roles, account and subscriptions (when `roles` and `subscriptions` were both
+omitted), or the `roles` and `subscriptions` it was minted with less any the
+user no longer has, and its account only while the user is still in it (when
+either was given, so a narrowed session stays narrow and never exceeds the
+user). A session for a user id with no row keeps the values given here.
+`GET /identity/session` and `GET /identity` show the values in effect now.
 
 For a non-admin login gateway or local trusted client, the current-session route
 can mint a session for an existing active user when
