@@ -640,8 +640,11 @@ DBBASIC_IDENTITY_AUDIENCE=box-a.example.com
 ```
 
 Off when unset. The source is **refused** -- not used at all, an `ERROR`
-line at startup says why (never quoting the secret), and its users are not
-authenticated -- when:
+line at startup says why (never quoting the secret), `GET /admin/status`
+lists the same reason in `alerts` and in
+`capabilities.identity.identity_source_refused`, `GET /permissions/status`
+in `permissions.identity_source_refused` and `warnings` (none of them quote
+the secret or the URL), and its users arrive as anonymous -- when:
 
 - the URL is not `https://`, unless its host is loopback (`127.0.0.0/8`,
   `::1` or the name `localhost`; a Compose service name or a private

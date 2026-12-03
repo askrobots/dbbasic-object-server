@@ -662,6 +662,51 @@ def test_a_good_source_says_nothing_at_startup(monkeypatch, capsys, stub):
     assert "Identity source" not in capsys.readouterr().err
 
 
+def _status_pages():
+    status, _, admin = request("/admin/status", headers=auth_headers())
+    assert status == 200, admin
+    status, _, permissions = request("/permissions/status", headers=auth_headers())
+    assert status == 200, permissions
+    return admin, permissions
+
+
+def test_a_refused_source_is_an_admin_status_alert_without_the_secret(box, monkeypatch):
+    """The startup ERROR line used to be the only sign: /admin/status said
+    alerts: [] and identity_source_configured: false."""
+    _env_source(monkeypatch, "http://auth.example.com/verify/", secret=SECRET)
+    admin, permissions = _status_pages()
+    [alert] = [a for a in admin["alerts"] if "Identity source refused" in a]
+    assert "https://" in alert and "anonymous" in alert and "DBBASIC_IDENTITY_VERIFY_URL" in alert
+    assert admin["capabilities"]["identity"]["identity_source_configured"] is False
+    assert "https://" in admin["capabilities"]["identity"]["identity_source_refused"]
+    assert "https://" in permissions["permissions"]["identity_source_refused"]
+    assert any("Identity source refused" in w for w in permissions["warnings"])
+    for page in (admin, permissions):
+        dumped = json.dumps(page)
+        assert SECRET not in dumped and "auth.example.com" not in dumped
+
+
+def test_a_source_missing_its_audience_is_an_alert_too(box, monkeypatch, stub):
+    _env_source(monkeypatch, stub.url, audience=None)
+    admin, _ = _status_pages()
+    assert any("DBBASIC_IDENTITY_AUDIENCE must be set" in a for a in admin["alerts"])
+
+
+def test_an_accepted_source_or_none_raises_no_alert(box, monkeypatch, stub):
+    for url in (stub.url, None):
+        if url is None:
+            monkeypatch.delenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV)
+            monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
+        else:
+            _env_source(monkeypatch, url)
+        admin, permissions = _status_pages()
+        assert not any("Identity source" in a for a in admin["alerts"]), admin["alerts"]
+        assert admin["capabilities"]["identity"]["identity_source_refused"] is None
+        assert permissions["permissions"]["identity_source_refused"] is None
+        assert not any("Identity source" in w for w in permissions["warnings"])
+        assert admin["capabilities"]["identity"]["identity_source_configured"] is (url is not None)
+
+
 # --- a remote identity naming a local user -----------------------------------
 
 import object_identity  # noqa: E402

@@ -250,6 +250,11 @@ def status_warnings(
         )
     if not permissions["audit_enabled"]:
         warnings.append("Permission audit is off; enable audit mode before enforcement rollout.")
+    if permissions.get("identity_source_refused"):
+        warnings.append(
+            f"Identity source refused, none is in use: {permissions['identity_source_refused']}. "
+            "Sign-ins from it are treated as anonymous."
+        )
     if permissions["trusted_headers_enabled"]:
         warnings.append(
             "Trusted identity headers are enabled; the reverse proxy must strip client-supplied identity headers."

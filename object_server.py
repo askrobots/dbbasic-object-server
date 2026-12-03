@@ -5317,7 +5317,13 @@ def _admin_status_payload() -> dict[str, Any]:
         # Things an operator must read first. Empty when all is well.
         "alerts": [
             alert
-            for alert in (_policy_file_alert(policy_error), enforcement_problem, backup_alert, _login_lockout_alert())
+            for alert in (
+                _policy_file_alert(policy_error),
+                enforcement_problem,
+                backup_alert,
+                _login_lockout_alert(),
+                _identity_source_alert(),
+            )
             if alert
         ],
         # Last backup and restore test, their ages, and what is wrong.
@@ -5464,6 +5470,7 @@ def _admin_capabilities_payload() -> dict[str, Any]:
             "session_admin_gates_env": SESSION_ADMIN_GATES_ENV,
             "password_login_enabled": _env_enabled(PASSWORD_LOGIN_ENV),
             "identity_source_configured": bool(object_identity_sources.configured_sources()),
+            "identity_source_refused": _identity_source_refusal(),
             "password_login_env": PASSWORD_LOGIN_ENV,
             "signup_enabled": _signup_available(),
             "signup_env": object_signup.SIGNUP_ENV,
@@ -5591,7 +5598,34 @@ def _permission_readiness_inputs() -> dict[str, Any]:
         "password_login_enabled": _env_enabled(PASSWORD_LOGIN_ENV),
         # A valid DBBASIC_IDENTITY_VERIFY_URL (no network call: it only parses).
         "identity_source_configured": bool(object_identity_sources.configured_sources()),
+        # Why a DBBASIC_IDENTITY_VERIFY_URL that is set was refused, or None.
+        "identity_source_refused": _identity_source_refusal(),
     }
+
+
+def _identity_source_refusal() -> str | None:
+    """Why the identity source the environment names was refused, or None
+    (none named, or it was accepted). The reason names settings, never the
+    secret or the URL. Never raises."""
+    try:
+        return object_identity_sources.configuration_error()
+    except Exception as exc:  # noqa: BLE001
+        return f"identity source configuration could not be checked ({type(exc).__name__})"
+
+
+def _identity_source_alert() -> str | None:
+    """The /admin/status alert while a configured identity source is refused:
+    the startup log line is otherwise the only sign, and its users arrive as
+    anonymous."""
+    reason = _identity_source_refusal()
+    if not reason:
+        return None
+    return (
+        f"Identity source refused, none is in use: {reason}. Sign-ins from it are treated as anonymous. "
+        f"Fix {object_identity_sources.IDENTITY_VERIFY_URL_ENV}, {object_identity_sources.IDENTITY_AUDIENCE_ENV} "
+        f"and, for a host that is not loopback, {object_identity_sources.IDENTITY_VERIFY_SECRET_ENV} "
+        f"(or unset {object_identity_sources.IDENTITY_VERIFY_URL_ENV}), then restart."
+    )
 
 
 async def _handle_permissions_policy(
