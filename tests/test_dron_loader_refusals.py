@@ -61,6 +61,20 @@ def _refused_install(tmp_path: Path, **package) -> str:
     return str(refused.value)
 
 
+def _refused_install_and_dry_run(tmp_path: Path, **package) -> str:
+    """The install refuses, and the dry run (what an operator reads first)
+    reports the same reason without writing anything."""
+    (tmp_path / "install").mkdir()
+    message = _refused_install(tmp_path / "install", **package)
+    packages, data = tmp_path / "plan" / "packages", tmp_path / "plan" / "data"
+    _write_package(packages, **package)
+    plan = object_packages.dry_run_package("widgets", root=packages, base_dir=data, object_roots=[tmp_path / "plan"])
+    assert not plan["safe_to_install"]
+    assert message in plan["warnings"], plan["warnings"]
+    assert not data.exists(), "a dry run wrote something"
+    return message
+
+
 def test_the_good_package_installs(tmp_path):
     packages, data, objects = tmp_path / "packages", tmp_path / "data", tmp_path / "objects"
     objects.mkdir()
@@ -290,3 +304,63 @@ def test_a_stored_schema_keeps_loading_with_a_key_dron_lacks():
     stored = object_schemas.normalize_schema("widgets", _schema_with({"readonly": True}))
     assert stored["fields"][1]["readonly"] is True
     assert object_schemas.normalize_schema("widgets", stored) == stored
+
+
+# --- values DRON refuses that used to load and never apply (round 2) ------------
+#
+# Each of these installed cleanly and then either failed at the first write or
+# render that touched it, or did nothing at all. Only a package declaration is
+# held to them; a schema stored on a box keeps loading (the last test).
+
+@pytest.mark.parametrize("validation,expected", [
+    ({"min": "abc"}, "field 'note' validation: min must be a number such as 1 or 2.5, not 'abc'"),
+    ({"max": "ten"}, "field 'note' validation: max must be a number such as 1 or 2.5, not 'ten'"),
+    ({"min": ""}, "min must be a number"),
+    ({"min": None}, "min must be a number such as 1 or 2.5, not None"),
+    ({"max": True}, "max must be a number such as 1 or 2.5, not True"),
+    ({"min": [1]}, "min must be a number"),
+    ({"min": "1_000"}, "min must be a number"),
+    ({"min": "inf"}, "min must be a number"),
+])
+def test_a_min_or_max_that_is_not_a_number_refuses_the_install_and_says_where(tmp_path, validation, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with({"validation": validation}))
+    assert "schemas/widgets.json" in message and "widgets: " in message
+    assert expected in message
+
+
+@pytest.mark.parametrize("bound", [0, 1, -5, 2.5, "0", " 7 ", "2.5", "-1e3", "+.5", "3."])
+def test_every_number_a_bound_may_be_written_as_is_accepted(bound):
+    import object_schemas
+
+    object_schemas.normalize_declaration(
+        "widgets", _schema_with({"type": "number", "validation": {"min": bound, "max": bound}}))
+
+
+def test_the_number_a_bound_may_be_written_as_is_the_one_the_schema_defines():
+    """The loader's pattern is the schema's, so they cannot drift apart."""
+    import object_schemas
+
+    bound = json.loads((Path(object_schemas.__file__).parent / "dron" / "dron-collection.schema.json")
+                       .read_text(encoding="utf-8"))["$defs"]["numericBound"]
+    assert object_schemas._NUMERIC_BOUND_RE.pattern == bound["anyOf"][1]["pattern"]
+
+
+@pytest.mark.parametrize("stored", [
+    pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
+])
+def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
+    """A box must not stop reading its own data over a value: what is already
+    stored and what an operator saves through the schema API stay as lenient as
+    before. Only a package declaration is held to DRON."""
+    import object_schemas
+
+    saved = object_schemas.replace_schema("widgets", stored, base_dir=tmp_path)
+    assert object_schemas.get_schema("widgets", base_dir=tmp_path) == saved
+    assert object_schemas.normalize_schema("widgets", saved) == saved
+    # Nothing the declaration said was dropped or corrected on the way in.
+    for key, value in stored.items():
+        if key != "fields":
+            assert saved[key] == value, key
+    for given, kept in zip(stored["fields"], saved["fields"]):
+        for key, value in given.items():
+            assert kept[key] == value, key

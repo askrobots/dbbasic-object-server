@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import re
 import tempfile
@@ -596,6 +597,22 @@ _DECLARED_FIELD_OBJECTS = {
 }
 
 
+# A bound (`min`, `max`) is a finite number, or text that reads as one. This is
+# the pattern dron-collection.schema.json gives `numericBound`; a test holds the
+# two together.
+_NUMERIC_BOUND_RE = re.compile(r"^\s*[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?\s*$")
+
+
+def _is_numeric_bound(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, int):
+        return True
+    return isinstance(value, str) and _NUMERIC_BOUND_RE.fullmatch(value) is not None
+
+
 def _did_you_mean(value: str, choices: Iterable[str]) -> str:
     match = difflib.get_close_matches(value, sorted(choices), n=1, cutoff=0.6)
     return f" (did you mean {match[0]!r}?)" if match else ""
@@ -684,6 +701,14 @@ def check_declaration(schema: str, payload: Any) -> None:
             _refuse_unknown_keys(
                 validation, DECLARED_VALIDATION_KEYS, where=f"{where} validation",
                 synonyms=VALIDATION_SYNONYMS)
+            # The loader left these to the first write, which then refused
+            # every value of the field. (exclusive_min and exclusive_max are
+            # already judged when the schema is normalized.)
+            for key in ("min", "max"):
+                if key in validation and not _is_numeric_bound(validation[key]):
+                    raise ValueError(
+                        f"{where} validation: {key} must be a number such as 1 or 2.5, "
+                        f"not {validation[key]!r} (every value of the field would be refused)")
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")

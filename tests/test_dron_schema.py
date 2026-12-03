@@ -779,6 +779,12 @@ AGREE = [
     ("collection: a guard variable that is not one", "collection",
      set_field(1, transitions={"draft": [{"to": "posted", "when": {"owner_id": "$userid"}}]}), False, False),
     ("collection: a capability that is not a bool", "collection", put("capabilities", {"comments": "yes"}), False, False),
+    # Once SCHEMA_STRICTER: a bound is a number, or text that reads as one.
+    ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}), False, False),
+    ("collection: a max that is not a number", "collection", set_field(2, validation={"max": "ten"}), False, False),
+    ("collection: a min that is a boolean", "collection", set_field(2, validation={"min": True}), False, False),
+    ("collection: a min that is empty text", "collection", set_field(2, validation={"min": ""}), False, False),
+    ("collection: a min written as text", "collection", set_field(2, validation={"min": " 5 ", "max": "1e3"}), True, True),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -902,8 +908,6 @@ AGREE = [
 # moved to AGREE as they were fixed, with a note saying so.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: a min that is not a number", "collection", set_field(2, validation={"min": "abc"}),
-     "the loader leaves min to the first write, which then refuses every value of the field"),
     ("collection: an unknown permission level", "collection", set_field(3, permissions={"default": "maybe"}),
      "load never reads field permissions; the first request touching the field fails instead"),
     ("collection: a relation object with no collection", "collection", set_field(1, relation={"display_field": "name"}),
