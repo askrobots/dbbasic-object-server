@@ -670,7 +670,7 @@
           "minimum": 0
         },
         "pattern": {
-          "description": "A regular expression the WHOLE value must match (full match, not a search, so anchors are optional). Example for a URL: \"^https?://\\\\S+$\".",
+          "description": "A regular expression the WHOLE value must match (not a search, so the anchors ^ and $ are optional; an ECMAScript engine wraps it as ^(?:pattern)$ with the u flag). It is written in the DRON dialect, which Python's re and ECMAScript read alike: literal characters, . (not a line end), classes with ranges like [a-z0-9_] and [^/], \\d and \\w (ASCII), \\s (ECMAScript's white space), \\t \\n \\r \\xHH, ^ and $ (the start and end of the value; $ never matches before a final newline), groups ( ) and (?: ), lookahead (?= ) and (?! ), | for either, and the quantifiers * + ? {n} {n,} {n,m}. Refused at install: lookbehind, named groups, inline flags such as (?i) (write [Aa]), backreferences, possessive quantifiers, atomic groups, \\b, \\A, \\Z, \\p{...}, and a literal { } or ] without a backslash. \"format\": \"regex\" here means this dialect; the full list is in docs/dron.md, \"Regular expressions\". Example for a URL, as it is written in the JSON file (a backslash is doubled there): \"^https?://\\\\S+$\". Example for a three-letter code: \"[A-Z]{3}\".",
           "type": "string",
           "format": "regex"
         },

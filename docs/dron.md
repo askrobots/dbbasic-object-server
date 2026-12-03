@@ -80,6 +80,93 @@ must all hold. The `$`-variables are a closed set: `$user_id`, `$account_id`,
 operator, `older_than_days`, whose threshold may be read from a named
 setting. Nothing else can be put in a filter.
 
+## Regular expressions
+
+A declaration holds a regular expression in one place: a field's
+`validation.pattern`. It is written in a small dialect that Python's `re` and
+ECMAScript (the engine behind JSON Schema validators and browsers) read
+alike, and DRON, not the engine underneath, says what it means. The `pattern`
+keywords inside the files in `dron/` are written in the same dialect.
+
+**The whole value must match.** A pattern is not searched for: `[a-z]+`
+refuses `abc1`. The anchors `^` and `$` are therefore optional, and fine to
+keep for the reader. An ECMAScript engine gets the same answer from
+`new RegExp("^(?:" + pattern + ")$", "u")`; the `u` flag (whole characters,
+not UTF-16 halves) is the one JSON Schema names. A JSON Schema `pattern`
+keyword is a search, so a pattern copied into one keeps its meaning only with
+its anchors written.
+
+What a pattern may hold:
+
+| Form | Meaning |
+|---|---|
+| a character | itself. The characters `^ $ \ . * + ? ( ) [ ] { } \|` are written with a backslash when meant literally; `/` may be |
+| `.` | any one character except a line end: line feed, carriage return, U+2028, U+2029 |
+| `[abc]`, `[a-z0-9_]`, `[^...]` | one character from the set, with ranges; `^` first means "any but these" |
+| `\d`, `\D` | an ASCII digit `0`-`9`; anything else |
+| `\w`, `\W` | an ASCII letter, digit or `_`; anything else |
+| `\s`, `\S` | white space as ECMAScript lists it (tab, line feed, vertical tab, form feed, carriage return, space, no-break space, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF); anything else |
+| `\t \n \r \f \v` | tab, line feed, carriage return, form feed, vertical tab |
+| `\xHH`, `\uHHHH` | the character with that code, two or four hexadecimal digits (not half of a surrogate pair: write a character above U+FFFF as itself) |
+| `^`, `$` | the start and the end of the value, and nothing else |
+| `(...)`, `(?:...)` | a group |
+| `(?=...)`, `(?!...)` | a lookahead: what follows does, or does not, match |
+| `a\|b` | either |
+| `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` | repetition; a `?` after one makes it lazy, which never changes whether a whole value matches |
+
+Inside a class: `\d \D \w \W \s` and the character escapes work; a literal
+`]`, `[`, `\` or `^` (first) is written with a backslash; a literal `-` is
+written first, last or as `\-`.
+
+Everything else is refused, because the two engines read it differently or
+only one reads it: lookbehind (`(?<=`, `(?<!`), named groups, inline flags
+(`(?i)`; write `[Aa]`), backreferences (`\1`, `\k`), possessive quantifiers
+(`a++`) and atomic groups, conditionals and comments, `\b` and `\B`, `\A`,
+`\Z` and `\z` (write `^` and `$`), Unicode properties (`\p{...}`), `\0`,
+control and named characters, the long form `\u{...}`, a count written
+`{,m}`, an unescaped `{`, `}` or `]` meant literally, a backslash before a
+character that needs none (`\-` outside a class, `\@`), a repeated anchor or
+lookahead, an empty class (`[]`, `[^]`) or one that starts with `]`, a class
+inside a class (`[[:alpha:]]`), `&&`, `||` and `~~` inside a class, a range
+that starts or ends with `\d`, `\w` or `\s`, and `\S` inside a class (write
+`[^\s]`, or `\S` outside).
+
+Four meanings are fixed here because the engines' own defaults differ:
+
+- **`$` is the end of the value.** Python's `$` also matches just before a
+  final line feed, so in Python `a$\n` matches an `a` followed by a line feed
+  and in ECMAScript nothing matches it. The engine reads `$` as the end only. The other way to close the difference, refusing every
+  value that holds a line feed, was not taken: a `textarea` value has line
+  feeds by right, and a pattern such as `[^x]*` is entitled to admit them.
+- **`\d` and `\w` are ASCII.** Python's default counts every Unicode digit
+  and letter (`\d` matched the Arabic-Indic digits), ECMAScript's does not.
+- **`\s` is ECMAScript's list.** Python's default adds U+001C to U+001F and
+  U+0085 and leaves out U+FEFF; Python's ASCII-only reading leaves out the
+  no-break space and the rest. Neither is what a browser does, so the engine
+  spells the list out.
+- **`.` stops at four line ends**, not only at the line feed as in Python.
+
+A package that declares a pattern outside the dialect is refused when it is
+installed or upgraded, and in a dry run, with the file, the field, the pattern
+and what to write instead:
+
+```
+schemas/widgets.json: widgets: field 'code' validation: pattern '(?i)[a-z]+' is not a DRON regular expression: an inline flag ((?i at position 0) is not in the dialect; write both cases, as in [Aa]. The dialect is in docs/dron.md, "Regular expressions"
+```
+
+A schema already on a box (an operator's own, or one saved through the schema
+API) is not refused. If its pattern is in the dialect it has the meaning
+above; if not, it is matched with Python's `re` as it always was, and nothing
+reports it (see "Known gaps in 0.2").
+
+`tests/test_dron_regex.py` holds the table of patterns with the verdict for
+each, and compares the engine with ECMAScript on every allowed pattern (the
+table's and every shipped one) against a list of values chosen for the
+differences above. ECMAScript's answers are recorded in
+`tests/dron_regex_ecmascript.json`, written by Node from the same cases
+(`tests/dron_regex_reference.js`); where `node` is installed the test runs it
+again and compares.
+
 ## Where the definition lives
 
 DRON is defined twice, and the two are held together by tests:
@@ -159,7 +246,21 @@ tightens one place where the schema was looser than the engine: in a field's
 `read` and `hidden` (the engine reads a list nowhere else and raised at the
 first request that touched the field). 0.2 has not been released, so this is
 part of it and the version was not raised again. Nothing in 0.1 or in a shipped
-package used a list under any other key. The deployment policy and the exchange
+package used a list under any other key. 0.2 also gives `validation.pattern` a
+dialect ("Regular expressions"): 0.1 said only "a regular expression", the
+engine read it as Python's `re` does, and a package could declare a pattern a
+second engine reads differently or not at all. Such a pattern is refused at
+install now. Every pattern in a shipped package was already in the dialect, so
+none was changed. For a pattern in the dialect the meaning moved in four
+places, all at the edge: `$` no longer matches before a final line feed (seen
+only in a pattern that goes on past the `$` or holds it in a lookahead, since
+the whole value must match), `\d` and `\w` are ASCII, `.` no longer matches a carriage
+return, U+2028 or U+2029, and `\s` is ECMAScript's list (U+001C to U+001F
+and U+0085 are no longer white space, U+FEFF is). Three shipped patterns use
+`\s` or `\S` (the link URL in app-links, the mail address in app-mail-sync,
+`matched_to` in app-banking) and none uses `\d`, `\w` or `.`, so those three
+fields now take a value holding one of the five control characters and refuse
+one holding U+FEFF; nothing else a shipped package accepts or refuses changed. The deployment policy and the exchange
 envelope have schemas (`dron/dron-policy.schema.json`,
 `dron/dron-document.schema.json`; description only: no engine behaviour
 changed). Likewise, the manifest values listed
@@ -199,7 +300,8 @@ render) or silently never applied:
 - validation: `min`, `max`, `exclusive_min` and `exclusive_max` that are not a
   number (or text the numeric-bound pattern reads, so not `"1_0"`);
   `min_length` and `max_length` that are not a whole number of at least 0;
-  a `pattern` that is not text or does not compile;
+  a `pattern` that is not text, does not compile or is outside the dialect
+  in "Regular expressions";
 - fields: a permission level that is not `edit`, `read` or `hidden`; a list of
   principals under any key but `edit`, `read` and `hidden`; a relation with no
   collection, or one that is not a collection name, or a `display_field` that
@@ -251,15 +353,24 @@ the loader accepted, is empty: a new entry is a disagreement to fix.
 
 What is still open:
 
-- **The regular-expression dialect of `validation.pattern` is not defined.**
-  The schema says `"format": "regex"`, which a JSON Schema validator may treat
-  as an annotation, and does not name a dialect. This engine compiles and
-  matches with Python's `re` (a match of the whole value), and a package is
-  refused when `re` refuses the pattern; the message says "Python re syntax".
-  A second engine may read lookbehinds, named groups, inline flags or `\d`
-  differently, so a pattern that must travel should stay to plain character
-  classes, anchors, alternation and counted repetition. Choosing a dialect
-  (for instance a stated subset) is a decision for DRON 0.3.
+- **A stored pattern outside the regular-expression dialect is not
+  reported.** A package is refused for one ("Regular expressions"). A schema
+  already on a box, or saved through the schema API, is read as before: a
+  pattern in the dialect gets the dialect's meaning, one outside it is matched
+  with Python's `re`, and no finding says which fields those are (the policy
+  has a findings report; schemas have none yet).
+- **The dialect does not bound the time a pattern takes.** `(a*)*b` is in it,
+  and both engines backtrack on it. A package's patterns are its author's;
+  nothing limits the nesting of repetition.
+- **A browser's `pattern` attribute is stricter than the dialect.** It
+  compiles with ECMAScript's `v` flag, which wants `( ) { } / |` escaped
+  inside a class. The dialect is the `u` flag's, the one JSON Schema names;
+  the server does not write the attribute.
+- **The engine's own name checks still use Python's `$`.** A field name,
+  package id or the like that ends in a line feed passes the engine's check
+  (`re.match` with `$`) and is refused by the schema, whose patterns are read
+  with the dialect's `$`. No test case holds one. Field patterns are not
+  affected.
 - The engine still honours the synonyms, and the loose values, in a schema
   already stored on a box (an operator's own, or one saved through the schema
   API) and in the deployment's own policy file: a box must not stop reading its
@@ -337,9 +448,10 @@ What is still open:
   `charge_minor`, `payment_reference`, `quantity_rejected` and refusal `code`
   with the wrong type); the cases are `ENVELOPE_*` in
   `tests/test_dron_schema.py`. The patterns end in `$`, which Python's `re`
-  also lets match before a final newline (so the engine and this test's
-  validator accept an id ending in a newline); a validator that follows
-  ECMAScript refuses it, and that is the intended reading. The long proposal
+  also lets match before a final newline (so the engine accepts an id ending
+  in a newline); a validator that follows ECMAScript refuses it, as this
+  test's validator now does (it reads the files' patterns in the dialect of
+  "Regular expressions"), and that is the intended reading. The long proposal
   printed in section 3 of box-to-box-exchange.md is marked illustrative and is
   refused by both. The envelope's own version (`dron_document: "0.1"`) is not
   DRON's.
