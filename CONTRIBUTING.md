@@ -84,6 +84,36 @@ a free-threaded version is installed into its image with `uv`. Rebuild one with
 `docker rmi ci-py:3.13` and another run. Skip counts differ between versions and from your laptop
 (what is installed differs); the pass count for one version at one commit does not.
 
+### The Linux sandbox lane
+
+User objects run behind Landlock, as a separate OS user started by a launcher that runs as root. macOS
+has no Landlock and CI runners have no root launcher, so on both the tests of the real thing skip.
+Run them before merging anything that touches `object_sandbox.py`, `object_sandbox_launcher.py`,
+`object_worker_pool.py`, the `Dockerfile` or `scripts/docker-entrypoint.sh`:
+
+```bash
+scripts/test_linux_sandbox.sh          # the sandbox, launcher, fork-server and worker-pool files
+scripts/test_linux_sandbox.sh full     # the whole default suite in the same container
+scripts/test_linux_sandbox.sh all      # both
+```
+
+It needs docker (Docker Desktop or OrbStack on a Mac is enough: the container runs on a Linux
+kernel), git and python3, and installs nothing on the host. It builds the project's image from
+one commit (`LINUX_SANDBOX_COMMIT`, default `HEAD`; the working tree's uncommitted changes are not
+tested), adds a test layer from `tests/linux_sandbox/` (git and pytest at fixed versions), and runs
+the tests in a throwaway container through the image's real entrypoint: the launcher as root, the
+tests as `dbbasic`, user code as `dbbasic-sandbox`. Each part prints one summary line, logs go to
+`build/test-linux-sandbox/`, and the exit status is non-zero if a part failed. In the sandbox part a
+skipped test is a failure, because there a skip means the container is not the real setup; on a
+kernel that lacks a Landlock feature, `LINUX_SANDBOX_ALLOW_SKIPS=1` lists the skips instead.
+`LINUX_SANDBOX_KEEP=1` keeps the two images for a faster next run.
+
+Some tests kill a worker to see what the server does next. Under the real setup the worker belongs
+to another user and the tests cannot signal it, so the test image (and only the test image) runs a
+small root helper, `tests/linux_sandbox/signal_helper.py`, that sends SIGKILL or SIGSTOP to a
+process of the sandbox user when the test user asks. Tests reach it through
+`tests/sandbox_signals.py`; without the helper those tests skip.
+
 Run a safety scan before publishing copied code or docs:
 
 ```bash
