@@ -15326,7 +15326,10 @@ async def _prewarm_identity_sources(headers: dict[str, str]) -> bool:
             if _resolve_session_token(token) is not None:
                 return True
         except (OSError, ValueError):
-            pass
+            # The session store cannot say whether this token is ours, so
+            # it is not sent anywhere; _permission_identity decides (503
+            # under enforcement, no credential otherwise).
+            return True
         try:
             _identity_source_principal(headers, raise_unavailable=True)
         except object_identity_sources.IdentityUnavailable:
@@ -15382,12 +15385,14 @@ def _permission_identity(
 
     cookie_token = None if token else _session_cookie_token(headers)
     session_token = token or cookie_token
+    session_store_failed = False
     if session_token:
         try:
             session = _resolve_session_token(session_token)
         except (OSError, ValueError) as exc:
             _identity_store_failed(exc)
             session = None
+            session_store_failed = True
         if session is not None:
             subject = _with_shared_records(_with_accessible_projects(session.subject()))
             return subject, "session_cookie" if cookie_token else "session_token"
@@ -15396,8 +15401,9 @@ def _permission_identity(
     # sources (object_identity_sources), e.g. a DRF app's verify endpoint.
     # Only the Authorization header is ever forwarded -- never a cookie --
     # and only after every local credential has declined it, so our own
-    # session tokens and API keys never leave the box.
-    if token:
+    # session tokens and API keys never leave the box. A session store that
+    # could not be read has declined nothing.
+    if token and not session_store_failed:
         principal = _identity_source_principal(headers)
         if principal is not None:
             try:
@@ -15482,6 +15488,10 @@ def _signed_in_user_id(headers: dict[str, str]) -> str | None:
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
         return _resolve_api_key_user(token) or None
     if token and not _request_is_operator(headers):
+        try:
+            _resolve_session_token(token)
+        except (OSError, ValueError):
+            return None  # cannot rule out a local session: never forwarded
         principal = _identity_source_principal(headers)
         if principal is not None and _subject_for_principal(principal) is not None:
             return principal.user_id

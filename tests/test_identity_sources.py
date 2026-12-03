@@ -701,3 +701,26 @@ def test_unknown_or_revoked_api_key_is_never_forwarded_upstream(box, stub):
     assert status == 401
     assert stub.calls == 0
     assert not any("dbk_" in seen for seen in stub.seen_authorization)
+
+
+@pytest.mark.parametrize("enforced", [True, False])
+def test_token_is_not_forwarded_when_the_session_store_cannot_say_it_is_ours(
+    box, stub, monkeypatch, enforced
+):
+    """An unreadable session store cannot rule out that the token is a local
+    session: it stays on the box (503 under enforcement, no credential otherwise)."""
+    if enforced:
+        monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
+
+    def unreadable(token):
+        raise OSError("sessions.tsv unreadable")
+
+    monkeypatch.setattr(object_server, "_resolve_session_token", unreadable)
+    status, _, payload = request("/identity", headers=tok("tok-user-1"))
+    if enforced:
+        assert status == 503 and payload["code"] == "identity_store_unavailable", payload
+    else:
+        assert payload["subject"]["user_id"] is None
+    # The owner stamp on a record create asks the same question.
+    assert object_server._signed_in_user_id({"authorization": "Token tok-user-1"}) is None
+    assert stub.calls == 0
