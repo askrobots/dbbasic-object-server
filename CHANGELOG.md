@@ -20,6 +20,77 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Package restore kept no history and could quietly loosen permissions
+
+Rolling a package back to an earlier restore point overwrote the change
+histories with the snapshot's copy, so everything recorded since then was
+lost, including the record of the install itself. A restore now keeps every
+history (object versions, source changes, schema versions, record changes,
+file changes, the package change log and the logs) and adds the restore to
+each one it touched, naming who did it and from which restore point. (3a1e3cd)
+
+A restore also puts the permission policy back to its older state. It now
+shows the difference first: rules added, removed and changed, with anything
+that loosens access called out. Over HTTP, `POST /packages/{id}/restore`
+with `"preview": true` returns the difference and a `policy_diff_hash`; a
+restore that changes policy is refused with 409 unless it sends that hash
+back, and refused again if the policy changed in between. On the command
+line, `object_backup restore --overwrite` prints the difference and asks
+for confirmation; `--yes` applies without asking and `--preview` only
+prints. If the difference cannot be worked out, the restore is refused.
+Scripts and clients that restore packages must add the preview step or
+`--yes`. (bb4d403)
+
+Records created since the restore point are still removed from the live
+data by a package restore; their trail stays in the record change history.
+
+### Managers can settle any dispute; staff can open one about a shop sale
+
+Under the shipped rules nobody but an administrator could pay out a dispute
+that another staff member had opened, and staff were refused when opening a
+dispute about a shop order. Managers and owners may now update every
+dispute, and only they may resolve one with a refund, a replacement or
+store credit (others get 403 `payout_needs_manager` and can still close
+their own dispute as no action). No role was given a right to edit orders:
+the action reads the order, its bill and its payments itself, checks they
+belong together and to one account, and caps credit at what was paid, never
+above the order total. Staff open a dispute about a shop sale through the
+new `action_open_dispute`. Reinstall app-disputes (0.5.0) after upgrading.
+(ec443cb, 41bcf96, b842221)
+
+### The reset form no longer reveals which addresses have accounts
+
+A password reset request did less work for an address with no account, so
+the response time could show which addresses were registered. Every request
+now does the same work and gets the same answer; the email is queued after
+the answer is sent. (dbb3903)
+
+### Lookalike spellings of an email address count as one address
+
+Fullwidth letters, ligatures and similar compatibility forms are now folded
+together, along with case, for sign-in, signup, password reset and the
+sign-in lockout, so a lookalike spelling cannot open a second account or
+earn its own run of password guesses. Addresses with invisible or control
+characters are refused. Stored addresses are not rewritten and existing
+users sign in as before. Letters borrowed from another alphabet (Cyrillic
+for Latin) are not detected. (ea464d6)
+
+### A new user could inherit a password left under its id
+
+If a password was still stored under a user id with no user behind it, a
+user later created with that id could be signed in to with the old
+password. Creating a user now refuses in that case and says how to clear
+it (`remove-password` now works for an id with no user); signup clears it.
+`create-superuser` writes the password before creating the user and takes
+it back if creation fails. (b5ad241)
+
+### The operator is told when the sign-in lockout stops working
+
+When the lockout cannot read the log it counts failed attempts in, sign-in
+still proceeds, as before. The server now logs an error at most every five
+minutes and shows an alert on `/admin/status` until the log can be read
+again. (21af000)
+
 ### Two tests failed on a busy machine
 
 Two tests could fail when the machine was heavily loaded, although the
