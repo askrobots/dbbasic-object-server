@@ -29,6 +29,8 @@ from pathlib import Path
 import pytest
 
 import object_packages
+import object_permission_store
+import object_permissions
 import object_schemas
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,12 +41,14 @@ COLLECTION_SCHEMA = "dron-collection.schema.json"
 PACKAGE_SCHEMA = "dron-package.schema.json"
 PERMISSIONS_SCHEMA = "dron-permissions.schema.json"
 VIEW_SCHEMA = "dron-view.schema.json"
+POLICY_SCHEMA = "dron-policy.schema.json"
 SCHEMA_FILES = (
     "dron-common.schema.json",
     COLLECTION_SCHEMA,
     PACKAGE_SCHEMA,
     PERMISSIONS_SCHEMA,
     VIEW_SCHEMA,
+    POLICY_SCHEMA,
 )
 
 
@@ -1276,6 +1280,188 @@ def test_what_only_the_loader_can_see_is_listed(label, kind, change, why):
         return
     assert loader(copy.deepcopy(payload)) is not None, "the loader accepts this now: move it to AGREE"
     assert not schema_errors(payload, schema_file), "the schema refuses this now: move it to AGREE"
+
+
+# --- the deployment policy document (dron/dron-policy.schema.json) ------------
+#
+# The policy a box keeps at data/permissions/policy.json. The engine's own
+# reading (object_permissions.policy_from_dict) is lenient on purpose: a box
+# must not stop serving over its own file. The schema is the intended
+# definition, so every case below is either one both sides refuse or a place
+# where the engine is laxer, written down with which side is right.
+
+def policy_engine_refuses(payload) -> str | None:
+    try:
+        object_permissions.policy_from_dict(copy.deepcopy(payload))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+_RULE = {"effect": "allow", "principal": "public", "actions": ["read"], "collection": "widgets"}
+
+
+def _policy(**keys):
+    return {"access_mode": "role_based", **keys}
+
+
+def _rule(**keys):
+    return _policy(rules=[{**_RULE, **keys}])
+
+
+def test_the_built_in_default_policy_validates():
+    default = object_permissions.policy_to_dict(object_permission_store.DEFAULT_POLICY)
+    assert not schema_errors(default, POLICY_SCHEMA)
+    assert policy_engine_refuses(default) is None
+
+
+def test_the_starter_policy_validates_and_the_engine_reads_it():
+    starter = object_permission_store.starter_policy_payload()
+    assert not schema_errors(starter, POLICY_SCHEMA)
+    assert policy_engine_refuses(starter) is None
+    assert starter["roles"], "the starter policy lists the role presets"
+
+
+def test_a_policy_the_engine_writes_back_validates():
+    """policy_to_dict adds the defaults a hand-written file leaves out."""
+    starter = object_permission_store.starter_policy_payload()
+    again = object_permissions.policy_to_dict(object_permissions.policy_from_dict(starter))
+    assert not schema_errors(again, POLICY_SCHEMA)
+
+
+def _json_blocks(path: Path):
+    text = path.read_text(encoding="utf-8")
+    for block in re.findall(r"```json\n(.*?)\n```", text, flags=re.S):
+        try:
+            yield json.loads(block)
+        except ValueError:
+            continue  # an excerpt with "..." in it
+
+
+def _documented_policies():
+    for name in ("permissions-model.md", "http-api-contract.md"):
+        for document in _json_blocks(ROOT / "docs" / name):
+            if not isinstance(document, dict):
+                continue
+            policy = document.get("policy", document)
+            # a status report also says access_mode; it is not a policy
+            if isinstance(policy, dict) and "access_mode" in policy and "policy_file_exists" not in policy:
+                yield pytest.param(policy, id=f"{name}:{policy.get('access_mode')}:{len(str(policy))}")
+
+
+@pytest.mark.parametrize("policy", list(_documented_policies()))
+def test_every_policy_the_docs_print_validates(policy):
+    assert not schema_errors(policy, POLICY_SCHEMA)
+    assert policy_engine_refuses(policy) is None
+
+
+def test_the_docs_print_policies_for_this_test_to_read():
+    assert len(list(_documented_policies())) >= 4
+
+
+def test_the_policy_schema_reuses_the_rule_definition_packages_are_held_to():
+    document = VALIDATOR.document(POLICY_SCHEMA)
+    assert document["properties"]["rules"]["items"] == {"$ref": "dron-permissions.schema.json#/$defs/rule"}
+    assert "rule" in VALIDATOR.document(PERMISSIONS_SCHEMA)["$defs"]
+
+
+# (label, policy) that the engine and the schema both refuse.
+POLICY_BOTH_REFUSE = [
+    ("not an object", []),
+    ("an access mode that does not exist", _policy(access_mode="open")),
+    ("an access mode in capitals", _policy(access_mode="PUBLIC")),
+    ("an access mode that is a number", _policy(access_mode=5)),
+    ("roles as a list", _policy(roles=[])),
+    ("a role whose metadata is text", _policy(roles={"a": "x"})),
+    ("a role with a blank name", _policy(roles={"": {}})),
+    ("user_roles as a list", _policy(user_roles=[])),
+    ("a user's roles as text", _policy(user_roles={"u": "admin"})),
+    ("a user's role that is blank", _policy(user_roles={"u": [""]})),
+    ("admin_roles null", _policy(admin_roles=None)),
+    ("admin_roles as text", _policy(admin_roles="admin")),
+    ("rules as an object", _policy(rules={})),
+    ("rules null", _policy(rules=None)),
+    ("a rule that is text", _policy(rules=["x"])),
+    ("a rule with an effect that is not one", _rule(effect="permit")),
+    ("a rule with no actions", _rule(actions=[])),
+    ("a row filter that is a list", _rule(row_filter=[])),
+    ("owner_fallback on an allow", _rule(principal="owner_fallback")),
+    ("on_behalf for everyone signed in", _rule(principal="registered", actions=["create"], on_behalf=True)),
+    ("on_behalf as text", _rule(on_behalf="yes")),
+]
+
+# (label, policy) that both accept, so the schema is not simply refusing everything.
+POLICY_BOTH_ACCEPT = [
+    ("nothing at all", {}),
+    ("a schema pointer", {"$schema": "../../dron/dron-policy.schema.json"}),
+    ("every access mode", _policy(access_mode="private")),
+    ("nobody bypasses the rules", _policy(admin_roles=[])),
+    ("a rule with a package tag", _rule(package="app-widgets")),
+    ("a rule naming no resource", {"rules": [{"effect": "allow", "principal": "public", "actions": ["read"]}]}),
+    ("roles and users", _policy(roles={"sales": {"label": "Sales"}}, user_roles={"7": ["sales"]},
+                                admin_roles=["admin"])),
+    ("an on_behalf staff grant", _rule(principal="role:clerk", actions=["create"], on_behalf=True)),
+]
+
+# (label, policy, which side is right and why) where the engine accepts what
+# the schema refuses. The engine reads its own stored policy leniently on
+# purpose (object_permissions.rule_from_dict); the schema is the definition.
+# Several of these are not harmless, and are the reason to run an operator's
+# policy through the schema before saving it:
+#   - a rule key spelt wrong is dropped, so a misspelt row_filter turns an
+#     allow into one covering EVERY row, and a deny with an unknown
+#     principal, a $-variable that is not one or an expiry that is not a date
+#     is silently never applied;
+#   - the same file as a package's rules.json is refused at install (the
+#     package loader holds a declaration to the schema).
+POLICY_ENGINE_LAXER = [
+    ("an access mode left null", _policy(access_mode=None), "schema right, harmless: read as role_based, so say role_based"),
+    ("an access mode left blank", _policy(access_mode=""), "schema right, harmless: read as role_based"),
+    ("a user's role written as a number", _policy(user_roles={"u": [1]}), "schema right: the engine reads 1 as '1'"),
+    ("a user's role listed twice", _policy(user_roles={"u": ["a", "a"]}), "schema right, harmless: the engine keeps one"),
+    ("an effect in capitals", _rule(effect="ALLOW"), "schema right: DRON spells it 'allow'; the engine lowercases"),
+    ("a misspelt rule key (row_filter)", _rule(rowfilter={"owner_id": "$user_id"}),
+     "schema right and UNSAFE in the engine: the filter is dropped, so an allow covers every row"),
+    ("an action that is not one", _rule(actions=["reed"]), "schema right, harmless: it matches nothing"),
+    ("a principal that is not one", _rule(principal="admin"),
+     "schema right: matches nobody; on a deny rule the deny is silently never applied"),
+    ("a $-variable that is not one", _rule(row_filter={"o": "$userid"}),
+     "schema right: on an allow it hides every row, on a deny it hides none"),
+    ("a row-filter operator that is not one", _rule(row_filter={"o": {"op": "like", "value": "x"}}),
+     "schema right: the engine raises at the first request that reads the rule"),
+    ("a collection written as a number", _rule(collection=5), "schema right: the engine reads 5 as '5'"),
+    ("an expiry that is not a date", _rule(expires_at="tomorrow"),
+     "schema right: the engine never applies the rule, so a deny with a bad expiry is silently off"),
+    ("an unknown top-level key", _policy(rulez=[]), "schema right: a misspelt rules is a policy with no rules"),
+]
+
+
+@pytest.mark.parametrize("label,policy", POLICY_BOTH_REFUSE, ids=[c[0] for c in POLICY_BOTH_REFUSE])
+def test_a_bad_policy_is_refused_by_the_engine_and_by_the_schema(label, policy):
+    assert policy_engine_refuses(policy) is not None, "the engine accepts this now: move it to the lenient list"
+    assert schema_errors(policy, POLICY_SCHEMA)
+
+
+@pytest.mark.parametrize("label,policy", POLICY_BOTH_ACCEPT, ids=[c[0] for c in POLICY_BOTH_ACCEPT])
+def test_a_good_policy_is_accepted_by_the_engine_and_by_the_schema(label, policy):
+    assert policy_engine_refuses(policy) is None
+    assert not schema_errors(policy, POLICY_SCHEMA)
+
+
+@pytest.mark.parametrize("label,policy,why", POLICY_ENGINE_LAXER, ids=[c[0] for c in POLICY_ENGINE_LAXER])
+def test_where_the_engine_reads_a_stored_policy_more_loosely_than_the_schema_the_schema_is_right(label, policy, why):
+    assert schema_errors(policy, POLICY_SCHEMA), "the schema accepts this now: it is no longer stricter"
+    if label == "a row-filter operator that is not one":
+        assert policy_engine_refuses(policy) is None  # raises later, at a request, not at load
+    else:
+        assert policy_engine_refuses(policy) is None, "the engine refuses this now: move it to the list both refuse"
+
+
+def test_a_stored_policy_with_a_misspelt_rule_key_is_still_read_as_it_always_was():
+    """Pinned so nobody tightens the stored-policy reading by accident: this
+    task describes the policy, it does not change how a box loads its own."""
+    policy = object_permissions.policy_from_dict(_rule(rowfilter={"owner_id": "$user_id"}))
+    assert policy.rules[0].row_filter == {}
 
 
 # --- the editor mechanism ---------------------------------------------------

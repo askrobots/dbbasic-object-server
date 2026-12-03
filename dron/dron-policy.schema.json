@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DRON deployment policy",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. This file validates a deployment's own permission policy: the one document a box keeps at data/permissions/policy.json (and that PUT /permissions/policy replaces), made of how open the box is by default, who holds which role, and every rule installed packages and the operator have added. It is a description, not a gate: a box reads its own stored policy more leniently than this (an unknown key is ignored, a rule key spelt wrong is dropped) so that it never stops serving over its own file, and the rule definition here is the one packages are held to at install (dron-permissions.schema.json). Run an operator-written policy against this file before saving it. DRON 0.2.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Optional pointer to this file so an editor can offer completion and flag mistakes. The engine ignores it.",
+      "type": "string"
+    },
+    "access_mode": {
+      "description": "How open the box is before any rule is read. role_based (the default, and what to write): nothing is allowed unless a rule or the owner fallback allows it. private: only the owner of a row reaches it. registered: any signed-in user may read. public: anyone may read, nobody may write. subscription: a user with a subscription may read. password: a password gate in front must authenticate first. Rules are read after the mode in every case, and an explicit deny beats all of them. Example: \"role_based\".",
+      "enum": [
+        "role_based",
+        "private",
+        "registered",
+        "public",
+        "subscription",
+        "password"
+      ]
+    },
+    "roles": {
+      "description": "The roles this box knows, by name, each with display metadata an admin screen shows. A role grants nothing by being listed: what a role may do is what the rules give role:<name>. Keys of the metadata are free; the starter policy uses label (text), optional (true if a shop may leave the role unused) and description (a sentence). Example: {\"manager\": {\"label\": \"Manager\", \"optional\": false, \"description\": \"Staff.\"}}.",
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "description": "One role's display metadata.",
+        "type": "object"
+      }
+    },
+    "user_roles": {
+      "description": "Which roles each user holds: user id to a list of role names. A user holds the roles listed here plus any their sign-in carries. Example: {\"u_1042\": [\"manager\", \"cashier\"]}.",
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "description": "The role names this user holds, each at most once.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "admin_roles": {
+      "description": "Role names whose holders bypass every rule, deny rules included. Leaving the key out means [\"admin\", \"superuser\"]; an empty list means nobody bypasses. Keep it short: a holder of one of these roles can do everything. Example: [\"admin\", \"superuser\"].",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "rules": {
+      "description": "Every allow and deny, in order. Explicit denies are checked before allows; the first matching allow decides. Packages add their own on install, tagged with their id (the package key); the operator's rules carry none. Each is the DRON permission rule, described in dron-permissions.schema.json.",
+      "type": "array",
+      "items": {
+        "$ref": "dron-permissions.schema.json#/$defs/rule"
+      }
+    }
+  }
+}

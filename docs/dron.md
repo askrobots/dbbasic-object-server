@@ -84,8 +84,9 @@ DRON is defined twice, and the two are held together by tests:
 1. **The JSON Schema** (draft 2020-12), in [`dron/`](../dron/):
    `dron-collection.schema.json`, `dron-package.schema.json`,
    `dron-permissions.schema.json`, `dron-view.schema.json` (the `blocks` of a
-   seeded view record), and `dron-common.schema.json` for the shared names and
-   the row-filter language. Every key carries a description
+   seeded view record), `dron-policy.schema.json` (the deployment's own
+   permission policy, `data/permissions/policy.json`), and
+   `dron-common.schema.json` for the shared names and the row-filter language. Every key carries a description
    an author or a small model can act on, and the files refuse keys the
    engine would silently drop. This is what an editor reads
    ([package-authoring.md](package-authoring.md#editor-help-the-dron-schemas)).
@@ -154,7 +155,8 @@ tightens one place where the schema was looser than the engine: in a field's
 `read` and `hidden` (the engine reads a list nowhere else and raised at the
 first request that touched the field). 0.2 has not been released, so this is
 part of it and the version was not raised again. Nothing in 0.1 or in a shipped
-package used a list under any other key. Likewise, the manifest values listed
+package used a list under any other key. The deployment policy has a schema
+(`dron/dron-policy.schema.json`, description only). Likewise, the manifest values listed
 under "Known gaps in 0.2" as refused at install (a null section, an attention
 `severity` or where-operator of the wrong kind, and so on) were read as absent
 or as a default before; they are refused now, and no shipped manifest used
@@ -256,8 +258,21 @@ What is still open:
   already stored on a box (an operator's own, or one saved through the schema
   API) and in the deployment's own policy file: a box must not stop reading its
   own data over a key. Only a package declaration is held to DRON.
-- Not described yet: the deployment policy document (`access_mode`, `roles`,
-  `user_roles`), and the shape of object source files. (Seeded view and route
+- The deployment policy document is described by `dron-policy.schema.json`
+  (`access_mode`, `roles`, `user_roles`, `admin_roles`, `rules`; each rule is
+  the rule definition of `dron-permissions.schema.json`, reused). It is
+  description and tests only: the engine's reading of a stored policy
+  (`object_permissions.policy_from_dict`) is unchanged, and it is laxer in ways
+  that matter. An unknown key is ignored, so a misspelt rule key is dropped:
+  **a misspelt `row_filter` turns an allow into a rule covering every row**,
+  and a deny with an unknown principal, a `$`-variable that is not one or an
+  `expires_at` that is not a date is silently never applied. A package's
+  `rules.json` is refused for all of these at install; the box's own file is
+  not. The cases are listed in `tests/test_dron_schema.py`
+  (`POLICY_ENGINE_LAXER`) with which side is right. Run an operator-written
+  policy through the schema before saving it. Whether the stored policy should
+  be held to the schema is an owner decision, not made here.
+- Not described yet: the shape of object source files. (Seeded view and route
   records are described; the view blocks by `dron-view.schema.json`, the route
   and view columns by checks in `tests/test_dron_schema.py`.) The loader does
   not check a seeded view's `blocks` at install: a bad block draws a

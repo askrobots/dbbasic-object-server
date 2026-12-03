@@ -805,6 +805,14 @@ refuse (a misspelt `row_filter`, `maxlength` for `validation.max_length`,
 | `packages/*/dbbasic-package.json` | `dron/dron-package.schema.json` |
 | `packages/*/permissions/*.json` | `dron/dron-permissions.schema.json` |
 
+Two more schemas describe files that are not part of a package: the
+deployment's own policy, `data/permissions/policy.json` (what
+`PUT /permissions/policy` stores), by `dron/dron-policy.schema.json`, and the
+signed envelope boxes exchange, by `dron/dron-document.schema.json`. Map them
+the same way in your own deployment's editor settings; a box reads its own
+policy more loosely than the schema (see [dron.md](dron.md)), so run an
+operator-written policy through the schema before saving it.
+
 **VS Code, no change to any package file.** In `.vscode/settings.json`:
 
 ```json
