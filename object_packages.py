@@ -35,6 +35,11 @@ from object_versions import DEFAULT_DATA_DIR
 
 PACKAGES_DIR = "packages"
 MANIFEST_FILE = "dbbasic-package.json"
+# The DRON this server reads (docs/dron.md, "Versioning"): a manifest's
+# optional `dron` key may name this version or an earlier minor of the same
+# major. Raise it with every change to the files in dron/.
+DRON_VERSION = "0.2"
+_DRON_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 PACKAGE_MIGRATIONS_DIR = "package_migrations"
 
 _PACKAGE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -961,12 +966,46 @@ def _load_package(package_id: str, package_dir: Path) -> dict[str, Any]:
     return _normalize_manifest(package_id, payload)
 
 
-# What a manifest may say (DRON 0.1, dron/dron-package.schema.json). Every
+def _refuse_unreadable_dron_version(package_id: str, payload: Mapping[str, Any]) -> None:
+    """A manifest's `dron` names the DRON it was written for. A later minor
+    may add what this server would drop, another major may mean something
+    else: either is refused before anything is read, so the author learns
+    the cause rather than the first section this server does not know. No
+    key means written before versions were declared, and is read as before.
+    Only a package declaration is held to this."""
+    if "dron" not in payload:
+        return
+    value = payload["dron"]
+    where = f"Package {package_id} {MANIFEST_FILE}"
+    match = _DRON_VERSION_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise InvalidPackageManifestError(
+            f"{where}: dron {value!r} is not a DRON version; write the version the package "
+            f'was written for as "MAJOR.MINOR" text, for example "{DRON_VERSION}" '
+            f"(this server reads DRON {DRON_VERSION})"
+        )
+    asked = (int(match.group(1)), int(match.group(2)))
+    major, minor = (int(part) for part in DRON_VERSION.split("."))
+    if asked[0] == major and asked[1] <= minor:
+        return
+    if asked[0] < major:
+        remedy = (f"update the package to DRON {major}.x, or install it on a server that reads "
+                  f"DRON {value}")
+    else:
+        remedy = f"upgrade the server to one that reads DRON {value} to install it"
+    raise InvalidPackageManifestError(
+        f"{where}: the package was written for DRON {value} and this server reads DRON "
+        f"{DRON_VERSION}, so it could misread what the package declares; {remedy}. "
+        "Nothing was installed."
+    )
+
+
+# What a manifest may say (DRON_VERSION, dron/dron-package.schema.json). Every
 # section and entry used to be read key by key and the rest ignored, so a
 # misspelt section ("schedule" for "schedules") installed nothing and
 # reported success, and a misspelt entry key was a setting never applied.
 _MANIFEST_SECTIONS = frozenset({
-    "$schema", "id", "name", "version", "description", "compatibility", "dependencies",
+    "$schema", "dron", "id", "name", "version", "description", "compatibility", "dependencies",
     "objects", "schemas", "permissions", "seed", "migrations", "connectors", "schedules",
     "nav", "nav_optional", "attention",
 })
@@ -1049,6 +1088,7 @@ def _refuse_other_spelling(
 def _normalize_manifest(package_id: str, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise InvalidPackageManifestError(f"Package manifest must contain an object: {package_id}")
+    _refuse_unreadable_dron_version(package_id, payload)
     _refuse_unknown_manifest_keys(package_id, payload)
 
     manifest_id = _required_text(payload, "id", package_id=package_id)

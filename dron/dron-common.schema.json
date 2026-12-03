@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DRON common definitions",
-  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it: collections and their fields, validation, state machines, permissions, and the queues that need a person. These are the definitions the other DRON schemas share: names, the $-variables, and the row-filter language that permission rules, transition guards and attention counts all use. DRON 0.1.",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it: collections and their fields, validation, state machines, permissions, and the queues that need a person. These are the definitions the other DRON schemas share: names, the $-variables, and the row-filter language that permission rules, transition guards and attention counts all use. DRON 0.2.",
   "$defs": {
     "fieldName": {
       "title": "Field name",

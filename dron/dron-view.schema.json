@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DRON view blocks",
-  "description": "The `blocks` column of a seeded `views` record (packages/*/seed/views.tsv): a JSON list of block descriptors the universal renderer (site_view_render) draws, top to bottom, in the record's layout. DRON (Data Rules Object Notation) 0.1. A block is data, never code: its kind picks a renderer, the other keys are that renderer's options. The renderer draws an unknown kind or an unknown key as a placeholder or ignores it; this schema refuses both so a typo is caught before it ships. Blocks only choose what a page ASKS for: every block reads through the records API as the viewer, so the permission rules still decide what appears. A view record is not described here beyond its columns (see docs/dron.md and docs/package-authoring.md).",
+  "description": "The `blocks` column of a seeded `views` record (packages/*/seed/views.tsv): a JSON list of block descriptors the universal renderer (site_view_render) draws, top to bottom, in the record's layout. DRON (Data Rules Object Notation) 0.2. A block is data, never code: its kind picks a renderer, the other keys are that renderer's options. The renderer draws an unknown kind or an unknown key as a placeholder or ignores it; this schema refuses both so a typo is caught before it ships. Blocks only choose what a page ASKS for: every block reads through the records API as the viewer, so the permission rules still decide what appears. A view record is not described here beyond its columns (see docs/dron.md and docs/package-authoring.md).",
   "type": "array",
   "items": {
     "oneOf": [

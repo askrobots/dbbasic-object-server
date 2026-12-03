@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DRON package manifest",
-  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. The package manifest is its table of contents: which collection schemas, permission rules and seed data make up one app, what it depends on, which recurring passes it needs, which doors it puts in the site menu, and which queues of work wait on a person. It names things; it does not run them. This file validates one packages/<id>/dbbasic-package.json. DRON 0.1.",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. The package manifest is its table of contents: which collection schemas, permission rules and seed data make up one app, what it depends on, which recurring passes it needs, which doors it puts in the site menu, and which queues of work wait on a person. It names things; it does not run them. This file validates one packages/<id>/dbbasic-package.json. DRON 0.2.",
   "type": "object",
   "required": [
     "id",
@@ -13,6 +13,11 @@
     "$schema": {
       "description": "Optional pointer to this file so an editor can offer completion and flag mistakes. The engine ignores it.",
       "type": "string"
+    },
+    "dron": {
+      "description": "The DRON version this package was written for, as \"MAJOR.MINOR\" text. A server installs it when it reads that version or a later minor of the same major; otherwise the install is refused before anything is written, naming both versions (upgrade the server, or for an older major update the package). Leave it out and the package is read as written before versions were declared. Write the version the files in dron/ say. Example: \"0.2\".",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
     },
     "id": {
       "description": "The package's identifier. It must equal the package directory's name. Lowercase letters, digits, underscores and hyphens, starting with a letter, at most 64 characters. Example: \"app-invoices\".",

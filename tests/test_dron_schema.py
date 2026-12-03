@@ -343,7 +343,8 @@ def test_each_dron_schema_is_titled_and_says_what_dron_is(name):
     document = VALIDATOR.document(name)
     assert document["title"].startswith("DRON")
     assert "Data Rules Object Notation" in document["description"]
-    assert "0.1" in document["description"]
+    assert f"Notation) {object_packages.DRON_VERSION}." in document["description"] \
+        or f"DRON {object_packages.DRON_VERSION}." in document["description"]
 
 
 def _described(node, document_name):
@@ -1001,6 +1002,26 @@ def _case_params(cases):
 
 def _payload(kind, change):
     return edit(kind, change)
+
+
+# The manifest's `dron` key (docs/dron.md, "Versioning"). The schema can say
+# what a version looks like; which versions this server reads is the loader's
+# alone, so a well-formed version it cannot read is LOADER_ONLY.
+AGREE += [
+    ("package: dron naming the version the server reads", "package", put("dron", object_packages.DRON_VERSION), True, True),
+    ("package: dron naming an earlier minor", "package", put("dron", "0.1"), True, True),
+    ("package: dron as a number", "package", put("dron", 0.2), False, False),
+    ("package: dron with a patch part", "package", put("dron", "0.2.0"), False, False),
+    ("package: dron with a leading v", "package", put("dron", "v0.2"), False, False),
+    ("package: dron with a leading zero", "package", put("dron", "0.02"), False, False),
+    ("package: dron blank", "package", put("dron", ""), False, False),
+]
+LOADER_ONLY += [
+    ("package: dron naming a later minor", "package", put("dron", "0.3"),
+     "which versions this server reads is the engine's, not the schema's"),
+    ("package: dron naming another major", "package", put("dron", "1.0"),
+     "which versions this server reads is the engine's, not the schema's"),
+]
 
 
 @pytest.mark.parametrize("label,kind,change,loader_accepts,schema_accepts", _case_params(AGREE))

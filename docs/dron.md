@@ -1,6 +1,6 @@
 # DRON: Data Rules Object Notation
 
-**Version 0.1.** DRON is a portable description of an application's data and
+**Version 0.2.** DRON is a portable description of an application's data and
 the rules over it. This repository's Python server is the first engine that
 reads it; the description does not mention Python, and a second engine that
 reads the same files and refuses the same writes is the test of whether the
@@ -121,11 +121,38 @@ pinned by a test.
 
 ## Versioning
 
-This is DRON 0.1: the first machine-readable form, written from what the
-Python loaders accept and the shipped packages use. It will change, and
-a change to what a declaration means is named on this page.
-Each schema file says "DRON 0.1" in its description; raise it, and this page,
-in the same commit as any change to the files in `dron/`.
+This is DRON 0.2. A version is `MAJOR.MINOR`, and the two parts promise
+different things:
+
+- **A minor version only adds**: a key, a choice, an operator or a
+  `$`-variable that no earlier declaration could have used. A package written
+  for an earlier minor of the same major means the same under the new one. An
+  engine that reads minor N installs a package written for any minor up to N
+  of its major, and refuses one written for a later minor, which may say
+  something it would drop or misread.
+- **A major version changes or removes** what something already in the
+  language means. An engine refuses a package written for another major,
+  older or newer: the same file could mean something else.
+
+A package names the version it was written for in its manifest,
+`"dron": "0.2"` (`dron/dron-package.schema.json`; the scaffold,
+`scripts/new_package.py`, writes it). The check is made when a package is
+installed or upgraded, and in a dry run, before anything is written: a value
+that is not `"MAJOR.MINOR"` text, another major, or a later minor than the
+server reads is refused with a message naming the version the package asks
+for and the version the server reads. A manifest without the key was written
+before versions were declared and installs as it always did; every package
+shipped here is one today. Only a package being installed is checked: what a
+box already holds (installed schemas, its policy, its records) is read as it
+is, whatever version it was written under. The version of an exchange
+envelope (`dron_document`) is that format's own and is not this one.
+
+0.1 was the first machine-readable form, written from what the Python loaders
+accept and the shipped packages use. 0.2 adds the manifest's `dron` key and
+nothing else. The engine's version is `object_packages.DRON_VERSION`. Each
+schema file says "DRON 0.2" in its description; raise it there, in
+`DRON_VERSION`, in the scaffold and on this page in the same commit as any
+change to the files in `dron/`, and say here what the change means.
 
 ## Known gaps in 0.1
 

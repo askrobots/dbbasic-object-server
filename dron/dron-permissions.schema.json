@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DRON permissions",
-  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. This file validates a package's permission rules: who (a principal) may do what (actions) to which collection or object, optionally only for some rows and some fields. It validates one packages/<id>/permissions/rules.json. Explicit denies are checked before allows; a request matching no rule falls back to the row's owner. DRON 0.1.",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. This file validates a package's permission rules: who (a principal) may do what (actions) to which collection or object, optionally only for some rows and some fields. It validates one packages/<id>/permissions/rules.json. Explicit denies are checked before allows; a request matching no rule falls back to the row's owner. DRON 0.2.",
   "type": "object",
   "required": [
     "rules"

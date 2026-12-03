@@ -62,6 +62,7 @@ invoices. Small enough to review, complete enough to install and use.
 
 ```json
 {
+  "dron": "0.2",
   "id": "contacts",
   "name": "Contacts",
   "version": "0.1.0",
@@ -99,6 +100,15 @@ Rules the server enforces:
   validated with the same rules as the rest of the server.
 - All paths are package-relative. Absolute paths, null bytes, and `..`
   traversal are rejected at parse time.
+- `dron` (optional) names the DRON version the package was written for, as
+  `"MAJOR.MINOR"` text. A server installs it if it reads that version or a
+  later minor of the same major; a later minor, another major, or a value
+  that is not `"MAJOR.MINOR"` text refuses the install (and the dry run)
+  before anything is written, naming the version asked for and the version
+  the server reads: `Package app-tickets dbbasic-package.json: the package
+  was written for DRON 0.3 and this server reads DRON 0.2, ...; upgrade the
+  server ...`. Leave it out and the package installs as it always did. The
+  scaffold writes the server's version. See [dron.md](dron.md#versioning).
 - **A key DRON does not define refuses the install.** A misspelt section
   (`schedule` for `schedules`), a `nav` entry's `lable`, a schema field's
   `requird` or a rule's `row_filtr` is refused when the package is loaded,

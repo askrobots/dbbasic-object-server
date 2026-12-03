@@ -62,6 +62,14 @@ def test_the_scaffold_installs_and_each_person_sees_only_their_own_rows(root, mo
         assert "tickets" in {entry["id"] for entry in entries}
 
 
+def test_the_scaffold_names_the_dron_version_this_server_reads(root):
+    import object_packages
+
+    package = new_package.create_package("app-tickets", packages_dir=root)
+    manifest = json.loads((package / "dbbasic-package.json").read_text())
+    assert manifest["dron"] == object_packages.DRON_VERSION
+
+
 def test_an_id_with_dashes_and_no_app_prefix_names_the_collection(root):
     package = new_package.create_package("support-cases", packages_dir=root)
     assert (package / "schemas" / "support_cases.json").is_file()
