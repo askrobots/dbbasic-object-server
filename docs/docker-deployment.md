@@ -97,8 +97,15 @@ In `docker-compose.yml` it is the `object-daemon` service:
 The scheduler pass needs the `scheduler` trigger object, which the
 `system-triggers` package installs; until it is installed the daemon's
 boot banner says `Scheduler: no scheduler object` and tasks wait. Cron
-schedules also need the optional `croniter` (the `scheduler` extra);
-interval schedules (`_schedule`) and one-time tasks do not.
+schedules also need `croniter` (the `scheduler` extra), which the image
+installs: interval schedules (`_schedule`) and one-time tasks do not need
+it, but every schedule the shipped packages declare is cron, so without it
+no scheduled pass could run. The banner says `Croniter: available`, and
+`GET /daemon/status` reports `croniter_available: true`. (An image you build
+yourself from a different Dockerfile must install it too:
+`pip install 'croniter>=2.0'`; a daemon without it says so in the banner,
+in `GET /daemon/status` as the `cron_needs_croniter` problem, and in each
+cron task's own `error`.)
 
 On Coolify, deploy `docker-compose.yml` as a Compose resource and both
 services come up together. If you deploy the plain `Dockerfile` as an
@@ -278,8 +285,11 @@ and [`permissions-model.md`](permissions-model.md#identity-sources).
 The code is copied into `/opt/dbbasic-object-server` and run from there; it is
 not pip-installed (an editable install put a finder on every interpreter
 start, about 8 ms each, including every sandbox worker boot). Only the
-dependencies (`uvicorn`, `websockets`) are installed, in a layer before the
-source, so a code change rebuilds only the layers after it. The top-level
+dependencies are installed, in a layer before the source, so a code change
+rebuilds only the layers after it: `uvicorn` and `websockets` (the `server`
+extra) and `croniter` (the `scheduler` extra, for the daemon's cron
+schedules). The same list is in `pyproject.toml`; a test fails if the
+`Dockerfile` and the two extras ever disagree. The top-level
 modules are compiled at build time, so a start does not compile them and a
 read-only root filesystem works (keep `/data` writable). There is no `curl`
 in the image: the `HEALTHCHECK` is a one-line Python (`http.client`) request
@@ -318,7 +328,8 @@ and the timeout are unchanged. Set the pool to `0` to turn it off; see
 
 ## Optional Tools Image
 
-The default image is the stdlib-only server. Objects ported from older
+The default image is the server (the server itself is stdlib-only; the image
+adds just `uvicorn`, `websockets` and `croniter`). Objects ported from older
 servers sometimes import a few third-party libraries (images, YAML, HTTP).
 For those, build the `tools` target, which adds pinned `pillow`, `pyyaml` and
 `requests` on top of the same server (about 40 MB more):

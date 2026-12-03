@@ -34,12 +34,17 @@ RUN useradd --system --create-home --home-dir /home/dbbasic --shell /usr/sbin/no
 RUN install -d -o dbbasic -g dbbasic /opt/dbbasic-object-server
 WORKDIR /opt/dbbasic-object-server
 
-# Install the runtime dependencies (the `server` extra) in their own layer,
-# before the source is copied, so ordinary code changes do not re-download
-# them on every rebuild. Keep these pins in sync with pyproject.toml's
-# [project.optional-dependencies] server list.
+# Install the runtime dependencies in their own layer, before the source is
+# copied, so ordinary code changes do not re-download them on every rebuild:
+# the `server` extra (uvicorn, websockets) plus the `scheduler` extra
+# (croniter). The scheduler extra is here because this one image also runs
+# the daemon (docker-compose.yml's object-daemon service), and every
+# schedule the shipped packages declare is cron: without croniter the daemon
+# can never compute a next run, and no scheduled pass runs. Keep these pins
+# in sync with pyproject.toml's [project.optional-dependencies] `server` and
+# `scheduler` lists; tests/test_docker_dependencies.py fails when they differ.
 RUN python -m pip install --no-cache-dir --upgrade pip \
-    && python -m pip install --no-cache-dir "uvicorn>=0.30.0" "websockets>=12.0"
+    && python -m pip install --no-cache-dir "uvicorn>=0.30.0" "websockets>=12.0" "croniter>=2.0"
 
 # .dockerignore keeps git history, tests, docs, caches, and any local
 # data/objects/ runtime state out of this layer -- see its comments.
