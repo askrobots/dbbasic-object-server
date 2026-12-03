@@ -11,6 +11,8 @@ permission policy.
 
 from __future__ import annotations
 
+import os
+import stat
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -59,29 +61,105 @@ def list_object_files(
     object_id: str,
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> list[dict[str, Any]]:
-    """List object-owned files as metadata dictionaries."""
+    """List object-owned files as metadata dictionaries.
+
+    A file is listed when it is a file, its name is one _safe_file_path
+    accepts, and its real path is inside the object's files directory.
+    Asking that per file (`_listed_metadata_checked`) costs three
+    realpath() calls, each an lstat() of every directory from / down: about
+    40 system calls a file, 2.9 s for 11,000 files, on every GET of
+    /collections, /admin/status and /admin/files.
+
+    Most files need none of it. A regular file that is not a symlink,
+    reached from the files directory through directories that are not
+    symlinks either, has its real path inside that directory by
+    construction, and the one lstat() that establishes "regular file, not a
+    symlink" is also its size and mtime. Anything else -- a symlink, a
+    directory that is one, a name the prefix does not explain, an lstat()
+    that fails -- is asked the full question exactly as before. Nothing is
+    cached: every call reads the disk.
+    """
     files_dir = object_files_dir(object_id, base_dir)
     if not files_dir.exists():
         return []
     if not files_dir.is_dir():
         raise OSError(f"Object files path is not a directory: {files_dir}")
 
+    prefix = str(files_dir) + os.sep
+    plain_dirs: dict[str, bool] = {str(files_dir): True}
     files = []
     for path in sorted(files_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        relative_name = path.relative_to(files_dir).as_posix()
-        try:
-            safe_path = _safe_file_path(files_dir, relative_name)
-        except InvalidObjectFilenameError:
-            continue
-        if path.resolve() != safe_path:
-            continue
-
-        metadata = _metadata(files_dir, path)
-        files.append(metadata.to_dict())
+        metadata = _listed_metadata_plain(path, prefix, plain_dirs)
+        if metadata is _NOT_PLAIN:
+            metadata = _listed_metadata_checked(files_dir, path)
+        if metadata is not None:
+            files.append(metadata.to_dict())
 
     return files
+
+
+_NOT_PLAIN: Any = object()
+
+
+def _listed_metadata_plain(
+    path: Path,
+    prefix: str,
+    plain_dirs: dict[str, bool],
+) -> ObjectFileMetadata | None:
+    """The answer for the plain case, None for "not listed", or _NOT_PLAIN
+    when only _listed_metadata_checked can say."""
+    text = str(path)
+    if not text.startswith(prefix):
+        return _NOT_PLAIN
+    try:
+        found = os.lstat(text)
+    except OSError:
+        return _NOT_PLAIN
+    if stat.S_ISDIR(found.st_mode):
+        return None  # is_file() is False for a directory
+    if not stat.S_ISREG(found.st_mode):
+        return _NOT_PLAIN
+    if not _is_plain_dir(os.path.dirname(text), plain_dirs):
+        return _NOT_PLAIN
+    name = text[len(prefix):]
+    if os.sep != "/":
+        name = name.replace(os.sep, "/")
+    if not name or "\x00" in name or name.startswith("/") or ".." in name:
+        return None  # the names _safe_file_path refuses
+    return ObjectFileMetadata(name=name, size=found.st_size, modified=found.st_mtime)
+
+
+def _is_plain_dir(directory: str, plain_dirs: dict[str, bool]) -> bool:
+    """True when `directory` and every directory between it and the files
+    directory (already in `plain_dirs`) is a real directory, not a symlink."""
+    known = plain_dirs.get(directory)
+    if known is not None:
+        return known
+    parent = os.path.dirname(directory)
+    if parent == directory:
+        return False
+    plain = False
+    if _is_plain_dir(parent, plain_dirs):
+        try:
+            plain = stat.S_ISDIR(os.lstat(directory).st_mode)
+        except OSError:
+            plain = False
+    plain_dirs[directory] = plain
+    return plain
+
+
+def _listed_metadata_checked(files_dir: Path, path: Path) -> ObjectFileMetadata | None:
+    """The full question, as list_object_files asked it of every file."""
+    if not path.is_file():
+        return None
+    relative_name = path.relative_to(files_dir).as_posix()
+    try:
+        safe_path = _safe_file_path(files_dir, relative_name)
+    except InvalidObjectFilenameError:
+        return None
+    if path.resolve() != safe_path:
+        return None
+    return _metadata(files_dir, path)
 
 
 def list_all_object_files(
