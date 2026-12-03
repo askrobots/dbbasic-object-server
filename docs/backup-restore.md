@@ -109,7 +109,9 @@ limited to known runtime roots such as `objects/`, `data/state/`,
 `data/backups/` is left alone. The permission audit log
 (`data/permissions/audit.jsonl` and its rotated segments) is kept as it is
 on disk: the rollback does not erase the record of what happened since the
-snapshot.
+snapshot. So is the identity registry (`data/identity/users.tsv` and
+`accounts.tsv`): a user disabled, or a role removed, since the snapshot
+stays that way.
 
 ## Verify
 

@@ -350,6 +350,21 @@ def is_permission_audit_member(name: str) -> bool:
     )
 
 
+def is_identity_registry_member(name: str) -> bool:
+    """True for data/identity/users.tsv and data/identity/accounts.tsv.
+
+    A package rollback keeps the registry as it is now: rolling it back
+    would re-activate a user disabled since the snapshot (whose password,
+    not in the archive, still works) and give back roles removed since.
+    """
+    return name in {f"data/{member}" for member in RUNTIME_DATA_FILES}
+
+
+def is_package_restore_preserved(name: str) -> bool:
+    """What POST /packages/{id}/restore leaves as it is on disk."""
+    return is_permission_audit_member(name) or is_identity_registry_member(name)
+
+
 def restore_runtime_backup(
     backup_path: Path | str,
     *,

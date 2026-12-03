@@ -1,4 +1,5 @@
-"""A package restore rolls the runtime back; it does not roll back the audit trail.
+"""A package restore rolls the runtime back; it does not roll back the audit
+trail or the identity registry.
 
 The permission audit log (data/permissions/audit.jsonl and its rotated
 segments) records who was allowed or refused what. A package restore is a
@@ -78,3 +79,36 @@ def test_package_restore_keeps_the_permission_audit_log(env):
     # ... and the audit trail did not.
     assert '{"after": "install"}' in (permissions / "audit.jsonl").read_text()
     assert rotated.read_text() == '{"rotated": "after install"}\n'
+
+
+def test_package_restore_does_not_reactivate_a_user_disabled_since_the_install(env):
+    """users.tsv rode back with the snapshot: a user disabled after the install
+    was active again, and their password (never in the archive) still worked."""
+    status, _, payload = request(
+        "/identity/users", method="POST",
+        body=json.dumps({"user_id": "42", "display_name": "Pat", "roles": ["editor"]}).encode(),
+        headers=auth_headers(),
+    )
+    assert status in (200, 201), payload
+    status, _, result = request(
+        "/packages/hello-world/install", method="POST",
+        body=json.dumps({"allow_replace": True}).encode(), headers=auth_headers(),
+    )
+    assert status == 201, result
+    change = result["changes"]["installed"]
+    status, _, payload = request(
+        "/identity/users/42/status", method="PUT",
+        body=json.dumps({"status": "disabled"}).encode(), headers=auth_headers(),
+    )
+    assert status == 200, payload
+
+    status, _, restored = request(
+        "/packages/hello-world/restore", method="POST",
+        body=json.dumps({"change_id": change["change_id"], "confirm": "restore-runtime"}).encode(),
+        headers=auth_headers(),
+    )
+    assert status == 200, restored
+    status, _, payload = request("/identity/users/42", headers=auth_headers())
+    assert status == 200, payload
+    user = payload.get("user", payload)
+    assert user["status"] == "disabled"
