@@ -20,6 +20,16 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Finding and listing objects does less disk work
+
+Each time the server listed its object sources it worked out the real location
+of the root folder and of every file twice per file, and each lookup of an
+object did the same for candidate files that did not exist. A listing now
+resolves the root once and each file once, and a lookup skips candidates that
+are not files. On the busiest simulated company this removed about four in ten
+of those lookups. Nothing is cached, and every file is still checked to lie
+inside its root, including through symbolic links (ab7d10e, aa99c35).
+
 ### A customer could settle their own complaint and credit their own wallet
 
 Resolving a dispute can refund a payment or put credit in a customer's wallet.
