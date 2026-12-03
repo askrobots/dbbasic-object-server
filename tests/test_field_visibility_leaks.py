@@ -11,13 +11,19 @@ it before the fix:
 - a create, update or delete answered with the stored row, so a field the
   caller's own GET hides (a rule's `denied_fields`, a role rule's field
   list, a schema-hidden field) came back in the write's answer, and a caller
-  who may write a row but not read it got the whole row.
+  who may write a row but not read it got the whole row;
+- a list decided which rows to return at one reading of the clock and how
+  to redact them at another, so a rule whose window closed in between let
+  the row through and then redacted nothing.
 """
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import object_permissions
+import object_server
 from scripts.try_package import Sandbox
 
 RECORDS = "/collections/tickets/records"
@@ -226,3 +232,54 @@ def test_update_answer_leaves_out_a_schema_field_hidden_from_the_owner(box_with)
     status, body = box.call("ann", "PUT", path, {"title": "b"})
     assert status == 200, body
     assert "flag" not in body["record"]
+
+
+# 3. one clock reading per request --------------------------------------------
+
+WINDOW_CLOSES = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+SUPPORT_UNTIL_NOON = dict(SUPPORT, expires_at="2026-12-03T12:00:00Z",
+                          reason="support covers the morning shift, not the salary band")
+
+
+class _Clock:
+    """A wall clock that reads one second before the window closes until
+    `late` is set, and one second after from then on."""
+    late = False
+
+    @classmethod
+    def read(cls):
+        return WINDOW_CLOSES + timedelta(seconds=1 if cls.late else -1)
+
+
+def _fake_datetime(clock):
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.read()
+    return FakeDatetime
+
+
+def test_a_list_reads_the_clock_once(box_with, monkeypatch):
+    """The window of the only rule that lets sam read ann's ticket closes
+    while the list runs: between deciding which rows to return and
+    redacting them. Read the clock twice and the row was let through by the
+    rule, then redacted by a decision that found no rule -- and so removed
+    no field. One reading: the row is returned as the rule shows it."""
+    box = box_with(OWN_ROWS, SUPPORT_UNTIL_NOON)
+    _seed_bands(box)
+    clock = type("Clock", (_Clock,), {"late": False})
+    fake = _fake_datetime(clock)
+    monkeypatch.setattr(object_permissions, "datetime", fake)
+    monkeypatch.setattr(object_server, "datetime", fake)
+    redact = object_server._redact_records_for_permission
+
+    def redact_after_the_window(*args, **kwargs):
+        clock.late = True
+        return redact(*args, **kwargs)
+
+    monkeypatch.setattr(object_server, "_redact_records_for_permission", redact_after_the_window)
+    status, body = box.call("sam", "GET", RECORDS)
+    assert status == 200, body
+    rows = {r["title"]: r for r in body["records"]}
+    assert "salary_band" not in rows["ann's"]
+    assert rows["sam's"]["salary_band"] == "C"

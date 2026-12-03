@@ -10482,6 +10482,7 @@ async def _handle_search(
     results: dict[str, list[dict[str, str]]] = {}
     warnings: list[str] = []
     total = 0
+    now = datetime.now(timezone.utc)  # one instant for every decision below
     try:
         # Lists every collection name, policy rules included, and so raises
         # while the policy file is broken (object_collections keeps a name
@@ -10514,6 +10515,7 @@ async def _handle_search(
                 object_permissions.READ,
                 policy=policy,
                 collection=name,
+                now=now,
             )
             _append_permission_audit_entry(
                 action=object_permissions.READ,
@@ -10533,7 +10535,7 @@ async def _handle_search(
         row_read = None
         try:
             if row_filtered:
-                row_read = _read_records_for_row_filter(name, subject=subject, policy=policy)
+                row_read = _read_records_for_row_filter(name, subject=subject, policy=policy, now=now)
                 records = row_read.records
             else:
                 records = object_records.read_collection_records(name, base_dir=_data_dir())
@@ -10703,6 +10705,11 @@ async def _handle_collection_records_get(
     query: dict[str, str],
     headers: dict[str, str],
 ) -> None:
+    # One reading of the clock for every decision this request makes: the
+    # collection gate, the row filter, the field filter and the redaction.
+    # Read per decision, a rule whose window closed mid-request let a row
+    # through under the rule and then redacted it under no rule (nothing).
+    now = datetime.now(timezone.utc)
     permission_check = None
     if _permission_checks_enabled():
         permission_check = await _collection_permission_check(
@@ -10711,6 +10718,7 @@ async def _handle_collection_records_get(
             object_permissions.READ,
             collection=collection,
             method="GET",
+            now=now,
         )
         if permission_check is None:
             return
@@ -10732,6 +10740,7 @@ async def _handle_collection_records_get(
                 collection,
                 subject=permission_check["subject"],
                 policy=permission_check["policy"],
+                now=now,
             )
             records = row_read.records
         else:
@@ -10815,7 +10824,7 @@ async def _handle_collection_records_get(
                 collection=collection,
                 subject=permission_check["subject"],
                 policy=permission_check["policy"],
-                now=row_read.now if row_read is not None else None,
+                now=now,
             )
         # The field filter: an ADDITIONAL AND over the row filter's own
         # output only (never the original `records`), which is what
@@ -10855,6 +10864,7 @@ async def _handle_collection_records_get(
                 collection=collection,
                 subject=permission_check["subject"],
                 policy=permission_check["policy"],
+                now=now,
             )
         except ValueError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
@@ -14780,8 +14790,12 @@ async def _collection_permission_check(
     method: str,
     record: dict[str, Any] | None = None,
     deny_as_not_found: str | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """The policy decision for one collection read or write; sends the refusal.
+
+    now: the instant to decide at, when the caller makes more decisions in
+    the same request and they must agree (None: the engine reads the clock).
 
     deny_as_not_found: when given, an enforced deny is answered as a 404 with
     this message instead of the decision's own 401/403. Single-record reads
@@ -14802,6 +14816,7 @@ async def _collection_permission_check(
                 policy=policy,
                 collection=collection,
                 record=record,
+                now=now,
             )
         except ValueError as exc:
             policy_error = _policy_unavailable_error(exc)
@@ -15079,8 +15094,7 @@ class _RowFilterRead:
     """The rows one permission-filtered read will run the engine on, plus
     what the row filter needs to stay consistent with how they were chosen.
 
-    `now` is the instant the plan was made for (None = the index is off and
-    every check reads the clock itself, as before). It MUST be the `now`
+    `now` is the instant the read was made for. It MUST be the `now`
     the per-row checks are given: a plan made for one instant is a superset
     only at that instant when a rule carries a time window.
     `shadow_positions` / `shadow_error` are set in shadow mode only.
@@ -15109,6 +15123,7 @@ def _read_records_for_row_filter(
     *,
     subject: object_permissions.PermissionSubject,
     policy: object_permissions.PermissionPolicy,
+    now: datetime | None = None,
 ) -> _RowFilterRead:
     """Read the rows of `collection` that the permission row filter for
     `subject` has to look at. Pair with _filter_records_for_row_read.
@@ -15135,22 +15150,25 @@ def _read_records_for_row_filter(
         snapshot of the collection, and any difference is recorded
         (_log_row_filter_shadow). The step between off and on.
 
-    The time. In `on` and `shadow` one `now` is taken here and used for the
-    plan and for every per-row check, which is what makes a time-windowed
-    rule exact. In `off` each check reads the clock itself, as it always
-    has; the two differ only for a request that straddles the instant a
-    rule's window opens or closes.
+    The time. One `now` -- the caller's, or taken here -- is used for the
+    plan and for every per-row check, in every mode, which is what makes a
+    time-windowed rule exact. (Until 2026-12, `off` let each check read the
+    clock itself, so a request straddling the instant a rule's window
+    opened or closed could decide a row at one instant and redact it at
+    another.)
 
     Raises what read_collection_records raises, at the same point in a
     handler: the planner never raises and the index never adds an error.
     """
     mode = _row_filter_index_mode()
+    if now is None:
+        now = datetime.now(timezone.utc)
     if mode == ROW_FILTER_INDEX_OFF:
         return _RowFilterRead(
-            object_records.read_collection_records(collection, base_dir=_data_dir())
+            object_records.read_collection_records(collection, base_dir=_data_dir()),
+            now=now,
         )
 
-    now = datetime.now(timezone.utc)
     if mode == ROW_FILTER_INDEX_ON:
         plan = object_permissions.plan_row_filter(
             subject, object_permissions.READ, policy=policy, collection=collection, now=now
@@ -15485,12 +15503,19 @@ def _redact_records_for_permission(
     collection: str,
     subject: object_permissions.PermissionSubject,
     policy: object_permissions.PermissionPolicy,
+    now: datetime,
 ) -> list[dict[str, str]]:
     """Apply field redaction to an already row-permitted record list.
 
     The other half of what _filter_records_for_permission's default
     (redact=True) does in one pass, split out so a 58 field filter can run
     BETWEEN row-permission filtering and redaction -- see there.
+
+    `now` is required, and must be the instant the rows were let through
+    at: a decision at a later instant can find no rule at all once a
+    rule's window has closed, and a refused decision carries no field list,
+    so redacting by it would remove nothing. A row that decision refuses is
+    dropped here rather than shown whole.
     """
     redacted: list[dict[str, str]] = []
     for record in records:
@@ -15500,7 +15525,10 @@ def _redact_records_for_permission(
             policy=policy,
             collection=collection,
             record=record,
+            now=now,
         )
+        if not decision.allowed:
+            continue
         redacted.append(
             _apply_record_field_policy(
                 record,

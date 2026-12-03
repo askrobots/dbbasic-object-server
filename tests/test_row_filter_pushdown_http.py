@@ -365,15 +365,23 @@ def test_with_the_flag_on_the_engine_is_asked_about_the_candidates_not_the_colle
     all 60; on, only about the rows the plan found."""
     calls = []
     real = permissions.check_permission
+    redacting = []  # non-empty while the list redacts: those calls are not the row filter's
+    real_redact = object_server._redact_records_for_permission
 
     def counting(*args, **kwargs):
-        if kwargs.get("record") is not None and kwargs.get("now") is not None:
-            calls.append(kwargs["record"]["id"])
-        elif kwargs.get("record") is not None:
-            calls.append(None)
+        if kwargs.get("record") is not None:
+            calls.append(None if redacting else kwargs["record"]["id"])
         return real(*args, **kwargs)
 
+    def redact(*args, **kwargs):
+        redacting.append(True)
+        try:
+            return real_redact(*args, **kwargs)
+        finally:
+            redacting.pop()
+
     monkeypatch.setattr(permissions, "check_permission", counting)
+    monkeypatch.setattr(object_server, "_redact_records_for_permission", redact)
     headers = site["headers"]["ann"]
 
     status, off = in_mode(monkeypatch, "off", "/collections/notes/records", "limit=1000", headers)

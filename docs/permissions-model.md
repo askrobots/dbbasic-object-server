@@ -503,8 +503,13 @@ The index lives and dies with the records cache entry it describes, so it
 has no invalidation of its own, no file, and no knob beyond the cache's
 (`DBBASIC_RECORDS_CACHE_MAX_ENTRIES`, `DBBASIC_RECORDS_CACHE_MAX_ROWS`).
 
-With `on` and `shadow`, time-windowed rules (`valid_from` / `expires_at`)
-are evaluated at one instant per request instead of once per row.
+Time-windowed rules (`valid_from` / `expires_at`) are evaluated at one
+instant per list request, in every mode: the collection check, the row
+filter, a field filter and the field redaction all decide at the same
+reading of the clock. (Before 2026-12, `off` read the clock once per check,
+so a list running across the instant a rule's window closed could let a row
+through under the rule and then redact it under no rule, which removed
+nothing.)
 
 Audit-only mode logs decisions without blocking the request:
 
