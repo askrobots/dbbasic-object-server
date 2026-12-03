@@ -38,6 +38,17 @@ def main(argv: list[str] | None = None) -> int:
     create_account.add_argument("--account-id", required=True)
     create_account.add_argument("--name", default="")
 
+    disable_account = subcommands.add_parser(
+        "disable-account",
+        help="disable an account: its users are refused and their sessions end; API keys are kept",
+    )
+    disable_account.add_argument("--account-id", required=True)
+
+    enable_account = subcommands.add_parser(
+        "enable-account", help="re-enable an account: its users sign in again, its API keys work again"
+    )
+    enable_account.add_argument("--account-id", required=True)
+
     create_user = subcommands.add_parser("create-user", help="create a user")
     create_user.add_argument("--user-id", required=True)
     create_user.add_argument("--email")
@@ -87,6 +98,22 @@ def main(argv: list[str] | None = None) -> int:
                 base_dir=base_dir,
             )
             print(f"Created account {account['account_id']}")
+            return 0
+
+        if args.command in {"disable-account", "enable-account"}:
+            disable = args.command == "disable-account"
+            result = object_identity.set_account_status(
+                args.account_id,
+                object_identity.DISABLED_STATUS if disable else object_identity.ACTIVE_STATUS,
+                base_dir=base_dir,
+            )
+            account_id = result["account"]["account_id"]
+            print(
+                f"Disabled account {account_id}; {result['sessions_revoked']} session(s) "
+                "signed out (API keys kept, refused while disabled)"
+                if disable
+                else f"Enabled account {account_id}; its users can sign in and its API keys work again"
+            )
             return 0
 
         if args.command == "create-user":
@@ -154,7 +181,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 print(f"{len(users)} user(s)")
             return 0
-    except (ValueError, LookupError, object_credentials.SessionRevocationError) as exc:
+    except (
+        ValueError,
+        LookupError,
+        object_credentials.SessionRevocationError,
+        object_identity.AccountSessionsNotEndedError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

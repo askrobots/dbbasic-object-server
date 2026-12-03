@@ -1013,7 +1013,7 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
         identity_account_prefix = http_api_contract.IDENTITY_ACCOUNTS_PATH + "/"
         if path.startswith(identity_account_prefix):
             account_id = path[len(identity_account_prefix):]
-            await _handle_identity_account(send, method, account_id, headers)
+            await _handle_identity_account(send, method, account_id, headers, body)
             return
 
         if path == http_api_contract.IDENTITY_USERS_PATH:
@@ -1614,11 +1614,17 @@ async def _handle_identity_account(
     method: str,
     account_id: str,
     headers: dict[str, str],
+    body: bytes = b"",
 ) -> None:
     gate_error = _admin_token_gate_error(headers, f"Identity accounts require {ADMIN_TOKEN_ENV}.")
     if gate_error is not None:
         status, message = gate_error
         await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+
+    target_account_id, _, action = account_id.partition("/")
+    if action == "status" and target_account_id:
+        await _handle_identity_account_status(send, method, target_account_id, body, headers)
         return
 
     if "/" in account_id or not account_id:
@@ -1639,6 +1645,80 @@ async def _handle_identity_account(
         return
 
     await _send_json(send, {"status": "ok", "account": account})
+
+
+async def _handle_identity_account_status(
+    send,
+    method: str,
+    account_id: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """Disable or re-enable one account (object_identity.set_account_status).
+
+    The caller has already passed the admin gate (_handle_identity_account).
+    Shaped like the user status route: POST or PUT {"status": ...}, unknown
+    fields refused, one ops `auth` line naming the account and the actor. If
+    the account is disabled but its users' sessions cannot be ended, the
+    answer is a 500 that says so (and its own ops line), never "ok".
+    """
+    if method not in {"POST", "PUT"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    if "/" in account_id:
+        await _send_json(send, {"status": "error", "error": "Invalid account id"}, status=400)
+        return
+    actor_session = _current_identity_session(headers)
+    actor = actor_session.user_id if actor_session is not None else "admin_token"
+    actor_method = "admin_session" if actor_session is not None else "admin_token"
+    try:
+        payload = _parse_json_body(body)
+        unsupported = sorted(set(payload) - {"status"})
+        if unsupported:
+            raise object_identity.InvalidIdentityPayloadError(
+                f"Unsupported fields: {', '.join(unsupported)}"
+            )
+        result = object_identity.set_account_status(
+            account_id, payload.get("status"), base_dir=_data_dir()
+        )
+    except object_identity.AccountSessionsNotEndedError as exc:
+        _append_ops_auth_event(
+            "account_sessions_not_ended",
+            identifier=exc.account_id,
+            user_id=actor,
+            method=actor_method,
+            label="account disabled; ending its users' sessions failed",
+        )
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "code": "account_sessions_not_ended",
+                "error": str(exc),
+                "account_id": exc.account_id,
+                "account_disabled": True,
+            },
+            status=500,
+        )
+        return
+    except object_identity.AccountNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except OSError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
+        return
+
+    _append_ops_auth_event(
+        "account_status_set",
+        identifier=result["account"]["account_id"],
+        user_id=actor,
+        method=actor_method,
+        label=f"status={result['account']['status']} sessions_revoked={result['sessions_revoked']}",
+    )
+    await _send_json(send, {"status": "ok", **result})
 
 
 async def _handle_identity_users(
@@ -15274,6 +15354,21 @@ def _identity_source_principal(
     return principal
 
 
+def _registry_refuses(user_id: str | None, asserted_account_id: str | None) -> bool:
+    """True when this box's registry refuses a user someone else vouches for
+    (an identity source, a trusted-header gateway): the user's row is not
+    active, the account their row names is not active, or the account the
+    vouching party names has a row here that is not active. An id with no
+    row refuses nothing. Raises OSError when users.tsv or accounts.tsv
+    cannot be read, as user_standing always has."""
+    base_dir = _data_dir()
+    record = object_identity.user_record(user_id, base_dir=base_dir)
+    if record is not None and not record.active:
+        return True
+    accounts = {asserted_account_id, record.account_id if record is not None else None}
+    return any(object_identity.account_refuses(account, base_dir=base_dir) for account in accounts)
+
+
 def _subject_for_principal(
     principal: object_identity_sources.Principal,
 ) -> object_permissions.PermissionSubject | None:
@@ -15281,11 +15376,10 @@ def _subject_for_principal(
 
     A user id the local registry knows and has disabled is refused, exactly
     as the trusted-header path refuses it: the upstream's say-so does not
-    outrank this box's registry.
+    outrank this box's registry. So is one whose local account, or the
+    account the upstream names, is disabled here (_registry_refuses).
     """
-    if object_identity.user_standing(principal.user_id, base_dir=_data_dir()) == (
-        object_identity.STANDING_INACTIVE
-    ):
+    if _registry_refuses(principal.user_id, principal.account_id):
         return None
     return _with_shared_records(
         _with_accessible_projects(
@@ -15421,16 +15515,17 @@ def _permission_identity(
         return object_permissions.PermissionSubject.anonymous(), "anonymous"
 
     user_id = _optional_header_text(headers, "x-dbbasic-user-id")
+    account_id = _optional_header_text(headers, "x-dbbasic-account-id")
     # A gateway may assert any user id, including one this registry knows and
-    # has disabled. The gateway's say-so does not outrank the registry's.
+    # has disabled, or one in (or an account) this registry has disabled. The
+    # gateway's say-so does not outrank the registry's.
     try:
-        standing = object_identity.user_standing(user_id, base_dir=_data_dir()) if user_id else None
+        refused = _registry_refuses(user_id, account_id)
     except (OSError, ValueError) as exc:
         _identity_store_failed(exc)
         raise
-    if standing == object_identity.STANDING_INACTIVE:
+    if refused:
         return object_permissions.PermissionSubject.anonymous(), "anonymous"
-    account_id = _optional_header_text(headers, "x-dbbasic-account-id")
     subject = _with_shared_records(
         _with_accessible_projects(
             object_permissions.PermissionSubject(

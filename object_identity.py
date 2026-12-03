@@ -152,10 +152,15 @@ class UserRecord(NamedTuple):
 
 
 class AccountRecord(NamedTuple):
-    """An account's current standing and subscriptions, from accounts.tsv."""
+    """An account's current standing and subscriptions, from accounts.tsv.
+
+    parsed is False for a row that does not parse: inactive, so its users are
+    refused, but their credentials are not ended (it may be a typo being fixed).
+    """
 
     active: bool
     subscriptions: tuple[str, ...]
+    parsed: bool = True
 
 
 class SessionNotFoundError(LookupError):
@@ -168,6 +173,26 @@ class AccountNotFoundError(LookupError):
 
 class UserNotFoundError(LookupError):
     """Raised when a user id does not exist."""
+
+
+class AccountSessionsNotEndedError(RuntimeError):
+    """The account was disabled but its users' sessions could not be ended.
+
+    Deliberately not an OSError/ValueError: callers treat those as "nothing
+    changed", and here something did.  The account IS disabled, so every
+    request from its users is already refused (resolve_session_token reads
+    the account's status on each one); what failed is marking the sessions
+    revoked, which is what keeps them from coming back on re-enable.
+    Disabling again retries it.
+    """
+
+    def __init__(self, account_id: str, cause: BaseException) -> None:
+        super().__init__(
+            f"Account {account_id} was disabled, but its users' existing sessions could not "
+            f"be ended ({cause}). They are refused while the account is disabled; disable it "
+            "again to retry before re-enabling it."
+        )
+        self.account_id = account_id
 
 
 class InvalidSessionPayloadError(ValueError):
@@ -337,6 +362,114 @@ def get_account(
 ) -> dict[str, Any]:
     """Return one account payload."""
     return _find_account(account_id, base_dir=base_dir).public_payload()
+
+
+def set_account_status(
+    account_id: str,
+    status: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Disable or re-enable an account; return it and how many sessions ended.
+
+    While an account is not active, every session and API key of its users
+    (users.tsv rows naming it) is refused on each request (resolve_session_token,
+    object_api_keys.resolve_api_key) and none of them can sign in.  Leaving
+    "active" also ends (marks revoked) every session of its users, and every
+    session minted naming the account, so re-enabling does not bring them back.
+    API keys are deliberately kept: they are refused while the account is
+    disabled and work again, unchanged, once it is re-enabled -- deleting them
+    would break a customer's integrations for good over a mistaken or
+    temporary disable.  A billing lapse is not a disable: remove the account's
+    subscription instead (docs/permissions-model.md).
+
+    The status is written first, then the sessions are ended, so a failure
+    between the two leaves the account disabled with its sessions refused,
+    never enabled with sessions half gone.  That failure raises
+    AccountSessionsNotEndedError (not OSError/ValueError: the status did
+    change); disabling again retries.  Idempotent.
+    """
+    if not isinstance(status, str) or not status.strip():
+        raise InvalidIdentityPayloadError("status is required")
+    new_status = _status(status)
+    normalized = _identity_id(account_id, "account_id")
+    path = accounts_path(base_dir)
+    updated_at = _format_timestamp(now or _now())
+    with _file_lock(path):
+        # Edited as raw rows and written back whole: a rewrite through
+        # _read_accounts would silently drop every row that does not parse,
+        # and an account with no row refuses nobody.
+        fieldnames: list[str] = list(ACCOUNT_FIELDS)
+        rows: list[dict[str, Any]] = []
+        if path.exists():
+            with path.open(newline="") as handle:
+                reader = csv.DictReader(handle, delimiter="\t")
+                fieldnames += [name for name in reader.fieldnames or () if name not in fieldnames]
+                for row in reader:
+                    if row:
+                        row.pop(None, None)
+                        rows.append(row)
+        matching = [
+            row for row in rows
+            if isinstance(row.get("account_id"), str) and row["account_id"].strip() == normalized
+        ]
+        if not matching:
+            raise AccountNotFoundError(f"Account not found: {normalized}")
+        for row in matching:
+            row["status"] = new_status
+            row["updated_at"] = updated_at
+        try:
+            found = _account_from_row(matching[0])
+        except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError) as exc:
+            raise InvalidIdentityPayloadError(
+                f"The accounts.tsv row for {normalized} does not parse ({exc}); fix it by hand"
+            ) from exc
+        _write_account_rows(path, fieldnames, rows)
+
+    sessions_revoked = 0
+    if new_status != ACTIVE_STATUS:
+        try:
+            members = {
+                user_id
+                for user_id, record in _user_standings(users_path(base_dir)).items()
+                if record.account_id == normalized
+            }
+            sessions_revoked = _revoke_sessions_where(
+                lambda session: session.user_id in members or session.account_id == normalized,
+                base_dir=base_dir,
+                now=now,
+            )
+        except (OSError, ValueError) as exc:
+            raise AccountSessionsNotEndedError(normalized, exc) from exc
+    return {"account": found.public_payload(), "sessions_revoked": sessions_revoked}
+
+
+def account_record(
+    account_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> AccountRecord | None:
+    """The account's current standing and subscriptions, or None for no id or no row.
+
+    Stat-cached like user_record.  Raises OSError when accounts.tsv exists
+    but cannot be read.
+    """
+    if not isinstance(account_id, str) or not account_id.strip():
+        return None
+    return _account_records(accounts_path(base_dir)).get(account_id.strip())
+
+
+def account_refuses(
+    account_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> bool:
+    """True when credentials of a member of this account must be refused:
+    the account has a row and it is not active (or does not parse).  An id
+    with no row refuses nothing (see account_record)."""
+    record = account_record(account_id, base_dir=base_dir)
+    return record is not None and not record.active
 
 
 def create_user(
@@ -824,6 +957,10 @@ def resolve_session_token(
     well as refused (marked revoked, like a sign-out), so re-enabling or
     re-creating the user does not bring it back.  A row that does not parse
     refuses the session without ending it: that may be a typo being fixed.
+    The same holds for the user's account (or, for an ad hoc session with no
+    user row, the account it was minted naming): while its row in
+    accounts.tsv is not active the session is refused, and ended unless the
+    row does not parse (set_account_status).
 
     Raises OSError when users.tsv or accounts.tsv cannot be read, or when
     users.tsv is missing and the session is bound to a registered user: the
@@ -859,38 +996,62 @@ def resolve_session_token(
             return None
         if require_known_user:
             return None
+        # An ad hoc session minted naming an account is that account's too.
+        account = account_record(session.account_id, base_dir=base_dir)
+        if _refused_by_account(session, account, base_dir=base_dir, now=now):
+            return None
         return session
     if not record.active:
         if record.roles is not None:
             _end_session(session, base_dir=base_dir, now=now)
         return None
+    account = account_record(record.account_id, base_dir=base_dir)
+    if _refused_by_account(session, account, base_dir=base_dir, now=now):
+        return None
     current = record.roles or ()
     if session.roles_from == ROLES_FROM_USER:
         roles = current
         account_id = record.account_id
-        subscriptions = _current_subscriptions(record, base_dir=base_dir)
+        subscriptions = _current_subscriptions(record, account)
     else:
         roles = tuple(role for role in session.roles if role in current)
         account_id = session.account_id if session.account_id == record.account_id else None
         subscriptions = ()
         if session.subscriptions:
-            held = _current_subscriptions(record, base_dir=base_dir)
+            held = _current_subscriptions(record, account)
             subscriptions = tuple(name for name in session.subscriptions if name in held)
     if (roles, account_id, subscriptions) != (session.roles, session.account_id, session.subscriptions):
         session = replace(session, roles=roles, account_id=account_id, subscriptions=subscriptions)
     return session
 
 
-def _current_subscriptions(record: UserRecord, *, base_dir: Path | str) -> tuple[str, ...]:
-    """The user's own subscriptions plus their account's, as create_session
-    merges them, from the rows as they are now.  An account that is missing
-    or not active contributes none.  Raises OSError when accounts.tsv cannot
-    be read."""
+def _refused_by_account(
+    session: IdentitySession,
+    account: AccountRecord | None,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+) -> bool:
+    """True when the session's account is not active: refuse the session.
+
+    A disabled account's sessions are ended as well, like a disabled user's,
+    so a disable written by hand or by another process does not leave them
+    to come back on re-enable (set_account_status ends them at once).  A row
+    that does not parse refuses without ending, as for users.
+    """
+    if account is None or account.active:
+        return False
+    if account.parsed:
+        _end_session(session, base_dir=base_dir, now=now)
+    return True
+
+
+def _current_subscriptions(record: UserRecord, account: AccountRecord | None) -> tuple[str, ...]:
+    """The user's own subscriptions plus their account's (account_record of
+    record.account_id), as create_session merges them, from the rows as they
+    are now.  An account that is missing or not active contributes none."""
     own = record.subscriptions or ()
-    if not record.account_id:
-        return own
-    account = _account_records(accounts_path(base_dir)).get(record.account_id)
-    if account is None or not account.active:
+    if not record.account_id or account is None or not account.active:
         return own
     return _merged_strings(own, account.subscriptions)
 
@@ -1227,12 +1388,13 @@ def _parse_account_records(path: Path) -> dict[str, AccountRecord]:
                 account = _account_from_row(row)
                 record = AccountRecord(account.is_active(), account.subscriptions)
             except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
-                record = AccountRecord(False, ())
+                record = AccountRecord(False, (), parsed=False)
             earlier = records.get(account_id)
             if earlier is not None:
                 record = AccountRecord(
                     earlier.active and record.active,
                     _both(earlier.subscriptions, record.subscriptions) or (),
+                    earlier.parsed and record.parsed,
                 )
             records[account_id] = record
     return records
@@ -1254,13 +1416,19 @@ def _write_sessions(path: Path, sessions: Iterable[IdentitySession]) -> None:
 
 
 def _write_accounts(path: Path, accounts: Iterable[IdentityAccount]) -> None:
+    _write_account_rows(path, ACCOUNT_FIELDS, (_account_to_row(account) for account in accounts))
+
+
+def _write_account_rows(
+    path: Path, fieldnames: Iterable[str], rows: Iterable[Mapping[str, Any]]
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.tmp")
     with temp_path.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=ACCOUNT_FIELDS, delimiter="\t")
+        writer = csv.DictWriter(handle, fieldnames=list(fieldnames), delimiter="\t")
         writer.writeheader()
-        for account in accounts:
-            writer.writerow(_account_to_row(account))
+        for row in rows:
+            writer.writerow(row)
     try:
         temp_path.replace(path)
     finally:

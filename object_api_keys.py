@@ -131,7 +131,8 @@ def create_api_key(
 
     Refused for a user who is not active (object_identity.user_standing): a
     disabled user was once handed a fresh, working key by the admin route.
-    With require_known_user, refused for a user id with no row too."""
+    Refused as well for a user whose account is not active. With
+    require_known_user, refused for a user id with no row too."""
     normalized_user_id = _required_text(user_id, "user_id")
     normalized_name = _required_name(name)
     standing = object_identity.user_standing(normalized_user_id, base_dir=base_dir)
@@ -139,6 +140,9 @@ def create_api_key(
         raise InvalidApiKeyError(f"User is not active: {normalized_user_id}")
     if standing == object_identity.STANDING_ABSENT and require_known_user:
         raise object_identity.UserNotFoundError(f"User not found: {normalized_user_id}")
+    record = object_identity.user_record(normalized_user_id, base_dir=base_dir)
+    if record is not None and object_identity.account_refuses(record.account_id, base_dir=base_dir):
+        raise InvalidApiKeyError(f"Account is not active: {record.account_id}")
     raw_token = TOKEN_PREFIX + secrets.token_urlsafe(_TOKEN_BYTES)
     key_id = secrets.token_hex(12)
     stamp = _format_timestamp(now or _now())
@@ -213,8 +217,12 @@ def resolve_api_key(
     and has no row now (deleted), is also deleted here, best effort, so
     re-enabling or re-creating the user does not bring it back -- the same
     as object_identity.resolve_session_token does for sessions. A row that
-    does not parse refuses the key without deleting it. A key carries no
-    roles: the caller reads them from the user's row on every request.
+    does not parse refuses the key without deleting it. A key whose owner's
+    account is disabled (accounts.tsv, stat-cached) is refused too but never
+    deleted, so re-enabling the account restores it unchanged; an
+    accounts.tsv that cannot be read raises OSError like users.tsv. A key
+    carries no roles: the caller reads them from the user's row on every
+    request.
 
     Deliberately does NOT update last_used_at -- that would be a file write on
     every authenticated request. A future daemon/lazy update can add it."""
@@ -248,6 +256,10 @@ def resolve_api_key(
             if not record.active:
                 if record.roles is not None:
                     _end_key(meta, base_dir=base_dir)
+                return None
+            if object_identity.account_refuses(record.account_id, base_dir=base_dir):
+                # Refused, never deleted: the key works again, unchanged,
+                # when the account is re-enabled (set_account_status).
                 return None
             return meta.user_id
     return None

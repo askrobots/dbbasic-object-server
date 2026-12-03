@@ -136,14 +136,18 @@ def test_a_cancelled_account_subscription_stops_matching_on_the_next_request(box
 
 def test_a_disabled_account_contributes_no_subscriptions(box):
     """A disabled account could not mint the session; it does not keep
-    paying for one it already has either."""
+    paying for one it already has either. It used to leave the session
+    signed in with no subscriptions; now (test_account_disable) a disabled
+    account refuses its users' sessions outright, and a disable written by
+    hand ends the session when it is next presented."""
     add_account("acme", ["pro"])
     add_member("bob", "acme")
     session = new_session("bob")
     change_account(box, "acme", status="disabled")
-    assert seen(session) == ("bob", "acme", [])
+    assert seen(session) == (None, None, [])
     if enforced():
         assert not can_read(session, "reports")
+    assert stored_session(box, session).revoked_at
 
 
 def test_an_explicit_subscription_session_is_capped_by_the_user(box):
