@@ -20,6 +20,27 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A record's revision could be used to guess a hidden field
+
+The `_rev` returned with a record was a plain fingerprint of the whole
+stored row, so someone who could see every field but one could try each
+possible value of the hidden one against it. It is now keyed with a secret
+each server makes for itself. `If-Match` works as before. Upgrade note:
+every revision changes once, so a client holding an old one gets a single
+`409` and succeeds after reading the record again. The key is kept with
+the server's other secrets and is not in backups. Reinstall app-documents
+(0.1.3). (5dfde37, b80ad9c, 7d7537b)
+
+### More package mistakes are caught at install
+
+A package install now also refuses a section or value of the wrong kind
+that used to be silently dropped or misread: `hooks` or `views` written as
+text, a field list that is not a list of names, a length that is not a
+whole number, a pattern that does not compile, a field with both a formula
+and a rollup, a blank name, and a list of principals in a field's
+permissions under a key the engine ignores. Stored data is read as before.
+(6c4a23d, b718f2c, ed43a48, a79b026, f359173, a7aebfd, 2781378)
+
 ### A list filter could reveal a field the caller cannot see
 
 A person who could not see a field on a row could still filter the list on
