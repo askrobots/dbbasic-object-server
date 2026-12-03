@@ -20,6 +20,35 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A new user could inherit sessions or API keys left under its id
+
+A session or API key whose user had been removed stayed dormant until it
+was next used. If a user was later created with the same id, whoever held
+the old token was signed in as the new user. Creating a user now refuses
+when a password, a live session or an API key is stored under the id, and
+says how to clear them (new command `clear-leftovers --user-id <id>`).
+Signup clears them. First-time setup and `create-superuser` keep only the
+password they have just set and clear the rest. An operator rebuilding a
+lost users file should restore it from backup, or run `clear-leftovers`
+for each id first. (4311b7f)
+
+### A user listed under two different accounts is refused
+
+A user with two rows naming different accounts was treated as belonging to
+no account, which skipped the checks for a disabled or missing account.
+Such a user is now refused with 403 `account_unusable` (reason
+`conflicting`) until the extra row is removed. Rows that agree, and users
+with no account, behave as before. (2e765d1)
+
+### The status page says when an identity source was refused
+
+When `DBBASIC_IDENTITY_VERIFY_URL` was set but the source failed the new
+rules, the only sign was a line in the startup log. `GET /admin/status`
+now shows an alert with the reason and the settings to fix, and
+`GET /permissions/status` reports it too. A test also confirms that
+credentials left under a user id give an upstream identity with the same
+id nothing. (31c2b9c, e7ea693)
+
 ### Identity sources: stricter rules for trusting an upstream sign-in server
 
 A server set up to accept sign-ins verified by another server
