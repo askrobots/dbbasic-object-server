@@ -54,6 +54,36 @@ and the Python on your `PATH` (set `PYTHON=` to use another interpreter). `pytes
 (`pytest -n auto`) and is about as fast; it is not needed. Regenerate the weights after large changes
 with `pytest --junitxml=...` and the per-file sums, or leave them: stale weights cost balance, not tests.
 
+### Other Python versions
+
+CI runs the suite on Python 3.10 to 3.14 and on the free-threaded 3.14t
+(`.github/workflows/tests.yml`). A test that passes on your Python can still fail on another one, so
+before a push you can run the same thing locally in containers:
+
+```bash
+scripts/test_versions.sh                  # Python 3.10 and 3.13, at HEAD
+scripts/test_versions.sh 3.12 3.14t       # or name the versions
+scripts/test_versions.sh -c main 3.10     # or another commit
+scripts/test_versions.sh -j 4 3.10        # or choose the number of shards
+```
+
+It tests a commit, not your working tree: it makes its own clean clone of that commit, so an
+uncommitted change is never part of the run (it says so when the tree is dirty). For each version one
+container makes a new virtual environment, installs the package the way the workflow does (`.[test]`,
+then the `exchange` extra), and runs that commit's `scripts/test_fast.sh`, so the same check applies:
+the shards together must run exactly the tests a plain `pytest` selects. The number of shards
+defaults to Docker's CPU count minus two. Versions run one after another.
+
+It prints one line per version, the `test_fast.sh` summary with the version, commit and total time
+added, and exits non-zero if any version failed. Logs are in `build/test-versions/<version>/`
+(`run.log`, and `shards/shard-*.log` for each pytest process).
+
+It needs Docker, git and the network (pip runs in the container). The images are named
+`ci-py:<version>` and are built from `scripts/ci-image/Dockerfile` the first time a version is used;
+a free-threaded version is installed into its image with `uv`. Rebuild one with
+`docker rmi ci-py:3.13` and another run. Skip counts differ between versions and from your laptop
+(what is installed differs); the pass count for one version at one commit does not.
+
 Run a safety scan before publishing copied code or docs:
 
 ```bash
