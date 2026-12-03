@@ -1732,9 +1732,95 @@ change together with that design.
 - **Transition guards cannot reference roles.** A guarded move's `when` is
   the row-filter language over the record's current values with the closed
   set of subject variables (`$user_id`, `$account_id`, and the project and
-  shared-record sets). To let only a role make a move, put the move behind a
-  field permission on the field it changes, or a pre-write hook that gets the
-  caller.
+  shared-record sets). Each `when` value is a single string, a literal or
+  one of those variables, compared for equality: no `ne`, `in` or other
+  operators, so a guard cannot say "not your own row". To let only a role
+  make a move, put the move behind a field permission on the field it
+  changes, or a pre-write hook that gets the caller.
+
+### Comment moderation
+
+Both comment collections are moderated by one role, `moderator`, and
+nobody else: app-thread's `thread_comments` (statuses `published`,
+`pending`, `flagged`, `removed`) and app-worker's guestbook
+`profile_comments` (`pending`, `approved`, `rejected`). The admin token is
+not a moderator. It is built from the pieces above, and the limits above
+are why it has the shape it has:
+
+- **A rule lets a moderator reach every comment.** Each package ships
+  `role:moderator` `read` (pending, flagged, removed and rejected rows
+  included: the pending ones are the queue) and `update`, with no row
+  filter. No `delete`: a moderated comment is removed or rejected by its
+  status, not erased.
+- **Field permissions make `status` the only thing that update can
+  change.** An allow rule's `fields` do not restrict writes, so the other
+  client-writable fields (the text, the author's name and URL, the thread
+  or profile a comment hangs off, the reply target, `owner_id` on the
+  guestbook) say `{"owner": "edit", "role:admin": "edit",
+  "role:superuser": "edit", "default": "read"}`: the comment's author and
+  admins edit them, everyone else (moderators included) reads them. A
+  moderator's `PUT` that sends any of them is `403` with `denied_fields`,
+  and nothing is written, status included. A change of owner is refused
+  before that anyway ("Changing who owns a record"). Server-owned fields
+  (`created_at`, `edited_at`) were never writable by a client.
+- **`status` says `{"owner": "read", "role:moderator": "edit", "default":
+  "hidden"}`.** The author reads their own comment's status and cannot set
+  it; a moderator edits it on other people's comments; on a moderator's own
+  comment both entries match and the more restrictive, `read`, wins, so
+  **nobody approves their own comment**. Everyone else (other users,
+  visitors, the admin token) does not see the field at all; the read rules
+  give them only published or approved rows.
+- **The moves are the schema's `transitions` map**, unguarded:
+  `thread_comments` pending to published (approve), flagged or removed
+  (reject); published to flagged or removed; flagged to published or
+  removed; removed is final. `profile_comments` pending to approved or
+  rejected; approved to rejected (un-approving); rejected is final. Nothing
+  moves back to pending. Any other move is `400`.
+- **Moderators have a queue on the home page**: the declared attention
+  counts `thread_comments_to_moderate` and `profile_comments_to_moderate`
+  count other people's pending comments the viewer may read, so they are
+  zero for everyone who is not a moderator (or an admin, who reads every
+  row). Each count opens a seeded page listing the pending comments
+  oldest first, `/comments/pending` and `/guestbook/pending` (app-views
+  list views; site routes must be on, `DBBASIC_ENABLE_SITE_ROUTES=true`).
+  The page lists, it does not decide: a decision is a `PUT` of `status`
+  over the record API. It also lists the moderator's own pending comments,
+  which the count leaves out (a list's `where` cannot say "not mine"); to
+  anyone who may not filter on `status` (authors, other users, visitors)
+  it says "Not available". The same queue over the API is
+  `GET /collections/<collection>/records?status=pending`.
+
+What changes for whom, against app-thread 0.1.1 and app-worker 0.1.2:
+
+| Caller | Before | After |
+|---|---|---|
+| the author | reads their comment and its status in any state; edits its text; cannot set status | the same |
+| a moderator, someone else's comment | thread: reads it, status included, cannot update it. Guestbook: approved rows only (with their status), cannot update | reads it in any state with its status; moves status along the map; cannot change any other field or delete it |
+| a moderator, their own comment | reads it, edits its text, cannot set status | the same |
+| another signed-in user | thread: published rows; guestbook: approved rows; no status, cannot update | the same |
+| a visitor | thread: nothing; guestbook: approved rows, no status | the same |
+| the admin token | reads every row, status hidden; edits the text; cannot set status | the same |
+| anyone else an operator's own rule lets update other people's comments (a role other than `moderator`, `admin`, `superuser`; also a custom name in the policy's `admin_roles`) | could change any field | can change none of the fields above (they are `read` for it) |
+
+On upgrade, reinstall both packages (`POST /packages/app-thread/install`
+and `/packages/app-worker/install` with `{"allow_replace": true}`): the
+moderator rules are added and nothing is retracted. Then give the role to
+whoever moderates, `PUT /identity/users/{user_id}/roles` with
+`{"roles": [..., "moderator"]}` (it takes effect on their next request).
+The guestbook's commenters' rule keeps its old `reason` text on an upgraded
+box, because an upgrade matches rules on everything but `reason`; edit it
+in the policy if the stale wording bothers you.
+
+**An AI agent that moderates is a user with the moderator role and an API
+key, not the admin token.** Create a user for it (`POST /identity/users`
+with `"roles": ["moderator"]`), mint it a key (`POST
+/identity/users/{user_id}/api-keys`), and give the agent that key. It then
+works the queue exactly as a person would (`GET ...?status=pending`, `PUT
+{"status": "approved"}`), can do nothing else a moderator cannot, is recorded
+under its own user id in the change history, and is switched off by revoking the key
+or the role. The admin token would be the wrong credential twice over: it
+reaches every collection on the box, and it cannot moderate at all
+(`status` does not name it).
 
 ## Subscription And Temporary Access
 

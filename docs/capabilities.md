@@ -66,7 +66,13 @@ A comment thread for one record. Reads/writes `thread_comments` filtered to the
 `(parent_collection, parent_id)` pair, posts with a minimal payload (the server
 owns `created_at`; `owner_id` is set from the session and redacted from other
 readers, so each comment also stamps a display `author_name`), owner-only
-delete, and re-renders over the change log like every other surface.
+delete, and re-renders over the change log like every other surface. The
+widget shows only published comments (and the viewer's own); moderating them
+(publishing, flagging, removing) has no widget yet and is a `status` change
+over the record API by a user with the `moderator` role, who can change
+nothing else on someone else's comment and cannot moderate their own
+([permissions-model.md, "Comment moderation"](permissions-model.md#comment-moderation)); moderators find the pending
+ones listed at `/comments/pending`.
 
 ### attachments
 
