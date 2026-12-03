@@ -8466,11 +8466,20 @@ async def _user_attachment_readable(
     With enforcement off or in audit mode it is True: the chat route's own
     owner-only rule decides there, as it always has (the off-mode admin
     token gate of /api/files is for the raw file route, not a signed-in
-    owner's chat).
+    owner's chat). In audit mode the same two questions are still asked,
+    so each decision, a would-be refusal included, is in the permission
+    audit log (enforced: false) like every other audited decision; it used
+    to return before asking, and an attachment left no audit entry.
     """
-    if not _permission_enforcement_enabled():
+    if not _permission_checks_enabled():
         return True
     held = _HeldResponse()
+    if not _permission_enforcement_enabled():
+        await _collection_permission_check(
+            held, headers, object_permissions.READ,
+            collection=USER_FILES_COLLECTION, method="GET", record=record,
+        )
+        return True
     if record is None:
         allowed = await _user_files_collection_allowed(
             held, headers, object_permissions.READ, method="GET"

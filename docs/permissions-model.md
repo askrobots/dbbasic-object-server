@@ -1184,7 +1184,9 @@ Where that answer reaches:
   there too. An attachment is a `read`; a refused one fails the turn with
   a 400 before anything is sent to the provider, and a file refused on
   its record reads like a missing one. Attachments are owner-only on top
-  of that, whatever the policy says.
+  of that, whatever the policy says. In audit mode the attachment is sent
+  as before, and both questions are recorded in the permission audit log
+  (`enforced: false`), a would-be refusal included.
 - "Owner" is whoever those fields name. A grant row that names its grantee
   in `user_id` makes the grantee its owner.
 

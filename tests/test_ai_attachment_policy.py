@@ -9,7 +9,9 @@ read first (no record, so no owner fallback), then the file itself. A refusal
 is a 400 like any other bad attachment, made before the provider is called.
 
 With enforcement off or in audit mode nothing changes: an owner attaches
-their own file, and nobody attaches anyone else's.
+their own file, and nobody attaches anyone else's. In audit mode the same
+questions are asked and recorded in the permission audit log, would-be
+refusals included.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import pytest
 from ai_fakes import anthropic_message, chat_server, install_fake_transport, text_block
 from test_object_server import raw_request, save_permission_policy, write_records
 
+import object_permission_audit
 import object_server
 import object_user_files
 
@@ -237,3 +240,30 @@ def test_an_unreadable_policy_is_a_503_not_a_missing_file(tmp_path, monkeypatch)
     assert (status, file_status) == (503, 503), raw
     assert calls == []
     assert json.loads(raw)["code"] == object_server.PERMISSION_POLICY_UNAVAILABLE_CODE
+
+
+@pytest.mark.parametrize("policy", sorted(POLICIES))
+def test_audit_mode_records_the_attachment_decisions(tmp_path, monkeypatch, policy):
+    """Audit mode serves the attachment as off does, but records what
+    enforcement would have decided, a would-be refusal included: the
+    attachment path returned before asking, so it left no audit entry."""
+    data_dir, headers = _box(tmp_path, monkeypatch, "audit", policy, OWNER, OWNER)
+    before = object_permission_audit.get_permission_audit(data_dir, collection="files")
+
+    status, raw, calls = _attach(monkeypatch, headers, ["f1"])
+    assert status == 200 and len(calls) == 1, raw
+
+    entries = object_permission_audit.get_permission_audit(data_dir, collection="files")
+    entries = entries[len(before):]
+    assert [(e["action"], e["enforced"], e["subject"]["user_id"]) for e in entries] == [
+        ("read", False, OWNER), ("read", False, OWNER)]   # the collection, then the file
+    would_be = "refused" if _expected("enforced", policy, "owner") != "ok" else "ok"
+    allowed = [e["decision"]["allowed"] for e in entries]
+    assert all(allowed) == (would_be == "ok"), entries
+
+
+def test_off_mode_records_nothing(tmp_path, monkeypatch):
+    data_dir, headers = _box(tmp_path, monkeypatch, "off", "no_rules", OWNER, OWNER)
+    status, raw, _ = _attach(monkeypatch, headers, ["f1"])
+    assert status == 200, raw
+    assert object_permission_audit.get_permission_audit(data_dir, collection="files") == []
