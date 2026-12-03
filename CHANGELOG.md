@@ -20,6 +20,18 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A page could fail once in a while on a busy server, for no reason of its own
+
+To answer quickly, the server keeps one sandboxed process started ahead of
+the next call to a user's object. If that process was killed just as a call
+arrived, the call could be handed to it anyway and come back as an error,
+although nothing of the call had run. This showed up as a test that failed
+about one run in twelve on a loaded machine. Each process now confirms it has
+taken a call before it reads it. When a process dies without confirming, the
+call runs once on a fresh process; a process that confirmed, or might have, is
+never run a second time, so no user code can run twice. Checked on macOS and
+on Linux, including inside the Landlock wall (a6779e0).
+
 ### Finding and listing objects does less disk work
 
 Each time the server listed its object sources it worked out the real location
