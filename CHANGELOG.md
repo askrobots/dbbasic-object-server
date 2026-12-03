@@ -49,6 +49,22 @@ refused none are sent. A refused file reads the same as a missing one.
 Nothing changes with enforcement off. Found while fixing the WebDAV
 gap. `8c2183b`
 
+### Changing someone's password did not sign out whoever was using the old one (2026-12-02)
+
+When an admin set or removed a user's password, by the admin route or
+the command line, the user's existing sessions went on working. So if a
+password had leaked, changing it did not put the other person out. Only
+the emailed reset link ended sessions. Now every way of setting, changing
+or removing a password ends all of that user's sessions, in one shared
+place so a new path cannot forget it. An admin changing their own
+password keeps the session they are on and loses the others. API keys
+are a separate credential and are not ended: if an account may be
+compromised, revoke its keys or switch the user off as well. If the
+password is saved but the sessions cannot be ended, the request now says
+so plainly (it used to look like an unexplained error after the reset
+link) and sending it again finishes the job; the new password is kept
+rather than putting a leaked one back. `b87305f`
+
 ### A timer or an expense could be attached to someone else's task or project (2026-12-02)
 
 Two more of the same kind as the scan fix below. Starting a timer took
