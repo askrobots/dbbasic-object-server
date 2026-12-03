@@ -313,7 +313,10 @@
                 },
                 "requires": {
                   "description": "What a person writing this field over the API must be allowed to do to the record it points at: read (see it) or update (act on it). Checked on create, and on update when the pointer changes; a target the writer may not read is answered like a missing one. Use update when the row moves money, stock or state of its target (a refund on a payment, a line on an order). Absent means only that the id exists.",
-                  "enum": ["read", "update"]
+                  "enum": [
+                    "read",
+                    "update"
+                  ]
                 }
               }
             }
@@ -402,6 +405,51 @@
                   "description": "Access for a viewer matched by no other key.",
                   "$ref": "dron-common.schema.json#/$defs/fieldAccess"
                 },
+                "edit": {
+                  "description": "The principals this level applies to, a list such as [\"role:admin\"]. (A single level written here as text makes edit a principal's name, not a level.)",
+                  "anyOf": [
+                    {
+                      "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  ]
+                },
+                "read": {
+                  "description": "The principals this level applies to, a list such as [\"registered\"]. (A single level written here as text makes read a principal's name, not a level.)",
+                  "anyOf": [
+                    {
+                      "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  ]
+                },
+                "hidden": {
+                  "description": "The principals this level applies to, a list such as [\"public\"]. (A single level written here as text makes hidden a principal's name, not a level.)",
+                  "anyOf": [
+                    {
+                      "$ref": "dron-common.schema.json#/$defs/fieldAccess"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  ]
+                },
                 "roles": {
                   "description": "Role name to access. Example: {\"sales\": \"hidden\"}.",
                   "type": "object",
@@ -411,19 +459,8 @@
                 }
               },
               "additionalProperties": {
-                "description": "A principal mapped to an access level, or an access level (edit, read, hidden) mapped to a list of principals.",
-                "anyOf": [
-                  {
-                    "$ref": "dron-common.schema.json#/$defs/fieldAccess"
-                  },
-                  {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1
-                    }
-                  }
-                ]
+                "description": "A principal mapped to an access level (edit, read or hidden). A list of principals is not allowed under a principal: it is allowed only under the keys edit, read and hidden.",
+                "$ref": "dron-common.schema.json#/$defs/fieldAccess"
               }
             }
           ]

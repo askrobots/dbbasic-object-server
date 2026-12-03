@@ -690,6 +690,15 @@ def _check_sections(schema: str, payload: Mapping[str, Any]) -> None:
     """Every section is the shape DRON gives it: an object, text, a list of
     field names, a field name. The loader skipped a section that was not an
     object and read the rest as written."""
+    for key in ("name", "collection"):
+        # "" and null fell back to the file's own name, as if unwritten.
+        if key in payload:
+            _require_collection_name(payload[key], where=schema, key=key, why="name this collection")
+    for section in ("unique", "locked_when"):
+        entries = payload.get(section)
+        for index, entry in enumerate(entries if isinstance(entries, list) else []):
+            if isinstance(entry, Mapping) and "message" in entry and not isinstance(entry["message"], str):
+                raise ValueError(f"{schema}: {section}[{index}]: message must be text, not {entry['message']!r}")
     for key in _ROOT_TEXT_KEYS:
         if key in payload and not isinstance(payload[key], str):
             raise ValueError(f"{schema}: {key} must be text, not {payload[key]!r}")
@@ -1063,6 +1072,12 @@ def _check_access_level(value: Any, *, where: str) -> None:
         f"{_did_you_mean(value, FIELD_ACCESS_LEVELS)}")
 
 
+def _engine_access_level(spelling: str) -> str | None:
+    import object_field_permissions  # it imports this module, so not at the top
+
+    return object_field_permissions.access_level(spelling)
+
+
 def _check_field_permissions(permissions: Any, *, where: str) -> None:
     """A field's `permissions` is an access level for everyone, or an object of
     principal to level (plus `default` and `roles`). The loader read a level it
@@ -1080,8 +1095,17 @@ def _check_field_permissions(permissions: Any, *, where: str) -> None:
                 raise ValueError(f"{here}: must be an object of role name to access level")
             for role, level in value.items():
                 _check_access_level(level, where=f"{here}.{role}")
-        elif key != "default" and isinstance(value, list):
-            # An access level mapped to the principals it applies to.
+        elif isinstance(value, list) and key != "default":
+            # An access level mapped to the principals it applies to. The
+            # engine reads a list only under these three keys; under any other
+            # it raised at the first request that touched the field.
+            if key not in FIELD_ACCESS_LEVELS:
+                engine_level = _engine_access_level(key)
+                if engine_level is not None:
+                    raise ValueError(f"{here}: {key!r} is not DRON; write {engine_level!r} for a list of principals")
+                raise ValueError(
+                    f"{here}: a list of principals belongs under edit, read or hidden, as "
+                    f'{{"edit": [{key!r}]}}; give a principal one access level instead, as {{{key!r}: "read"}}')
             if not all(isinstance(item, str) and item for item in value):
                 raise ValueError(f"{here}: a principal must be non-empty text, in {value!r}")
         else:

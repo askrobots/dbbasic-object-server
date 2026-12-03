@@ -703,6 +703,42 @@ def test_the_field_values_dron_defines_are_accepted():
         object_schemas.normalize_declaration("widgets", _schema_with(field))
 
 
+@pytest.mark.parametrize("permissions,expected", [
+    # The engine reads a list only under edit, read or hidden and raised at
+    # the first request that touched the field.
+    ({"owner": ["role:a"]},
+     "field 'note' permissions.owner: a list of principals belongs under edit, read or hidden, "
+     "as {\"edit\": ['owner']}; give a principal one access level instead, as {'owner': \"read\"}"),
+    ({"role:admin": ["role:a"]}, "permissions.role:admin: a list of principals belongs under edit, read or hidden"),
+    ({"write": ["role:a"]}, "field 'note' permissions.write: 'write' is not DRON; write 'edit' for a list of principals"),
+    ({"Hidden": ["public"]}, "permissions.Hidden: 'Hidden' is not DRON; write 'hidden' for a list of principals"),
+    ({"default": ["edit"]}, "field 'note' permissions.default: access must be edit, read or hidden, not ['edit']"),
+    ({"edit": [""]}, "permissions.edit: a principal must be non-empty text"),
+])
+def test_a_field_permission_list_under_a_key_the_engine_ignores_refuses_the_install(tmp_path, permissions, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with({"permissions": permissions}))
+    assert "schemas/widgets.json" in message
+    assert expected in message
+
+
+def test_a_list_of_principals_under_edit_read_and_hidden_is_accepted():
+    import object_schemas
+
+    object_schemas.normalize_declaration("widgets", _schema_with({"permissions": {
+        "edit": ["role:admin"], "read": ["registered"], "hidden": ["public"], "default": "read"}}))
+
+
+@pytest.mark.parametrize("root,expected", [
+    ({"name": ""}, "widgets: name '' is not a collection name"),
+    ({"name": None}, "widgets: name None is not a collection name"),
+    ({"unique": [{"fields": ["note"], "message": None}]}, "widgets: unique[0]: message must be text, not None"),
+    ({"locked_when": [{"when": {"note": "x"}, "message": 5}]}, "widgets: locked_when[0]: message must be text, not 5"),
+])
+def test_a_blank_name_or_a_message_that_is_not_text_refuses_the_install(tmp_path, root, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(**root))
+    assert expected in message
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -720,6 +756,7 @@ def test_the_field_values_dron_defines_are_accepted():
     pytest.param(_schema_with(hooks="hook_widgets", capabilities=["comments"], ui="compact",
                               views={"list_fields": "note", "related": "gadgets"}),
                  id="a section of the wrong shape"),
+    pytest.param(_schema_with({"permissions": {"owner": ["role:a"]}}), id="a list of principals under a principal"),
     pytest.param(_schema_with({"label": 5, "default": ["a"], "ui": "wide", "visible_when": {"equals": "x"}}),
                  id="a field value of the wrong kind"),
     pytest.param(_schema_with({"relation": {"collection": "gadgets", "display_field": "full name"}}),

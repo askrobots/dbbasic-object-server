@@ -23,7 +23,7 @@ What is enforced today:
 | Numeric range | `validation.min` / `max` | ✅ (every writer; `payments.amount_cents` and `refunds.amount_cents` declare `min: 1`) |
 | Strict numeric bound | `validation.exclusive_min` / `exclusive_max` | ✅ (every writer; "greater than zero" — see below) |
 | Required once a state holds | `validation.required_when` | ✅ (every writer; "a matched line names its target" — see below) |
-| Pattern | `validation.pattern` (regex) | ✅ |
+| Pattern | `validation.pattern` (regex: Python `re` syntax, matched against the whole value; a package whose pattern does not compile is refused at install, see [dron.md](dron.md#known-gaps-in-02)) | ✅ |
 | Referential integrity | `relation: {collection}` | ✅ (id must exist in the target) |
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |

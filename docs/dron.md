@@ -149,12 +149,17 @@ envelope (`dron_document`) is that format's own and is not this one.
 
 0.1 was the first machine-readable form, written from what the Python loaders
 accept and the shipped packages use. 0.2 adds the manifest's `dron` key and
-nothing else. The engine's version is `object_packages.DRON_VERSION`. Each
+tightens one place where the schema was looser than the engine: in a field's
+`permissions`, a list of principals is allowed only under the keys `edit`,
+`read` and `hidden` (the engine reads a list nowhere else and raised at the
+first request that touched the field). 0.2 has not been released, so this is
+part of it and the version was not raised again. Nothing in 0.1 or in a shipped
+package used a list under any other key. The engine's version is `object_packages.DRON_VERSION`. Each
 schema file says "DRON 0.2" in its description; raise it there, in
 `DRON_VERSION`, in the scaffold and on this page in the same commit as any
 change to the files in `dron/`, and say here what the change means.
 
-## Known gaps in 0.1
+## Known gaps in 0.2
 
 Where the Python loaders are laxer than the schema, the schema is the intended
 definition and the loader is the thing to tighten.
@@ -175,40 +180,68 @@ file used a synonym. The two shipped dead keys (`denominations.json`'s
 `maxlength`, `unit_prices.json`'s root `label`) were removed, not converted:
 `validation.max_length` would have started enforcing a length.
 
-The same install-time refusal now covers the value checks that only the schema
+The same install-time refusal covers the value checks that only the schema
 used to make, each of which was refused later (at a write, a request or a
-render) or silently never applied: a validation `min` or `max` that is not a
-number; a field permission level that is not `edit`, `read` or `hidden` (the
-engine's `write`, `readonly`, `none` and the like are refused with the level
-to write); a relation with no collection, or one that is not a collection
-name; a `formula` or a `rollup` on a field that is not `type: computed`; a
-rollup with no `collection`, `fk_field` or `op`, an `op` that is not `sum`,
-`count`, `min`, `max` or `avg`, or an op other than `count` with no `field`; a
-`hooks.before_write` that is not an object id; a `views.list_mode` that is not
-one of `table`, `board`, `tree`, `calendar`, `cards` or `feed`. The refusal
-names the file, the field or entry, the key and the allowed values, and the
-package dry run reports it in `warnings` with the same reason. No shipped
-package used any of them, so none was changed. `SCHEMA_STRICTER` in
+render) or silently never applied:
+
+- validation: `min`, `max`, `exclusive_min` and `exclusive_max` that are not a
+  number (or text the numeric-bound pattern reads, so not `"1_0"`);
+  `min_length` and `max_length` that are not a whole number of at least 0;
+  a `pattern` that is not text or does not compile;
+- fields: a permission level that is not `edit`, `read` or `hidden`; a list of
+  principals under any key but `edit`, `read` and `hidden`; a relation with no
+  collection, or one that is not a collection name, or a `display_field` that
+  is not a field name; a `formula` or a `rollup` on a field that is not
+  `type: computed`, or both on one field; a rollup with no `collection`,
+  `fk_field` or `op`, an `op` that is not `sum`, `count`, `min`, `max` or
+  `avg`, an op other than `count` with no `field`, a `collection`, `fk_field` or
+  `field` that is not a name, a `where` that is not an object of field name to
+  one scalar; a `label`, `help`, `placeholder` or `description` that is not
+  text; a `default` that is not a scalar or null; `ui`, `layout` or
+  `validation` that is not an object; an `enum` that is empty, holds a
+  non-scalar or repeats a value; a `visible_when` with no `field` (or
+  `equals` not text, `in` not a list of text); a `store` other than `extra`;
+- the collection: `name`, `collection`, `title`, `description` that are not
+  text (a blank or null name fell back to the file's); `hooks`, `views`,
+  `search`, `capabilities` (a list is refused), `blocks`, `forms`, `ui` and
+  the other sections that are not objects (`"hooks": "hook_x"` declared no
+  hook); `hooks.before_write` that is not an object id; `views.list_mode` that
+  is not one of `table`, `board`, `tree`, `calendar`, `cards` or `feed`;
+  `search.fields`, `search.result_fields`, `views.list_fields`,
+  `detail_fields`, `filter_fields`, `blocks.feed.summary_fields` and a form's
+  `fields` that are not lists of field names (`search.fields` at least one);
+  `views.board`, `tree`, `calendar` and `blocks.feed` that are not objects, a
+  `views.related` entry without a collection name and an `fk_field`, a
+  `blocks.feed` without `owner_field` and `time_field`; a `message` of a
+  `unique` or `locked_when` entry that is not text.
+
+The refusal names the file, the field or entry, the key and the allowed values,
+and the package dry run reports it in `warnings` with the same reason. No
+shipped package used any of them, so none was changed. `SCHEMA_STRICTER` in
 `tests/test_dron_schema.py`, the list of declarations the schema refuses and
 the loader accepted, is empty: a new entry is a disagreement to fix.
 
 What is still open:
 
-- The schema refuses some shapes the loader still reads, and
-  `tests/test_dron_schema.py` does not pin them yet: a `min_length` or
-  `max_length` that is not a whole number of at least 0, a `pattern` that is
-  not a regular expression, a field with both `formula` and `rollup`, `hooks`
-  or `views` that is not an object, a rollup's `collection`, `fk_field` or
-  `field`, or a relation's `display_field`, that is not a name, and a few
-  other value shapes (a `label` that is not text, a `default` that is a list).
-  A bad `min_length` or `pattern` refuses every write of the field, and
-  `hooks` written as text declares no hook; the checks above were of the same
-  kind.
-- The schema is looser than the engine in one place: it accepts any key
-  mapped to a list of principals in a field's `permissions`, while the engine
-  reads a list only under `edit`, `read` or `hidden` and refuses the field at
-  the first request otherwise (`{"owner": ["role:a"]}`). The package loader
-  holds to the schema here, not to the engine.
+- **The regular-expression dialect of `validation.pattern` is not defined.**
+  The schema says `"format": "regex"`, which a JSON Schema validator may treat
+  as an annotation, and does not name a dialect. This engine compiles and
+  matches with Python's `re` (a match of the whole value), and a package is
+  refused when `re` refuses the pattern; the message says "Python re syntax".
+  A second engine may read lookbehinds, named groups, inline flags or `\d`
+  differently, so a pattern that must travel should stay to plain character
+  classes, anchors, alternation and counted repetition. Choosing a dialect
+  (for instance a stated subset) is a decision for DRON 0.3.
+- Some manifest values the loader accepts and the schema refuses are not
+  closed yet (found by mutating every shipped manifest; each is read as absent
+  or as written, and none is used wrongly by a shipped package): a `null`
+  for `attention`, `nav`, `objects`, `schemas`, `seed`, `permissions`,
+  `schedules`, `connectors`, `dependencies`, `migrations`, `description` or
+  `compatibility`; an `attention` entry's `group`, `nav_id`, `reads`,
+  `severity` (not one of the schema's), `detail.format` or a where-operator
+  that is not the kind the schema gives; a `nav` entry's `blurb`, `group`,
+  `order` or `surface`; a `schedules[].description`; a `connectors[].entry`; a
+  `compatibility` value that is not text.
 - The engine still honours the synonyms, and the loose values, in a schema
   already stored on a box (an operator's own, or one saved through the schema
   API) and in the deployment's own policy file: a box must not stop reading its
