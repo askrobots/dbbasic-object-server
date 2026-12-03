@@ -8,6 +8,10 @@ it before the fix:
   but redacted on some rows (an own-rows rule with no field list beside a
   role rule with one) answered "this row's hidden value is X" by whether the
   row came back;
+- a create, update or delete answered with the stored row, so a field the
+  caller's own GET hides (a rule's `denied_fields`, a role rule's field
+  list, a schema-hidden field) came back in the write's answer, and a caller
+  who may write a row but not read it got the whole row.
 """
 
 import json
@@ -136,3 +140,89 @@ def test_filter_on_a_schema_field_hidden_from_the_owner(box_with):
     # sam is not the owner: the field is his to read, and to filter on.
     status, body = box.call("sam", "GET", f"{RECORDS}?flag=watch")
     assert (status, _titles(body)) == (200, ["ann's"])
+
+
+# 2. a write answers with what the writer's own GET shows ---------------------
+
+OWN_NO_MEMO = dict(OWN_ROWS, denied_fields=["memo"])
+
+
+def test_write_answers_leave_out_a_field_the_writers_get_hides(box_with):
+    box = box_with(OWN_NO_MEMO)
+    status, body = box.call("ann", "POST", RECORDS, {"title": "a", "memo": "mine to write"})
+    assert status == 201, body
+    assert "memo" not in body["record"]
+    assert body["record"]["title"] == "a"
+    path = f"{RECORDS}/{body['record']['id']}"
+    assert box.call("admin", "PUT", path, {"memo": "staff only: refund refused"})[0] == 200
+
+    status, got = box.call("ann", "GET", path)
+    assert status == 200 and "memo" not in got["record"]
+
+    status, body = box.call("ann", "PUT", path, {"title": "b"})
+    assert status == 200, body
+    assert body["record"] == {**got["record"], "title": "b"}
+    # The rev is still the one a GET gives, over the full stored row.
+    assert body["_rev"] == box.call("ann", "GET", path)[1]["_rev"]
+
+    status, body = box.call("ann", "DELETE", path)
+    assert status == 200, body
+    assert body["deleted"] is True
+    assert "memo" not in body["record"]
+    assert body["record"]["title"] == "b"
+
+
+def test_write_answers_keep_every_field_for_the_admin_token(box_with):
+    box = box_with(OWN_NO_MEMO)
+    status, body = box.call("admin", "POST", RECORDS, {"title": "a", "owner_id": "ann", "memo": "m"})
+    assert status == 201 and body["record"]["memo"] == "m"
+
+
+SUPPORT_EDITS = {"effect": "allow", "principal": "role:support", "actions": ["read", "update"],
+                 "collection": "tickets", "fields": ["id", "title", "owner_id"],
+                 "reason": "support retitles any ticket, without seeing the salary band"}
+
+
+def test_update_answer_follows_a_role_rules_field_list(box_with):
+    box = box_with(OWN_ROWS, SUPPORT_EDITS)
+    status, body = box.call("ann", "POST", RECORDS, {"title": "a", "salary_band": "A"})
+    path = f"{RECORDS}/{body['record']['id']}"
+    status, body = box.call("sam", "PUT", path, {"title": "retitled"})
+    assert status == 200, body
+    assert body["record"] == {"id": body["record"]["id"], "title": "retitled", "owner_id": "ann"}
+
+
+WRITE_ONLY = {"effect": "allow", "principal": "role:clerk", "actions": ["create", "update", "delete"],
+              "collection": "tickets", "on_behalf": True,
+              "reason": "a clerk files and fixes tickets for others, and cannot read them back"}
+
+
+def test_write_without_read_answers_with_the_id_only(box_with):
+    """The owner fallback lets a row's owner read it, so the clerk writes
+    rows owned by someone else: allowed to write them, not to read them."""
+    box = box_with(WRITE_ONLY)
+    box.add_user("cleo", roles=["clerk"])
+    status, body = box.call("cleo", "POST", RECORDS, {"title": "a", "owner_id": "ann", "salary_band": "A"})
+    assert status == 201, body
+    record_id = body["record"]["id"]
+    assert body["record"] == {"id": record_id}
+    path = f"{RECORDS}/{record_id}"
+    assert box.call("cleo", "GET", path)[0] in (403, 404)
+
+    status, body = box.call("cleo", "PUT", path, {"title": "b"})
+    assert status == 200, body
+    assert body["record"] == {"id": record_id}
+    assert "_rev" not in body
+
+    status, body = box.call("cleo", "DELETE", path)
+    assert status == 200, body
+    assert body["record"] == {"id": record_id} and body["deleted"] is True
+
+
+def test_update_answer_leaves_out_a_schema_field_hidden_from_the_owner(box_with):
+    box = box_with(OWN_ROWS)
+    status, body = box.call("admin", "POST", RECORDS, {"title": "a", "owner_id": "ann", "flag": "watch"})
+    path = f"{RECORDS}/{body['record']['id']}"
+    status, body = box.call("ann", "PUT", path, {"title": "b"})
+    assert status == 200, body
+    assert "flag" not in body["record"]

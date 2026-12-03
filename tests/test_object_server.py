@@ -3383,7 +3383,12 @@ def test_record_update_delete_do_not_leak_existence_under_enforcement(tmp_path, 
     assert anon_delete_payload["code"] == "forbidden"
     assert allowed_missing_status == 404
     assert allowed_real_status == 200
-    assert allowed_real_payload["record"]["name"] == "Ada Lovelace"
+    # role:sales may update the row but has no read rule: the answer carries
+    # the id only, as a GET would carry nothing (docs/http-api-contract.md,
+    # "Write answers"). The write itself happened.
+    assert allowed_real_payload["record"] == {"id": "c1"}
+    _, _, admin_payload = request("/collections/contacts/records/c1", headers=auth_headers())
+    assert admin_payload["record"]["name"] == "Ada Lovelace"
 
 
 def test_admin_collection_record_write_aliases_require_admin_token(tmp_path, monkeypatch):

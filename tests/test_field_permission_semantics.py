@@ -69,7 +69,7 @@ def test_an_allow_rules_denied_fields_hide_on_read_and_do_not_limit_writes(tmp_p
         box.add_user("ann")
         status, body = box.call("ann", "POST", RECORDS, {"title": "a", "owner_id": "ann", "memo": "m"})
         assert status == 201                                                      # written
-        assert body["record"]["memo"] == "m"                                      # the create answer echoes what was sent
+        assert "memo" not in body["record"]                                       # the create answer is what a GET shows
         path = f"{RECORDS}/{body['record']['id']}"
         assert "memo" not in box.call("ann", "GET", path)[1]["record"]            # hidden on read
         assert box.call("ann", "PUT", path, {"memo": "m2"})[0] == 200             # still writable

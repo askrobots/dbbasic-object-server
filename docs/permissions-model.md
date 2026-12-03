@@ -1720,9 +1720,10 @@ change together with that design.
   edit.
 - **An allow rule's `fields` and `denied_fields` apply to reads only.** They
   remove keys from what a read returns (and from what can be filtered on);
-  they do not stop a write that sends those keys, and the answer to a create
-  echoes the record that was sent. To stop writes to a field, use the
-  field's schema `permissions`.
+  they do not stop a write that sends those keys. The answer to a create,
+  update or delete is the row as the writer's own `GET` shows it, so it
+  leaves those keys out too (docs/http-api-contract.md, "Write answers").
+  To stop writes to a field, use the field's schema `permissions`.
 - **Transition guards cannot reference roles.** A guarded move's `when` is
   the row-filter language over the record's current values with the closed
   set of subject variables (`$user_id`, `$account_id`, and the project and

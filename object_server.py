@@ -11556,12 +11556,15 @@ async def _handle_collection_record_create(
     if change is not None:
         _publish_record_change_event(change, record=record)
 
+    # What the caller may read of the row, as their GET would show it --
+    # never the stored row itself (docs/http-api-contract.md, "Write answers").
+    answer, _readable = _record_for_write_answer(record, headers, collection=collection)
     await _send_json(
         send,
         {
             "status": "ok",
             "collection": collection,
-            "record": record,
+            "record": answer,
         },
         status=201,
     )
@@ -11748,18 +11751,19 @@ async def _handle_collection_record_update(
     if record is None:
         return
 
-    await _send_json(
-        send,
-        {
-            "status": "ok",
-            "collection": collection,
-            "record": record,
-            # 63: the new fingerprint after this write -- a caller doing a
-            # read-modify-write loop uses it as the If-Match for its next PUT
-            # without a separate GET round-trip.
-            object_records.REV_FIELD: object_records.compute_record_rev(record),
-        },
-    )
+    answer, readable = _record_for_write_answer(record, headers, collection=collection)
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "collection": collection,
+        "record": answer,
+    }
+    if readable:
+        # 63: the new fingerprint after this write -- a caller doing a
+        # read-modify-write loop uses it as the If-Match for its next PUT
+        # without a separate GET round-trip. Over the full stored row, as a
+        # GET computes it; left out when a GET would not answer at all.
+        payload[object_records.REV_FIELD] = object_records.compute_record_rev(record)
+    await _send_json(send, payload)
 
 
 async def _gated_record_update(
@@ -12045,12 +12049,13 @@ async def _handle_collection_record_delete(
     if change is not None:
         _publish_record_change_event(change, record=record)
 
+    answer, _readable = _record_for_write_answer(record, headers, collection=collection)
     await _send_json(
         send,
         {
             "status": "ok",
             "collection": collection,
-            "record": record,
+            "record": answer,
             "deleted": True,
         },
     )
@@ -15381,6 +15386,48 @@ def _filter_records_for_permission(
         else:
             allowed_records.append(dict(record))
     return allowed_records
+
+
+def _record_for_write_answer(
+    record: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    collection: str,
+) -> tuple[dict[str, Any], bool]:
+    """The row a write answers with, as a GET of it by this caller shows it.
+
+    Returns (record, readable). With enforcement on, the stored row goes
+    through the same read decision and field redaction as
+    _handle_collection_record_get; a caller allowed to write a row but not
+    to read it gets its id and nothing else (readable False). Fails closed:
+    a policy that cannot be read, or that raises, answers with the id only.
+    Unenforced (off or audit), a GET is not redacted, and neither is this.
+    """
+    if not _permission_enforcement_enabled():
+        return record, True
+    id_only = {"id": record.get("id")}
+    subject = _permission_subject(headers)
+    policy, _error = _load_policy_for_request(headers)
+    if policy is None:
+        return id_only, False
+    try:
+        decision = object_permissions.check_permission(
+            subject,
+            object_permissions.READ,
+            policy=policy,
+            collection=collection,
+            record=record,
+        )
+        if not decision.allowed:
+            return id_only, False
+        return (
+            _apply_record_field_policy(
+                record, decision, collection=collection, subject=subject, policy=policy
+            ),
+            True,
+        )
+    except ValueError:
+        return id_only, False
 
 
 def _rows_with_readable_fields(

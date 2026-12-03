@@ -2908,6 +2908,17 @@ record mutations require the admin token. With
 `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`, mutations can also be authorized
 by persisted policy rules using `create`, `update`, and `delete`.
 
+Write answers. With enforcement on, the `record` a create, update or delete
+answers with is the row as the caller's own `GET` of it would show it: the same
+`read` decision and the same field redaction (a rule's `fields` /
+`denied_fields`, schema-hidden fields). A caller allowed to write a row but not
+to read it gets `{"id": "..."}` and nothing else, and an update's answer then
+has no `_rev` either (a `GET` would not answer). The write itself is unchanged.
+The admin token, and every caller with enforcement off or in audit mode, gets
+the stored row as before. Until 2026-12 these answers carried the whole stored
+row, which handed back fields the same caller's `GET` hides; a client that
+relied on that (reading back a field it may write but not read) should stop.
+
 A collection whose schema declares a pre-write hook (`hooks.before_write`,
 see [`validation-and-logic.md`](validation-and-logic.md)) runs it on `POST`,
 `PUT` and `DELETE`, after the permission check. A refusal is the hook's own
