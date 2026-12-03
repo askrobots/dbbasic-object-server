@@ -20,6 +20,53 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Identity sources: stricter rules for trusting an upstream sign-in server
+
+A server set up to accept sign-ins verified by another server
+(`DBBASIC_IDENTITY_VERIFY_URL`) now applies five rules. **Anyone using an
+identity source must change configuration when upgrading**; a source that
+does not meet the rules is refused with a startup error and the server
+starts without it.
+
+- The verify URL must be `https`, or `http` only to this machine. Redirects
+  are not followed. A shared secret (`DBBASIC_IDENTITY_VERIFY_SECRET`) is
+  sent with each request and is required for any upstream that is not on
+  this machine. The upstream's answer must name this server
+  (`DBBASIC_IDENTITY_AUDIENCE`, required), so an answer meant for another
+  server is not accepted here. (42f03c9)
+- An upstream identity whose user id matches a local user is refused unless
+  that user has been linked to the source (`set-identity-source`, or
+  `identity_source` when creating the user). Before, the upstream could sign
+  in as any local user by naming its id. (0f8d99d)
+- The upstream confers only the roles listed in
+  `DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES`, and none when it is unset.
+  Administrator roles are never conferred. (d40d208)
+- A verified identity is remembered for at most 60 seconds, whatever is
+  configured. (260864a)
+- The 3 second limit on a verify call now covers the whole exchange, so an
+  upstream that answers one byte at a time can no longer tie up the
+  server's verify slots. (b991bec)
+
+### A supported way to change an account's subscriptions
+
+There was no supported way to change what an account is subscribed to. An
+administrator can now set the list with
+`PUT /identity/accounts/{id}/subscriptions` or the
+`set-account-subscriptions` command; an empty list removes them all. The
+change applies on each member's next request without signing anyone out,
+and who changed what is recorded. API keys carry only the user's own
+subscriptions, as before. (1842e61)
+
+### A user whose account record is missing is refused, not let through
+
+If a user belonged to an account whose record was missing or unreadable,
+the account checks were skipped and the user was treated as if the account
+were in good standing. Sign-in, sessions and API keys for such a user are
+now refused with 403 `account_unusable`, and the refusal is logged. Users
+who belong to no account are unaffected, and restoring the record restores
+access. After upgrading, check for users whose account has no record
+(`GET /admin/ops?kind=auth&event=account_unusable`). (a882630)
+
 ### Package restore kept no history and could quietly loosen permissions
 
 Rolling a package back to an earlier restore point overwrote the change
