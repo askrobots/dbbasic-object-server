@@ -160,6 +160,12 @@ def resolve_object_id(object_id: str, roots: Iterable[Path] | None = None) -> Pa
         return None
 
     for candidate in _candidate_system_paths(object_id, search_roots):
+        # _is_allowed_source_file refuses a candidate that is not a file
+        # before anything else, and still checks it (existence, then
+        # containment) below. Asking first only skips resolving a missing
+        # candidate against every root, which most lookups are.
+        if not candidate.is_file():
+            continue
         root = _candidate_root(candidate, search_roots)
         if root is not None and _is_allowed_source_file(candidate, root):
             return candidate
