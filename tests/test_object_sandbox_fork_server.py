@@ -23,6 +23,7 @@ without the wall); the wall tests need Linux with Landlock and the launcher
 from __future__ import annotations
 
 import os
+import signal
 import sys
 import threading
 import time
@@ -93,6 +94,7 @@ def _gone(pid, seconds=5.0):
 
 WHO = """
 import os
+import signal
 def GET(request):
     return {"pid": os.getpid(), "ppid": os.getppid(), "uid": os.getuid()}
 """
@@ -201,6 +203,7 @@ def test_the_owner_is_taken_from_the_id_and_must_agree_with_the_file(tmp_path):
 
 PID_THEN = """
 import os
+import signal
 def GET(request):
     _state_manager.set("pid", os.getpid())
     ACTION
@@ -304,6 +307,62 @@ def test_the_child_forked_ahead_is_replaced_when_it_dies(tmp_path, monkeypatch):
     result = run(root, "u_7_who")
     assert result.ok and result.result["ppid"] == parent and result.result["pid"] != standby
     assert run(root, "u_7_who").ok
+
+
+def test_a_call_handed_to_a_dying_child_runs_on_a_fresh_one(tmp_path, monkeypatch):
+    """SIGKILL is not instant: a child forked ahead can be killed and still
+    take a call's pipes into its socket buffer before it is gone. It never
+    read the request, so the call runs on a fresh child instead of failing.
+    The death is pinned to that exact point: the child is stopped, handed
+    the call, then killed before it can take it."""
+    monkeypatch.setenv(object_sandbox.ISOLATION_ENV, object_sandbox.UNSAFE_DEV)
+    _data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_7_who", WHO)
+    parent = _warm(root, "u_7_who", "7")
+    server = object_sandbox._FORK_SERVERS._servers["7"]
+    if server.worker.process is None:
+        pytest.skip("the fork server runs as the sandbox user: this process cannot signal its child")
+    for _ in range(3):
+        deadline = time.monotonic() + 5
+        while not _children_of(parent) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        [standby] = _children_of(parent)
+        os.kill(standby, signal.SIGSTOP)
+        results = []
+        caller = threading.Thread(target=lambda: results.append(run(root, "u_7_who")))
+        caller.start()
+        deadline = time.monotonic() + 5
+        while server.active < 1 and time.monotonic() < deadline:  # handed over: "forked" came back
+            time.sleep(0.005)
+        assert server.active == 1
+        os.kill(standby, 9)
+        caller.join(10)
+        [result] = results
+        assert result.ok, result.error
+        assert result.result["ppid"] == parent and result.result["pid"] != standby
+        assert object_sandbox._FORK_SERVERS._servers["7"] is server  # no fallback to a spare
+
+
+def test_a_child_that_took_its_call_and_died_is_never_run_again(tmp_path, monkeypatch, mode):
+    """Only a child certain never to have read its request is replaced. One
+    that ran the call and then died is the caller's error: never a second
+    run of the same call."""
+    _data_dir, root = configure(monkeypatch, tmp_path)
+    write_object(root, "u_7_who", WHO)
+    _warm(root, "u_7_who", "7")
+    write_object(root, "u_7_die", "import os\ndef GET(request):\n    print('ran', flush=True)\n"
+                                  "    os.kill(os.getpid(), 9)\n")
+    calls = []
+    real_fork = object_sandbox._ForkServer.fork
+
+    def counting_fork(self, first=b""):
+        calls.append(first)
+        return real_fork(self, first)
+
+    monkeypatch.setattr(object_sandbox._ForkServer, "fork", counting_fork)
+    result = run(root, "u_7_die")
+    assert not result.ok and result.error.type == "ObjectWorkerError"
+    assert len(calls) == 1
 
 
 def test_a_failing_call_finds_traceback_already_imported(tmp_path, monkeypatch, mode):
