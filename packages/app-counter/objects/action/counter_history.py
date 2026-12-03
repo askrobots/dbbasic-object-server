@@ -42,6 +42,24 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
+def _readable_entry(access, collection, entry):
+    """The entry with only the fields the caller may read: a snapshot is cut
+    down by the same rule and schema redaction the records API applies, a
+    snapshot of a row the caller may not read at that moment is shown empty,
+    and a field they cannot read is not listed as changed (its name and the
+    fact it changed are as hidden as its value)."""
+    shown = {k: entry.get(k) for k in FIELDS}
+    visible = set()
+    for key in ("before", "after"):
+        snapshot = entry.get(key)
+        view = (access.readable(collection, snapshot) if isinstance(snapshot, dict) else None) or {}
+        shown[key] = view if isinstance(snapshot, dict) else snapshot
+        visible.update(view)
+    changed = entry.get("changed_fields")
+    shown["changed_fields"] = [f for f in changed if f in visible] if isinstance(changed, list) else []
+    return shown
+
+
 def POST(request):
     text = object_corrections.text
     base = _base_dir()
@@ -78,6 +96,6 @@ def POST(request):
         row = current[rid] or entry.get("after") or entry.get("before") or {}
         if not access.can("read", collection, row):
             continue
-        shown.append({k: entry.get(k) for k in FIELDS})
+        shown.append(_readable_entry(access, collection, entry))
     return {"status": 200, "ok": True, "collection": collection, "record_id": record_id,
             "changes": shown}

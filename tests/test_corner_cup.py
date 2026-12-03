@@ -15,6 +15,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 
+import json
+
 import pytest
 
 import object_records
@@ -1026,6 +1028,30 @@ def test_a_manager_reads_who_voided_what_and_why_without_the_admin_token(cafe):
     # history of a collection outside the shop's sales through this door.
     assert _history(cafe, "cara", collection="order_lines")[0] == 403
     assert _history(cafe, "lee", collection="app_settings")[0] == 400
+
+
+def test_the_history_hides_a_field_the_caller_may_not_read(cafe):
+    """A shift lead who may open an order but not its customer's name must not
+    read the name in the history either, nor see that it changed."""
+    schema_path = cafe.data_dir / "schemas" / "orders.json"
+    schema = json.loads(schema_path.read_text())
+    for field in schema["fields"]:
+        if field["name"] == "customer_name":
+            field["permissions"] = {"role:shift_lead": "hidden"}
+    schema_path.write_text(json.dumps(schema))
+    order = _put(cafe, "orders", number="O-7", customer_name="Mrs Vane")
+    object_records.update_collection_record(
+        "orders", order["id"], {"customer_name": "Mrs Vane-Tempest", "number": "O-8"},
+        base_dir=cafe.data_dir, actor="mo")
+    assert "customer_name" not in cafe.call("lee", "GET", f"/collections/orders/records/{order['id']}")[1]["record"]
+    status, body = _history(cafe, "lee", collection="orders", record_id=order["id"])
+    assert status == 200 and body["changes"]
+    assert "Vane" not in json.dumps(body)
+    [update] = [c for c in body["changes"] if c["action"] == "update"]
+    assert update["changed_fields"] == ["number"]
+    # the manager's role is not restricted: they read it all
+    status, body = _history(cafe, "mo", collection="orders", record_id=order["id"])
+    assert "Vane-Tempest" in json.dumps(body)
 
 
 def test_the_history_shows_only_records_the_caller_may_read(cafe):
