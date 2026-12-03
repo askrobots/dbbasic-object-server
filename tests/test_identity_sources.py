@@ -734,6 +734,53 @@ def test_a_remote_user_cannot_stamp_records_as_an_unlinked_local_user(box, stub)
     assert object_server._signed_in_user_id({"authorization": "Token tok-user-1"}) is None
 
 
+def test_credentials_left_under_an_id_with_no_user_give_a_remote_identity_nothing(
+    box, stub, monkeypatch, fresh_ops_throttle
+):
+    """A password, a session and an API key left under user id 1, which has no
+    users.tsv row, do not make 1 a local user (no collision), and the remote
+    identity 1 cannot reach any of them: keys and passwords are managed only
+    with a local session of that user or the admin gate, password sign-in needs
+    a user row, and a session or key works only for whoever holds its token."""
+    import object_api_keys
+    import object_credentials
+
+    monkeypatch.setenv(object_server.PASSWORD_LOGIN_ENV, "true")
+    data = _data(box)
+    object_credentials.set_password("1", "the old owner's pass", base_dir=data)
+    left_session = object_identity.create_session({"user_id": "1"}, base_dir=data)["token"]
+    _meta, left_key = object_api_keys.create_api_key("1", "left behind", base_dir=data)
+    assert object_identity.user_record("1", base_dir=data) is None
+
+    remote = tok("tok-user-1")
+    assert request("/identity", headers=remote)[2]["subject"]["user_id"] == "1"
+    assert _collisions(box) == []
+    assert object_server._current_identity_session({"authorization": "Token tok-user-1"}) is None
+
+    for method, path, body in (
+        ("GET", "/identity/users/1/api-keys", b""),
+        ("POST", "/identity/users/1/api-keys", b'{"name": "mine now"}'),
+        ("DELETE", "/identity/users/1/api-keys/" + _meta["key_id"], b""),
+        ("POST", "/identity/users/1/password", b'{"password": "a brand new password"}'),
+        ("DELETE", "/identity/users/1/password", b""),
+        ("GET", "/identity/sessions", b""),
+    ):
+        status, _, payload = request(path, method=method, body=body, headers=remote)
+        assert status in (401, 403), (method, path, status, payload)
+        assert "token" not in payload and "keys" not in payload and "sessions" not in payload
+
+    # the leftover password signs in nobody, even when it is right
+    status, _, payload = request("/identity/session", method="POST", headers=remote,
+                                 body=json.dumps({"user_id": "1", "password": "the old owner's pass"}).encode())
+    assert status == 401, payload
+
+    # all three are as they were
+    assert object_credentials.verify_password("1", "the old owner's pass", base_dir=data)
+    assert [k["key_id"] for k in object_api_keys.list_api_keys("1", base_dir=data)] == [_meta["key_id"]]
+    assert object_api_keys.resolve_api_key(left_key, base_dir=data) == "1"
+    assert object_identity.resolve_session_token(left_session, base_dir=data) is not None
+
+
 def test_users_file_without_the_column_reads_as_unlinked(tmp_path):
     path = object_identity.users_path(tmp_path)
     path.parent.mkdir(parents=True)

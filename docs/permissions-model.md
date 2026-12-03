@@ -589,6 +589,14 @@ python -m object_identity_cli set-identity-source --user-id 7 --source http_veri
 python -m object_identity_cli set-identity-source --user-id 7 --unlink
 ```
 
+Only a row in `users.tsv` makes a user id local. A password, sessions or API
+keys left under an id with no row (a user removed by hand) do not, and a
+remote identity with that id cannot reach them: keys and passwords are
+managed only with that user's own local session or the admin gate, password
+sign-in needs a user row, and a session or key works only for whoever holds
+its token. Creating a local user under such an id refuses or clears them
+first (`POST /identity/users`, `clear-leftovers`).
+
 A refusal is an `auth` ops-log row, `event: identity_source_collision`, with
 the user id and `auth_method: identity_source:<name>` (never the token or its
 hash), at most one a minute per source and user id. A linked user id the
