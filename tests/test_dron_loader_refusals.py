@@ -412,11 +412,38 @@ def test_every_relation_shape_dron_defines_is_accepted(relation):
     object_schemas.normalize_declaration("widgets", _schema_with({"relation": relation}))
 
 
+GOOD_ROLLUP = {"collection": "gadgets", "fk_field": "widget_id", "op": "sum", "field": "cents"}
+
+
+@pytest.mark.parametrize("field,expected", [
+    # The formula was kept and never evaluated: the field stayed blank.
+    ({"formula": "id + 1"},
+     'field \'note\': formula is only evaluated on a field with "type": "computed", and this one is '
+     "type 'text' (the default)"),
+    ({"type": "integer", "formula": "id + 1"}, "formula is only evaluated on a field with \"type\": \"computed\", and this one is type 'integer'"),
+    ({"type": "text", "rollup": GOOD_ROLLUP}, "field 'note': rollup is only evaluated on a field with \"type\": \"computed\", and this one is type 'text'"),
+    ({"type": "enum", "enum": ["a"], "formula": "id"}, "type 'enum'"),
+])
+def test_a_formula_or_rollup_on_a_field_that_is_not_computed_refuses_the_install_and_says_where(tmp_path, field, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(field))
+    assert "schemas/widgets.json" in message and "widgets: field 'note'" in message
+    assert expected in message
+
+
+def test_a_formula_or_rollup_on_a_computed_field_is_accepted():
+    import object_schemas
+
+    object_schemas.normalize_declaration("widgets", _schema_with({"type": "computed", "formula": 'id + "x"'}))
+    object_schemas.normalize_declaration("widgets", _schema_with({"type": "computed", "rollup": GOOD_ROLLUP}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
                  id="a field permission level that is not one"),
     pytest.param(_schema_with({"relation": {"display_field": "name"}}), id="a relation with no collection"),
+    pytest.param(_schema_with({"formula": "id + 1"}), id="a formula on a field that is not computed"),
+    pytest.param(_schema_with({"rollup": GOOD_ROLLUP}), id="a rollup on a field that is not computed"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already

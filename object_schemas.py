@@ -712,6 +712,14 @@ def check_declaration(schema: str, payload: Any) -> None:
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
+        # The engine fills a formula or a rollup only on a computed field and
+        # keeps the key on any other, so the field stayed blank.
+        for key in ("formula", "rollup"):
+            if key in field and field_type != "computed":
+                shown = f"type {field_type!r}" if "type" in field else "type 'text' (the default)"
+                raise ValueError(
+                    f'{where}: {key} is only evaluated on a field with "type": "computed", '
+                    f'and this one is {shown}')
         if "relation" in field:
             _check_relation(field["relation"], where=where)
         if "permissions" in field:

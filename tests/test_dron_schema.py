@@ -800,6 +800,10 @@ AGREE = [
     ("collection: a relation to a name that is not one", "collection", set_field(1, relation="bad name!"), False, False),
     ("collection: a relation as a list", "collection", set_field(1, relation=["gadgets"]), False, False),
     ("collection: a relation as a bare name", "collection", set_field(1, relation="gadgets"), True, True),
+    # Once SCHEMA_STRICTER: a formula (or rollup) belongs to a computed field.
+    ("collection: a formula on a field that is not computed", "collection", set_field(3, formula="qty + 1"), False, False),
+    ("collection: a rollup on a field that is not computed", "collection",
+     set_field(3, rollup={"collection": "gadgets", "fk_field": "w", "op": "count"}), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -923,8 +927,6 @@ AGREE = [
 # moved to AGREE as they were fixed, with a note saying so.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: a formula on a field that is not computed", "collection",
-     set_field(3, formula="qty + 1"), "the formula is ignored unless the field is type computed"),
     ("collection: a sum rollup with no field", "collection",
      add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "sum"}),
      "such a rollup silently reads 0 forever"),
