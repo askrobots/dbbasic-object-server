@@ -76,7 +76,12 @@ USER root
 # Persistent state lives outside the checkout, the same separation
 # docs/single-vm-deployment.md keeps between /opt (code) and /var/lib (data).
 # These are the paths an operator mounts as volumes; see docker-compose.yml.
-ENV DBBASIC_OBJECTS_DIR=/data/objects \
+# PYTHONUNBUFFERED: the daemon prints its boot banner (croniter, sandbox,
+# inert handlers) with plain print(); under Docker stdout is a pipe, so
+# without this `docker logs` shows nothing until the buffer fills or the
+# process stops.
+ENV PYTHONUNBUFFERED=1 \
+    DBBASIC_OBJECTS_DIR=/data/objects \
     DBBASIC_DATA_DIR=/data/state \
     DBBASIC_PACKAGES_DIR=/opt/dbbasic-object-server/packages
 
