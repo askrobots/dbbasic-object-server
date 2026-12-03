@@ -766,6 +766,36 @@ def test_the_shop_still_compensates_its_own_payment(tmp_path, monkeypatch):
 # authority and asked only whether the caller could update the dispute,
 # which a customer can for their own.
 
+def test_a_cashier_closes_a_dispute_of_their_own_but_cannot_pay_out_under_the_shipped_rules(
+        tmp_path, monkeypatch):
+    """The bound on a payout is the resolver's own update rights on the order
+    and its payments, not the execute grant (which every staff role holds).
+    With the rules app-orders and app-payments really ship, only role:manager
+    may update a payment, so a cashier who owns the dispute can end it as
+    no_action but a refund or a credit is refused and writes nothing."""
+    data_dir, objects_root = shop_with_a_dispute(
+        tmp_path, monkeypatch, payment_id="pay-1", owner_id="cara", opened_by="cara")
+    install_rules(data_dir, "app-orders", "app-payments")
+    wallet(data_dir)
+    cashier = {"user_id": "cara", "roles": ["cashier"]}
+
+    refused = resolve(objects_root, dispute_id="dis-1", resolution_kind="refund",
+                      amount_cents="1200", _identity=cashier)
+    assert refused["status"] == 409
+    assert "No payment to refund against" in refused["error"]
+    credit = resolve(objects_root, dispute_id="dis-1", resolution_kind="credit",
+                     amount_cents="1200", _identity=cashier)
+    assert credit["status"] == 409
+    assert refunds(data_dir) == [] and entries(data_dir) == []
+    assert object_records.get_collection_record(
+        "disputes", "dis-1", base_dir=data_dir)["status"] == "open"
+
+    closed = resolve(objects_root, dispute_id="dis-1", resolution_kind="no_action",
+                     note="Tracking shows it was delivered", _identity=cashier)
+    assert closed["ok"] is True and closed["status_of_dispute"] == "resolved"
+    assert refunds(data_dir) == [] and entries(data_dir) == []
+
+
 def test_a_customer_cannot_resolve_their_own_dispute_and_credit_their_wallet(
         tmp_path, monkeypatch):
     data_dir, root = shop_with_a_dispute(tmp_path, monkeypatch, owner_id="ada")
