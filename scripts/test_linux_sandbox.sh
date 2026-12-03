@@ -52,6 +52,7 @@ tests/test_object_schedule_sandbox.py
 tests/test_object_worker_pool.py
 tests/test_object_server_worker_pool.py
 tests/test_worker_pool_real_pages.py
+tests/test_linux_sandbox_signal_helper.py
 "
 
 COMMIT="$(git rev-parse --verify --quiet "${LINUX_SANDBOX_COMMIT:-HEAD}^{commit}")" || {
