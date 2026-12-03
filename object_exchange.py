@@ -447,6 +447,8 @@ def _check_lines(lines: Any, problems: list[str], *, priced: bool, quantity_key:
                 problems.append(f"{where}.tax_rate_bps must be an integer")
 
 
+# The same shape, as a JSON Schema another engine can read:
+# dron/dron-document.schema.json (tests/test_dron_schema.py holds the two together).
 def validate_envelope(envelope: Any) -> None:
     """Raise EnvelopeError listing everything wrong with a document, or
     return None. Pure; it judges shape and types, not whether the sender

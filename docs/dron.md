@@ -25,8 +25,11 @@ pattern pointing at an object). See
 DRON documents for exchange between boxes (`"dron_document": "0.1"`: a
 signed JSON envelope for a purchase order, invoice, remittance and the like)
 are described in [box-to-box-exchange.md](box-to-box-exchange.md); phase 0 is
-built. They are data a box sends, not declarations, and have no JSON Schema
-file in `dron/` yet: `object_exchange.validate_envelope` is their definition.
+built. They are data a box sends, not declarations. `dron/dron-document.schema.json`
+describes the envelope and the body of each document kind as far as
+`object_exchange.validate_envelope` checks them; the engine stays the
+authority, and what needs computation is the engine's alone (see "Known gaps
+in 0.2").
 
 ## What is in it, and what is not
 
@@ -85,7 +88,8 @@ DRON is defined twice, and the two are held together by tests:
    `dron-collection.schema.json`, `dron-package.schema.json`,
    `dron-permissions.schema.json`, `dron-view.schema.json` (the `blocks` of a
    seeded view record), `dron-policy.schema.json` (the deployment's own
-   permission policy, `data/permissions/policy.json`), and
+   permission policy, `data/permissions/policy.json`), `dron-document.schema.json`
+   (the signed envelope boxes send each other), and
    `dron-common.schema.json` for the shared names and the row-filter language. Every key carries a description
    an author or a small model can act on, and the files refuse keys the
    engine would silently drop. This is what an editor reads
@@ -155,8 +159,10 @@ tightens one place where the schema was looser than the engine: in a field's
 `read` and `hidden` (the engine reads a list nowhere else and raised at the
 first request that touched the field). 0.2 has not been released, so this is
 part of it and the version was not raised again. Nothing in 0.1 or in a shipped
-package used a list under any other key. The deployment policy has a schema
-(`dron/dron-policy.schema.json`, description only). Likewise, the manifest values listed
+package used a list under any other key. The deployment policy and the exchange
+envelope have schemas (`dron/dron-policy.schema.json`,
+`dron/dron-document.schema.json`; description only: no engine behaviour
+changed). Likewise, the manifest values listed
 under "Known gaps in 0.2" as refused at install (a null section, an attention
 `severity` or where-operator of the wrong kind, and so on) were read as absent
 or as a default before; they are refused now, and no shipped manifest used
@@ -272,6 +278,29 @@ What is still open:
   (`POLICY_ENGINE_LAXER`) with which side is right. Run an operator-written
   policy through the schema before saving it. Whether the stored policy should
   be held to the schema is an owner decision, not made here.
+- The exchange envelope is described by `dron-document.schema.json`: the
+  envelope's keys and each document kind's body (purchase order, order
+  confirmation, invoice, credit note, remittance, receipt, and the control
+  messages). Every refusal `validate_envelope` makes that a schema can express
+  is made by the schema too, and the 219 envelopes the exchange tests build
+  and validate were checked against it (every one the engine accepted, the
+  schema accepts). Engine only, because they need computation: the signature
+  and the canonical bytes (sorted keys, no floats, ASCII keys), the SHA-256 a
+  delivery or a refusal names, the clock window, a remittance whose settled
+  amounts add up to `paid_minor`, two lines with one `line_id`, a
+  `created_at` that is not a real day, and that a float is never a number
+  here (JSON Schema's integer includes `1850.0`). Where the schema is
+  stricter than the engine it is right (a quantity `"1_0"` that Python reads
+  as 10, a `unit_code` that is a number, the documented optional keys
+  `charge_minor`, `payment_reference`, `quantity_rejected` and refusal `code`
+  with the wrong type); the cases are `ENVELOPE_*` in
+  `tests/test_dron_schema.py`. The patterns end in `$`, which Python's `re`
+  also lets match before a final newline (so the engine and this test's
+  validator accept an id ending in a newline); a validator that follows
+  ECMAScript refuses it, and that is the intended reading. The long proposal
+  printed in section 3 of box-to-box-exchange.md is marked illustrative and is
+  refused by both. The envelope's own version (`dron_document: "0.1"`) is not
+  DRON's.
 - Not described yet: the shape of object source files. (Seeded view and route
   records are described; the view blocks by `dron-view.schema.json`, the route
   and view columns by checks in `tests/test_dron_schema.py`.) The loader does

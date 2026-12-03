@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+import object_exchange
 import object_packages
 import object_permission_store
 import object_permissions
@@ -42,6 +43,7 @@ PACKAGE_SCHEMA = "dron-package.schema.json"
 PERMISSIONS_SCHEMA = "dron-permissions.schema.json"
 VIEW_SCHEMA = "dron-view.schema.json"
 POLICY_SCHEMA = "dron-policy.schema.json"
+DOCUMENT_SCHEMA = "dron-document.schema.json"
 SCHEMA_FILES = (
     "dron-common.schema.json",
     COLLECTION_SCHEMA,
@@ -49,6 +51,7 @@ SCHEMA_FILES = (
     PERMISSIONS_SCHEMA,
     VIEW_SCHEMA,
     POLICY_SCHEMA,
+    DOCUMENT_SCHEMA,
 )
 
 
@@ -1462,6 +1465,260 @@ def test_a_stored_policy_with_a_misspelt_rule_key_is_still_read_as_it_always_was
     task describes the policy, it does not change how a box loads its own."""
     policy = object_permissions.policy_from_dict(_rule(rowfilter={"owner_id": "$user_id"}))
     assert policy.rules[0].row_filter == {}
+
+
+# --- the exchange envelope (dron/dron-document.schema.json) ------------------
+#
+# What boxes send each other (docs/box-to-box-exchange.md). The engine's
+# definition is object_exchange.validate_envelope; the schema says the same
+# shape in a form another engine can read. Checks that need computation are
+# the engine's alone and listed below: the schema must not pretend to them.
+
+def envelope_engine_refuses(envelope) -> list[str] | None:
+    try:
+        object_exchange.validate_envelope(copy.deepcopy(envelope))
+    except object_exchange.EnvelopeError as exc:
+        return list(exc.problems)
+    return None
+
+
+def _line(**keys):
+    return {"line_id": "1", "description": "Widget", "quantity": "12", "unit_code": "H87",
+            "unit_price_minor": 1850, "line_extension_minor": 22200, **keys}
+
+
+_PRICED_BODY = {
+    "number": "INV-77", "issue_date": "2026-12-03", "due_date": "2027-01-02", "currency": "EUR",
+    "lines": [_line(tax_rate_bps=0)],
+    "totals": {"line_extension_minor": 22200, "tax_minor": 0, "payable_minor": 22200},
+}
+_REMITTANCE_BODY = {"currency": "EUR", "paid_minor": 100, "paid_on": "2026-12-05",
+                    "payment_reference": "RF18539007547034",
+                    "settles": [{"document_id": "inv-1", "amount_minor": 100}]}
+_RECEIPT_BODY = {"received_on": "2026-12-05",
+                 "lines": [{"line_id": "1", "description": "Widget", "quantity_received": "3",
+                            "quantity_rejected": "1", "unit_code": "H87"}]}
+_REFUSAL_BODY = {"document_id": "doc-9", "envelope_sha256": "a" * 64, "code": "not_ours", "reason": "Not ours."}
+BODIES = {
+    "purchase_order": _PRICED_BODY,
+    "order_confirmation": {**_PRICED_BODY, "response": "amended",
+                           "lines": [_line(ref_line_id="1", line_status="changed")]},
+    "invoice": _PRICED_BODY,
+    "credit_note": _PRICED_BODY,
+    "remittance": _REMITTANCE_BODY,
+    "receipt": _RECEIPT_BODY,
+    "connection_request": {"note": "Please connect."},
+    "connection_accept": {},
+    "connection_end": {"reason": "Ending the account."},
+    "document_refusal": _REFUSAL_BODY,
+}
+
+
+def _envelope(doc_type="invoice", body=None, **keys):
+    envelope = {
+        "dron_document": "0.1", "id": "doc-1", "type": doc_type, "sender": "supplier.example",
+        "recipient": "shop.example", "created_at": "2026-12-03T09:30:00Z",
+        "refs": [{"id": "doc-91ab", "type": "purchase_order"}],
+        "body": copy.deepcopy(BODIES[doc_type] if body is None else body),
+    }
+    envelope.update(keys)
+    return envelope
+
+
+def _body_with(doc_type="invoice", **keys):
+    return _envelope(doc_type, {**copy.deepcopy(BODIES[doc_type]), **keys})
+
+
+def _without(doc_type, *names):
+    return _envelope(doc_type, {k: v for k, v in copy.deepcopy(BODIES[doc_type]).items() if k not in names})
+
+
+def test_every_document_type_the_engine_reads_has_a_body_the_schema_reads():
+    types = object_exchange.DOCUMENT_TYPES + object_exchange.CONTROL_TYPES
+    assert set(BODIES) == set(types)
+    assert set(VALIDATOR.document(DOCUMENT_SCHEMA)["properties"]["type"]["enum"]) == set(types)
+    assert object_exchange.DRON_DOCUMENT_VERSION == VALIDATOR.document(DOCUMENT_SCHEMA)["properties"]["dron_document"]["const"]
+
+
+@pytest.mark.parametrize("doc_type", sorted(BODIES))
+def test_an_envelope_of_each_type_is_accepted_by_the_engine_and_the_schema(doc_type):
+    envelope = _envelope(doc_type)
+    assert envelope_engine_refuses(envelope) is None
+    assert not schema_errors(envelope, DOCUMENT_SCHEMA)
+    bare = {k: v for k, v in envelope.items() if k != "refs"}
+    assert envelope_engine_refuses(bare) is None and not schema_errors(bare, DOCUMENT_SCHEMA)
+
+
+def _documented_envelopes():
+    for document in _json_blocks(ROOT / "docs" / "box-to-box-exchange.md"):
+        if isinstance(document, dict) and "dron_document" in document:
+            yield document
+
+
+def test_the_envelope_the_docs_print_for_the_built_format_validates():
+    built = [d for d in _documented_envelopes() if "sender" in d]
+    assert len(built) == 1
+    assert envelope_engine_refuses(built[0]) is None
+    assert not schema_errors(built[0], DOCUMENT_SCHEMA)
+
+
+def test_the_proposal_the_docs_print_as_illustrative_is_refused_by_both():
+    """Section 3 of the design page shows an early proposal (type "order",
+    from, to, issued_at), marked illustrative; it is not the built format."""
+    proposal = [d for d in _documented_envelopes() if "sender" not in d]
+    assert len(proposal) == 1
+    assert envelope_engine_refuses(proposal[0])
+    assert schema_errors(proposal[0], DOCUMENT_SCHEMA)
+
+
+def test_the_documented_line_and_totals_keys_are_the_ones_the_schema_names():
+    document = VALIDATOR.document(DOCUMENT_SCHEMA)["$defs"]
+    assert {"line_id", "description", "quantity", "unit_code", "unit_price_minor", "line_extension_minor",
+            "tax_rate_bps", "ref_line_id", "line_status"} == set(document["line"]["properties"])
+    assert {"line_extension_minor", "charge_minor", "tax_minor", "payable_minor"} == set(
+        document["pricedBody"]["properties"]["totals"]["properties"])
+
+
+ENVELOPE_BOTH_REFUSE = [
+    ("not an object", []),
+    ("another dron_document version", _envelope(dron_document="0.2")),
+    ("no dron_document", {k: v for k, v in _envelope().items() if k != "dron_document"}),
+    ("an empty id", _envelope(id="")),
+    ("an id of 129 characters", _envelope(id="a" * 129)),
+    ("an id with a space", _envelope(id="doc 1")),
+    ("a type that is not one", _envelope(type="order")),
+    ("a sender in capitals", _envelope(sender="Supplier.example")),
+    ("a sender that is an IP address", _envelope(sender="10.0.0.1")),
+    ("a sender that is a bare host", _envelope(sender="localhost")),
+    ("a recipient with an empty label", _envelope(recipient="a..example")),
+    ("a created_at that is a date", _envelope(created_at="2026-12-03")),
+    ("a created_at with an offset", _envelope(created_at="2026-12-03T09:30:00+00:00")),
+    ("a created_at in month 13", _envelope(created_at="2026-13-03T09:30:00Z")),
+    ("refs as an object", _envelope(refs={})),
+    ("a ref to a control message", _envelope(refs=[{"id": "x", "type": "connection_end"}])),
+    ("a ref with no id", _envelope(refs=[{"type": "invoice"}])),
+    ("a body that is a list", _envelope(body=[])),
+    ("no body", {k: v for k, v in _envelope().items() if k != "body"}),
+    ("a key the envelope does not define", _envelope(signature="x")),
+    ("an invoice with no number", _without("invoice", "number")),
+    ("an invoice with a blank number", _body_with(number="  ")),
+    ("an issue date that is not YYYY-MM-DD", _body_with(issue_date="12/03/2026")),
+    ("a due date that is not YYYY-MM-DD", _body_with(due_date="soon")),
+    ("a currency that is not three capitals", _body_with(currency="euro")),
+    ("no lines", _body_with(lines=[])),
+    ("a line that is text", _body_with(lines=["x"])),
+    ("a line with an empty id", _body_with(lines=[_line(line_id="")])),
+    ("a line with a blank description", _body_with(lines=[_line(description=" ")])),
+    ("a quantity that is a number", _body_with(lines=[_line(quantity=12)])),
+    ("a quantity that is NaN", _body_with(lines=[_line(quantity="NaN")])),
+    ("a quantity that is blank", _body_with(lines=[_line(quantity="")])),
+    ("a unit code in lower case", _body_with(lines=[_line(unit_code="h87")])),
+    ("a unit code of four characters", _body_with(lines=[_line(unit_code="ABCD")])),
+    ("a ref_line_id that is empty", _body_with(lines=[_line(ref_line_id="")])),
+    ("a line_status that is not one", _body_with(lines=[_line(line_status="ok")])),
+    ("a unit price that is text", _body_with(lines=[_line(unit_price_minor="1850")])),
+    ("a unit price that is true", _body_with(lines=[_line(unit_price_minor=True)])),
+    ("no unit price", _body_with(lines=[{k: v for k, v in _line().items() if k != "unit_price_minor"}])),
+    ("a tax rate that is a fraction", _body_with(lines=[_line(tax_rate_bps=1.5)])),
+    ("no totals", _without("invoice", "totals")),
+    ("a total that is text", _body_with(totals={"line_extension_minor": "1", "tax_minor": 0, "payable_minor": 1})),
+    ("totals missing payable_minor", _body_with(totals={"line_extension_minor": 1, "tax_minor": 0})),
+    ("a confirmation with no response", _without("order_confirmation", "response")),
+    ("a confirmation response that is not one", _body_with("order_confirmation", response="maybe")),
+    ("a remittance with no settles", _body_with("remittance", settles=[])),
+    ("a settles item with no document id", _body_with("remittance", settles=[{"amount_minor": 100}])),
+    ("a settled amount that is text", _body_with("remittance", settles=[{"document_id": "i", "amount_minor": "100"}])),
+    ("a paid_on that is not a date", _body_with("remittance", paid_on="x")),
+    ("a remittance in no currency", _without("remittance", "currency")),
+    ("a receipt with no lines", _body_with("receipt", lines=[])),
+    ("a receipt with no date", _without("receipt", "received_on")),
+    ("a received quantity that is a number",
+     _body_with("receipt", lines=[{"line_id": "1", "description": "W", "quantity_received": 3}])),
+    ("a connection_end reason that is a number", _body_with("connection_end", reason=5)),
+    ("a refusal with no document id", _without("document_refusal", "document_id")),
+    ("a refusal hash in capitals", _body_with("document_refusal", envelope_sha256="A" * 64)),
+    ("a refusal hash of 63 digits", _body_with("document_refusal", envelope_sha256="a" * 63)),
+    ("a refusal with a blank reason", _body_with("document_refusal", reason=" ")),
+]
+
+# (label, envelope, why) the engine refuses and a schema cannot, because the
+# answer needs computation, or because JSON Schema reads the value differently.
+ENVELOPE_ENGINE_ONLY = [
+    ("a remittance that does not add up", _body_with("remittance", paid_minor=99),
+     "needs a sum over an array"),
+    ("two lines with one id", _body_with(lines=[_line(), _line()]), "needs uniqueness by a key of the items"),
+    ("a created_at that is not a day in the calendar", _envelope(created_at="2026-02-30T00:00:00Z"),
+     "needs the calendar"),
+    ("a price written as a float", _body_with(lines=[_line(unit_price_minor=1850.0)]),
+     "JSON Schema's integer includes 1850.0; the engine, and the canonical form every signature covers, refuse any float"),
+]
+
+# (label, envelope, why) the engine accepts and the schema refuses. In each the
+# schema is right.
+ENVELOPE_SCHEMA_STRICTER = [
+    ("a quantity written with an underscore", _body_with(lines=[_line(quantity="1_0")]),
+     "Python's Decimal reads '1_0' as 10; no other engine will"),
+    ("a unit code that is a number", _body_with(lines=[_line(unit_code=5)]),
+     "the engine tests str(5); the code is text"),
+    ("charge_minor as text", _body_with(totals={"line_extension_minor": 1, "tax_minor": 0, "payable_minor": 1,
+                                               "charge_minor": "1"}),
+     "documented as minor units; the engine does not look"),
+    ("payment_reference as a number", _body_with("remittance", payment_reference=5),
+     "documented as text; the engine does not look"),
+    ("quantity_rejected as a number",
+     _body_with("receipt", lines=[{"line_id": "1", "description": "W", "quantity_received": "3", "quantity_rejected": 1}]),
+     "documented as a decimal string; the engine does not look"),
+    ("a refusal code that is a number", _body_with("document_refusal", code=4),
+     "documented as text; the engine does not look"),
+]
+
+# What no schema can say about a document, written down so nobody expects it:
+ENVELOPE_CHECKS_ONLY_THE_ENGINE_MAKES = (
+    "the detached signature over the canonical bytes (Ed25519)",
+    "the canonical bytes themselves (sorted keys, no floats, ASCII object keys)",
+    "the SHA-256 of the envelope a delivery or a refusal names",
+    "the delivery's clock window",
+    "whether the sender is a pinned partner and may send this type",
+    "whether the documents in refs and settles are known to this box",
+)
+
+
+@pytest.mark.parametrize("label,envelope", ENVELOPE_BOTH_REFUSE, ids=[c[0] for c in ENVELOPE_BOTH_REFUSE])
+def test_an_envelope_the_engine_refuses_is_refused_by_the_schema_too(label, envelope):
+    assert envelope_engine_refuses(envelope), "the engine accepts this now: move it"
+    assert schema_errors(envelope, DOCUMENT_SCHEMA)
+
+
+@pytest.mark.parametrize("label,envelope,why", ENVELOPE_ENGINE_ONLY, ids=[c[0] for c in ENVELOPE_ENGINE_ONLY])
+def test_what_only_the_engine_can_judge_in_an_envelope_is_listed(label, envelope, why):
+    assert envelope_engine_refuses(envelope), "the engine accepts this now"
+    assert not schema_errors(envelope, DOCUMENT_SCHEMA), "the schema refuses this now: move it to the refused list"
+
+
+@pytest.mark.parametrize("label,envelope,why", ENVELOPE_SCHEMA_STRICTER, ids=[c[0] for c in ENVELOPE_SCHEMA_STRICTER])
+def test_where_the_engine_reads_an_envelope_more_loosely_than_the_schema_the_schema_is_right(label, envelope, why):
+    assert envelope_engine_refuses(envelope) is None, "the engine refuses this now: move it to the refused list"
+    assert schema_errors(envelope, DOCUMENT_SCHEMA)
+
+
+def test_a_float_in_a_document_has_no_canonical_form_so_it_could_never_be_signed():
+    envelope = _body_with(lines=[_line(unit_price_minor=1850.0)])
+    with pytest.raises(object_exchange.CanonicalError):
+        object_exchange.canonical(envelope)
+
+
+def test_an_envelope_key_outside_ascii_has_no_canonical_form():
+    envelope = _body_with(note="x")
+    envelope["body"]["n\u00e4me"] = 1
+    assert not schema_errors(envelope, DOCUMENT_SCHEMA), "keys beyond those defined are allowed in a body"
+    with pytest.raises(object_exchange.CanonicalError):
+        object_exchange.canonical(envelope)
+
+
+def test_the_checks_only_the_engine_makes_are_written_down():
+    assert len(ENVELOPE_CHECKS_ONLY_THE_ENGINE_MAKES) >= 5
+    text = (ROOT / "docs" / "dron.md").read_text(encoding="utf-8")
+    assert "dron-document.schema.json" in text
 
 
 # --- the editor mechanism ---------------------------------------------------
