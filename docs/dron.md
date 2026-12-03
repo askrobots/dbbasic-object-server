@@ -284,9 +284,13 @@ What is still open:
     does not parse: `400`, naming each rule by index and package tag, and the
     key. It reuses the package check (`check_rule_declaration`). Rules the
     stored policy already holds, read the same way by the engine, are not
-    judged again, so `GET /permissions/policy` then `PUT` it back always
-    saves, on a box carrying package rules from an older release too. All 13
-    `POLICY_ENGINE_LAXER` cases are refused at save.
+    judged again, so `GET /permissions/policy` then `PUT` it back saves, on a
+    box carrying package rules from an older release too. The exception fails
+    closed: while the stored file has a serious finding, a save that would
+    write the affected rule back in its widened form (making a typo
+    "written" and erasing its report) is refused, naming the finding, until
+    the same save fixes or removes it. All 13 `POLICY_ENGINE_LAXER` cases are
+    refused at save.
   - **Reading is reported, not refused.** A policy file written by hand or
     left by an older release loads exactly as before and every decision is
     the same. Each mistake is reported, with what the engine does with it

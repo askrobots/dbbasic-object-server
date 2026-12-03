@@ -646,7 +646,8 @@ def _check_filter_condition(condition: Mapping[str, Any], *, where: str) -> None
 #     package's rules file is: the same check_rule_declaration for every rule
 #     the operator wrote, plus the policy's own keys. Rules already in the
 #     stored policy are not re-judged (see policy_declaration_problems), so a
-#     policy the server produced always saves back.
+#     policy the server produced saves back -- unless the stored file holds a
+#     serious finding the save would write back widened (widened_findings_kept).
 #   - READING the stored file stays lenient (policy_from_dict, rule_from_
 #     dict): a box never stops serving, and never changes a decision, over
 #     its own file. stored_policy_findings says what the engine is doing with
@@ -785,8 +786,9 @@ def policy_declaration_problems(
     rule the engine reads exactly as it reads one of them (same canonical_
     rule_key) is not judged again: it is not something the operator just
     wrote, and the save must not fail over it -- GET /permissions/policy then
-    PUT back unchanged always saves, on a box carrying package rules from
-    an older release as much as on a new one. Such a rule is reported at
+    PUT back unchanged passes this check, on a box carrying package rules
+    from an older release as much as on a new one (a serious finding kept
+    widened is refused separately: widened_findings_kept). Such a rule is reported at
     read instead (stored_policy_findings). A rule carrying a key the engine
     does not know is always judged: saving it would drop the key silently,
     which is the mistake this check exists for.
@@ -822,6 +824,68 @@ def check_policy_declaration(payload: Any, *, stored_rules: Iterable[Any] = ()) 
     problems = policy_declaration_problems(payload, stored_rules=stored_rules)
     if problems:
         raise PolicyDeclarationError(problems)
+
+
+class WidenedRuleKeptError(PolicyDeclarationError):
+    """A save that would write a serious stored finding back in its widened
+    form. `problems` holds the findings (index, package, key, message,
+    today, fix, serious), indexes as in the STORED policy."""
+
+    def __init__(self, findings: list[dict[str, Any]]):
+        self.problems = findings
+        shown = "; ".join(f"{finding_text(f)}" for f in findings[:5])
+        more = f"; and {len(findings) - 5} more" if len(findings) > 5 else ""
+        ValueError.__init__(
+            self,
+            "Permission policy refused, nothing was saved: the stored policy has a mistake that "
+            f"lets it allow more than written, and this save would write it back as meant: {shown}{more}. "
+            "Fix or remove that rule in the same save (GET /permissions/status lists it); "
+            "nothing else in the save is refused for it.",
+        )
+
+
+def widened_findings_kept(stored_payload: Any, incoming_payload: Any) -> list[dict[str, Any]]:
+    """The serious findings of the stored policy that a save of
+    `incoming_payload` would write back in the form the engine reads them
+    today -- which would turn "a typo nobody decided" into "written", and
+    erase the report.
+
+    - a rule finding is kept when an incoming rule reads (canonical_rule_
+      key) exactly as the stored rule reads now: the widened form;
+    - a finding about an ignored policy key (`rulez`, `admin_role`) is kept
+      when the incoming key it was meant as holds what the engine reads
+      today (no rules from it; the default admin roles).
+
+    Fixing or removing the rule, or saving a policy whose stored file has no
+    serious finding, returns []. Non-serious findings never count.
+    """
+    serious = [f for f in stored_policy_findings(stored_payload) if f["serious"]]
+    if not serious or not isinstance(incoming_payload, Mapping):
+        return []
+    incoming_rules = incoming_payload.get("rules", [])
+    incoming_keys = {canonical_rule_key(rule) for rule in incoming_rules} if isinstance(incoming_rules, list) else set()
+    stored_policy = policy_from_dict(stored_payload)
+    kept = []
+    for finding in serious:
+        if finding["index"] is not None:
+            if canonical_rule_key(stored_payload["rules"][finding["index"]]) in incoming_keys:
+                kept.append(finding)
+            continue
+        meant = difflib.get_close_matches(finding["key"], sorted(POLICY_KEYS), n=1, cutoff=0.6)
+        if meant == ["rules"]:
+            today = sorted(json.dumps(rule_to_dict(rule), sort_keys=True) for rule in stored_policy.rules)
+            try:
+                incoming = sorted(json.dumps(rule_to_dict(rule_from_dict(rule)), sort_keys=True)
+                                  for rule in incoming_rules)
+            except (ValueError, TypeError):
+                continue
+            if incoming == today:
+                kept.append(finding)
+        elif meant == ["admin_roles"]:
+            admin = incoming_payload.get("admin_roles", ("admin", "superuser"))
+            if isinstance(admin, list) and sorted(admin) == sorted(stored_policy.admin_roles):
+                kept.append(finding)
+    return kept
 
 
 def stored_policy_findings(payload: Any) -> list[dict[str, Any]]:

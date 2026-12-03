@@ -1357,8 +1357,12 @@ before anything is written, naming each mistake:
 
 `index` is the rule's position (`null` for a key of the policy itself) and
 `package` its package tag. A rule the stored policy already holds, read the
-same way, is not judged again, so the document `GET` returned always saves
-back unchanged. A policy the engine itself cannot read is refused with `400`
+same way, is not judged again, so the document `GET` returned saves back
+unchanged, except while the stored file has a serious finding (below): a save
+that still holds that rule in the form the engine reads it today (the widened
+form) is refused with `400`, `problems` listing the findings (indexed as in the
+stored file, with `today` and `fix`), until the same save fixes or removes the
+rule. Non-serious findings never block a save. A policy the engine itself cannot read is refused with `400`
 and `error` only, as before.
 
 The stored file is read as it always was, mistakes included; they are

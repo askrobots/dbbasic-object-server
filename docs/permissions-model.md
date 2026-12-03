@@ -216,8 +216,10 @@ from a shell, which is how the starter policy is installed) is held to DRON
 The answer is a `400` naming every mistake by rule index, package tag and key
 (`problems` in the body). Rules the stored policy already holds, as the engine
 reads them, are not judged again: a save is not refused over rules you did not
-just write, so `GET /permissions/policy` then `PUT` of the same document always
-saves, including on a box that carries rules from an older release.
+just write, so `GET /permissions/policy` then `PUT` of the same document
+saves, including on a box that carries rules from an older release, with one
+exception below: a serious mistake in the stored file must be fixed in the
+save that would otherwise write it back.
 
 The stored file is different. A policy written by hand on disk, or left by an
 older release, is read exactly as before: **nothing is refused and no decision
@@ -243,9 +245,18 @@ a deny that can never apply (a principal that matches nobody, an expiry that
 does not parse, a filter that matches no row), and an ignored `rules` or
 `admin_roles`. The text names rules by index and package tag and keys only:
 never a rule's `reason` or a user id. To fix one, edit the rule as the `fix`
-says and save the policy; the save checks your edit. Saving rewrites the file
-as the engine reads it, so a dropped key disappears from the file (and the
-report) on the next save even if you do not fix it: fix it first.
+says and save the policy; the save checks your edit.
+
+A save cannot quietly make a serious mistake "written". Saving rewrites the
+file as the engine reads it, so a dropped `rowfilter` would come back as an
+explicit allow on every row and the report would vanish without anyone having
+decided it. So while the stored file has a serious finding, a save whose policy
+still holds the affected rule in that widened form (as `GET` returns it) is
+refused with a `400` naming the finding: rule index, package tag, key, what it
+does today and how to fix it (`problems` carries the findings, indexed as in
+the stored file). Fix the rule or remove it in the same save; any other edit
+waits until then. For an ignored `rulez` or `admin_role`, write the `rules` or
+`admin_roles` you meant. Smaller (non-serious) findings never block a save.
 
 Whether a stored rule that can only widen access should instead fail closed
 when read is an owner decision not made yet (docs/dron.md).

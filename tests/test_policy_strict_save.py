@@ -223,7 +223,8 @@ def test_round_trip_on_a_box_with_every_shipped_package_installed(tmp_path, monk
 
 
 # Rules an older box may hold that today's check refuses. None is something
-# the operator writes in this save, so none may refuse it.
+# the operator writes in this save, so none may refuse it. None of them is a
+# serious finding: those block a save that keeps them (tests below).
 OLDER_RULES = [
     {"effect": "allow", "principal": "registered", "actions": ["read", "execute"],
      "reason": "signed-in users can read and run objects"},  # the old starter's wide rule
@@ -234,8 +235,7 @@ OLDER_RULES = [
     {"effect": "allow", "principal": "admin", "actions": ["update"], "collection": "posts"},
     {"effect": "allow", "principal": "role:manager", "actions": ["read", "reed"],
      "collection": "legacy-orders", "package": "app-orders"},
-    {"effect": "deny", "principal": "registered", "actions": ["delete"], "collection": "posts",
-     "expires_at": "end of season"},
+    {"effect": "deny", "principal": "registered", "actions": ["delete", "delete"], "collection": "posts"},
     {"effect": "allow", "principal": "public", "actions": ["read"], "collection": 5},
 ]
 
@@ -376,3 +376,98 @@ def test_a_restore_preview_names_the_mistakes_in_the_policy_it_would_put_back(tm
     text = object_policy_diff.format_policy_diff(diff)
     assert "! rule 0 key 'rowfilter': the engine ignores this key, so this allow applies to every row" in text
     assert REASON not in text
+
+
+# ---- a save must not silently write a serious finding back -------------------
+
+
+def _alerts(box):
+    status, body = box.call("/admin/status", headers=box.admin)
+    assert status == 200
+    return [alert for alert in body["alerts"] if "Permission policy file has" in alert]
+
+
+def _typo_box(tmp_path, monkeypatch, *extra):
+    box = Box(tmp_path, monkeypatch)
+    other = {"effect": "allow", "principal": "public", "actions": ["read"], "collection": "news"}
+    box.write_by_hand(policy(other, {**TYPO, "package": "app-contacts"}, *extra))
+    status, body = box.call("/permissions/policy", headers=box.admin)
+    return box, body["policy"]
+
+
+def test_get_then_put_with_a_stored_widening_typo_is_refused_and_the_file_is_unchanged(tmp_path, monkeypatch):
+    box, produced = _typo_box(tmp_path, monkeypatch)
+    before = box.file_text()
+    status, body = box.call("/permissions/policy", "PUT", produced, box.admin)
+    assert status == 400
+    assert "rule 1 (package app-contacts) key 'rowfilter'" in body["error"]
+    assert "this allow applies to every row" in body["error"]
+    assert "rename it to 'row_filter'" in body["error"]
+    assert "Fix or remove that rule in the same save" in body["error"]
+    [problem] = body["problems"]
+    assert (problem["index"], problem["package"], problem["key"], problem["serious"]) == (
+        1, "app-contacts", "rowfilter", True)
+    assert REASON not in body["error"]
+    assert box.file_text() == before
+    assert _alerts(box) and box.sales_sees() == ["c1", "c2"]
+
+
+def test_the_same_put_with_the_rule_fixed_saves_and_the_alert_is_gone(tmp_path, monkeypatch):
+    box, produced = _typo_box(tmp_path, monkeypatch)
+    produced["rules"][1]["row_filter"] = {"owner_id": "$user_id"}
+    status, body = box.call("/permissions/policy", "PUT", produced, box.admin)
+    assert status == 200, body
+    assert _alerts(box) == []
+    assert box.sales_sees() == ["c1"]
+
+
+def test_the_same_put_with_the_rule_removed_saves(tmp_path, monkeypatch):
+    box, produced = _typo_box(tmp_path, monkeypatch)
+    del produced["rules"][1]
+    status, body = box.call("/permissions/policy", "PUT", produced, box.admin)
+    assert status == 200, body
+    assert _alerts(box) == []
+
+
+def test_an_unrelated_edit_while_the_finding_stands_is_refused_naming_it(tmp_path, monkeypatch):
+    box, produced = _typo_box(tmp_path, monkeypatch)
+    before = box.file_text()
+    produced["roles"] = {"sales": {"label": "Sales"}}
+    produced["rules"].insert(0, {"effect": "allow", "principal": "public", "actions": ["read"],
+                                 "collection": "events"})
+    status, body = box.call("/permissions/policy", "PUT", produced, box.admin)
+    assert status == 400
+    assert [(p["index"], p["key"]) for p in body["problems"]] == [(1, "rowfilter")]
+    assert box.file_text() == before
+
+
+@pytest.mark.parametrize("deny_rule", [{"principal": "sales"}, {"expires_at": "next week"}])
+def test_a_deny_that_never_applies_blocks_a_save_that_keeps_it(tmp_path, monkeypatch, deny_rule):
+    box = Box(tmp_path, monkeypatch)
+    deny = {"effect": "deny", "principal": "role:sales", "actions": ["read"],
+            "collection": "contacts", **deny_rule}
+    box.write_by_hand(policy(OWN_ROWS, deny))
+    status, body = box.call("/permissions/policy", headers=box.admin)
+    assert box.call("/permissions/policy", "PUT", body["policy"], box.admin)[0] == 400
+    body["policy"]["rules"][1].update({"principal": "role:sales"})
+    body["policy"]["rules"][1].pop("expires_at", None)
+    assert box.call("/permissions/policy", "PUT", body["policy"], box.admin)[0] == 200
+
+
+def test_a_misspelt_rules_key_blocks_a_save_until_the_rules_are_written(tmp_path, monkeypatch):
+    box = Box(tmp_path, monkeypatch)
+    box.write_by_hand({"access_mode": "role_based", "rulez": [OWN_ROWS]})
+    status, body = box.call("/permissions/policy", headers=box.admin)
+    status, refused = box.call("/permissions/policy", "PUT", body["policy"], box.admin)
+    assert status == 400 and refused["problems"][0]["key"] == "rulez"
+    body["policy"]["rules"] = [OWN_ROWS]
+    assert box.call("/permissions/policy", "PUT", body["policy"], box.admin)[0] == 200
+
+
+def test_a_finding_that_does_not_widen_does_not_block_a_save(tmp_path, monkeypatch):
+    box = Box(tmp_path, monkeypatch)
+    box.write_by_hand(policy({**OWN_ROWS, "effect": "ALLOW"}, {**OWN_ROWS, "principal": "sales"}))
+    assert _alerts(box)
+    status, body = box.call("/permissions/policy", headers=box.admin)
+    status, saved = box.call("/permissions/policy", "PUT", body["policy"], box.admin)
+    assert status == 200, saved

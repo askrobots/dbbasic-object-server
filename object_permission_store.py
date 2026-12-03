@@ -162,10 +162,23 @@ def replace_policy(
     object_permissions.PolicyDeclarationError (a ValueError) naming each
     rule and key. Rules the stored policy already holds, read the same way,
     are not judged again (object_permissions.policy_declaration_problems),
-    so a policy GET /permissions/policy returned always saves back.
+    so a policy GET /permissions/policy returned saves back -- unless the
+    stored file holds a SERIOUS finding (a mistake that lets it allow more
+    than written) and the save would write that rule back in its widened
+    form: then it raises WidenedRuleKeptError (also a ValueError, 400) until
+    the same save fixes or removes it (object_permissions.widened_findings_kept).
     """
-    object_permissions.check_policy_declaration(payload, stored_rules=stored_rule_payloads(base_dir))
+    stored = read_stored_payload(base_dir)
+    stored_rules = stored.get("rules") if isinstance(stored, dict) else None
+    object_permissions.check_policy_declaration(
+        payload, stored_rules=stored_rules if isinstance(stored_rules, list) else [])
     policy = object_permissions.policy_from_dict(payload)
+    # Fail closed on a widening the stored file holds by mistake: saving it
+    # back as the engine reads it would make it "written" with nobody having
+    # decided it, and erase the report. The save must fix or remove it.
+    kept = object_permissions.widened_findings_kept(stored, payload) if stored is not None else []
+    if kept:
+        raise object_permissions.WidenedRuleKeptError(kept)
     save_policy(policy, base_dir=base_dir)
     return policy
 
