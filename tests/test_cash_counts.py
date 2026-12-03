@@ -9,6 +9,8 @@ expense rather than quietly dropped.
 
 import pathlib
 
+import pytest
+
 import object_execution
 import object_identity
 import object_records
@@ -247,3 +249,23 @@ def test_refusals(tmp_path, monkeypatch):
             payload={"value_account_id": TILL, "counted_minor": 100}),
         roots=[BANKING_OBJECTS]).result
     assert anon["status"] == 403
+
+
+def test_counted_by_is_set_by_the_action_and_not_by_the_record_api(tmp_path, monkeypatch):
+    """A count is evidence and who counted is part of it. counted_by is
+    read_only: an ordinary (client-submitted) write may not set it, so one
+    user cannot file a count in another's name, while the action, which
+    writes with preserve_read_only, still stamps the caller."""
+    data_dir = setup_env(tmp_path, monkeypatch)
+    make_till(data_dir)
+    book_cash(data_dir, 20000)
+    forged = {"value_account_id": TILL, "counted_minor": "20000",
+              "counted_on": "2026-07-31", "counted_by": "pat", "owner_id": "dan"}
+    with pytest.raises(object_records.InvalidRecordPayloadError):
+        object_records.create_collection_record(
+            "value_account_counts", dict(forged), base_dir=data_dir)
+    assert counts(data_dir) == []
+    result = count({"value_account_id": TILL, "counted_minor": 20000,
+                    "counted_on": "2026-07-31"})
+    assert result["status"] == 200, result
+    assert [row["counted_by"] for row in counts(data_dir)] == ["dan"]
