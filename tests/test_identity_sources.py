@@ -689,3 +689,15 @@ def test_owner_sees_their_schedules_and_nobody_else_does(box):
     )
     assert status == 200
     assert [row["method"] for row in payload["schedules"]] == ["secret_job"]
+
+
+def test_unknown_or_revoked_api_key_is_never_forwarded_upstream(box, stub):
+    """A `dbk_` key is this box's credential, valid or not: it never leaves."""
+    status, _, payload = request("/identity", headers=[("authorization", "Bearer dbk_notakey")])
+    assert payload["subject"]["user_id"] is None
+    status, _, _ = request(
+        "/objects", query_string="format=json", headers=[("authorization", "Bearer dbk_notakey")]
+    )
+    assert status == 401
+    assert stub.calls == 0
+    assert not any("dbk_" in seen for seen in stub.seen_authorization)

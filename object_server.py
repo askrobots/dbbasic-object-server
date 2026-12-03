@@ -15252,6 +15252,11 @@ def _identity_source_principal(
     sources = object_identity_sources.configured_sources()
     if not sources:
         return None
+    token = _authorization_token(headers) or ""
+    if token.startswith(object_api_keys.TOKEN_PREFIX):
+        # This box's own credential shape, valid or not (an unknown or
+        # revoked key): it never leaves the box.
+        return None
     try:
         policy = object_permission_store.load_policy(_data_dir())
         forbidden: tuple[str, ...] = tuple(policy.admin_roles)
