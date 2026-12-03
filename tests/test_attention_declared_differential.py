@@ -317,6 +317,25 @@ def test_an_admin_sees_exactly_the_number_the_provider_used_to_report(
     assert (int(new["count"]), new["detail"]) == (old["count"], old.get("detail", ""))
 
 
+def test_enforcement_changes_no_shipped_count_for_a_viewer_who_reads_everything(
+        site, monkeypatch):
+    """With enforcement on a count is taken over the fields the viewer may
+    read (tests/test_attention_hidden_fields.py). An admin reads every field
+    of every shipped collection, so every shipped queue -- count and
+    sentence -- is what it is with enforcement off."""
+    def shown():
+        return {key: (row["count"], row["detail"])
+                for key, row in _new_rows(site, VIEWERS["admin"]).items()}
+
+    monkeypatch.delenv(object_access.PERMISSION_ENFORCEMENT_ENV, raising=False)
+    off = shown()
+    monkeypatch.setenv(object_access.PERMISSION_ENFORCEMENT_ENV, "true")
+    on = shown()
+    assert set(MIGRATED) <= set(on)
+    assert all(int(on[attention_id][0]) > 0 for attention_id in MIGRATED)
+    assert on == off
+
+
 @pytest.mark.parametrize("attention_id", sorted(MIGRATED))
 def test_the_intended_difference_a_user_with_no_grant_no_longer_sees_the_queue(
         site, attention_id, monkeypatch):

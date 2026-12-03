@@ -465,7 +465,7 @@ fix shows up as a test to update together with this page.
     (`object_records.py:5308`). Sending `" K1 "` back for `"k1"` is no change
     to `unique` and a change to the others.
 11. **Two clocks say what "today" is (S90, S93).** `older_than_days` ages a
-    date against the server's local date (`object_attention.py:494`,
+    date against the server's local date (`object_attention.py:543`,
     `331-358`); a `date` `created_at` is stamped with the UTC date
     (`object_records.py:4833-4835`). On a server west of UTC, a row created
     in the evening carries tomorrow's date.

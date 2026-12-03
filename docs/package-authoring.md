@@ -589,6 +589,37 @@ rule grants; a member with an owner-filtered read sees their own; someone
 with no grant sees nothing. It fails closed wherever `object_access` does:
 no identity, an unreadable policy. Project and share grants count, as they
 do for the record API.
+
+**Counted from the fields the viewer may read**, when permissions are
+enforced (`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT`). Reading a row is not
+reading all of it: a rule's `fields` / `denied_fields` or a schema field's
+`permissions` can hide a field from someone who reads the row. Each row is
+therefore judged as the record API would serve it to the viewer
+(`object_access.Access.readable`), and:
+
+- a `where` condition on a field the viewer cannot read in a row is
+  **false for that row**, whatever the operator (`ne` included). The count
+  becomes "rows where this field, which you can see, matches": a support
+  agent who reads every ticket but not `salary_band` sees `0` for a queue
+  declared `"where": {"status": "open", "salary_band": "A"}`, not the
+  number of band-A tickets. If a queue is meant for people who cannot read
+  the field it filters on, filter on a field they can read;
+- a `sum` or `max_age_days` adds nothing from a row whose `field` the
+  viewer cannot read, and a detail part's own `where` follows the rule
+  above. When a field is hidden on some rows only (a field hidden from the
+  row's `owner`), the sentence covers the rows where it is readable;
+- a detail part that depends on a hidden field in **every** counted row is
+  left out, even with `"show_zero": true`: "0.00 awaiting approval" would
+  be a statement about a field the viewer cannot read. The other parts of
+  the sentence are kept.
+
+With enforcement off or audit-only nothing is redacted anywhere, and
+counts and sentences are the row-level ones described above, unchanged. If
+the mode cannot be determined, nothing is counted. A viewer who reads
+every field (an admin, in the shipped packages) sees the same numbers
+either way. The threshold a `{"setting": ...}` reads from `app_settings` is
+the box's configuration, the same for every viewer, and is not redacted.
+
 A code provider's number, by contrast, is computed with no viewer, so it
 reaches only viewers who may read every row it was folded from
 ([below](#who-sees-a-providers-number)) — which is why a queue that can be

@@ -55,6 +55,20 @@ nothing at all. Fail closed in every direction Access already fails
 closed: no identity is anonymous (no counts), an unreadable policy refuses
 every row. Project and share grants count, as they do for the record API.
 
+**And from the fields the viewer may read**, when permissions are enforced
+(`object_access.enforcement_enabled`). The row decision alone let a
+declaration whose `where`, sum or age named a field a rule or the schema
+hides from the viewer produce a count, a total or a sentence derived from
+it: "Band A tickets: 2" to someone who cannot read the band. Each row is
+now judged as `Access.readable` returns it (the record API's redaction): a
+condition on a field hidden in that row is false, a sum or age over one
+adds nothing, and a detail part every row of which is blind is left out
+(`count`, `_detail`). Off or audit-only, nothing is redacted anywhere and
+the count is the row-level one; a mode that cannot be read counts nothing.
+The price is one redaction per matched row (about 10 microseconds, measured
+2026-12-03: a 1,000-row queue went from ~5 ms to ~14 ms for a non-admin and
+from ~1.4 ms to ~11.5 ms for an admin, who used to skip the engine).
+
 **Why counting at read time does not repeat the 675MB incident.** The
 attention rollup exists because folding a dozen collections on every home
 render is how a box once started swapping. A declared count does not fold
@@ -455,13 +469,33 @@ def _format(value: int, fmt: str) -> str:
 
 
 def _detail(parts: Iterable[Mapping[str, Any]], rows: list[Mapping[str, Any]], subject,
-            *, now: datetime, today: date) -> str:
+            *, now: datetime, today: date,
+            hidden: list[frozenset[str]] | None = None) -> str:
+    """The detail sentence over the counted rows.
+
+    `hidden`, given when permissions are enforced, is aligned with `rows`:
+    the fields of each row its viewer may not read (`rows` are then the
+    readable views, without them). A row contributes to a part only when
+    the viewer reads every field the part depends on in it -- the part's
+    `field` and each field its `where` names -- so a hidden amount adds
+    nothing to a sum, a hidden date no age, and a condition on a hidden
+    field matches nothing. A part none of whose rows can contribute is left
+    out even with `show_zero`: "0.00 awaiting approval" would be a claim
+    about a field the viewer cannot read.
+    """
     sentences = []
     for part in parts:
         subset = rows
+        if hidden is not None:
+            needs = set(part.get("where") or ())
+            if "field" in part:
+                needs.add(part["field"])
+            subset = [row for row, unread in zip(rows, hidden) if not (needs & unread)]
+            if rows and not subset:
+                continue
         if part.get("where"):
             compiled = _split_where(part["where"])
-            subset = [row for row in rows if _matches(row, compiled, subject, now=now, today=today)]
+            subset = [row for row in subset if _matches(row, compiled, subject, now=now, today=today)]
         if part["op"] == "count":
             value: int | None = len(subset)
         elif part["op"] == "sum":
@@ -485,11 +519,26 @@ def count(declaration: Mapping[str, Any], access: object_access.Access, *,
     here. Rows come through the field index (superset of `where`), are kept
     when `where` matches and the subject may read them, then counted.
 
+    With permissions enforced (`object_access.enforcement_enabled`), each
+    row is judged as the subject may read it (`Access.readable`, the record
+    API's row decision and field redaction): a row they may not read is not
+    counted, a `where` condition on a field they may not read in that row is
+    false, and the detail is computed from the readable fields only
+    (`_detail`). So the count is "rows where this field, which you can see,
+    matches", never a number derived from a field the record API would not
+    show them. With enforcement off or audit-only the record API serves
+    every field, and the count is the row-level one it always was. If the
+    mode cannot be determined, nothing is counted.
+
     A collection that is not installed counts zero, the posture every
     provider took (a deployment without the app has no such queue). Any
     other storage error propagates: an unreadable collection is not an
     empty queue.
     """
+    try:
+        enforcing = object_access.enforcement_enabled()
+    except Exception:  # noqa: BLE001 - mode unknown: count nothing
+        return {"count": 0, "detail": ""}
     now = now or datetime.now(timezone.utc)
     today = now.astimezone().date() if now.tzinfo else now.date()
     collection = declaration["collection"]
@@ -509,11 +558,31 @@ def count(declaration: Mapping[str, Any], access: object_access.Access, *,
     subject = access.subject
     compiled = _split_where(where)
     matched = [row for row in rows if _matches(row, compiled, subject, now=now, today=today)]
-    visible = access.visible(collection, matched)
-    if not visible:
+    if not enforcing:
+        visible = access.visible(collection, matched)
+        if not visible:
+            return {"count": 0, "detail": ""}
+        return {"count": len(visible),
+                "detail": _detail(parts, visible, subject, now=now, today=today)}
+    # Enforced. A row that matches as stored and whose `where` fields are all
+    # readable matches as read too (the values are the same ones), so the
+    # stored match above is only a cheaper first cut: the decision is the
+    # readable view's.
+    views: list[Mapping[str, Any]] = []
+    hidden: list[frozenset[str]] = []
+    for row in matched:
+        view = access.readable(collection, row)
+        if view is None:
+            continue
+        unread = frozenset(field for field in row if field not in view)
+        if any(field in unread for field in where):
+            continue
+        views.append(view)
+        hidden.append(unread)
+    if not views:
         return {"count": 0, "detail": ""}
-    return {"count": len(visible),
-            "detail": _detail(parts, visible, subject, now=now, today=today)}
+    return {"count": len(views),
+            "detail": _detail(parts, views, subject, now=now, today=today, hidden=hidden)}
 
 
 def parse_reads(reads: Any) -> list[str]:

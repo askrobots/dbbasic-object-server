@@ -1824,6 +1824,21 @@ touched only such fields produces nothing for them.
   they can read notifies them of nothing. An unknown recipient id, an
   inactive user, or an unreadable policy delivers nothing. The check is made
   when the daemon processes the change, not when the rule is written.
+- **Declared attention counts** (a package's `attention` entry with
+  `collection` + `where`, shown on the home page and the menu), with
+  enforcement on. The count, and the sums, ages and sub-counts of its
+  detail sentence, are computed from each row as the viewer may read it. A
+  row they may not read is not counted. A `where` condition on a field they
+  cannot read is false for that row, so the count means "rows where this
+  field, which you can see, matches" and is `0` for someone who cannot read
+  the field at all. A sum or age adds nothing from a row whose field is
+  hidden, and a detail part that depends on a field hidden in every counted
+  row is left out of the sentence, zero or not. With enforcement off the
+  counts are row-level, as before; if the mode cannot be determined nothing
+  is counted. Counts are computed on each page view, so there is no stored
+  number to go stale. A code provider's number (`object_id`) is not
+  per-viewer and is governed by `reads` instead
+  ([package-authoring.md](package-authoring.md#who-sees-a-providers-number)).
 - **`GET /api/activity`** (a user's own recent changes): with enforcement on,
   an entry's title comes from the fields the caller may read; a row they may
   not read is titled by its id.
