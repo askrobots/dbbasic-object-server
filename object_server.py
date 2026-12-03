@@ -1891,16 +1891,9 @@ async def _handle_identity_user_api_keys(
             await _send_json(send, {"status": "error", "error": message}, status=status)
             return
 
-    if (
-        method in {"PUT", "POST", "DELETE"}
-        and _session_cookie_token(headers)
-        and not _authorization_token(headers)
-        and not _cookie_request_origin_allowed(headers)
-    ):
-        await _send_json(
-            send, {"status": "error", "error": "Cross-origin cookie writes are not allowed."}, status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     if method == "GET" and key_id is None:
         try:
@@ -1982,18 +1975,9 @@ async def _handle_identity_user_service_keys(
             await _send_json(send, {"status": "error", "error": message}, status=status)
             return
 
-    if (
-        method in {"PUT", "POST", "DELETE"}
-        and _session_cookie_token(headers)
-        and not _authorization_token(headers)
-        and not _cookie_request_origin_allowed(headers)
-    ):
-        await _send_json(
-            send,
-            {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-            status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     if method == "GET" and service is None:
         try:
@@ -8573,17 +8557,9 @@ async def _handle_user_file_upload(
             send, {"status": "error", "error": "File uploads require a signed-in session."}, status=401
         )
         return
-    if (
-        _session_cookie_token(headers)
-        and not _authorization_token(headers)
-        and not _cookie_request_origin_allowed(headers)
-    ):
-        await _send_json(
-            send,
-            {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-            status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     content_type = headers.get("content-type", "")
     if not object_multipart.is_multipart_content_type(content_type):
@@ -9658,14 +9634,9 @@ async def _handle_ai_chat(
         )
         return
 
-    cookie_token = _session_cookie_token(headers)
-    if cookie_token and not _authorization_token(headers) and not _cookie_request_origin_allowed(headers):
-        await _send_json(
-            send,
-            {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-            status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     try:
         payload = _parse_json_body(body)
@@ -10155,8 +10126,8 @@ async def _handle_tts(
     """Speak one line of text through whatever engine is installed.
 
     Mirrors _handle_ai_chat's gating exactly: a feature flag first (off by
-    default), then a signed-in session, then the same cross-origin cookie
-    check every authenticated POST here uses. Successful audio is cached
+    default), then a signed-in session (app() has already refused a
+    cross-origin cookie request, as for every route). Successful audio is cached
     to disk (object_tts.cache_path) so a repeated line costs one
     synthesis, not one per request.
 
@@ -10187,14 +10158,9 @@ async def _handle_tts(
         )
         return
 
-    cookie_token = _session_cookie_token(headers)
-    if cookie_token and not _authorization_token(headers) and not _cookie_request_origin_allowed(headers):
-        await _send_json(
-            send,
-            {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-            status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     try:
         payload = _parse_json_body(body)
@@ -10300,8 +10266,8 @@ async def _handle_stt(
 ) -> None:
     """Transcribe one recorded audio clip through OpenAI's cloud STT.
 
-    Mirrors _handle_tts's gating exactly (feature flag, session, the same
-    cross-origin cookie check). There is no local-engine path here to fall
+    Mirrors _handle_tts's gating exactly (feature flag, then session; app()
+    refuses a cross-origin cookie request first). There is no local-engine path here to fall
     back to -- see object_stt.py's docstring for why: voice input in this
     codebase is otherwise 100% browser-native SpeechRecognition, which
     never reaches the server at all. This is the "not on device"
@@ -10330,14 +10296,9 @@ async def _handle_stt(
         )
         return
 
-    cookie_token = _session_cookie_token(headers)
-    if cookie_token and not _authorization_token(headers) and not _cookie_request_origin_allowed(headers):
-        await _send_json(
-            send,
-            {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-            status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     if not body:
         await _send_json(send, {"status": "error", "error": "audio body is required"}, status=400)
@@ -10405,8 +10366,8 @@ async def _handle_read(
     """Fetch one URL server-side and return {title, text, links}.
 
     Mirrors _handle_tts's gating shape exactly: a feature flag first (off
-    by default), then a signed-in session, then the same cross-origin
-    cookie check every authenticated POST here uses -- the capability
+    by default), then a signed-in session (app() has already refused a
+    cross-origin cookie request, as for every route) -- the capability
     being gated is the server reaching outbound, not the fetched content
     (which is public web data either way). The global per-request rate
     limiter above already covers this path like every other route; the
@@ -10431,14 +10392,9 @@ async def _handle_read(
         )
         return
 
-    cookie_token = _session_cookie_token(headers)
-    if cookie_token and not _authorization_token(headers) and not _cookie_request_origin_allowed(headers):
-        await _send_json(
-            send,
-            {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-            status=403,
-        )
-        return
+    # A cross-origin request that carries only the session cookie never gets
+    # here: app() refuses it for every route (403 "Cross-origin cookie
+    # request rejected") before any handler runs.
 
     try:
         payload = _parse_json_body(body)
