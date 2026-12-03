@@ -88,19 +88,25 @@ SESSION_FIELDS = (
     "revoked_at",
     "roles_from",
 )
-# Where a session's roles come from on each request (IdentitySession.roles_from).
-# A session never carries more than its user currently has: roles are read
-# from users.tsv when the session is presented, not only when it is minted.
-#   user    - minted from a registered user's own roles: the session has the
-#             user's CURRENT roles, so a role granted or removed applies on the
-#             next request.  The user's row going away ends the session.
-#   session - minted for a registered user with roles given explicitly (the
-#             admin route): the session keeps those roles, less any the user no
-#             longer has.  The user's row going away ends the session.
+# Where a session's roles, subscriptions and account come from on each
+# request (IdentitySession.roles_from; the name predates the last two).  A
+# session never carries more than its user currently has: they are read from
+# users.tsv (and the user's account row in accounts.tsv, for its
+# subscriptions) when the session is presented, not only when it is minted.
+#   user    - minted from a registered user's own row, nothing given
+#             explicitly: the session has the user's CURRENT roles, account and
+#             subscriptions (the user's own plus their account's, while that
+#             account is active), so a change applies on the next request.  The
+#             user's row going away ends the session.
+#   session - minted for a registered user with roles or subscriptions given
+#             explicitly (the admin route): the session keeps its stored roles
+#             and subscriptions less any the user no longer has, and its
+#             account only while the user is still in it.  The user's row going
+#             away ends the session.
 #   ""      - a row written before this column existed, or a session minted
 #             for a user id with no row (an ad hoc gateway session): while the
 #             user has a row, capped like "session"; with no row, the stored
-#             roles, as before (nothing to compare them with).
+#             values, as before (nothing to compare them with).
 ROLES_FROM_USER = "user"
 ROLES_FROM_SESSION = "session"
 _ROLES_FROM_VALUES = frozenset({"", ROLES_FROM_USER, ROLES_FROM_SESSION})
@@ -122,11 +128,12 @@ _SESSION_CACHE_MAX_PATHS = 64
 _SESSION_CACHE_RACY_NS = 50_000_000
 
 # The same stat-signature scheme for users.tsv, holding only user_id ->
-# (is-active, roles).  Every authenticated request asks it (user_standing,
+# UserRecord, and for accounts.tsv, holding account_id -> AccountRecord (one
+# entry per file path).  Every authenticated request asks it (user_standing,
 # resolve_session_token), so it must not re-parse an unchanged file; it must
 # also never answer from a parse of a file that has since changed, here or in
 # another process.
-_STANDING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, "UserRecord"]]] = {}
+_STANDING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
 _STANDING_CACHE_LOCK = threading.Lock()
 _STANDING_CACHE_GENERATION = 0
 
@@ -134,12 +141,21 @@ _STANDING_CACHE_GENERATION = 0
 class UserRecord(NamedTuple):
     """What a credential's owner holds now, from users.tsv (see user_record).
 
-    roles is None for a row that does not parse: inactive, and nothing to
-    read roles from.
+    roles and subscriptions are None for a row that does not parse:
+    inactive, and nothing to read them from.
     """
 
     active: bool
     roles: tuple[str, ...] | None
+    account_id: str | None = None
+    subscriptions: tuple[str, ...] | None = None
+
+
+class AccountRecord(NamedTuple):
+    """An account's current standing and subscriptions, from accounts.tsv."""
+
+    active: bool
+    subscriptions: tuple[str, ...]
 
 
 class SessionNotFoundError(LookupError):
@@ -659,7 +675,7 @@ def create_session(
     default_roles = user.roles if user is not None else ()
     if user is None:
         roles_from = ""
-    elif "roles" in payload:
+    elif "roles" in payload or "subscriptions" in payload:
         roles_from = ROLES_FROM_SESSION
     else:
         roles_from = ROLES_FROM_USER
@@ -799,17 +815,19 @@ def resolve_session_token(
     not only refuse new ones.  With require_known_user, a session naming a
     user with no row is refused too.
 
-    The roles on the returned session are the user's current ones (see
-    ROLES_FROM_*), read from users.tsv through the same stat cache, so a role
-    removed or granted applies on the next request.  A session whose user is
+    The roles, account and subscriptions on the returned session are the
+    user's current ones (see ROLES_FROM_*), read from users.tsv (and
+    accounts.tsv for the account's subscriptions) through the same stat
+    cache, so a role or subscription removed, or a move between accounts,
+    applies on the next request.  A session whose user is
     disabled, or was registered and no longer has a row, is ended here as
     well as refused (marked revoked, like a sign-out), so re-enabling or
     re-creating the user does not bring it back.  A row that does not parse
     refuses the session without ending it: that may be a typo being fixed.
 
-    Raises OSError when users.tsv cannot be read, or when it is missing and
-    the session is bound to a registered user: the caller answers 503 under
-    enforcement rather than guessing.
+    Raises OSError when users.tsv or accounts.tsv cannot be read, or when
+    users.tsv is missing and the session is bound to a registered user: the
+    caller answers 503 under enforcement rather than guessing.
     """
     if not token:
         return None
@@ -849,11 +867,32 @@ def resolve_session_token(
     current = record.roles or ()
     if session.roles_from == ROLES_FROM_USER:
         roles = current
+        account_id = record.account_id
+        subscriptions = _current_subscriptions(record, base_dir=base_dir)
     else:
         roles = tuple(role for role in session.roles if role in current)
-    if roles != session.roles:
-        session = replace(session, roles=roles)
+        account_id = session.account_id if session.account_id == record.account_id else None
+        subscriptions = ()
+        if session.subscriptions:
+            held = _current_subscriptions(record, base_dir=base_dir)
+            subscriptions = tuple(name for name in session.subscriptions if name in held)
+    if (roles, account_id, subscriptions) != (session.roles, session.account_id, session.subscriptions):
+        session = replace(session, roles=roles, account_id=account_id, subscriptions=subscriptions)
     return session
+
+
+def _current_subscriptions(record: UserRecord, *, base_dir: Path | str) -> tuple[str, ...]:
+    """The user's own subscriptions plus their account's, as create_session
+    merges them, from the rows as they are now.  An account that is missing
+    or not active contributes none.  Raises OSError when accounts.tsv cannot
+    be read."""
+    own = record.subscriptions or ()
+    if not record.account_id:
+        return own
+    account = _account_records(accounts_path(base_dir)).get(record.account_id)
+    if account is None or not account.active:
+        return own
+    return _merged_strings(own, account.subscriptions)
 
 
 def _end_session(
@@ -1075,7 +1114,17 @@ def _read_users(path: Path) -> list[IdentityUser]:
 
 
 def _user_standings(path: Path) -> dict[str, UserRecord]:
-    """user_id -> UserRecord for every row of users.tsv, cached by stat signature.
+    """user_id -> UserRecord for every row of users.tsv, cached by stat signature."""
+    return _stat_cached(path, _parse_user_standings)
+
+
+def _account_records(path: Path) -> dict[str, AccountRecord]:
+    """account_id -> AccountRecord for every row of accounts.tsv, cached the same way."""
+    return _stat_cached(path, _parse_account_records)
+
+
+def _stat_cached(path: Path, parse: Any) -> dict[str, Any]:
+    """parse(path), cached by the file's stat signature.
 
     The same scheme as _sessions_snapshot: stat before parse, re-parse when
     the signature moves, never cache a file young enough that a same-size
@@ -1086,7 +1135,7 @@ def _user_standings(path: Path) -> dict[str, UserRecord]:
         info = os.stat(path)
     except OSError:
         _drop_standing_cache(cache_key)
-        return _parse_user_standings(path)
+        return parse(path)
     signature = (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
     with _STANDING_CACHE_LOCK:
         cached = _STANDING_CACHE.get(cache_key)
@@ -1094,7 +1143,7 @@ def _user_standings(path: Path) -> dict[str, UserRecord]:
             return cached[1]
         generation = _STANDING_CACHE_GENERATION
     parsed_at = time.time_ns()
-    standings = _parse_user_standings(path)
+    standings = parse(path)
     racy = parsed_at - info.st_mtime_ns < _SESSION_CACHE_RACY_NS
     with _STANDING_CACHE_LOCK:
         if generation == _STANDING_CACHE_GENERATION and not racy:
@@ -1117,8 +1166,9 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
     """Read every row that names a user id, including rows _read_users skips.
 
     A row that fails to parse is inactive, not missing, and an id that appears
-    twice is active only if every one of its rows is, and holds only the roles
-    every one of its rows gives it.
+    twice is active only if every one of its rows is, holds only the roles and
+    subscriptions every one of its rows gives it, and has an account only if
+    every row names the same one.
     """
     if not path.exists():
         return {}
@@ -1133,17 +1183,59 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
                 continue
             try:
                 user = _user_from_row(row)
-                record = UserRecord(user.is_active(), user.roles)
+                record = UserRecord(user.is_active(), user.roles, user.account_id, user.subscriptions)
             except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
                 record = UserRecord(False, None)
             earlier = standings.get(user_id)
             if earlier is not None:
-                roles = None
-                if earlier.roles is not None and record.roles is not None:
-                    roles = tuple(role for role in earlier.roles if role in record.roles)
-                record = UserRecord(earlier.active and record.active, roles)
+                record = UserRecord(
+                    earlier.active and record.active,
+                    _both(earlier.roles, record.roles),
+                    earlier.account_id if earlier.account_id == record.account_id else None,
+                    _both(earlier.subscriptions, record.subscriptions),
+                )
             standings[user_id] = record
     return standings
+
+
+def _both(first: tuple[str, ...] | None, second: tuple[str, ...] | None) -> tuple[str, ...] | None:
+    """The names two rows for one id both give (None if either did not parse)."""
+    if first is None or second is None:
+        return None
+    return tuple(name for name in first if name in second)
+
+
+def _parse_account_records(path: Path) -> dict[str, AccountRecord]:
+    """Every row of accounts.tsv that names an account id.
+
+    A row that fails to parse is an inactive account with no subscriptions,
+    and an id that appears twice is active only if every one of its rows is,
+    with only the subscriptions every one of its rows gives it.
+    """
+    if not path.exists():
+        return {}
+    records: dict[str, AccountRecord] = {}
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            if not row:
+                continue
+            raw_id = row.get("account_id")
+            account_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            if not account_id:
+                continue
+            try:
+                account = _account_from_row(row)
+                record = AccountRecord(account.is_active(), account.subscriptions)
+            except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
+                record = AccountRecord(False, ())
+            earlier = records.get(account_id)
+            if earlier is not None:
+                record = AccountRecord(
+                    earlier.active and record.active,
+                    _both(earlier.subscriptions, record.subscriptions) or (),
+                )
+            records[account_id] = record
+    return records
 
 
 def _write_sessions(path: Path, sessions: Iterable[IdentitySession]) -> None:
@@ -1169,7 +1261,10 @@ def _write_accounts(path: Path, accounts: Iterable[IdentityAccount]) -> None:
         writer.writeheader()
         for account in accounts:
             writer.writerow(_account_to_row(account))
-    temp_path.replace(path)
+    try:
+        temp_path.replace(path)
+    finally:
+        _drop_standing_cache(str(path))
 
 
 def _write_users(path: Path, users: Iterable[IdentityUser]) -> None:
