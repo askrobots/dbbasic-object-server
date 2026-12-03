@@ -290,7 +290,11 @@ def POST(request):
                 {"kind": kind, "source": source, "token": token,
                  "sent_to": to, "sent_at": _now(), "opened_at": "",
                  "content_hash": object_documents.content_hash(model),
-                 "source_rev": object_records.compute_record_rev(record),
+                 # Keyed (client_record_rev), never the unkeyed fingerprint:
+                 # the sender reads this row, and an unkeyed hash of the
+                 # source would let them test guesses of its hidden fields.
+                 "source_rev": object_records.client_record_rev(
+                     collection, record, base_dir=base),
                  "snapshot": object_documents.snapshot_json(model),
                  "owner_id": user_id},
                 base_dir=base, actor=ACTOR, preserve_read_only=True)

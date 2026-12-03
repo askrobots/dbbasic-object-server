@@ -19,8 +19,9 @@ dates (sent on X; changed on Y) with a link to the current version at
 /d/{token}?v=current. The reader chooses which one they are looking at, and the
 page always says which one it is showing.
 
-Change detection compares object_records.compute_record_rev of the live record
-against the source_rev stamped when the document was sent. A content
+Change detection compares object_records.client_record_rev of the live record
+against the source_rev stamped when the document was sent (a row sent before
+0.1.3 holds compute_record_rev instead, which is still accepted). A content
 fingerprint rather than a timestamp: a record edited in the same second it was
 sent would slip past a timestamp comparison, and that is exactly the case where
 the two documents differ. When the source cannot be read at all (the row was
@@ -300,7 +301,11 @@ def GET(request):
     changed = False
     if live is not None:
         try:
-            changed = object_records.compute_record_rev(live) != stored_rev
+            collection = _text(row.get("source")).partition("/")[0]
+            # Rows sent before 0.1.3 hold the unkeyed fingerprint; either
+            # matching means the source is as it was sent.
+            changed = (object_records.client_record_rev(collection, live, base_dir=base) != stored_rev
+                       and object_records.compute_record_rev(live) != stored_rev)
         except Exception:
             changed = False
     changed_on = _changed_on(base, row.get("source")) if changed else ""

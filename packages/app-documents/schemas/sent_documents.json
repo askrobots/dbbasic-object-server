@@ -64,7 +64,7 @@
       "type": "text",
       "label": "Source Rev",
       "validation": {"max_length": 128},
-      "help": "object_records.compute_record_rev of the source record at the moment of sending. Comparing it to the live record's rev is how site_document knows the source has changed -- exact, and immune to the same-second edit a timestamp comparison would miss. Blank on a row whose source could not be read at send time, which reads as 'cannot tell' and shows no banner rather than a false one."
+      "help": "object_records.client_record_rev of the source record at the moment of sending: keyed with this box's secret, so whoever reads this row cannot test guesses of the source's hidden fields against it (rows sent before app-documents 0.1.3 hold the unkeyed compute_record_rev, still accepted). Comparing it to the live record's rev is how site_document knows the source has changed -- exact, and immune to the same-second edit a timestamp comparison would miss. Blank on a row whose source could not be read at send time, which reads as 'cannot tell' and shows no banner rather than a false one."
     },
     {
       "name": "snapshot",

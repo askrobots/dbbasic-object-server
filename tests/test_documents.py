@@ -431,6 +431,36 @@ def test_the_current_version_is_offered_but_never_substituted(
     assert f'href="/d/{token}"' in current
 
 
+def test_source_rev_is_keyed_so_its_reader_cannot_test_guesses_of_the_source(
+        tmp_path, monkeypatch):
+    """The sender reads the sent_documents row. An unkeyed hash of the whole
+    source row there would let them hash each guess of a field they may not
+    read on the source and compare."""
+    data_dir, objects_root = setup_env(tmp_path, monkeypatch)
+    make_order(data_dir)
+    send(objects_root)
+    order = object_records.get_collection_record("orders", "ord-1", base_dir=data_dir)
+    stored = sent_rows(data_dir)[0]["source_rev"]
+    assert stored != object_records.compute_record_rev(order)
+    assert stored == object_records.client_record_rev("orders", order, base_dir=data_dir)
+
+
+def test_a_document_sent_before_the_keyed_rev_still_reads_as_unchanged(
+        tmp_path, monkeypatch):
+    data_dir, objects_root = setup_env(tmp_path, monkeypatch)
+    make_order(data_dir)
+    token = send(objects_root)["link"].rsplit("/", 1)[1]
+    order = object_records.get_collection_record("orders", "ord-1", base_dir=data_dir)
+    object_records.update_collection_record(
+        "sent_documents", sent_rows(data_dir)[0]["id"],
+        {"source_rev": object_records.compute_record_rev(order)},
+        base_dir=data_dir, actor="test")
+    assert "was changed" not in open_link(objects_root, token)["body"]
+    object_records.update_collection_record(
+        "orders", "ord-1", {"total_cents": "4500"}, base_dir=data_dir, actor="test")
+    assert "This document was changed on 20" in open_link(objects_root, token)["body"]
+
+
 def test_an_unchanged_source_shows_no_banner_at_all(tmp_path, monkeypatch):
     """A banner on an unchanged document would teach people to ignore it."""
     data_dir, objects_root = setup_env(tmp_path, monkeypatch)
@@ -789,7 +819,7 @@ def test_the_operators_own_printable_is_told_quietly_and_off_the_paper(
 def test_the_package_manifest_declares_its_door_routes_and_permissions():
     manifest = json.loads(
         (PACKAGES / "app-documents" / "dbbasic-package.json").read_text())
-    assert manifest["version"] == "0.1.2"   # 0.1.2: send_document asks object_access too
+    assert manifest["version"] == "0.1.3"   # 0.1.3: source_rev is the keyed client rev
     assert [entry["id"] for entry in manifest["nav"]] == ["documents"]
     assert manifest["nav"][0]["group"] == "Work"
 
