@@ -20,6 +20,34 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A customer could settle their own complaint and credit their own wallet
+
+Resolving a dispute can refund a payment or put credit in a customer's wallet.
+Every signed-in user was allowed to run that action, and the only other check
+was that the dispute was theirs, which a customer passes for their own
+complaint. The action now checks for itself that the caller is staff (cashier,
+shift lead, manager or owner, or an administrator) before it looks anything
+up, and it refuses everyone but administrators when no rule names a staff role.
+A business whose operator resolved disputes without holding one of those roles
+needs to give that person the role (c9970ce). Reinstall app-disputes.
+
+### Store credit could be issued into a wallet held in another currency
+
+A dispute credit was written into the customer's wallet as a plain number of
+minor units, without comparing the order's currency with the wallet's. Five
+dollars credited to a wallet held in another denomination would have been a
+different amount of money. The action now refuses when the two differ, or when
+the wallet's denomination cannot be read; nothing is issued and the dispute
+stays open (df46abd). The help text for a dispute's customer email said it was
+copied from the order; it is typed by whoever opens the dispute, and the text
+now says so (7e711e7).
+
+### Who counted the cash could be rewritten
+
+The `counted_by` field on a cash count could be set through the record API, so
+a count could be filed under another person's name. It is now set only by the
+count action, which stamps the signed-in user (0eb7a36). Reinstall app-banking.
+
 ### For people who build on it: the tests can run in about a quarter of the time
 
 The full test run took seven to eight minutes on a laptop in one process.
