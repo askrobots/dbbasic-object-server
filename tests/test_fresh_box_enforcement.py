@@ -248,7 +248,7 @@ def test_identity_source_only_box_still_starts(tmp_path, monkeypatch):
     monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, "box-test.example")
     object_permission_store.replace_policy(
         {"access_mode": "registered",
-         "rules": [{"effect": "allow", "principal": "authenticated", "actions": ["read"],
+         "rules": [{"effect": "allow", "principal": "registered", "actions": ["read"],
                     "collection": "contacts"}]},
         base_dir=data_dir,
     )

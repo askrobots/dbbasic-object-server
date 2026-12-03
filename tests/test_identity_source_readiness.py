@@ -45,7 +45,7 @@ def enforced(tmp_path, monkeypatch):
         {
             "access_mode": "registered",
             "rules": [
-                {"effect": "allow", "principal": "authenticated", "actions": ["read"],
+                {"effect": "allow", "principal": "registered", "actions": ["read"],
                  "collection": "contacts"}
             ],
         },

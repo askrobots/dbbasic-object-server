@@ -154,10 +154,41 @@ def replace_policy(
     payload: dict[str, Any],
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> object_permissions.PermissionPolicy:
-    """Validate and persist a JSON-compatible policy payload."""
+    """Validate and persist a policy an operator wrote (PUT /permissions/
+    policy, the starter policy).
+
+    A save is held to DRON before anything is written: a policy with a key
+    the engine would drop, or a rule the package check refuses, raises
+    object_permissions.PolicyDeclarationError (a ValueError) naming each
+    rule and key. Rules the stored policy already holds, read the same way,
+    are not judged again (object_permissions.policy_declaration_problems),
+    so a policy GET /permissions/policy returned always saves back.
+    """
+    object_permissions.check_policy_declaration(payload, stored_rules=stored_rule_payloads(base_dir))
     policy = object_permissions.policy_from_dict(payload)
     save_policy(policy, base_dir=base_dir)
     return policy
+
+
+def read_stored_payload(base_dir: Path | str = DEFAULT_DATA_DIR) -> Any:
+    """The stored policy file as JSON, or None when it is missing, cannot be
+    read or is not JSON (load_policy reports those). Never raises."""
+    try:
+        path = policy_path(base_dir)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def stored_rule_payloads(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[Any]:
+    """The rules of the stored policy as written, or [] when there are none
+    to read. A save does not judge these again."""
+    payload = read_stored_payload(base_dir)
+    rules = payload.get("rules") if isinstance(payload, dict) else None
+    return list(rules) if isinstance(rules, list) else []
+
 
 
 #: The staff roles a business assigns (decision 5, owner, 2026-11-30): keep

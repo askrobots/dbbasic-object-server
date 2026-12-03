@@ -6564,7 +6564,12 @@ def test_permissions_policy_put_rejects_invalid_policy(tmp_path, monkeypatch):
 
     assert status == 400
     assert payload["status"] == "error"
-    assert "Permission access_mode must be one of:" in payload["error"]
+    assert "access_mode 'unknown' is not one of" in payload["error"]
+    assert payload["problems"] == [{
+        "index": None, "package": None, "key": "access_mode",
+        "message": "access_mode 'unknown' is not one of password, private, public, registered, "
+                   "role_based, subscription",
+    }]
 
 
 def test_permissions_check_uses_persisted_policy(tmp_path, monkeypatch):

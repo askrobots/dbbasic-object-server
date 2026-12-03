@@ -7,6 +7,7 @@ but clients should not be trusted to enforce them.
 from __future__ import annotations
 
 import difflib
+import json
 import math
 import re
 from dataclasses import dataclass, field, replace
@@ -633,6 +634,182 @@ def _check_filter_condition(condition: Mapping[str, Any], *, where: str) -> None
             return
         raise ValueError(f"{where}: op {op!r} with null matches no row")
     _check_filter_operand(value, where=f"{where}.value")
+
+
+# --- what an operator may SAVE as the deployment's policy ---------------------
+#
+# The deployment policy (data/permissions/policy.json, dron/dron-policy.schema
+# .json) has two moments, held to different standards:
+#
+#   - SAVING it (PUT /permissions/policy, object_permission_store.replace_
+#     policy) is a new write by an operator, so it is held to DRON the way a
+#     package's rules file is: the same check_rule_declaration for every rule
+#     the operator wrote, plus the policy's own keys. Rules already in the
+#     stored policy are not re-judged (see policy_declaration_problems), so a
+#     policy the server produced always saves back.
+#   - READING the stored file stays lenient (policy_from_dict, rule_from_
+#     dict): a box never stops serving, and never changes a decision, over
+#     its own file. stored_policy_findings says what the engine is doing with
+#     each such mistake, for /admin/status, /permissions/status, /permissions/
+#     unshipped and the startup log.
+
+POLICY_KEYS = frozenset({"$schema", "access_mode", "roles", "user_roles", "admin_roles", "rules"})
+
+_PROBE_RULE = {"effect": "allow", "principal": "public", "actions": ["read"]}
+
+
+class PolicyDeclarationError(ValueError):
+    """A policy an operator is saving that DRON refuses. `problems` holds one
+    dict per mistake: index (the rule's position, None for the policy's own
+    keys), package (the rule's tag or None), key and message."""
+
+    def __init__(self, problems: list[dict[str, Any]]):
+        self.problems = problems
+        shown = "; ".join(_problem_text(problem) for problem in problems[:5])
+        more = f"; and {len(problems) - 5} more" if len(problems) > 5 else ""
+        super().__init__(
+            f"Permission policy refused, nothing was saved: {shown}{more}. "
+            "A saved policy is held to DRON (dron/dron-policy.schema.json, docs/dron.md)."
+        )
+
+
+def _problem_text(problem: Mapping[str, Any]) -> str:
+    return f"{_where(problem)}: {problem['message']}"
+
+
+def _where(problem: Mapping[str, Any]) -> str:
+    if problem.get("index") is None:
+        return "policy" if not problem.get("key") else f"policy key {problem['key']!r}"
+    package = f" (package {problem['package']})" if problem.get("package") else ""
+    return f"rule {problem['index']}{package}"
+
+
+def rule_declaration_problems(payload: Any) -> list[tuple[str, str]]:
+    """(key, message) for every key of one rule that check_rule_declaration
+    refuses; empty exactly when check_rule_declaration accepts the rule.
+
+    Each key is checked alone (on an otherwise minimal rule) by the very
+    same check, so a rule with several mistakes reports each of them rather
+    than the first."""
+    if not isinstance(payload, Mapping):
+        return [("", "a rule must be an object")]
+    problems: list[tuple[str, str]] = []
+    for key in ("effect", "principal", "actions"):
+        if key not in payload:
+            problems.append((key, f"'{key}' is required"))
+    for key, value in payload.items():
+        probe = {**_PROBE_RULE, key: value}
+        try:
+            check_rule_declaration(probe)
+        except ValueError as exc:
+            problems.append((str(key), str(exc)))
+    if not problems:
+        try:
+            check_rule_declaration(payload)
+        except ValueError as exc:  # a check across keys, if one is ever added
+            problems.append(("", str(exc)))
+    return problems
+
+
+def _policy_key_problems(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """(key, message) for the policy's own keys (everything but the rules)."""
+    problems: list[tuple[str, str]] = []
+    for key in payload:
+        if key not in POLICY_KEYS:
+            problems.append((str(key), f"unknown key {key!r}{did_you_mean(str(key), POLICY_KEYS)}"))
+    if "$schema" in payload and not isinstance(payload["$schema"], str):
+        problems.append(("$schema", "'$schema' must be text"))
+    if "access_mode" in payload and payload["access_mode"] not in ACCESS_MODES:
+        mode = payload["access_mode"]
+        hint = did_you_mean(mode, ACCESS_MODES) if isinstance(mode, str) and mode else ""
+        problems.append(("access_mode", f"access_mode {mode!r} is not one of "
+                                        f"{', '.join(sorted(ACCESS_MODES))}{hint}"))
+    roles = payload.get("roles", {})
+    if not isinstance(roles, Mapping) or not all(
+        isinstance(name, str) and name and isinstance(meta, Mapping) for name, meta in roles.items()
+    ):
+        problems.append(("roles", "'roles' must be an object of role name: {display metadata}"))
+    user_roles = payload.get("user_roles", {})
+    if not isinstance(user_roles, Mapping):
+        problems.append(("user_roles", "'user_roles' must be an object of user id: [role names]"))
+    else:
+        bad = sum(1 for user, held in user_roles.items() if not (
+            isinstance(user, str) and user and _is_name_list(held)))
+        if bad:
+            problems.append(("user_roles", f"{bad} user(s) have roles that are not a list of "
+                                           "role names, each written once as text"))
+    if "admin_roles" in payload and not _is_name_list(payload["admin_roles"]):
+        problems.append(("admin_roles", "'admin_roles' must be a list of role names, each written once as text"))
+    rules = payload.get("rules", [])
+    if not isinstance(rules, list):
+        problems.append(("rules", "'rules' must be a list"))
+    return problems
+
+
+def _is_name_list(value: Any) -> bool:
+    return (isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+            and len(set(value)) == len(value))
+
+
+def canonical_rule_key(payload: Any) -> str | None:
+    """The rule as the engine reads it, as one comparable string, or None
+    when the engine cannot read it. Two rules with the same key decide the
+    same things."""
+    try:
+        rule = rule_from_dict(payload)
+    except (ValueError, TypeError):
+        return None
+    return json.dumps(rule_to_dict(rule), sort_keys=True, separators=(",", ":"), default=str)
+
+
+def policy_declaration_problems(
+    payload: Any,
+    *,
+    stored_rules: Iterable[Any] = (),
+) -> list[dict[str, Any]]:
+    """Every mistake in a policy an operator is saving that DRON refuses.
+
+    `stored_rules` are the rules of the policy being replaced, as stored. A
+    rule the engine reads exactly as it reads one of them (same canonical_
+    rule_key) is not judged again: it is not something the operator just
+    wrote, and the save must not fail over it -- GET /permissions/policy then
+    PUT back unchanged always saves, on a box carrying package rules from
+    an older release as much as on a new one. Such a rule is reported at
+    read instead (stored_policy_findings). A rule carrying a key the engine
+    does not know is always judged: saving it would drop the key silently,
+    which is the mistake this check exists for.
+    """
+    if not isinstance(payload, Mapping):
+        return [{"index": None, "package": None, "key": "", "message": "a policy must be an object"}]
+    problems = [
+        {"index": None, "package": None, "key": key, "message": message}
+        for key, message in _policy_key_problems(payload)
+    ]
+    rules = payload.get("rules", [])
+    if not isinstance(rules, list):
+        return problems
+    kept = {key for key in (canonical_rule_key(rule) for rule in stored_rules) if key is not None}
+    for index, rule in enumerate(rules):
+        if (isinstance(rule, Mapping) and set(rule) <= RULE_KEYS
+                and canonical_rule_key(rule) in kept):
+            continue
+        package = rule.get("package") if isinstance(rule, Mapping) else None
+        for key, message in rule_declaration_problems(rule):
+            problems.append({
+                "index": index,
+                "package": package if isinstance(package, str) else None,
+                "key": key,
+                "message": message,
+            })
+    return problems
+
+
+def check_policy_declaration(payload: Any, *, stored_rules: Iterable[Any] = ()) -> None:
+    """Raise PolicyDeclarationError (a ValueError) for a policy an operator
+    may not save; see policy_declaration_problems."""
+    problems = policy_declaration_problems(payload, stored_rules=stored_rules)
+    if problems:
+        raise PolicyDeclarationError(problems)
 
 
 ON_BEHALF_PRINCIPAL_PREFIXES = ("role:", "user:")

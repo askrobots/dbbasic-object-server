@@ -1356,6 +1356,7 @@ def _documented_policies():
 def test_every_policy_the_docs_print_validates(policy):
     assert not schema_errors(policy, POLICY_SCHEMA)
     assert policy_engine_refuses(policy) is None
+    assert object_permissions.policy_declaration_problems(policy) == []
 
 
 def test_the_docs_print_policies_for_this_test_to_read():
@@ -1406,17 +1407,18 @@ POLICY_BOTH_ACCEPT = [
     ("an on_behalf staff grant", _rule(principal="role:clerk", actions=["create"], on_behalf=True)),
 ]
 
-# (label, policy, which side is right and why) where the engine accepts what
-# the schema refuses. The engine reads its own stored policy leniently on
-# purpose (object_permissions.rule_from_dict); the schema is the definition.
-# Several of these are not harmless, and are the reason to run an operator's
-# policy through the schema before saving it:
-#   - a rule key spelt wrong is dropped, so a misspelt row_filter turns an
-#     allow into one covering EVERY row, and a deny with an unknown
-#     principal, a $-variable that is not one or an expiry that is not a date
-#     is silently never applied;
-#   - the same file as a package's rules.json is refused at install (the
-#     package loader holds a declaration to the schema).
+# (label, policy, which side is right and why) where the engine's READING
+# accepts what the schema refuses. The schema is right in every case, and
+# since the save check every one is refused when an operator SAVES it
+# (object_permissions.check_policy_declaration, through PUT /permissions/
+# policy): a rule key spelt wrong used to be dropped, so a misspelt
+# row_filter turned an allow into one covering EVERY row, and a deny with an
+# unknown principal, a $-variable that is not one or an expiry that is not a
+# date was silently never applied. They stay on this list, not the both-
+# refuse one, because READING a stored file stays lenient on purpose: a box
+# never stops serving, or changes a decision, over its own file. It reports
+# each instead (object_permissions.stored_policy_findings). The two tests
+# below the list pin both halves.
 POLICY_ENGINE_LAXER = [
     ("an access mode left null", _policy(access_mode=None), "schema right, harmless: read as role_based, so say role_based"),
     ("an access mode left blank", _policy(access_mode=""), "schema right, harmless: read as role_based"),
@@ -1443,6 +1445,7 @@ POLICY_ENGINE_LAXER = [
 def test_a_bad_policy_is_refused_by_the_engine_and_by_the_schema(label, policy):
     assert policy_engine_refuses(policy) is not None, "the engine accepts this now: move it to the lenient list"
     assert schema_errors(policy, POLICY_SCHEMA)
+    # A save runs the DRON check and then the engine's reading, so both refuse it there too.
 
 
 @pytest.mark.parametrize("label,policy", POLICY_BOTH_ACCEPT, ids=[c[0] for c in POLICY_BOTH_ACCEPT])
@@ -1460,9 +1463,23 @@ def test_where_the_engine_reads_a_stored_policy_more_loosely_than_the_schema_the
         assert policy_engine_refuses(policy) is None, "the engine refuses this now: move it to the list both refuse"
 
 
+@pytest.mark.parametrize("label,policy,why", POLICY_ENGINE_LAXER, ids=[c[0] for c in POLICY_ENGINE_LAXER])
+def test_what_the_engine_reads_loosely_is_refused_at_save(label, policy, why):
+    """The save check refuses all of them (and only what the schema refuses:
+    see the both-accept test below); a stored file holding one is read as
+    before."""
+    assert object_permissions.policy_declaration_problems(copy.deepcopy(policy))
+
+
+@pytest.mark.parametrize("label,policy", POLICY_BOTH_ACCEPT, ids=[c[0] for c in POLICY_BOTH_ACCEPT])
+def test_a_policy_the_schema_accepts_passes_the_save_check(label, policy):
+    assert object_permissions.policy_declaration_problems(copy.deepcopy(policy)) == []
+
+
 def test_a_stored_policy_with_a_misspelt_rule_key_is_still_read_as_it_always_was():
-    """Pinned so nobody tightens the stored-policy reading by accident: this
-    task describes the policy, it does not change how a box loads its own."""
+    """Pinned so nobody tightens the stored-policy reading by accident: a
+    save refuses this, but a box loads its own file as it always did (and
+    reports the mistake; tests/test_policy_strict_save.py)."""
     policy = object_permissions.policy_from_dict(_rule(rowfilter={"owner_id": "$user_id"}))
     assert policy.rules[0].row_filter == {}
 

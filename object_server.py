@@ -5664,6 +5664,15 @@ async def _handle_permissions_policy(
             payload = _parse_json_body(body)
             policy_payload = _policy_payload_from_request(payload)
             policy = object_permission_store.replace_policy(policy_payload, _data_dir())
+        except object_permissions.PolicyDeclarationError as exc:
+            # Held to DRON at save: each mistake by rule index, package tag
+            # and key, so a console can point at it. Nothing was written.
+            await _send_json(
+                send,
+                {"status": "error", "error": str(exc), "problems": exc.problems},
+                status=400,
+            )
+            return
         except ValueError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
