@@ -190,6 +190,18 @@ def stored_rule_payloads(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[Any]:
     return list(rules) if isinstance(rules, list) else []
 
 
+def stored_policy_findings(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """What the engine does today with each DRON mistake in the stored
+    policy file (object_permissions.stored_policy_findings). Report only:
+    load_policy reads the file exactly as before. Never raises."""
+    payload = read_stored_payload(base_dir)
+    if payload is None:
+        return []
+    try:
+        return object_permissions.stored_policy_findings(payload)
+    except Exception:  # noqa: BLE001 -- a report must never take a route down
+        return []
+
 
 #: The staff roles a business assigns (decision 5, owner, 2026-11-30): keep
 #: `registered` = customer and role:manager = staff; cashier and bookkeeper

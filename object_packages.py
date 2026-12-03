@@ -2962,6 +2962,10 @@ def unshipped_permission_rules(
         "policy_rules": len(policy.rules),
         "installed_packages": installed,
         "wide_rules": wide_permission_rules(policy),
+        # DRON mistakes in the stored file the engine reads loosely (a key it
+        # ignores, a deny that never applies): object_permissions.stored_
+        # policy_findings. Indexes are positions in GET /permissions/policy.
+        "findings": object_permission_store.stored_policy_findings(base),
         "warnings": warnings,
     }
 

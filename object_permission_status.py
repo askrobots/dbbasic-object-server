@@ -7,6 +7,7 @@ from typing import Any, Mapping
 
 import object_identity
 import object_permission_store
+import object_permissions
 
 
 def build_permissions_status(
@@ -17,7 +18,7 @@ def build_permissions_status(
 ) -> dict[str, Any]:
     """Return a read-only summary of permission rollout readiness."""
     identity = identity_status(base_dir=base_dir)
-    policy = policy_status(base_dir=base_dir)
+    policy = policy_status(base_dir=base_dir, with_findings=True)
     readiness = readiness_status(policy, identity=identity, permissions=permissions)
     warnings = status_warnings(
         permissions=permissions,
@@ -72,8 +73,12 @@ def identity_status(*, base_dir: Path | str) -> dict[str, Any]:
     }
 
 
-def policy_status(*, base_dir: Path | str) -> dict[str, Any]:
-    """Return a compact summary of the active permission policy."""
+def policy_status(*, base_dir: Path | str, with_findings: bool = False) -> dict[str, Any]:
+    """Return a compact summary of the active permission policy.
+
+    `findings` (the stored file's DRON mistakes) is computed only when asked
+    for: it reads the file again, and the readiness checks that also call
+    this do not need it."""
     try:
         policy_file_exists = object_permission_store.policy_path(base_dir).exists()
     except (OSError, ValueError) as exc:
@@ -108,6 +113,11 @@ def policy_status(*, base_dir: Path | str) -> dict[str, Any]:
         "temporary_rules": sum(
             1 for rule in rules if rule.valid_from is not None or rule.expires_at is not None
         ),
+        # DRON mistakes in the stored file the engine reads loosely, each with
+        # what the engine does with it today and how to fix it; `serious` ones
+        # make the policy allow more than written. Report only: nothing here
+        # changes a decision (object_permissions.stored_policy_findings).
+        "findings": object_permission_store.stored_policy_findings(base_dir) if with_findings else [],
     }
 
 
@@ -280,6 +290,20 @@ def status_warnings(
             "Role-based policy has no allow grants; non-admin traffic is denied "
             "(save a policy with PUT /permissions/policy, or install packages)."
         )
+    if policy["valid"]:
+        findings = policy.get("findings") or []
+        for finding in findings:
+            if finding["serious"]:
+                warnings.append(
+                    "Permission policy allows more than written, "
+                    f"{object_permissions.finding_text(finding)}."
+                )
+        smaller = sum(1 for finding in findings if not finding["serious"])
+        if smaller:
+            warnings.append(
+                f"Permission policy has {smaller} smaller mistake(s) the engine reads loosely; "
+                "see policy.findings."
+            )
     if policy["valid"] and policy["access_mode"] == "public":
         warnings.append("Public access mode allows read/execute without identity.")
     if policy["valid"] and policy["access_mode"] == "password":
@@ -371,6 +395,7 @@ def _empty_policy_status(*, error: str, policy_file_exists: bool) -> dict[str, A
         "collections": [],
         "objects": [],
         "temporary_rules": 0,
+        "findings": [],
     }
 
 

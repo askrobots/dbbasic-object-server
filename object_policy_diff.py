@@ -98,7 +98,22 @@ def restore_policy_diff(
     snapshot = _parse_policy(snapshot_policy_raw, where="the snapshot's policy")
     current_fields = _field_permissions(live_schemas_raw, where="live")
     snapshot_fields = _field_permissions(snapshot_schemas_raw, where="snapshot")
-    return compute_policy_diff(current, snapshot, current_fields, snapshot_fields)
+    diff = compute_policy_diff(current, snapshot, current_fields, snapshot_fields)
+    # A restore puts a stored file back; it is not refused for DRON mistakes
+    # (a box reads its own files as it always did), but the preview says
+    # which the restored file holds and what the engine will do with each,
+    # because the comparison above sees only the engine's reading of it.
+    diff["findings"] = _snapshot_findings(snapshot_policy_raw)
+    return diff
+
+
+def _snapshot_findings(raw: str | None) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    try:
+        return object_permissions.stored_policy_findings(json.loads(raw))
+    except ValueError:  # _parse_policy has already refused anything worse
+        return []
 
 
 def _archive_policy_sources(backup_path: Path | str) -> tuple[str | None, dict[str, str]]:
@@ -473,8 +488,10 @@ def policy_diff_hash(diff: Mapping[str, Any], **binding: Any) -> str:
 
 def format_policy_diff(diff: Mapping[str, Any]) -> str:
     """The difference as text for a terminal, loosening first and marked."""
+    findings = _format_findings(diff.get("findings") or [])
     if not diff.get("changed"):
-        return "Policy difference: none (the restore does not change who may do what)."
+        return "\n".join(["Policy difference: none (the restore does not change who may do what)."]
+                         + findings)
     counts = diff["counts"]
     lines = [
         "Policy difference (now -> after the restore): "
@@ -493,4 +510,15 @@ def format_policy_diff(diff: Mapping[str, Any]) -> str:
             mark = marks.get(change["kind"], "*")
             label = change["kind"].replace("_", " ")
             lines.append(f"  {mark} [{label}] {change['text']}")
-    return "\n".join(lines)
+    return "\n".join(lines + findings)
+
+
+def _format_findings(findings: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not findings:
+        return []
+    lines = [f"The restored policy file has {len(findings)} DRON mistake(s) the engine reads "
+             "loosely (a save would refuse them; the restore keeps them as written):"]
+    for finding in findings:
+        mark = "!" if finding.get("serious") else "*"
+        lines.append(f"  {mark} {object_permissions.finding_text(finding)}")
+    return lines

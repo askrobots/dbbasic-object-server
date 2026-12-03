@@ -218,6 +218,8 @@ def test_round_trip_on_a_box_with_every_shipped_package_installed(tmp_path, monk
     stored = json.loads(box.file_text())
     assert len({rule.get("package") for rule in stored["rules"]}) > 20
     _round_trip(box)
+    # Nothing to report either: every shipped rule is DRON.
+    assert object_permission_store.stored_policy_findings(box.data) == []
 
 
 # Rules an older box may hold that today's check refuses. None is something
@@ -263,3 +265,114 @@ def test_round_trip_keeps_old_package_rules_after_an_install(tmp_path, monkeypat
     object_packages.install_package("app-notes", root=PACKAGES_ROOT, base_dir=box.data,
                                     object_roots=[box.objects])
     _round_trip(box)
+
+
+# ---- B. reading: decisions unchanged, findings reported ---------------------
+
+
+def test_a_hand_written_typo_still_decides_as_before_and_is_reported(tmp_path, monkeypatch, capsys):
+    box = Box(tmp_path, monkeypatch)
+    box.write_by_hand(policy(TYPO))
+    reference = object_permissions.PermissionPolicy(
+        access_mode="role_based",
+        rules=(object_permissions.rule_from_dict({k: v for k, v in TYPO.items() if k != "rowfilter"}),))
+
+    # Decisions: exactly the engine's old reading (the filter dropped), so
+    # the sales user still reads every row, through the HTTP app too.
+    assert object_permission_store.load_policy(box.data) == reference
+    assert box.sales_sees() == ["c1", "c2"]
+
+    # Reported where an operator looks.
+    status, admin_status = box.call("/admin/status", headers=box.admin)
+    assert status == 200
+    [alert] = [a for a in admin_status["alerts"] if "Permission policy file has" in a]
+    assert "rule 0 key 'rowfilter'" in alert
+    assert "this allow applies to every row" in alert
+    assert "rename it to 'row_filter'" in alert
+    assert "Nothing was changed" in alert
+
+    status, permissions = box.call("/permissions/status", headers=box.admin)
+    [finding] = permissions["policy"]["findings"]
+    assert finding["serious"] is True and finding["index"] == 0 and finding["key"] == "rowfilter"
+    assert any("rule 0 key 'rowfilter'" in w for w in permissions["warnings"])
+
+    status, unshipped = box.call("/permissions/unshipped", headers=box.admin)
+    assert status == 200 and unshipped["findings"] == [finding]
+
+    object_server._note_policy_findings()
+    log = capsys.readouterr().err
+    assert "SERIOUS permission policy mistake, rule 0 key 'rowfilter'" in log
+
+    # None of it repeats the rule's reason text (unshipped shows the rule whole).
+    surfaces = [alert, json.dumps(permissions["warnings"]), json.dumps(finding), log]
+    assert not any(REASON in text for text in surfaces)
+    assert any(REASON in json.dumps(entry) for entry in unshipped["rules"])
+
+    # And still deciding as before after all that reading.
+    assert box.sales_sees() == ["c1", "c2"]
+
+
+@pytest.mark.parametrize("deny_rule,key", [
+    ({"principal": "sales"}, "principal"),
+    ({"expires_at": "next week"}, "expires_at"),
+    ({"row_filter": {"owner_id": "$userid"}}, "row_filter"),
+])
+def test_a_deny_that_never_applies_is_reported_as_serious_and_still_never_applies(
+        tmp_path, monkeypatch, deny_rule, key):
+    box = Box(tmp_path, monkeypatch)
+    grant = {k: v for k, v in OWN_ROWS.items() if k != "row_filter"}  # every row
+    deny = {"effect": "deny", "principal": "role:sales", "actions": ["read"],
+            "collection": "contacts", "reason": REASON, **deny_rule}
+    box.write_by_hand(policy(grant, deny))
+    assert box.sales_sees() == ["c1", "c2"]  # the deny is off, as it always was
+
+    [finding] = object_permission_store.stored_policy_findings(box.data)
+    assert (finding["index"], finding["key"], finding["serious"]) == (1, key, True)
+    assert "this deny never applies" in finding["today"]
+    status, admin_status = box.call("/admin/status", headers=box.admin)
+    assert any(f"rule 1 key '{key}'" in alert for alert in admin_status["alerts"])
+
+
+def test_a_mistake_that_does_not_widen_is_reported_but_not_as_serious(tmp_path, monkeypatch):
+    box = Box(tmp_path, monkeypatch)
+    box.write_by_hand(policy({**OWN_ROWS, "effect": "ALLOW"}))
+    assert box.sales_sees() == ["c1"]
+    [finding] = object_permission_store.stored_policy_findings(box.data)
+    assert finding["serious"] is False and finding["today"] == "read as 'allow'"
+    status, admin_status = box.call("/admin/status", headers=box.admin)
+    [alert] = [a for a in admin_status["alerts"] if "Permission policy file has" in a]
+    assert "none widens access" in alert
+
+
+def test_a_clean_policy_has_no_findings_and_no_alert(tmp_path, monkeypatch):
+    box = Box(tmp_path, monkeypatch)
+    box.write_by_hand(policy(OWN_ROWS))
+    assert object_permission_store.stored_policy_findings(box.data) == []
+    status, admin_status = box.call("/admin/status", headers=box.admin)
+    assert not any("Permission policy file has" in alert for alert in admin_status["alerts"])
+
+
+def test_a_restore_preview_names_the_mistakes_in_the_policy_it_would_put_back(tmp_path):
+    """A restore is not refused for them (it puts the box's own file back),
+    but the preview compares only the engine's reading, where a dropped key
+    is invisible; the findings say what that reading hides."""
+    import io
+    import tarfile
+
+    import object_policy_diff
+
+    data = tmp_path / "data"
+    object_permission_store.replace_policy(policy(OWN_ROWS), data)
+    archive = tmp_path / "snapshot.tar.gz"
+    raw = json.dumps(policy(TYPO)).encode("utf-8")
+    with tarfile.open(archive, "w:gz") as tar:
+        member = tarfile.TarInfo(object_policy_diff.POLICY_MEMBER)
+        member.size = len(raw)
+        tar.addfile(member, io.BytesIO(raw))
+
+    diff = object_policy_diff.restore_policy_diff(archive, data)
+    [finding] = diff["findings"]
+    assert (finding["index"], finding["key"], finding["serious"]) == (0, "rowfilter", True)
+    text = object_policy_diff.format_policy_diff(diff)
+    assert "! rule 0 key 'rowfilter': the engine ignores this key, so this allow applies to every row" in text
+    assert REASON not in text

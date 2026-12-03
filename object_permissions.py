@@ -655,7 +655,19 @@ def _check_filter_condition(condition: Mapping[str, Any], *, where: str) -> None
 
 POLICY_KEYS = frozenset({"$schema", "access_mode", "roles", "user_roles", "admin_roles", "rules"})
 
+# Keys that NARROW an allow rule: dropping one (a misspelling the engine
+# ignores) makes the allow apply more widely than written. What it then does:
+_NARROWING_RULE_KEYS = {
+    "row_filter": "to every row, not only the rows the filter was meant to pick",
+    "collection": "to every collection",
+    "object_id": "to every object",
+    "fields": "to every field of a row",
+    "denied_fields": "without hiding any field",
+    "valid_from": "from now on, not from the date given",
+    "expires_at": "for ever, not until the date given",
+}
 _PROBE_RULE = {"effect": "allow", "principal": "public", "actions": ["read"]}
+_NAMES_ARE = "letters, digits and underscores"
 
 
 class PolicyDeclarationError(ValueError):
@@ -810,6 +822,136 @@ def check_policy_declaration(payload: Any, *, stored_rules: Iterable[Any] = ()) 
     problems = policy_declaration_problems(payload, stored_rules=stored_rules)
     if problems:
         raise PolicyDeclarationError(problems)
+
+
+def stored_policy_findings(payload: Any) -> list[dict[str, Any]]:
+    """What the engine does today with each DRON mistake in a STORED policy.
+
+    Changes nothing: the box keeps reading the file exactly as before
+    (policy_from_dict). Each finding names the rule (index, package tag),
+    the key, the check's message, `today` (what the engine does with it, in
+    plain words), `fix`, and `serious` -- True when the mistake makes the
+    policy allow MORE than written: a key that narrows an allow is ignored,
+    a deny can never apply, or the rules list itself is ignored. Never
+    carries a rule's `reason` text or a user id. Empty for a policy the
+    engine refuses outright (the policy-invalid alert covers that).
+    """
+    try:
+        policy_from_dict(payload)
+    except (ValueError, TypeError):
+        return []
+    findings = []
+    for problem in policy_declaration_problems(payload):
+        rule = None
+        if problem["index"] is not None:
+            rule = payload["rules"][problem["index"]]
+        serious, today, fix = _explain_problem(problem, rule)
+        findings.append({**problem, "serious": serious, "today": today, "fix": fix})
+    findings.sort(key=lambda finding: not finding["serious"])
+    return findings
+
+
+def finding_text(finding: Mapping[str, Any]) -> str:
+    """One line for a log or an alert: where, which key, what happens, how
+    to fix it. Built from the finding's own fields only."""
+    key = f" key {finding['key']!r}" if finding.get("key") and finding.get("index") is not None else ""
+    return f"{_where(finding)}{key}: {finding['today']}; {finding['fix']}"
+
+
+def _explain_problem(problem: Mapping[str, Any], rule: Any) -> tuple[bool, str, str]:
+    """(serious, today, fix) for one problem of a policy the engine reads."""
+    key = problem["key"]
+    message = problem["message"]
+    if rule is None:
+        return _explain_policy_key(key, message)
+    effect = str(rule.get("effect", "")).lower()
+    deny = effect == "deny"
+    value = rule.get(key)
+    if key not in RULE_KEYS:
+        match = difflib.get_close_matches(key, sorted(RULE_KEYS), n=1, cutoff=0.6)
+        closest = match[0] if match else None
+        fix = (f"rename it to {closest!r}" if closest else f"remove {key!r}") + " and save the policy"
+        if closest in _NARROWING_RULE_KEYS and not deny:
+            return (True, f"the engine ignores this key, so this allow applies "
+                          f"{_NARROWING_RULE_KEYS[closest]}", fix)
+        if closest in _NARROWING_RULE_KEYS:
+            return (False, "the engine ignores this key, so this deny applies more widely than written", fix)
+        return (False, "the engine ignores this key", fix)
+    if value is None and key in _NARROWING_RULE_KEYS:
+        fix = f"remove {key!r}, or give it a value, and save the policy"
+        if deny:
+            return (False, f"the engine reads null as no {key}, so this deny applies more widely than written", fix)
+        return (True, f"the engine reads null as no {key}, so this allow applies "
+                      f"{_NARROWING_RULE_KEYS[key]}", fix)
+    if key == "effect":
+        return (False, f"read as {effect!r}", f"write it as {effect!r}")
+    if key == "principal":
+        fix = ("write the principal as public, registered, owner, role:<name>, user:<id>, "
+               "account:<id> or subscription:<plan>")
+        if deny:
+            return (True, "this principal matches nobody, so this deny never applies", fix)
+        return (False, "this principal matches nobody, so this allow grants nothing", fix)
+    if key in ("valid_from", "expires_at"):
+        fix = f"write {key} as an ISO-8601 date or timestamp, such as 2027-01-31T00:00:00Z"
+        if deny:
+            return (True, f"the engine cannot read this {key}, so this deny never applies", fix)
+        return (False, f"the engine cannot read this {key}, so this allow never applies", fix)
+    if key == "actions":
+        actions = value if isinstance(value, list) else []
+        real = [action for action in actions if isinstance(action, str) and action in RULE_ACTIONS]
+        fix = "list each action once, from: " + ", ".join(sorted(RULE_ACTIONS))
+        if deny and not real:
+            return (True, "this deny names no real action, so it never applies", fix)
+        if len(real) != len(actions):
+            return (False, "an action that is not one matches no request", fix)
+        return (False, "an action listed twice is read once", fix)
+    if key == "row_filter":
+        return _explain_row_filter(message, deny)
+    if key in ("collection", "object_id"):
+        return (False, f"read as the text {str(value)!r}, matched exactly as written",
+                f"write {key} as a name made of {_NAMES_ARE}")
+    if key in ("fields", "denied_fields"):
+        return (False, "each entry is read as text, matched exactly as written",
+                f"write {key} as a list of field names made of {_NAMES_ARE}")
+    if key in ("reason", "package"):
+        return (False, "read as text", f"write {key} as text")
+    return (False, "the engine reads this more loosely than DRON", "correct it as the message says")
+
+
+def _explain_row_filter(message: str, deny: bool) -> tuple[bool, str, str]:
+    fix = ('write the filter as field: value, a $-variable such as "$user_id", or '
+           '{"op": ..., "value": ...} (docs/permissions-model.md)')
+    if ": unknown key " in message:
+        return (False, "the engine ignores the extra key in the condition", fix)
+    if " is not one of " in message:
+        op = message.split("op ", 1)[1].split(" is not", 1)[0].strip("'\"")
+        if op.strip().lower() in FILTER_OPERATORS:
+            return (False, f"read as op {op.strip().lower()!r}", f"write the op as {op.strip().lower()!r}")
+        return (False, "the engine does not know this op, so a request that reaches this rule "
+                       "fails with an error instead of a decision", fix)
+    if deny:
+        return (True, "as the engine reads it this filter matches no row, so this deny never applies", fix)
+    return (False, "as the engine reads it this filter matches no row, so this allow grants nothing", fix)
+
+
+def _explain_policy_key(key: str, message: str) -> tuple[bool, str, str]:
+    if key in POLICY_KEYS:
+        if key == "access_mode":
+            return (False, "read as role_based", 'write "access_mode": "role_based"')
+        if key in ("user_roles", "admin_roles"):
+            return (False, "each role is read as text, and a role listed twice is read once",
+                    f"write {key} with each role name once, as text")
+        return (False, "the engine reads this more loosely than DRON", "correct it as the message says")
+    match = difflib.get_close_matches(key, sorted(POLICY_KEYS), n=1, cutoff=0.6)
+    closest = match[0] if match else None
+    fix = (f"rename it to {closest!r}" if closest else f"remove {key!r}") + " and save the policy"
+    if closest == "rules":
+        return (True, "the engine ignores this key, so none of the rules under it apply, "
+                      "their denies included", fix)
+    if closest == "admin_roles":
+        return (True, "the engine ignores this key, so the default admin roles (admin, superuser) "
+                      "bypass every rule", fix)
+    return (False, "the engine ignores this key", fix)
 
 
 ON_BEHALF_PRINCIPAL_PREFIXES = ("role:", "user:")

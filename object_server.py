@@ -5324,6 +5324,7 @@ def _admin_status_payload() -> dict[str, Any]:
                 backup_alert,
                 _login_lockout_alert(),
                 _identity_source_alert(),
+                _policy_findings_alert(policy_error),
             )
             if alert
         ],
@@ -5372,6 +5373,34 @@ def _policy_file_alert(policy_error: str | None) -> str | None:
         "permission_policy_unavailable while enforcement is on; repair it with "
         "PUT /permissions/policy (admin token); GET /permissions/policy returns the "
         "file's text."
+    )
+
+
+def _policy_findings_alert(policy_error: str | None) -> str | None:
+    """The /admin/status alert while the stored policy holds a DRON mistake
+    the engine reads loosely (object_permissions.stored_policy_findings).
+    The box goes on deciding exactly as before; this says what that means.
+    Names rules by index and package tag and keys, never a rule's reason."""
+    if policy_error is not None:
+        return None  # the invalid-policy alert says more
+    findings = object_permission_store.stored_policy_findings(_data_dir())
+    if not findings:
+        return None
+    serious = [finding for finding in findings if finding["serious"]]
+    if serious:
+        shown = "; ".join(object_permissions.finding_text(finding) for finding in serious[:3])
+        more = f" (and {len(serious) - 3} more)" if len(serious) > 3 else ""
+        rest = len(findings) - len(serious)
+        others = f" {rest} smaller mistake(s) too." if rest else ""
+        return (
+            f"Permission policy file has {len(serious)} mistake(s) that let it allow MORE than "
+            f"written: {shown}{more}.{others} Nothing was changed; the box decides as it did. "
+            "GET /permissions/status lists each; fix them and PUT /permissions/policy (admin token)."
+        )
+    return (
+        f"Permission policy file has {len(findings)} mistake(s) DRON refuses that the engine reads "
+        "loosely (none widens access): GET /permissions/status lists each; fix them and "
+        "PUT /permissions/policy (admin token)."
     )
 
 
@@ -17648,6 +17677,25 @@ def _note_wide_permission_rules() -> None:
               f"(docs/permissions-model.md)", file=sys.stderr)
 
 
+def _note_policy_findings() -> None:
+    """Name, at boot, each DRON mistake in the stored policy file the engine
+    reads loosely (object_permission_store.stored_policy_findings): a
+    misspelt key it ignores, a deny that can never apply. Same condition as
+    the wide-rule note: only while permission checks are on. Never raises;
+    changes nothing -- the box decides exactly as it did."""
+    try:
+        if not _permission_checks_enabled():
+            return
+        findings = object_permission_store.stored_policy_findings(_data_dir())
+    except Exception:  # noqa: BLE001
+        return
+    for finding in findings:
+        label = "SERIOUS permission policy mistake" if finding["serious"] else "Permission policy mistake"
+        print(f"[dbbasic] {label}, {object_permissions.finding_text(finding)} "
+              f"-- GET /permissions/status, then PUT /permissions/policy (docs/permissions-model.md)",
+              file=sys.stderr)
+
+
 async def _handle_lifespan(receive, send) -> None:
     while True:
         message = await receive()
@@ -17656,6 +17704,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_analytics_posture_once()
             _note_reactions_posture()
             _note_wide_permission_rules()
+            _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
             refusal = _note_blocked_permission_enforcement()

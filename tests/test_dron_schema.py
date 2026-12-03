@@ -1464,16 +1464,18 @@ def test_where_the_engine_reads_a_stored_policy_more_loosely_than_the_schema_the
 
 
 @pytest.mark.parametrize("label,policy,why", POLICY_ENGINE_LAXER, ids=[c[0] for c in POLICY_ENGINE_LAXER])
-def test_what_the_engine_reads_loosely_is_refused_at_save(label, policy, why):
+def test_what_the_engine_reads_loosely_is_refused_at_save_and_reported_at_read(label, policy, why):
     """The save check refuses all of them (and only what the schema refuses:
     see the both-accept test below); a stored file holding one is read as
-    before."""
+    before and the mistake is reported."""
     assert object_permissions.policy_declaration_problems(copy.deepcopy(policy))
+    assert object_permissions.stored_policy_findings(copy.deepcopy(policy))
 
 
 @pytest.mark.parametrize("label,policy", POLICY_BOTH_ACCEPT, ids=[c[0] for c in POLICY_BOTH_ACCEPT])
 def test_a_policy_the_schema_accepts_passes_the_save_check(label, policy):
     assert object_permissions.policy_declaration_problems(copy.deepcopy(policy)) == []
+    assert object_permissions.stored_policy_findings(copy.deepcopy(policy)) == []
 
 
 def test_a_stored_policy_with_a_misspelt_rule_key_is_still_read_as_it_always_was():
