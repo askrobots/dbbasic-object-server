@@ -3357,11 +3357,25 @@ async def _handle_password_reset(scope, send, method: str, query: dict[str, str]
 
     user = object_signup.reset_candidate(email, base_dir=_data_dir())
     _append_ops_auth_event("password_reset_requested", identifier=email, user_id=user["user_id"] if user else None, method="reset_form")
-    # the same answer whether or not the address has an account
-    if user is not None and not _email_address_rate_limited(email):
-        token = object_signup.issue_token(object_signup.PASSWORD_RESET, user["user_id"], user["email"], base_dir=_data_dir())
-        object_signup.send(user["email"], object_signup.reset_email(object_signup.public_url() or "", token), base_dir=_data_dir())
+    # The same answer, after the same work, whether or not the address may have a link: an address with
+    # none uses up its hourly allowance, makes a token, hashes it and rewrites the token file like any other
+    # (issue_decoy_token stores nothing), and the email is written out. Only queueing it differs, and that
+    # happens after the answer has gone, so it can't be timed, and a failure there can't change the answer.
+    message = None
+    if not _email_address_rate_limited(email):
+        if user is not None:
+            token = object_signup.issue_token(object_signup.PASSWORD_RESET, user["user_id"], user["email"], base_dir=_data_dir())
+        else:
+            token = object_signup.issue_decoy_token(object_signup.PASSWORD_RESET, base_dir=_data_dir())
+        message = object_signup.reset_email(object_signup.public_url() or "", token)
     await _send_redirect(send, f"{http_api_contract.PASSWORD_RESET_PATH}?sent=1")
+    if user is not None and message is not None:
+        try:
+            object_signup.send(user["email"], message, base_dir=_data_dir())
+        except Exception as exc:  # noqa: BLE001 -- the answer is sent; say what went wrong where the operator looks
+            _LOG.warning("password reset email for user %s could not be queued: %s", user["user_id"], exc)
+            _append_ops_auth_event("password_reset_mail_failed", identifier=email, user_id=user["user_id"],
+                                   method="reset_form", label=f"{exc.__class__.__name__}: {exc}"[:200])
 
 
 async def _send_new_password_page(send, token: str, *, error: str | None = None, status: int = 200) -> None:

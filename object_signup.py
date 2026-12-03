@@ -210,6 +210,40 @@ def issue_token(
     now: datetime | None = None,
 ) -> str:
     """Store a new single-use token and return it raw (the only time it exists raw)."""
+    return _issue(purpose, user_id, email, base_dir=base_dir, now=now, store=True)
+
+
+def issue_decoy_token(
+    purpose: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> str:
+    """Do all the work of issue_token and store nothing: the returned token opens nothing.
+
+    For a request whose address has no account that may have a link (a reset
+    for an unknown or disabled address). Answering it with less work than a
+    real one would let anyone time the form to learn which addresses have
+    accounts, so it runs the same steps -- a random token, its hash, the
+    credential lookup, the token file read and rewritten -- and only leaves
+    the new row out."""
+    return _issue(purpose, _DECOY_USER_ID, "", base_dir=base_dir, now=now, store=False)
+
+
+# A user id the identity store can never hold (ids may not start with "_"), so the decoy's
+# credential lookup reads the whole credentials file and finds nothing, as an unknown id does.
+_DECOY_USER_ID = "__no_such_user__"
+
+
+def _issue(
+    purpose: str,
+    user_id: str,
+    email: str,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+    store: bool,
+) -> str:
     if purpose not in PURPOSES:
         raise ValueError(f"Unknown token purpose: {purpose}")
     now = now or _now()
@@ -230,7 +264,8 @@ def issue_token(
             r for r in _live_rows(_read_tokens(path), now)
             if not (r["user_id"] == user_id and r["purpose"] == purpose)
         ]
-        rows.append(row)
+        if store:
+            rows.append(row)
         _write_tokens(path, rows)
     return token
 

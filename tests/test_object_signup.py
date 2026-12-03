@@ -566,6 +566,77 @@ def test_password_reset_end_to_end(open_signup):
     assert status == 400 and b"expired or was already used" in body
 
 
+def _count_reset_work(monkeypatch):
+    """Wrap the steps a reset request spends its time on, and count the calls to each."""
+    import secrets as secrets_module
+
+    counts = {}
+
+    def counted(owner, name):
+        original = getattr(owner, name)
+
+        def wrapper(*args, **kwargs):
+            counts[name] = counts.get(name, 0) + 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, wrapper)
+
+    counted(secrets_module, "token_urlsafe")
+    counted(object_identity, "hash_token")
+    counted(object_signup, "_credential_state")
+    counted(object_signup, "_read_tokens")
+    counted(object_signup, "_write_tokens")
+    counted(object_signup, "reset_email")
+    counted(object_server, "_email_address_rate_limited")
+    counted(object_identity, "find_users_by_email")
+    return counts
+
+
+def test_a_reset_request_does_the_same_work_for_an_address_without_an_account(open_signup, monkeypatch):
+    """An unknown address used to answer after a user lookup and nothing else; a known one also made, hashed and
+    stored a token and queued an email. The difference could be timed to learn which addresses have accounts."""
+    data_dir = open_signup
+    user = object_signup.register("ann@example.org", base_dir=data_dir)["user"]
+    object_credentials.set_password(user["user_id"], PASSWORD, base_dir=data_dir)
+    object_identity.set_user_status(user["user_id"], "active", base_dir=data_dir)
+    gone = object_signup.register("gone@example.org", base_dir=data_dir)["user"]
+    object_identity.set_user_status(gone["user_id"], "disabled", base_dir=data_dir)
+
+    answers, work = {}, {}
+    for address in ("ann@example.org", "nobody@example.org", "gone@example.org"):
+        with pytest.MonkeyPatch.context() as counting:
+            counts = _count_reset_work(counting)
+            status, headers, body = _post("/reset", {"email": address})
+        answers[address] = (status, headers.get(b"location"), headers.get(b"content-type"), body)
+        work[address] = dict(counts)
+
+    assert answers["ann@example.org"] == answers["nobody@example.org"] == answers["gone@example.org"]
+    assert work["ann@example.org"] == work["nobody@example.org"] == work["gone@example.org"]
+    assert work["ann@example.org"]["token_urlsafe"] >= 1 and work["ann@example.org"]["_write_tokens"] == 1
+
+    # only the address with an account was sent a link, and only its link was stored
+    (mail,) = _mail(data_dir)
+    assert mail["to"] == "ann@example.org"
+    rows = object_signup._read_tokens(object_signup.tokens_path(data_dir))
+    assert [r["user_id"] for r in rows] == [user["user_id"]]
+
+
+def test_a_reset_email_that_cannot_be_queued_does_not_change_the_answer(open_signup, monkeypatch):
+    data_dir = open_signup
+    user = object_signup.register("ann@example.org", base_dir=data_dir)["user"]
+    object_identity.set_user_status(user["user_id"], "active", base_dir=data_dir)
+    unknown = _post("/reset", {"email": "nobody@example.org"})
+
+    def broken_outbox(*args, **kwargs):
+        raise OSError("outbox is not writable")
+
+    monkeypatch.setattr(object_signup, "send", broken_outbox)
+    known = _post("/reset", {"email": "ann@example.org"})
+    assert (known[0], known[1][b"location"], known[2]) == (unknown[0], unknown[1][b"location"], unknown[2])
+    events = object_server.object_ops_log.read_events(base_dir=data_dir, kind="auth")
+    assert any(e.get("event") == "password_reset_mail_failed" and e.get("user_id") == user["user_id"] for e in events)
+
+
 def test_a_reset_clears_the_login_lockout(open_signup, monkeypatch):
     data_dir = open_signup
     monkeypatch.setenv(object_server.LOGIN_LOCKOUT_ATTEMPTS_ENV, "2")

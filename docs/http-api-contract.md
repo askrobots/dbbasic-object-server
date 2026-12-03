@@ -1128,7 +1128,13 @@ What happens:
 - The forms never say whether an address has an account. A signup for a taken
   address emails that address "you already have an account" with sign-in and
   reset links; a reset for an unknown address sends nothing. Both answer the
-  form the same way as the ordinary case.
+  form the same way as the ordinary case. A reset request for an address that
+  may not have a link (unknown, or a disabled user) also does the same work
+  before answering: it counts against the address's hourly limit, makes and
+  hashes a token, looks up the password state and rewrites the token file, but
+  stores no row and queues no email. The email for a real request is queued
+  after the answer has been sent; if queueing fails the answer is unchanged and
+  the event `password_reset_mail_failed` is logged.
 - A reset sets the new password, revokes every session the user had, and ends
   the login lockout's run of failures. Disabled users are never sent a link.
   If the password is saved but the sessions cannot be revoked, the page says
@@ -1139,7 +1145,7 @@ What happens:
 
 Ops events (`GET /admin/ops?kind=auth`): `signup_created`, `signup_pending`,
 `signup_exists`, `email_verified`,
-`password_reset_requested`, `password_reset`.
+`password_reset_requested`, `password_reset`, `password_reset_mail_failed`.
 
 Session tokens normally only supply the active subject used by permission
 checks. Admin-token gates remain admin-token-only by default. When a deployment
