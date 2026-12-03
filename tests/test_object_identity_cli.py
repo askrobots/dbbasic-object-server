@@ -135,6 +135,46 @@ def test_create_user_refuses_an_id_with_a_leftover_password(tmp_path, capsys):
     assert not object_credentials.has_password("dan", base_dir=tmp_path)
 
 
+def test_create_user_refuses_leftover_sessions_and_keys_and_clear_leftovers_frees_the_id(tmp_path, capsys):
+    import object_api_keys
+
+    run_cli(["create-user", "--user-id", "dan"], tmp_path)
+    _leftover_password(tmp_path)
+    token = object_identity.create_session({"user_id": "dan"}, base_dir=tmp_path)["token"]
+    _meta, key = object_api_keys.create_api_key("dan", "script", base_dir=tmp_path)
+    path = object_identity.users_path(tmp_path)
+    path.write_text(path.read_text().splitlines()[0] + "\n")   # the user removed by hand
+    capsys.readouterr()
+
+    assert run_cli(["create-user", "--user-id", "dan"], tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "a password" in err and "1 API key(s)" in err and "clear-leftovers --user-id dan" in err
+    assert object_identity.list_users(base_dir=tmp_path) == []
+
+    assert run_cli(["clear-leftovers", "--user-id", "dan"], tmp_path) == 0
+    assert "password removed, 1 session(s) signed out, 1 API key(s) deleted" in capsys.readouterr().out
+    assert run_cli(["create-user", "--user-id", "dan"], tmp_path) == 0
+    assert object_identity.resolve_session_token(token, base_dir=tmp_path) is None
+    assert object_api_keys.resolve_api_key(key, base_dir=tmp_path) is None
+    assert not object_credentials.has_password("dan", base_dir=tmp_path)
+
+
+def test_clear_leftovers_refuses_an_id_that_has_a_user(tmp_path, capsys):
+    run_cli(["create-user", "--user-id", "dan"], tmp_path)
+    assert run_cli(["clear-leftovers", "--user-id", "dan"], tmp_path) == 1
+    assert "not leftovers" in capsys.readouterr().err
+
+
+def test_create_superuser_deletes_api_keys_left_under_the_id(tmp_path, monkeypatch, capsys):
+    import object_api_keys
+
+    _meta, key = object_api_keys.create_api_key("dan", "the old owner's script", base_dir=tmp_path)
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("long enough password\n"))
+    assert run_cli(["create-superuser", "--user-id", "dan", "--password-stdin"], tmp_path) == 0
+    assert object_api_keys.resolve_api_key(key, base_dir=tmp_path) is None
+    assert object_api_keys.list_api_keys("dan", base_dir=tmp_path) == []
+
+
 def test_remove_password_for_an_unknown_id_with_nothing_stored_still_fails(tmp_path, capsys):
     assert run_cli(["remove-password", "--user-id", "nobody"], tmp_path) == 1
 

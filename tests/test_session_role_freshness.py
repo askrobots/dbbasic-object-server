@@ -253,16 +253,19 @@ def test_a_deleted_user_loses_session_and_key_and_re_creating_does_not_bring_the
     assert who(session) == (None, []) and who(key) == (None, [])
 
 
-def test_a_user_deleted_and_re_created_before_the_session_is_seen_gets_only_the_new_roles(data):
-    """The known limit: nothing presents the session between the delete and
-    the re-create, so it is not ended. It carries the new row's roles, never
-    the old ones."""
+def test_a_user_deleted_by_hand_cannot_be_re_created_over_a_session_nobody_presented(data):
+    """Nothing presents the session between the delete and the re-create, so it
+    is not ended at first use. It used to come back as the new user (with the
+    new row's roles); now the re-create is refused while it is signed in, and
+    clearing the id ends it."""
     add_user("bob", ["staff", "admin"])
     session = new_session("bob")
     delete_row(data)
+    status, payload = call("POST", "/identity/users", {"user_id": "bob", "roles": []}, admin=True)
+    assert status == 400 and "1 session(s) still signed in" in payload["error"], payload
+    object_identity.clear_leftover_credentials("bob", base_dir=data)
     add_user("bob", [])
-    assert who(session) == ("bob", [])
-    assert not is_admin(session)
+    assert who(session) == (None, [])
 
 
 def test_a_row_that_does_not_parse_refuses_without_ending_anything(data):
@@ -395,15 +398,16 @@ def test_an_explicit_role_session_keeps_its_narrower_roles_capped_by_the_user(da
 def test_an_ad_hoc_session_for_an_unregistered_id_keeps_its_roles(data):
     """Unchanged: a gateway session for a user id with no row has nothing to
     compare against, so it keeps the roles it was minted with -- and a key
-    for such an id keeps working. Once a row exists, the row caps it."""
+    for such an id keeps working. A user row is not created under them: the
+    create is refused while they are live (see create_user's leftovers)."""
     session = new_session("ghost", roles=["staff", "admin"])
     _meta, key = object_api_keys.create_api_key("ghost", "x", base_dir=data)
     assert who(session) == ("ghost", ["staff", "admin"])
     assert who(key) == ("ghost", [])
 
-    add_user("ghost", ["staff"])
-    assert who(session) == ("ghost", ["staff"])
-    assert not is_admin(session)
+    status, payload = call("POST", "/identity/users", {"user_id": "ghost", "roles": ["staff"]}, admin=True)
+    assert status == 400, payload
+    assert who(session) == ("ghost", ["staff", "admin"])
 
 
 def test_required_known_users_still_refuses_ad_hoc_credentials(data, monkeypatch):

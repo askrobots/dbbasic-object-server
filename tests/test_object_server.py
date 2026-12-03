@@ -394,6 +394,22 @@ def test_identity_users_create_refuses_an_id_with_a_leftover_password(tmp_path, 
     assert listed["users"] == []
 
 
+def test_identity_users_create_refuses_an_id_with_a_leftover_api_key(tmp_path, monkeypatch):
+    import object_api_keys
+
+    monkeypatch.setenv(object_server.DATA_DIR_ENV, str(tmp_path))
+    enable_admin_token(monkeypatch)
+    object_api_keys.create_api_key("u_7", "left behind", base_dir=tmp_path)
+
+    status, _, payload = request("/identity/users", method="POST",
+                                 body=json.dumps({"user_id": "u_7"}).encode(), headers=auth_headers())
+
+    assert status == 400
+    assert "1 API key(s)" in payload["error"] and "clear-leftovers" in payload["error"]
+    status, _, listed = request("/identity/users", headers=auth_headers())
+    assert listed["users"] == []
+
+
 def test_identity_user_password_set_replace_and_remove(tmp_path, monkeypatch):
     monkeypatch.setenv(object_server.DATA_DIR_ENV, str(tmp_path))
     enable_admin_token(monkeypatch)

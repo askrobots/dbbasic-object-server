@@ -276,14 +276,16 @@ def test_last_user_disabled_admin_token_still_works_and_can_re_enable(session_lo
 
 def _break_users_file(data_dir):
     path = object_identity.users_path(data_dir)
-    path.unlink()
+    path.rename(path.with_name(path.name + ".saved"))
     path.mkdir()
 
 
 def _repair_users_file(data_dir):
+    """Put the file back as it was. (Re-creating alice with create_user is refused
+    while her session is still signed in: it would hand the session on.)"""
     path = object_identity.users_path(data_dir)
     path.rmdir()
-    object_identity.create_user({"user_id": "alice"}, base_dir=data_dir)
+    path.with_name(path.name + ".saved").rename(path)
 
 
 def test_drift_identity_store_unreadable_anonymous_gets_policy(box):

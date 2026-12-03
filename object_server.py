@@ -1829,6 +1829,10 @@ async def _handle_identity_users(
         except ValueError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
+        except OSError as exc:
+            # create_user reads credentials, sessions and API keys for leftovers under the new id
+            await _send_identity_store_error(send, exc, headers)
+            return
 
         await _send_json(send, {"status": "ok", "user": user}, status=201)
         return

@@ -619,18 +619,26 @@ Content-Type: application/json
 }
 ```
 
-A password still stored under the new `user_id` with no user behind it (left
-by a user removed from `users.tsv` by hand, or by a create that stopped half
-way) would be inherited by the new user, so the create is refused with `400`
-and the error says so; nothing is changed. Pick another id, or remove the old
-row with `object_identity_cli.py remove-password --user-id <id>`, which works
-for such an id although it has no user. The CLI's `create-user` refuses the
-same way. A signup, whose id is new and random, removes such a row instead and
-logs a warning (`dbbasic.object_identity`): its pending user must start with
-no password anyway. First-time setup and `create-superuser` write the chosen
-password before creating the user, replacing any such row, and take it back
-if creating the user then fails, so no admin is left without the password
-that was chosen for it.
+Credentials still stored under the new `user_id` with no user behind them
+(left by a user removed from `users.tsv` by hand, or by a create that stopped
+half way) would be inherited by the new user: a password in
+`credentials.tsv`, sessions still signed in (not ended, not expired) in
+`sessions.tsv`, API keys in `api_keys.tsv`. Whoever holds such a session
+token or key would be signed in as the new user the moment its row appears.
+So the create is refused with `400` and the error says what was found;
+nothing is changed. Pick another id, or clear them with
+`python -m object_identity_cli clear-leftovers --user-id <id>` (removes the
+password, ends the sessions, deletes the keys; refused for an id that has a
+user). For a password alone, `remove-password --user-id <id>` also works for
+such an id although it has no user. The CLI's `create-user` refuses the same
+way. If one of those files cannot be read, the create answers `503`
+`identity_store_unavailable`. A signup, whose id is new and random, clears
+them instead and logs a warning (`dbbasic.object_identity`); if clearing
+fails, no user is created. First-time setup and `create-superuser` write the
+chosen password before creating the user, replacing any such row, and take it
+back if creating the user then fails, so no admin is left without the
+password that was chosen for it; they end sessions and delete API keys left
+under the id, with the same warning.
 
 An optional `identity_source` (a source name such as `http_verify`; default
 none) links the user to an [identity source](permissions-model.md#identity-sources):

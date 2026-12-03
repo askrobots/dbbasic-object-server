@@ -248,20 +248,41 @@ class InvalidIdentityPayloadError(ValueError):
     """Raised when a user or account payload is not usable."""
 
 
-class LeftoverPasswordError(InvalidIdentityPayloadError):
-    """A password is already stored under the user id being created, with no user behind it.
+class LeftoverCredentialsError(InvalidIdentityPayloadError):
+    """Credentials are already stored under the user id being created, with no user behind them.
 
-    Left by a user removed from users.tsv without its credential, or by a
-    create that stopped half way. The new user would sign in with that
-    password, which nobody chose for them."""
+    A password (credentials.tsv), sessions still signed in (sessions.tsv) or
+    API keys (api_keys.tsv), left by a user removed from users.tsv by hand,
+    or by a create that stopped half way. The new user would sign in with
+    that password, and whoever holds those session tokens or keys would be
+    signed in as the new user from the moment its row appears."""
 
-    def __init__(self, user_id: str) -> None:
+    def __init__(self, user_id: str, *, password: bool, sessions: int, api_keys: int) -> None:
+        found = []
+        if password:
+            found.append("a password")
+        if sessions:
+            found.append(f"{sessions} session(s) still signed in")
+        if api_keys:
+            found.append(f"{api_keys} API key(s)")
+        remedy = (
+            f"remove the old password first (object_identity_cli remove-password --user-id {user_id})"
+            if password and not sessions and not api_keys
+            else f"clear them first (object_identity_cli clear-leftovers --user-id {user_id})"
+        )
         super().__init__(
-            f"A password is already stored for user id {user_id}, which has no user (left from a removed user "
-            "or an interrupted create). The new user would inherit it, so nothing was created. Choose another "
-            f"user id, or remove the old password first (object_identity_cli remove-password --user-id {user_id})."
+            f"Credentials are already stored for user id {user_id}, which has no user (left from a removed "
+            f"user or an interrupted create): {', '.join(found)}. The new user would inherit them, so nothing "
+            f"was created. Choose another user id, or {remedy}."
         )
         self.user_id = user_id
+        self.password = password
+        self.sessions = sessions
+        self.api_keys = api_keys
+
+
+# The name from when only a leftover password was checked.
+LeftoverPasswordError = LeftoverCredentialsError
 
 
 @dataclass(frozen=True)
@@ -714,14 +735,20 @@ def create_user(
 ) -> dict[str, Any]:
     """Create a user and return its public payload.
 
-    A password already stored under the new id (credentials.tsv outlives a
-    user removed by hand, and a create can stop between its two writes) would
-    become the new user's. ``leftover_password`` says what to do about it:
-    "refuse" (the default) raises LeftoverPasswordError and creates nothing;
-    "clear" removes it, logs a warning and creates the user, for a caller
-    whose user must start with no password anyway; "keep" is only for a
-    caller that wrote that password itself a moment ago for this very user
-    (first-time setup, create-superuser)."""
+    Credentials already stored under the new id -- a password, sessions
+    still signed in, API keys: credentials.tsv, sessions.tsv and
+    api_keys.tsv outlive a user removed by hand, and a create can stop
+    between its writes -- would become the new user's: whoever holds such a
+    token is signed in as the new user once its row exists.
+    ``leftover_password`` says what to do about them: "refuse" (the
+    default) raises LeftoverCredentialsError and creates nothing; "clear"
+    removes the password, ends the sessions and deletes the keys, logs a
+    warning and creates the user, for a caller whose user must start with
+    no credentials anyway (if clearing fails, nothing is created); "keep"
+    is only for a caller that wrote the password itself a moment ago for
+    this very user (first-time setup, create-superuser): the password is
+    kept, but leftover sessions and keys are cleared as for "clear", since
+    that caller wrote neither."""
     if leftover_password not in _LEFTOVER_PASSWORD_MODES:
         raise ValueError(f"leftover_password must be one of: {', '.join(sorted(_LEFTOVER_PASSWORD_MODES))}")
     account_id = _optional_identity_id(payload.get("account_id"), "account_id")
@@ -747,26 +774,99 @@ def create_user(
         users = _read_users(path)
         if any(existing.user_id == user.user_id for existing in users):
             raise InvalidIdentityPayloadError(f"User already exists: {user.user_id}")
-        if leftover_password != LEFTOVER_PASSWORD_KEEP:
-            _no_leftover_password(user.user_id, clear=leftover_password == LEFTOVER_PASSWORD_CLEAR, base_dir=base_dir)
+        _no_leftover_credentials(user.user_id, mode=leftover_password, base_dir=base_dir, now=now)
         users.append(user)
         _write_users(path, users)
 
     return user.public_payload()
 
 
-def _no_leftover_password(user_id: str, *, clear: bool, base_dir: Path | str) -> None:
-    """Refuse, or remove, a password stored under an id that has no user yet (see create_user)."""
-    import object_credentials   # it imports this module
+def leftover_credentials(
+    user_id: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """What is stored under a user id apart from its users.tsv row.
 
-    if not object_credentials.has_password(user_id, base_dir=base_dir):
+    {"password": bool, "sessions": int, "api_keys": int}: whether
+    credentials.tsv has a row for it, how many of its sessions are still
+    signed in (not ended, not expired), how many API keys it holds.  For an
+    id with no user these are leftovers (see create_user).  Raises OSError
+    when one of the files cannot be read: a store that cannot say is not
+    a store with nothing in it.
+    """
+    import object_api_keys      # both import this module
+    import object_credentials
+
+    checked_at = now or _now()
+    sessions = sum(
+        1
+        for session in _read_sessions(sessions_path(base_dir))
+        if session.user_id == user_id and session.is_active(checked_at)
+    )
+    return {
+        "password": object_credentials.has_password(user_id, base_dir=base_dir),
+        "sessions": sessions,
+        "api_keys": len(object_api_keys.list_api_keys(user_id, base_dir=base_dir)),
+    }
+
+
+def clear_leftover_credentials(
+    user_id: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Remove what is stored under a user id that has no user: the operator's
+    way forward when create_user refuses leftovers.
+
+    Removes the password, ends every session and deletes every API key under
+    the id; returns {"password": bool, "sessions": int, "api_keys": int},
+    what was removed.  Raises InvalidIdentityPayloadError when the id has a
+    user (its credentials are its own: use remove-password, sign-out or key
+    revocation), and whatever the stores raise when they cannot be written.
+    """
+    normalized = _identity_id(user_id, "user_id")
+    path = users_path(base_dir)
+    with _file_lock(path):
+        if user_record(normalized, base_dir=base_dir) is not None:
+            raise InvalidIdentityPayloadError(
+                f"User {normalized} exists; its credentials are not leftovers"
+            )
+        return _clear_leftovers(normalized, password=True, base_dir=base_dir, now=now)
+
+
+def _clear_leftovers(user_id: str, *, password: bool, base_dir: Path | str, now: datetime | None) -> dict[str, Any]:
+    import object_api_keys      # both import this module
+    import object_credentials
+
+    # Any failure here raises before the caller writes a user, since a new user would take over whatever
+    # is left.  Sessions first, so the count is theirs (remove_password would end them too).
+    sessions = revoke_user_sessions(user_id, base_dir=base_dir, now=now)
+    api_keys = object_api_keys.revoke_user_api_keys(user_id, base_dir=base_dir)
+    removed = password and object_credentials.remove_password(user_id, base_dir=base_dir, now=now)
+    return {"password": bool(removed), "sessions": sessions, "api_keys": api_keys}
+
+
+def _no_leftover_credentials(user_id: str, *, mode: str, base_dir: Path | str, now: datetime | None) -> None:
+    """Refuse, or clear, credentials stored under an id that has no user yet (see create_user)."""
+    found = leftover_credentials(user_id, base_dir=base_dir, now=now)
+    keep_password = mode == LEFTOVER_PASSWORD_KEEP
+    if keep_password:
+        found["password"] = False   # the caller wrote it for this user a moment ago
+    if not (found["password"] or found["sessions"] or found["api_keys"]):
         return
-    if not clear:
-        raise LeftoverPasswordError(user_id)
-    # remove_password deletes the row first; if it then cannot end sessions left under the id, that raises
-    # and nothing is created, since a new user would take those sessions over
-    object_credentials.remove_password(user_id, base_dir=base_dir)
-    _LOG.warning("Removed a password left under user id %s, which had no user, before creating that user", user_id)
+    if mode == LEFTOVER_PASSWORD_REFUSE:
+        raise LeftoverCredentialsError(
+            user_id, password=found["password"], sessions=found["sessions"], api_keys=found["api_keys"]
+        )
+    removed = _clear_leftovers(user_id, password=not keep_password, base_dir=base_dir, now=now)
+    _LOG.warning(
+        "Cleared credentials left under user id %s, which had no user, before creating that user: "
+        "password removed: %s, sessions ended: %d, API keys deleted: %d",
+        user_id, "yes" if removed["password"] else "no", removed["sessions"], removed["api_keys"],
+    )
 
 
 def list_users(

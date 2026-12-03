@@ -107,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     remove_password = subcommands.add_parser("remove-password", help="remove a user password; ends their sessions, keeps API keys")
     remove_password.add_argument("--user-id", required=True)
 
+    clear_leftovers = subcommands.add_parser(
+        "clear-leftovers",
+        help="for a user id with no user: remove its password, end its sessions, delete its API keys",
+    )
+    clear_leftovers.add_argument("--user-id", required=True)
+
     list_accounts = subcommands.add_parser("list-accounts", help="list accounts")
     list_accounts.add_argument("--json", action="store_true")
 
@@ -209,6 +215,16 @@ def main(argv: list[str] | None = None) -> int:
                 f"Password removed for user {args.user_id}; their sessions were signed out (API keys unchanged)"
                 if removed
                 else f"User {args.user_id} had no password"
+            )
+            return 0
+
+        if args.command == "clear-leftovers":
+            # what create-user refuses to hand on to a new user under this id
+            removed = object_identity.clear_leftover_credentials(args.user_id, base_dir=base_dir)
+            print(
+                f"Cleared what was left under user id {args.user_id}, which has no user: password "
+                f"{'removed' if removed['password'] else 'none'}, {removed['sessions']} session(s) signed out, "
+                f"{removed['api_keys']} API key(s) deleted"
             )
             return 0
 

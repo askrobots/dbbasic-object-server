@@ -786,10 +786,18 @@ enough on its own: revoke the user's keys
 
 "Ended" for the other rows happens when the credential is next presented. The status and
 offboard routes revoke everything at once anyway; a status or deletion made
-outside them is refused immediately and ended at first use. One gap follows
-from that: a user deleted and re-created with the same id before an old
-session is presented again finds the session alive, with the new row's roles
-(never the old ones).
+outside them is refused immediately and ended at first use. A user deleted
+by hand and re-created with the same id before an old session or key is
+presented again would find it alive, with the new row's roles, so creating a
+user looks for credentials left under its id first: a password, sessions
+still signed in, API keys. By default (`POST /identity/users`, the CLI's
+`create-user`) the create is refused and nothing changes, with an error
+naming what was found; `python -m object_identity_cli clear-leftovers
+--user-id <id>` removes them (only for an id with no user), and then the id
+is free. A signup clears them itself, with a warning in the log, since its id
+is new and random. First-time setup and `create-superuser` keep the password
+they have just written but end leftover sessions and delete leftover keys,
+since they wrote neither.
 
 Roles granted through the policy's `user_roles` map are policy, not identity,
 and always applied on the next request.
