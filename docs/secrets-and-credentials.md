@@ -40,6 +40,19 @@ backup copies, and `tests/test_exchange_core.py` opens a real archive to
 check. Back it up yourself, with the other deployment secrets. A rotated
 key's file is deleted.
 
+### 1b. The record revision key → a file the server makes
+
+The `_rev` a client is given for a record is an HMAC keyed with 32 random
+bytes the server writes on first use to `<data dir>/record_rev/secret.key`,
+mode 0600 in a 0700 directory (written under a temporary name and linked
+into place, so workers racing to make it all read the same one). Every
+worker on the data dir reads that file; it is never served, logged, or in a
+runtime backup. Losing it only means every `_rev` changes once (each held
+`If-Match` gets one `409`); copy it with the other deployment secrets to
+keep revs across a move to a new box. A damaged file is refused, not
+replaced: delete it and restart. See "Optimistic Concurrency" in
+[`http-api-contract.md`](http-api-contract.md).
+
 ### 2. Per-user recoverable secrets → the identity vault
 
 A secret that belongs to *one user* and must be *recoverable to be used* (a BYO

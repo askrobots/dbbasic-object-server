@@ -1699,8 +1699,30 @@ claim it without re-reading each candidate first.
   precondition is opt-in per write, never mandatory.
 - The rev is computed over the **full stored record**, before any
   field-level permission trimming. A caller who cannot see a field still
-  gets a rev that depends on it — which only ever fails closed, and
-  discloses nothing about the value.
+  gets a rev that depends on it, which only ever fails closed: a partial
+  update with `If-Match` is refused after any change to the row, a field
+  its writer cannot read included, because the server cannot tell whether
+  the edit depended on it. So a rev says "this row changed" and nothing
+  else.
+- The rev is an HMAC-SHA256 of the collection and the stored row under a
+  key only this box holds, `<data dir>/record_rev/secret.key` (0600, made on
+  first use, shared by every worker on the data dir). It cannot be computed
+  or checked outside the box, so it cannot be used to test a guess of a
+  hidden field, and no two rows share one. Until 2026-12 it was an unkeyed
+  sha256 of the row, which let a caller who could see every other field of
+  a row hash each candidate value of a hidden one and compare.
+- Treat a rev as opaque: compare it for equality, send it back, never parse
+  it or carry it to another box. It stays valid across restarts and package
+  upgrades and rollbacks while the row is unchanged. The key is outside
+  every backup (like the exchange signing key), so a backup restored on the
+  same box keeps its revs, and one restored on a new box (or after the key
+  file is deleted) changes every rev: each rev a client holds gets one `409`,
+  and the re-read gives one that works. Copy the key file with the other
+  deployment secrets to keep revs across a move. A rev repeats if a row
+  returns to exactly an earlier stored state.
+- **Upgrading from a version before 2026-12:** every rev changes once. A
+  client holding a rev from before the upgrade gets one `409 conflict` on
+  its next `If-Match`, re-reads, and carries on; nothing else is needed.
 - `DBBASIC_ENABLE_CONCURRENCY=false` turns the feature off: preconditions
   are ignored (never a 409) and `revs` is omitted from list payloads.
 - The server sets its own precondition on every `PUT` and `DELETE` of a

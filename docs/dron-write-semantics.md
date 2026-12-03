@@ -246,7 +246,8 @@ matching rule applies. A delete is refused unless the rule says
 `requires` and the hook are judged on a row read before the lock (they read
 the policy and other collections and run the package's hook, none of which
 runs under a collection's lock). The write carries a fingerprint of that row
-(the same one `_rev` is) and, under the lock, refuses when the row there is
+(an unkeyed hash of every stored field; it never leaves the server and is not
+the `_rev` a client is given, S56) and, under the lock, refuses when the row there is
 any other: `409 conflict`, `Record <c>/<id> changed while this request was
 being checked; read it again and retry.`, and nothing is written. So a row
 given to someone else, or changed by the hook's own writes, between the
@@ -272,6 +273,20 @@ record`) until the pointer is cleared, whatever the update changes.
 field permissions, `requires`, the hook, and transition guards. They do not
 skip storage: validation, the transition map, `locked_when`, `unique` and
 `locked_checks` apply to them.
+
+**S56.** The `_rev` a caller is given (a record `GET`, a list's `revs`, an
+update's answer) is an HMAC-SHA256 of the collection and the whole stored row
+under a key only the box holds (`<data dir>/record_rev/secret.key`, made on
+first use). It changes when any stored field changes, fields the caller cannot
+read included, so a partial update with `If-Match` is refused (`409
+conflict`) after a change its writer could not see: a writer cannot tell
+whether its edit depended on it, and the field may feed a formula, a
+`locked_when` or a transition. That a row changed is all a rev says; it cannot
+be computed or tested from a guess of a field's value, and two rows never
+share one. `If-Match` / `expected_rev` from a client are compared against it
+under the lock (U11), never against the unkeyed fingerprint of S52, which a
+client sending is a stale revision. A row that comes back to exactly an
+earlier stored state, every field included, gets its earlier `_rev` back.
 
 ## 7. What a refusal guarantees
 
@@ -351,6 +366,7 @@ check reads that differently:
 | `locked_when` | keys sent whose text differs (S44) |
 | `unique` | keys the update newly takes, compared trimmed and folded (S43) |
 | `locked_checks` | run when any value of the row, computed ones included, would differ (or, with `on.update` a list, one of those fields); then handed the whole row |
+| `If-Match` / `expected_rev` | the whole stored row, fields the writer cannot read included (S56) |
 
 ## 10. Clocks and time zones
 
@@ -467,6 +483,13 @@ fix shows up as a test to update together with this page.
 15. **The hook runs before validation (S16, S60).** It is handed unvalidated
     input (`object_server.py:11480`, `11837`) and its execution log records a
     run for a write that validation then refuses.
+16. **A rev repeats when a row does (S56).** `_rev` is a keyed hash of the
+    row's content, not a write counter, so a row whose fields all return to
+    an earlier state (a hidden `status` going `open`, `held`, `open` while
+    the visible fields stay put) gets its earlier `_rev` back. A caller who
+    noted the rev then learns that the hidden fields are as they were then,
+    without learning what they are. A per-row write token stored beside the
+    row would close it; it is not built.
 
 ## Statements pinned by older tests
 
@@ -510,6 +533,10 @@ fix shows up as a test to update together with this page.
 | S44, S53 | `tests/test_locked_when.py::test_an_edit_that_overlaps_the_approval_is_judged_against_the_approved_row` | under the lock |
 | S55 | `tests/test_locked_checks.py::test_a_storage_level_write_is_checked_and_a_refusal_writes_and_logs_nothing` | storage writers are checked |
 | S55 | `tests/test_locked_when.py::test_a_locked_record_refuses_a_change_to_a_frozen_field` | storage writers are checked |
+| S56 | `tests/test_rev_oracle.py::test_the_rev_a_get_gives_cannot_be_matched_by_guessing_a_hidden_field` | keyed, no offline guess |
+| S56 | `tests/test_rev_oracle.py::test_an_unkeyed_fingerprint_is_not_accepted_as_if_match` | the fingerprint is not a rev |
+| S56 | `tests/test_rev_oracle.py::test_a_hidden_field_change_is_a_change_to_the_row` | hidden fields count |
+| S56 | `tests/test_rev_oracle.py::test_rows_with_identical_visible_content_do_not_say_whether_hidden_fields_match` | no two rows share one |
 | S70, S71 | `tests/test_computed_fields.py::test_formula_computed_on_create_and_recomputed_on_update` | recomputed on update |
 | S71 | `tests/test_computed_fields.py::test_broken_formula_yields_empty_and_write_succeeds` | broken formula |
 | S71 | `tests/test_computed_fields.py::test_formula_numbers_are_exact_and_an_integer_division_rounds_half_up` | exact arithmetic |

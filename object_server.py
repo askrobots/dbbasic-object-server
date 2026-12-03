@@ -9405,7 +9405,7 @@ async def _webdav_put(send, dav_headers, user_id, kind, name, body) -> None:
         record_id=existing.record_id,
         existing=existing.record,
         changes={"size": str(len(body)), "content_type": content_type},
-        expected_rev=None,
+        expected_client_rev=None,
     )
     if updated is None:
         return
@@ -9488,7 +9488,7 @@ async def _webdav_move_or_copy(send, dav_headers, user_id, kind, name, *, copy: 
         record_id=source.record_id,
         existing=source.record,
         changes={"filename": dest_name, "content_type": content_type},
-        expected_rev=None,
+        expected_client_rev=None,
     )
     if updated is not None:
         await _send_response(send, status=204 if target else 201, headers=[], body=b"")
@@ -10847,12 +10847,14 @@ async def _handle_collection_records_get(
     # work twice.
     #
     # Only the WINDOW is hashed, never the whole filtered set: the cost is
-    # one sha256 per returned row (<=1000, default 100), not per matching
+    # one HMAC per returned row (<=1000, default 100), not per matching
     # row, so a narrow page over a large collection stays cheap.
     revs = None
     if _concurrency_enabled():
+        rev_dir = _data_dir()
         revs = {
-            str(record["id"]): object_records.compute_record_rev(record)
+            # Keyed, as the single-record read's: see client_record_rev.
+            str(record["id"]): object_records.client_record_rev(collection, record, base_dir=rev_dir)
             for record in records[offset:offset + limit]
             if record.get("id")
         }
@@ -11656,8 +11658,10 @@ async def _handle_collection_record_get(
     # a caller reads here must be computed over the same full record for the
     # two to agree. A caller who can't see a field still gets a `_rev` that
     # depends on it, which only ever fails CLOSED (a hidden-field change 409s
-    # them conservatively); the hash discloses nothing about the field's value.
-    rev = object_records.compute_record_rev(record)
+    # them conservatively). It is KEYED (client_record_rev): an unkeyed hash
+    # of the full row let a caller who sees every other field hash each
+    # candidate value of a hidden one and compare.
+    rev = object_records.client_record_rev(collection, record, base_dir=_data_dir())
 
     if _permission_checks_enabled():
         permission_check = await _collection_permission_check(
@@ -11756,7 +11760,7 @@ async def _handle_collection_record_update(
         record_id=record_id,
         existing=existing,
         changes=changes,
-        expected_rev=expected_rev,
+        expected_client_rev=expected_rev,
     )
     if record is None:
         return
@@ -11772,7 +11776,8 @@ async def _handle_collection_record_update(
         # read-modify-write loop uses it as the If-Match for its next PUT
         # without a separate GET round-trip. Over the full stored row, as a
         # GET computes it; left out when a GET would not answer at all.
-        payload[object_records.REV_FIELD] = object_records.compute_record_rev(record)
+        payload[object_records.REV_FIELD] = object_records.client_record_rev(
+            collection, record, base_dir=_data_dir())
     await _send_json(send, payload)
 
 
@@ -11784,7 +11789,7 @@ async def _gated_record_update(
     record_id: str,
     existing: dict[str, Any],
     changes: dict[str, Any],
-    expected_rev: str | None,
+    expected_client_rev: str | None,
 ) -> dict[str, Any] | None:
     """Every gate an update passes, then the write and its publish.
 
@@ -11910,7 +11915,9 @@ async def _gated_record_update(
             base_dir=_data_dir(),
             actor=_record_change_actor(headers),
             transition_subject=permission_check["subject"],
-            expected_rev=expected_rev,
+            # A client's If-Match is compared against the keyed client rev,
+            # never the unkeyed fingerprint (object_records.client_record_rev).
+            expected_client_rev=expected_client_rev,
             judged_rev=judged_rev,
         )
     except object_records.RecordNotFoundError as exc:

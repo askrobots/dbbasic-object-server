@@ -120,6 +120,7 @@ WRITERS = frozenset({
 # names of collections.
 NEUTRAL = frozenset({
     "compute_record_rev",
+    "client_record_rev",
     "validate_record_id",
     "normalize_record_payload",
     "filter_records",

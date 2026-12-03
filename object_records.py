@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -584,6 +585,12 @@ REV_FIELD = "_rev"
 def compute_record_rev(record: Mapping[str, Any]) -> str:
     """Return an opaque content fingerprint of a record's field values.
 
+    SERVER-SIDE ONLY: unkeyed, so anyone holding it can test a guess of any
+    field in the row. Never hand it to a caller who may not read the whole
+    row; a client gets client_record_rev. Package code may use it for its
+    own compare-and-set (``expected_rev``) and the record API for
+    ``judged_rev``.
+
     The version signal for optimistic concurrency (63): a deterministic
     hash of the record's current fields, computed for free from the
     surfaced/projected row already in hand on every read and, inside the
@@ -603,6 +610,100 @@ def compute_record_rev(record: Mapping[str, Any]) -> str:
         default=str,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# The `_rev` a CLIENT is given is not compute_record_rev. That one is an
+# unkeyed hash of the whole stored row, hidden fields included, so a caller
+# who could see every other field of a row could hash each candidate value
+# of a hidden one (a salary band A/B/C, a status) and compare: the rev was an
+# oracle for the field it was meant to say nothing about. The client rev is
+# an HMAC over the same full row (and the collection), keyed with a secret
+# only this box holds, so nobody outside can compute or test one. It still
+# changes whenever any stored field changes -- hidden ones included -- so an
+# If-Match still means "the row I read is the row on disk", exactly as
+# strict as before. compute_record_rev stays what the server's own checks
+# (`judged_rev`, storage-level `expected_rev`) compare; it never leaves the
+# server.
+REV_KEY_DIR = "record_rev"
+REV_KEY_FILE = "secret.key"
+_REV_KEY_DOMAIN = b"dbbasic-record-rev-v1\x00"
+_REV_KEYS: dict[str, bytes] = {}
+_REV_KEYS_LOCK = threading.Lock()
+
+
+def _record_rev_key(base_dir: Path | str) -> bytes:
+    """This box's revision key: 32 random bytes in
+    ``<data dir>/record_rev/secret.key`` (0600 in a 0700 directory), made on
+    first use and read from the file ever after, so a restart and every
+    worker process sharing the data dir agree. Outside every directory a
+    backup copies, like the exchange signing key. Made under a temporary
+    name and linked into place, so two workers racing to make it both end
+    up reading the one that won, and nobody reads a half-written file."""
+    folder = Path(base_dir) / REV_KEY_DIR
+    cache_key = str(folder.absolute())
+    cached = _REV_KEYS.get(cache_key)
+    if cached is not None:
+        return cached
+    with _REV_KEYS_LOCK:
+        cached = _REV_KEYS.get(cache_key)
+        if cached is not None:
+            return cached
+        path = folder / REV_KEY_FILE
+        if not path.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            os.chmod(folder, 0o700)
+            temp = folder / f".{REV_KEY_FILE}.{os.getpid()}.{os.urandom(4).hex()}"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, os.urandom(32).hex().encode("ascii"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                pass  # another worker made it first: use theirs
+            finally:
+                temp.unlink(missing_ok=True)
+        text = path.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", text):
+            # Fail closed: a damaged key would otherwise mean revs nobody
+            # can check, or a key an outsider could guess.
+            raise RuntimeError(f"The record revision key {path} is damaged; "
+                               f"delete it and restart (every held _rev then 409s once).")
+        key = bytes.fromhex(text)
+        _REV_KEYS[cache_key] = key
+        return key
+
+
+def client_record_rev(
+    collection: str, record: Mapping[str, Any], *, base_dir: Path | str = DEFAULT_DATA_DIR
+) -> str:
+    """The opaque ``_rev`` a caller is given for a row (GET, a list's
+    ``revs``, an update's answer) and sends back as ``If-Match``.
+
+    Over the full stored row like compute_record_rev (same inputs, REV_FIELD
+    excluded), plus the collection, keyed with this box's secret
+    (_record_rev_key). It reveals that a row changed and nothing about what
+    it holds: it cannot be recomputed from a guess, and two rows never share
+    one (the id and collection are in it)."""
+    payload = json.dumps(
+        [collection, {k: v for k, v in record.items() if k != REV_FIELD}],
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hmac.new(_record_rev_key(base_dir), _REV_KEY_DOMAIN + payload.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def _client_rev_matches(
+    collection: str, record: Mapping[str, Any], given: str, *, base_dir: Path | str
+) -> bool:
+    return hmac.compare_digest(
+        client_record_rev(collection, record, base_dir=base_dir).encode("ascii"),
+        given.encode("utf-8", "surrogatepass"))
 
 
 def _refuse_unjudged_row(
@@ -1230,6 +1331,7 @@ def update_collection_record(
     expected_rev: str | None = None,
     record_changes: bool = True,
     judged_rev: str | None = None,
+    expected_client_rev: str | None = None,
 ) -> dict[str, str]:
     """Update one existing record by id and return the stored row.
 
@@ -1261,6 +1363,12 @@ def update_collection_record(
     same post-lock row every writer serializes behind, two racing updates
     to the same record resolve as "first wins, second sees the changed row
     and 409s" rather than a silent clobber -- see the spec's worked example.
+
+    ``expected_client_rev`` is the same precondition for a rev a CLIENT
+    sent (``If-Match``): compared, at the same point, against
+    client_record_rev of the row under the lock. The record API passes a
+    client's value here and never as ``expected_rev``, so an unkeyed guess
+    can never be tested by whether a write 409s.
 
     ``judged_rev`` is the server's own precondition, always on when given
     and independent of the concurrency flag: the compute_record_rev of the
@@ -1313,6 +1421,12 @@ def update_collection_record(
             raise VersionConflictError(
                 f"Record {collection}/{record_id} has changed since it was read "
                 f"(expected _rev {expected_rev!r})."
+            )
+        if expected_client_rev is not None and not _client_rev_matches(
+                collection, existing, expected_client_rev, base_dir=base_dir):
+            raise VersionConflictError(
+                f"Record {collection}/{record_id} has changed since it was read "
+                f"(expected _rev {expected_client_rev!r})."
             )
         _refuse_unjudged_row(collection, record_id, existing, judged_rev)
 
