@@ -14920,6 +14920,9 @@ async def _send_policy_unavailable(send, headers: dict[str, str], error: str) ->
     await _send_json(send, payload, status=503)
 
 
+USER_OBJECT_NOT_SHARED_REASON = "user object is not shared with this caller"
+
+
 def _object_permission_decision(
     subject: object_permissions.PermissionSubject,
     action: str,
@@ -14947,11 +14950,29 @@ def _object_permission_decision(
     exactly as they were, collection match and all: dropping them would let
     through a request that is refused today, and this change only ever
     refuses more.
+
+    The access mode is narrowed the same way. `public`, `registered` and
+    `subscription` allow read and execute with no rule at all, on whatever
+    object the gate is asked about, so in those modes a site route to
+    `u_1_x` ran it for any caller the mode lets in. For a user object the
+    mode's own grant now reaches the owner only. When the mode is what
+    allowed somebody else, the question is asked again as `role_based`,
+    where only an admin role or an allow rule can say yes (the owner
+    fallback cannot: the caller is not the owner); if neither does, the
+    request is refused. A decision that was already a refusal is returned
+    untouched, status and reason included, so this too only refuses more.
     """
     collection = _object_collection(object_id)
-    if parse_user_object_id(object_id) is not None and any(
-        rule.effect == "allow" and rule.collection is not None for rule in policy.rules
-    ):
+    owner = parse_user_object_id(object_id)
+    if owner is None:
+        return object_permissions.check_permission(
+            subject,
+            action,
+            policy=policy,
+            collection=collection,
+            object_id=object_id,
+        )
+    if any(rule.effect == "allow" and rule.collection is not None for rule in policy.rules):
         policy = dataclasses.replace(
             policy,
             rules=tuple(
@@ -14959,13 +14980,27 @@ def _object_permission_decision(
                 if not (rule.effect == "allow" and rule.collection is not None)
             ),
         )
-    return object_permissions.check_permission(
+    decision = object_permissions.check_permission(
         subject,
         action,
         policy=policy,
         collection=collection,
         object_id=object_id,
     )
+    if not decision.allowed or policy.access_mode.lower() == "role_based":
+        return decision
+    if subject.user_id is not None and subject.user_id == str(owner[0]):
+        return decision
+    without_mode = object_permissions.check_permission(
+        subject,
+        action,
+        policy=dataclasses.replace(policy, access_mode="role_based"),
+        collection=collection,
+        object_id=object_id,
+    )
+    if without_mode.allowed:
+        return without_mode
+    return object_permissions.PermissionDecision.deny(USER_OBJECT_NOT_SHARED_REASON)
 
 
 async def _send_permission_denied_if_needed(

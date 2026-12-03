@@ -1148,6 +1148,31 @@ Access modes answer who gets through the front door.
   action.
 - `private` - owner-only fallback unless explicit rules grant access.
 
+An access mode never opens a user object (`u_<id>_<name>`) to anyone but
+its owner. `public`, `registered` and `subscription` allow read and execute
+without a rule on system and package objects only; on a user object the
+mode's grant reaches user `<id>` alone, and everybody else is decided as in
+`role_based`: an admin role or an allow rule naming the `object_id` (see
+[Sharing](#sharing)), otherwise `403` with
+`"user object is not shared with this caller"`. A caller the mode itself
+refuses (anonymous under `registered`, no subscription under
+`subscription`) gets the mode's `401` / `402` as before.
+
+This matters where the gate is asked about a user object on someone else's
+behalf: a site route or an override whose `object_id` is a user object.
+(`/objects/{id}` already answers a non-owner `404` before the gate is
+asked, in every mode.) Earlier releases ran such a route for any caller the
+mode let in. To keep a route to a user object open to others, add a rule
+naming the object:
+
+```json
+{"effect": "allow", "principal": "public", "actions": ["read", "execute"],
+ "object_id": "u_42_report"}
+```
+
+Use `registered`, `role:<name>` or `user:<id>` as the principal to open it
+to fewer callers.
+
 ## Rules
 
 Rules answer what the subject can do once they are known.
@@ -1628,6 +1653,8 @@ checked under the collection its name starts with (`tools_export` under
 an allow rule that names a collection never grants on it, whatever the
 owner called it (`u_42_tools_export` is not opened by a grant on `tools`).
 Deny rules that name the collection still apply to it, as they always did.
+The access mode does not share it either: see
+[Access Modes](#access-modes).
 
 Account sharing uses the same shape:
 
