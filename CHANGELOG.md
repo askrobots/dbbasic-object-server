@@ -20,6 +20,15 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Two tests failed on a busy machine
+
+Two tests could fail when the machine was heavily loaded, although the
+product behaved correctly. One expected a single refusal message where two
+are correct when two deliveries of the same payment arrive together; it now
+accepts either and checks that the order ships exactly once. The other
+measured elapsed time to show that requests overlap; it now proves the
+overlap directly. No product code changed. (970d05b, 09a3e93)
+
 ### A password-reset link kept working after the password was changed
 
 If an administrator set or removed a person's password after a reset link had
