@@ -11403,186 +11403,21 @@ async def _handle_collection_record_create(
     body: bytes,
     headers: dict[str, str],
 ) -> None:
-    try:
-        record_payload = _record_payload_from_body(body, require_id=True)
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-
-    # Ownership on create (docs/permissions-model.md, "Who owns a record you
-    # create"). For a person signed in (a session or one of their API keys)
-    # on a collection that declares owner_id:
-    #
-    # - owner_id omitted or blank: the row is the caller's, stamped HERE,
-    #   before the permission check, so a rule filtered on
-    #   `owner_id: $user_id` judges the row the caller will actually own.
-    #   Stamped after the check (as it was), the same create was refused
-    #   with "no matching role rule" -- the rule was asked about a row with
-    #   no owner -- while the docs told authors to send their own id.
-    # - owner_id names the caller: unchanged.
-    # - owner_id names somebody else: kept exactly as sent and refused,
-    #   unless an `on_behalf` rule (or an admin role) lets this caller enter
-    #   records for others -- below, after the ordinary check. It used to be
-    #   overwritten with the caller's id and answered 201, so a treasurer
-    #   recording a donor's donation was told it worked and the donor never
-    #   owned it. A server never silently changes a value the client sent.
-    #
-    # The admin token is not a person (_signed_in_user_id is None): seeding
-    # and migration set owner_id deliberately and it is kept as sent.
-    owner = _signed_in_user_id(headers)
-    owned_collection = bool(owner) and _collection_has_owner_field(collection)
-    sent_fields = list(record_payload.keys())
-    if owned_collection and str(record_payload.get("owner_id") or "").strip() == "":
-        record_payload = {**record_payload, "owner_id": owner}
-
-    permission_check = await _authorize_collection_write(
-        send,
-        headers,
-        object_permissions.CREATE,
-        collection=collection,
-        method="POST",
-        record=record_payload,
-        gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
-    )
-    if permission_check is None:
-        return
-    if owned_collection and str(record_payload.get("owner_id")) != owner:
-        try:
-            on_behalf = object_permissions.check_create_on_behalf(
-                permission_check["subject"],
-                policy=permission_check["policy"] if permission_check["enforced"] else None,
-                collection=collection,
-                record=record_payload,
-            )
-        except ValueError as exc:
-            await _send_json(
-                send,
-                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
-                status=500,
-            )
-            return
-        if not on_behalf.allowed:
-            await _send_json(
-                send,
-                {
-                    "status": "error",
-                    "error": (
-                        "owner_id names another user. A record you create is yours: "
-                        "leave owner_id out (or send your own id) to own it, or have "
-                        "your role granted create with \"on_behalf\": true to enter "
-                        "records for others. Nothing was written."
-                    ),
-                    "code": "forbidden",
-                    "field": "owner_id",
-                },
-                status=403,
-            )
-            return
-    if permission_check["enforced"]:
-        try:
-            denied_fields = _schema_denied_write_fields(
-                collection,
-                # What the client sent: an owner_id stamped above is the
-                # server's write, and a schema that makes owner_id
-                # server-only (thread_comments) must not refuse it.
-                sent_fields,
-                subject=permission_check["subject"],
-                policy=permission_check["policy"],
-                record=record_payload,
-            )
-        except ValueError as exc:
-            await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
-            return
-        if denied_fields:
-            await _send_json(
-                send,
-                {
-                    "status": "error",
-                    "error": _field_write_denied_message(denied_fields),
-                    "code": "forbidden",
-                    "denied_fields": denied_fields,
-                },
-                status=403,
-            )
-            return
-
-    if await _refuse_unreachable_relations(
-        send,
-        collection=collection,
-        record=record_payload,
-        existing=None,
-        permission_check=permission_check,
-    ):
-        return
-
-    hooked = await _apply_before_write_hook(
-        send,
+    outcome = await _gated_create(
         headers,
         collection=collection,
-        action="create",
-        record=record_payload,
-        existing=None,
-        changes=record_payload,
+        parse=lambda: _record_payload_from_body(body, require_id=True),
+        now=datetime.now(timezone.utc),
     )
-    if hooked is None:
+    if isinstance(outcome, _WriteRefusal):
+        await outcome.replay(send)
         return
-    record_payload = hooked
-
-    try:
-        record = object_records.create_collection_record(
-            collection,
-            record_payload,
-            base_dir=_data_dir(),
-            actor=_record_change_actor(headers),
-        )
-    except object_collections.InvalidCollectionNameError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except object_collections.CollectionNotFoundError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
-        return
-    except object_records.DuplicateRecordIdError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=409)
-        return
-    except object_records.UniqueConstraintError as exc:
-        await _send_unique_violation(send, exc)
-        return
-    except object_records.CheckRefusedError as exc:
-        await _send_check_refused(send, exc)
-        return
-    except (object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError) as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except OSError as exc:
-        await _send_json(
-            send,
-            {"status": "error", "error": f"Could not save collection record: {exc}"},
-            status=500,
-        )
-        return
-
-    # object_records.create_collection_record already durably appended the
-    # attributed change (universal attribution); this only re-reads it so
-    # realtime/handler/event-bus fan-out can use the real persisted
-    # change_id/timestamp. A read failure here is not fatal -- the change
-    # itself is already safely on disk -- so it only costs this one
-    # best-effort publish.
-    change = _record_change_for_publish(collection, record["id"])
-    if change is not None:
-        _publish_record_change_event(change, record=record)
-
-    # What the caller may read of the row, as their GET would show it --
-    # never the stored row itself (docs/http-api-contract.md, "Write answers").
-    answer, _readable = _record_for_write_answer(record, headers, collection=collection)
     await _send_json(
         send,
         {
             "status": "ok",
             "collection": collection,
-            "record": answer,
+            "record": outcome.answer,
         },
         status=201,
     )
@@ -11921,6 +11756,166 @@ async def _write_landed(
         return _WriteDone(record)
     answer, readable = _record_for_write_answer(record, headers, collection=collection, now=now)
     return _WriteDone(record, answer, readable)
+
+
+async def _gated_create(
+    headers: dict[str, str],
+    *,
+    collection: str,
+    now: datetime,
+    values: dict[str, Any] | None = None,
+    parse: Callable[[], dict[str, Any]] | None = None,
+    sent_fields: list[str] | None = None,
+    publish: bool = True,
+    shape_answer: bool = True,
+    storage_answers: tuple = (),
+) -> "_WriteRefusal | _WriteDone":
+    """A create of one record, steps 1-12 of docs/dron-write-semantics.md.
+
+    The record is `values`, or what `parse` returns from the request body
+    at step 1, before any permission question (S10, an open question): a
+    ValueError it raises is the 400. `sent_fields` are the keys the client
+    chose, which field permissions are asked about (S14); by default every
+    key of the record as sent, before step 2 stamps an owner. A route that
+    composes the record itself (a file upload) names the keys it filled on
+    the caller's behalf. `storage_answers` come before the record API's
+    answers to a storage exception (S61).
+    """
+    out = _WriteRefusal()
+    # 1: parse.
+    if parse is not None:
+        try:
+            values = parse()
+        except ValueError as exc:
+            await _send_json(out, {"status": "error", "error": str(exc)}, status=400)
+            return out
+    assert values is not None
+    record_payload = values
+
+    # 2: ownership on create (docs/permissions-model.md, "Who owns a record
+    # you create"). For a person signed in (a session or one of their API
+    # keys) on a collection that declares owner_id:
+    #
+    # - owner_id omitted or blank: the row is the caller's, stamped HERE,
+    #   before the permission check, so a rule filtered on
+    #   `owner_id: $user_id` judges the row the caller will actually own.
+    #   Stamped after the check (as it was), the same create was refused
+    #   with "no matching role rule" -- the rule was asked about a row with
+    #   no owner -- while the docs told authors to send their own id.
+    # - owner_id names the caller: unchanged.
+    # - owner_id names somebody else: kept exactly as sent and refused,
+    #   unless an `on_behalf` rule (or an admin role) lets this caller enter
+    #   records for others -- step 4. It used to be overwritten with the
+    #   caller's id and answered 201, so a treasurer recording a donor's
+    #   donation was told it worked and the donor never owned it. A server
+    #   never silently changes a value the client sent.
+    #
+    # The admin token is not a person (_signed_in_user_id is None): seeding
+    # and migration set owner_id deliberately and it is kept as sent.
+    owner = _signed_in_user_id(headers)
+    owned_collection = bool(owner) and _collection_has_owner_field(collection)
+    if sent_fields is None:
+        sent_fields = list(record_payload.keys())
+    if owned_collection and str(record_payload.get("owner_id") or "").strip() == "":
+        record_payload = {**record_payload, "owner_id": owner}
+
+    # 3: permission to create the record as sent.
+    permission_check = await _authorize_collection_write(
+        out,
+        headers,
+        object_permissions.CREATE,
+        collection=collection,
+        method="POST",
+        record=record_payload,
+        gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
+        now=now,
+    )
+    if permission_check is None:
+        return out
+
+    # 4: an owner_id naming someone else (S13).
+    if owned_collection and str(record_payload.get("owner_id")) != owner:
+        try:
+            on_behalf = object_permissions.check_create_on_behalf(
+                permission_check["subject"],
+                policy=permission_check["policy"] if permission_check["enforced"] else None,
+                collection=collection,
+                record=record_payload,
+                now=now,
+            )
+        except ValueError as exc:
+            await _send_json(
+                out,
+                {"status": "error", "error": f"Permission policy is invalid: {exc}"},
+                status=500,
+            )
+            return out
+        if not on_behalf.allowed:
+            await _send_json(
+                out,
+                {
+                    "status": "error",
+                    "error": (
+                        "owner_id names another user. A record you create is yours: "
+                        "leave owner_id out (or send your own id) to own it, or have "
+                        "your role granted create with \"on_behalf\": true to enter "
+                        "records for others. Nothing was written."
+                    ),
+                    "code": "forbidden",
+                    "field": "owner_id",
+                },
+                status=403,
+            )
+            return out
+
+    # 5: field permissions on what the client sent: an owner_id stamped at
+    # step 2 is the server's write, and a schema that makes owner_id
+    # server-only (thread_comments) must not refuse it.
+    if permission_check["enforced"] and await _refuse_denied_fields(
+        out, collection, sent_fields, permission_check=permission_check, record=record_payload
+    ):
+        return out
+
+    # 6: relation.requires on every pointer with a value (S15).
+    if await _refuse_unreachable_relations(
+        out,
+        collection=collection,
+        record=record_payload,
+        existing=None,
+        permission_check=permission_check,
+    ):
+        return out
+
+    # 7: the package's pre-write hook (S16, S19).
+    hooked = await _apply_before_write_hook(
+        out,
+        headers,
+        collection=collection,
+        action="create",
+        record=record_payload,
+        existing=None,
+        changes=record_payload,
+    )
+    if hooked is None:
+        return out
+
+    # 8-12: storage; the duplicate id, `unique` and `locked_checks` under its lock.
+    record = await _storage_write(
+        out,
+        storage_answers + _CREATE_STORAGE_ANSWERS,
+        lambda: object_records.create_collection_record(
+            collection,
+            hooked,
+            base_dir=_data_dir(),
+            actor=_record_change_actor(headers),
+        ),
+    )
+    if record is None:
+        return out
+    return await _write_landed(
+        headers, collection=collection, record_id=record["id"], record=record, now=now,
+        publish=publish, shape_answer=shape_answer,
+    )
 
 
 async def _gated_update(
