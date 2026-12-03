@@ -19,7 +19,9 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +40,27 @@ class FetchError(Exception):
     pass
 
 
+class RateLimited(FetchError):
+    """The old server kept answering HTTP 429 past the wait budget."""
+
+
+DEFAULT_RATE_LIMIT_WAIT = 300.0   # seconds one run may spend waiting out 429s
+RATE_LIMIT_FALLBACK_WAIT = 5.0    # a 429 that does not say how long to wait
+_TRY_AGAIN = re.compile(r"try again in (\d+(?:\.\d+)?) seconds?", re.IGNORECASE)
+
+
+def rate_limit_delay(retry_after: str | None, body: str) -> float:
+    """Seconds a 429 asks us to wait: the Retry-After header (seconds form),
+    else the old server's "Try again in N seconds." text, else a short default."""
+    text = (retry_after or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    found = _TRY_AGAIN.search(body or "")
+    if found:
+        return float(found.group(1))
+    return RATE_LIMIT_FALLBACK_WAIT
+
+
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -45,30 +68,55 @@ def sha(text: str) -> str:
 # ---------------------------------------------------------------- old server
 
 class OldServer:
-    def __init__(self, base_url: str, auth_header: str | None, timeout: float = 30):
+    def __init__(self, base_url: str, auth_header: str | None, timeout: float = 30,
+                 rate_limit_wait: float = DEFAULT_RATE_LIMIT_WAIT, sleep=None, notify=None):
         self.base = base_url.rstrip("/")
         self.auth = auth_header
         self.timeout = timeout
+        self.wait_left = max(0.0, rate_limit_wait)   # shared by the whole run
+        self.waited = 0.0
+        self.sleep = sleep or (lambda seconds: time.sleep(seconds))
+        self.notify = notify or (lambda message: None)
 
     def get(self, path: str, **query) -> dict:
+        """GET and decode JSON.  An HTTP 429 is waited out (for as long as the
+        answer says, plus a second) and retried until the run's wait budget is
+        spent; then RateLimited is raised.  A 429 is never an answer."""
         url = f"{self.base}{path}"
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        req = urllib.request.Request(url, method="GET")
-        if self.auth:
-            req.add_header("Authorization", self.auth)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        while True:
+            req = urllib.request.Request(url, method="GET")
+            if self.auth:
+                req.add_header("Authorization", self.auth)
             try:
-                detail = str(json.loads(exc.read().decode()).get("error", "")).splitlines()[0][:160]
-            except Exception:
-                pass
-            raise FetchError(f"GET {path} -> HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise FetchError(f"GET {path} failed: {type(exc).__name__}") from None
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode())
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode(errors="replace")
+                except Exception:
+                    pass
+                if exc.code == 429:
+                    delay = rate_limit_delay(exc.headers.get("Retry-After") if exc.headers else None, body) + 1.0
+                    if delay > self.wait_left:
+                        raise RateLimited(
+                            f"GET {path} -> HTTP 429: rate limited by the old server; it asked for "
+                            f"{delay:.0f}s and {self.wait_left:.0f}s of the wait budget is left") from None
+                    self.notify(f"rate limited by the old server (HTTP 429); waiting {delay:.0f}s")
+                    self.wait_left -= delay
+                    self.waited += delay
+                    self.sleep(delay)
+                    continue
+                detail = ""
+                try:
+                    detail = str(json.loads(body).get("error", "")).splitlines()[0][:160]
+                except Exception:
+                    pass
+                raise FetchError(f"GET {path} -> HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise FetchError(f"GET {path} failed: {type(exc).__name__}") from None
 
     def list_objects(self) -> list[dict]:
         return self.get("/objects", format="json").get("objects", [])
@@ -285,9 +333,13 @@ def main(argv=None, out=print) -> int:
     ap.add_argument("--only", action="append", default=[], metavar="GLOB")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB")
     ap.add_argument("--report", default="migration-report.json")
+    ap.add_argument("--rate-limit-wait", type=float, default=DEFAULT_RATE_LIMIT_WAIT, metavar="SECONDS",
+                    help="most seconds one run spends waiting when the old server answers "
+                         "HTTP 429 (default %(default)s; 0 = do not wait)")
     args = ap.parse_args(argv)
 
-    server = OldServer(args.old_url, read_auth(args))
+    server = OldServer(args.old_url, read_auth(args), rate_limit_wait=args.rate_limit_wait,
+                       notify=lambda message: out(f"  {message}"))
     target = Target(Path(args.objects_dir), Path(args.data_dir))
     try:
         entries = select(server.list_objects(), args.only, args.exclude)
@@ -320,29 +372,42 @@ def main(argv=None, out=print) -> int:
         counts[p["action"]] = counts.get(p["action"], 0) + 1
     out("summary: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 
-    report = {"apply": args.apply, "old_url": args.old_url, "plan": plan, "verify": None}
+    report = {"apply": args.apply, "old_url": args.old_url, "plan": plan, "verify": None,
+              "unverified": None}
     rc = 0
     if args.apply:
         for p in plan:
             if p["action"] in ("create", "fill", "overwrite"):
                 apply_object(fetched[p["object_id"]], target, p["object_id"], p["action"])
         out("verifying ...")
-        results = {}
+        # An object the old server would not let us re-read was not compared:
+        # it is neither a match nor a mismatch, and is counted on its own.
+        results, unverified = {}, {}
         for p in plan:
             if p["action"] in ("create", "fill", "overwrite", "identical"):
                 try:
                     results[p["object_id"]] = verify_object(server, target, p["object_id"])
-                except FetchError as exc:
-                    results[p["object_id"]] = [f"verify fetch failed: {exc}"]
+                except (FetchError, KeyError) as exc:
+                    unverified[p["object_id"]] = f"verify fetch failed: {exc}"
         bad = {k: v for k, v in results.items() if v}
-        out(f"verified {len(results)} object(s): {len(results) - len(bad)} match, {len(bad)} mismatch")
+        out(f"verified {len(results)} object(s): {len(results) - len(bad)} match, {len(bad)} mismatch, "
+            f"{len(unverified)} could not verify")
         for k, v in bad.items():
             out(f"  MISMATCH {k}: {'; '.join(v)}")
+        for k, v in unverified.items():
+            out(f"  COULD NOT VERIFY {k}: {v}")
+        if unverified:
+            out("  the objects above were written but not compared; run the same command again to verify them")
         report["verify"] = results
+        report["unverified"] = unverified
         if bad:
             rc = 1
+        elif unverified:
+            rc = 3
     if counts.get("error"):
-        rc = rc or 1
+        rc = 1
+    if server.waited:
+        out(f"waited {server.waited:.0f}s in total for the old server's rate limit")
     Path(args.report).write_text(json.dumps(report, indent=2))
     out(f"report written to {args.report}")
     return rc

@@ -47,15 +47,19 @@ def make_fixture():
 @pytest.fixture
 def old_server():
     fixture = make_fixture()
-    seen = {"writes": 0, "auths": []}
+    # "limit": answer HTTP 429 to requests number `from`..`from + count - 1`
+    # (1-based), phrased the way the old server does.
+    seen = {"writes": 0, "auths": [], "requests": 0, "limited": 0, "limit": None}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
-        def _send(self, code, body):
+        def _send(self, code, body, headers=()):
             data = json.dumps(body).encode()
             self.send_response(code)
+            for name, value in headers:
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -64,6 +68,14 @@ def old_server():
             seen["auths"].append(self.headers.get("Authorization"))
             if self.headers.get("Authorization") != SECRET:
                 return self._send(401, {"error": "Authentication required"})
+            seen["requests"] += 1
+            limit = seen["limit"]
+            if limit and limit["from"] <= seen["requests"] < limit["from"] + limit["count"]:
+                seen["limited"] += 1
+                secs = limit.get("seconds", 17)
+                headers = [("Retry-After", str(secs))] if limit.get("header", True) else []
+                text = limit.get("text", f"Rate limit exceeded. Try again in {secs} seconds.")
+                return self._send(429, {"error": text}, headers)
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path == "/objects":
@@ -194,3 +206,108 @@ def test_unstorable_state_value_is_an_error_not_a_write(env, old_server):
     assert rc == 1 and "error" in out
     assert not (tmp / "objects/demo/other.py").exists()
     assert (tmp / "objects/basics/counter.py").exists()
+
+
+# ---------------------------------------------------------------- HTTP 429
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record the tool's waits instead of sleeping."""
+    slept = []
+    monkeypatch.setattr(mig.time, "sleep", slept.append)
+    return slept
+
+
+def _requests_for_one_pass(env):
+    run, _, _, seen = env
+    run()
+    return seen["requests"]
+
+
+def test_rate_limit_delay_reads_header_then_text_then_default():
+    assert mig.rate_limit_delay("42", "") == 42
+    assert mig.rate_limit_delay(None, '{"error": "Rate limit exceeded. Try again in 17 seconds."}') == 17
+    assert mig.rate_limit_delay("9", "Try again in 17 seconds.") == 9
+    assert mig.rate_limit_delay("Wed, 21 Oct 2026 07:28:00 GMT", "Try again in 1 second.") == 1
+    assert mig.rate_limit_delay(None, "slow down") == mig.RATE_LIMIT_FALLBACK_WAIT
+    assert mig.rate_limit_delay("-5", "") == mig.RATE_LIMIT_FALLBACK_WAIT
+
+
+def test_429_during_verify_is_waited_out_and_retried(env, sleeps):
+    run, tmp, fixture, seen = env
+    per_pass = _requests_for_one_pass(env)
+    # the first three requests of the verify pass are refused
+    seen["requests"] = 0
+    seen["limit"] = {"from": per_pass + 1, "count": 3, "seconds": 17}
+    rc, out = run("--apply")
+    assert rc == 0, out
+    assert seen["limited"] == 3 and sleeps == [18.0, 18.0, 18.0]
+    assert "5 match, 0 mismatch, 0 could not verify" in out
+    assert "MISMATCH" not in out and "COULD NOT VERIFY" not in out
+    assert "waiting 18s" in out and "waited 54s in total" in out
+    report = json.loads((tmp / "report.json").read_text())
+    assert report["unverified"] == {} and all(v == [] for v in report["verify"].values())
+
+
+def test_429_wait_comes_from_the_text_when_there_is_no_header(env, sleeps):
+    run, _, _, seen = env
+    seen["limit"] = {"from": 2, "count": 1, "seconds": 23, "header": False}
+    rc, out = run()
+    assert rc == 0 and sleeps == [24.0] and "create=5" in out
+
+
+def test_429_past_the_wait_budget_is_could_not_verify_not_mismatch(env, sleeps):
+    run, tmp, fixture, seen = env
+    per_pass = _requests_for_one_pass(env)
+    seen["requests"] = 0
+    seen["limit"] = {"from": per_pass + 1, "count": 10 ** 6, "seconds": 30}
+    rc, out = run("--apply", "--rate-limit-wait", "70")
+    assert rc == 3, out
+    assert sleeps == [31.0, 31.0]                       # 62s spent, a third wait would pass 70s
+    assert "verified 0 object(s): 0 match, 0 mismatch, 5 could not verify" in out
+    assert out.count("COULD NOT VERIFY") == 5 and "MISMATCH" not in out and "HTTP 429" in out
+    report = json.loads((tmp / "report.json").read_text())
+    assert report["verify"] == {} and len(report["unverified"]) == 5
+    # the copy itself happened; a later run verifies it
+    assert (tmp / "objects/basics/counter.py").read_text() == fixture["basics_counter"]["source"]
+    seen["limit"] = None
+    rc, out = run("--apply")
+    assert rc == 0 and "5 match, 0 mismatch, 0 could not verify" in out
+
+
+def test_429_unverified_objects_are_never_counted_as_match(env, sleeps):
+    run, tmp, fixture, seen = env
+    per_pass = _requests_for_one_pass(env)
+    # verify re-reads 5 objects; refuse everything after the first object's reads
+    per_object = (per_pass - 1) // 5
+    seen["requests"] = 0
+    seen["limit"] = {"from": per_pass + per_object + 1, "count": 10 ** 6}
+    rc, out = run("--apply", "--rate-limit-wait", "0")
+    assert rc == 3 and sleeps == []
+    assert "verified 1 object(s): 1 match, 0 mismatch, 4 could not verify" in out
+
+
+def test_real_mismatch_still_exits_1_and_wins_over_could_not_verify(env, sleeps):
+    run, tmp, fixture, seen = env
+    per_pass = _requests_for_one_pass(env)
+    per_object = (per_pass - 1) // 5
+    run("--apply")
+    (tmp / "objects/basics/counter.py").write_text("def GET(r):\n    return 'changed'\n")
+    real = mig.plan_object
+    # plan sees it as identical, so nothing is rewritten and verify must catch it
+    mig_plan = lambda old, target, oid, overwrite: {**real(old, target, oid, True), "action": "identical"}
+    seen["requests"] = 0
+    seen["limit"] = {"from": per_pass + per_object + 1, "count": 10 ** 6}
+    import unittest.mock
+    with unittest.mock.patch.object(mig, "plan_object", mig_plan):
+        rc, out = run("--apply", "--rate-limit-wait", "0")
+    assert rc == 1
+    assert "MISMATCH basics_counter: source hash differs" in out
+    assert "0 match, 1 mismatch, 4 could not verify" in out
+
+
+def test_429_on_the_listing_past_the_budget_exits_2(env, sleeps):
+    run, _, _, seen = env
+    seen["limit"] = {"from": 1, "count": 10 ** 6, "seconds": 40}
+    rc, out = run("--rate-limit-wait", "10")
+    assert rc == 2 and "HTTP 429" in out and sleeps == []

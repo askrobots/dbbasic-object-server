@@ -32,8 +32,38 @@ python scripts/migrate_from_object_primitive.py ... --apply   # copy, then verif
 - `--overwrite` replaces objects whose target source, state or versions differ.
   Without it those are reported as `conflict` and skipped.
 - `--report FILE` (default `migration-report.json`): the plan and verify results.
-- Exit code: 0 clean; 1 if any object errored or failed verification; 2 if the
-  old server could not be listed.
+- `--rate-limit-wait SECONDS` (default 300; 0 = never wait): the most time one
+  run spends waiting out the old server's rate limit. See below.
+- Exit code: 0 clean; 1 if any object errored or failed verification (a real
+  mismatch); 2 if the old server could not be listed; 3 if nothing mismatched
+  but some objects could not be re-read to verify.
+
+## The old server's rate limit (HTTP 429)
+
+The old server allows a fixed number of requests per minute per client address
+(1,000 by default) and answers the rest with HTTP 429, a `Retry-After` header
+and `Rate limit exceeded. Try again in N seconds.` One run makes a handful of
+requests per object plus one per stored version, and `--apply` reads every
+object twice (plan, then verify), so a dry run followed straight away by
+`--apply` can pass the limit part-way through.
+
+The tool treats a 429 as "ask again later", never as an answer: it waits the
+time the answer gives (the header, else the text, else 5 seconds) plus one
+second, prints `rate limited by the old server (HTTP 429); waiting Ns`, and
+retries. The waits of one run add up against `--rate-limit-wait`. When the
+budget is spent:
+
+- while planning, the object is reported as `error` (`fetch failed: ... HTTP
+  429`) and is not written;
+- while verifying, the object is listed as `COULD NOT VERIFY`, counted
+  separately in `verified N object(s): A match, B mismatch, C could not
+  verify`, and recorded under `unverified` in the report (not under `verify`).
+  It was written but not compared. Run the same command again once the limit
+  has passed: already-copied objects plan as `identical` and are verified.
+
+Any other failure to re-read an object during verify (a timeout, HTTP 500) is
+reported the same way. `MISMATCH` now always means the tool read both sides and
+they differ.
 
 Plan actions: `create`, `identical` (skipped), `fill` (source identical, target
 missing state/versions), `conflict`, `overwrite`, `error`.
@@ -53,7 +83,8 @@ missing state/versions), `conflict`, `overwrite`, `error`.
   content (fetched per version with `?version=N`).
 - After `--apply`, every object is re-fetched from the old server and compared
   (source hash, state as this server reads it, version ids/hashes/authors/
-  messages/timestamps) against the target.
+  messages/timestamps) against the target. An object that could not be
+  re-fetched is reported as `COULD NOT VERIFY`, not as a match or a mismatch.
 
 ## What it does not copy
 
