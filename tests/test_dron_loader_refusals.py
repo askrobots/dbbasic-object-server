@@ -381,10 +381,42 @@ def test_every_field_permission_shape_dron_defines_is_accepted(permissions):
     object_schemas.normalize_declaration("widgets", _schema_with({"permissions": permissions}))
 
 
+@pytest.mark.parametrize("relation,expected", [
+    # Refused only when a record was written: "has an invalid collection".
+    ({"display_field": "name"}, "field 'note' relation: no collection (name the collection the id must exist in, "
+                                '{"collection": "projects"})'),
+    ({}, "field 'note' relation: no collection"),
+    ({"collection": "bad name!"}, "field 'note' relation: collection 'bad name!' is not a collection name"),
+    ({"collection": ""}, "relation: collection '' is not a collection name"),
+    ({"collection": 5}, "relation: collection 5 is not a collection name"),
+    ({"collection": None, "display_field": "name"}, "relation: collection None is not a collection name"),
+    ("bad name!", "field 'note' relation: collection 'bad name!' is not a collection name"),
+    ("", "relation: collection '' is not a collection name"),
+    (["gadgets"], "field 'note' relation must be a collection name or an object with a collection, not ['gadgets']"),
+    (None, "relation must be a collection name or an object with a collection, not None"),
+])
+def test_a_relation_with_no_collection_refuses_the_install_and_says_where(tmp_path, relation, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with({"relation": relation}))
+    assert "schemas/widgets.json" in message and "widgets: field 'note' relation" in message
+    assert expected in message
+
+
+@pytest.mark.parametrize("relation", [
+    "gadgets",
+    {"collection": "gadgets"},
+    {"collection": "gadgets", "display_field": "name", "requires": "update"},
+])
+def test_every_relation_shape_dron_defines_is_accepted(relation):
+    import object_schemas
+
+    object_schemas.normalize_declaration("widgets", _schema_with({"relation": relation}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
                  id="a field permission level that is not one"),
+    pytest.param(_schema_with({"relation": {"display_field": "name"}}), id="a relation with no collection"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already

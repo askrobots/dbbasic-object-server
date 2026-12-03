@@ -712,9 +712,33 @@ def check_declaration(schema: str, payload: Any) -> None:
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
+        if "relation" in field:
+            _check_relation(field["relation"], where=where)
         if "permissions" in field:
             _check_field_permissions(field["permissions"], where=where)
         _check_guard_variables(field.get("transitions"), where=where)
+
+
+def _check_relation(relation: Any, *, where: str) -> None:
+    """A relation names the collection its ids must exist in: a bare name, or
+    {"collection": name, ...}. Without one the loader read the field as fine
+    and refused every record written to it ("has an invalid collection")."""
+    if isinstance(relation, Mapping):
+        if "collection" not in relation:
+            raise ValueError(
+                f"{where} relation: no collection (name the collection the id must exist in, "
+                '{"collection": "projects"})')
+        target = relation["collection"]
+    elif isinstance(relation, str):
+        target = relation
+    else:
+        raise ValueError(
+            f"{where} relation must be a collection name or an object with a collection, "
+            f"not {relation!r}")
+    if not (isinstance(target, str) and object_collections.validate_collection_name(target)):
+        raise ValueError(
+            f"{where} relation: collection {target!r} is not a collection name "
+            "(letters, digits and underscores, 1 to 64 characters)")
 
 
 # The three access levels of a field's `permissions` (DRON's fieldAccess).
