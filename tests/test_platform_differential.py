@@ -263,6 +263,14 @@ INTENDED_EDITS: dict[str, list[tuple]] = {
         (', "' + _M31B_NOTE + '": "<rev: keyed per box>"', ''),
     ],
 }
+# The same edit at every step that issues the request (label suffix).
+INTENDED_EDITS_EVERY_STEP: dict[str, list[tuple]] = {
+    # /permissions/status lists the stored policy's mistakes; this session's
+    # policies have none (the policy-strict-save change).
+    "/permissions-status :: GET /permissions/status": [
+        ('"temporary_rules": 0}', '"temporary_rules": 0, "findings": []}'),
+    ],
+}
 # Requests only this tree's session issues (the driver follows a 201 probe
 # create with an update and a delete), and the status each must have.
 _PROBE_NOTE = "/collections/notes/records/5a446b0a-2b2f-49ea-8030-b2001a6b8c8a"
@@ -280,9 +288,12 @@ def _intended(a: tuple, b: tuple) -> bool:
         return False
     if label in INTENDED:
         return (a[1], b[1], a[3], b[3]) == INTENDED[label]
-    if label in INTENDED_EDITS:
+    edits = INTENDED_EDITS.get(label)
+    if edits is None:
+        edits = next((e for suffix, e in INTENDED_EDITS_EVERY_STEP.items() if label.endswith(suffix)), None)
+    if edits is not None:
         body = a[3]
-        for edit in INTENDED_EDITS[label]:
+        for edit in edits:
             if callable(edit[0]):
                 body = edit[0](body)
                 if body is None:
