@@ -644,6 +644,116 @@ def _refuse_unknown_keys(
         raise ValueError(f"{where}: unknown key {key!r}{_did_you_mean(str(key), allowed)}")
 
 
+# The sections of a collection declaration and what each is. A section of the
+# wrong shape (`"hooks": "hook_x"`, `"capabilities": ["comments"]`) used to be
+# skipped as if it had not been written.
+_ROOT_OBJECT_HINTS = {
+    "hooks": '{"before_write": "hook_widgets"}',
+    "views": '{"list_mode": "table", "list_fields": ["name", "status"]}',
+    "search": '{"fields": ["name", "notes"]}',
+    "capabilities": '{"comments": true}',
+    "blocks": '{"feed": {"owner_field": "owner_id", "time_field": "created_at"}}',
+    "forms": '{"default": {"fields": ["name", "status"]}}',
+    "ui": "{}", "flow": "{}", "layout": "{}", "table": "{}", "diagram": "{}",
+    "validation": "{}", "permissions": "{}",
+}
+_ROOT_TEXT_KEYS = ("title", "description")
+# Lists of field names: root object, key (a path through nested objects).
+_FIELD_NAME_LISTS = (
+    ("search", "fields"), ("search", "result_fields"), ("views", "list_fields"),
+    ("views", "detail_fields"), ("views", "filter_fields"), ("blocks", "feed", "summary_fields"),
+)
+# One field name each.
+_FIELD_NAME_KEYS = (
+    ("views", "board", "group_field"), ("views", "tree", "parent_field"),
+    ("views", "calendar", "date_field"), ("blocks", "feed", "owner_field"),
+    ("blocks", "feed", "time_field"), ("blocks", "feed", "visibility_field"),
+    ("blocks", "feed", "link_field"),
+)
+_NESTED_OBJECT_KEYS = (("views", "board"), ("views", "tree"), ("views", "calendar"), ("blocks", "feed"))
+
+
+def _dig(payload: Any, path: tuple[str, ...]) -> Any:
+    """The value at `path`, or _ABSENT when a step is missing or not an object."""
+    node = payload
+    for step in path:
+        if not isinstance(node, Mapping) or step not in node:
+            return _ABSENT
+        node = node[step]
+    return node
+
+
+_ABSENT = object()
+
+
+def _check_sections(schema: str, payload: Mapping[str, Any]) -> None:
+    """Every section is the shape DRON gives it: an object, text, a list of
+    field names, a field name. The loader skipped a section that was not an
+    object and read the rest as written."""
+    for key in _ROOT_TEXT_KEYS:
+        if key in payload and not isinstance(payload[key], str):
+            raise ValueError(f"{schema}: {key} must be text, not {payload[key]!r}")
+    for key, hint in _ROOT_OBJECT_HINTS.items():
+        if key in payload and not isinstance(payload[key], Mapping):
+            raise ValueError(f"{schema}: {key} must be an object such as {hint}, not {payload[key]!r}")
+    forms = payload.get("forms")
+    for form_name, form in (forms.items() if isinstance(forms, Mapping) else ()):
+        if not isinstance(form, Mapping):
+            raise ValueError(f"{schema}: forms.{form_name} must be an object such as "
+                             f'{{"fields": ["name"]}}, not {form!r}')
+        if "fields" in form:
+            _check_name_list(form["fields"], where=f"{schema}: forms.{form_name}.fields")
+    for path in _NESTED_OBJECT_KEYS:
+        value = _dig(payload, path)
+        if value is not _ABSENT and not isinstance(value, Mapping):
+            raise ValueError(f"{schema}: {'.'.join(path)} must be an object, not {value!r}")
+    for path in _FIELD_NAME_LISTS:
+        value = _dig(payload, path)
+        if value is not _ABSENT:
+            _check_name_list(value, where=f"{schema}: {'.'.join(path)}",
+                             at_least_one=path == ("search", "fields"))
+    for path in _FIELD_NAME_KEYS:
+        value = _dig(payload, path)
+        if value is not _ABSENT:
+            _require_field_name(value, where=f"{schema}: {'.'.join(path[:-1])}", key=path[-1],
+                                why="name a field of this collection")
+    feed = _dig(payload, ("blocks", "feed"))
+    if isinstance(feed, Mapping):
+        for key in ("owner_field", "time_field"):
+            if key not in feed:
+                raise ValueError(f"{schema}: blocks.feed: no {key} (the field the feed reads)")
+        if "visibility_true_value" in feed and not isinstance(feed["visibility_true_value"], str):
+            raise ValueError(
+                f"{schema}: blocks.feed: visibility_true_value must be text, "
+                f"not {feed['visibility_true_value']!r}")
+    related = _dig(payload, ("views", "related"))
+    if related is not _ABSENT:
+        if not isinstance(related, list):
+            raise ValueError(f"{schema}: views.related must be a list of "
+                             f'{{"collection": ..., "fk_field": ...}}, not {related!r}')
+        for index, entry in enumerate(related):
+            here = f"{schema}: views.related[{index}]"
+            if not isinstance(entry, Mapping):
+                raise ValueError(f'{here} must be an object with collection and fk_field, not {entry!r}')
+            for key in ("collection", "fk_field"):
+                if key not in entry:
+                    raise ValueError(f"{here}: no {key}")
+            _require_collection_name(entry["collection"], where=here, key="collection",
+                                     why="the collection that holds the related rows")
+            _require_field_name(entry["fk_field"], where=here, key="fk_field",
+                                why="the field there that holds this record's id")
+
+
+def _check_name_list(value: Any, *, where: str, at_least_one: bool = False) -> None:
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of field names such as [\"name\", \"status\"], not {value!r}")
+    if at_least_one and not value:
+        raise ValueError(f"{where} must name at least one field")
+    for item in value:
+        if not (isinstance(item, str) and _FIELD_NAME_RE.fullmatch(item)):
+            raise ValueError(f"{where}: {item!r} is not a field name ({FIELD_NAME_RULE})")
+
+
 def check_declaration(schema: str, payload: Any) -> None:
     """Refuse a collection declaration DRON refuses; raise ValueError naming the key path.
 
@@ -661,6 +771,7 @@ def check_declaration(schema: str, payload: Any) -> None:
     if "version" in payload and (isinstance(version, bool) or not isinstance(version, int)):
         if not (isinstance(version, float) and version.is_integer()):
             raise ValueError(f"{schema}: version {version!r} must be a whole number such as 2")
+    _check_sections(schema, payload)
     for key, allowed in _DECLARED_ROOT_OBJECTS.items():
         value = payload.get(key)
         if not isinstance(value, Mapping):

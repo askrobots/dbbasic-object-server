@@ -600,6 +600,66 @@ def test_a_rollup_where_and_a_relation_display_field_dron_defines_are_accepted()
         "widgets", _schema_with({"relation": {"collection": "gadgets", "display_field": "full_name"}}))
 
 
+@pytest.mark.parametrize("root,expected", [
+    # `"hooks": "hook_x"` declared no hook and installed without a word.
+    ({"hooks": "hook_widgets"},
+     'widgets: hooks must be an object such as {"before_write": "hook_widgets"}, not \'hook_widgets\''),
+    ({"views": "table"}, "widgets: views must be an object such as"),
+    ({"search": ["note"]}, "widgets: search must be an object such as"),
+    ({"capabilities": ["comments"]}, 'widgets: capabilities must be an object such as {"comments": true}, not [\'comments\']'),
+    ({"ui": "compact"}, "widgets: ui must be an object such as {}, not 'compact'"),
+    ({"blocks": "feed"}, "widgets: blocks must be an object"),
+    ({"forms": "default"}, "widgets: forms must be an object"),
+    ({"title": ["Widgets"]}, "widgets: title must be text, not ['Widgets']"),
+    ({"description": None}, "widgets: description must be text, not None"),
+    ({"forms": {"default": "x"}}, 'widgets: forms.default must be an object such as {"fields": ["name"]}, not \'x\''),
+    ({"forms": {"default": {"fields": "note"}}},
+     'widgets: forms.default.fields must be a list of field names such as ["name", "status"], not \'note\''),
+    ({"search": {"fields": "note"}}, "widgets: search.fields must be a list of field names"),
+    ({"search": {"fields": []}}, "widgets: search.fields must name at least one field"),
+    ({"search": {"fields": ["a b"]}},
+     "widgets: search.fields: 'a b' is not a field name (letters, digits and underscores, not starting with a digit, 1 to 64 characters)"),
+    ({"search": {"fields": ["note"], "result_fields": "id"}}, "widgets: search.result_fields must be a list of field names"),
+    ({"views": {"list_fields": "note"}}, "widgets: views.list_fields must be a list of field names such as"),
+    ({"views": {"detail_fields": {"a": 1}}}, "widgets: views.detail_fields must be a list"),
+    ({"views": {"filter_fields": [3]}}, "widgets: views.filter_fields: 3 is not a field name"),
+    ({"views": {"board": "status"}}, "widgets: views.board must be an object, not 'status'"),
+    ({"views": {"board": {"group_field": "a b"}}}, "widgets: views.board: group_field 'a b' is not a field name"),
+    ({"views": {"calendar": {"date_field": ""}}}, "widgets: views.calendar: date_field '' is not a field name"),
+    ({"views": {"related": "gadgets"}}, "widgets: views.related must be a list of"),
+    ({"views": {"related": ["gadgets"]}}, "widgets: views.related[0] must be an object with collection and fk_field"),
+    ({"views": {"related": [{"collection": "gadgets"}]}}, "widgets: views.related[0]: no fk_field"),
+    ({"views": {"related": [{"collection": "bad name", "fk_field": "w"}]}},
+     "widgets: views.related[0]: collection 'bad name' is not a collection name"),
+    ({"views": {"related": [{"collection": "gadgets", "fk_field": "a b"}]}},
+     "widgets: views.related[0]: fk_field 'a b' is not a field name"),
+    ({"blocks": {"feed": "x"}}, "widgets: blocks.feed must be an object, not 'x'"),
+    ({"blocks": {"feed": {"owner_field": "note"}}}, "widgets: blocks.feed: no time_field"),
+    ({"blocks": {"feed": {"owner_field": "note", "time_field": "note", "summary_fields": "note"}}},
+     "widgets: blocks.feed.summary_fields must be a list of field names"),
+    ({"blocks": {"feed": {"owner_field": "note", "time_field": "note", "visibility_true_value": 1}}},
+     "widgets: blocks.feed: visibility_true_value must be text, not 1"),
+])
+def test_a_section_of_the_wrong_shape_refuses_the_install_and_says_where(tmp_path, root, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(**root))
+    assert "schemas/widgets.json" in message
+    assert expected in message
+
+
+def test_every_section_shape_dron_defines_is_accepted():
+    import object_schemas
+
+    object_schemas.normalize_declaration("widgets", _schema_with(
+        title="Widgets", description="Things.", hooks={"before_write": "hook_widgets"}, ui={"icon": "box"},
+        capabilities={"comments": True}, search={"fields": ["note"], "result_fields": ["id"]},
+        forms={"default": {"fields": ["note"]}, "wide": {"fields": ["note"], "columns": 2}},
+        views={"list_mode": "board", "list_fields": ["note"], "board": {"group_field": "note"},
+               "tree": {"parent_field": "note"}, "calendar": {"date_field": "note"},
+               "related": [{"collection": "gadgets", "fk_field": "widget_id"}]},
+        blocks={"feed": {"owner_field": "note", "time_field": "note", "visibility_true_value": "yes",
+                         "summary_fields": ["note"], "link_field": "note"}}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -614,6 +674,9 @@ def test_a_rollup_where_and_a_relation_display_field_dron_defines_are_accepted()
                  id="a length or pattern the engine would misread"),
     pytest.param(_schema_with({**_rollup_field(where=["status"], fk_field="1x"), "formula": "id + 1"}),
                  id="a field with a formula and a rollup with names that are not names"),
+    pytest.param(_schema_with(hooks="hook_widgets", capabilities=["comments"], ui="compact",
+                              views={"list_fields": "note", "related": "gadgets"}),
+                 id="a section of the wrong shape"),
     pytest.param(_schema_with({"relation": {"collection": "gadgets", "display_field": "full name"}}),
                  id="a relation display field that is not a name"),
     pytest.param(_schema_with({"type": "integer", "validation": {"exclusive_min": "1_0"}}),
