@@ -818,6 +818,11 @@ AGREE = [
     ("collection: a rollup with no fk_field", "collection",
      add_field(name="t", type="computed", rollup={"collection": "gadgets", "op": "count"}), False, False),
     ("collection: a rollup that is not an object", "collection", add_field(name="t", type="computed", rollup="gadgets"), False, False),
+    # Once SCHEMA_STRICTER: a hook is named by an object id.
+    ("collection: a hook name that is not an object id", "collection", put("hooks", {"before_write": "bad name!"}), False, False),
+    ("collection: a hook name with a path in it", "collection", put("hooks", {"before_write": "hooks/widgets.py"}), False, False),
+    ("collection: a hook name that is not text", "collection", put("hooks", {"before_write": ["hook_widgets"]}), False, False),
+    ("collection: an empty hook name", "collection", put("hooks", {"before_write": ""}), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -941,8 +946,6 @@ AGREE = [
 # moved to AGREE as they were fixed, with a note saying so.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: a hook name that is not an object id", "collection", put("hooks", {"before_write": "bad name!"}),
-     "the hook then never resolves"),
     ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}),
      "the list falls back to rows with a notice"),
 ]

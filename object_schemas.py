@@ -664,6 +664,15 @@ def check_declaration(schema: str, payload: Any) -> None:
         if not isinstance(value, Mapping):
             continue
         _refuse_unknown_keys(value, allowed, where=f"{schema}: {key}")
+        if key == "hooks" and "before_write" in value:
+            hook = value["before_write"]
+            if not (isinstance(hook, str) and object_collections.validate_collection_name(hook)):
+                # Hooks and collections share the object-id shape. A name that
+                # is not one never resolves, and a declared hook that fails
+                # stops every public write of the collection.
+                raise ValueError(
+                    f"{schema}: hooks.before_write {hook!r} is not an object id "
+                    "(letters, digits and underscores, 1 to 64 characters)")
         for (parent, child), nested in _DECLARED_NESTED_OBJECTS.items():
             if parent == key and isinstance(value.get(child), Mapping):
                 _refuse_unknown_keys(value[child], nested, where=f"{schema}: {key}.{child}")

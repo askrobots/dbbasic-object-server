@@ -473,6 +473,31 @@ def test_every_rollup_shape_dron_defines_is_accepted():
     object_schemas.normalize_declaration("widgets", _schema_with(_rollup(op="count", field=None, where={"status": "ok"})))
 
 
+@pytest.mark.parametrize("hook,shown", [
+    ("bad name!", "'bad name!'"),
+    ("hook widgets", "'hook widgets'"),
+    ("hook_widgets ", "'hook_widgets '"),       # the engine strips it; DRON's id has no spaces
+    ("hooks/widgets.py", "'hooks/widgets.py'"),
+    ("", "''"),
+    ("h" * 65, "'" + "h" * 65 + "'"),
+    (["hook_widgets"], "['hook_widgets']"),
+    (None, "None"),
+])
+def test_a_hook_name_that_is_not_an_object_id_refuses_the_install_and_says_where(tmp_path, hook, shown):
+    # It never resolved, and a declared hook that fails stops every public write.
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(hooks={"before_write": hook}))
+    assert "schemas/widgets.json" in message
+    assert (f"widgets: hooks.before_write {shown} is not an object id "
+            "(letters, digits and underscores, 1 to 64 characters)") in message
+
+
+def test_a_hook_name_that_is_an_object_id_is_accepted():
+    import object_schemas
+
+    for name in ("hook_widgets", "H", "u_7_x", "h" * 64):
+        object_schemas.normalize_declaration("widgets", _schema_with(hooks={"before_write": name}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -481,6 +506,7 @@ def test_every_rollup_shape_dron_defines_is_accepted():
     pytest.param(_schema_with({"formula": "id + 1"}), id="a formula on a field that is not computed"),
     pytest.param(_schema_with({"rollup": GOOD_ROLLUP}), id="a rollup on a field that is not computed"),
     pytest.param(_schema_with(_rollup(op="median", field=None)), id="a rollup that could never compute"),
+    pytest.param(_schema_with(hooks={"before_write": "bad name!"}), id="a hook name that is not an object id"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already
