@@ -20,6 +20,28 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### An identity upstream that refuses this server is reported
+
+When the identity upstream answers 403 (this server's shared secret or
+audience is not accepted), every sign-in through it is refused, as before,
+but the box now writes an `auth` row to the ops log and shows an
+`/admin/status` alert naming the settings and headers to check, never their
+values. A 401 (one user's token is not valid) stays silent. Upstreams should
+answer 401 for a bad token and 403 only for a server they do not accept; an
+upstream that answers 403 for bad tokens will raise this alert.
+(757934b, 44ab567)
+
+### Tests of the real sandbox run on Linux
+
+`scripts/test_linux_sandbox.sh` builds the image from one commit and runs the
+sandbox, launcher, fork-server and worker-pool tests inside it, with the
+launcher as root and the tests as the server user, so the tests that skip on
+macOS and on CI runners run against the real setup; `full` runs the whole
+suite there. The test image (never the production image) carries a small root
+helper that lets four tests kill a launcher-owned worker. Tests no longer pick
+up a deployed box's `DBBASIC_*` settings from the environment, and one no
+longer writes into the checkout. (ac4de4b, 2bbf16d, 142b784, 9232264, 4e5c1d7)
+
 ### Access modes no longer open users' own objects to others
 
 Under the `public`, `registered` and `subscription` access modes, a site
