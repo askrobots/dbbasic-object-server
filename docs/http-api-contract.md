@@ -1034,7 +1034,10 @@ What happens:
   A password posted to `/signup` anyway is ignored. Signing in to a pending
   user fails like any wrong password; the login page points at the emailed link.
 - Links are single use, expire (confirmation 48 hours, reset 1 hour), and a
-  new link retires the previous one. Only their SHA-256 is stored, in
+  new link retires the previous one. A link is bound to the user's password
+  as it was when the link went out: once that password is set or removed, by
+  anyone, the link no longer works (rows written before this binding are
+  refused too). Only their SHA-256 is stored, in
   `data/identity/email_tokens.tsv` (owner-only). Used and expired rows are
   dropped on every write, so the file holds at most one row per user and
   purpose.

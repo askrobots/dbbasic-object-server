@@ -7,7 +7,10 @@ This module owns three things; object_server wires the browser routes
    A token is ``secrets.token_urlsafe(32)`` and only its
    ``object_identity.hash_token`` is stored -- the session-token pattern.
    Each is single use and expires (verification 48 h, reset 1 h). Issuing a
-   new link for a user and purpose retires the previous one.
+   new link for a user and purpose retires the previous one. Each is bound
+   to the user's password as it was when the link went out (a digest of the
+   stored hash, or "none"): a password set or removed after that, by anyone,
+   retires the link.
    Bounded: every write drops used and expired rows, so the file holds at
    most one live row per user and purpose.
 
@@ -38,6 +41,7 @@ the ordinary case does. Only the mailbox's owner learns which it was.
 from __future__ import annotations
 
 import csv
+import hashlib
 import hmac
 import os
 import re
@@ -68,7 +72,8 @@ TOKEN_TTL = {
 }
 
 TOKENS_FILE = "email_tokens.tsv"
-TOKEN_FIELDS = ("token_hash", "purpose", "user_id", "email", "created_at", "expires_at", "used_at")
+TOKEN_FIELDS = ("token_hash", "purpose", "user_id", "email", "credential", "created_at", "expires_at", "used_at")
+NO_CREDENTIAL = "none"
 
 MAX_EMAIL_LENGTH = 254
 MAX_DISPLAY_NAME_LENGTH = 120
@@ -214,6 +219,7 @@ def issue_token(
         "purpose": purpose,
         "user_id": user_id,
         "email": email,
+        "credential": _credential_state(user_id, base_dir),
         "created_at": _stamp(now),
         "expires_at": _stamp(now + TOKEN_TTL[purpose]),
         "used_at": "",
@@ -239,7 +245,8 @@ def peek_token(
     """The live row for a raw token, without using it up; None if not live."""
     if not token:
         return None
-    return _find_live(_read_tokens(tokens_path(base_dir)), token, purpose, now or _now())
+    row = _find_live(_read_tokens(tokens_path(base_dir)), token, purpose, now or _now())
+    return row if row is not None and _credential_unchanged(row, base_dir) else None
 
 
 def consume_token(
@@ -257,7 +264,7 @@ def consume_token(
     with _TOKENS_LOCK:
         rows = _read_tokens(path)
         found = _find_live(rows, token, purpose, now)
-        if found is None:
+        if found is None or not _credential_unchanged(found, base_dir):
             return None
         found["used_at"] = _stamp(now)
         # the used row goes too: a used token is never looked at again
@@ -279,6 +286,23 @@ def _find_live(rows: list[dict[str, str]], token: str, purpose: str, now: dateti
             return None
         return row
     return None
+
+
+def _credential_state(user_id: str, base_dir: Path | str) -> str:
+    """The user's password as a link is bound to it: a digest of the stored hash (new salt on every set),
+    or NO_CREDENTIAL. Never the hash itself, which stays in credentials.tsv."""
+    stored = object_credentials._find_credential(user_id.strip(), base_dir=base_dir)
+    if stored is None:
+        return NO_CREDENTIAL
+    return "sha256:" + hashlib.sha256(stored.password_hash.encode("utf-8")).hexdigest()
+
+
+def _credential_unchanged(row: Mapping[str, str], base_dir: Path | str) -> bool:
+    """False when the password was set or removed since the link went out, or the row predates binding."""
+    bound = row.get("credential") or ""
+    if not bound:
+        return False
+    return hmac.compare_digest(bound.encode("utf-8"), _credential_state(row.get("user_id") or "", base_dir).encode("utf-8"))
 
 
 def _live_rows(rows: list[dict[str, str]], now: datetime) -> list[dict[str, str]]:

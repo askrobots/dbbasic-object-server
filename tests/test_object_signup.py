@@ -212,6 +212,53 @@ def test_reset_confirms_a_pending_address(tmp_path):
     assert object_signup.reset_password(token, "a brand new password", base_dir=tmp_path)["status"] == "active"
 
 
+def _active_user_with_password(tmp_path):
+    user = object_signup.register("ann@example.org", base_dir=tmp_path, now=NOW)["user"]
+    object_credentials.set_password(user["user_id"], PASSWORD, base_dir=tmp_path)
+    object_identity.set_user_status(user["user_id"], "active", base_dir=tmp_path)
+    return user
+
+
+@pytest.mark.parametrize("change", ["set", "removed"])
+def test_a_reset_link_does_not_survive_a_later_password_change(tmp_path, change):
+    """An admin resets or removes the password after the link went out (say, because the account was
+    compromised): before, the link still chose a new password for the rest of its hour."""
+    user = _active_user_with_password(tmp_path)
+    token = object_signup.issue_token(object_signup.PASSWORD_RESET, user["user_id"], user["email"], base_dir=tmp_path)
+    if change == "set":
+        object_credentials.set_password(user["user_id"], "the admin's new password", base_dir=tmp_path)
+    else:
+        object_credentials.remove_password(user["user_id"], base_dir=tmp_path)
+
+    assert object_signup.peek_token(token, object_signup.PASSWORD_RESET, base_dir=tmp_path) is None
+    assert object_signup.reset_password(token, "an attacker's password", base_dir=tmp_path) is None
+    assert not object_credentials.verify_password(user["user_id"], "an attacker's password", base_dir=tmp_path)
+
+
+def test_a_confirm_link_does_not_survive_a_password_set_after_it(tmp_path):
+    """A pending user whose password an operator set after the link went out: the link must not replace it."""
+    user = object_signup.register("ann@example.org", base_dir=tmp_path, now=NOW)["user"]
+    token = object_signup.issue_token(object_signup.VERIFY_EMAIL, user["user_id"], user["email"], base_dir=tmp_path)
+    object_credentials.set_password(user["user_id"], "the operator's password", base_dir=tmp_path)
+
+    assert object_signup.confirm_signup(token, "someone else's password", base_dir=tmp_path) is None
+    assert object_credentials.verify_password(user["user_id"], "the operator's password", base_dir=tmp_path)
+
+
+def test_a_link_from_before_links_were_bound_to_the_password_is_refused(tmp_path):
+    """A row written without the credential column (an older server) fails closed."""
+    user = _active_user_with_password(tmp_path)
+    token = object_signup.issue_token(object_signup.PASSWORD_RESET, user["user_id"], user["email"], base_dir=tmp_path)
+    path = object_signup.tokens_path(tmp_path)
+    rows = object_signup._read_tokens(path)
+    for row in rows:
+        row.pop("credential", None)
+    object_signup._write_tokens(path, rows)
+
+    assert object_signup.reset_password(token, "a brand new password", base_dir=tmp_path) is None
+    assert object_credentials.verify_password(user["user_id"], PASSWORD, base_dir=tmp_path)
+
+
 def test_disabled_users_get_no_reset_link(tmp_path):
     user = object_signup.register("ann@example.org", base_dir=tmp_path, now=NOW)["user"]
     assert object_signup.reset_candidate("ANN@example.org", base_dir=tmp_path)["user_id"] == user["user_id"]
