@@ -22,6 +22,7 @@ import object_permissions
 import object_records
 
 import test_disputes as td
+from conftest import stage_collection
 
 ADMIN = {"user_id": "boss", "roles": ["admin"]}
 
@@ -198,4 +199,58 @@ def test_a_signed_in_customer_cannot_credit_themselves_from_their_own_payment(
     _wallet(data_dir, "wal-c", "cust")
     refused = _credit(root, amount_cents="3600", _identity={"user_id": "cust", "roles": ["cashier"]})
     assert refused["status"] == 409 and refused["ceiling_cents"] == "0", refused
+    assert td.entries(data_dir) == []
+
+
+# --- the wallet must hold the dispute's currency -------------------------------
+# wallet_entries.amount_minor is in the wallet's own denomination, and a
+# wallet's denomination is its own field (blank is USD). The credit was
+# written without comparing it to the order's currency, so 5.00 USD of
+# dispute landed as 500 satoshis, or as 500 of a currency a hundred times
+# smaller.
+
+def test_a_credit_into_a_wallet_of_another_denomination_is_refused(tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch)
+    stage_collection(data_dir, "app-finance", "denominations", seed=True)
+    _wallet(data_dir, "wal-sats", "ada@example.test", denomination_id="den-btc")
+    refused = _credit(root, wallet_id="wal-sats")
+    assert refused["status"] == 409 and refused["code"] == "currency_mismatch", refused
+    assert "USD" in refused["error"] and "BTC" in refused["error"]
+    assert td.entries(data_dir) == []
+    assert _still_open(data_dir)
+
+
+def test_a_blank_denomination_is_usd_and_matches_a_usd_order(tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch)
+    td.wallet(data_dir)                                   # blank denomination
+    assert _credit(root)["ok"] is True
+    assert len(td.entries(data_dir)) == 1
+
+
+def test_an_order_in_another_currency_is_not_credited_to_a_blank_usd_wallet(
+        tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch)
+    object_records.update_collection_record(
+        "orders", "ord-1", {"currency": "EUR"}, base_dir=data_dir,
+        preserve_read_only=True)
+    td.wallet(data_dir)
+    refused = _credit(root)
+    assert refused["status"] == 409 and refused["code"] == "currency_mismatch", refused
+    assert td.entries(data_dir) == []
+
+
+def test_a_wallet_whose_denomination_cannot_be_read_is_not_credited(tmp_path, monkeypatch):
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch)
+    wallet = td.wallet(data_dir)
+    # Below the record API (which refuses a dangling pointer), as a restored
+    # or hand-edited file would have it.
+    path = data_dir / "collections" / "wallets" / "records.tsv"
+    lines = path.read_text().split("\n")
+    header = lines[0].split("\t")
+    row = lines[1].split("\t")
+    row[header.index("denomination_id")] = "den-gone"
+    lines[1] = "\t".join(row)
+    path.write_text("\n".join(lines))
+    refused = _credit(root)
+    assert refused["status"] == 409 and refused["code"] == "currency_mismatch", refused
     assert td.entries(data_dir) == []

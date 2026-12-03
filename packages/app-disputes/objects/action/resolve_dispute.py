@@ -97,6 +97,7 @@ import object_corrections
 import object_execution
 import object_identity
 import object_ids
+import object_money
 import object_records
 import python_object_runtime
 
@@ -308,6 +309,63 @@ def _wallet_for(base, request, access, dispute, order):
     if theirs:
         return theirs[0], ""
     return None, "no_wallet_for_customer"
+
+
+def _code(value):
+    """A currency or denomination code; blank is the server default, the
+    convention the schemas state (a wallet's blank denomination is USD)."""
+    return _text(value).upper() or object_money.DEFAULT_CODE
+
+
+def _dispute_currency(base, dispute, order):
+    """The currency the amount_cents of this dispute is in: the order's,
+    or, for a dispute that names only a payment, its invoice's."""
+    if order:
+        return _code(order.get("currency"))
+    invoice_id = ""
+    payment_id = _text(dispute.get("payment_id"))
+    if payment_id:
+        for row in _history(base, "payments"):
+            if _text(row.get("id")) == payment_id:
+                invoice_id = _text(row.get("invoice_id"))
+                break
+    currency = ""
+    if invoice_id:
+        for row in _history(base, "invoices"):
+            if _text(row.get("id")) == invoice_id:
+                currency = row.get("currency")
+                break
+    return _code(currency)
+
+
+def _currency_mismatch(base, dispute, order, wallet):
+    """A refusal when the wallet holds a different denomination than the
+    amount is in, else None. wallet_entries.amount_minor is in the wallet's
+    own minor unit, so crediting 500 USD cents into a wallet of another
+    denomination would be a different amount of money (the ledger never
+    adds across denominations, object_money.same_denomination); there is no
+    rate here to convert at, so it fails closed."""
+    money = _dispute_currency(base, dispute, order)
+    denomination_id = _text(wallet.get("denomination_id"))
+    held = _code("")
+    if denomination_id:
+        # The field is a pointer at a denominations row; its code is the
+        # currency. A pointer that cannot be followed is a wallet whose
+        # currency is unknown, which is not a match.
+        try:
+            # access: the wallet's own denomination, after the wallet was chosen as the customer's own above
+            held = _code(object_records.get_collection_record(
+                object_money.DENOMINATIONS_COLLECTION, denomination_id,
+                base_dir=base).get("code"))
+        except Exception:
+            held = f"an unreadable denomination ({denomination_id})"
+    if money == held:
+        return None
+    return {"status": 409, "code": "currency_mismatch",
+            "error": (f"This dispute is in {money} but the wallet holds {held}. "
+                      f"A credit is issued in the dispute's own currency, so "
+                      f"nothing was issued and the dispute is still open: pick "
+                      f"a wallet held in {money}, or refund it instead.")}
 
 
 def _marker(dispute_id):
@@ -813,6 +871,9 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   f"into a wallet nobody owns is a number that "
                                   f"never becomes money."),
                         "missing_wallet": problem}
+            mismatch = _currency_mismatch(base, dispute, order, wallet)
+            if mismatch:
+                return mismatch
             entry_id = object_ids.new_uuid4()
             # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
             object_records.create_collection_record(
