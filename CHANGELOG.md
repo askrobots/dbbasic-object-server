@@ -20,6 +20,36 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A hosted server can refuse to start with permission enforcement off
+
+Permission enforcement is a setting, and a lost or mistyped setting brought
+the server up with it off, without complaint. A server that has
+`DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true` now refuses to start unless
+enforcement is fully on, and says why in one line. Without the variable
+nothing changes. Anyone hosting this for several users should set it (5882931).
+
+### With enforcement off, any signed-in user could start a scan reading pass
+
+Reading pending scans spends the owner's AI budget and touches everybody's
+scans. The rule that kept this to administrators was only asked when
+enforcement was on. The processor now checks the caller itself, whatever the
+setting; the hourly schedule still runs it (f43ec82). Reinstall app-intake.
+
+### Audit mode left no record when a file was attached to an AI chat
+
+In audit mode the server records what it would have refused. Attaching a file
+to a chat skipped that, so a would-be refusal never reached the audit log. It
+is now recorded like every other audited decision (19d7e4d).
+
+### The dispute rule said the wrong thing about who can pay out
+
+The explanation on the dispute rules named the wrong safeguard. What limits a
+refund or store credit is the resolver's own right to change the order and
+its payments, which the payments package gives to managers. The text now says
+so, and a test over the shipped rules pins that a cashier can close their own
+dispute but cannot refund or credit (39b11e1). Known gap, not yet fixed: under the
+shipped rules a manager cannot resolve a dispute that someone else opened.
+
 ### A cancelled subscription or an account move did not take effect until the next sign-in
 
 A signed-in session kept the subscriptions and the account its user had at
