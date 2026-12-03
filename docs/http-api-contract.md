@@ -1177,8 +1177,8 @@ GET  /reset/confirm?token=... form: new password
 POST /reset/confirm           (token, password) -> 303 /login?reset=1
 ```
 
-Signup refuses to run (`403` page, reasons listed under `identity` in
-`GET /admin/capabilities` as `signup_blockers`) until all of these hold:
+Signup refuses to run (`403` page, reasons listed under `capabilities.identity`
+in `GET /admin/status` as `signup_blockers`) until all of these hold:
 
 - `DBBASIC_ENABLE_PASSWORD_LOGIN=true`, or a new user could never sign in;
 - permission enforcement is on, or a stranger's account would not be limited

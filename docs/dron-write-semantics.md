@@ -423,22 +423,26 @@ outcome is unsafe, by a strict `xfail` test asserting the safe outcome, so a
 fix shows up as a test to update together with this page.
 
 3. **Pointers can dangle, and then freeze the row (S54, S80).** Relation
-   existence is read without the target's lock (`object_records.py:5637`);
-   delete (`object_records.py:1384-1487`) checks no referrers. Validation then
-   judges every pointer on every update (`object_records.py:5396-5421`), while
-   `requires` asks only about changed ones (`object_access.py:400`).
+   existence is read without the target's lock
+   (`object_records._validate_field_relation`); delete
+   (`object_records.delete_collection_record`) checks no referrers. Validation
+   then judges every pointer on every update
+   (`object_records._validate_record_against_schema`), while `requires` asks
+   only about changed ones (`object_access.relation_refusal`).
 4. **Spaces are blank to some checks and a value to others (S3).** `required`
-   uses `_is_empty` (`object_records.py:5411`, `5546`); `required_when`
-   strips (`object_records.py:5743`), as do `unique`
-   (`object_records.py:2312`) and `requires` (`object_access.py:398`). A
+   uses `object_records._is_empty` (in `_validate_record_against_schema`);
+   `required_when` strips (`object_records._check_required_when`), as do
+   `unique` (`object_records._unique_key`) and `requires`
+   (`object_access.relation_refusal`). A
    `required` text field accepts `"   "`.
 5. **The admin token is exempt from some gates and not others (S12-S14,
    S27).** Under enforcement it passes every rule and the owner check
    (`object_server._refuse_owner_change`) but is bound by field permissions
    (`object_server._refuse_denied_fields`, step 5 of `_gated_create` and U6
    of `_gated_update`; no admin case in
-   `object_field_permissions.py:54-80`) and by transition guards
-   (`object_records.py:5330` waives guards only for a call with no subject).
+   `object_field_permissions.denied_write_fields`) and by transition guards
+   (`object_records._validate_field_transitions` waives guards only for a call
+   with no subject).
    With enforcement off, field permissions are not asked at all.
 6. **Writes tell a row-filtered caller which ids exist (S21).**
    `object_server._record_write_denied_before_lookup` lets any caller with a
@@ -450,38 +454,38 @@ fix shows up as a test to update together with this page.
    S20).** A create parses its body before asking permission
    (`object_server._gated_create`, step 1); an update asks first
    (`object_server._gated_update`, U1). A create validates before looking for a
-   duplicate id (`object_records.py:1084-1127`); an update looks the row up
+   duplicate id (`object_records.create_collection_record`); an update looks the row up
    first.
 8. **Several refusals carry no `code` (S61).** Validation `400`s, `404`, and
    the duplicate-id `409` (`object_server._CREATE_STORAGE_ANSWERS`) are told apart only
    by status and sentence, so a client (or a second engine's conformance run)
    cannot match them by `code`.
-9. **A refused rollup refresh is silent (S76).** `object_records.py:5214-5215`
-   drops any exception from the parent update; the parent's total is stale and
+9. **A refused rollup refresh is silent (S76).**
+   `object_records._recompute_rollups_for_source` drops any exception from the parent update; the parent's total is stale and
    nothing records it.
 10. **"Changed" has five definitions (S80).** `locked_when` compares the sent
-    fields' text (`object_records.py:2240-2249`); `unique` compares trimmed,
-    folded keys (`object_records.py:2312`, `2418-2420`); `locked_checks`
-    compare every field with `None` read as `""`
-    (`object_records.py:4617-4618`); `requires` compares a pointer's exact
-    text (`object_access.py:400`); transitions compare exact text
-    (`object_records.py:5308`). Sending `" K1 "` back for `"k1"` is no change
+    fields' text (`object_records._check_record_locks`); `unique` compares
+    trimmed, folded keys (`object_records._unique_key`, in
+    `_check_unique_constraints`); `locked_checks` compare every field with
+    `None` read as `""` (`object_records._check_selected`); `requires` compares
+    a pointer's exact text (`object_access.relation_refusal`); transitions
+    compare exact text (`object_records._validate_field_transitions`). Sending `" K1 "` back for `"k1"` is no change
     to `unique` and a change to the others.
 11. **Two clocks say what "today" is (S90, S93).** `older_than_days` ages a
-    date against the server's local date (`object_attention.py:544`,
-    `331-358`); a `date` `created_at` is stamped with the UTC date
-    (`object_records.py:4833-4835`). On a server west of UTC, a row created
+    date against the server's local date (`object_attention.count`,
+    `_age_days`); a `date` `created_at` is stamped with the UTC date
+    (`object_records._apply_auto_created_at`). On a server west of UTC, a row created
     in the evening carries tomorrow's date.
 12. **What is a date depends on the Python running the engine (S6).**
-    `object_records.py:5784-5795` (and `object_permissions._filter_datetime` for
+    `object_records._parse_date` (and `object_permissions._filter_datetime` for
     filters) use `fromisoformat`, which accepts compact and week forms from
     Python 3.11 on. The same request is accepted on one supported Python and
     refused on another. In a filter, a stored compact date is a date on 3.11
     and later and, on 3.10, a value a date bound cannot judge (S95).
 13. **A lifecycle does not bind a create (S27).** The create path
-    (`object_records.py:1019-1190`) never calls `_validate_field_transitions`
-    (`object_records.py:5261`), and a blank stored state may move anywhere
-    (`object_records.py:5308`): a client may create a row directly in its
+    (`object_records.create_collection_record`) never calls
+    `_validate_field_transitions`, in which a blank stored state may move
+    anywhere: a client may create a row directly in its
     final state unless a field permission or a hook says otherwise.
 14. **Rule comparisons are floating point, formulas are exact (S71, S94).**
     `object_permissions._filter_number` uses `float`.
