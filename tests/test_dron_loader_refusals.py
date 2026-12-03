@@ -523,6 +523,44 @@ def test_every_list_mode_dron_defines_is_accepted():
     object_schemas.normalize_declaration("widgets", _schema_with(views={"list_fields": ["note"]}))
 
 
+@pytest.mark.parametrize("rules,expected", [
+    ({"min_length": -1}, "field 'note' validation: min_length must be a whole number of at least 0 such as 3, not -1"),
+    ({"min_length": 2.5}, "validation: min_length must be a whole number of at least 0 such as 3, not 2.5"),
+    ({"min_length": "3"}, "validation: min_length must be a whole number of at least 0 such as 3, not '3'"),
+    ({"max_length": True}, "validation: max_length must be a whole number of at least 0 such as 3, not True"),
+    ({"max_length": [20]}, "validation: max_length must be a whole number of at least 0 such as 3, not [20]"),
+    ({"max_length": ""}, "validation: max_length must be a whole number of at least 0 such as 3, not ''"),
+    ({"pattern": "("}, "field 'note' validation: pattern '(' is not a valid regular expression (Python re syntax: "),
+    ({"pattern": "[a-"}, "validation: pattern '[a-' is not a valid regular expression (Python re syntax: "),
+    ({"pattern": 5}, "validation: pattern must be text holding a regular expression, not 5"),
+])
+def test_a_length_or_pattern_the_engine_would_misread_refuses_the_install_and_says_where(tmp_path, rules, expected):
+    # Every write of the field was refused (an uncompilable pattern), or the
+    # value was cut or reinterpreted (2.5 read as 2, "3" as 3, True as 1).
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with({"validation": rules}))
+    assert "schemas/widgets.json" in message
+    assert expected in message
+
+
+@pytest.mark.parametrize("key,value", [
+    ("exclusive_min", "1_0"), ("exclusive_max", "1_000"), ("exclusive_min", "0x10"), ("exclusive_max", "abc"),
+])
+def test_an_exclusive_bound_that_is_not_written_as_a_number_refuses_the_install(tmp_path, key, value):
+    # Decimal("1_0") is 10, so the normalizer read what the schema refuses.
+    message = _refused_install_and_dry_run(
+        tmp_path, schema=_schema_with({"type": "integer", "validation": {key: value}}))
+    assert f"field 'note' validation: {key} must be a number such as 1 or 2.5, not {value!r}" in message
+
+
+def test_the_lengths_patterns_and_bounds_dron_defines_are_accepted():
+    import object_schemas
+
+    for rules in ({"min_length": 0, "max_length": 3}, {"max_length": 3.0}, {"pattern": r"^[a-z]+\d*$"}):
+        object_schemas.normalize_declaration("widgets", _schema_with({"validation": rules}))
+    object_schemas.normalize_declaration(
+        "widgets", _schema_with({"type": "number", "validation": {"exclusive_min": " 0 ", "exclusive_max": "1e3"}}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -533,6 +571,10 @@ def test_every_list_mode_dron_defines_is_accepted():
     pytest.param(_schema_with(_rollup(op="median", field=None)), id="a rollup that could never compute"),
     pytest.param(_schema_with(hooks={"before_write": "bad name!"}), id="a hook name that is not an object id"),
     pytest.param(_schema_with(views={"list_mode": "grid"}), id="a list mode that is not one"),
+    pytest.param(_schema_with({"validation": {"min_length": "3", "max_length": 2.5, "pattern": "("}}),
+                 id="a length or pattern the engine would misread"),
+    pytest.param(_schema_with({"type": "integer", "validation": {"exclusive_min": "1_0"}}),
+                 id="an exclusive bound written with an underscore"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already

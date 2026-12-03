@@ -729,11 +729,12 @@ def check_declaration(schema: str, payload: Any) -> None:
             # The loader left these to the first write, which then refused
             # every value of the field. (exclusive_min and exclusive_max are
             # already judged when the schema is normalized.)
-            for key in ("min", "max"):
+            for key in ("min", "max", "exclusive_min", "exclusive_max"):
                 if key in validation and not _is_numeric_bound(validation[key]):
                     raise ValueError(
                         f"{where} validation: {key} must be a number such as 1 or 2.5, "
                         f"not {validation[key]!r} (every value of the field would be refused)")
+            _check_validation_text_rules(validation, where=f"{where} validation")
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
@@ -743,6 +744,40 @@ def check_declaration(schema: str, payload: Any) -> None:
         if "permissions" in field:
             _check_field_permissions(field["permissions"], where=where)
         _check_guard_variables(field.get("transitions"), where=where)
+
+
+# The regular-expression dialect of `validation.pattern`. DRON has not chosen
+# one: this engine compiles and matches with Python's `re` (a whole-value match,
+# `re.fullmatch`), and a second engine may read a few constructs differently.
+# The check below can therefore only say "Python's `re` refuses this"; the
+# message and docs/dron.md say so.
+PATTERN_DIALECT = "Python re syntax"
+
+
+def _check_validation_text_rules(validation: Mapping[str, Any], *, where: str) -> None:
+    """`min_length` and `max_length` are whole numbers of at least 0, and
+    `pattern` is a regular expression. The engine cut 2.5 to 2, read "3" as 3
+    and True as 1, and refused every write of the field for a pattern that
+    would not compile."""
+    for key in ("min_length", "max_length"):
+        if key not in validation:
+            continue
+        value = validation[key]
+        whole = isinstance(value, int) and not isinstance(value, bool) or (
+            isinstance(value, float) and value.is_integer())
+        if not whole or value < 0:
+            raise ValueError(
+                f"{where}: {key} must be a whole number of at least 0 such as 3, not {value!r}")
+    if "pattern" in validation:
+        pattern = validation["pattern"]
+        if not isinstance(pattern, str):
+            raise ValueError(f"{where}: pattern must be text holding a regular expression, not {pattern!r}")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(
+                f"{where}: pattern {pattern!r} is not a valid regular expression "
+                f"({PATTERN_DIALECT}: {exc})") from None
 
 
 def _check_computed(field: Mapping[str, Any], *, where: str) -> None:
