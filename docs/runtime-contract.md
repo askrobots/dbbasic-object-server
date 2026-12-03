@@ -245,6 +245,18 @@ The startup banner, `object_sandbox.py --status` and `GET /admin/status`
   `DBBASIC_USER_CODE_WARM_USERS=0`, `DBBASIC_USER_CODE_WARM_PARENTS=off`, a
   Landlock ABI below 6 (unless opted in) or a launcher without the socket
   channel, every call takes a spare as before.
+- **Said in the log.** The fallback is silent for callers, so it is logged.
+  When a fork server or a spare exits or cannot be started, the server logs
+  one warning (logger `dbbasic.object_sandbox`): the kind of worker and its
+  pid, its exit status or signal (unknown for a worker the launcher reaps),
+  how long it lived, and the memory limit it had. A second warning says that
+  calls take the single-use path for 60 seconds. When the death looks like the
+  memory limit (a `MemoryError` in its boot error or in what the interpreter
+  wrote while starting, SIGKILL or SIGSEGV within 5 seconds of its start, or a
+  failed exit within the first second) the line says so and names
+  `DBBASIC_USER_CODE_MEMORY_MB`. Each cause is logged the first time, then at
+  most once a minute with the number of repeats left out, so a crash loop
+  cannot fill the log. The lines carry no object id, source, payload or user.
 - **Bounded.** Up to `DBBASIC_USER_CODE_WARM_USERS` (8) users have one; past
   that the least recently used is retired. One idle for
   `DBBASIC_USER_CODE_WARM_IDLE_SECONDS` (600) is retired, and each is replaced

@@ -1531,6 +1531,136 @@ def _boot_config() -> dict[str, Any]:
     }
 
 
+# -- why a worker died ------------------------------------------------------
+#
+# A warm worker (a fork server) or a spare that dies is replaced or bypassed
+# without any caller noticing: the call takes the slower single-use path and
+# still succeeds. That is the point of failing closed, and it is also how a
+# fork server that died at every start went unnoticed for days. So each death
+# is said once, at warning level, with what is known about the cause; a crash
+# loop then gets one line a minute with a count. The lines carry no object
+# id, source, payload or user: only the kind of worker, its pid, how it
+# ended, and the memory limit it had.
+
+WORKER_LOG_INTERVAL_SECONDS = 60.0
+_EARLY_EXIT_SECONDS = 1.0     # an exit this soon after start is a start that failed
+_EARLY_SIGNAL_SECONDS = 5.0   # SIGKILL or SIGSEGV this soon after start
+_STDERR_TAIL_BYTES = 2048
+_MAX_LOG_CAUSES = 256
+
+
+class _RateLimitedLog:
+    """Say a line the first time its cause is seen; after that at most one
+    line per cause per ``interval`` seconds, which carries the number left
+    out since the last one."""
+
+    def __init__(self, emit=None, interval: float = WORKER_LOG_INTERVAL_SECONDS, clock=time.monotonic):
+        import threading
+
+        self._emit = emit or _emit_warning
+        self._interval = interval
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._seen: dict[str, list] = {}  # cause -> [when last said, left out since]
+
+    def warn(self, cause: str, line: str) -> bool:
+        """True if the line was said now, False if it was only counted."""
+        now = self._clock()
+        with self._lock:
+            entry = self._seen.get(cause)
+            if entry is None and len(self._seen) >= _MAX_LOG_CAUSES:
+                cause = "other"
+                entry = self._seen.get(cause)
+            if entry is None:
+                self._seen[cause] = [now, 0]
+            elif now - entry[0] < self._interval:
+                entry[1] += 1
+                return False
+            else:
+                if entry[1]:
+                    line = f"{line} ({entry[1]} more like this in the last {int(now - entry[0])} s, not logged)"
+                entry[0], entry[1] = now, 0
+        self._emit(line)
+        return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._seen.clear()
+
+
+def _emit_warning(line: str) -> None:
+    import logging  # not at module level: this file is also the worker's script
+
+    logging.getLogger("dbbasic.object_sandbox").warning("%s", line)
+
+
+_WORKER_LOG = _RateLimitedLog()
+
+
+def _describe_status(status: int | None) -> str:
+    """``status`` as subprocess reports it: negative for a signal."""
+    if status is None:
+        return "exit status unknown"
+    if status < 0:
+        import signal
+
+        try:
+            return f"killed by {signal.Signals(-status).name}"
+        except ValueError:
+            return f"killed by signal {-status}"
+    return f"exit status {status}"
+
+
+def _death_hint(status: int | None, age: float | None, ready: bool, text: str = "") -> str:
+    """A sentence for the log when a death looks like the memory limit, else
+    "". ``text`` (the worker's boot error and the end of its stderr) is only
+    searched, never logged."""
+    import signal
+
+    why = ""
+    if "MemoryError" in text:
+        why = "it reported MemoryError"
+    elif (status is not None and -status in (signal.SIGKILL, signal.SIGSEGV)
+          and age is not None and age <= _EARLY_SIGNAL_SECONDS):
+        why = f"{_describe_status(status)} {age:.1f} s after it started"
+    elif not ready and age is not None and age <= _EARLY_EXIT_SECONDS and status not in (None, 0):
+        why = f"it exited {age:.1f} s after it started"
+    if not why:
+        return ""
+    return (f"; this looks like the memory limit ({why}): a free-threaded Python reserves about 1 GiB "
+            f"of address space before the limit applies, so check {MEMORY_MB_ENV}")
+
+
+def _log_worker_death(kind: str, worker: Any, event: str, *, status: int | None = None,
+                      detail: str = "", cause: str = "", config: dict[str, Any] | None = None) -> None:
+    """One warning for a worker that exited or did not start. ``detail`` is
+    text this server or the worker's boot wrote (never user code: a fork
+    server runs none, and a worker that has not started has run none).
+    ``cause`` groups lines for the rate limit when ``detail`` varies."""
+    pid = getattr(worker, "pid", None)
+    limit = getattr(worker, "memory_limit", None)
+    if limit is None and config is not None:
+        limit = (config.get("limits") or {}).get("as")
+    started = getattr(worker, "started", None)
+    age = time.monotonic() - started if started is not None else None
+    ready = bool(getattr(worker, "ready", False)) and event != "failed to start"
+    tail = worker.stderr_tail() if hasattr(worker, "stderr_tail") else ""
+    hint = _death_hint(status, age, ready, f"{detail}\n{tail}")
+    line = f"user-code {kind}" + (f" (pid {pid})" if pid is not None else "") + f" {event}: {_describe_status(status)}"
+    if age is not None:
+        line += f" after {age:.1f} s"
+    line += f", memory limit {limit // (1024 * 1024)} MiB" if isinstance(limit, int) else ", memory limit unknown"
+    if detail:
+        line += f" ({' '.join(detail.split())[:200]})"
+    _WORKER_LOG.warn(f"{kind}|{event}|{_describe_status(status)}|{cause}|{bool(hint)}", line + hint)
+
+
+def _log_fallback(reason: str) -> None:
+    _WORKER_LOG.warn(f"fallback|{reason}",
+                     f"user-code warm worker unavailable ({reason}): calls take the slower single-use path "
+                     f"for {FORK_SERVER_COOLDOWN_SECONDS:g} s, then a new one is started")
+
+
 class _Worker:
     """One worker process: started by the launcher as the sandbox user when
     one answers, otherwise (``unsafe-dev`` only: isolation_status refuses
@@ -1543,6 +1673,11 @@ class _Worker:
         self.sock = None
         self.launched = launched
         self.channel = channel
+        self.pid = None
+        self.ready = False
+        self._stderr = None
+        self.memory_limit = (config.get("limits") or {}).get("as")
+        self.started = time.monotonic()
         if launched:
             self._start_launched()
         else:
@@ -1566,7 +1701,17 @@ class _Worker:
 
     def _start_local(self) -> None:
         import subprocess
+        import tempfile
 
+        # The worker points its own fd 2 at /dev/null before it reads
+        # anything, so this file only ever holds what the interpreter itself
+        # said while starting (it is how a worker that cannot start says
+        # why). It is searched for a memory error, never logged.
+        try:
+            self._stderr = tempfile.TemporaryFile()
+        except OSError:
+            self._stderr = None
+        stderr = self._stderr if self._stderr is not None else subprocess.DEVNULL
         if self.channel == "socket":
             import socket
 
@@ -1574,7 +1719,7 @@ class _Worker:
             try:
                 self.process = subprocess.Popen(
                     [sys.executable, "-I", "-B", os.path.abspath(__file__), "--worker"],
-                    stdin=theirs.fileno(), stdout=theirs.fileno(), stderr=subprocess.DEVNULL,
+                    stdin=theirs.fileno(), stdout=theirs.fileno(), stderr=stderr,
                     env=scrubbed_env(), cwd="/", close_fds=True, start_new_session=True,
                 )
             except BaseException:
@@ -1589,7 +1734,7 @@ class _Worker:
             [sys.executable, "-I", "-B", os.path.abspath(__file__), "--worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr,
             env=scrubbed_env(),
             cwd="/",
             close_fds=True,
@@ -1728,9 +1873,39 @@ class _Worker:
         self.ready = True
         self.info = {k: v for k, v in message.items() if k != "t"}
 
+    def stderr_tail(self) -> str:
+        """The end of what the interpreter wrote to stderr while starting
+        (local workers only; the launcher keeps its workers' stderr)."""
+        handle = self._stderr
+        if handle is None:
+            return ""
+        try:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - _STDERR_TAIL_BYTES))
+            return handle.read(_STDERR_TAIL_BYTES).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return ""
+
+    def status_now(self, wait: float = 0.0) -> int | None:
+        """Its exit status if it has already ended (waiting at most
+        ``wait`` seconds), without killing it. None for a launched worker:
+        the launcher reaps those."""
+        if self.process is None:
+            return None
+        try:
+            return self.process.wait(timeout=wait) if wait > 0 else self.process.poll()
+        except Exception:
+            return None
+
     def kill(self) -> None:
         import signal
 
+        if self._stderr is not None:
+            try:
+                self._stderr.close()
+            except OSError:
+                pass
+            self._stderr = None
         if self.process is None:
             # The launcher kills and reaps the worker when its connection closes.
             if self.conn is not None:
@@ -1820,6 +1995,8 @@ class _SandboxPool:
                     break
                 stale.append(candidate)
         for old in stale:
+            if old.config_key == key:  # not replaced for a new configuration: it died waiting
+                _log_worker_death("spare worker", old, "exited", status=old.status_now(0.1))
             old.kill()
         if worker is None:
             worker = _Worker(config, launched=config["separated"])
@@ -1855,7 +2032,9 @@ class _SandboxPool:
                         return
                 try:
                     spare = _Worker(config, launched=config["separated"])
-                except OSError:
+                except OSError as exc:
+                    _log_worker_death("spare worker", None, "failed to start", config=config,
+                                      detail=f"{type(exc).__name__}: {exc}", cause=type(exc).__name__)
                     return  # the next request starts its own worker and tries again
                 with self._lock:
                     if generation == self._generation:
@@ -1904,6 +2083,9 @@ class _ForkedChild(_Worker):
         self.launched = True
         self.channel = "pipes"
         self.pid = None
+        self._stderr = None
+        self.memory_limit = server.worker.memory_limit
+        self.started = time.monotonic()
         self.read_fd = read_fd
         self.write_fd = write_fd
         os.set_blocking(write_fd, False)
@@ -1958,7 +2140,19 @@ class _ForkServer:
         self.dead = False
         self.retiring = False
         self.closed = False
+        self.death_logged = False
         self.last_used = time.monotonic()
+
+    def log_death(self, event: str, detail: str = "", cause: str = "") -> None:
+        """Say once why this fork server is no longer used, before it is
+        killed (afterwards its status would only say that we killed it)."""
+        with self.lock:
+            if self.death_logged:
+                return
+            self.death_logged = True
+        _log_worker_death("fork server", self.worker, event, status=self.worker.status_now(0.2),
+                          detail=detail, cause=cause)
+        _log_fallback(f"fork server {event}")
 
     def wait_ready(self, deadline: float) -> None:
         self.worker.wait_ready(deadline)
@@ -1986,6 +2180,7 @@ class _ForkServer:
             reply = self.worker.recv(deadline, 65536)
         except (OSError, _WorkerGone, _SandboxTimeout, SandboxProtocolError) as exc:
             self.dead = True
+            self.failure = type(exc).__name__
             raise _ForkServerFailed(f"{type(exc).__name__}: {exc}") from exc
         if reply.get("id") != message.get("id"):
             self.dead = True
@@ -2047,6 +2242,9 @@ class _ForkServer:
                 except _ForkServerFailed:
                     pass
             close_now = self.dead or (self.retiring and self.active <= 0)
+            died = self.dead and not self.closed
+        if died:
+            self.log_death("stopped answering", cause=getattr(self, "failure", ""))
         if close_now:
             self.close()
         return status, received
@@ -2088,7 +2286,6 @@ class _ForkServers:
         self._cooldown: dict[str, float] = {}
         self._generation = 0
         self._registered = False
-        self._unsupported_logged = False
 
     def capacity(self) -> int:
         return int(_env_number(WARM_USERS_ENV, DEFAULT_WARM_USERS, minimum=0))
@@ -2152,16 +2349,17 @@ class _ForkServers:
             server = _ForkServer(owner, config)
             server.wait_ready(time.monotonic() + BOOT_TIMEOUT_SECONDS)
         except (OSError, _BootRefused, _WorkerGone, _SandboxTimeout, SandboxProtocolError) as exc:
+            detail = f"boot refused: {exc}" if isinstance(exc, _BootRefused) else f"{type(exc).__name__}: {exc}"
             if server is not None:
+                server.log_death("failed to start", detail=detail, cause=type(exc).__name__)
                 server.close()
+            else:
+                _log_worker_death("fork server", None, "failed to start", config=config,
+                                  detail=detail, cause=type(exc).__name__)
+                _log_fallback("fork server failed to start")
             with self._lock:
                 self._starting.discard(owner)
                 self._cooldown[owner] = time.monotonic() + FORK_SERVER_COOLDOWN_SECONDS
-                first = not self._unsupported_logged
-                self._unsupported_logged = True
-            if first:
-                print(f"[dbbasic] user-code fork server not started ({type(exc).__name__}: {exc}); "
-                      "user objects take single-use spares", file=sys.stderr, flush=True)
             return
         evict: list[_ForkServer] = []
         with self._lock:
@@ -2183,6 +2381,7 @@ class _ForkServers:
             old.retire()
 
     def failed(self, owner: str, server: _ForkServer) -> None:
+        server.log_death("stopped answering", cause=getattr(server, "failure", ""))
         with self._lock:
             if self._servers.get(owner) is server:
                 del self._servers[owner]
@@ -2519,6 +2718,8 @@ def run_user_object(
             try:
                 worker = _POOL.acquire(config)
             except OSError as exc:
+                _log_worker_death("single-use worker", None, "failed to start", config=config,
+                                  detail=f"{type(exc).__name__}: {exc}", cause=type(exc).__name__)
                 return fail(_WORKER_ERROR_TYPE, f"Failed to start a user-code worker: {type(exc).__name__}: {exc}")
         heard = False  # any message from this worker at all
         gone = None
@@ -2546,7 +2747,10 @@ def run_user_object(
             print(f"[dbbasic] killed user-code worker for {object_id}: {exc}", file=sys.stderr, flush=True)
             return fail(PROTOCOL_ERROR_TYPE, f"Object worker for {object_id} broke the protocol and was stopped: {exc}")
         except (_WorkerGone, _BootRefused):
-            gone = fail(_WORKER_ERROR_TYPE, f"Object worker exited without a result (exit code {worker.exit_code()})")
+            code = worker.exit_code()
+            gone = fail(_WORKER_ERROR_TYPE, f"Object worker exited without a result (exit code {code})")
+            _log_worker_death("forked child" if isinstance(worker, _ForkedChild) else "single-use worker",
+                              worker, "exited without a result", status=code)
             if attempt > 0 or heard or not isinstance(worker, _ForkedChild):
                 return gone
         except (TypeError, ValueError, RecursionError) as exc:  # payload that cannot cross the wire
