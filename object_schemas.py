@@ -780,6 +780,20 @@ def _check_validation_text_rules(validation: Mapping[str, Any], *, where: str) -
                 f"({PATTERN_DIALECT}: {exc})") from None
 
 
+FIELD_NAME_RULE = "letters, digits and underscores, not starting with a digit, 1 to 64 characters"
+COLLECTION_NAME_RULE = "letters, digits and underscores, 1 to 64 characters"
+
+
+def _require_field_name(value: Any, *, where: str, key: str, why: str) -> None:
+    if not (isinstance(value, str) and _FIELD_NAME_RE.fullmatch(value)):
+        raise ValueError(f"{where}: {key} {value!r} is not a field name ({FIELD_NAME_RULE}); {why}")
+
+
+def _require_collection_name(value: Any, *, where: str, key: str, why: str) -> None:
+    if not (isinstance(value, str) and object_collections.validate_collection_name(value)):
+        raise ValueError(f"{where}: {key} {value!r} is not a collection name ({COLLECTION_NAME_RULE}); {why}")
+
+
 def _check_computed(field: Mapping[str, Any], *, where: str) -> None:
     """A formula or a rollup is filled in only on a computed field (the engine
     kept the key on any other and the field stayed blank), and a rollup the
@@ -794,6 +808,12 @@ def _check_computed(field: Mapping[str, Any], *, where: str) -> None:
                 f'and this one is {shown}')
     if "rollup" not in field:
         return
+    if "formula" in field:
+        # Rollups are applied first and then formulas, so the formula's result
+        # replaced the rollup's: one of the two never showed.
+        raise ValueError(
+            f"{where}: has both a formula and a rollup; a computed field has one or the other "
+            "(the formula's result would replace the rollup's)")
     rollup = field["rollup"]
     here = f"{where} rollup"
     ops = _one_of(sorted(object_computed.ROLLUP_OPS))
@@ -817,6 +837,24 @@ def _check_computed(field: Mapping[str, Any], *, where: str) -> None:
         raise ValueError(
             f"{here}: op {op!r} needs a field, the child field it aggregates "
             "(only count works without one)")
+    # The three names the engine would look up in the child collection.
+    _require_collection_name(
+        rollup["collection"], where=here, key="collection", why="no such collection can exist")
+    _require_field_name(
+        rollup["fk_field"], where=here, key="fk_field", why="no such field can exist")
+    if "field" in rollup:
+        _require_field_name(rollup["field"], where=here, key="field", why="no such field can exist")
+    if "where" in rollup:
+        narrow = rollup["where"]
+        if not isinstance(narrow, Mapping):
+            raise ValueError(
+                f'{here}: where must be an object of child field to the one value it must equal, '
+                f'such as {{"status": "paid"}}, not {narrow!r} (it would be ignored and every child row counted)')
+        for name, wanted in narrow.items():
+            _require_field_name(name, where=here, key="where field", why="no such field can exist")
+            if not isinstance(wanted, (str, int, float)):  # a bool is an int
+                raise ValueError(
+                    f"{here}: where.{name} must be one text, number or true/false value, not {wanted!r}")
 
 
 def _check_relation(relation: Any, *, where: str) -> None:
@@ -839,6 +877,10 @@ def _check_relation(relation: Any, *, where: str) -> None:
         raise ValueError(
             f"{where} relation: collection {target!r} is not a collection name "
             "(letters, digits and underscores, 1 to 64 characters)")
+    if isinstance(relation, Mapping) and "display_field" in relation:
+        _require_field_name(
+            relation["display_field"], where=f"{where} relation", key="display_field",
+            why="it names the field of the related record shown in its place")
 
 
 # The three access levels of a field's `permissions` (DRON's fieldAccess).

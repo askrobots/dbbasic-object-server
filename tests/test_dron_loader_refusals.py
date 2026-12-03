@@ -561,6 +561,45 @@ def test_the_lengths_patterns_and_bounds_dron_defines_are_accepted():
         "widgets", _schema_with({"type": "number", "validation": {"exclusive_min": " 0 ", "exclusive_max": "1e3"}}))
 
 
+def _rollup_field(**keys):
+    return {"type": "computed", "rollup": {**GOOD_ROLLUP, **keys}}
+
+
+@pytest.mark.parametrize("field,expected", [
+    ({**_rollup_field(), "formula": "id + 1"},
+     "field 'note': has both a formula and a rollup; a computed field has one or the other"),
+    (_rollup_field(collection="bad name!"),
+     "field 'note' rollup: collection 'bad name!' is not a collection name (letters, digits and underscores, 1 to 64 characters); no such collection can exist"),
+    (_rollup_field(collection=5), "rollup: collection 5 is not a collection name"),
+    (_rollup_field(fk_field="1x"),
+     "field 'note' rollup: fk_field '1x' is not a field name (letters, digits and underscores, not starting with a digit, 1 to 64 characters)"),
+    (_rollup_field(field="a b"), "rollup: field 'a b' is not a field name"),
+    (_rollup_field(where=["status"]),
+     "field 'note' rollup: where must be an object of child field to the one value it must equal"),
+    (_rollup_field(where="status=paid"), "rollup: where must be an object of child field"),
+    (_rollup_field(where={"bad key": "x"}), "rollup: where field 'bad key' is not a field name"),
+    (_rollup_field(where={"status": ["a", "b"]}),
+     "field 'note' rollup: where.status must be one text, number or true/false value, not ['a', 'b']"),
+    ({"relation": {"collection": "gadgets", "display_field": "full name"}},
+     "field 'note' relation: display_field 'full name' is not a field name"),
+    ({"relation": {"collection": "gadgets", "display_field": 5}},
+     "field 'note' relation: display_field 5 is not a field name"),
+])
+def test_a_computed_or_relation_name_the_engine_could_never_look_up_refuses_the_install(tmp_path, field, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(field))
+    assert "schemas/widgets.json" in message
+    assert expected in message
+
+
+def test_a_rollup_where_and_a_relation_display_field_dron_defines_are_accepted():
+    import object_schemas
+
+    object_schemas.normalize_declaration(
+        "widgets", _schema_with(_rollup_field(where={"status": "paid", "settled": True, "n": 3})))
+    object_schemas.normalize_declaration(
+        "widgets", _schema_with({"relation": {"collection": "gadgets", "display_field": "full_name"}}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -573,6 +612,10 @@ def test_the_lengths_patterns_and_bounds_dron_defines_are_accepted():
     pytest.param(_schema_with(views={"list_mode": "grid"}), id="a list mode that is not one"),
     pytest.param(_schema_with({"validation": {"min_length": "3", "max_length": 2.5, "pattern": "("}}),
                  id="a length or pattern the engine would misread"),
+    pytest.param(_schema_with({**_rollup_field(where=["status"], fk_field="1x"), "formula": "id + 1"}),
+                 id="a field with a formula and a rollup with names that are not names"),
+    pytest.param(_schema_with({"relation": {"collection": "gadgets", "display_field": "full name"}}),
+                 id="a relation display field that is not a name"),
     pytest.param(_schema_with({"type": "integer", "validation": {"exclusive_min": "1_0"}}),
                  id="an exclusive bound written with an underscore"),
 ])
