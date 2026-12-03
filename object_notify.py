@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping
 
+import object_access
 import object_feature_flags
 import object_identity
 
@@ -162,20 +163,54 @@ def render_template(template: str, record: Mapping[str, Any]) -> str:
         return str(template or "")
 
 
+def _view_for_recipient(
+    user_id: str, rule: Mapping[str, Any], change: Mapping[str, Any],
+    record: Mapping[str, Any], *, base_dir: Any,
+) -> dict[str, Any] | None:
+    """The row as `user_id` may read it, or None when this change must not
+    reach them. Decided now, at delivery time, by the same read decision and
+    field redaction the record API applies to that user:
+
+    - the row itself is refused, or the policy / user cannot be read: nothing;
+    - the rule's `match` names a field they cannot read: firing would tell
+      them that field's value, so nothing;
+    - an UPDATE none of whose changed fields they can read: nothing (it would
+      only say "something you cannot see changed").
+
+    The returned view is all a template may render from, so a field they
+    cannot read renders empty and is never named."""
+    access = object_access.access_for_user(user_id, base_dir=base_dir)
+    if access is None:
+        return None
+    collection = str(change.get("collection") or "")
+    view = access.readable(collection, record)
+    if view is None:
+        return None
+    conditions = _json_field(rule.get("match"), {})
+    if isinstance(conditions, dict) and any(field not in view for field in conditions):
+        return None
+    if _event_action(change) == "updated":
+        changed = change.get("changed_fields")
+        if not isinstance(changed, list) or not any(field in view for field in changed):
+            return None
+    return view
+
+
 def _match_and_recipients(
     rule: Mapping[str, Any], change: Mapping[str, Any], *, base_dir: Any,
-) -> tuple[list[str], dict[str, Any]]:
+) -> list[tuple[str, dict[str, Any]]]:
     """Shared gating for every channel: apply the enabled flag, event-pattern,
     transition-aware match, recipient resolution, suppress_self, and de-dup.
-    Returns (recipients, record), or ([], {}) if this rule doesn't fire on this
-    change. Keeps in_app and email delivery from drifting apart."""
+    Returns [(user_id, view)], where view is the row cut down to what that
+    user may read (see _view_for_recipient), or [] if this rule doesn't fire on
+    this change. Keeps in_app and email delivery from drifting apart."""
     if not _truthy(rule.get("enabled"), default=True):
-        return [], {}
+        return []
     if not event_pattern_matches(rule.get("event_pattern"), change.get("collection"), _event_action(change)):
-        return [], {}
+        return []
     record = _record_for(change)
     if not _match_ok(rule, change, record):
-        return [], {}
+        return []
     recipients = resolve_recipients(rule, record, base_dir=base_dir)
     if _truthy(rule.get("suppress_self"), default=True):
         actor = change.get("actor")
@@ -183,7 +218,12 @@ def _match_and_recipients(
     # de-dup while preserving order (a role rule could name the same user twice)
     seen: set[str] = set()
     recipients = [r for r in recipients if not (r in seen or seen.add(r))]
-    return recipients, record
+    out = []
+    for uid in recipients:
+        view = _view_for_recipient(uid, rule, change, record, base_dir=base_dir)
+        if view is not None:
+            out.append((uid, view))
+    return out
 
 
 def _channel(rule: Mapping[str, Any], name: str) -> dict[str, Any] | None:
@@ -199,18 +239,18 @@ def notifications_for_change(
     """Every in_app notification record ONE rule implies for ONE change. Empty
     when the rule doesn't match, no recipient resolves, or the rule declares no
     in_app channel."""
-    recipients, record = _match_and_recipients(rule, change, base_dir=base_dir)
+    recipients = _match_and_recipients(rule, change, base_dir=base_dir)
     if not recipients:
         return []
     in_app = _channel(rule, "in_app")
     if not in_app:
         return []
 
-    body = render_template(in_app.get("body_template") or "", record)
     target = f"{change.get('collection')}/{change.get('record_id')}"
     return [
-        {"user_id": uid, "kind": "notify", "body": body, "target": target, "is_read": "false"}
-        for uid in recipients
+        {"user_id": uid, "kind": "notify", "target": target, "is_read": "false",
+         "body": render_template(in_app.get("body_template") or "", view)}
+        for uid, view in recipients
     ]
 
 
@@ -222,17 +262,17 @@ def email_intents_for_change(
     channel. The engine stays side-effect-free of the actual send -- it names
     WHO and WHAT; the daemon maps user_id -> address and enqueues via
     object_email (01 outbox)."""
-    recipients, record = _match_and_recipients(rule, change, base_dir=base_dir)
+    recipients = _match_and_recipients(rule, change, base_dir=base_dir)
     if not recipients:
         return []
     email = _channel(rule, "email")
     if not email:
         return []
 
-    subject = render_template(email.get("subject_template") or "", record)
-    body = render_template(email.get("body_template") or "", record)
     target = f"{change.get('collection')}/{change.get('record_id')}"
     return [
-        {"user_id": uid, "subject": subject, "body": body, "target": target}
-        for uid in recipients
+        {"user_id": uid, "target": target,
+         "subject": render_template(email.get("subject_template") or "", view),
+         "body": render_template(email.get("body_template") or "", view)}
+        for uid, view in recipients
     ]

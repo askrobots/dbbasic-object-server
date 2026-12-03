@@ -202,6 +202,15 @@ def test_owner_notify_rule_seed_matches_the_overdue_change(tmp_path, monkeypatch
     change = {"collection": "invoices", "record_id": "inv1",
               "action": "update", "after": row, "actor": "system_invoice_aging",
               "changed_fields": ["status", "dunning_level", "last_dunned_on"]}
+    # delivery is checked against the recipient's read decision: dan is a real user who may read invoices
+    import object_identity, object_permission_store, object_permissions
+    object_identity.create_user({"user_id": "dan", "email": "dan@example.com", "display_name": "Dan"},
+                                base_dir=data_dir)
+    object_permission_store.save_policy(
+        object_permissions.PermissionPolicy(access_mode="role_based", rules=(
+            object_permissions.PermissionRule.allow("registered", {object_permissions.READ},
+                                                    collection="invoices"),)),
+        base_dir=data_dir)
     notes = object_notify.notifications_for_change(rule, change, base_dir=data_dir)
     assert len(notes) == 1
     assert notes[0]["user_id"] == "dan"

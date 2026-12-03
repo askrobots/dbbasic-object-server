@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 import object_collections
 import object_record_changes
@@ -62,6 +62,7 @@ def recent_activity(
     actor: str | None = None,
     limit: int = 50,
     roots: Iterable[Path] | None = None,
+    readable: Callable[[str, Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Return up to `limit` record-change entries across collections, newest first.
 
@@ -81,6 +82,14 @@ def recent_activity(
     plan/vocabulary/23-activity-spec.md's per-collection/per-record feeds).
     That is real work (a read-policy check per candidate entry) and is not
     attempted by this function.
+
+    `readable`, when given, is asked for each entry's snapshot and answers
+    the snapshot cut down to what the viewer may read (object_access.Access.
+    readable), or None for a row they may not read. The title is derived from
+    that, never from the whole snapshot, so a field the viewer cannot read
+    cannot become their feed's title; an unreadable row is titled by its id.
+    Without it the snapshot is used whole (a caller with no permission
+    policy in force).
 
     `roots` mirrors object_collections.list_collections's signature for
     symmetry; it is unused here because record-change logs live entirely
@@ -114,13 +123,20 @@ def recent_activity(
         for change in payload["changes"]:
             if actor is not None and change.get("actor") != actor:
                 continue
-            entries.append(_feed_entry(change))
+            entries.append(_feed_entry(change, readable))
 
     entries.sort(key=lambda entry: _sort_key(entry["timestamp"]), reverse=True)
     return entries[:limit]
 
 
-def _feed_entry(change: dict[str, Any]) -> dict[str, Any]:
+def _feed_entry(change: dict[str, Any], readable: Callable | None = None) -> dict[str, Any]:
+    if readable is not None:
+        snapshot = change.get("after") or change.get("before") or {}
+        try:
+            visible = readable(str(change.get("collection") or ""), snapshot)
+        except Exception:  # noqa: BLE001 - cannot judge: show no field
+            visible = None
+        change = {**change, "after": visible or {}, "before": {}}
     return {
         "actor": change.get("actor"),
         "action": change.get("action"),

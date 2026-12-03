@@ -2433,7 +2433,9 @@ through the normal permission-enforced API. Two guarantees follow the same
 rules as reads: you can only `subscribe` to a collection you may read, and
 with enforcement on you only receive events for records your row filters
 would let you see (a private note's change is never signalled to another
-user). Requires `DBBASIC_ENABLE_REALTIME` (default on); the reverse proxy
+user). The signal does not depend on which field changed: a change to only a
+field you cannot read still signals the row, as the row's `rev` would tell you
+on your next read. Requires `DBBASIC_ENABLE_REALTIME` (default on); the reverse proxy
 must forward websocket upgrades (Caddy does by default). Single-process
 deployment assumption applies — see
 [asgi-realtime-direction](asgi-realtime-direction.md).

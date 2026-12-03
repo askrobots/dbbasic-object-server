@@ -12500,8 +12500,20 @@ async def _handle_activity(
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
 
+    readable = None
+    if _permission_enforcement_enabled():
+        # Titles come from what this caller may read of the row, not from the
+        # whole snapshot (a field their schema or rule hides must not become
+        # their feed's title).
+        subject = _permission_subject(headers)
+        access = object_access.Access(
+            {"user_id": subject.user_id, "account_id": subject.account_id,
+             "roles": list(subject.roles), "subscriptions": list(subject.subscriptions)},
+            base_dir=_data_dir(),
+        )
+        readable = access.readable
     entries = object_activity.recent_activity(
-        base_dir=_data_dir(), actor=session.user_id, limit=limit
+        base_dir=_data_dir(), actor=session.user_id, limit=limit, readable=readable
     )
     await _send_json(send, {"status": "ok", "activity": entries})
 
@@ -15556,19 +15568,15 @@ def _apply_record_field_policy(
     subject: object_permissions.PermissionSubject | None = None,
     policy: object_permissions.PermissionPolicy | None = None,
 ) -> dict[str, str]:
+    if collection is not None and subject is not None and policy is not None:
+        return object_access.apply_read_decision(
+            record, decision, collection=collection, subject=subject,
+            policy=policy, base_dir=_data_dir())
     filtered = dict(record)
     if decision.fields is not None:
         filtered = {key: value for key, value in filtered.items() if key in decision.fields}
     for field in decision.denied_fields:
         filtered.pop(field, None)
-    if collection is not None and subject is not None and policy is not None:
-        filtered = object_field_permissions.redact_record(
-            collection,
-            filtered,
-            subject=subject,
-            policy=policy,
-            base_dir=_data_dir(),
-        )
     return filtered
 
 

@@ -1738,6 +1738,43 @@ change together with that design.
   make a move, put the move behind a field permission on the field it
   changes, or a pre-write hook that gets the caller.
 
+### Notifications, activity feeds and history lines
+
+Anything shown to a user that is built from a change to a record follows
+the same read decision as the record, for that user, on that row, at the
+moment it is built. Fields a rule's `fields` / `denied_fields` or the
+schema's field `permissions` hide from them are left out, and a change that
+touched only such fields produces nothing for them.
+
+- **Notify rules** (`app-notify`, in-app and email). A recipient gets a
+  notification only if they are an active user who may read the row; its
+  text is rendered from the row as that user may read it, so a template's
+  `{salary_band}` renders empty for someone who cannot read it. A rule whose
+  `match` names a field the recipient cannot read does not fire for them
+  (firing would tell them the value). An update none of whose changed fields
+  they can read notifies them of nothing. An unknown recipient id, an
+  inactive user, or an unreadable policy delivers nothing. The check is made
+  when the daemon processes the change, not when the rule is written.
+- **`GET /api/activity`** (a user's own recent changes): with enforcement on,
+  an entry's title comes from the fields the caller may read; a row they may
+  not read is titled by its id.
+- **`action_counter_history`**: before/after snapshots and `changed_fields`
+  carry only the fields the caller may read.
+- **Realtime (`/ws`)** sends only collection, id and action, after a read
+  check on the row. It does not look at which fields changed: a reader of a
+  row is told the row changed even when only a field they cannot read did,
+  exactly as the row's `rev` tells them on the next read. That the row
+  changed is treated as visible to anyone who can read the row; which field,
+  and to what, never is.
+- **Admin routes** (`/collections/{c}/changes`, `/admin/changes`, the event
+  log, subscriptions) are admin-token only and show everything, including
+  `changed_fields`.
+
+Known limits: a notification already stored in `notifications` was rendered
+for its recipient when it was written; if their access to the row or field
+is narrowed afterwards, the stored text stays as it was. Nothing re-renders
+or purges stored notifications on a permission change.
+
 ### Comment moderation
 
 Both comment collections are moderated by one role, `moderator`, and

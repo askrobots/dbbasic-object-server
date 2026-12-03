@@ -64,9 +64,10 @@ an object using it cannot become an existence oracle by accident: a 404
 for "no such scan" and a 403 for "someone else's scan" tells a prober
 which ids are real.
 
-Field-level redaction (rule ``fields`` / ``denied_fields``, schema field
-permissions) is NOT applied: an object renders the fields it chooses. An
-object that renders a field a rule hides must check that itself.
+``can`` and ``get`` do not redact fields (rule ``fields`` / ``denied_fields``,
+schema field permissions): an object renders the fields it chooses. An
+object that renders or forwards a field a rule hides must ask ``readable``,
+which answers with the row cut down to what the subject may read, or None.
 
 What was rejected: sixteen hand-written owner checks (the existing ones
 already disagreed with each other about admins and about unowned rows --
@@ -82,6 +83,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import object_collections
+import object_field_permissions
 import object_permission_store
 import object_permissions
 import object_records
@@ -91,6 +93,46 @@ READ = object_permissions.READ
 UPDATE = object_permissions.UPDATE
 CREATE = object_permissions.CREATE
 DELETE = object_permissions.DELETE
+
+
+def apply_read_decision(
+    record: Mapping[str, Any],
+    decision: object_permissions.PermissionDecision,
+    *,
+    collection: str,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+    base_dir: Path | str,
+) -> dict[str, Any]:
+    """``record`` cut down to the fields ``decision`` (an allowed READ) lets
+    ``subject`` see: the matched rule's ``fields`` allow-list and
+    ``denied_fields``, then the schema's per-field permissions. The record
+    API's redaction (object_server._apply_record_field_policy) is this
+    function, so there is one implementation of field visibility."""
+    filtered = dict(record)
+    if decision.fields is not None:
+        filtered = {key: value for key, value in filtered.items() if key in decision.fields}
+    for field in decision.denied_fields:
+        filtered.pop(field, None)
+    return object_field_permissions.redact_record(
+        collection, filtered, subject=subject, policy=policy, base_dir=base_dir)
+
+
+def access_for_user(user_id: str, *, base_dir: Path | str) -> "Access | None":
+    """An Access for a stored user, as the server would see them when they
+    sign in; None when the user is unknown, not active, or the identity
+    store cannot be read (a caller that cannot say who someone is must not
+    show them anything)."""
+    import object_identity
+    try:
+        user = object_identity.get_user(str(user_id), base_dir=base_dir)
+    except (LookupError, OSError, ValueError, TypeError):
+        return None
+    if user.get("status") != "active":
+        return None
+    return Access({"user_id": user.get("user_id"), "account_id": user.get("account_id"),
+                   "roles": user.get("roles"), "subscriptions": user.get("subscriptions")},
+                  base_dir=base_dir)
 
 
 def subject_from_identity(identity: Mapping[str, Any] | None) -> object_permissions.PermissionSubject:
@@ -270,6 +312,25 @@ class Access:
         except (TypeError, ValueError):
             return False
         return decision.allowed
+
+    def readable(self, collection: str, record: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """``record`` as this subject may read it: None when the row itself
+        is refused (or the policy or schema cannot be read), else a copy
+        with every field a rule or the schema hides from them removed. What
+        a notification, feed entry or history line may be built from."""
+        if self.policy is None or not isinstance(record, Mapping):
+            return None
+        try:
+            decision = object_permissions.check_permission(
+                self.subject, READ, policy=self.policy,
+                collection=collection, record=record)
+            if not decision.allowed:
+                return None
+            return apply_read_decision(
+                record, decision, collection=collection, subject=self.subject,
+                policy=self.policy, base_dir=self.base_dir)
+        except (TypeError, ValueError, OSError):
+            return None
 
     def reads_every_row(self, collection: str) -> bool:
         """May this subject read every row of ``collection``, whole?
