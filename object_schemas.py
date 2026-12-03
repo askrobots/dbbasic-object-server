@@ -591,6 +591,8 @@ _DECLARED_NESTED_OBJECTS = {
     ("views", "calendar"): frozenset({"date_field"}),
 }
 _DECLARED_VIEWS_RELATED_KEYS = frozenset({"collection", "fk_field"})
+# What `views.list_mode` may be, in the order the DRON schema lists them.
+VIEW_LIST_MODES = ("table", "board", "tree", "calendar", "cards", "feed")
 _DECLARED_FIELD_OBJECTS = {
     "relation": frozenset({"collection", "display_field", "requires"}),
     "rollup": frozenset({"collection", "fk_field", "op", "field", "where"}),
@@ -664,6 +666,13 @@ def check_declaration(schema: str, payload: Any) -> None:
         if not isinstance(value, Mapping):
             continue
         _refuse_unknown_keys(value, allowed, where=f"{schema}: {key}")
+        if key == "views" and "list_mode" in value and value["list_mode"] not in VIEW_LIST_MODES:
+            # Not an error at load: the list drew plain rows with a notice.
+            mode = value["list_mode"]
+            hint = _did_you_mean(mode, VIEW_LIST_MODES) if isinstance(mode, str) else ""
+            raise ValueError(
+                f"{schema}: views.list_mode {mode!r} is not a list mode; "
+                f"write one of {_one_of(VIEW_LIST_MODES)}{hint}")
         if key == "hooks" and "before_write" in value:
             hook = value["before_write"]
             if not (isinstance(hook, str) and object_collections.validate_collection_name(hook)):

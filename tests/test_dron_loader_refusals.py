@@ -498,6 +498,31 @@ def test_a_hook_name_that_is_an_object_id_is_accepted():
         object_schemas.normalize_declaration("widgets", _schema_with(hooks={"before_write": name}))
 
 
+@pytest.mark.parametrize("mode,shown,hint", [
+    ("grid", "'grid'", ""),
+    ("tabel", "'tabel'", " (did you mean 'table'?)"),
+    ("Table", "'Table'", " (did you mean 'table'?)"),
+    ("", "''", ""),
+    (["table"], "['table']", ""),
+    (None, "None", ""),
+])
+def test_a_list_mode_that_is_not_one_refuses_the_install_and_says_where(tmp_path, mode, shown, hint):
+    # The list fell back to plain rows with a notice, so the view the author
+    # described never appeared.
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(views={"list_mode": mode}))
+    assert "schemas/widgets.json" in message
+    assert (f"widgets: views.list_mode {shown} is not a list mode; write one of "
+            f"table, board, tree, calendar, cards or feed{hint}") in message
+
+
+def test_every_list_mode_dron_defines_is_accepted():
+    import object_schemas
+
+    for mode in ("table", "board", "tree", "calendar", "cards", "feed"):
+        object_schemas.normalize_declaration("widgets", _schema_with(views={"list_mode": mode}))
+    object_schemas.normalize_declaration("widgets", _schema_with(views={"list_fields": ["note"]}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -507,6 +532,7 @@ def test_a_hook_name_that_is_an_object_id_is_accepted():
     pytest.param(_schema_with({"rollup": GOOD_ROLLUP}), id="a rollup on a field that is not computed"),
     pytest.param(_schema_with(_rollup(op="median", field=None)), id="a rollup that could never compute"),
     pytest.param(_schema_with(hooks={"before_write": "bad name!"}), id="a hook name that is not an object id"),
+    pytest.param(_schema_with(views={"list_mode": "grid"}), id="a list mode that is not one"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already

@@ -823,6 +823,11 @@ AGREE = [
     ("collection: a hook name with a path in it", "collection", put("hooks", {"before_write": "hooks/widgets.py"}), False, False),
     ("collection: a hook name that is not text", "collection", put("hooks", {"before_write": ["hook_widgets"]}), False, False),
     ("collection: an empty hook name", "collection", put("hooks", {"before_write": ""}), False, False),
+    # Once SCHEMA_STRICTER: a list mode is one of the six DRON defines.
+    ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}), False, False),
+    ("collection: a list_mode in capitals", "collection", put("views", {"list_mode": "Table"}), False, False),
+    ("collection: a list_mode that is not text", "collection", put("views", {"list_mode": ["table"]}), False, False),
+    ("collection: a list_mode that is defined", "collection", put("views", {"list_mode": "feed"}), True, True),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -940,15 +945,15 @@ AGREE = [
 
 # Cases where the loader accepts and the schema refuses (SCHEMA_STRICTER) and
 # where the loader refuses and the schema cannot (LOADER_ONLY). Each carries
-# which side is right and why, and what to do about it. What is left in
-# SCHEMA_STRICTER is value checks the package loader does not make yet; the
-# classes it does make (unknown keys, unknown names, coercion, synonyms) were
-# moved to AGREE as they were fixed, with a note saying so.
-SCHEMA_STRICTER = [
-    # collection
-    ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}),
-     "the list falls back to rows with a notice"),
-]
+# which side is right and why, and what to do about it. SCHEMA_STRICTER is
+# empty: every class of declaration the schema refuses, the package loader
+# refuses at install (unknown keys, unknown names, coercion, synonyms, and the
+# value checks: a bound that is not a number, an access level, a relation with
+# no collection, a formula or rollup that cannot apply, a hook name, a list
+# mode). Each was moved to AGREE as it was fixed, with a note saying so. A new
+# disagreement found before it is fixed goes here, with why; the test that
+# reads the list is skipped while it is empty.
+SCHEMA_STRICTER = []
 
 LOADER_ONLY = [
     ("collection: required_when naming a field the schema lacks", "collection", set_field(3, validation={"required_when": {"nope": "x"}}),
