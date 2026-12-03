@@ -189,7 +189,13 @@ def object_id_from_path(path: Path | str, root: Path | str) -> str:
     source_path = Path(path)
     source_root = Path(root)
     rel = _relative_to_root(source_path, source_root)
+    return _object_id_from_relative(rel, source_path)
 
+
+def _object_id_from_relative(rel: Path, source_path: Path) -> str:
+    """object_id_from_path's mapping, for a path already checked to lie
+    under its root (`rel` is the resolved path relative to the resolved
+    root)."""
     if not _is_public_source_relative_path(rel):
         raise ValueError(f"Not a public object source: {source_path}")
 
@@ -342,11 +348,16 @@ def _list_object_sources(
             continue
 
         is_override_root = override_root is not None and _same_root(root, override_root)
+        # The root is resolved once for the whole listing; every file is
+        # still resolved, and checked against it, on its own. This used to
+        # resolve the root and the file twice each per file (once here, once
+        # again inside object_id_from_path) for the same answer.
+        resolved_root = root.resolve(strict=False)
 
         for path in sorted(root.rglob("*.py"), key=lambda p: p.relative_to(root).as_posix()):
             try:
-                rel = _relative_to_root(path, root)
-                object_id = object_id_from_path(path, root)
+                rel = _relative_to_resolved_root(path, resolved_root)
+                object_id = _object_id_from_relative(rel, path)
             except ValueError:
                 continue
 
@@ -394,8 +405,13 @@ def _candidate_root(candidate: Path, roots: Iterable[Path]) -> Path | None:
 
 
 def _relative_to_root(path: Path, root: Path) -> Path:
+    return _relative_to_resolved_root(path, root.resolve(strict=False))
+
+
+def _relative_to_resolved_root(path: Path, resolved_root: Path) -> Path:
+    """`path`, resolved now, relative to an already resolved root; raises
+    ValueError when it lies outside."""
     resolved_path = path.resolve(strict=False)
-    resolved_root = root.resolve(strict=False)
 
     try:
         return resolved_path.relative_to(resolved_root)
