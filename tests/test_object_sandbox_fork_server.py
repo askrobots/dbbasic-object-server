@@ -126,7 +126,12 @@ def GET(request):
         "planted_module": "planted_by_an_earlier_call" in sys.modules,
         "random": random.random(),
     }
-    marker = "MARK" + "ER-"
+    # Not "MARK" + "ER-": the compiler folds that into one constant in this
+    # function's co_consts, a tuple the scan below finds in every call on
+    # Python 3.10-3.13 (gc stops tracking it only from 3.14). And this source
+    # text is itself in the child's memory, so the whole word must not be
+    # spelled out in a comment either.
+    marker = "".join(["MARK", "ER-"])
     seen["payload_in_memory"] = _scan(marker)
     STATE.append("call")
     builtins.LEAKED = "from an earlier call"
@@ -164,13 +169,16 @@ def test_no_state_carries_from_one_call_to_the_next_of_the_same_user(tmp_path, m
     _data_dir, root = configure(monkeypatch, tmp_path)
     write_object(root, "u_7_leaky", LEAKY)
     _warm(root, "u_7_leaky", "7")
-    first = run(root, "u_7_leaky", "GET", {"secret": "MARKER-visitor-one"})
+    # A list, not a bare string: gc does not track a dict holding only strings
+    # (before 3.14), so the scan could not see `{"secret": "MARKER-..."}` at all.
+    first = run(root, "u_7_leaky", "GET", {"secret": ["MARKER-visitor-one"]})
     second = run(root, "u_7_leaky", "GET", {"other": "nothing"})
     assert first.ok and second.ok, (first.error, second.error)
     for result in (first, second):
         seen = result.result
         assert seen["module_global"] == [] and seen["builtins"] is None and seen["json_patched"] is None
         assert seen["stdlib_replaced"] is False and seen["environ"] is None and seen["planted_module"] is False
+    assert first.result["payload_in_memory"] >= 1, "the scan cannot see a payload, so it proves nothing"
     assert second.result["payload_in_memory"] == 0
     assert first.result["random"] != second.result["random"]
 
