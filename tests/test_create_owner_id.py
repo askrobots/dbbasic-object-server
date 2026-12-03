@@ -205,3 +205,83 @@ def test_on_behalf_round_trips_and_leaves_older_rules_unchanged():
     assert object_permissions.rule_to_dict(rule)["on_behalf"] is True
     plain = object_permissions.rule_from_dict(TREASURER)
     assert "on_behalf" not in object_permissions.rule_to_dict(plain)
+
+
+# -- changing who owns a record on update ------------------------------------
+#
+# Measured before: a role with an unconditional update grant (a billing
+# manager on invoices, a manager on expenses and time logs, an assignee on a
+# task) could PUT owner_id and hand the row to any user, 200. Changing
+# owner_id now needs what creating the row with that owner_id needs.
+
+CLERK = {"effect": "allow", "principal": "role:treasurer",
+         "actions": ["create", "read", "update"], "collection": "donations",
+         "reason": "the treasurer enters and corrects donations"}
+
+
+def _donation(box, owner="bob", fund="general"):
+    status, body = box.call("admin", "POST", RECORDS,
+                            {"amount_cents": 100, "fund": fund, "owner_id": owner})
+    assert status == 201, body
+    return body["record"]
+
+
+def _put(box, user, record_id, changes):
+    return box.call(user, "PUT", f"{RECORDS}/{record_id}", changes)
+
+
+def _owner(box, record_id):
+    status, body = box.call("admin", "GET", f"{RECORDS}/{record_id}")
+    assert status == 200, body
+    return body["record"]["owner_id"]
+
+
+@pytest.mark.parametrize("new_owner", ["ann", "tess", ""], ids=["to-another", "to-self", "to-nobody"])
+def test_an_unconditional_update_grant_cannot_change_the_owner(box_with, new_owner):
+    box = box_with(OWN_ROWS, CLERK)
+    row = _donation(box)
+    status, body = _put(box, "tess", row["id"], {"owner_id": new_owner, "fund": "building"})
+    assert status == 403, body
+    assert (body["code"], body["field"]) == ("forbidden", "owner_id")
+    assert _owner(box, row["id"]) == "bob"
+    status, body = box.call("admin", "GET", f"{RECORDS}/{row['id']}")
+    assert body["record"]["fund"] == "general"  # nothing of the PUT was written
+
+
+def test_the_same_grant_still_edits_and_may_send_the_owner_back_unchanged(box_with):
+    """An honest client PUTs the whole record it read."""
+    box = box_with(OWN_ROWS, CLERK)
+    row = _donation(box)
+    status, body = _put(box, "tess", row["id"], {**row, "fund": "building"})
+    assert status == 200, body
+    assert (body["record"]["owner_id"], body["record"]["fund"]) == ("bob", "building")
+
+
+def test_an_on_behalf_grant_may_change_the_owner_within_its_row_filter(box_with):
+    box = box_with(OWN_ROWS, {**CLERK, "on_behalf": True, "row_filter": {"fund": "general"}})
+    row = _donation(box)
+    status, body = _put(box, "tess", row["id"], {"owner_id": "ann"})
+    assert status == 200, body
+    assert _owner(box, row["id"]) == "ann"
+    other = _donation(box, fund="building")
+    status, _ = _put(box, "tess", other["id"], {"owner_id": "ann"})
+    assert status == 403
+    assert _owner(box, other["id"]) == "bob"
+
+
+def test_an_admin_may_change_the_owner(box_with):
+    box = box_with(OWN_ROWS, CLERK)
+    row = _donation(box)
+    status, body = _put(box, "olive", row["id"], {"owner_id": "ann"})
+    assert status == 200, body
+    status, body = _put(box, "admin", row["id"], {"owner_id": "tess"})
+    assert status == 200, body
+    assert _owner(box, row["id"]) == "tess"
+
+
+def test_an_owner_still_cannot_give_a_row_away(box_with):
+    box = box_with({**OWN_ROWS, "actions": ["create", "read", "update"]})
+    row = _donation(box, owner="ann")
+    status, _ = _put(box, "ann", row["id"], {"owner_id": "bob"})
+    assert status == 403
+    assert _owner(box, row["id"]) == "ann"

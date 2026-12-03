@@ -34,6 +34,7 @@ import pytest
 from test_findings_access_control import _json, _text, make_site  # noqa: F401
 
 import object_records
+import object_schemas
 
 
 def _missing(field, target, value):
@@ -326,3 +327,72 @@ def test_the_raising_manager_may_regenerate_the_pay_link(make_site):
                            {"invoice_id": invoice["id"]}, users["dana"])
     assert refused.status == 403, _text(refused)
 
+
+
+# --- only an admin moves an invoice, a line or a credit to another owner ---------------------
+#
+# Measured before: the billing manager's unconditional update grant let a PUT
+# of {"owner_id": "eve"} hand any client's invoice (or one of its lines or
+# credits) to eve, 200, with the lines left on the old owner. The record API
+# now asks an owner change what a create naming that owner asks: an admin
+# role or an on_behalf grant, and app-invoices grants on_behalf to nobody.
+
+def _credited(make_site):
+    site, users, invoice, line = _raised(make_site)
+    site.create("invoices", {"id": "cn-1", "number": "CN-1", "doc_type": "credit_note",
+                             "customer_name": "Acme", "owner_id": "boss"})
+    site.create("invoice_credits", {"id": "cr-1", "credit_note_id": "cn-1",
+                                    "invoice_id": invoice["id"], "amount_cents": "100",
+                                    "applied_on": "2026-07-01", "owner_id": "boss"})
+    return site, users, {"invoices": invoice["id"], "invoice_lines": line["id"],
+                         "invoice_credits": "cr-1"}
+
+
+def _record_path(collection, record_id):
+    return f"/collections/{collection}/records/{record_id}"
+
+
+@pytest.mark.parametrize("collection", ["invoices", "invoice_lines", "invoice_credits"])
+def test_a_manager_cannot_move_an_invoice_its_lines_or_credits_to_another_owner(
+        make_site, collection):
+    site, users, ids = _credited(make_site)
+    before = site.row(collection, ids[collection])
+    for new_owner in ("eve", "dana"):
+        response = site.call(_record_path(collection, ids[collection]), method="PUT",
+                             headers=users["boss"], payload={"owner_id": new_owner})
+        assert response.status == 403, _text(response)
+        assert _json(response)["field"] == "owner_id"
+    assert site.row(collection, ids[collection]) == before
+
+
+@pytest.mark.parametrize("collection", ["invoices", "invoice_lines", "invoice_credits"])
+def test_an_admin_may_move_an_invoice_its_lines_or_credits(make_site, collection):
+    site, users, ids = _credited(make_site)
+    olive = site.user("olive", roles=["admin"])
+    for headers, new_owner in ((olive, "eve"), (site.admin, "dana")):
+        response = site.call(_record_path(collection, ids[collection]), method="PUT",
+                             headers=headers, payload={"owner_id": new_owner})
+        assert response.status == 200, _text(response)
+        assert site.row(collection, ids[collection])["owner_id"] == new_owner
+
+
+def test_a_manager_may_put_the_whole_invoice_back_with_its_owner_unchanged(make_site):
+    """Honest clients send back the record they read: an unchanged owner_id
+    is no change of owner."""
+    site, users, ids = _credited(make_site)
+    path = _record_path("invoices", ids["invoices"])
+    response = site.call(path, headers=users["boss"])
+    assert response.status == 200, _text(response)
+    record = _json(response)["record"]
+    # A form leaves out what the server stamps (read-only and computed).
+    schema = object_schemas.get_schema("invoices", base_dir=site.data)
+    read_only = {field["name"] for field in schema["fields"]
+                 if field.get("read_only") or field.get("computed")
+                 or field.get("type") == "computed"}
+    body = {key: value for key, value in record.items()
+            if key not in read_only and not key.startswith("_")}
+    body["notes"] = "corrected"
+    response = site.call(path, method="PUT", headers=users["boss"], payload=body)
+    assert response.status == 200, _text(response)
+    stored = site.row("invoices", ids["invoices"])
+    assert (stored["owner_id"], stored["notes"]) == ("boss", "corrected")

@@ -1242,6 +1242,27 @@ The admin token is not a person: seeding, migration and scripts that send an
 `created_by` are written as sent and judged by the rules like any other field.
 `tests/test_create_owner_id.py` walks each case through HTTP.
 
+### Changing who owns a record
+
+On `PUT /collections/<name>/records/<id>` under enforcement, an `owner_id`
+that differs from the stored one is a change of owner, and it needs exactly
+what creating the row with that `owner_id` needs: an admin role, or an allow
+rule with `"on_behalf": true` covering `create` on the collection whose row
+filter matches the record as it would be. Anything else is
+`403 {"code": "forbidden", "field": "owner_id"}` and nothing is written.
+
+- An `owner_id` sent unchanged is no change: clients that PUT back the whole
+  record they read are not refused.
+- Taking a row for yourself, or clearing its owner, is a change of owner too
+  (the old owner loses it) and is asked the same way.
+- An owner's own row-filtered grant (`owner_id: $user_id`) already refused
+  giving a row away, because the rule is judged on the record as it would
+  be. This closes the other door: a role with an unconditional update grant
+  (a billing manager on invoices, a manager on expenses and time logs, an
+  assignee on a task) could hand any row to any user.
+- The admin token and in-process writers (actions, the daemon) are not
+  asked; an action that moves records between owners decides that itself.
+
 ## Sharing
 
 Sharing is just a rule:

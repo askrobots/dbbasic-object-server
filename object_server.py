@@ -10493,6 +10493,84 @@ def _hook_protected_fields(collection: str) -> set[str]:
     return protected
 
 
+def _owner_value(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+async def _refuse_owner_change(
+    send,
+    headers: dict[str, str],
+    *,
+    collection: str,
+    existing: dict[str, Any],
+    changes: dict[str, Any],
+    candidate: dict[str, Any],
+    permission_check: dict[str, Any],
+) -> bool:
+    """Refuse an update that moves a record to another owner, unless the
+    caller could have created it with that owner. True when a refusal has
+    been sent.
+
+    The create path refuses an owner_id naming somebody else unless an
+    admin role or an `on_behalf` grant allows it (docs/permissions-model.md,
+    "Who owns a record you create"). Update asked nothing of the kind: a
+    role with an unconditional update grant (a billing manager on invoices,
+    a manager on expenses or time logs, an assignee on a task) could PUT
+    `owner_id` and hand the row to any user, who then read and edited it
+    through the owner rules -- a client's bill given to a stranger. An
+    owner's own row-filtered grant was never the hole: the rule is judged
+    on the record as it would be, so it already refuses giving a row away.
+
+    Changing owner_id now needs exactly what creating the row with the new
+    owner_id needs, asked of the record as it would be: an admin role, or
+    an allow with `on_behalf: true` covering create on this collection whose
+    row filter matches. Taking a row for yourself is a change of owner too
+    (the old owner loses it), so it is asked the same way. An owner_id sent
+    unchanged is no change: an honest client PUTs the whole record back.
+    Only under enforcement, and never for the admin token (an operator, as
+    on create); in-process writers (actions, the daemon) do not come here.
+    Asked whether or not the schema declares owner_id: the owner rules read
+    the stored value either way.
+    """
+    if not permission_check.get("enforced") or "owner_id" not in changes:
+        return False
+    if _owner_value(changes.get("owner_id")) == _owner_value(existing.get("owner_id")):
+        return False
+    if _request_is_operator(headers):
+        return False
+    try:
+        decision = object_permissions.check_create_on_behalf(
+            permission_check["subject"],
+            policy=permission_check["policy"],
+            collection=collection,
+            record=candidate,
+        )
+    except ValueError as exc:
+        await _send_json(
+            send,
+            {"status": "error", "error": f"Permission policy is invalid: {exc}"},
+            status=500,
+        )
+        return True
+    if decision.allowed:
+        return False
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": (
+                "owner_id would move this record to another owner. Only an admin, or a "
+                "role granted create with \"on_behalf\": true on this collection, may "
+                "change who owns a record. Nothing was written."
+            ),
+            "code": "forbidden",
+            "field": "owner_id",
+        },
+        status=403,
+    )
+    return True
+
+
 async def _refuse_unreachable_relations(
     send,
     *,
@@ -11188,6 +11266,17 @@ async def _gated_record_update(
         )
         if permission_check is None:
             return None
+
+    if await _refuse_owner_change(
+        send,
+        headers,
+        collection=collection,
+        existing=existing,
+        changes=changes,
+        candidate=candidate,
+        permission_check=permission_check,
+    ):
+        return None
 
     if permission_check["enforced"]:
         try:
