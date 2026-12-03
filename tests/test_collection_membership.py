@@ -206,6 +206,27 @@ def test_a_dangling_schema_or_records_symlink_still_counts_as_the_listing_counts
         assert known(candidate, data_dir, root) is (candidate in names), candidate
 
 
+def test_the_listing_reports_a_dangling_records_symlink_on_every_python(staged):
+    """A glob whose last part is a plain name asks exists() on Python 3.10-3.11
+    and lexists() on 3.12+, so the listing and the lookup disagreed about a
+    dangling records.tsv symlink on the older ones (red CI, invisible on a
+    newer laptop). The listing must say lexists() everywhere, and a records
+    file in a symlinked directory still counts."""
+    data_dir, root = staged
+    (data_dir / "collections" / "dangling_rows").mkdir()
+    os.symlink(data_dir / "missing-target.tsv", data_dir / "collections" / "dangling_rows" / "records.tsv")
+    real = data_dir / "elsewhere"
+    real.mkdir()
+    (real / "records.tsv").write_text("id\tname\nr1\tAda\n")
+    os.symlink(real, data_dir / "collections" / "linked_rows")
+    (data_dir / "collections" / "no_records").mkdir()
+    (data_dir / "collections" / "a_plain_file").write_text("not a directory")
+    names = object_collections._iter_record_collections(data_dir)
+    assert "dangling_rows" in names and "linked_rows" in names
+    assert "no_records" not in names and "a_plain_file" not in names
+    assert names == sorted(names, key=lambda name: (data_dir / "collections" / name / "records.tsv").as_posix())
+
+
 def test_get_schema_for_a_name_without_a_schema_reads_no_object_state(staged, monkeypatch):
     """The cost this replaces: one state-file read per installed object, on
     every site-route request. If get_schema goes back to the full listing
