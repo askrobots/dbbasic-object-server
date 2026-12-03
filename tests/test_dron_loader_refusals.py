@@ -345,8 +345,46 @@ def test_the_number_a_bound_may_be_written_as_is_the_one_the_schema_defines():
     assert object_schemas._NUMERIC_BOUND_RE.pattern == bound["anyOf"][1]["pattern"]
 
 
+@pytest.mark.parametrize("permissions,expected", [
+    ({"default": "maybe"}, "field 'note' permissions.default: 'maybe' is not an access level; write edit, read or hidden"),
+    ("maybe", "field 'note' permissions: 'maybe' is not an access level"),
+    ({"owner": "hiden"}, "permissions.owner: 'hiden' is not an access level; write edit, read or hidden (did you mean 'hidden'?)"),
+    ({"roles": {"sales": "deny"}}, "permissions.roles.sales: 'deny' is not DRON; write 'hidden'"),
+    # The engine reads these spellings; DRON defines the three levels only.
+    ({"owner": "readonly"}, "permissions.owner: 'readonly' is not DRON; write 'read'"),
+    ({"default": "write"}, "permissions.default: 'write' is not DRON; write 'edit'"),
+    ({"default": " Edit "}, "permissions.default: ' Edit ' is not DRON; write 'edit'"),
+    ({"owner": {"access": "edit"}}, "permissions.owner: access must be edit, read or hidden, not {'access': 'edit'}"),
+    ({"default": None}, "permissions.default: access must be edit, read or hidden, not None"),
+    ({"roles": ["sales"]}, "permissions.roles: must be an object of role name to access level"),
+    ({"edit": ["role:a", ""]}, "permissions.edit: a principal must be non-empty text"),
+    (["edit"], "permissions must be an access level (edit, read or hidden) or an object"),
+    (None, "permissions must be an access level (edit, read or hidden) or an object"),
+])
+def test_a_field_permission_level_that_is_not_one_refuses_the_install_and_says_where(tmp_path, permissions, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with({"permissions": permissions}))
+    assert "schemas/widgets.json" in message and "widgets: field 'note' permissions" in message
+    assert expected in message
+
+
+@pytest.mark.parametrize("permissions", [
+    "hidden",
+    {},
+    {"default": "hidden"},
+    {"owner": "read", "role:moderator": "edit", "default": "hidden"},
+    {"roles": {"sales": "hidden", "ops": "read"}, "default": "edit"},
+    {"edit": ["role:admin", "user:7"], "hidden": ["public"]},
+])
+def test_every_field_permission_shape_dron_defines_is_accepted(permissions):
+    import object_schemas
+
+    object_schemas.normalize_declaration("widgets", _schema_with({"permissions": permissions}))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
+    pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
+                 id="a field permission level that is not one"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already

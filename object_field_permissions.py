@@ -193,6 +193,14 @@ def _normalize_access(value: str, *, field_name: str) -> str:
     raise ValueError(f"Schema field '{field_name}' permission access must be edit, read, or hidden")
 
 
+def access_level(value: str) -> str | None:
+    """The level (edit, read or hidden) the engine reads a spelling as, or None.
+
+    The engine accepts synonyms ("write", "readonly", "none"); DRON defines
+    the three levels only, and a package install says which one to write."""
+    return _access_key(value)
+
+
 def _access_key(value: str) -> str | None:
     try:
         return _normalize_access(value, field_name="")

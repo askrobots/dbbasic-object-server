@@ -712,7 +712,53 @@ def check_declaration(schema: str, payload: Any) -> None:
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
+        if "permissions" in field:
+            _check_field_permissions(field["permissions"], where=where)
         _check_guard_variables(field.get("transitions"), where=where)
+
+
+# The three access levels of a field's `permissions` (DRON's fieldAccess).
+FIELD_ACCESS_LEVELS = ("edit", "read", "hidden")
+
+
+def _check_access_level(value: Any, *, where: str) -> None:
+    if isinstance(value, str) and value in FIELD_ACCESS_LEVELS:
+        return
+    if not isinstance(value, str):
+        raise ValueError(f"{where}: access must be edit, read or hidden, not {value!r}")
+    import object_field_permissions  # it imports this module, so not at the top
+
+    engine_level = object_field_permissions.access_level(value)
+    if engine_level is not None:
+        raise ValueError(f"{where}: {value!r} is not DRON; write {engine_level!r}")
+    raise ValueError(
+        f"{where}: {value!r} is not an access level; write edit, read or hidden"
+        f"{_did_you_mean(value, FIELD_ACCESS_LEVELS)}")
+
+
+def _check_field_permissions(permissions: Any, *, where: str) -> None:
+    """A field's `permissions` is an access level for everyone, or an object of
+    principal to level (plus `default` and `roles`). The loader read a level it
+    did not know only when a request first touched the field, and then failed."""
+    if isinstance(permissions, str):
+        return _check_access_level(permissions, where=f"{where} permissions")
+    if not isinstance(permissions, Mapping):
+        raise ValueError(
+            f"{where} permissions must be an access level (edit, read or hidden) "
+            f"or an object of principal to level, not {permissions!r}")
+    for key, value in permissions.items():
+        here = f"{where} permissions.{key}"
+        if key == "roles":
+            if not isinstance(value, Mapping):
+                raise ValueError(f"{here}: must be an object of role name to access level")
+            for role, level in value.items():
+                _check_access_level(level, where=f"{here}.{role}")
+        elif key != "default" and isinstance(value, list):
+            # An access level mapped to the principals it applies to.
+            if not all(isinstance(item, str) and item for item in value):
+                raise ValueError(f"{here}: a principal must be non-empty text, in {value!r}")
+        else:
+            _check_access_level(value, where=here)
 
 
 def _check_guard_variables(transitions: Any, *, where: str) -> None:

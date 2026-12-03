@@ -785,6 +785,16 @@ AGREE = [
     ("collection: a min that is a boolean", "collection", set_field(2, validation={"min": True}), False, False),
     ("collection: a min that is empty text", "collection", set_field(2, validation={"min": ""}), False, False),
     ("collection: a min written as text", "collection", set_field(2, validation={"min": " 5 ", "max": "1e3"}), True, True),
+    # Once SCHEMA_STRICTER: a field's access level is one of the three DRON defines.
+    ("collection: an unknown permission level", "collection", set_field(3, permissions={"default": "maybe"}), False, False),
+    ("collection: a permission level the engine reads as a synonym", "collection", set_field(3, permissions={"owner": "readonly"}), False, False),
+    ("collection: a role's level that is not one", "collection", set_field(3, permissions={"roles": {"sales": "none"}}), False, False),
+    ("collection: a bare permission level that is not one", "collection", set_field(3, permissions="maybe"), False, False),
+    ("collection: a permission level as an object", "collection", set_field(3, permissions={"owner": {"access": "edit"}}), False, False),
+    ("collection: permissions as a list", "collection", set_field(3, permissions=["edit"]), False, False),
+    ("collection: a bare permission level", "collection", set_field(3, permissions="hidden"), True, True),
+    ("collection: a level mapped to its principals", "collection",
+     set_field(3, permissions={"edit": ["role:admin"], "hidden": ["public"]}), True, True),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -908,8 +918,6 @@ AGREE = [
 # moved to AGREE as they were fixed, with a note saying so.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: an unknown permission level", "collection", set_field(3, permissions={"default": "maybe"}),
-     "load never reads field permissions; the first request touching the field fails instead"),
     ("collection: a relation object with no collection", "collection", set_field(1, relation={"display_field": "name"}),
      "refused only when a record is written"),
     ("collection: a formula on a field that is not computed", "collection",
