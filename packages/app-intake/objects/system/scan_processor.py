@@ -35,6 +35,8 @@ import json
 import os
 from datetime import date
 
+import object_access
+import object_corrections
 import object_intake
 import object_records
 import object_user_files
@@ -165,6 +167,19 @@ def _read_text(base, scan, engine):
 
 def POST(request):
     base = _base_dir()
+    # The action is the grant: a pass spends the owner's AI budget and
+    # touches every pending scan, everybody's, so over HTTP it asks for
+    # itself that the caller is staff (an admin, or a role the installed
+    # execute rules name for this object; app-intake names none) instead
+    # of leaning on a rule that is only asked with enforcement on. With
+    # enforcement off any signed-in user could start one. The scheduler
+    # and other in-process callers send no _identity and run as the system.
+    if "_identity" in request:
+        access = object_access.Access(request.get("_identity"), base_dir=base)
+        staff = object_corrections.staff_refusal(access, "system_scan_processor",
+                                                 doing="start a scan reading pass")
+        if staff:
+            return staff
     limit = _int(request.get("limit"), DEFAULT_LIMIT) or DEFAULT_LIMIT
     engine = (_text(request.get("engine"))
               or _setting(base, "intake.ocr_engine", "text_rules"))

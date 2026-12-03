@@ -127,10 +127,21 @@ def test_the_processor_reads_no_file_but_the_scans_own(make_site, monkeypatch, t
     assert _process(site)["considered"] == 0     # failed, not retried forever
 
 
-def test_a_signed_in_user_cannot_run_the_processor(make_site, monkeypatch):
-    site, users = _box(make_site, monkeypatch, "enforced")
+@pytest.mark.parametrize("mode", ["enforced", "off"])
+def test_a_signed_in_user_cannot_run_the_processor(make_site, monkeypatch, tesseract, mode):
+    """A pass spends the owner's AI budget and touches every pending scan,
+    so the processor asks for itself who may start one: with enforcement
+    off it used to run for any signed-in user."""
+    site, users = _box(make_site, monkeypatch, mode)
+    object_records.create_collection_record(
+        "scans", {"id": "s-waiting", "owner_id": "alice", "file_id": "scan-s-waiting",
+                  "status": "pending"}, base_dir=site.data, preserve_read_only=True)
+    object_user_files.save_file("alice", "scan-s-waiting", b"TOTAL 4.00", base_dir=site.data)
     response = site.execute("system_scan_processor", {"engine": "tesseract"}, users["bob"])
     assert response.status == 403, _text(response)
+    row = site.row("scans", "s-waiting")
+    assert (row["status"], row["attempts"], row["ocr_text"]) == ("pending", "0", "")
+    assert _process(site)["extracted"] == 1      # an admin still may
 
 
 # --- ingest -----------------------------------------------------------------
