@@ -14,7 +14,9 @@ it before the fix:
   who may write a row but not read it got the whole row;
 - a list decided which rows to return at one reading of the clock and how
   to redact them at another, so a rule whose window closed in between let
-  the row through and then redacted nothing.
+  the row through and then redacted nothing;
+- app-worker's profile_comments.status was `public: hidden`, hidden from
+  every caller (the author and the admin token too).
 """
 
 import json
@@ -283,3 +285,39 @@ def test_a_list_reads_the_clock_once(box_with, monkeypatch):
     rows = {r["title"]: r for r in body["records"]}
     assert "salary_band" not in rows["ann's"]
     assert rows["sam's"]["salary_band"] == "C"
+
+
+# 4. app-worker profile_comments.status: the thread_comments grant ------------
+
+COMMENTS = "/collections/profile_comments/records"
+
+
+def test_profile_comment_status_follows_the_thread_comments_grant():
+    with Sandbox(["app-worker"]) as box:
+        box.add_user("ann")
+        box.add_user("bob")
+        box.add_user("mo", roles=["moderator"])
+        status, profile = box.call("admin", "POST", "/collections/profiles/records",
+                                   {"owner_id": "pat", "display_name": "Pat", "slug": "pat"})
+        assert status == 201, profile
+        status, body = box.call("ann", "POST", COMMENTS,
+                                {"profile_id": profile["record"]["id"], "content": "hi"})
+        assert status == 201, body
+        path = f"{COMMENTS}/{body['record']['id']}"
+        assert body["record"]["status"] == "pending"   # the author's write answer says so
+
+        # The author reads it: their pending comment says it is pending.
+        status, body = box.call("ann", "GET", path)
+        assert (status, body["record"]["status"]) == (200, "pending")
+        status, body = box.call("ann", "GET", COMMENTS)
+        assert [r.get("status") for r in body["records"]] == ["pending"]
+        # ... but may not set it: no approving your own comment.
+        status, body = box.call("ann", "PUT", path, {"status": "approved"})
+        assert status == 403 and body["denied_fields"] == ["status"]
+        # Somebody else signed in, and a visitor, do not see a pending comment.
+        assert box.call("bob", "GET", path)[0] == 404
+        assert box.call(None, "GET", path)[0] == 404
+        # The admin token reads the row; status stays hidden from it, as it is
+        # on thread_comments (only the author and moderators are named).
+        status, body = box.call("admin", "GET", path)
+        assert status == 200 and "status" not in body["record"]

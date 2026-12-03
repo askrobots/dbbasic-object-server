@@ -1,8 +1,8 @@
 {
   "name": "profile_comments",
   "title": "Profile Comments",
-  "version": 2,
-  "description": "Moderated guestbook comments on a public profile. A faithful port of the source system's ProfileComment model: author_name/author_email/author_url plus a pending/approved/rejected moderation status and the submitter's ip_address. v1 posture (see permissions/rules.json and dbbasic-package.json): guestbook posting is signed-in only, not anonymous -- the source's anonymous-submission path needs the anti-abuse stack in plan/vocabulary/02-public-write-hardening-spec.md (rate limits, honeypot, timing token), which this package does not build. The author_name/author_email/author_url fields are carried from the source's anonymous-guestbook shape even though v1 has no anonymous path, so no migration is needed when that path lands. v2: profile_id declares relation.requires read (profiles are public).",
+  "version": 3,
+  "description": "Moderated guestbook comments on a public profile. A faithful port of the source system's ProfileComment model: author_name/author_email/author_url plus a pending/approved/rejected moderation status and the submitter's ip_address. v1 posture (see permissions/rules.json and dbbasic-package.json): guestbook posting is signed-in only, not anonymous -- the source's anonymous-submission path needs the anti-abuse stack in plan/vocabulary/02-public-write-hardening-spec.md (rate limits, honeypot, timing token), which this package does not build. The author_name/author_email/author_url fields are carried from the source's anonymous-guestbook shape even though v1 has no anonymous path, so no migration is needed when that path lands. v2: profile_id declares relation.requires read (profiles are public). v3: status is readable by the comment's author and editable by role:moderator (it was hidden from everyone, admin token included), the same grant thread_comments.status has.",
   "fields": [
     {
       "name": "id"
@@ -48,7 +48,11 @@
       "label": "Status",
       "default": "pending",
       "enum": ["pending", "approved", "rejected"],
-      "permissions": {"public": "hidden"},
+      "permissions": {
+        "owner": "read",
+        "role:moderator": "edit",
+        "default": "hidden"
+      },
       "transitions": {
         "pending": [
           {"to": "approved", "when": {"owner_id": "$user_id"}},
@@ -58,7 +62,7 @@
           {"to": "rejected", "when": {"owner_id": "$user_id"}}
         ]
       },
-      "help": "Matches the source: every new comment lands pending and only an approved comment is publicly visible (see permissions/rules.json's row_filter). The owner_id guard on these transitions is the SAME KNOWN GAP app-forum documents for is_solution: owner_id on a comment is the commenter, not the profile owner, so v1 lets a commenter move their own comment between pending/approved/rejected -- there is no row_filter path today for the profile owner to moderate someone else's comment. A moderator-role or profile-owner-scoped permission rule closes this; not built here."
+      "help": "Matches the source: every new comment lands pending and only an approved comment is publicly visible (see permissions/rules.json's row_filter), so other readers only ever receive approved rows and this field tells them nothing; it is hidden from them. The author may read it (so their own pending or rejected comment says so); a moderator may edit it. It was `public: hidden`, and since `public` matches everyone and the most restrictive match wins, nobody -- the author, moderators and the admin token included -- could read or set it through the API, so the transitions below could never run. Same grant as thread_comments.status. The transitions are still guarded on the COMMENTER's owner_id, and no rule lets a moderator update someone else's comment: cross-user moderation (by the profile owner or a moderator) is the gap app-forum documents for is_solution, not built here. The commenter can no longer approve their own comment (read, not edit)."
     },
     {
       "name": "ip_address",

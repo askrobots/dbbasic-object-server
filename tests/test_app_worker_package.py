@@ -195,7 +195,12 @@ def test_profile_comments_hidden_fields():
     by_name = {f["name"]: f for f in _comments_schema()["fields"]}
     assert by_name["author_email"]["permissions"] == {"public": "hidden"}
     assert by_name["ip_address"]["permissions"] == {"public": "hidden"}
-    assert by_name["status"]["permissions"] == {"public": "hidden"}
+    # Not `public: hidden`: `public` matches every caller, so the author,
+    # moderators and the admin token could not read or set it either. The
+    # same grant as thread_comments.status.
+    assert by_name["status"]["permissions"] == {
+        "owner": "read", "role:moderator": "edit", "default": "hidden",
+    }
 
 
 def test_profile_comments_content_and_profile_id_required():

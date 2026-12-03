@@ -212,7 +212,10 @@ async function loadComments() {
   if (!res.ok) return;
   const body = await res.json();
   const mine = (body.records || []).filter((c) => c.profile_id === PROFILE_ID);
-  const visible = mine.filter((c) => c.status === "approved" || (VIEWER_ID && c.owner_id === VIEWER_ID));
+  // The server decides which comments come back (public reads are approved
+  // rows only) and hides `status` from everyone but a comment's author, so a
+  // row without it is one the rules already let this viewer see.
+  const visible = mine.filter((c) => !("status" in c) || c.status === "approved" || (VIEWER_ID && c.owner_id === VIEWER_ID));
   el("comments").innerHTML = visible.length
     ? visible.map(commentNode).join("")
     : '<p class="hint">No guestbook comments yet.</p>';
