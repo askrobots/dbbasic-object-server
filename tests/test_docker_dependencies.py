@@ -1,4 +1,5 @@
-"""The Dockerfile's dependency layer mirrors pyproject.toml's `server` and `scheduler` extras.
+"""The Dockerfile's dependency layer mirrors pyproject.toml's `server` and `scheduler` extras, and
+scripts/install.sh (which the one-click install runs) installs the same two.
 
 The image runs both the server and (docker-compose.yml's object-daemon service) the daemon, and every
 schedule the shipped packages declare is cron, so the daemon needs croniter: the Dockerfile installs the
@@ -89,3 +90,15 @@ def test_extras_parser_ignores_comments_and_other_tables():
         '[project.urls]\nHomepage = "https://example.invalid"\n'
     )
     assert _extras(sample) == {"one": ["a>=1", "b>=2"], "two": ["c>=3"]}
+
+
+def test_install_sh_installs_the_scheduler_extra_for_the_daemon_unit_it_creates():
+    """install.sh writes and starts dbbasic-object-daemon.service in the same virtualenv, and the one-click
+    install runs install.sh: without croniter there, that daemon can never run a cron schedule."""
+    text = (REPO_ROOT / "scripts" / "install.sh").read_text()
+    installs = [line for line in text.splitlines() if "pip install" in line and "-e" in line]
+    assert len(installs) == 1, installs
+    match = re.search(r"\[([a-z,]+)\]", installs[0])
+    assert match, installs[0]
+    assert set(match.group(1).split(",")) == set(IMAGE_EXTRAS)
+    assert "dbbasic-object-daemon.service" in text

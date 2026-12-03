@@ -175,7 +175,7 @@ the server with your permissions.
 ```bash
 cd /opt/dbbasic-object-server
 sudo -u dbbasic git pull --ff-only
-sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
+sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
 sudo systemctl restart dbbasic-object-server
 ```
 

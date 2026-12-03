@@ -154,7 +154,7 @@ Clone and install the server:
 sudo -u dbbasic git clone https://github.com/askrobots/dbbasic-object-server.git /opt/dbbasic-object-server
 cd /opt/dbbasic-object-server
 sudo -u dbbasic python3 -m venv .venv
-sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
+sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
 ```
 
 ## Environment
@@ -527,7 +527,7 @@ rejects permissions/migrations until merge/run semantics are explicit.
 ## Reactions and Scheduled Passes
 
 Installing a package does not by itself make its reactions run. Three
-separate things have to be true, and on a stock install none of them is:
+separate things have to be true, and a stock install has only some of them:
 
 - **Event handlers** (`HANDLES` objects: an invoice flipping to paid, a
   journal composing, a sale moving stock) run only when
@@ -551,9 +551,11 @@ separate things have to be true, and on a stock install none of them is:
   `install.sh` installs and starts it as `dbbasic-object-daemon.service`
   (see "systemd" below); a hand-built VM needs that unit added.
 - **Cron schedules** -- every schedule the shipped packages declare --
-  need `croniter`, which is an optional extra and not installed by
-  `install.sh` (`.[server]`). Install it into the server's virtualenv with
-  `pip install -e '.[server,scheduler]'`.
+  need `croniter`, which is an optional extra (`scheduler`). `install.sh`
+  installs it (`.[server,scheduler]`), and so does the one-click install,
+  which runs `install.sh`. A hand-built VM installs it into the server's
+  virtualenv with `pip install -e '.[server,scheduler]'`; a box installed
+  before `install.sh` did so adds it the same way.
 
 None of this is silent any more. The server's startup log prints one
 `[dbbasic] Reactions NOT RUNNING (...)` line per gap, naming the handler
@@ -745,7 +747,7 @@ Core server modules (`object_server.py`, `object_ai.py`, and every other
 ```bash
 cd /opt/dbbasic-object-server
 sudo -u dbbasic git pull --ff-only
-sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
+sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
 sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 

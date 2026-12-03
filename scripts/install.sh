@@ -99,11 +99,13 @@ if [[ -n "${VERSION}" ]]; then
 fi
 
 say "Building virtualenv and installing the server"
+# `scheduler` (croniter) is for the daemon unit installed below: every schedule the shipped packages
+# declare is cron, and without croniter the daemon can never compute a next run.
 if [[ ! -x "${CODE_DIR}/.venv/bin/python" ]]; then
   sudo -u "${SERVICE_USER}" python3 -m venv "${CODE_DIR}/.venv"
 fi
 sudo -u "${SERVICE_USER}" "${CODE_DIR}/.venv/bin/python" -m pip install -q --upgrade pip
-sudo -u "${SERVICE_USER}" "${CODE_DIR}/.venv/bin/python" -m pip install -q -e "${CODE_DIR}[server]"
+sudo -u "${SERVICE_USER}" "${CODE_DIR}/.venv/bin/python" -m pip install -q -e "${CODE_DIR}[server,scheduler]"
 
 say "Recording what was installed (${STATE_DIR}/data/installed.json, shown by /health)"
 COMMIT="$(sudo -u "${SERVICE_USER}" git -C "${CODE_DIR}" rev-parse HEAD)"
