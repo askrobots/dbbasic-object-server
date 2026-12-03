@@ -795,3 +795,13 @@ def test_the_action_refuses_when_no_rule_names_a_staff_role(tmp_path, monkeypatc
     boss = resolve(root, dispute_id="dis-1", resolution_kind="no_action", note="x",
                    _identity={"user_id": "boss", "roles": ["admin"]})
     assert boss.get("ok") is True, boss
+
+
+def test_customer_email_help_does_not_claim_it_is_stamped_from_the_order():
+    """Nothing copies the order's email onto a dispute: the field is typed
+    by whoever opens it, and the resolve action reads the order's own."""
+    import json
+    schema = json.loads((APP_DISPUTES_DIR / "schemas" / "disputes.json").read_text())
+    field = next(f for f in schema["fields"] if f["name"] == "customer_email")
+    assert "stamped from the order" not in field["help"].lower()
+    assert "typed by whoever opens" in field["help"].lower()

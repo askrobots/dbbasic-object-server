@@ -63,7 +63,7 @@
       "validation": {
         "max_length": 254
       },
-      "help": "Stamped from the order when there is one, never re-read (docs/logic-decisions.md #1). The customer of THIS dispute is whoever was arguing at the time, and an order record edited next month must not silently redirect an old argument's correspondence."
+      "help": "Typed by whoever opens the dispute; nothing copies it from the order. It is plain editable text, so it is NOT proof of who the customer is: when the dispute names an order, action_resolve_dispute takes the customer (and finds the wallet to credit) from the order's own customer_email and uses this field only when the dispute names no order. Kept as written, never re-read from an order (docs/logic-decisions.md #1), so an order record edited next month cannot silently redirect an old argument's correspondence."
     },
     {
       "name": "summary",
