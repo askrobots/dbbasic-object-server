@@ -20,6 +20,26 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A mistyped permission policy is refused when saved, and reported when stored
+
+Saving the policy (`PUT /permissions/policy`, or installing the starter
+policy) is held to DRON. A misspelt rule key, an unknown effect, action,
+principal, operator or `$`-variable, a value of the wrong kind, or a date
+that does not parse is refused with a 400 naming the rule and key, before
+anything is written. Before this, a misspelt `row_filter` was dropped
+without a word, so an own-rows allow applied to every row, and a deny with
+an unknown principal or a bad expiry never applied.
+
+A policy file already on disk is read exactly as before, so nothing changes
+on upgrade. Its mistakes are now reported on `/admin/status`,
+`/permissions/status`, `/permissions/unshipped`, the startup log and the
+restore preview, saying which rule, what the engine does with it today and
+how to fix it. Mistakes that widen access are marked serious; while one
+stands, a save that writes the affected rule back unchanged is refused, so
+re-saving cannot quietly make the mistake look intended. A script that saves
+a hand-written policy with a mistake now gets a 400.
+(94a6681, 0a4c717, 239129a, 2cfe252)
+
 ### Every record write goes through one gated path
 
 A record create, update or delete arriving over the record API, the MCP
