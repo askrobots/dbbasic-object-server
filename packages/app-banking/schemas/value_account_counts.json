@@ -1,9 +1,9 @@
 {
   "name": "value_account_counts",
   "title": "Counts",
-  "version": 3,
+  "version": 4,
   "storage": "append",
-  "description": "Someone counted what was actually there. This is the reconciliation evidence for accounts nobody sends a statement for -- a till, a petty-cash box, a safe -- and it is append-only for the same reason imported bank lines are: a count is an observation made at a moment by a named person, not a figure to revise later (docs/logic-decisions.md #8). The book balance is STAMPED onto the count at the time it was taken, so the variance stays meaningful forever even as later entries move the balance (#1). What makes this different from every other reconciliation in the system is honesty about its own weakness: a count is SELF-CERTIFICATION -- the person counting the till is usually the person who could take from it, which is the oldest fraud pattern there is and precisely what an independent statement protects against. So the count records who counted AND who witnessed, the account can require a witness before a count is accepted (value_accounts.requires_second_attestor), and the assurance a witnessed count carries is rated above an unwitnessed one but still below an independent statement (object_money.assurance_for). A variance composes a real journal -- cash over/short is an expense a business genuinely incurs, and pretending the drawer always balances is how a slow leak stays invisible for years. v3: relation.requires update on the account counted, the journal it posted and the entity: a count against somebody else's account was a registered user's own row.",
+  "description": "Someone counted what was actually there. This is the reconciliation evidence for accounts nobody sends a statement for -- a till, a petty-cash box, a safe -- and it is append-only for the same reason imported bank lines are: a count is an observation made at a moment by a named person, not a figure to revise later (docs/logic-decisions.md #8). The book balance is STAMPED onto the count at the time it was taken, so the variance stays meaningful forever even as later entries move the balance (#1). What makes this different from every other reconciliation in the system is honesty about its own weakness: a count is SELF-CERTIFICATION -- the person counting the till is usually the person who could take from it, which is the oldest fraud pattern there is and precisely what an independent statement protects against. So the count records who counted AND who witnessed, the account can require a witness before a count is accepted (value_accounts.requires_second_attestor), and the assurance a witnessed count carries is rated above an unwitnessed one but still below an independent statement (object_money.assurance_for). A variance composes a real journal -- cash over/short is an expense a business genuinely incurs, and pretending the drawer always balances is how a slow leak stays invisible for years. v3: relation.requires update on the account counted, the journal it posted and the entity: a count against somebody else's account was a registered user's own row. v4: a named witness is only a claim until that person confirms it. witnessed_by is the user id of another active user, resolved by action_record_count and read_only; witness_status starts at named, and only the named user, signed in as themselves, moves it to confirmed (by stating the same figure) or disputed (a different figure, kept in witness_stated_minor) through action_confirm_count, once. Until then the count rates as self-certified and an account that requires a second attestor reports that requirement unmet. The variance journal is booked when the count is recorded and confirming never changes it.",
   "fields": [
     {"name": "id"},
     {"name": "value_account_id", "required": true, "label": "Account",
@@ -16,8 +16,14 @@
     {"name": "variance_minor", "type": "integer", "label": "Variance",
      "help": "counted minus book. Negative is a shortage (less there than the books say), positive an overage."},
     {"name": "counted_by", "type": "text", "label": "Counted By"},
-    {"name": "witnessed_by", "type": "text", "label": "Witnessed By",
-     "help": "The second person who attested. Empty means the count is self-certified, which the reconciliation view rates lower -- and which an account may refuse outright."},
+    {"name": "witnessed_by", "type": "text", "read_only": true, "label": "Witnessed By",
+     "help": "The user id of the second person the counter NAMED as witness: another active user, checked when the count is recorded. Empty means the count is self-certified, which the reconciliation view rates lower -- and which an account may refuse outright. Naming a witness is a claim, not an attestation: see witness_status."},
+    {"name": "witness_status", "type": "enum", "read_only": true, "label": "Witness",
+     "enum": ["named", "confirmed", "disputed"],
+     "help": "named: the counter named a witness who has not answered yet, so the count is still self-certified. confirmed: the named witness, signed in as themselves, stated the same figure. disputed: the named witness stated a different figure (witness_stated_minor) and refused to confirm. The witness answers once (v4)."},
+    {"name": "witness_stated_minor", "type": "integer", "read_only": true, "label": "Witness's Figure",
+     "help": "The figure the named witness stated when they answered, kept whether it matched or not."},
+    {"name": "witness_answered_at", "type": "datetime", "read_only": true, "label": "Witness Answered"},
     {"name": "journal_id", "label": "Variance Journal",
      "relation": {"collection": "fin_journals", "display_field": "description", "requires": "update"},
      "help": "The over/short entry this count composed, when there was a variance to book."},
@@ -35,6 +41,6 @@
   ],
   "views": {"list_mode": "table",
             "list_fields": ["value_account_id", "counted_on", "counted_minor",
-                            "variance_minor", "counted_by", "witnessed_by"],
+                            "variance_minor", "counted_by", "witnessed_by", "witness_status"],
             "filter_fields": ["value_account_id"]}
 }

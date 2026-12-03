@@ -48,6 +48,26 @@ books anything; once the first journal posts, the books have moved and a
 recount gets a new basis. A count whose journal then fails clears its
 basis, so the recount that books it is not refused.
 
+A named witness is a claim until the witness confirms it (2026-12-02).
+`witnessed_by` used to be any text: a closer could pocket cash, type a
+colleague's name, and the books showed a witnessed shortage that wrongly
+implicated the colleague. Now:
+
+- `witnessed_by` is the user id of another ACTIVE user (object_identity,
+  the same users the sign-in reads; ids only -- a display name or email is
+  not looked up). An unknown, inactive or same-person witness (the counter's
+  own id, display name or email), or one from another identity account
+  than the counter's, gets ONE refusal that does not say which it was, and
+  nothing is recorded.
+- The count is still recorded and its variance still booked at once: the
+  platform records and warns, it does not hold up the books. But the row
+  says `witness_status: named`, the answer rates it as self-certified
+  ("weak"), and an account that requires a second attestor reports that
+  requirement UNMET -- until the named user, signed in as themselves,
+  states the same figure through action_confirm_count.
+- Accounts that do not require a witness, counted without one, behave as
+  before.
+
 Structurally this is the same verb as action_apply_count in app-catalog:
 count the thing, compare to the derived book figure, write ONE compensating
 record for the difference. Inventory shrinkage and cash shortage are the
@@ -60,6 +80,7 @@ from datetime import date
 
 import object_finance
 import object_access
+import object_identity
 import object_ids
 import object_money
 import object_records
@@ -130,6 +151,73 @@ def _release_basis(base, count_id):
         pass
 
 
+WITNESS_REFUSED = ("witnessed_by must be the user id of another active user "
+                   "who signs in to this server, not the person counting. "
+                   "Nothing was recorded.")
+
+
+def _requires_witness(account):
+    return str(account.get("requires_second_attestor") or "").lower() in ("true", "1", "yes")
+
+
+def _witness_refusal(base, identity, witnessed_by):
+    """None when `witnessed_by` names another active user, else (status, error).
+
+    Matched by user id only, exactly. Every reason a name is refused --
+    nobody by that id, a disabled or pending user, the counter by id or by
+    their own display name or email, a user in another identity account --
+    gets the same answer, so the refusal says nothing about who exists
+    beyond what a signed-in user can already find out.
+    """
+    caller = str(identity.get("user_id") or "")
+    if witnessed_by.casefold() == caller.casefold():
+        return 409, WITNESS_REFUSED
+    try:
+        witness = object_identity.get_user(witnessed_by, base_dir=base)
+    except (LookupError, ValueError):
+        return 409, WITNESS_REFUSED
+    except OSError:
+        return 503, ("The user list could not be read, so the witness cannot be "
+                     "checked. Nothing was recorded; try again.")
+    if witness.get("status") != object_identity.ACTIVE_STATUS:
+        return 409, WITNESS_REFUSED
+    if str(witness.get("user_id") or "") == caller:
+        return 409, WITNESS_REFUSED
+    try:
+        me = object_identity.get_user(caller, base_dir=base)
+    except (LookupError, ValueError, OSError):
+        me = {}
+    # The counter's own name in the witness box: refused even when it
+    # happens to be somebody else's user id.
+    mine = {str(me.get(k) or "").strip().casefold() for k in ("display_name", "email")}
+    if witnessed_by.casefold() in mine - {""}:
+        return 409, WITNESS_REFUSED
+    caller_account = str(identity.get("account_id") or me.get("account_id") or "")
+    if caller_account and str(witness.get("account_id") or "") != caller_account:
+        return 409, WITNESS_REFUSED
+    return None
+
+
+def witness_summary(account, row):
+    """What the count's witness evidence is worth now: the assurance and,
+    for an account that requires a second attestor, whether that is met."""
+    status = str(row.get("witness_status") or "")
+    confirmed = status == "confirmed"
+    required = _requires_witness(account)
+    assurance = object_money.assurance_for("physical_count", witnessed=confirmed)
+    if not row.get("witnessed_by"):
+        return {"assurance": assurance}     # self-certified, as it always was
+    return {
+        "assurance": assurance,
+        "witness": {
+            "user_id": str(row.get("witnessed_by") or ""),
+            "status": status or "none",
+            "second_attestor_required": required,
+            "second_attestor_met": confirmed if required else None,
+        },
+    }
+
+
 def POST(request):
     identity = request.get("_identity") or {}
     user_id = identity.get("user_id") or ""
@@ -166,14 +254,16 @@ def POST(request):
                           "verified if it really is counted by hand.")}
 
     witnessed_by = str(request.get("witnessed_by") or "").strip()
-    if str(account.get("requires_second_attestor") or "").lower() in ("true", "1", "yes") \
-            and not witnessed_by:
+    if _requires_witness(account) and not witnessed_by:
         return {"status": 409,
                 "error": ("This account requires a witness: a count of it is only "
-                          "evidence if a second person attests. Pass witnessed_by.")}
-    if witnessed_by and witnessed_by == user_id:
-        return {"status": 409,
-                "error": "The witness must be someone other than the person counting."}
+                          "evidence if a second person attests. Pass witnessed_by, "
+                          "the user id of the second person; they then confirm the "
+                          "figure from their own sign-in.")}
+    if witnessed_by:
+        refused = _witness_refusal(base, identity, witnessed_by)
+        if refused:
+            return {"status": refused[0], "error": refused[1]}
 
     counted_on = str(request.get("counted_on") or "").strip() or date.today().isoformat()
     fin_account_id = account.get("fin_account_id") or ""
@@ -200,6 +290,9 @@ def POST(request):
         "variance_minor": "" if variance is None else str(variance),
         "counted_by": user_id,
         "witnessed_by": witnessed_by,
+        # Named is not witnessed: only the named user's own confirmation
+        # (action_confirm_count) lifts the count out of self-certification.
+        "witness_status": "named" if witnessed_by else "",
         "journal_id": "",
         # Only a count that books something claims the books it read.
         "book_basis": book_basis if variance else "",
@@ -280,8 +373,11 @@ def POST(request):
         "book_balance_minor": book_balance,
         "variance_minor": variance,
         "journal": journal,
-        "assurance": object_money.assurance_for("physical_count",
-                                                witnessed=bool(witnessed_by)),
+        **witness_summary(account, record),
+        **({"witness_note": (f"{witnessed_by} is named as witness but has not "
+                             "confirmed: until they sign in and confirm the same "
+                             "figure (action_confirm_count), this count is "
+                             "self-certified.")} if witnessed_by else {}),
         "note": ("counted balance agrees with the books" if variance == 0 else
                  "no book account set, so no variance could be computed"
                  if variance is None else None),

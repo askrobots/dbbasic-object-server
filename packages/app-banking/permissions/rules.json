@@ -138,6 +138,15 @@
       ],
       "object_id": "action_record_count",
       "reason": "recording a count is an ordinary operator verb; the object verifies the account belongs to the caller, refuses accounts that are not counted by hand, and enforces the witness requirement"
+    },
+    {
+      "effect": "allow",
+      "principal": "registered",
+      "actions": [
+        "execute"
+      ],
+      "object_id": "action_confirm_count",
+      "reason": "a named witness confirms a count from their own sign-in; the object answers only the user a count names as its witness (never the counter, a third user or an admin on their behalf), lists only that user's pending counts without their figures, and writes once"
     }
   ]
 }

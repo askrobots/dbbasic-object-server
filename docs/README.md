@@ -89,6 +89,9 @@ flowchart TB
   monthly book depreciation, improvements vs repairs, disposals with their gain
   or loss, one approved record for any loss, and stock by the litre (not tax
   advice: what is left to the accountant).
+- [cash-counts.md](cash-counts.md) — counting a till or a safe, and why a
+  named witness counts only once they confirm the figure from their own
+  sign-in (including two closers on one shared device).
 - [dron.md](dron.md) — DRON 0.1, the portable description of an app's data and
   rules (collections, manifest, permissions), with the JSON Schema files in
   `dron/` that define it and the tests that keep them true to the loaders.

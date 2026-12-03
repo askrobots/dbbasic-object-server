@@ -10,6 +10,7 @@ expense rather than quietly dropped.
 import pathlib
 
 import object_execution
+import object_identity
 import object_records
 import python_object_runtime
 from conftest import stage_collection
@@ -74,6 +75,19 @@ def book_cash(data_dir, amount_minor, *, jid="j-open", on="2026-07-01"):
         {"id": f"{jid}-cr", "journal_id": jid, "account_id": OVER_SHORT,
          "debit_cents": "0", "credit_cents": str(amount_minor), "owner_id": "dan"},
         base_dir=data_dir)
+
+
+def add_user(data_dir, user_id, *, status="active", display_name="", email=None,
+             account_id=None):
+    if account_id:
+        try:
+            object_identity.create_account({"account_id": account_id, "name": account_id},
+                                           base_dir=data_dir)
+        except object_identity.InvalidIdentityPayloadError:
+            pass
+    return object_identity.create_user(
+        {"user_id": user_id, "status": status, "display_name": display_name,
+         "email": email, "account_id": account_id}, base_dir=data_dir)
 
 
 def count(payload, *, user="dan"):
@@ -146,11 +160,16 @@ def test_an_account_can_refuse_a_self_certified_count(tmp_path, monkeypatch):
     assert unwitnessed["status"] == 409 and "witness" in unwitnessed["error"]
     assert counts(data_dir) == []
 
+    add_user(data_dir, "pat")
     witnessed = count({"value_account_id": TILL, "counted_minor": 19750,
                        "witnessed_by": "pat"})
     assert witnessed["status"] == 200
-    assert witnessed["assurance"] == "medium"      # lifted, but still not a statement
+    # Named, not yet witnessed: pat has to confirm it from their own sign-in
+    # (test_cash_count_witness.py) before it is lifted to medium.
+    assert witnessed["assurance"] == "weak"
+    assert witnessed["witness"]["second_attestor_met"] is False
     assert counts(data_dir)[0]["witnessed_by"] == "pat"
+    assert counts(data_dir)[0]["witness_status"] == "named"
 
 
 def test_the_witness_cannot_be_the_counter(tmp_path, monkeypatch):
@@ -160,7 +179,8 @@ def test_the_witness_cannot_be_the_counter(tmp_path, monkeypatch):
     result = count({"value_account_id": TILL, "counted_minor": 19750,
                     "witnessed_by": "dan"}, user="dan")
     assert result["status"] == 409
-    assert "other than the person counting" in result["error"]
+    assert "not the person counting" in result["error"]
+    assert counts(data_dir) == []
 
 
 def test_an_unwitnessed_count_is_rated_weakest(tmp_path, monkeypatch):

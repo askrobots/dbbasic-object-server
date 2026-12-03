@@ -354,7 +354,9 @@ def assurance_for(verification: str, *, witnessed: bool = False) -> str:
 
     `witnessed` lifts a physical count out of self-certification: a second
     person attesting is the oldest control there is against the count and
-    the custody being the same pair of hands.
+    the custody being the same pair of hands. It means the witness CONFIRMED
+    the count from their own sign-in (action_confirm_count), not that the
+    counter typed a name: a named, unconfirmed witness is still weak.
     """
     level = ASSURANCE_BY_VERIFICATION.get(str(verification or "").strip(), "none")
     if level == "weak" and witnessed:
