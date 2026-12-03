@@ -1607,6 +1607,13 @@ PermissionRule.allow(
 )
 ```
 
+A user object is shared only this way, by `object_id`. An object is
+checked under the collection its name starts with (`tools_export` under
+`tools`), but a user object `u_<id>_<name>` is in no collection's scope:
+an allow rule that names a collection never grants on it, whatever the
+owner called it (`u_42_tools_export` is not opened by a grant on `tools`).
+Deny rules that name the collection still apply to it, as they always did.
+
 Account sharing uses the same shape:
 
 ```python

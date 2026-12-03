@@ -14894,6 +14894,54 @@ async def _send_policy_unavailable(send, headers: dict[str, str], error: str) ->
     await _send_json(send, payload, status=503)
 
 
+def _object_permission_decision(
+    subject: object_permissions.PermissionSubject,
+    action: str,
+    policy: object_permissions.PermissionPolicy,
+    object_id: str,
+) -> object_permissions.PermissionDecision:
+    """The policy decision for one action on one object.
+
+    An object is checked under the collection its name starts with
+    (`tools_export` under `tools`), so a rule written for a collection
+    covers the collection's objects. A user object `u_<id>_<name>` is named
+    by its owner, and `_object_collection` reads the same prefix out of
+    `<name>`: `u_1_tools_cli` was checked as a member of `tools`. So a grant
+    an operator or a package wrote for the system collection (`allow public
+    execute` on `tools`) also granted that action on any user's object whose
+    owner happened to pick a name starting `tools_` -- reachable wherever the
+    owner rule (`_foreign_user_object`) is not asked first: a site route or
+    an override pointing at the object.
+
+    For a user object, an ALLOW rule that names a collection is therefore
+    left out of the decision: a user object is in no system collection's
+    scope. What still grants on it is the owner fallback, a rule naming its
+    `object_id` (sharing), a rule naming no resource at all, and the access
+    mode. DENY rules -- the `owner_fallback` opt-out included -- are kept
+    exactly as they were, collection match and all: dropping them would let
+    through a request that is refused today, and this change only ever
+    refuses more.
+    """
+    collection = _object_collection(object_id)
+    if parse_user_object_id(object_id) is not None and any(
+        rule.effect == "allow" and rule.collection is not None for rule in policy.rules
+    ):
+        policy = dataclasses.replace(
+            policy,
+            rules=tuple(
+                rule for rule in policy.rules
+                if not (rule.effect == "allow" and rule.collection is not None)
+            ),
+        )
+    return object_permissions.check_permission(
+        subject,
+        action,
+        policy=policy,
+        collection=collection,
+        object_id=object_id,
+    )
+
+
 async def _send_permission_denied_if_needed(
     send,
     headers: dict[str, str],
@@ -14913,13 +14961,7 @@ async def _send_permission_denied_if_needed(
     decision = None
     if policy is not None:
         try:
-            decision = object_permissions.check_permission(
-                subject,
-                action,
-                policy=policy,
-                collection=collection,
-                object_id=object_id,
-            )
+            decision = _object_permission_decision(subject, action, policy, object_id)
         except ValueError as exc:
             policy_error = _policy_unavailable_error(exc)
     if decision is None:
