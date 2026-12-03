@@ -8,7 +8,6 @@ line, the rate limit, and that the fallback still answers the call.
 from __future__ import annotations
 
 import logging
-import os
 import signal
 import time
 
@@ -16,6 +15,7 @@ import pytest
 
 import object_sandbox
 from runtime_modes import configure, run_object, write_object
+from sandbox_signals import signal_worker
 
 LOGGER = "dbbasic.object_sandbox"
 SECRET = "s3cret-marker-in-the-source"
@@ -38,11 +38,6 @@ def _clean():
 def unsafe_dev(monkeypatch):
     monkeypatch.setenv(object_sandbox.ISOLATION_ENV, object_sandbox.UNSAFE_DEV)
     monkeypatch.delenv(object_sandbox.MEMORY_MB_ENV, raising=False)
-
-
-def _needs_own_workers():
-    if object_sandbox._boot_config()["separated"]:
-        pytest.skip("the launcher's workers run as another user: this test cannot signal them")
 
 
 def _lines(caplog):
@@ -191,7 +186,6 @@ def test_a_killed_fork_server_is_logged_and_the_call_falls_back(tmp_path, monkey
     write_object(root, "u_7_hello", SOURCE)
     if not object_sandbox._FORK_SERVERS.supported(object_sandbox._boot_config()):
         pytest.skip("warm parents are not used on this platform")
-    _needs_own_workers()
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
     deadline = time.monotonic() + 15
@@ -205,7 +199,7 @@ def test_a_killed_fork_server_is_logged_and_the_call_falls_back(tmp_path, monkey
         pytest.fail("no fork server started")
     assert _lines(caplog) == []
 
-    os.kill(pid, signal.SIGKILL)
+    signal_worker(pid)
     time.sleep(0.2)
     result = run_object("in_process", root, "u_7_hello")
     assert result.ok, result.error  # the single-use path answered
@@ -223,7 +217,6 @@ def test_a_killed_fork_server_is_logged_and_the_call_falls_back(tmp_path, monkey
 def test_a_spare_that_died_waiting_is_logged_and_replaced(tmp_path, monkeypatch, unsafe_dev, caplog):
     _data, root = configure(monkeypatch, tmp_path)
     write_object(root, "u_7_hello", SOURCE)
-    _needs_own_workers()
     monkeypatch.setenv(object_sandbox.WARM_USERS_ENV, "0")  # spares only
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
@@ -235,7 +228,7 @@ def test_a_spare_that_died_waiting_is_logged_and_replaced(tmp_path, monkeypatch,
     if not spares:
         pytest.skip("no spares are kept in this configuration")
     for spare in spares:
-        os.kill(spare.pid, signal.SIGKILL)
+        signal_worker(spare.pid)
     time.sleep(0.2)
 
     result = run_object("in_process", root, "u_7_hello")

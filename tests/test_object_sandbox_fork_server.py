@@ -32,6 +32,7 @@ import pytest
 
 import object_sandbox
 from runtime_modes import configure, run_object, write_object
+from sandbox_signals import signal_worker
 from test_object_sandbox import HAS_WALL, needs_wall
 
 
@@ -305,13 +306,11 @@ def test_the_child_forked_ahead_is_replaced_when_it_dies(tmp_path, monkeypatch):
     _data_dir, root = configure(monkeypatch, tmp_path)
     write_object(root, "u_7_who", WHO)
     parent = _warm(root, "u_7_who", "7")
-    if object_sandbox._FORK_SERVERS._servers["7"].worker.process is None:
-        pytest.skip("the fork server runs as the sandbox user: this process cannot signal its child")
     deadline = time.monotonic() + 5
     while not _children_of(parent) and time.monotonic() < deadline:
         time.sleep(0.02)
     [standby] = _children_of(parent)
-    os.kill(standby, 9)
+    signal_worker(standby)
     result = run(root, "u_7_who")
     assert result.ok and result.result["ppid"] == parent and result.result["pid"] != standby
     assert run(root, "u_7_who").ok
@@ -328,14 +327,12 @@ def test_a_call_handed_to_a_dying_child_runs_on_a_fresh_one(tmp_path, monkeypatc
     write_object(root, "u_7_who", WHO)
     parent = _warm(root, "u_7_who", "7")
     server = object_sandbox._FORK_SERVERS._servers["7"]
-    if server.worker.process is None:
-        pytest.skip("the fork server runs as the sandbox user: this process cannot signal its child")
     for _ in range(3):
         deadline = time.monotonic() + 5
         while not _children_of(parent) and time.monotonic() < deadline:
             time.sleep(0.02)
         [standby] = _children_of(parent)
-        os.kill(standby, signal.SIGSTOP)
+        signal_worker(standby, signal.SIGSTOP)
         results = []
         caller = threading.Thread(target=lambda: results.append(run(root, "u_7_who")))
         caller.start()
@@ -343,7 +340,7 @@ def test_a_call_handed_to_a_dying_child_runs_on_a_fresh_one(tmp_path, monkeypatc
         while server.active < 1 and time.monotonic() < deadline:  # handed over: "forked" came back
             time.sleep(0.005)
         assert server.active == 1
-        os.kill(standby, 9)
+        signal_worker(standby)
         caller.join(10)
         [result] = results
         assert result.ok, result.error
