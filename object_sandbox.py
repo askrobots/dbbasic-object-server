@@ -696,8 +696,30 @@ def _set_rlimits(limits: dict[str, int], strict: bool, fork_server: bool = False
     if not fork_server:
         wanted += [("RLIMIT_CPU", limits["cpu"], limits["cpu"] + 1), ("RLIMIT_NPROC", 0, 0)]
     if sys.platform.startswith("linux"):
-        wanted.append(("RLIMIT_AS", limits["as"], limits["as"]))
+        address_space = _address_space_limit(limits["as"])
+        wanted.append(("RLIMIT_AS", address_space, address_space))
     _setrlimits(wanted, strict)
+
+
+def _address_space_limit(configured: int) -> int:
+    """The ``RLIMIT_AS`` for a memory cap of ``configured`` bytes.
+
+    A free-threaded build's allocator reserves about 1 GiB of address space
+    before any of this runs (lazily committed, so it is not memory in use). A
+    512 MiB cap set afterwards is already exceeded: every new mapping fails
+    at once (a libc malloc that must grow, an extension module's dlopen, a
+    thread stack), so user code hits MemoryError in ``gc.get_objects()``,
+    while what the interpreter already reserved is not capped at all. There
+    the cap is counted on top of the address space the interpreter already
+    holds. Other builds hold about 25 MiB and keep the absolute cap."""
+    if "t" not in getattr(sys, "abiflags", ""):
+        return configured
+    try:
+        with open("/proc/self/statm") as handle:
+            held = int(handle.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return configured
+    return held + configured
 
 
 def _set_call_rlimits(limits: dict[str, int], strict: bool) -> None:

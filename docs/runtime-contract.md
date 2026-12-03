@@ -350,7 +350,7 @@ daemon print the verdict at startup.
 | `DBBASIC_USER_CODE_WARM_IDLE_SECONDS` | 600 | a warm parent unused this long is retired |
 | `DBBASIC_USER_CODE_TIMEOUT_SECONDS` | 30 | wall clock per request when `DBBASIC_OBJECT_TIMEOUT_SECONDS` is 0 |
 | `DBBASIC_USER_CODE_CPU_SECONDS` | 10 | `RLIMIT_CPU` |
-| `DBBASIC_USER_CODE_MEMORY_MB` | 512 | `RLIMIT_AS` |
+| `DBBASIC_USER_CODE_MEMORY_MB` | 512 | `RLIMIT_AS`; on a free-threaded Python build (3.13t, 3.14t) counted on top of the address space the interpreter has already reserved (about 1 GiB at start-up), because an absolute cap below that makes every later mapping fail |
 | `DBBASIC_USER_CODE_MAX_OPEN_FILES` | 32 | `RLIMIT_NOFILE` |
 | `DBBASIC_USER_CODE_MAX_MESSAGE_BYTES` | 8 MiB | largest single pipe message (request, helper call, result) |
 | `DBBASIC_USER_CODE_MAX_HELPER_CALLS` | 10000 | helper calls per execution |

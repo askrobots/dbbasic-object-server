@@ -759,10 +759,10 @@ def test_a_refill_in_flight_at_shutdown_leaves_no_spare_behind(monkeypatch):
     assert pool._idle == []
 
 
-def _boot_and_run(source, object_id="u_7_probe"):
+def _boot_and_run(source, object_id="u_7_probe", memory=512 * 1024 * 1024):
     proc = _raw_worker()
     try:
-        limits = {"cpu": 10, "as": 512 * 1024 * 1024, "nofile": 32}
+        limits = {"cpu": 10, "as": memory, "nofile": 32}
         proc.stdin.write(object_sandbox._encode({"t": "boot", "mode": object_sandbox.UNSAFE_DEV, "limits": limits}))
         assert _read_frame(proc.stdout)["t"] == "ready"
         proc.stdin.write(object_sandbox._encode({
@@ -784,6 +784,55 @@ def test_worker_boot_does_not_import_traceback():
     proc.kill()
     proc.wait()
     assert result["ok"] is True and result["result"] == []
+
+
+LINUX_ONLY_RLIMIT_AS = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="RLIMIT_AS is only set on Linux")
+
+
+@LINUX_ONLY_RLIMIT_AS
+def test_the_memory_cap_leaves_room_for_ordinary_work_and_still_stops_a_runaway():
+    """A 128 MiB cap: ordinary allocations and a walk over every object (which
+    needs libc to grow its heap) work, and a 3 GiB allocation is a clean
+    MemoryError. On a free-threaded build the interpreter has reserved ~1 GiB
+    before the cap is set, so an absolute 128 MiB cap broke the first of
+    these (see ``_address_space_limit``)."""
+    source = textwrap.dedent("""
+        import gc
+        def GET(request):
+            out = {"objects": len(gc.get_objects()) > 0, "modest": len(bytearray(32 * 1024 * 1024)) > 0}
+            try:
+                bytearray(3 * 1024 * 1024 * 1024)
+                out["runaway"] = "allocated"
+            except MemoryError:
+                out["runaway"] = "MemoryError"
+            return out
+    """)
+    proc, result = _boot_and_run(source, memory=128 * 1024 * 1024)
+    proc.kill()
+    proc.wait()
+    assert result["ok"] is True, result
+    assert result["result"] == {"objects": True, "modest": True, "runaway": "MemoryError"}
+
+
+def test_the_address_space_cap_is_absolute_except_on_a_free_threaded_build(monkeypatch):
+    cap = 512 * 1024 * 1024
+    monkeypatch.setattr(sys, "abiflags", "", raising=False)
+    assert object_sandbox._address_space_limit(cap) == cap
+    monkeypatch.setattr(sys, "abiflags", "d", raising=False)  # a debug build is not free-threaded
+    assert object_sandbox._address_space_limit(cap) == cap
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/self/statm")
+def test_on_a_free_threaded_build_the_cap_is_counted_on_top_of_the_interpreters_own(monkeypatch):
+    cap = 512 * 1024 * 1024
+    monkeypatch.setattr(sys, "abiflags", "t", raising=False)
+    with open("/proc/self/statm") as handle:
+        held = int(handle.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+    limit = object_sandbox._address_space_limit(cap)
+    assert cap + held // 2 < limit < cap + held * 2  # about what the interpreter holds right now
+    monkeypatch.setattr(os, "sysconf", lambda name: (_ for _ in ()).throw(OSError("no sysconf")))
+    assert object_sandbox._address_space_limit(cap) == cap  # unreadable: the absolute cap, as before
 
 
 def test_nothing_user_code_queued_runs_after_the_result():
