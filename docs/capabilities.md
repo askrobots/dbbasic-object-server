@@ -130,6 +130,13 @@ Three properties make it safe:
    on a *task* never matches a same-id row in another collection. (Covered by
    `test_shared_records_filter_is_collection_scoped`.)
 
+Revoking (`DELETE /api/share/{id}`) is allowed to the record's owner, the
+grant's granter or an admin. After that check it is a delete like any other
+(docs/dron-write-semantics.md, S30): a `before_write` hook declared on
+`record_shares` is asked, `locked_when` and `locked_checks` apply, a grant
+that changed since it was looked up is not removed (`409 conflict`, retry),
+and the change is published as a record change event.
+
 Verified end to end: a grantee reads a shared record (`200`), a non-grantee is
 denied (`403`), and a non-owner cannot create a grant (`403`).
 

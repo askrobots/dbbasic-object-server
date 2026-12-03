@@ -8813,10 +8813,24 @@ async def _handle_share_revoke(send, method: str, grant_id: str, headers: dict[s
     if not (is_admin or owns_target or grant.get("granted_by") == requester):
         await _send_json(send, {"status": "error", "error": "Not allowed to revoke this grant."}, status=403)
         return
-    # write-path: record_shares has no policy rules by design; the owner/granter/admin check above is its only gate
-    object_records.delete_collection_record(
-        RECORD_SHARES_COLLECTION, grant_id, base_dir=_data_dir(), actor=_record_change_actor(headers)
+    # The owner/granter/admin check above is this route's permission step:
+    # record_shares has no policy rules by design, so the write path is told
+    # both questions were asked. Everything after them is a delete like any
+    # other (S30): the hook, the judged row, the locks, the change event.
+    outcome = await _gated_delete(
+        headers,
+        collection=RECORD_SHARES_COLLECTION,
+        record_id=grant_id,
+        now=datetime.now(timezone.utc),
+        existing=grant,
+        collection_asked=True,
+        row_asked=True,
+        shape_answer=False,  # the route answers with no record
+        storage_answers=_SHARE_REVOKE_STORAGE_ANSWERS,
     )
+    if isinstance(outcome, _WriteRefusal):
+        await outcome.replay(send)
+        return
     await _send_json(send, {"status": "ok"})
 
 
@@ -12136,6 +12150,14 @@ async def _gated_delete(
         headers, collection=collection, record_id=record_id, record=record, now=now,
         publish=publish, shape_answer=shape_answer,
     )
+
+
+# A grant another request revoked between this route's lookup and the lock
+# is answered as the lookup answers a grant that is not there.
+_SHARE_REVOKE_STORAGE_ANSWERS: tuple = (
+    (object_records.RecordNotFoundError,
+     lambda exc: (404, {"status": "error", "error": "Grant not found."})),
+)
 
 
 # How the file routes answered a storage failure of a file's delete before

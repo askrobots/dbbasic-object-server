@@ -253,8 +253,11 @@ being checked; read it again and retry.`, and nothing is written. So a row
 given to someone else, or changed by the hook's own writes, between the
 gates and the write is not written by a request judged on the old row; a
 retry is judged on the row as it now is. This holds for update and delete
-through the record API and through the file routes (`/api/files`, WebDAV)
-that use the same gates. Storage writers pass no fingerprint. A change to a
+through the record API, through the file routes (`/api/files`, WebDAV)
+that use the same gates, and for revoking a grant (`DELETE /api/share/{id}`:
+its own owner, granter or admin rule stands in for the two permission
+questions; the hook, this fingerprint, the locks and the change event are the
+delete's, S30). Storage writers pass no fingerprint. A change to a
 relation's target (rather than this row) in between is not seen (S54).
 
 **S53.** `locked_when`, transitions and the revision are judged on the row
