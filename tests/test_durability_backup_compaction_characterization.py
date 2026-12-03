@@ -695,10 +695,12 @@ def test_backup_index_parses_a_well_formed_multiline_cell_in_a_complete_backed_u
     assert json.loads(parsed["B"]["lines"]) == [{"sku": "B-1", "qty": 1}, {"sku": "B-2", "qty": 2}]
 
 
-def test_backup_index_torn_tail_is_also_quote_blind_on_a_backed_up_file_FINDING(tmp_path):
-    """FINDING: object_backup_index._drop_torn_tail (used by
+def test_backup_index_torn_tail_is_quote_aware_on_a_backed_up_file(tmp_path):
+    """REGRESSION GUARD (was a FINDING, fixed in fe494f8: the drop-torn-tail
+    now calls object_records.committed_prefix_len). Before the fix,
+    object_backup_index._drop_torn_tail (used by
     _parse_append_tsv_by_id / _parse_tsv_by_id, which back
-    preview_collection and preview_record) has the SAME "does the file end
+    preview_collection and preview_record) had the SAME "does the file end
     with a literal \\n byte" check as object_records._drop_torn_tail /
     _repair_torn_tail's documented substrate bug #2 -- and is independently
     reimplemented rather than shared, so a fix to one does not fix the
@@ -756,30 +758,17 @@ def test_backup_index_torn_tail_is_also_quote_blind_on_a_backed_up_file_FINDING(
     parsed = object_backup_index._parse_tsv_by_id(backed_up_raw)
 
     ids_seen = set(parsed)
-    finding_reproduced = "C" in ids_seen
-    print(f"\n[backup-index torn-tail FINDING] ids parsed from the torn backed-up file: {sorted(ids_seen)!r}")
-    if finding_reproduced:
-        print(f"  record C's (corrupted/incomplete) parsed value: {parsed['C']!r}")
-
-    assert finding_reproduced, (
-        "FINDING confirmed: object_backup_index._parse_tsv_by_id resurrected "
-        f"a torn mid-multiline-row as a committed record. Parsed ids: {sorted(ids_seen)!r}"
-    )
-    # And, mirroring the live-side finding: C's value is garbled (only the
-    # fragment up through its second physical line), not the real row.
-    try:
-        recovered = json.loads(parsed["C"]["lines"])
-    except json.JSONDecodeError:
-        recovered = None
-    assert recovered != [{"sku": "C-1", "note": "hostile é日本 \"q\" \\z"}, {"sku": "C-2"}], (
-        "if this ever starts parsing to the FULL correct value, the finding "
-        "no longer reproduces and this test should be converted to a "
-        "regression guard (see the sibling xfail test's pattern)"
+    # The torn row is not data: only the two committed rows survive, and the
+    # fragment is never read back as a committed record (it used to be, and
+    # a restored backup could resurrect a garbled row).
+    assert ids_seen == {"A", "B"}, (
+        "object_backup_index._parse_tsv_by_id read a torn mid-multiline row as "
+        f"a committed record. Parsed ids: {sorted(ids_seen)!r}"
     )
 
 
 def test_backup_index_preview_collection_end_to_end_against_a_torn_archived_file(tmp_path):
-    """Same FINDING, exercised end-to-end through the real public entry
+    """Same regression guard (the bug was fixed in fe494f8), exercised end-to-end through the real public entry
     point (preview_collection reading an actual .tar.gz archive member)
     rather than calling the private parser directly -- confirms the bug is
     reachable from the documented API surface, not just the internal
@@ -830,13 +819,10 @@ def test_backup_index_preview_collection_end_to_end_against_a_torn_archived_file
         "torn.tar.gz", "invoices", data_dir=server_data_dir
     )
 
-    print(f"\n[backup-index torn-tail FINDING, end-to-end] preview_collection "
-          f"added={result['added']!r}")
-
-    assert "A" in result["added"] and "B" in result["added"]
-    assert "C" in result["added"], (
-        "FINDING confirmed: preview_collection (the real public API atop "
-        "object_backup_index._parse_tsv_by_id) reports a torn mid-multiline "
-        f"row as a normal, present-in-backup record. Full diff: {result!r}"
+    # Only the committed rows are in the preview; the torn one is not.
+    assert result["added"] == ["A", "B"], (
+        "preview_collection (the real public API atop "
+        "object_backup_index._parse_tsv_by_id) reported a torn mid-multiline "
+        f"row as a present-in-backup record. Full diff: {result!r}"
     )
 
