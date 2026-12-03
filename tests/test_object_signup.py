@@ -780,3 +780,49 @@ def test_a_signup_never_inherits_a_password_left_under_its_new_id(tmp_path, monk
     user = object_signup.register("ann@example.org", base_dir=tmp_path)["user"]
     assert user["user_id"] == "recycled-id" and user["status"] == "pending"
     assert not object_credentials.has_password("recycled-id", base_dir=tmp_path)
+
+
+# ---- the lockout when the ops log can't be read --------------------------------
+
+
+def test_an_unreadable_ops_log_lets_sign_in_through_but_tells_the_operator(open_signup, monkeypatch, caplog, capsys):
+    """Fail-open is the owner's decision and stays; what changes is that it is no longer silent."""
+    data_dir = open_signup
+    monkeypatch.setenv(object_server.LOGIN_LOCKOUT_ATTEMPTS_ENV, "2")
+    _active(data_dir, "ann", "ann@example.org")
+    real_read = object_server.object_ops_log.read_events
+
+    def unreadable(*args, **kwargs):
+        raise OSError("ops log is unreadable")
+
+    monkeypatch.setattr(object_server.object_ops_log, "read_events", unreadable)
+    assert object_server._login_lockout_alert() is None
+
+    with caplog.at_level("ERROR", logger="dbbasic.object_server"):
+        for _ in range(4):
+            _post("/login", {"email": "ann@example.org", "password": "wrong password"})
+        _, headers, _ = _post("/login", {"email": "ann@example.org", "password": PASSWORD})
+    assert headers[b"location"] == b"/"                     # still fail-open: no lockout without the count
+
+    # one warning for five sign-ins, not one each
+    warnings = [r for r in caplog.records if "Sign-in lockout is not working" in r.getMessage()]
+    assert len(warnings) == 1 and "ops log is unreadable" in warnings[0].getMessage()
+    assert "1 sign-in attempt(s)" in warnings[0].getMessage()             # the first one warns at once
+    assert capsys.readouterr().err.count("Sign-in lockout is not working") == 1
+    alert = object_server._login_lockout_alert()
+    assert alert and "5 time(s)" in alert and "ops log is unreadable" in alert
+    assert alert in object_server._admin_status_payload()["alerts"]
+
+    # after the quiet period the next one warns again, counting the four held back and itself
+    monkeypatch.setattr(object_server, "LOGIN_LOCKOUT_ALERT_SECONDS", 0.0)
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="dbbasic.object_server"):
+        _post("/login", {"email": "ann@example.org", "password": "wrong password"})
+    (again,) = [r for r in caplog.records if "Sign-in lockout is not working" in r.getMessage()]
+    assert "5 sign-in attempt(s)" in again.getMessage()
+
+    # a read that works again ends the alert
+    monkeypatch.setattr(object_server.object_ops_log, "read_events", real_read)
+    _post("/login", {"email": "ann@example.org", "password": PASSWORD})
+    assert object_server._login_lockout_alert() is None
+    assert object_server._login_lockout_alert() not in object_server._admin_status_payload()["alerts"]

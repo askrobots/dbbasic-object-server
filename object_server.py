@@ -5208,7 +5208,7 @@ def _admin_status_payload() -> dict[str, Any]:
         # Things an operator must read first. Empty when all is well.
         "alerts": [
             alert
-            for alert in (_policy_file_alert(policy_error), enforcement_problem, backup_alert)
+            for alert in (_policy_file_alert(policy_error), enforcement_problem, backup_alert, _login_lockout_alert())
             if alert
         ],
         # Last backup and restore test, their ages, and what is wrong.
@@ -13307,8 +13307,12 @@ def _login_locked(identifier: str) -> bool:
             identifier=identifier,
             limit=max(attempts * 3, 20),
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # Fail open, by the owner's decision: a broken ops log must not stop everyone signing in. But never
+        # quietly: the operator is told, at most every few minutes, and /admin/status carries an alert.
+        _login_lockout_unreadable(exc)
         return False
+    _login_lockout_readable()
 
     failures = 0
     for entry in events:
@@ -13328,6 +13332,77 @@ def _login_locked(identifier: str) -> bool:
             if failures >= attempts:
                 return True
     return False
+
+
+LOGIN_LOCKOUT_ALERT_SECONDS = 300.0
+_LOGIN_LOCKOUT_ALERT_LOCK = threading.Lock()
+# data dir -> what went wrong reading the ops log for the lockout, since the last good read
+_LOGIN_LOCKOUT_ALERT_STATE: dict[str, dict[str, Any]] = {}
+
+
+def _login_lockout_unreadable(exc: BaseException, now: float | None = None) -> None:
+    """Record that the lockout could not read the ops log, and warn, at most once per LOGIN_LOCKOUT_ALERT_SECONDS.
+
+    The warning goes to the server log (ERROR, and stderr) and to the object
+    log of object_server (GET /admin/logs); /admin/status shows an alert until
+    a read works again. Never raises: this runs inside sign-in."""
+    now = time.monotonic() if now is None else now
+    key = str(_data_dir())
+    error = f"{exc.__class__.__name__}: {exc}"[:300]
+    with _LOGIN_LOCKOUT_ALERT_LOCK:
+        state = _LOGIN_LOCKOUT_ALERT_STATE.get(key)
+        if state is None:
+            state = _LOGIN_LOCKOUT_ALERT_STATE[key] = {
+                "since": _utc_timestamp(), "failures": 0, "unwarned": 0, "warned_at": None,
+            }
+            state["unwarned_since"] = state["since"]
+        state["failures"] += 1
+        state["unwarned"] += 1
+        state["last_error"] = error
+        state["last_at"] = _utc_timestamp()
+        if state["warned_at"] is not None and now - state["warned_at"] < LOGIN_LOCKOUT_ALERT_SECONDS:
+            return
+        state["warned_at"] = now
+        count, state["unwarned"] = state["unwarned"], 0
+        counted_since, state["unwarned_since"] = state["unwarned_since"], _utc_timestamp()
+    message = (
+        "Sign-in lockout is not working: the ops log it counts failed attempts in could not be read "
+        f"({error}); {count} sign-in attempt(s) since {counted_since} were let through without the count. "
+        "Sign-in still works. Fix the ops log (data/ops) to bring the lockout back."
+    )
+    try:
+        _LOG.error(message)
+        print(f"[dbbasic] ERROR: {message}", file=sys.stderr)
+        object_logs.append_object_log("object_server", "ERROR", message, base_dir=_data_dir())
+    except Exception:  # noqa: BLE001 -- a warning must not take sign-in down
+        pass
+
+
+def _login_lockout_readable() -> None:
+    """The ops log read again: end the alert, and say so once."""
+    key = str(_data_dir())
+    with _LOGIN_LOCKOUT_ALERT_LOCK:
+        state = _LOGIN_LOCKOUT_ALERT_STATE.pop(key, None)
+    if state is not None:
+        try:
+            _LOG.info("Sign-in lockout is working again (the ops log could be read)")
+            print("[dbbasic] sign-in lockout is working again", file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _login_lockout_alert() -> str | None:
+    """The /admin/status alert while the lockout cannot read the ops log, or None."""
+    with _LOGIN_LOCKOUT_ALERT_LOCK:
+        state = dict(_LOGIN_LOCKOUT_ALERT_STATE.get(str(_data_dir())) or {})
+    if not state:
+        return None
+    return (
+        "Sign-in lockout is not working: the ops log could not be read when counting failed sign-in attempts "
+        f"({state['last_error']}), {state['failures']} time(s) since {state['since']}, last at {state['last_at']}. "
+        "Sign-in is allowed without the count, so there is no per-address limit on password guesses until the "
+        "ops log (data/ops) can be read again."
+    )
 
 
 # The auth events _login_locked reads. Their identifier is recorded the way sign-in matches it (spaces

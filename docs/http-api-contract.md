@@ -254,8 +254,9 @@ Response:
 `alerts` is a list of sentences an operator must read first; it is empty when
 all is well. It carries permission problems while enforcement is on
 ("Permission enforcement is ON, and ..."; enforcement stays on, the sentence
-says what the problem does to which callers) and a missing or failing
-scheduled backup. Under `capabilities.permission_enforcement`, `mode` is
+says what the problem does to which callers), a missing or failing
+scheduled backup, and a sign-in lockout that cannot read the ops log it counts
+failed attempts in ("Sign-in lockout is not working: ..."). Under `capabilities.permission_enforcement`, `mode` is
 `off`, `audit` or `enforced`, `problems` names each problem and `fix` says
 what to do. `blockers` is a deprecated alias of `problems`, and `blocked` is
 always `false` (a requested enforcement can no longer be blocked); both are
@@ -1007,6 +1008,14 @@ count, and the login and reset events are recorded in that form. The counters
 are the `login_failed` rows in the ops event feed —
 `GET /admin/ops?kind=auth&identifier=...` (with the folded identifier) shows
 exactly why an identifier is locked.
+
+When the lockout cannot read the ops log, sign-in goes ahead without the
+count (it fails open, so a broken ops log does not stop everyone signing in),
+and the operator is told: an `ERROR` in the server log and on stderr, and in
+`data/logs/object_server/log.tsv`, at most once every five
+minutes (each counts the attempts let through since the one before), and an
+alert in `GET /admin/status` `alerts` until a read works again, which is
+logged once as working again.
 
 List sessions:
 
