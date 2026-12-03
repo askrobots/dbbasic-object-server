@@ -76,7 +76,23 @@ def setup_env(tmp_path, monkeypatch, *, wallets=True):
 
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
     monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(objects_root))
+    install_rules(data_dir, "app-disputes")
     return data_dir, objects_root
+
+
+def install_rules(data_dir, *packages):
+    """The permission rules these packages ship, installed as a real server
+    has them: the action asks the installed execute rules which roles may
+    run it, so a data dir without them has no staff."""
+    import json
+    import object_permission_store
+    import object_permissions
+    payload = object_permissions.policy_to_dict(
+        object_permission_store.load_policy(data_dir))
+    for package in packages:
+        payload["rules"].extend(json.loads(
+            (PACKAGES / package / "permissions" / "rules.json").read_text())["rules"])
+    object_permission_store.replace_policy(payload, data_dir)
 
 
 def run(objects_root, object_id, method, payload):
@@ -201,7 +217,7 @@ def gate(objects_root, record, action="update"):
 def resolve(objects_root, **payload):
     """As the shop that owns the dispute: the action refuses anybody the
     permission engine would not let update it."""
-    payload.setdefault("_identity", {"user_id": "shop"})
+    payload.setdefault("_identity", {"user_id": "shop", "roles": ["manager"]})
     return run(objects_root, "action_resolve_dispute", "POST", payload)
 
 
@@ -688,7 +704,7 @@ def test_a_dispute_naming_somebody_elses_payment_refunds_nothing(tmp_path, monke
     data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch)
     _mallorys_dispute(data_dir, payment_id="pay-1")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="refund",
-                      amount_cents="1200", _identity={"user_id": "mallory"})
+                      amount_cents="1200", _identity={"user_id": "mallory", "roles": ["cashier"]})
     assert refused["status"] == 409
     assert "No payment to refund against" in refused["error"]
     assert refunds(data_dir) == []
@@ -704,7 +720,7 @@ def test_a_dispute_about_an_order_whose_invoice_is_somebody_elses_refunds_nothin
     order(data_dir, "ord-m", owner="mallory", number="SO-M", invoice_id="inv-1")
     _mallorys_dispute(data_dir, order_id="ord-m", kind="delivery")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="refund",
-                      amount_cents="1200", _identity={"user_id": "mallory"})
+                      amount_cents="1200", _identity={"user_id": "mallory", "roles": ["cashier"]})
     assert refused["status"] == 409
     assert refunds(data_dir) == []
 
@@ -716,7 +732,7 @@ def test_credit_is_not_measured_in_somebody_elses_money(tmp_path, monkeypatch):
     wallet(data_dir, "wal-m", owner="mallory")
     _mallorys_dispute(data_dir, payment_id="pay-1")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="credit",
-                      amount_cents="3600", _identity={"user_id": "mallory"})
+                      amount_cents="3600", _identity={"user_id": "mallory", "roles": ["cashier"]})
     assert refused["status"] == 409 and refused["code"] == "credit_over_ceiling"
     assert refused["ceiling_cents"] == "0"
     assert entries(data_dir) == []
@@ -729,7 +745,7 @@ def test_a_replacement_of_somebody_elses_order_is_not_raised(tmp_path, monkeypat
     data_dir, objects_root = shop_with_a_dispute(tmp_path, monkeypatch)
     _mallorys_dispute(data_dir, order_id="ord-1", kind="delivery")
     refused = resolve(objects_root, dispute_id="dis-m", resolution_kind="replacement",
-                      _identity={"user_id": "mallory"})
+                      _identity={"user_id": "mallory", "roles": ["cashier"]})
     assert refused["status"] == 409
     assert [row["id"] for row in orders(data_dir)] == ["ord-1"]
 
@@ -742,3 +758,40 @@ def test_the_shop_still_compensates_its_own_payment(tmp_path, monkeypatch):
                      amount_cents="1200")
     assert result["ok"] is True
     assert [row["payment_id"] for row in refunds(data_dir)] == ["pay-1"]
+
+
+# --- the action checks for itself that the caller is staff ----------------------
+# Who may resolve used to be only a rule app-payments' and this package's
+# permissions carried; the action wrote credit and refunds on its own
+# authority and asked only whether the caller could update the dispute,
+# which a customer can for their own.
+
+def test_a_customer_cannot_resolve_their_own_dispute_and_credit_their_wallet(
+        tmp_path, monkeypatch):
+    data_dir, root = shop_with_a_dispute(tmp_path, monkeypatch, owner_id="ada")
+    wallet(data_dir)
+    for identity in ({"user_id": "ada"}, {"user_id": "ada", "roles": ["registered"]}, None):
+        refused = resolve(root, dispute_id="dis-1", resolution_kind="credit",
+                          amount_cents="500", _identity=identity)
+        assert refused["status"] in (401, 403), (identity, refused)
+    assert entries(data_dir) == []
+    row = object_records.get_collection_record("disputes", "dis-1", base_dir=data_dir)
+    assert row["status"] == "open"
+
+
+def test_the_action_refuses_when_no_rule_names_a_staff_role(tmp_path, monkeypatch):
+    """Fail closed: with the execute rules absent there are no staff, so
+    only an admin gets through."""
+    data_dir, root = shop_with_a_dispute(tmp_path, monkeypatch)
+    import object_permission_store
+    import object_permissions
+    payload = object_permissions.policy_to_dict(
+        object_permission_store.load_policy(data_dir))
+    payload["rules"] = [r for r in payload["rules"]
+                        if r.get("object_id") != "action_resolve_dispute"]
+    object_permission_store.replace_policy(payload, data_dir)
+    refused = resolve(root, dispute_id="dis-1", resolution_kind="no_action", note="x")
+    assert refused["status"] == 403, refused
+    boss = resolve(root, dispute_id="dis-1", resolution_kind="no_action", note="x",
+                   _identity={"user_id": "boss", "roles": ["admin"]})
+    assert boss.get("ok") is True, boss

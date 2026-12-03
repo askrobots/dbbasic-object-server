@@ -196,6 +196,6 @@ def test_a_signed_in_customer_cannot_credit_themselves_from_their_own_payment(
     td.dispute(data_dir, "dis-1", order_id="", payment_id="pay-c", kind="payment",
                customer_email="cust", opened_by="cust", owner_id="cust")
     _wallet(data_dir, "wal-c", "cust")
-    refused = _credit(root, amount_cents="3600", _identity={"user_id": "cust"})
+    refused = _credit(root, amount_cents="3600", _identity={"user_id": "cust", "roles": ["cashier"]})
     assert refused["status"] == 409 and refused["ceiling_cents"] == "0", refused
     assert td.entries(data_dir) == []

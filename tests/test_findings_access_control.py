@@ -782,7 +782,9 @@ def _dispute(site, dispute_id, owner="alice"):
 
 def test_a_stranger_cannot_resolve_someone_elses_dispute(make_site):
     site = make_site("app-disputes")
-    alice, bob = site.user("alice"), site.user("bob")
+    # Alice is staff (the action refuses everyone else outright); bob is a
+    # stranger with no role, refused by the staff check and by ownership.
+    alice, bob = site.user("alice", roles=["manager"]), site.user("bob")
     _dispute(site, "d-1")
     _dispute(site, "d-mine")
     # Controls: the collection rules and the schema guard refuse bob; the owner may resolve.

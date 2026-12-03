@@ -93,6 +93,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import object_access
 import object_collections
+import object_corrections
 import object_execution
 import object_identity
 import object_ids
@@ -381,6 +382,18 @@ def POST(request):
     if not dispute_id:
         return {"status": 400, "error": "dispute_id is required"}
 
+    # The action is the grant: it credits wallets and refunds payments the
+    # caller may not touch over the record API, so it asks for itself that
+    # the caller is staff (a role the installed execute rules name for this
+    # action, or an admin) instead of leaning on a rule that is only asked
+    # with enforcement on. Before the lookup, so a customer learns nothing
+    # about any dispute, their own included.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
+    staff = object_corrections.staff_refusal(access, "action_resolve_dispute",
+                                             doing="resolve a dispute")
+    if staff:
+        return staff
+
     try:
         dispute = object_records.get_collection_record("disputes", dispute_id,
                                                        base_dir=base)
@@ -392,7 +405,6 @@ def POST(request):
     # (and compensate) anyone's dispute (bug-reports/2026-11-28-06-14-26).
     # Asked first, before even the already-resolved answer, which carries
     # the resolution; refused reads exactly like missing.
-    access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.can("update", "disputes", dispute):
         return {"status": 404, "error": f"No such dispute: {dispute_id}"}
 
