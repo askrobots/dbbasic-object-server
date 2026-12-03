@@ -508,6 +508,63 @@ def test_a_collection_the_box_does_not_have_holds_no_rows_and_is_skipped(box):
     assert "claims_total" not in _shown(box, MANAGER)
 
 
+def _claims_schema(box, memo_permissions):
+    (box / "schemas" / "claims.json").write_text(json.dumps({
+        "name": "claims", "fields": [
+            {"name": "id"}, {"name": "owner_id"}, {"name": "status"},
+            {"name": "amount_cents", "permissions": memo_permissions},
+            {"name": "opened_on"}, {"name": "created_at"}]}))
+
+
+ENFORCE = object_access.PERMISSION_ENFORCEMENT_ENV
+
+
+@pytest.mark.parametrize("permissions, hidden_from", [
+    ({"role:manager": "hidden"}, {"manager"}),
+    # Anyone can be a row's owner, the admin included.
+    ({"owner": "hidden"}, {"manager", "admin"}),
+    ({"role:manager": "read", "default": "hidden"}, {"admin"}),
+    ({"owner": "read", "default": "hidden"}, {"manager", "admin"}),
+    ({"registered": "hidden"}, {"manager", "admin"}),
+    ("hidden", {"manager", "admin"}),
+    ({"role:manager": "sometimes"}, {"manager", "admin"}),     # malformed: refuse
+    ({"role:clerk": "hidden", "default": "read"}, set()),
+    ({"edit": ["role:admin"], "default": "read"}, set()),
+])
+def test_a_schema_field_permission_that_could_hide_a_field_hides_the_providers_number(
+        box, monkeypatch, permissions, hidden_from):
+    """`reads_every_row` asks the rules only. The manager's rule grants
+    claims with no field list, yet the record API (enforcing) would not
+    show them a field the SCHEMA hides -- and the provider's number and
+    sentence were folded from whole rows."""
+    _provider_box(box, reads=["claims"])
+    _claims_schema(box, permissions)
+    manager = object_access.Access(MANAGER, base_dir=box)
+    assert manager.reads_every_row("claims")          # the rules alone say yes
+    monkeypatch.setenv(ENFORCE, "true")
+    for name, identity in (("manager", MANAGER), ("admin", ADMIN)):
+        assert ("claims_total" not in _shown(box, identity)) == (name in hidden_from), name
+    # Not enforced: no field is redacted anywhere, and nothing changes.
+    monkeypatch.delenv(ENFORCE)
+    assert _shown(box, MANAGER)["claims_total"] == "4"
+    assert _shown(box, ADMIN)["claims_total"] == "4"
+
+
+def test_enforcing_alone_hides_no_providers_number(box, monkeypatch):
+    monkeypatch.setenv(ENFORCE, "true")
+    test_a_providers_number_reaches_only_viewers_who_read_every_row(box)
+
+
+def test_a_providers_number_is_shown_to_nobody_when_the_mode_is_unknown(box, monkeypatch):
+    _provider_box(box, reads=["claims"])
+
+    def unknown():
+        raise RuntimeError("mode unknown")
+    monkeypatch.setattr(object_access, "enforcement_enabled", unknown)
+    assert "claims_total" not in _shown(box, ADMIN)
+    assert "claims_total" not in _shown(box, MANAGER)
+
+
 def test_a_deny_that_depends_on_the_row_means_not_every_row(box):
     """The collection-level question skips a filtered deny, so it is asked
     separately: a manager denied bob's rows does not read every row."""

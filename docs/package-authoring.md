@@ -669,6 +669,19 @@ closed:
 - an entry with no `reads`, a `reads` that does not parse, or a stored
   count whose source row is gone: admins only;
 - a listed collection the box does not have holds no rows and is skipped.
+- with permissions enforced, a listed collection whose **schema** could
+  hide any field from the viewer in some row hides the number from them,
+  admins included (`object_field_permissions.may_hide_a_field`). The rule
+  check above looks at rules only, and a provider does not say which
+  fields it folds, so any field the record API would redact for this
+  viewer might be one it counted or described. "Could hide" is decided
+  without a row and fails closed: a field hidden from a principal the
+  viewer matches, hidden from `owner` (anyone can own a row), hidden by
+  `default` unless a role or other row-independent principal the viewer
+  matches grants read or edit, or a `permissions` that does not parse. With
+  enforcement off no field is redacted and this check is skipped; if the
+  mode cannot be determined the number is shown to nobody. No shipped
+  provider reads a collection with field permissions today.
 
 `attention_counts` itself is readable by nobody but an admin: the menu
 reads it in process (`action_nav_entries`), and app-nav retracts the

@@ -1837,7 +1837,9 @@ touched only such fields produces nothing for them.
   counts are row-level, as before; if the mode cannot be determined nothing
   is counted. Counts are computed on each page view, so there is no stored
   number to go stale. A code provider's number (`object_id`) is not
-  per-viewer and is governed by `reads` instead
+  per-viewer: it is shown only to a viewer who reads every row of each
+  collection in its `reads`, and, with enforcement on, from whom no schema
+  field permission of those collections could hide a field
   ([package-authoring.md](package-authoring.md#who-sees-a-providers-number)).
 - **`GET /api/activity`** (a user's own recent changes): with enforcement on,
   an entry's title comes from the fields the caller may read; a row they may

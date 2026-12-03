@@ -138,6 +138,46 @@ def _resolve_access(
     return default
 
 
+def may_hide_a_field(
+    collection: str,
+    *,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> bool:
+    """Could the schema hide ANY field of ``collection`` from ``subject`` in
+    some row? The question for a number computed over whole rows with no
+    viewer (object_attention.provider_shown_to): it may only reach someone
+    ``redact_record`` would never take a field from.
+
+    Fail closed, so True whenever it cannot be ruled out: a field hidden
+    from a principal the subject matches; hidden from ``owner`` (anyone can
+    be a row's owner); hidden by ``default`` unless a principal the subject
+    matches whatever the row (not ``owner``) grants read or edit; or a schema
+    whose permissions cannot be read or parsed. No schema, or a schema with
+    no field permissions, hides nothing.
+    """
+    try:
+        constrained = _redaction_plan(collection, base_dir=base_dir, roots=roots)
+        for _name, entries, default in constrained:
+            granted = False
+            for principal, access in entries:
+                if principal == "owner":
+                    if access == HIDDEN:
+                        return True
+                    continue
+                if object_permissions.principal_matches(principal, subject, policy, record=None):
+                    if access == HIDDEN:
+                        return True
+                    granted = True
+            if default == HIDDEN and not granted:
+                return True
+    except Exception:  # noqa: BLE001 - unreadable or malformed: assume it hides
+        return True
+    return False
+
+
 def denied_write_fields(
     collection: str,
     submitted_fields: Iterable[str],

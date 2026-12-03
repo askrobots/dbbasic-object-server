@@ -126,6 +126,7 @@ from typing import Any, Iterable, Mapping
 
 import object_access
 import object_collections
+import object_field_permissions
 import object_permissions
 import object_records
 
@@ -615,17 +616,47 @@ def provider_shown_to(access: object_access.Access, source: Mapping[str, Any] | 
     parse, or an orphaned count with no source at all is shown to nobody
     but an admin. A collection the box does not have holds no rows, so it
     is skipped; a source all of whose collections are absent is hidden.
+
+    "Whole" includes the schema's field permissions, which
+    `reads_every_row` (rules only) does not look at. With permissions
+    enforced, a listed collection whose schema could hide any field from
+    this viewer in some row (`_schema_may_hide`) hides the number from them:
+    the provider does not say which fields it folds, so any hidden field
+    might be one it counted or described. That holds for an admin too -- the
+    record API redacts a schema-hidden field for an admin like anyone else
+    -- for the collections `reads` names; a source with no `reads` names
+    nothing to check and stays admin-only. With enforcement off no field is
+    redacted anywhere and this check is skipped; if the mode cannot be
+    determined, nobody is shown the number.
     """
+    try:
+        enforcing = object_access.enforcement_enabled()
+    except Exception:  # noqa: BLE001 - mode unknown: show nothing
+        return False
+    reads: list[str] | None = None
+    if source is not None:
+        try:
+            reads = parse_reads(json.loads(_text(source.get("reads")) or "[]"))
+        except (ValueError, InvalidDeclarationError):
+            reads = None
+    present = [name for name in reads or () if _installed(name, base_dir)]
+    if enforcing and any(_schema_may_hide(access, name) for name in present):
+        return False
     if access.is_admin:
         return True
-    if source is None or not access.signed_in:
+    if source is None or reads is None or not access.signed_in:
         return False
-    try:
-        reads = parse_reads(json.loads(_text(source.get("reads")) or "[]"))
-    except (ValueError, InvalidDeclarationError):
-        return False
-    present = [name for name in reads if _installed(name, base_dir)]
     return bool(present) and all(access.reads_every_row(name) for name in present)
+
+
+def _schema_may_hide(access: object_access.Access, collection: str) -> bool:
+    """Could a schema field permission hide a field of ``collection`` from
+    this viewer in some row (object_field_permissions.may_hide_a_field)?
+    True when it cannot be ruled out, an unreadable policy included."""
+    if access.policy is None:
+        return True
+    return object_field_permissions.may_hide_a_field(
+        collection, subject=access.subject, policy=access.policy, base_dir=access.base_dir)
 
 
 def _read(collection: str, base_dir: Path | str) -> list[dict[str, Any]] | None:
