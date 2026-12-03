@@ -1377,12 +1377,17 @@ finding:
   "key": "rowfilter",
   "message": "unknown key 'rowfilter' (did you mean 'row_filter'?)",
   "serious": true,
-  "today": "the engine ignores this key, so this allow applies to every row, not only the rows the filter was meant to pick",
-  "fix": "rename it to 'row_filter' and save the policy"
+  "today": "the engine ignores this key, so this allow applies to every row, not only the rows the filter was meant to pick; this rule applies more widely than written; set DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS to stop applying it",
+  "fix": "rename it to 'row_filter' and save the policy",
+  "applied": true
 }
 ```
 
 `serious` is `true` when the mistake makes the policy allow more than written.
+`applied` is present only on a serious finding about an allow rule: `true`
+while the engine applies the rule as it reads it, `false` (and `today` ends
+"this rule is not applied") while `DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS`
+is on and the rule grants nothing (docs/permissions-model.md).
 
 ## Permissions Status
 

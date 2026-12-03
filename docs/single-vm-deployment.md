@@ -226,6 +226,11 @@ DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS=true
 DBBASIC_ENABLE_PERMISSION_AUDIT=false
 DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false
 DBBASIC_PERMISSION_TRUST_HEADERS=false
+# true = a stored allow rule whose narrowing key was dropped (a misspelt or
+# null row_filter, collection, ...) grants nothing instead of applying more
+# widely than written. Deny rules are untouched. Off by default; the default
+# may turn on in a later release (docs/permissions-model.md).
+DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS=false
 DBBASIC_ENABLE_SESSION_LOGIN=false
 DBBASIC_SESSION_LOGIN_TOKEN=
 DBBASIC_ENABLE_PASSWORD_LOGIN=false
@@ -374,6 +379,15 @@ start, with a one-line `Refusing to start: ...` error, unless
 `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` (audit alone refuses too), so a
 lost or mistyped enforcement flag cannot bring the box up open. Unset, it
 changes nothing.
+
+`DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS=true` stops the engine applying a
+stored allow rule that `/admin/status` reports as allowing more than written
+(a misspelt or null `row_filter`, `collection` and the like): the rule grants
+nothing until it is fixed. Before turning it on, read the alert and
+`GET /permissions/status`: every rule named there as an allow that "applies
+more widely than written" will stop granting, which can lock its users out of
+that collection until you fix the key. Deny rules are not affected. Unset or
+`false`, it changes nothing (docs/permissions-model.md).
 
 `DBBASIC_PERMISSION_TRUST_HEADERS=true` is only appropriate when a trusted proxy
 or auth gateway strips client-supplied identity headers and writes fresh

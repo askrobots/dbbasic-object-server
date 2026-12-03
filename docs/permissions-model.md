@@ -223,15 +223,18 @@ save that would otherwise write it back.
 
 The stored file is different. A policy written by hand on disk, or left by an
 older release, is read exactly as before: **nothing is refused and no decision
-changes on upgrade.** Instead each mistake is reported, with what the engine is
+changes on upgrade** (unless you turn on the setting described under "Not
+applying an allow that is wider than written" below). Instead each mistake is
+reported, with what the engine is
 doing with it today and how to fix it:
 
 - an `/admin/status` alert ("Permission policy file has N mistake(s) that let
   it allow MORE than written: rule 3 (package app-notes) key 'rowfilter': the
   engine ignores this key, so this allow applies to every row ...");
 - `policy.findings` in `GET /permissions/status`, one entry per mistake
-  (`index`, `package`, `key`, `message`, `today`, `fix`, `serious`), and a
-  warning for each serious one;
+  (`index`, `package`, `key`, `message`, `today`, `fix`, `serious`, and
+  `applied` on a serious one about an allow rule), and a warning for each
+  serious one;
 - `findings` in `GET /permissions/unshipped`;
 - a `[dbbasic] SERIOUS permission policy mistake, rule N key ...` startup
   line per mistake while permission checks are on;
@@ -258,8 +261,48 @@ the stored file). Fix the rule or remove it in the same save; any other edit
 waits until then. For an ignored `rulez` or `admin_role`, write the `rules` or
 `admin_roles` you meant. Smaller (non-serious) findings never block a save.
 
-Whether a stored rule that can only widen access should instead fail closed
-when read is an owner decision not made yet (docs/dron.md).
+### Not applying an allow that is wider than written
+
+`DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` (default: off; `1`, `true`, `yes`
+or `on` turns it on) changes what the engine does with one kind of serious
+finding. While it is on, **every stored allow rule with a serious finding
+grants nothing**: decisions are made as if the rule were not in the policy.
+That is an allow whose narrowing key (`row_filter`, `collection`, `object_id`,
+`fields`, `denied_fields`, `valid_from`, `expires_at`) is misspelt and so
+ignored, or is null. The own-rows allow with a misspelt `row_filter` then
+shows its users none of the rows, their own included, instead of all of them:
+the engine does not guess what the key was meant to say. Rules written
+correctly in the same policy grant as before.
+
+The rule is not removed. It stays in the file and in `GET /permissions/policy`,
+a save still has to fix or remove it, and a package install that rewrites the
+policy writes the rule back as the file held it. Fix the key as the finding's
+`fix` says and save, and the rule grants what was written.
+
+The finding says which of the two applies, in `today`, in the `/admin/status`
+alert and in the `/permissions/status` warning, and a serious finding on an
+allow rule carries `applied`:
+
+- setting on: "... ; this rule is not applied", `"applied": false`;
+- setting off: "... ; this rule applies more widely than written; set
+  DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS to stop applying it",
+  `"applied": true`.
+
+With the setting off nothing changes: every decision is what it was, and so
+is the policy a package install writes. Rules a package installs carry no
+findings, so they are unaffected either way. If the findings cannot be worked
+out while the setting is on, the policy is treated as one that cannot be read:
+requests are refused the way they are for a policy file that does not parse,
+and `/admin/status` says so.
+
+**Deny rules are never touched by this setting.** A deny with a finding (one
+that can never apply, or one whose dropped key makes it apply more widely) is
+applied, or not, exactly as before, on and off. Whether a deny that never
+applies should also fail closed when read is still the owner's open decision
+(docs/dron.md). The serious findings that are not about a rule (an ignored
+`rules` or `admin_roles` key) are not changed either. The default is off in
+this release and may turn on in a later one; set the variable to `false` to
+keep today's behaviour whatever the default becomes.
 
 Identity subjects can come from trusted headers, the admin token, or DBBASIC
 session tokens. The session tokens are backed by a small local registry:

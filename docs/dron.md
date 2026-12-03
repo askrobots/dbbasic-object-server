@@ -300,10 +300,22 @@ What is still open:
     restore's policy-difference preview. The ones that make the policy allow
     more than written (an ignored key that narrows an allow, a deny that can
     never apply, an ignored `rules` or `admin_roles`) are marked `serious`.
-  - **Still the owner's decision:** whether a stored rule that can only widen
-    access (a deny that never applies, an allow whose filter key was dropped)
-    should fail closed when read, which would change what an existing box
-    does on upgrade. Until then it is reported, never enforced differently.
+  - **An allow that is wider than written can be switched off.** With
+    `DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` on, every stored allow rule
+    with a serious finding (a narrowing key that is ignored or null) grants
+    nothing: decisions are made as if it were absent, while it stays in the
+    file to be fixed. The finding says "this rule is not applied"; with the
+    setting off it says "this rule applies more widely than written; set
+    DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS to stop applying it". The
+    setting is off by default, so an existing box decides as it did on
+    upgrade; the default may turn on in a later release
+    (docs/permissions-model.md).
+  - **Still the owner's decision:** the deny side. A stored deny that never
+    applies (a principal that matches nobody, an expiry that does not parse,
+    a filter that matches no row) also lets the policy allow more than
+    written, and whether it should fail closed when read is not decided. The
+    setting above does not touch deny rules: each is applied, or not, exactly
+    as before, and reported.
 - The exchange envelope is described by `dron-document.schema.json`: the
   envelope's keys and each document kind's body (purchase order, order
   confirmation, invoice, credit note, remittance, receipt, and the control
