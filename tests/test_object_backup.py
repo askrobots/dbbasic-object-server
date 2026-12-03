@@ -474,3 +474,25 @@ def _add_manifest(archive: tarfile.TarFile, *, files: int, bytes_count: int):
     info = tarfile.TarInfo(object_backup.MANIFEST_NAME)
     info.size = len(payload)
     archive.addfile(info, io.BytesIO(payload))
+
+
+def test_restore_does_not_follow_a_symlink_planted_at_its_temp_path(tmp_path):
+    """The restore writes each file through `.<name>.restore.tmp` beside it. A
+    symlink planted there used to be followed, writing the archive's bytes to
+    wherever it pointed -- outside the runtime roots."""
+    objects_dir, data_dir = make_runtime_tree(tmp_path)
+    backup_path = tmp_path / "backup.tar.gz"
+    object_backup.create_runtime_backup(backup_path, objects_dir=objects_dir, data_dir=data_dir)
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched")
+    planted = objects_dir / "site" / ".home.py.restore.tmp"
+    planted.symlink_to(outside)
+
+    object_backup.restore_runtime_backup(
+        backup_path, objects_dir=objects_dir, data_dir=data_dir, overwrite=True,
+    )
+
+    assert outside.read_text() == "untouched"
+    assert not planted.exists() and not planted.is_symlink()
+    assert "status" in (objects_dir / "site" / "home.py").read_text()

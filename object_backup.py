@@ -720,7 +720,11 @@ def _ensure_under(path: Path, root: Path) -> None:
 
 def _write_restored_file(destination: Path, payload: bytes, member: tarfile.TarInfo) -> None:
     temp_path = destination.with_name(f".{destination.name}.restore.tmp")
-    with temp_path.open("wb") as file_obj:
+    # Whatever is at the temp path (a stale temp, or a planted symlink) is
+    # removed, never followed; O_EXCL|O_NOFOLLOW refuses one that reappears.
+    temp_path.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(temp_path, flags, 0o600), "wb") as file_obj:
         file_obj.write(payload)
     temp_path.replace(destination)
     _chmod_from_member(destination, member)
