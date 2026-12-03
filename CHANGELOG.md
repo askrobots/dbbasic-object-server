@@ -20,6 +20,63 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A password-reset link kept working after the password was changed
+
+If an administrator set or removed a person's password after a reset link had
+gone out, for example after a break-in, the link could still choose a new
+password for the rest of its hour. A confirmation link could likewise
+overwrite a password set after it was sent. Every emailed link is now tied to
+the password as it stood when the link was issued and is refused once that
+changes. Links sent before this upgrade stop working; people ask for a new
+one (76f620f). A reset link also served a user whose status was neither active
+nor pending; only those two are served now (48c4872).
+
+### The sign-in lockout could be sidestepped by re-typing the address
+
+Sign-in matches an email address whatever its capitals and surrounding
+spaces, but the lockout counted failed attempts per spelling, so each new
+spelling bought five more guesses. Failures are now counted once per address.
+Sign-in events in the operations log record the address in lower case
+(e64bbbf).
+
+### First-time setup could leave a password behind when it failed
+
+When setup could not end existing sessions it stopped with an error but left
+the new password stored with no user behind it, for whoever next got that id
+to inherit. A failed setup now removes the password and hands the setup code
+back, so trying again works (8019457).
+
+### An account can be disabled, and that now means something
+
+There was no way to disable an account short of editing a file, and a
+disabled account's people kept their sessions, roles and API keys. An
+administrator can now disable and re-enable an account (a route and two
+command-line commands). While it is disabled every request from its people
+is refused, by session or by API key, including people arriving through an
+identity server or a trusted gateway. Their sessions are ended. Their API
+keys are kept and work again when the account is re-enabled, because deleting
+them would break a customer's integrations for good. A missed payment is not
+a disable: remove the account's subscription instead, and the customer can
+still sign in to pay (a76d4d3, 137282d).
+
+### Rolling a package back could bring back a disabled user
+
+Restoring a package to its state before an install also put back the user
+and account files from that moment, so a person disabled since then became
+active again with a working password, and roles removed since came back. A
+package rollback now leaves users and accounts as they are (afc4cfa). It also
+rolled back the permission audit log, erasing the record since the install;
+the audit log is now kept (2d4ba64). A full restore from the command line is
+unchanged. A restore's temporary file could be redirected by a planted link;
+it no longer follows one (b2bedab).
+
+### A sign-in token could be sent to the identity server when it should not
+
+A server that checks sign-ins with an upstream identity server sent it API
+keys that were unknown or revoked here, and still forwarded the caller's
+token when its own session file could not be read. Neither is sent now; an
+unreadable session file is a 503 under enforcement (65b01ee, c917fd8).
+
 ### A hosted server can refuse to start with permission enforcement off
 
 Permission enforcement is a setting, and a lost or mistyped setting brought
