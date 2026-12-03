@@ -289,26 +289,49 @@ def test_worker_pool_live_edit_survives_across_requests_on_same_worker(tmp_path,
 
 
 def test_worker_pool_concurrent_requests_do_not_block_event_loop(tmp_path, monkeypatch):
+    """Two requests must be in flight inside the pool at the same moment.
+
+    Proved with a rendezvous rather than a stopwatch: each handler drops a
+    marker file, then waits for the OTHER handler's marker. That can only be
+    satisfied if both handlers are running at once, so the answer does not
+    depend on how fast the machine is. The deadline below is only how long a
+    handler waits before giving up and reporting that its peer never came
+    (a serial pool, or a blocked event loop, which would never start the
+    second request while the first one waits).
+    """
     root = tmp_path / "objects"
+    marks = tmp_path / "marks"
+    marks.mkdir()
     write_source(
-        root / "basics" / "sleepy.py",
-        "import time\n\ndef GET(request):\n    time.sleep(0.3)\n    return {'ok': True}\n",
+        root / "basics" / "meet.py",
+        "import os, time\n"
+        f"MARKS = {str(marks)!r}\n"
+        "def GET(request):\n"
+        "    me = request.get('query', {}).get('who') or request.get('who')\n"
+        "    me = me[0] if isinstance(me, list) else me\n"
+        "    other = 'b' if me == 'a' else 'a'\n"
+        "    open(os.path.join(MARKS, me), 'w').close()\n"
+        "    deadline = time.monotonic() + 3.5\n"
+        "    while time.monotonic() < deadline:\n"
+        "        if os.path.exists(os.path.join(MARKS, other)):\n"
+        "            return {'ok': True, 'met': True}\n"
+        "        time.sleep(0.005)\n"
+        "    return {'ok': True, 'met': False}\n",
     )
     monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(root))
-    monkeypatch.setenv(object_server.OBJECT_TIMEOUT_SECONDS_ENV, "5")
+    monkeypatch.setenv(object_server.OBJECT_TIMEOUT_SECONDS_ENV, "10")
     monkeypatch.setenv(object_worker_pool.WORKER_POOL_SIZE_ENV, "2")
     monkeypatch.setenv(object_server.MAX_CONCURRENT_EXECUTIONS_ENV, "2")
 
     async def scenario():
-        started = time_module.perf_counter()
-        results = await asyncio.gather(
-            asgi_request("/objects/basics_sleepy"),
-            asgi_request("/objects/basics_sleepy"),
+        return await asyncio.gather(
+            asgi_request("/objects/basics_meet", query_string="who=a"),
+            asgi_request("/objects/basics_meet", query_string="who=b"),
         )
-        elapsed = time_module.perf_counter() - started
-        return results, elapsed
 
-    results, elapsed = run_scenario(scenario)
+    results = run_scenario(scenario)
 
-    assert all(status == 200 and payload == {"ok": True} for status, _, payload in results)
-    assert elapsed < 0.55, f"expected overlap, took {elapsed:.3f}s"
+    assert all(status == 200 for status, _, _ in results), results
+    assert [payload for _, _, payload in results] == [
+        {"ok": True, "met": True}, {"ok": True, "met": True}
+    ], results
