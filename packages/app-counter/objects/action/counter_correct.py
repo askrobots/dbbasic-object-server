@@ -98,6 +98,9 @@ def _post(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to correct a sale."}
+    staff = object_corrections.staff_refusal(access, "action_counter_correct", doing="correct a sale here")
+    if staff:
+        return staff
     settle = text(request.get("settle") or "refund")
     if settle not in ("refund", "credit_note"):
         return {"status": 400, "error": "settle is refund or credit_note."}

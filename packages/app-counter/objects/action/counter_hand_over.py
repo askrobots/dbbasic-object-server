@@ -62,6 +62,9 @@ def _post(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to hand over an order."}
+    staff = object_corrections.staff_refusal(access, "action_counter_hand_over", doing="hand an order over")
+    if staff:
+        return staff
     order = access.get("orders", text(request.get("order_id")))
     if order is None:
         return {"status": 404, "error": "No such order."}

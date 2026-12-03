@@ -86,6 +86,9 @@ def _post(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to void an item."}
+    staff = object_corrections.staff_refusal(access, "action_counter_void", doing="void an item here")
+    if staff:
+        return staff
     line_id = text(request.get("order_line_id"))
     if not line_id:
         return {"status": 400, "error": "order_line_id is required."}

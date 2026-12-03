@@ -12,6 +12,7 @@ cashier, a manager and a customer reach the box.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -68,12 +69,13 @@ def _lines(box, collection, parent_field, parent_id):
     return [row for row in _rows(box, collection) if row.get(parent_field) == parent_id]
 
 
-@pytest.fixture()
-def cafe():
-    with Sandbox(PACKAGES) as box:
+@contextmanager
+def _cafe_box(enforce=True):
+    with Sandbox(PACKAGES, enforce=enforce) as box:
         box.add_user("cara", roles=["cashier"])
         box.add_user("lee", roles=["shift_lead"])
         box.add_user("mo", roles=["manager"])
+        box.add_user("own", roles=["owner"])
         box.add_user("cust")
         _setting(box, "shop.auto_fulfill", "false")
         _put(box, "locations", id="shelf", name="Shelf", location_type="warehouse")
@@ -87,6 +89,12 @@ def cafe():
         for product_id in ("soup", "salad", "tea"):
             _put(box, "stock_moves", product_id=product_id, to_location_id="shelf",
                  quantity="20", reason="purchase", unit_cost_cents="200")
+        yield box
+
+
+@pytest.fixture()
+def cafe():
+    with _cafe_box() as box:
         yield box
 
 
@@ -1071,3 +1079,96 @@ def test_complaints_per_customer_per_month(cafe):
                              {"customer_email": "once@example.test"})
     assert [c["customer"] for c in body["customers"]] == ["once@example.test"]
     assert cafe.call("cara", "POST", "/objects/action_counter_customer_history", {})[0] == 403
+
+
+# --- 10. the action is the grant, so each action checks its own scope ---------------
+#
+# The counter actions write payments, credit notes, refunds and stock moves
+# pointing at records the caller may only read; that is deliberate (see
+# counter_pay's docstring and docs/permissions-model.md "Pointing at a record
+# you may not act on"). So the action, not the relation check, says who it is
+# for and what it may touch. A reviewer showed on 0.8.0 that it did not:
+# with enforcement off a plain user ran them, and a cashier paid draft and
+# void invoices.
+
+
+def _counter_actions():
+    import json
+    manifest = json.loads((ROOT / "packages" / "app-counter" / "dbbasic-package.json")
+                          .read_text(encoding="utf-8"))
+    return sorted(o["id"] for o in manifest["objects"] if o["id"].startswith("action_"))
+
+
+_WRITTEN = ("payments", "refunds", "invoices", "invoice_lines", "order_lines", "orders",
+            "stock_moves", "waste_logs", "remakes", "counter_approvals")
+
+
+def _snapshot(box):
+    import object_collections
+    out = {}
+    for collection in _WRITTEN:
+        try:
+            out[collection] = sorted(
+                (row["id"], object_records.compute_record_rev(row)) for row in _rows(box, collection))
+        except object_collections.CollectionNotFoundError:
+            out[collection] = []
+    return out
+
+
+def _customer_sale(box):
+    """A counter sale whose order, lines and invoice a plain user (cust)
+    owns, as a signed-in customer's own order is: owning them is what let
+    one void and pay with enforcement off."""
+    sale = _sell(box, ("soup", "2"), email="cust@example.test")
+    for collection, rows in (("orders", [_get(box, "orders", sale["order_id"])]),
+                             ("order_lines", _lines(box, "order_lines", "order_id", sale["order_id"])),
+                             ("invoices", [_get(box, "invoices", sale["invoice_id"])])):
+        for row in rows:
+            object_records.update_collection_record(collection, row["id"], {"owner_id": "cust"},
+                                                    base_dir=box.data_dir)
+    return sale
+
+
+@pytest.mark.parametrize("enforce", [True, False], ids=["enforcement-on", "enforcement-off"])
+def test_a_plain_user_is_refused_every_counter_action(enforce):
+    with _cafe_box(enforce) as box:
+        _setting(box, "shop.stock_location", "shelf")
+        sale = _customer_sale(box)
+        line = _lines(box, "order_lines", "order_id", sale["order_id"])[0]
+        _put(box, "invoices", id="own-bill", number="B-1", total_cents="5000",
+             status="sent", owner_id="cust", customer_name="Cust")
+        payloads = {
+            "action_counter_pay": {"invoice_id": "own-bill", "method": "cash"},
+            "action_counter_void": {"order_line_id": line["id"], "reason_code": "customer_error"},
+            "action_counter_correct": {"order_line_id": line["id"], "reason_code": "quality"},
+            "action_counter_remake": {"order_line_id": line["id"], "reason_code": "quality"},
+            "action_counter_waste": {"mode": "count", "product_id": "soup", "quantity": "1",
+                                     "reason_code": "quality"},
+            "action_counter_hand_over": {"order_id": sale["order_id"]},
+            "action_counter_history": {"collection": "orders"},
+            "action_counter_customer_history": {},
+        }
+        # A new action in the package must be added here, with its own check.
+        assert sorted(payloads) == _counter_actions()
+        before = _snapshot(box)
+        for object_id, payload in payloads.items():
+            status, body = box.call("cust", "POST", f"/objects/{object_id}", payload)
+            assert status == 403, (object_id, body)
+        assert _snapshot(box) == before
+        # Staff still run them whichever way enforcement is set.
+        status, body = box.call("cara", "POST", "/objects/action_counter_pay",
+                                {"order_id": sale["order_id"]})
+        assert status == 200 and body["amount_cents"] == 1300, body
+        status, body = box.call("lee", "POST", "/objects/action_counter_history",
+                                {"collection": "orders"})
+        assert status == 200, body
+
+
+def test_a_role_the_rules_do_not_name_for_an_action_is_refused_with_enforcement_off():
+    """The roles come from the installed rules for each action: a cashier
+    runs the till but does not read the history, enforcement or not."""
+    with _cafe_box(enforce=False) as box:
+        assert box.call("cara", "POST", "/objects/action_counter_history",
+                        {"collection": "orders"})[0] == 403
+        assert box.call("cara", "POST", "/objects/action_counter_customer_history", {})[0] == 403
+        assert box.call("admin", "POST", "/objects/action_counter_customer_history", {})[0] == 200

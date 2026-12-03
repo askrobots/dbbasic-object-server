@@ -50,6 +50,9 @@ def POST(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to read customer history."}
+    staff = object_corrections.staff_refusal(access, "action_counter_customer_history", doing="read customer history here")
+    if staff:
+        return staff
     wanted = text(request.get("customer_email")).lower()
     since = text(request.get("since"))[:7]
 

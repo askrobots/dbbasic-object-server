@@ -91,6 +91,9 @@ def _post(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to record waste."}
+    staff = object_corrections.staff_refusal(access, "action_counter_waste", doing="record waste")
+    if staff:
+        return staff
     mode = text(request.get("mode") or "count")
     if mode not in ("count", "weight"):
         return {"status": 400, "error": "mode is count or weight."}

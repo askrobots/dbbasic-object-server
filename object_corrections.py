@@ -45,8 +45,11 @@ void_restatement).
 
 from __future__ import annotations
 
+import dataclasses
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Mapping
+
+import object_permissions
 
 # What a line says was sold. A kitchen note (order_lines.line_note) is an
 # instruction, not a term of the sale, and stays editable. unit_code (what
@@ -606,3 +609,43 @@ def approval_refusal(approval: Mapping[str, Any] | None, *, kind: str, order_lin
     if text(approval.get("owner_id")) == text(caller):
         return "An approval is given by somebody other than the person asking for it."
     return None
+
+
+# --- who may run a counter action ----------------------------------------------------
+#
+# The counter actions write payments, refunds, credit notes and stock moves
+# that point at records the caller may only read, while those rows' relations
+# declare `requires update`. That is deliberate: the action is the grant
+# (docs/permissions-model.md "Pointing at a record you may not act on"), so
+# the action, not the relation check, has to say who it is for. The server
+# asks the execute rule only with enforcement on; with it off, every
+# signed-in user reached every counter action (a plain user recorded waste
+# with a stock move and paid an invoice they owned). So each action asks
+# itself, from the rules that already name its roles.
+
+
+def staff_refusal(access: Any, object_id: str, *, doing: str) -> dict | None:
+    """None when the caller may run ``object_id`` by role, else a 403 answer.
+
+    Asked of the installed policy, but only of its role grants: the rules
+    that give a role execute on this object (app-counter's permissions name
+    them), an admin, and every deny. A public or registered grant, the
+    access mode and the owner fallback do not count, so this holds whatever
+    the server's enforcement setting and the box's access mode are. An
+    unreadable policy refuses.
+    """
+    policy = getattr(access, "policy", None)
+    if policy is None or not getattr(access, "signed_in", False):
+        return {"status": 403, "error": f"Only the shop's staff {doing}."}
+    by_role = dataclasses.replace(
+        policy, access_mode="role_based",
+        rules=tuple(rule for rule in policy.rules
+                    if rule.effect == "deny" or rule.principal.startswith("role:")))
+    try:
+        decision = object_permissions.check_permission(
+            access.subject, "execute", policy=by_role, object_id=object_id)
+    except (TypeError, ValueError):
+        return {"status": 403, "error": f"Only the shop's staff {doing}."}
+    if decision.allowed:
+        return None
+    return {"status": 403, "error": f"Only the shop's staff {doing}."}

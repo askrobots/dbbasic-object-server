@@ -48,6 +48,9 @@ def POST(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to read the history."}
+    staff = object_corrections.staff_refusal(access, "action_counter_history", doing="read the counter history")
+    if staff:
+        return staff
     collection = text(request.get("collection"))
     if collection not in SHOP_COLLECTIONS:
         return {"status": 400, "error": ("collection is one of: " + ", ".join(SHOP_COLLECTIONS) + ".")}

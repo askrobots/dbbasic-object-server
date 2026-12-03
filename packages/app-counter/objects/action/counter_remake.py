@@ -63,6 +63,9 @@ def _post(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to record a remake."}
+    staff = object_corrections.staff_refusal(access, "action_counter_remake", doing="record a remake")
+    if staff:
+        return staff
     line = access.get("order_lines", text(request.get("order_line_id")))
     if line is None:
         return {"status": 404, "error": "No such order line."}

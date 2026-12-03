@@ -43,6 +43,9 @@ def _post(request):
     access = object_access.Access(request.get("_identity"), base_dir=base)
     if not access.signed_in:
         return {"status": 401, "error": "Sign in to take a payment."}
+    staff = object_corrections.staff_refusal(access, "action_counter_pay", doing="take a payment here")
+    if staff:
+        return staff
     invoice = None
     if text(request.get("invoice_id")):
         invoice = access.get("invoices", text(request.get("invoice_id")))
