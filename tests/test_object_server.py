@@ -414,6 +414,7 @@ def test_identity_user_password_set_replace_and_remove(tmp_path, monkeypatch):
         "user_id": "u_7",
         "operation": "created",
         "updated_at": set_payload["updated_at"],
+        "sessions_revoked": 0,
     }
     assert "password" not in json.dumps(set_payload)
     assert replace_status == 200
@@ -1390,6 +1391,14 @@ def test_admin_role_session_matches_admin_token_across_gated_surfaces(tmp_path, 
         body=json.dumps({"user_id": "dan", "email": "dan@example.com", "roles": ["admin"]}).encode(),
         headers=auth_headers(),
     )
+    # The password route targets another user: setting dan's password with
+    # the admin token would (rightly) end dan's session, the one under test.
+    request(
+        "/identity/users",
+        method="POST",
+        body=json.dumps({"user_id": "erin"}).encode(),
+        headers=auth_headers(),
+    )
     session_token, _ = create_identity_session({"user_id": "dan", "label": "parity"})
 
     identities = {
@@ -1471,7 +1480,7 @@ def test_admin_role_session_matches_admin_token_across_gated_surfaces(tmp_path, 
         ),
         (
             "POST",
-            "/admin/identity/users/dan/password",
+            "/admin/identity/users/erin/password",
             "",
             lambda label: {"password": f"parity password {label}"},
         ),

@@ -423,7 +423,9 @@ def reset_password(
     Raises SignupError for a password that won't do -- before the link is
     used, so the person can try again with the same link. Every session the
     user had is revoked: whoever knew the old password is signed out. A
-    pending user becomes active, since the link proved they hold the mailbox."""
+    pending user becomes active, since the link proved they hold the mailbox.
+    If the password is written but the sessions cannot be ended, this raises
+    object_credentials.SessionRevocationError (the link is used up by then)."""
     password = check_password(password)
     if peek_token(token, PASSWORD_RESET, base_dir=base_dir, now=now) is None:
         return None
@@ -433,8 +435,8 @@ def reset_password(
     user = _activate_if_pending(row, base_dir=base_dir, now=now)
     if user is None:
         return None
-    object_credentials.set_password(user["user_id"], password, base_dir=base_dir)
-    object_identity.revoke_user_sessions(user["user_id"], base_dir=base_dir, now=now)
+    # set_password also ends every session the user had (object_credentials)
+    object_credentials.set_password(user["user_id"], password, base_dir=base_dir, now=now)
     return user
 
 

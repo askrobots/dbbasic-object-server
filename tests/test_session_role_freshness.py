@@ -332,14 +332,16 @@ def test_a_password_reset_by_link_ends_sessions_but_not_keys(data):
     assert who(key) == ("bob", ["staff"])
 
 
-def test_an_admin_password_change_ends_nothing(data):
-    """Unchanged, recorded here: setting a password through the admin route
-    revokes no session and no key (an open question, not decided here)."""
+def test_an_admin_password_change_ends_sessions_but_not_keys(data):
+    """Decided since: setting a password through the admin route ends the
+    user's sessions like a reset link does, and leaves keys alone
+    (tests/test_password_change_ends_sessions.py covers every path)."""
     add_user("bob", ["staff"])
     session, key = new_session("bob"), new_key("bob")
     status, _ = call("POST", "/identity/users/bob/password", {"password": "a-long-new-password-2"}, admin=True)
     assert status == 200
-    assert who(session) == ("bob", ["staff"]) and who(key) == ("bob", ["staff"])
+    assert who(session) == (None, [])
+    assert who(key) == ("bob", ["staff"])
 
 
 # ---- the annoying direction: granting access ------------------------------

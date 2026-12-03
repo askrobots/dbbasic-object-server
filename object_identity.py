@@ -748,10 +748,18 @@ def revoke_user_sessions(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
+    keep_session_id: str | None = None,
 ) -> int:
-    """Revoke every unrevoked session of one user; return how many."""
+    """Revoke every unrevoked session of one user; return how many.
+
+    keep_session_id spares that one session, and only if it is this user's:
+    a user changing their own password stays signed in where they are.
+    """
     return _revoke_sessions_where(
-        lambda session: session.user_id == user_id, base_dir=base_dir, now=now
+        lambda session: session.user_id == user_id
+        and not (keep_session_id and session.session_id == keep_session_id),
+        base_dir=base_dir,
+        now=now,
     )
 
 

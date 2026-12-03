@@ -1947,7 +1947,7 @@ async def _handle_identity_user(
         if "/" in target_user_id or not target_user_id:
             await _send_json(send, {"status": "error", "error": "Invalid user id"}, status=400)
             return
-        await _handle_identity_user_password(send, method, target_user_id, body)
+        await _handle_identity_user_password(send, method, target_user_id, body, headers)
         return
 
     target_user_id, _, action = user_id.partition("/")
@@ -2074,7 +2074,20 @@ async def _handle_identity_user_password(
     method: str,
     user_id: str,
     body: bytes,
+    headers: dict[str, str],
 ) -> None:
+    """Set (POST) or remove (DELETE) one user's password; admin only.
+
+    Either ends the user's sessions (object_credentials does it, for every
+    path that writes a password). The one exception: a signed-in admin
+    changing their OWN password keeps the session the request came with, so
+    the page they are on keeps working; every other session of theirs ends.
+    With the admin token, or for another user, every session ends. API keys
+    are not touched. If the password is written but the sessions cannot be
+    ended the answer is a 500 saying exactly that, never "ok".
+    """
+    actor_session = _current_identity_session(headers)
+    actor = actor_session.user_id if actor_session is not None else "admin_token"
     try:
         user = object_identity.get_user(user_id, base_dir=_data_dir())
     except object_identity.InvalidIdentityPayloadError as exc:
@@ -2092,7 +2105,11 @@ async def _handle_identity_user_password(
                 user["user_id"],
                 password,
                 base_dir=_data_dir(),
+                keep_session_id=_own_session_id(actor_session, user["user_id"]),
             )
+        except object_credentials.SessionRevocationError as exc:
+            await _send_password_sessions_not_ended(send, exc, user["user_id"], actor, "set")
+            return
         except object_credentials.InvalidPasswordError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
@@ -2103,6 +2120,13 @@ async def _handle_identity_user_password(
             await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
             return
 
+        _append_ops_auth_event(
+            "user_password_set",
+            identifier=result["user_id"],
+            user_id=actor,
+            method="admin_session" if actor_session is not None else "admin_token",
+            label=f"operation={result['operation']} sessions_revoked={result['sessions_revoked']}",
+        )
         await _send_json(
             send,
             {
@@ -2110,13 +2134,21 @@ async def _handle_identity_user_password(
                 "user_id": result["user_id"],
                 "operation": result["operation"],
                 "updated_at": result["updated_at"],
+                "sessions_revoked": result["sessions_revoked"],
             },
         )
         return
 
     if method == "DELETE":
         try:
-            removed = object_credentials.remove_password(user["user_id"], base_dir=_data_dir())
+            removed = object_credentials.remove_password(
+                user["user_id"],
+                base_dir=_data_dir(),
+                keep_session_id=_own_session_id(actor_session, user["user_id"]),
+            )
+        except object_credentials.SessionRevocationError as exc:
+            await _send_password_sessions_not_ended(send, exc, user["user_id"], actor, "removed")
+            return
         except object_credentials.InvalidPasswordError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
@@ -2124,6 +2156,13 @@ async def _handle_identity_user_password(
             await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
             return
 
+        if removed:
+            _append_ops_auth_event(
+                "user_password_removed",
+                identifier=user["user_id"],
+                user_id=actor,
+                method="admin_session" if actor_session is not None else "admin_token",
+            )
         await _send_json(
             send,
             {
@@ -2135,6 +2174,37 @@ async def _handle_identity_user_password(
         return
 
     await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+
+
+def _own_session_id(
+    actor_session: object_identity.IdentitySession | None, target_user_id: str
+) -> str | None:
+    """The caller's session id when they are changing their own password, else None."""
+    if actor_session is not None and actor_session.user_id == target_user_id:
+        return actor_session.session_id
+    return None
+
+
+async def _send_password_sessions_not_ended(
+    send, exc: Exception, user_id: str, actor: str, operation: str
+) -> None:
+    _append_ops_auth_event(
+        "user_password_sessions_not_ended",
+        identifier=user_id,
+        user_id=actor,
+        label=f"password {operation}; revoking the user's sessions failed",
+    )
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "code": "password_sessions_not_ended",
+            "error": str(exc),
+            "user_id": user_id,
+            "password_changed": True,
+        },
+        status=500,
+    )
 
 
 async def _handle_identity_sessions(
@@ -3116,6 +3186,16 @@ async def _handle_verify_email(send, method: str, query: dict[str, str], body: b
     except object_signup.SignupError as exc:
         await _send_confirm_page(send, token, error=str(exc), display_name=form.get("display_name") or "", status=400)
         return
+    except object_credentials.SessionRevocationError as exc:
+        # A pending user has no session that works, but the sessions file
+        # could not be written: report it, never a silent half-done signup.
+        _append_ops_auth_event("password_set_sessions_not_ended", user_id=exc.user_id, method="verify_link",
+                               label="signup password set; revoking the user's sessions failed")
+        inner = """<div class="panel"><h1>Confirm your email</h1>
+<p class="error">Something went wrong finishing your sign-up. Tell the person who runs this server.</p>
+<p class="links"><a href="/login">Sign in</a></p></div>"""
+        await _send_auth_page(send, "Confirm your email", inner, status=500)
+        return
     if user is None:
         await _send_confirm_link_problem(send, expired)
         return
@@ -3229,6 +3309,17 @@ async def _handle_password_reset_confirm(send, method: str, query: dict[str, str
         user = object_signup.reset_password(token, form.get("password"), base_dir=_data_dir())
     except object_signup.SignupError as exc:
         await _send_new_password_page(send, token, error=str(exc), status=400)
+        return
+    except object_credentials.SessionRevocationError as exc:
+        # The new password is saved; the old sessions could not be ended.
+        # Say so plainly (and log it) rather than "done" or a bare 500.
+        _append_ops_auth_event("password_reset_sessions_not_ended", user_id=exc.user_id, method="reset_link",
+                               label="password reset; revoking the user's sessions failed")
+        inner = """<div class="panel"><h1>Choose a new password</h1>
+<p class="error">Your new password is saved, but we couldn't sign you out of your other sessions.
+Anyone signed in with your old password may still be signed in. Tell the person who runs this server.</p>
+<p class="links"><a href="/login">Sign in</a></p></div>"""
+        await _send_auth_page(send, "Choose a new password", inner, status=500)
         return
     if user is None:
         await _send_link_problem_page(send, "Choose a new password", expired, http_api_contract.PASSWORD_RESET_PATH, "Send a new link")

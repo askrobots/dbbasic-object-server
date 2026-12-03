@@ -680,9 +680,22 @@ a hand edit of the file:
 | user's row deleted | refused on the next request and ended | refused on the next request and deleted |
 | user re-enabled, or re-created with the same id | old sessions stay ended: sign in again | old keys stay deleted: mint new ones |
 | password reset by emailed link | every session revoked | not touched |
-| password set or removed by an admin | not touched | not touched |
+| password set, changed or removed by an admin (HTTP route or CLI) | every session revoked | not touched |
+| an admin changing or removing their own password with their session | every session revoked except the one making the request | not touched |
+| first password (signup confirmation, first-time setup, `create-superuser`) | nothing to revoke | not touched |
 
-"Ended" happens when the credential is next presented. The status and
+Password changes revoke at the moment of the change, in the one function
+that writes the password (`object_credentials`), so it does not depend on
+enforcement or on which route or tool did it. If the new password is saved
+but the sessions cannot be ended, the change is reported as a failure (HTTP
+`500 password_sessions_not_ended`, CLI exit 1), not success; setting the
+password again retries. API keys are a separate credential and survive a
+password change. If the account may be compromised, a new password is not
+enough on its own: revoke the user's keys
+(`DELETE /identity/users/{id}/api-keys/{key_id}`) or disable the user
+(`PUT /identity/users/{id}/status` or `/offboard`, which end sessions and delete keys).
+
+"Ended" for the other rows happens when the credential is next presented. The status and
 offboard routes revoke everything at once anyway; a status or deletion made
 outside them is refused immediately and ended at first use. One gap follows
 from that: a user deleted and re-created with the same id before an old

@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         help="read the password from stdin instead of prompting",
     )
 
-    set_password = subcommands.add_parser("set-password", help="set or replace a user password")
+    set_password = subcommands.add_parser("set-password", help="set or replace a user password; ends their sessions, keeps API keys")
     set_password.add_argument("--user-id", required=True)
     set_password.add_argument(
         "--password-stdin",
@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         help="read the password from stdin instead of prompting",
     )
 
-    remove_password = subcommands.add_parser("remove-password", help="remove a user password")
+    remove_password = subcommands.add_parser("remove-password", help="remove a user password; ends their sessions, keeps API keys")
     remove_password.add_argument("--user-id", required=True)
 
     list_accounts = subcommands.add_parser("list-accounts", help="list accounts")
@@ -111,14 +111,17 @@ def main(argv: list[str] | None = None) -> int:
             object_identity.get_user(args.user_id, base_dir=base_dir)
             password = _read_password(password_stdin=args.password_stdin)
             result = object_credentials.set_password(args.user_id, password, base_dir=base_dir)
-            print(f"Password {result['operation']} for user {result['user_id']}")
+            print(
+                f"Password {result['operation']} for user {result['user_id']}; "
+                f"{result['sessions_revoked']} session(s) signed out (API keys unchanged)"
+            )
             return 0
 
         if args.command == "remove-password":
             object_identity.get_user(args.user_id, base_dir=base_dir)
             removed = object_credentials.remove_password(args.user_id, base_dir=base_dir)
             print(
-                f"Password removed for user {args.user_id}"
+                f"Password removed for user {args.user_id}; their sessions were signed out (API keys unchanged)"
                 if removed
                 else f"User {args.user_id} had no password"
             )
@@ -151,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 print(f"{len(users)} user(s)")
             return 0
-    except (ValueError, LookupError) as exc:
+    except (ValueError, LookupError, object_credentials.SessionRevocationError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

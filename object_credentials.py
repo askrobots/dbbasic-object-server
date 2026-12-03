@@ -5,6 +5,15 @@ from users.tsv, so user API payloads can never include credential material.
 Hashes use scrypt from the standard library and verification is constant-time.
 The credentials file is written with owner-only permissions and belongs to the
 runtime data directory, which stays out of source control.
+
+Every write of a password -- set, replace or remove, from any caller -- ends
+the user's sessions here, after the credential is written: whoever signed in
+with the old password is signed out (object_identity.revoke_user_sessions, the
+same revocation the reset link always used). It lives in these two functions,
+not in their callers, so a new way of setting a password cannot forget it.
+API keys are left alone: a key is a separate credential, not derived from the
+password. If the account was compromised, revoke its keys too, or disable the
+user (which ends sessions and deletes keys).
 """
 
 from __future__ import annotations
@@ -18,8 +27,9 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
+import object_identity
 from object_versions import DEFAULT_DATA_DIR
 
 IDENTITY_DIR = "identity"
@@ -45,6 +55,26 @@ _FILE_LOCKS_LOCK = threading.Lock()
 
 class InvalidPasswordError(ValueError):
     """Raised when a password payload is not usable."""
+
+
+class SessionRevocationError(RuntimeError):
+    """The password was written but the user's sessions could not be ended.
+
+    Deliberately not an OSError/ValueError: callers treat those as "nothing
+    changed", and here something did. The new password is in force (rolling
+    back would reinstate the old one, which may be the one that leaked);
+    sessions signed in with the old one may still work. Writing the password
+    again retries the revocation.
+    """
+
+    def __init__(self, user_id: str, cause: BaseException) -> None:
+        super().__init__(
+            f"The password for user {user_id} was changed, but their existing sessions "
+            f"could not be ended ({cause.__class__.__name__}: {cause}). Anyone signed in "
+            "with the old password may still be signed in. Fix the sessions file and set "
+            "the password again, or disable the user."
+        )
+        self.user_id = user_id
 
 
 @dataclass(frozen=True)
@@ -88,8 +118,14 @@ def set_password(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
-) -> dict[str, str]:
-    """Create or replace one user's password hash and return safe metadata."""
+    keep_session_id: str | None = None,
+) -> dict[str, Any]:
+    """Create or replace one user's password hash and return safe metadata.
+
+    Then end every session of the user except keep_session_id (the caller's
+    own session when users change their own password, so the page they are on
+    keeps working). Raises SessionRevocationError if that fails.
+    """
     normalized_user_id = _required_user_id(user_id)
     password_hash = hash_password(password)
     timestamp = _format_timestamp(now or _now())
@@ -108,10 +144,14 @@ def set_password(
         )
         _write_credentials(path, credentials)
 
+    sessions_revoked = _end_sessions(
+        normalized_user_id, base_dir=base_dir, now=now, keep_session_id=keep_session_id
+    )
     return {
         "user_id": normalized_user_id,
         "operation": "replaced" if existing is not None else "created",
         "updated_at": timestamp,
+        "sessions_revoked": sessions_revoked,
     }
 
 
@@ -147,8 +187,13 @@ def remove_password(
     user_id: str,
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+    keep_session_id: str | None = None,
 ) -> bool:
-    """Delete one user's stored hash; return whether one existed."""
+    """Delete one user's stored hash; return whether one existed.
+
+    When one existed, end the user's sessions as set_password does.
+    """
     normalized_user_id = _required_user_id(user_id)
     path = credentials_path(base_dir)
     with _file_lock(path):
@@ -157,7 +202,24 @@ def remove_password(
         if existing is None:
             return False
         _write_credentials(path, credentials)
+    _end_sessions(normalized_user_id, base_dir=base_dir, now=now, keep_session_id=keep_session_id)
     return True
+
+
+def _end_sessions(
+    user_id: str,
+    *,
+    base_dir: Path | str,
+    now: datetime | None,
+    keep_session_id: str | None,
+) -> int:
+    """Revoke the user's sessions after a password write; never half-silently."""
+    try:
+        return object_identity.revoke_user_sessions(
+            user_id, base_dir=base_dir, now=now, keep_session_id=keep_session_id
+        )
+    except Exception as exc:  # noqa: BLE001 -- any failure here must be reported
+        raise SessionRevocationError(user_id, exc) from exc
 
 
 def has_password(

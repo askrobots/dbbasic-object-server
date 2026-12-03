@@ -723,8 +723,9 @@ trail, not a permanent audit record.
 Users can have one password credential for browser/password login. Hashes are
 stored separately from user records under `data/identity/credentials.tsv`
 (scrypt, owner-only file permissions), so user payloads never include
-credential material. Both routes are admin-token gated, and the admin alias
-form works through the reverse proxy for Scroll:
+credential material. Both routes are admin gated (the admin token, or an
+admin-role session when `DBBASIC_ENABLE_SESSION_ADMIN_GATES=true`), and the
+admin alias form works through the reverse proxy for Scroll:
 
 ```http
 POST /identity/users/{user_id}/password
@@ -737,9 +738,10 @@ Content-Type: application/json
 {"password": "at least 8 characters"}
 ```
 
-Response returns only `user_id`, `operation` (`created` or `replaced`), and
-`updated_at` — never the password or hash. `DELETE` on the same paths removes
-the credential:
+Response returns only `user_id`, `operation` (`created` or `replaced`),
+`updated_at` and `sessions_revoked` — never the password or hash. `DELETE` on
+the same paths removes the credential (`{"status": "ok", "user_id": ...,
+"removed": true|false}`):
 
 ```http
 DELETE /identity/users/{user_id}/password
@@ -748,6 +750,38 @@ Authorization: Token <admin-token>
 ```
 
 Unknown users return `404`. Passwords must be 8 to 1024 characters.
+
+Setting, replacing or removing a password ends every session the user holds,
+whoever was signed in with the old password included, at once and whether or
+not enforcement is on. The same holds for the CLI (`set-password`,
+`remove-password`) and the reset link; it is done where the password is
+written, so every path does it. One exception: an admin changing or removing
+their **own** password with their own session (`Authorization: Bearer` or the
+session cookie) keeps that one session and loses the others. With the admin
+token, or for another user, every session ends. Removing a password that was
+not set ends nothing.
+
+API keys are not touched: a key is a separate credential, and the reset link
+leaves keys alone too. If the account may be compromised, also revoke its keys
+(`DELETE /identity/users/{user_id}/api-keys/{key_id}`) or disable the user
+(`PUT /identity/users/{user_id}/status`, or `POST .../offboard`), which ends
+sessions and deletes keys.
+
+If the password is written but the sessions cannot be ended (for example
+`sessions.tsv` cannot be written), the answer is `500` and never `ok`:
+
+```json
+{"status": "error", "code": "password_sessions_not_ended", "user_id": "u_7",
+ "password_changed": true, "error": "The password for user u_7 was changed, but ..."}
+```
+
+The new password stays in force (rolling back would restore the old one);
+fix the sessions file and send the request again, which retries the
+revocation, or disable the user. Ops events (`GET /admin/ops?kind=auth`):
+`user_password_set` (label `operation=... sessions_revoked=N`),
+`user_password_removed`, and `user_password_sessions_not_ended` on that
+failure, each with the target as `identifier` and the acting admin as
+`user_id`.
 
 ### Identity Sessions
 
@@ -1018,6 +1052,9 @@ What happens:
   form the same way as the ordinary case.
 - A reset sets the new password, revokes every session the user had, and ends
   the login lockout's run of failures. Disabled users are never sent a link.
+  If the password is saved but the sessions cannot be revoked, the page says
+  so with a `500` (event `password_reset_sessions_not_ended`) instead of
+  redirecting as if it worked.
 - Limits, all failing closed: 5 signups and 10 reset requests per IP per hour,
   and 3 emails per address per hour. Cross-site form posts are refused.
 
