@@ -693,8 +693,10 @@ class _FakeWorker:
 
     gate = None
     made: list = []
+    started: list = []  # one entry per construction begun, including any held at the gate
 
     def __init__(self, config, launched=False):
+        _FakeWorker.started.append(None)
         if _FakeWorker.gate is not None:
             assert _FakeWorker.gate.wait(10)
         self.config_key = json.dumps(config, sort_keys=True)
@@ -715,6 +717,7 @@ def _fake_pool(monkeypatch, size):
     monkeypatch.setattr(object_sandbox, "_Worker", _FakeWorker)
     monkeypatch.setattr(object_sandbox, "_boot_config", lambda: {"t": "boot", "separated": True})
     _FakeWorker.made = []
+    _FakeWorker.started = []
     _FakeWorker.gate = threading.Event()
     return object_sandbox._SandboxPool()
 
@@ -752,7 +755,12 @@ def test_a_refill_in_flight_at_shutdown_leaves_no_spare_behind(monkeypatch):
     pool.acquire()
     assert _wait_for(lambda: len(pool._idle) == 1)
     _FakeWorker.gate.clear()
-    pool.acquire()  # the refill thread is now blocked starting a spare
+    pool.acquire()
+    # Wait until the refill thread really is blocked starting a spare: it is a
+    # new thread, and shutting down before it first looked at the pool made it
+    # return without starting one (a GIL build usually ran it at once; a
+    # free-threaded one lets the test thread race ahead).
+    assert _wait_for(lambda: len(_FakeWorker.started) == 3)
     pool.shutdown()
     _FakeWorker.gate.set()
     assert _wait_for(lambda: all(w.killed for w in _FakeWorker.made[2:]) and len(_FakeWorker.made) == 3)
