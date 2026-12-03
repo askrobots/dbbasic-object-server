@@ -102,3 +102,45 @@ def test_install_sh_installs_the_scheduler_extra_for_the_daemon_unit_it_creates(
     assert match, installs[0]
     assert set(match.group(1).split(",")) == set(IMAGE_EXTRAS)
     assert "dbbasic-object-daemon.service" in text
+
+
+# The optional `tools` stage: the third-party libraries objects ported from older servers import.
+TOOLS_PACKAGES = ("pillow", "pyyaml", "requests", "markdown")
+
+
+def _tools_requirements(dockerfile_text):
+    """The quoted requirements the `tools` stage pip-installs."""
+    joined = re.sub(r"\\\n", " ", dockerfile_text)
+    stage = re.search(r"^FROM\s+\S+\s+AS\s+tools\s*$(.*?)(?=^FROM\s|\Z)", joined,
+                      re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    assert stage, "the Dockerfile has no `tools` stage"
+    installs = [line for line in stage.group(1).splitlines()
+                if line.lstrip().startswith("RUN") and "pip install" in line]
+    return [req for line in installs for req in re.findall(r'"([^"]+)"', line)]
+
+
+def test_the_tools_stage_installs_every_expected_package_exactly_pinned():
+    installed = _tools_requirements((REPO_ROOT / "Dockerfile").read_text())
+    names = {}
+    for req in installed:
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)==\d+(\.\d+)*", req)
+        assert match, f"tools-stage requirement {req!r} is not pinned with =="
+        names[match.group(1).lower()] = req
+    assert sorted(names) == sorted(TOOLS_PACKAGES)
+
+
+def test_the_tools_stage_check_fails_when_markdown_is_missing_or_unpinned():
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    pin = next(req for req in _tools_requirements(dockerfile) if req.startswith("markdown=="))
+    without = dockerfile.replace(f' "{pin}"', "")
+    assert without != dockerfile
+    assert not any(req.startswith("markdown") for req in _tools_requirements(without))
+    # the default image stays stdlib-only plus the server extras: markdown is in the tools stage only
+    assert not any(req.startswith("markdown") for req in _dockerfile_requirements(dockerfile))
+
+
+def test_the_docker_doc_names_every_tools_package():
+    text = (REPO_ROOT / "docs" / "docker-deployment.md").read_text()
+    section = text.split("## Optional Tools Image", 1)[1].split("\n## ", 1)[0]
+    for name in TOOLS_PACKAGES:
+        assert f"`{name}`" in section, name

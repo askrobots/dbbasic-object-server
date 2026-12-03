@@ -330,9 +330,11 @@ and the timeout are unchanged. Set the pool to `0` to turn it off; see
 
 The default image is the server (the server itself is stdlib-only; the image
 adds just `uvicorn`, `websockets` and `croniter`). Objects ported from older
-servers sometimes import a few third-party libraries (images, YAML, HTTP).
-For those, build the `tools` target, which adds pinned `pillow`, `pyyaml` and
-`requests` on top of the same server (about 40 MB more):
+servers sometimes import a few third-party libraries (images, YAML, HTTP,
+Markdown). For those, build the `tools` target, which adds pinned `pillow`,
+`pyyaml`, `requests` and `markdown` on top of the same server (about 40 MB
+more). An object that imports one of them on the default image answers 500
+`No module named '...'`:
 
 ```bash
 docker build --target tools -t dbbasic-object-server:tools .

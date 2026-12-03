@@ -114,7 +114,7 @@ ENTRYPOINT ["/usr/local/bin/dbbasic-entrypoint"]
 CMD ["uvicorn", "object_server:app", "--host", "0.0.0.0", "--port", "8001"]
 
 # Optional "tools" image: the same server plus the few third-party libraries
-# that ported tool objects import (image work, YAML, HTTP). The server itself
+# that ported tool objects import (image work, YAML, HTTP, Markdown). The server itself
 # stays stdlib-only; build this only if you run such objects:
 #   docker build --target tools -t dbbasic-object-server:tools .
 # Heavy OCR/ML stacks (tesseract, paddle, easyocr, opencv) are deliberately not
@@ -122,7 +122,7 @@ CMD ["uvicorn", "object_server:app", "--host", "0.0.0.0", "--port", "8001"]
 FROM app AS tools
 USER root
 RUN python -m pip install --no-cache-dir \
-        "pillow==12.0.0" "pyyaml==6.0.3" "requests==2.32.5"
+        "pillow==12.0.0" "pyyaml==6.0.3" "requests==2.32.5" "markdown==3.10.2"
 
 # The default image (`docker build .`, docker-compose.yml) is the stdlib-only
 # server above: Docker builds the LAST stage unless told otherwise.
