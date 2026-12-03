@@ -56,6 +56,16 @@ _NEEDS_UNSAFE_DEV = (_object_sandbox.landlock_abi() < _object_sandbox.MIN_LANDLO
                      or _object_sandbox.launcher_info() is None)
 
 
+# Settings a deployed box (or its container image) exports. A test that
+# inherits one reads that box's objects, packages or admin token instead of
+# its own: seven tests failed that way inside the Docker image and passed
+# everywhere else. Cleared once, here, before any test or fixture runs: a
+# test or a module-scoped fixture that wants one sets it itself, and a
+# per-test delenv would take a module-scoped fixture's value away.
+for _name in ("DBBASIC_OBJECTS_DIR", "DBBASIC_PACKAGES_DIR", "DBBASIC_ADMIN_TOKEN"):
+    os.environ.pop(_name, None)
+
+
 @pytest.fixture(autouse=True)
 def isolated_default_data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path / "data"))
