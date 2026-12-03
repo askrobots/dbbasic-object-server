@@ -11301,58 +11301,6 @@ async def _apply_before_write_hook(
     return final
 
 
-async def _send_unique_violation(send, exc: object_records.UniqueConstraintError) -> None:
-    """409 for a write refused by a schema `unique` constraint.
-
-    Names the constraint (its fields and scope) so a client can say which
-    input to change. Deliberately not the id of the record that holds the
-    key (exc.existing_id): the caller may not be allowed to read it, and
-    "that key is taken" is already everything uniqueness has to disclose.
-    """
-    await _send_json(
-        send,
-        {
-            "status": "error",
-            "error": str(exc),
-            "code": "unique_violation",
-            "fields": exc.fields,
-            "scope": exc.scope,
-        },
-        status=409,
-    )
-
-
-async def _send_check_refused(send, exc: object_records.CheckRefusedError) -> None:
-    """The answer for a write a schema `locked_checks` entry refused (409
-    `check_refused`, or the 4xx the check chose), could not decide (503
-    `check_unavailable`: retry), or that broke its contract (500
-    `check_failed`). `check` names the entry. The message is the check's own
-    sentence: it was written for the person whose write it refuses."""
-    await _send_json(
-        send,
-        {"status": "error", "error": str(exc), "code": exc.code, "check": exc.check},
-        status=exc.status,
-    )
-
-
-async def _send_record_locked(send, exc: object_records.RecordLockedError) -> None:
-    """409 for an update or delete refused by a schema `locked_when` rule.
-
-    `fields` are the frozen fields the update tried to change (empty for a
-    delete), so a form can mark them rather than only failing the save.
-    """
-    await _send_json(
-        send,
-        {
-            "status": "error",
-            "error": str(exc),
-            "code": "record_locked",
-            "fields": exc.fields,
-        },
-        status=409,
-    )
-
-
 async def _delete_allowed_by_hook(
     send,
     headers: dict[str, str],
@@ -11644,10 +11592,14 @@ def _unique_refusal(exc):
 
 
 def _check_refusal(exc):
+    # A schema `locked_checks` entry refused (409 check_refused, or the 4xx
+    # the check chose), could not decide (503 check_unavailable: retry), or
+    # broke its contract (500 check_failed). The message is the check's own.
     return exc.status, {"status": "error", "error": str(exc), "code": exc.code, "check": exc.check}
 
 
 def _locked_refusal(exc):
+    # `fields`: the frozen fields the update tried to change (empty for a delete).
     return 409, {"status": "error", "error": str(exc), "code": "record_locked", "fields": exc.fields}
 
 
