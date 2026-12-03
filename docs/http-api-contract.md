@@ -1703,6 +1703,18 @@ claim it without re-reading each candidate first.
   discloses nothing about the value.
 - `DBBASIC_ENABLE_CONCURRENCY=false` turns the feature off: preconditions
   are ignored (never a 409) and `revs` is omitted from list payloads.
+- The server sets its own precondition on every `PUT` and `DELETE` of a
+  record (and the file routes that change one: `DELETE /api/files/{id}`,
+  WebDAV `PUT`, `MOVE`, `COPY` and `DELETE`), whatever the caller sends and
+  whatever `DBBASIC_ENABLE_CONCURRENCY` says. Permission, the owner check,
+  field permissions, relation `requires` and the pre-write hook are
+  decided on the record as read before the write lock; if the record under
+  the lock is not that one (someone else wrote it in between), the write is
+  refused with the same **409** `"code": "conflict"`, nothing is written,
+  and the error says `Record {collection}/{id} changed while this request
+  was being checked; read it again and retry.` A retry is decided on the
+  record as it now is, so it may then be refused for a different reason
+  (a `403` if the record was given to someone else).
 
 ## Object List
 

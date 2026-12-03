@@ -153,7 +153,7 @@ answer. Storage writers never run hooks.
 | U8 | `hooks.before_write` (action `update`, with `existing` and `changes`) | as create step 7 |
 | U9 | Storage: an `id` in the body that differs from the URL's | `400 Record id cannot be changed` |
 | U10 | Under the lock: read the row again; gone | `404` |
-| U11 | Under the lock: `If-Match` / `expected_rev` against that row | `409 conflict` |
+| U11 | Under the lock: `If-Match` / `expected_rev` against that row; then that row against the row U4-U8 judged (S52) | `409 conflict` |
 | U12 | Under the lock: merge the changes, recompute rollups and formulas, validate the whole row (S17, S80) | `400` |
 | U13 | Under the lock: storable | `400` |
 | U14 | Under the lock: `transitions` (S27) | `400`, or `403 forbidden` for a guard |
@@ -193,7 +193,8 @@ asked guards, only the map.
 **S30.** A delete runs: permission to `delete` the collection at all; look the
 record up (`404`); permission to `delete` the stored row (`403 forbidden`);
 `hooks.before_write` with action `delete` (`hook_rejected` / `hook_failed`);
-then under the lock: the row again (`404`), `locked_when` (`409
+then under the lock: the row again (`404`), the row against the row the
+permission and the hook judged (`409 conflict`, S52), `locked_when` (`409
 record_locked` with `"fields": []` unless the rule says `allow_delete`), the
 unique index releases the row's keys, `locked_checks` selected for delete;
 then the tombstone, the change log, the rollup refresh, the event, and `200`
@@ -206,9 +207,10 @@ with `"deleted": true`. Nothing checks whether other rows point at the record
 `lock` of this collection's checks, of checks that read this collection, and
 of its rollup parents' checks), in sorted name order, then the collection's
 file lock. Under the lock, for create: duplicate id, `unique`,
-`locked_checks`. For update: the row again, revision, validation, storable,
-transitions, `locked_when`, `unique`, `locked_checks`. For delete: the row
-again, `locked_when`, `locked_checks`. Everything else runs before the lock.
+`locked_checks`. For update: the row again, revision, the judged row (S52),
+validation, storable, transitions, `locked_when`, `unique`, `locked_checks`.
+For delete: the row again, the judged row, `locked_when`, `locked_checks`.
+Everything else runs before the lock.
 
 **S41.** One request gets one refusal: the first step, in the order above,
 that refuses. Checks never accumulate; a client fixes one thing and may be
@@ -241,14 +243,24 @@ matching rule applies. A delete is refused unless the rule says
 ## 6. Locks, and who is checked
 
 **S52.** The row permission (U4), the owner change (U5), field permissions,
-`requires` and the hook are judged on a row read before the lock. A writer
-that changes the row in between is not seen by them: an edit allowed on a row
-the caller owned lands on the row after someone else has been given it ([open
-question](#open-questions)).
+`requires` and the hook are judged on a row read before the lock (they read
+the policy and other collections and run the package's hook, none of which
+runs under a collection's lock). The write carries a fingerprint of that row
+(the same one `_rev` is) and, under the lock, refuses when the row there is
+any other: `409 conflict`, `Record <c>/<id> changed while this request was
+being checked; read it again and retry.`, and nothing is written. So a row
+given to someone else, or changed by the hook's own writes, between the
+gates and the write is not written by a request judged on the old row; a
+retry is judged on the row as it now is. This holds for update and delete
+through the record API and through the file routes (`/api/files`, WebDAV)
+that use the same gates. Storage writers pass no fingerprint. A change to a
+relation's target (rather than this row) in between is not seen (S54).
 
 **S53.** `locked_when`, transitions and the revision are judged on the row
-read under the lock: an edit that overlaps an approval is refused as an edit
-to an approved row.
+read under the lock, for every writer. A storage writer whose edit overlaps
+an approval is refused as an edit to an approved row (`record_locked`); a
+record API request is refused first as a changed row (S52: `409 conflict`),
+and its retry as an edit to an approved row.
 
 **S54.** A relation's target is checked for existence without the target
 collection's lock, and deleting a record checks nothing about rows pointing
@@ -276,7 +288,7 @@ permission audit line, and the hook's own execution-log line when the hook ran.
 | not permitted, owner change, field permission, `requires` not updatable, transition guard | 403 | `forbidden` | `denied_fields` or `field` where named |
 | record not found | 404 | none | |
 | duplicate id | 409 | none | |
-| stale revision | 409 | `conflict` | |
+| stale revision, or the row changed after its gates judged it (S52) | 409 | `conflict` | |
 | `locked_when` | 409 | `record_locked` | `fields` |
 | `unique` | 409 | `unique_violation` | `fields`, `scope` |
 | locked check refuses | 409 or its 4xx | `check_refused` | `check` |
@@ -391,12 +403,6 @@ unsafe. None is changed here. Each is pinned as it is today, or, where today's
 outcome is unsafe, by a strict `xfail` test asserting the safe outcome, so a
 fix shows up as a test to update together with this page.
 
-2. **The row permission is judged on a row read before the lock (S52; strict
-   xfail).** `object_server.py:11685` reads the row, `11767-11790` judge it,
-   and the write re-reads it under the lock at `object_records.py:1263`
-   without asking again. An edit allowed on Ann's row lands after the row has
-   been given to Bob. `locked_when` was moved under the lock for exactly this
-   reason (S53); the owner and `requires` checks were not.
 3. **Pointers can dangle, and then freeze the row (S54, S80).** Relation
    existence is read without the target's lock (`object_records.py:5637`);
    delete (`object_records.py:1384-1487`) checks no referrers. Validation then

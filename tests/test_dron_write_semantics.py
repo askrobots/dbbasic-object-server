@@ -85,6 +85,9 @@ def BEFORE_WRITE(request):
     if action == "update" and "race-give" in title:
         object_records.update_collection_record(
             "specs", record["id"], {"owner_id": "bob"}, base_dir=_base(), actor="racer")
+    if action == "delete" and "race-give" in title:
+        object_records.update_collection_record(
+            "specs", record["id"], {"owner_id": "bob"}, base_dir=_base(), actor="racer")
     if action == "delete" and "hook-keep" in title:
         return {"error": "the hook keeps this row", "status": 422}
     if action != "delete" and "hook-refuse" in title:
@@ -566,27 +569,60 @@ def test_a_delete_asks_the_hook_before_locked_when_and_the_locked_check_last(tmp
 def test_locked_when_is_judged_on_the_row_under_the_lock(tmp_path):
     """Pins S53. A storage-level writer approves the row between this
     request's gates and its write lock (the hook makes that write, so the
-    interleaving is exact, not a race the test has to win)."""
+    interleaving is exact, not a race the test has to win). The request is
+    refused as a changed row, its retry as an edit to the approved row."""
     with sandbox(tmp_path) as box:
         people(box, "ann")
         box.call("ann", "POST", SPECS, {"id": "a", "title": "t", "qty": "1"})
         status, body = box.call("ann", "PUT", f"{SPECS}/a", {"title": "race-approve", "qty": "2"})
+        assert (status, body["code"]) == (409, "conflict")
+        assert stored(box, "specs", "a")["status"] == "approved"
+        status, body = box.call("ann", "PUT", f"{SPECS}/a", {"qty": "2"})
         assert (status, body["code"]) == (409, "record_locked")
         assert stored(box, "specs", "a")["qty"] == "1"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Open question (docs/dron-write-semantics.md): the row permission is judged on "
-                          "a row read before the lock, so an edit lands on a row given away in between")
-def test_the_row_permission_is_judged_on_the_row_under_the_lock(tmp_path):
-    """Pins S52: the unsafe half, as the safe outcome a fix must produce.
-    Today the PUT answers 200 and ann's qty lands on the row bob now owns."""
+def test_a_row_that_changes_after_its_gates_is_refused_as_a_conflict(tmp_path):
+    """Pins S52, S61. A storage-level writer gives ann's row to bob between
+    the gates of ann's request and its write lock (from the hook, so the
+    interleaving is exact). Neither her update nor her delete lands; both
+    are a retryable 409 conflict, and her retry is judged on bob's row."""
     with sandbox(tmp_path) as box:
         people(box, "ann", "bob")
         box.call("ann", "POST", SPECS, {"id": "b", "title": "t", "qty": "1"})
-        status, _ = box.call("ann", "PUT", f"{SPECS}/b", {"title": "race-give", "qty": "2"})
+        status, body = box.call("ann", "PUT", f"{SPECS}/b", {"title": "race-give", "qty": "2"})
         assert stored(box, "specs", "b")["owner_id"] == "bob"
-        assert (status, stored(box, "specs", "b")["qty"]) == (403, "1")
+        assert (status, body.get("code"), stored(box, "specs", "b")["qty"]) == (409, "conflict", "1")
+        assert body["error"] == "Record specs/b changed while this request was being checked; read it again and retry."
+        assert refusal(box.call("ann", "PUT", f"{SPECS}/b", {"qty": "2"})) == (403, "forbidden")
+
+        box.call("ann", "POST", SPECS, {"id": "d", "title": "race-give"})
+        assert refusal(box.call("ann", "DELETE", f"{SPECS}/d")) == (409, "conflict")
+        assert stored(box, "specs", "d")["owner_id"] == "bob"
+        assert refusal(box.call("ann", "DELETE", f"{SPECS}/d")) == (403, "forbidden")
+
+
+def test_a_write_is_refused_when_the_row_under_the_lock_is_not_the_judged_row(tmp_path):
+    """Pins S52 at storage: judged_rev is checked under the lock for update and
+    delete, and a refusal writes nothing."""
+    with sandbox(tmp_path) as box:
+        object_records.create_collection_record("specs", {"id": "a", "title": "t", "owner_id": "ann"},
+                                                base_dir=box.data_dir)
+        judged = object_records.compute_record_rev(stored(box, "specs", "a"))
+        object_records.update_collection_record("specs", "a", {"qty": "5"}, base_dir=box.data_dir)
+        with pytest.raises(object_records.RecordChangedError):
+            object_records.update_collection_record("specs", "a", {"qty": "6"}, base_dir=box.data_dir,
+                                                    judged_rev=judged)
+        with pytest.raises(object_records.RecordChangedError):
+            object_records.delete_collection_record("specs", "a", base_dir=box.data_dir, judged_rev=judged)
+        assert stored(box, "specs", "a")["qty"] == "5"
+        current = object_records.compute_record_rev(stored(box, "specs", "a"))
+        assert object_records.update_collection_record("specs", "a", {"qty": "6"}, base_dir=box.data_dir,
+                                                       judged_rev=current)["qty"] == "6"
+        current = object_records.compute_record_rev(stored(box, "specs", "a"))
+        object_records.delete_collection_record("specs", "a", base_dir=box.data_dir, judged_rev=current)
+        with pytest.raises(object_records.RecordNotFoundError):
+            stored(box, "specs", "a")
 
 
 def test_a_relation_is_checked_without_its_targets_lock(tmp_path):

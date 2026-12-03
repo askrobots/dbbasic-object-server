@@ -450,6 +450,20 @@ class VersionConflictError(Exception):
     """
 
 
+class RecordChangedError(VersionConflictError):
+    """Raised when the row under the write lock is not the row the caller's
+    gates judged (``judged_rev``). The record API decides permission, the
+    owner change, field permissions, relation ``requires`` and the pre-write
+    hook on a row read BEFORE the lock (they read policy, other collections
+    and run package code, none of which belongs under a collection's file
+    lock). A writer that changes the row in between would otherwise have the
+    request land on a row nobody judged: an edit allowed on Ann's row
+    written after the row was given to Bob. A VersionConflictError, so it is
+    the same retryable ``409 conflict``: read the row again and retry, and
+    the gates then judge the row as it is.
+    """
+
+
 class UniqueConstraintError(ValueError):
     """Raised when a create or update would give a second record a key that
     a schema ``unique`` constraint says only one record may hold.
@@ -589,6 +603,18 @@ def compute_record_rev(record: Mapping[str, Any]) -> str:
         default=str,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _refuse_unjudged_row(
+    collection: str, record_id: str, locked: Mapping[str, Any], judged_rev: str | None
+) -> None:
+    """Raise RecordChangedError when the row read under the write lock is not
+    the row (by compute_record_rev) the caller's gates judged."""
+    if judged_rev is not None and compute_record_rev(locked) != judged_rev:
+        raise RecordChangedError(
+            f"Record {collection}/{record_id} changed while this request was being "
+            f"checked; read it again and retry."
+        )
 
 
 def validate_record_id(record_id: str) -> bool:
@@ -1203,6 +1229,7 @@ def update_collection_record(
     allow_computed_submission: bool = False,
     expected_rev: str | None = None,
     record_changes: bool = True,
+    judged_rev: str | None = None,
 ) -> dict[str, str]:
     """Update one existing record by id and return the stored row.
 
@@ -1234,6 +1261,12 @@ def update_collection_record(
     same post-lock row every writer serializes behind, two racing updates
     to the same record resolve as "first wins, second sees the changed row
     and 409s" rather than a silent clobber -- see the spec's worked example.
+
+    ``judged_rev`` is the server's own precondition, always on when given
+    and independent of the concurrency flag: the compute_record_rev of the
+    row a caller's permission gates were decided on, before this lock. A
+    row under the lock that differs raises RecordChangedError and nothing
+    is written (see that class).
     """
     _refuse_write_in_check(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
@@ -1281,6 +1314,7 @@ def update_collection_record(
                 f"Record {collection}/{record_id} has changed since it was read "
                 f"(expected _rev {expected_rev!r})."
             )
+        _refuse_unjudged_row(collection, record_id, existing, judged_rev)
 
         updated = dict(existing)
         updated.update(clean)
@@ -1389,12 +1423,14 @@ def delete_collection_record(
     roots: Iterable[Path] | None = None,
     actor: str | None = None,
     record_changes: bool = True,
+    judged_rev: str | None = None,
 ) -> dict[str, str]:
     """Delete one existing record by id and return the removed row.
 
     See create_collection_record for the attribution contract: every
     successful delete is durably attributed, defaulting to
     ``"unattributed"`` when the caller doesn't identify itself.
+    ``judged_rev``: as update_collection_record's.
     """
     _refuse_write_in_check(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
@@ -1416,6 +1452,13 @@ def delete_collection_record(
             raise RecordNotFoundError(f"Record not found: {collection}/{record_id}")
 
         removed = existing_row
+        if judged_rev is not None:
+            _refuse_unjudged_row(
+                collection, record_id,
+                _surface_extra(dict(removed), extra_names=_extra_field_names(
+                    collection, base_dir=base_dir, roots=roots)),
+                judged_rev,
+            )
         # Schema `locked_when`: a settled record is not removed either. See
         # the matching comment in update_collection_record.
         lock_rules = _record_lock_rules(collection, base_dir=base_dir, roots=roots)

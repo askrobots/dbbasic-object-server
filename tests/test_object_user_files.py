@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import object_records
 import object_server
 import object_user_files
 
@@ -175,3 +176,33 @@ def test_upload_respects_quota_and_session(tmp_path, monkeypatch):
         "/api/files", method="POST", body=body, headers=[("content-type", content_type)]
     )
     assert status == 401
+
+
+def test_a_file_whose_record_changes_after_its_gates_is_not_deleted(tmp_path, monkeypatch):
+    """The delete is authorized on the record read before the write lock. A
+    writer that gives the file to someone else in between (here, from the
+    pre-delete hook step, so the interleaving is exact) turns the delete
+    into a retryable 409 conflict: neither the record nor the bytes go
+    (docs/dron-write-semantics.md S52)."""
+    data_dir = files_env(tmp_path, monkeypatch)
+    token, _ = create_identity_session({"user_id": "dan"})
+    bearer = [("authorization", f"Bearer {token}")]
+    body, content_type = multipart_body("file", "notes.txt", b"file bytes here")
+    status, _, uploaded = request(
+        "/api/files", method="POST", body=body, headers=bearer + [("content-type", content_type)],
+    )
+    assert status == 201, uploaded
+    file_id = uploaded["file"]["id"]
+
+    allowed_by_hook = object_server._delete_allowed_by_hook
+
+    async def give_away_first(send, headers, *, collection, existing):
+        object_records.update_collection_record(
+            "files", existing["id"], {"owner_id": "mallory"}, base_dir=data_dir, actor="racer")
+        return await allowed_by_hook(send, headers, collection=collection, existing=existing)
+
+    monkeypatch.setattr(object_server, "_delete_allowed_by_hook", give_away_first)
+    status, _, refused = request(f"/api/files/{file_id}", method="DELETE", headers=bearer)
+    assert (status, refused.get("code")) == (409, "conflict"), refused
+    assert object_records.get_collection_record("files", file_id, base_dir=data_dir)["owner_id"] == "mallory"
+    assert object_user_files.read_file("dan", file_id, base_dir=data_dir) == b"file bytes here"

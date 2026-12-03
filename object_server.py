@@ -9016,8 +9016,14 @@ async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any
         return False
     try:
         object_records.delete_collection_record(
-            USER_FILES_COLLECTION, file_id, base_dir=_data_dir(), actor=_record_change_actor(headers)
+            USER_FILES_COLLECTION, file_id, base_dir=_data_dir(), actor=_record_change_actor(headers),
+            # Authorized on `record`, read before the lock (see
+            # _gated_record_update): refuse if the locked row is another.
+            judged_rev=object_records.compute_record_rev(record),
         )
+    except object_records.VersionConflictError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc), "code": "conflict"}, status=409)
+        return False
     except object_records.RecordLockedError as exc:
         await _send_record_locked(send, exc)
         return False
@@ -11759,7 +11765,16 @@ async def _gated_record_update(
     from _handle_collection_record_update so another surface that updates a
     record (WebDAV overwriting or renaming a file) cannot skip a gate by
     writing its own copy of them.
+
+    Every gate below judges `existing`, read before the write lock: they
+    load the policy, read other collections and run the package's hook,
+    which must not run under this collection's file lock. The write is
+    therefore told which row was judged (`judged_rev`) and refuses with a
+    retryable 409 conflict if the row under the lock is any other -- a row
+    given to someone else, or changed by the hook's own writes, between
+    this check and the write. See object_records.RecordChangedError.
     """
+    judged_rev = object_records.compute_record_rev(existing)
     candidate = dict(existing)
     candidate.update(changes)
     candidate["id"] = record_id
@@ -11868,6 +11883,7 @@ async def _gated_record_update(
             actor=_record_change_actor(headers),
             transition_subject=permission_check["subject"],
             expected_rev=expected_rev,
+            judged_rev=judged_rev,
         )
     except object_records.RecordNotFoundError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
@@ -11876,6 +11892,7 @@ async def _gated_record_update(
         # 63: the record changed since the caller read it -- no write, no
         # side effects. The caller re-GETs to see current state (and its new
         # `_rev`) and retries; the server does not echo the current row here.
+        # Also RecordChangedError: changed since THIS request's gates read it.
         await _send_json(
             send,
             {"status": "error", "error": str(exc), "code": "conflict"},
@@ -11976,9 +11993,15 @@ async def _handle_collection_record_delete(
             record_id,
             base_dir=_data_dir(),
             actor=_record_change_actor(headers),
+            # The permission and the hook judged `existing`, read before the
+            # lock: refuse (409 conflict) if the row under the lock is another.
+            judged_rev=object_records.compute_record_rev(existing),
         )
     except object_records.RecordNotFoundError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+    except object_records.VersionConflictError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc), "code": "conflict"}, status=409)
         return
     except object_records.RecordLockedError as exc:
         await _send_record_locked(send, exc)

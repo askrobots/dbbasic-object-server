@@ -438,6 +438,12 @@ access, row-filter, and field-redaction rules can all be enforced by the server.
 Record writes check the affected record. Updates also check the candidate row
 after applying the submitted changes, so a user cannot pass a row filter on the
 old row and then move the row into another owner/account by changing fields.
+Both checks read the row before the write lock, so the write carries that
+row's fingerprint and is refused with `409` `"code": "conflict"` (nothing
+written) when the row under the lock is another one: a row given to someone
+else between the check and the write is not written on the old decision.
+The client reads it again and retries, and the retry is decided on the row
+as it now is (docs/dron-write-semantics.md S52).
 
 By default the collection record routes are admin-token gated. Read routes can
 use audit or enforcement mode with the active policy. Write routes require the
