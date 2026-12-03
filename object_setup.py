@@ -168,16 +168,28 @@ def complete(
     # exist without the password that lets its owner in.
     user_id = _readable_id(email, base_dir)
     try:
-        object_credentials.set_password(user_id, password, base_dir=base_dir)
         try:
+            # set_password also ends any sessions left under this id; if that fails it raises after the
+            # credential is written, so the password is taken back here too, not only when create_user fails
+            object_credentials.set_password(user_id, password, base_dir=base_dir)
             user = object_identity.create_user(
                 {"user_id": user_id, "email": email, "display_name": name, "roles": ["admin"]},
                 base_dir=base_dir)
         except Exception:
-            object_credentials.remove_password(user_id, base_dir=base_dir)
+            _take_back_password(user_id, base_dir)
             raise
     except Exception:
         os.rename(claimed, path)          # nothing was made: the code still works
         raise
     claimed.unlink(missing_ok=True)
     return user
+
+
+def _take_back_password(user_id: str, base_dir: Path | str) -> None:
+    """Remove the password a failed setup wrote. remove_password deletes the row before it ends sessions,
+    so when ending them fails again the row is gone all the same; no user row was made, so no session of
+    this id can have been signed in with it."""
+    try:
+        object_credentials.remove_password(user_id, base_dir=base_dir)
+    except object_credentials.SessionRevocationError:
+        pass

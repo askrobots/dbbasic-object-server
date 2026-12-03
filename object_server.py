@@ -3110,6 +3110,14 @@ async def _handle_setup(scope, send, method: str, body: bytes, headers: dict[str
     except object_setup.SetupError as exc:
         await _send_setup_page(send, error=str(exc), code=code, email=email, display_name=display_name, status=400)
         return
+    except object_credentials.SessionRevocationError as exc:
+        # complete() took the password back and returned the code: nothing was made
+        _append_ops_auth_event("setup_sessions_not_ended", identifier=email, user_id=exc.user_id, method="setup_form",
+                               label="setup undone; ending sessions under the new admin's id failed")
+        await _send_setup_page(send, error="Something went wrong and nothing was set up. Your setup code still "
+                               "works: try again, and if it keeps failing tell the person who runs this server.",
+                               email=email, display_name=display_name, status=500)
+        return
     if user is None:
         _append_ops_auth_event("setup_refused", identifier=email, method="setup_form")
         await asyncio.sleep(PASSWORD_LOGIN_FAILURE_DELAY_SECONDS)

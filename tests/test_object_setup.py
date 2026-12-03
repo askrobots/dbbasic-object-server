@@ -109,6 +109,30 @@ def test_a_failure_while_making_the_admin_gives_the_code_back(tmp_path, monkeypa
     assert object_setup.complete(code, "a@example.org", PASSWORD, base_dir=tmp_path) is not None
 
 
+def _sessions_cannot_be_ended(monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(object_identity, "revoke_user_sessions", broken)
+
+
+def test_sessions_that_cannot_be_ended_leave_no_password_behind_and_give_the_code_back(tmp_path, monkeypatch):
+    """set_password writes the credential and then fails to end sessions: before, the credential row stayed
+    with no user, ready for whoever is next given that id."""
+    code = object_setup.new_code()
+    _place_code(tmp_path, code)
+
+    _sessions_cannot_be_ended(monkeypatch)
+    with pytest.raises(object_credentials.SessionRevocationError):
+        object_setup.complete(code, "owner@example.org", PASSWORD, base_dir=tmp_path)
+    monkeypatch.undo()
+
+    assert object_credentials._read_credentials(object_credentials.credentials_path(tmp_path)) == []
+    assert object_identity.list_users(base_dir=tmp_path) == []
+    assert object_setup.waiting(tmp_path)
+    user = object_setup.complete(code, "owner@example.org", PASSWORD, base_dir=tmp_path)
+    assert user is not None and object_credentials.verify_password(user["user_id"], PASSWORD, base_dir=tmp_path)
+
+
 def test_two_setups_at_once_make_exactly_one_admin(tmp_path):
     """The claim is the rename of the code file. Without it both requests pass the hash check and both
     become admin of someone's server."""
@@ -230,6 +254,22 @@ def test_a_wrong_code_on_the_page_says_so_and_makes_nothing(waiting_box):
     assert status == 400 and b"isn&#x27;t right" in body
     assert b"set-cookie" not in headers
     assert object_identity.list_users(base_dir=data_dir) == []
+
+
+@pytest.mark.parametrize("enforce", ["true", "false"], ids=["enforced", "unenforced"])
+def test_setup_whose_sessions_cannot_be_ended_says_so_and_can_be_tried_again(waiting_box, monkeypatch, enforce):
+    data_dir, code = waiting_box
+    monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, enforce)
+    with monkeypatch.context() as broken:
+        _sessions_cannot_be_ended(broken)
+        status, headers, body = _post("/setup", {"code": code, "email": "owner@example.org", "password": PASSWORD})
+
+    assert status == 500 and b"nothing was set up" in body
+    assert b"set-cookie" not in headers
+    assert object_credentials._read_credentials(object_credentials.credentials_path(data_dir)) == []
+    assert object_setup.waiting(data_dir)
+    status, headers, _ = _post("/setup", {"code": code, "email": "owner@example.org", "password": PASSWORD})
+    assert status == 303 and headers[b"set-cookie"].startswith(b"dbbasic_session=")
 
 
 def test_setup_from_another_site_is_refused(waiting_box):
