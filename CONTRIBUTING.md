@@ -37,6 +37,23 @@ Run the tests before committing:
 pytest
 ```
 
+`pytest` on its own is the reference and stays the same. On a laptop it takes several minutes in one
+process, so there is also a parallel runner that gives the same result in about a quarter of the time:
+
+```bash
+scripts/test_fast.sh        # one shard per logical CPU, at most 12
+scripts/test_fast.sh 6      # or choose the number of shards
+```
+
+It splits the test files into groups of about equal time (`scripts/test_fast_weights.tsv`; a file
+missing from it is weighted by its test count), runs one `pytest` process per group with its own
+`--basetemp` outside the repository, and prints one summary line. It exits non-zero if any shard fails
+or if the shards together ran a different number of tests than `pytest --collect-only` selects, so a
+shard cannot silently drop a test. Each shard's log is kept in `build/test-fast/`. It needs only bash
+and the Python on your `PATH` (set `PYTHON=` to use another interpreter). `pytest-xdist` also works
+(`pytest -n auto`) and is about as fast; it is not needed. Regenerate the weights after large changes
+with `pytest --junitxml=...` and the per-file sums, or leave them: stale weights cost balance, not tests.
+
 Run a safety scan before publishing copied code or docs:
 
 ```bash
