@@ -5392,9 +5392,17 @@ def _policy_findings_alert(policy_error: str | None) -> str | None:
         more = f" (and {len(serious) - 3} more)" if len(serious) > 3 else ""
         rest = len(findings) - len(serious)
         others = f" {rest} smaller mistake(s) too." if rest else ""
+        # A finding with applied False is a widened allow the fail-closed
+        # setting has stopped applying (object_permissions.apply_fail_closed).
+        stopped = sum(1 for finding in serious if finding.get("applied") is False)
+        state = (
+            f"{stopped} allow rule(s) named here are not applied "
+            f"({object_permissions.FAIL_CLOSED_WIDENED_ALLOWS_ENV} is on); nothing else was changed."
+            if stopped else "Nothing was changed; the box decides as it did."
+        )
         return (
             f"Permission policy file has {len(serious)} mistake(s) that let it allow MORE than "
-            f"written: {shown}{more}.{others} Nothing was changed; the box decides as it did. "
+            f"written: {shown}{more}.{others} {state} "
             "GET /permissions/status lists each; fix them and PUT /permissions/policy (admin token)."
         )
     return (

@@ -116,7 +116,9 @@ def policy_status(*, base_dir: Path | str, with_findings: bool = False) -> dict[
         # DRON mistakes in the stored file the engine reads loosely, each with
         # what the engine does with it today and how to fix it; `serious` ones
         # make the policy allow more than written. Report only: nothing here
-        # changes a decision (object_permissions.stored_policy_findings).
+        # changes a decision (object_permissions.stored_policy_findings). A
+        # serious one on an allow rule also carries `applied`: False while
+        # DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS stops the rule applying.
         "findings": object_permission_store.stored_policy_findings(base_dir) if with_findings else [],
     }
 
@@ -293,7 +295,13 @@ def status_warnings(
     if policy["valid"]:
         findings = policy.get("findings") or []
         for finding in findings:
-            if finding["serious"]:
+            if finding["serious"] and finding.get("applied") is False:
+                # DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS is on.
+                warnings.append(
+                    "Permission policy has an allow rule that would allow more than written, "
+                    f"{object_permissions.finding_text(finding)}."
+                )
+            elif finding["serious"]:
                 warnings.append(
                     "Permission policy allows more than written, "
                     f"{object_permissions.finding_text(finding)}."

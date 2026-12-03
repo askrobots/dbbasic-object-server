@@ -11,6 +11,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field, replace
+import os
 from datetime import datetime, timezone
 from typing import Any, Collection, Iterable, Mapping
 
@@ -160,6 +161,13 @@ class PermissionRule:
     # check_create_on_behalf). Valid only on an allow that covers create, for
     # a role or a named user (rule_from_dict refuses the rest).
     on_behalf: bool = False
+    # Set only by apply_fail_closed (DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS):
+    # this stored ALLOW has a serious finding -- a key that would narrow it was
+    # dropped -- and grants nothing; every decision skips it. Never read from
+    # or written to the policy file (rule_from_dict, rule_to_dict), and not
+    # part of a rule's equality: the rule is still the rule the file holds.
+    # Meaningless on a deny, which is applied whatever this says.
+    not_applied: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.on_behalf is not False:
@@ -653,6 +661,11 @@ def _check_filter_condition(condition: Mapping[str, Any], *, where: str) -> None
 #     its own file. stored_policy_findings says what the engine is doing with
 #     each such mistake, for /admin/status, /permissions/status, /permissions/
 #     unshipped and the startup log.
+#   - One thing an operator can switch on (off by default):
+#     DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS makes a stored ALLOW with a
+#     serious finding grant nothing (apply_fail_closed, applied by
+#     object_permission_store.load_policy). Deny rules are never touched; the
+#     deny side is the owner's open decision (docs/dron.md).
 
 POLICY_KEYS = frozenset({"$schema", "access_mode", "roles", "user_roles", "admin_roles", "rules"})
 
@@ -888,10 +901,65 @@ def widened_findings_kept(stored_payload: Any, incoming_payload: Any) -> list[di
     return kept
 
 
-def stored_policy_findings(payload: Any) -> list[dict[str, Any]]:
+FAIL_CLOSED_WIDENED_ALLOWS_ENV = "DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS"
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_NOT_APPLIED = "this rule is not applied"
+_APPLIED_WIDELY = (
+    "this rule applies more widely than written; set "
+    f"{FAIL_CLOSED_WIDENED_ALLOWS_ENV} to stop applying it"
+)
+
+
+def fail_closed_widened_allows(env: Mapping[str, str] | None = None) -> bool:
+    """Is DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS on? Off unless set to 1,
+    true, yes or on. When on, a stored allow rule with a serious finding
+    grants nothing (apply_fail_closed); deny rules are never touched."""
+    source = os.environ if env is None else env
+    return str(source.get(FAIL_CLOSED_WIDENED_ALLOWS_ENV, "") or "").strip().lower() in _TRUE_VALUES
+
+
+def widened_allow_indexes(payload: Any, policy: PermissionPolicy | None = None) -> frozenset[int]:
+    """The positions of the stored ALLOW rules that carry a serious finding:
+    the rules the fail-closed setting stops applying. An allow is what the
+    engine reads as one (the parsed rule's effect), so a deny is never in
+    here. Raises what stored_policy_findings' parts raise; a caller deciding
+    from it must fail closed on that (object_permission_store.load_policy)."""
+    parsed = policy_from_dict(payload) if policy is None else policy
+    found = set()
+    for problem in policy_declaration_problems(payload):
+        index = problem["index"]
+        if index is None or parsed.rules[index].effect != "allow":
+            continue
+        if _explain_problem(problem, payload["rules"][index])[0]:
+            found.add(index)
+    return frozenset(found)
+
+
+def apply_fail_closed(policy: PermissionPolicy, payload: Any) -> PermissionPolicy:
+    """`policy` (policy_from_dict(payload)) with every stored allow rule that
+    has a serious finding marked not_applied, so no decision is made from
+    it. The rules stay in place and serialise as before: GET /permissions/
+    policy still shows them and a save still has to fix them. Deny rules and
+    rules without a serious finding are returned as they are; a policy with
+    none is returned as the same object."""
+    indexes = widened_allow_indexes(payload, policy)
+    if not indexes:
+        return policy
+    return replace(policy, rules=tuple(
+        replace(rule, not_applied=True) if index in indexes else rule
+        for index, rule in enumerate(policy.rules)))
+
+
+def stored_policy_findings(payload: Any, *, fail_closed: bool | None = None) -> list[dict[str, Any]]:
     """What the engine does today with each DRON mistake in a STORED policy.
 
-    Changes nothing: the box keeps reading the file exactly as before
+    A serious finding on an ALLOW rule says which of two things holds
+    (`fail_closed`, read from DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS when
+    None): with the setting on the rule is not applied and `applied` is
+    False; with it off the rule applies more widely than written. Nothing
+    else here depends on the setting, and a deny is applied either way.
+
+    Changes nothing itself: the file is read exactly as before
     (policy_from_dict). Each finding names the rule (index, package tag),
     the key, the check's message, `today` (what the engine does with it, in
     plain words), `fix`, and `serious` -- True when the mistake makes the
@@ -901,16 +969,26 @@ def stored_policy_findings(payload: Any) -> list[dict[str, Any]]:
     engine refuses outright (the policy-invalid alert covers that).
     """
     try:
-        policy_from_dict(payload)
+        policy = policy_from_dict(payload)
     except (ValueError, TypeError):
         return []
+    if fail_closed is None:
+        fail_closed = fail_closed_widened_allows()
     findings = []
     for problem in policy_declaration_problems(payload):
         rule = None
         if problem["index"] is not None:
             rule = payload["rules"][problem["index"]]
         serious, today, fix = _explain_problem(problem, rule)
-        findings.append({**problem, "serious": serious, "today": today, "fix": fix})
+        finding = {**problem, "serious": serious, "today": today, "fix": fix}
+        if serious and rule is not None and policy.rules[problem["index"]].effect == "allow":
+            if fail_closed:
+                finding["today"] = (today.replace("so this allow applies", "so this allow would apply")
+                                    + f"; {_NOT_APPLIED}")
+            else:
+                finding["today"] = f"{today}; {_APPLIED_WIDELY}"
+            finding["applied"] = not fail_closed
+        findings.append(finding)
     findings.sort(key=lambda finding: not finding["serious"])
     return findings
 
@@ -1275,7 +1353,7 @@ def subject_reads_every_row(
                              collection=collection, object_id=None).allowed:
         return True
     return any(
-        rule.effect == "allow" and applies(rule) and not rule.row_filter
+        rule.effect == "allow" and not rule.not_applied and applies(rule) and not rule.row_filter
         and rule.fields is None and not rule.denied_fields
         and rule.principal != "owner"
         and _principal_matches(rule.principal, actor, roles, record=None)
@@ -1412,6 +1490,8 @@ def _matching_rule(
     for rule in rules:
         if rule.effect != effect:
             continue
+        if rule.not_applied and effect == "allow":
+            continue  # fail closed: a widened allow grants nothing
         if not _rule_is_active(rule, now):
             continue
         if not _action_matches(rule, action):
@@ -1659,6 +1739,7 @@ def _plan_row_filter(
     for number, rule in enumerate(policy.rules):
         if (
             rule.effect != "allow"
+            or rule.not_applied
             or not _plan_rule_possibly_active(rule, now)
             or not _plan_static_match(rule, normalized_action, collection)
         ):

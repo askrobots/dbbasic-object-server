@@ -18,7 +18,10 @@ DEFAULT_POLICY = object_permissions.PermissionPolicy(access_mode="role_based")
 
 # Parsed policies: {base_dir as the caller spelled it: (policy file path,
 # stat signature, policy)}. See load_policy for what makes an entry usable.
-_POLICY_CACHE: dict[str, tuple[str, tuple[int, int, int, int, int], object_permissions.PermissionPolicy]] = {}
+# The last item is the fail-closed setting the entry was built under
+# (DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS): an entry built under the other
+# value is not used.
+_POLICY_CACHE: dict[str, tuple[str, tuple[int, int, int, int, int], object_permissions.PermissionPolicy, bool]] = {}
 _POLICY_CACHE_LOCK = threading.Lock()
 _POLICY_CACHE_MAX_DIRS = 64
 # A policy file changed more recently than this when it was read is not
@@ -76,13 +79,24 @@ def load_policy(base_dir: Path | str = DEFAULT_DATA_DIR) -> object_permissions.P
     of frozen rules; the mappings inside (roles, user_roles, a rule's
     row_filter) are plain dicts and must be treated as read-only, as every
     caller already does.
+
+    With DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS on, a stored ALLOW rule
+    with a serious finding (a key that would narrow it was dropped) is
+    returned marked not_applied and no decision is made from it
+    (object_permissions.apply_fail_closed). The rule is still in `rules`, so
+    the policy serialises and saves as before. Deny rules are never marked.
+    If the findings cannot be worked out, this raises ValueError exactly as
+    for a file that does not parse: no policy, so callers fail closed. With
+    the setting off (the default) none of this runs.
     """
     try:
         key = os.fspath(base_dir)
     except TypeError:
         key = None
+    fail_closed = object_permissions.fail_closed_widened_allows()
     entry = _POLICY_CACHE.get(key) if key is not None else None
-    if entry is not None and _policy_file_signature(entry[0]) == entry[1]:
+    if (entry is not None and entry[3] == fail_closed
+            and _policy_file_signature(entry[0]) == entry[1]):
         return entry[2]
 
     path = policy_path(base_dir)
@@ -97,6 +111,15 @@ def load_policy(base_dir: Path | str = DEFAULT_DATA_DIR) -> object_permissions.P
             except json.JSONDecodeError as exc:
                 raise ValueError("Permission policy file contains invalid JSON") from exc
             policy = object_permissions.policy_from_dict(payload)
+            if fail_closed:
+                try:
+                    policy = object_permissions.apply_fail_closed(policy, payload)
+                except Exception as exc:  # noqa: BLE001 -- unknown rules must not be applied
+                    raise ValueError(
+                        "Permission policy could not be checked for allow rules that apply more "
+                        f"widely than written ({object_permissions.FAIL_CLOSED_WIDENED_ALLOWS_ENV} "
+                        f"is on): {exc}"
+                    ) from exc
     except BaseException:
         _drop_cached_policy(key)
         raise
@@ -113,7 +136,7 @@ def load_policy(base_dir: Path | str = DEFAULT_DATA_DIR) -> object_permissions.P
     with _POLICY_CACHE_LOCK:
         if key not in _POLICY_CACHE and len(_POLICY_CACHE) >= _POLICY_CACHE_MAX_DIRS:
             _POLICY_CACHE.clear()
-        _POLICY_CACHE[key] = (str(path), signature, policy)
+        _POLICY_CACHE[key] = (str(path), signature, policy, fail_closed)
     return policy
 
 
@@ -139,15 +162,54 @@ def save_policy(
     policy: object_permissions.PermissionPolicy,
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> Path:
-    """Atomically save the permission policy."""
+    """Atomically save the permission policy.
+
+    A rule load_policy marked not_applied (a stored allow with a serious
+    finding, while DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS is on) is
+    written back exactly as the file holds it, mistake included. Written
+    as the engine reads it, the misspelt key would be gone, and with it the
+    finding: a package install would switch the rule back on, on every row,
+    with nobody having decided that. If the stored rule cannot be found
+    again, nothing is written and ValueError is raised. A policy with no
+    such rule (always, with the setting off) is written as before.
+    """
     path = policy_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.tmp")
     payload = object_permissions.policy_to_dict(policy)
+    stopped = [index for index, rule in enumerate(policy.rules)
+               if rule.not_applied and rule.effect == "allow"]
+    if stopped:
+        as_stored = _stopped_rules_as_stored(base_dir)
+        for index in stopped:
+            matches = as_stored.get(object_permissions.canonical_rule_key(payload["rules"][index]))
+            if not matches:
+                raise ValueError(
+                    f"Permission policy not saved: rule {index} is an allow that is not applied "
+                    f"({object_permissions.FAIL_CLOSED_WIDENED_ALLOWS_ENV} is on) and the stored "
+                    "rule it came from could not be found again; fix or remove it first "
+                    "(GET /permissions/status lists it)."
+                )
+            payload["rules"][index] = matches.pop(0) if len(matches) > 1 else matches[0]
 
     temp_path.write_text(_json_dump(payload))
     temp_path.replace(path)
     return path
+
+
+def _stopped_rules_as_stored(base_dir: Path | str) -> dict[str | None, list[Any]]:
+    """{the rule as the engine reads it: [the rule as the file holds it]} for
+    the stored allow rules with a serious finding."""
+    stored = read_stored_payload(base_dir)
+    found: dict[str | None, list[Any]] = {}
+    try:
+        indexes = sorted(object_permissions.widened_allow_indexes(stored))
+    except Exception:  # noqa: BLE001 -- nothing found: the save is refused
+        return found
+    for index in indexes:
+        rule = stored["rules"][index]
+        found.setdefault(object_permissions.canonical_rule_key(rule), []).append(rule)
+    return found
 
 
 def replace_policy(
@@ -205,8 +267,10 @@ def stored_rule_payloads(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[Any]:
 
 def stored_policy_findings(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
     """What the engine does today with each DRON mistake in the stored
-    policy file (object_permissions.stored_policy_findings). Report only:
-    load_policy reads the file exactly as before. Never raises."""
+    policy file (object_permissions.stored_policy_findings). Report only;
+    what load_policy does with a serious allow depends on
+    DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS, and the finding says which.
+    Never raises."""
     payload = read_stored_payload(base_dir)
     if payload is None:
         return []
