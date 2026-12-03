@@ -20,6 +20,82 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A list filter could reveal a field the caller cannot see
+
+A person who could not see a field on a row could still filter the list on
+it, and learn its value from whether the row came back. The answer to a
+create, update or delete also returned the whole stored row, including
+fields the same person's read hides. And when a time-limited rule expired
+partway through a list request, the row came back with every field. A filter
+now matches a row only where the caller can read that field on that row;
+write answers show the row as the writer's own read would (only the id, if
+they may not read it); and a list uses one clock reading for every decision
+it makes. Clients that read back a field they may write but not read no
+longer receive it. (92b6f1e, ae7dd9c, 2649a97)
+
+### An edit could land on a record that had just changed hands
+
+Permission to update or delete a record was judged on a copy read before the
+write lock, so an edit could land on a record reassigned in between. The
+write is now refused with `409` and `"code": "conflict"` when the record
+changed after it was judged; read it again and retry. (c479cb3)
+
+### A "deny before this date" rule refused nothing
+
+A rule comparing a date with a stored timestamp never matched, because the
+two could not be compared and the failure was read as "no match". Dates and
+timestamps in rules and list filters are now all read in UTC (a date alone
+is midnight UTC). A deny whose condition cannot be judged (a blank or
+missing value) now holds. Upgrade notes: a deny written as "on or after a
+date" also refuses rows where that field is blank, unless the rule adds a
+not-blank condition; and an allow rule with a date bound, which granted
+nothing before, now grants what it says. No shipped package has such a
+rule. (a0b6227)
+
+### Comments could not be approved by anyone
+
+No one, the admin token included, could move a comment's status over the
+API. Moderators (`role:moderator`) can now read every comment and approve or
+reject it, on forum threads and on profile guestbooks; they cannot change
+its text or author, delete it, or approve their own. An AI agent that
+moderates is a user with that role and an API key, not the admin token.
+Moderators get a count of comments waiting and a page listing them. Other
+roles can no longer edit the text of someone else's comment. Reinstall
+app-thread (0.2.0) and app-worker (0.2.0) and assign the role. (6ffb779,
+476e56d, d38b42e, 45e89bc, b93c301)
+
+### Scheduled jobs never ran on a Docker or one-click install
+
+The Docker image and `install.sh` left out the library that works out when
+a cron schedule next runs, so invoice aging, recurring journals, the biller
+and every other scheduled pass could never run, and the daemon's warning
+did not show in `docker logs` until it stopped. Both now install it, and
+the daemon's output is no longer held back. Docker: rebuild the image.
+Installed with `install.sh`: run `pip install -e '.[server,scheduler]'` and
+restart the daemon. (629645b, bcceca9, 8c8df1c)
+
+### DRON 0.2: packages say which version they were written for
+
+A package manifest may declare `"dron": "0.2"`. An install is refused when
+the value is malformed, names another major version, or names a later minor
+version than the server reads; a package without the key installs as
+before. A package install also now refuses the remaining values only the
+schema caught: a `min` or `max` that is not a number, a field permission
+level that is not `edit`, `read` or `hidden`, a relation with no collection,
+a formula or rollup on a field that is not computed, a rollup that could
+never compute, a hook name that is not an object id, and an unknown
+`list_mode`. Stored data is read as before. What the engine does on a
+create, update and delete is written down in `docs/dron-write-semantics.md`,
+each statement held by a test. (b03c26c, 6dff507, ba3a8bc, ff9c99e, dd2e965,
+79261dc, b33ab96, ca4d0cb, 562c091, 8981837)
+
+### The collections list missed a collection on Python 3.10 and 3.11
+
+A collection whose records file was a dangling link was found by name but
+left out of the listing on Python 3.10 and 3.11. Three tests that failed or
+flaked on Python 3.10 to 3.13 are also fixed. (2de77cf, 9c89033, baf5fc4,
+275c8e1)
+
 ### A new user could inherit sessions or API keys left under its id
 
 A session or API key whose user had been removed stayed dormant until it
