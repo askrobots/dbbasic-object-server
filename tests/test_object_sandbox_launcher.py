@@ -304,10 +304,13 @@ def test_kill_session_reaches_a_process_in_its_own_group():
         assert launcher.kill_session(leader.pid) == 1
         # kill_session waits for what it killed: dead on return (gone, or a
         # zombie waiting for its reaper -- the launcher reaps right after).
+        # Its reaper can be mid-reap, when the state reads X (dead), or finish
+        # between the open and the read, which fails with ESRCH: both are
+        # "gone" as well.
         try:
             with open(f"/proc/{child}/stat") as handle:
-                assert handle.read().split(")")[-1].split()[0] == "Z"
-        except FileNotFoundError:
+                assert handle.read().split(")")[-1].split()[0] in ("Z", "X", "x")
+        except (FileNotFoundError, ProcessLookupError):
             pass
     finally:
         leader.kill()
