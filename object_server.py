@@ -9018,7 +9018,7 @@ async def _remove_user_file(send, headers: dict[str, str], record: dict[str, Any
         object_records.delete_collection_record(
             USER_FILES_COLLECTION, file_id, base_dir=_data_dir(), actor=_record_change_actor(headers),
             # Authorized on `record`, read before the lock (see
-            # _gated_record_update): refuse if the locked row is another.
+            # _gated_update): refuse if the locked row is another.
             judged_rev=object_records.compute_record_rev(record),
         )
     except object_records.VersionConflictError as exc:
@@ -9394,20 +9394,19 @@ async def _webdav_put(send, dav_headers, user_id, kind, name, body) -> None:
     quota_error = _user_files_quota_error(user_id, len(body), freeing=existing.size)
     if quota_error is not None:
         raise object_webdav.DavRequestError(507, quota_error)
-    if await _record_write_denied_before_lookup(
-        send, dav_headers, object_permissions.UPDATE, collection=USER_FILES_COLLECTION
-    ):
-        return
-    updated = await _gated_record_update(
-        send,
+    # The file's If-Match was judged above against the row the gates judge;
+    # the write refuses if the row under the lock is another (S52).
+    updated = await _gated_update(
         dav_headers,
         collection=USER_FILES_COLLECTION,
         record_id=existing.record_id,
         existing=existing.record,
         changes={"size": str(len(body)), "content_type": content_type},
-        expected_client_rev=None,
+        now=datetime.now(timezone.utc),
+        shape_answer=False,  # WebDAV answers with no body
     )
-    if updated is None:
+    if isinstance(updated, _WriteRefusal):
+        await updated.replay(send)
         return
     object_user_files.save_file(user_id, existing.record_id, body, base_dir=_data_dir())
     await _send_response(send, status=204, headers=[], body=b"")
@@ -9439,10 +9438,11 @@ async def _webdav_move_or_copy(send, dav_headers, user_id, kind, name, *, copy: 
         raise object_webdav.DavRequestError(403, "Files can only move or copy within /dav/files/.")
     dest_name = object_webdav.check_new_name(dest_name or "")
     overwrite = object_webdav.parse_overwrite(dav_headers.get("overwrite"))
-    # a rename is a record update: decided before the lookup, as the record
-    # route decides it
+    # a rename is a record update: its U1 is decided before the lookup, as
+    # the record route decides it (_gated_update is told: collection_asked)
+    now = datetime.now(timezone.utc)
     if not copy and await _record_write_denied_before_lookup(
-        send, dav_headers, object_permissions.UPDATE, collection=USER_FILES_COLLECTION
+        send, dav_headers, object_permissions.UPDATE, collection=USER_FILES_COLLECTION, now=now
     ):
         return
     folder = _webdav_folder(dav_headers, user_id)
@@ -9479,19 +9479,25 @@ async def _webdav_move_or_copy(send, dav_headers, user_id, kind, name, *, copy: 
             await _send_response(send, status=204 if target else 201, headers=[], body=b"")
         return
 
+    # Kept difference: an overwriting rename removes the destination
+    # before the rename's own gates run, so a rename they refuse has
+    # already removed it. Reordering would change which refusal wins.
     if target is not None and not await _remove_user_file(send, dav_headers, target.record):
         return
-    updated = await _gated_record_update(
-        send,
+    updated = await _gated_update(
         dav_headers,
         collection=USER_FILES_COLLECTION,
         record_id=source.record_id,
         existing=source.record,
         changes={"filename": dest_name, "content_type": content_type},
-        expected_client_rev=None,
+        now=now,
+        collection_asked=True,
+        shape_answer=False,  # WebDAV answers with no body
     )
-    if updated is not None:
-        await _send_response(send, status=204 if target else 201, headers=[], body=b"")
+    if isinstance(updated, _WriteRefusal):
+        await updated.replay(send)
+        return
+    await _send_response(send, status=204 if target else 201, headers=[], body=b"")
 
 
 async def _webdav_proppatch(send, dav_headers, user_id, kind, name, body) -> None:
@@ -11060,6 +11066,7 @@ async def _refuse_owner_change(
     changes: dict[str, Any],
     candidate: dict[str, Any],
     permission_check: dict[str, Any],
+    now: datetime | None = None,
 ) -> bool:
     """Refuse an update that moves a record to another owner, unless the
     caller could have created it with that owner. True when a refusal has
@@ -11098,6 +11105,7 @@ async def _refuse_owner_change(
             policy=permission_check["policy"],
             collection=collection,
             record=candidate,
+            now=now,
         )
     except ValueError as exc:
         await _send_json(
@@ -11709,181 +11717,332 @@ async def _handle_collection_record_update(
     body: bytes,
     headers: dict[str, str],
 ) -> None:
-    if await _record_write_denied_before_lookup(
-        send,
-        headers,
-        object_permissions.UPDATE,
-        collection=collection,
-    ):
-        return
-
-    try:
+    def parse() -> tuple[dict[str, Any], str | None]:
         changes = _record_payload_from_body(body)
-        existing = object_records.get_collection_record(
-            collection,
-            record_id,
-            base_dir=_data_dir(),
-        )
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except object_collections.InvalidCollectionNameError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except object_records.InvalidRecordIdError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return
-    except (object_collections.CollectionNotFoundError, object_records.RecordNotFoundError) as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
-        return
-
-    # 63: resolve the optimistic-concurrency precondition. HTTP callers send
-    # it as an `If-Match` header; the MCP bridge (no header channel) sends it
-    # as a reserved `expected_rev` body key. Both are stripped here so neither
-    # -- nor a `_rev` a client round-tripped back from a full-record read --
-    # is ever treated as a field write. Header wins if both are present.
-    expected_rev = headers.get("if-match")
-    if isinstance(changes, dict):
+        # 63: the optimistic-concurrency precondition. HTTP callers send it
+        # as an `If-Match` header; the MCP bridge (no header channel) sends
+        # it as a reserved `expected_rev` body key. Both are stripped here so
+        # neither -- nor a `_rev` a client round-tripped back from a
+        # full-record read -- is ever treated as a field write. Header wins
+        # if both are present.
+        expected_rev = headers.get("if-match")
         body_expected = changes.pop("expected_rev", None)
         changes.pop(object_records.REV_FIELD, None)
         if expected_rev is None and isinstance(body_expected, str):
             expected_rev = body_expected
-    if expected_rev is not None:
-        expected_rev = expected_rev.strip() or None
-    if not _concurrency_enabled():
-        expected_rev = None  # flag off: precondition ignored, last-write-wins
+        if expected_rev is not None:
+            expected_rev = expected_rev.strip() or None
+        return changes, expected_rev
 
-    record = await _gated_record_update(
-        send,
+    outcome = await _gated_update(
         headers,
         collection=collection,
         record_id=record_id,
-        existing=existing,
-        changes=changes,
-        expected_client_rev=expected_rev,
+        parse=parse,
+        now=datetime.now(timezone.utc),
     )
-    if record is None:
+    if isinstance(outcome, _WriteRefusal):
+        await outcome.replay(send)
         return
 
-    answer, readable = _record_for_write_answer(record, headers, collection=collection)
     payload: dict[str, Any] = {
         "status": "ok",
         "collection": collection,
-        "record": answer,
+        "record": outcome.answer,
     }
-    if readable:
+    if outcome.readable:
         # 63: the new fingerprint after this write -- a caller doing a
         # read-modify-write loop uses it as the If-Match for its next PUT
         # without a separate GET round-trip. Over the full stored row, as a
         # GET computes it; left out when a GET would not answer at all.
         payload[object_records.REV_FIELD] = object_records.client_record_rev(
-            collection, record, base_dir=_data_dir())
+            collection, outcome.record, base_dir=_data_dir())
     await _send_json(send, payload)
 
 
-async def _gated_record_update(
-    send,
+# ---------------------------------------------------------------------------
+# The write path: one gated function per operation (_gated_create,
+# _gated_update, _gated_delete) that every network route creating, updating
+# or deleting a collection record calls. Each runs the steps of
+# docs/dron-write-semantics.md for its operation, in the order stated there,
+# and returns either a _WriteRefusal (the answer, never written) or a
+# _WriteDone (the stored row and the row as this caller may read it). A
+# route parses its request, calls one of them and formats the answer; none
+# calls object_records' writers itself (tests/test_write_path_guard.py).
+#
+# A route that must ask a step earlier than the function would, because it
+# has its own steps in between (WebDAV looks a file up by name, checks its
+# preconditions and quota), asks it through the same helper and says so
+# (collection_asked=True, row_asked=True). Where routes differ for no reason
+# of their own and making them agree would change an answer, the difference
+# is kept and marked "kept difference" below.
+# ---------------------------------------------------------------------------
+
+
+class _WriteRefusal(_HeldResponse):
+    """A refused write, as its route answers it.
+
+    The gate helpers answer through a `send`; this is the `send` the gated
+    functions hand them, so a refusal is exactly the response the route
+    used to send itself: `status`, `headers` and the JSON body, whose
+    `error`, `code` and other keys `payload` gives. `exc` is the storage
+    exception behind a refusal from the write itself (None for a gate's).
+    Nothing was written when one is returned (S60).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.exc: BaseException | None = None
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        return json.loads(self.body or b"{}")
+
+
+@dataclasses.dataclass
+class _WriteDone:
+    """A write that landed: the stored row (for a delete, the row removed)
+    and, when the route asked for it, the row as this caller's GET would
+    show it (_record_for_write_answer)."""
+
+    record: dict[str, Any]
+    answer: dict[str, Any] | None = None
+    readable: bool = False
+
+
+def _plain_refusal(status: int):
+    return lambda exc: (status, {"status": "error", "error": str(exc)})
+
+
+def _conflict_refusal(exc):
+    # 63: the record changed since the caller read it -- no write, no side
+    # effects. The caller re-GETs to see current state (and its new `_rev`)
+    # and retries; the server does not echo the current row here. Also
+    # RecordChangedError: changed since THIS request's gates read it (S52).
+    return 409, {"status": "error", "error": str(exc), "code": "conflict"}
+
+
+def _unique_refusal(exc):
+    # Names the constraint, never the id of the row holding the key (S43).
+    return 409, {"status": "error", "error": str(exc), "code": "unique_violation",
+                 "fields": exc.fields, "scope": exc.scope}
+
+
+def _check_refusal(exc):
+    return exc.status, {"status": "error", "error": str(exc), "code": exc.code, "check": exc.check}
+
+
+def _locked_refusal(exc):
+    return 409, {"status": "error", "error": str(exc), "code": "record_locked", "fields": exc.fields}
+
+
+def _storage_failure(verb: str):
+    return lambda exc: (500, {"status": "error", "error": f"Could not {verb} collection record: {exc}"})
+
+
+# What the record API answers for each exception a write raises (S61), in
+# the order they are tried. An exception no entry names is not caught.
+_CREATE_STORAGE_ANSWERS: tuple = (
+    (object_collections.InvalidCollectionNameError, _plain_refusal(400)),
+    (object_collections.CollectionNotFoundError, _plain_refusal(404)),
+    (object_records.DuplicateRecordIdError, _plain_refusal(409)),
+    (object_records.UniqueConstraintError, _unique_refusal),
+    (object_records.CheckRefusedError, _check_refusal),
+    ((object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError), _plain_refusal(400)),
+    (ValueError, _plain_refusal(400)),
+    (OSError, _storage_failure("save")),
+)
+_UPDATE_STORAGE_ANSWERS: tuple = (
+    (object_records.RecordNotFoundError, _plain_refusal(404)),
+    (object_records.VersionConflictError, _conflict_refusal),
+    (object_records.UniqueConstraintError, _unique_refusal),
+    (object_records.CheckRefusedError, _check_refusal),
+    (object_records.RecordLockedError, _locked_refusal),
+    (object_records.TransitionNotAllowedError,
+     lambda exc: (403, {"status": "error", "error": str(exc), "code": "forbidden"})),
+    ((object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError), _plain_refusal(400)),
+    (ValueError, _plain_refusal(400)),
+    (OSError, _storage_failure("save")),
+)
+_DELETE_STORAGE_ANSWERS: tuple = (
+    (object_records.RecordNotFoundError, _plain_refusal(404)),
+    (object_records.VersionConflictError, _conflict_refusal),
+    (object_records.RecordLockedError, _locked_refusal),
+    (object_records.CheckRefusedError, _check_refusal),
+    (object_records.InvalidRecordIdError, _plain_refusal(400)),
+    (ValueError, _plain_refusal(400)),
+    (OSError, _storage_failure("delete")),
+)
+
+
+async def _storage_write(
+    out: _WriteRefusal,
+    answers: tuple,
+    write: Callable[[], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Run one object_records write; on an exception `answers` names, put
+    its answer in `out` and return None. Any other exception propagates. A
+    route's own answers come first in `answers` (see _remove_user_file)."""
+    try:
+        return write()
+    except Exception as exc:
+        for types, answer in answers:
+            if isinstance(exc, types):
+                if answer is None:
+                    raise
+                out.exc = exc
+                status, body = answer(exc)
+                await _send_json(out, body, status=status)
+                return None
+        raise
+
+
+async def _write_landed(
     headers: dict[str, str],
     *,
     collection: str,
     record_id: str,
-    existing: dict[str, Any],
-    changes: dict[str, Any],
-    expected_client_rev: str | None,
-) -> dict[str, Any] | None:
-    """Every gate an update passes, then the write and its publish.
+    record: dict[str, Any],
+    now: datetime,
+    publish: bool,
+    shape_answer: bool,
+) -> _WriteDone:
+    """What follows a write that landed: the change event, and the row as
+    this caller may read it (never the stored row itself:
+    docs/http-api-contract.md, "Write answers")."""
+    if publish:
+        # object_records already durably appended the attributed change
+        # (universal attribution); this only re-reads it so realtime/handler/
+        # event-bus fan-out can use the real persisted change_id/timestamp.
+        # A read failure here is not fatal -- the change itself is already
+        # safely on disk -- so it only costs this one best-effort publish.
+        change = _record_change_for_publish(collection, record_id)
+        if change is not None:
+            _publish_record_change_event(change, record=record)
+    if not shape_answer:
+        return _WriteDone(record)
+    answer, readable = _record_for_write_answer(record, headers, collection=collection, now=now)
+    return _WriteDone(record, answer, readable)
 
-    Returns the stored record, or None when a response has already been
-    sent (a gate refused, the hook rejected, the write failed). Extracted
-    from _handle_collection_record_update so another surface that updates a
-    record (WebDAV overwriting or renaming a file) cannot skip a gate by
-    writing its own copy of them.
 
-    Every gate below judges `existing`, read before the write lock: they
+async def _gated_update(
+    headers: dict[str, str],
+    *,
+    collection: str,
+    record_id: str,
+    now: datetime,
+    changes: dict[str, Any] | None = None,
+    client_rev: str | None = None,
+    parse: Callable[[], tuple[dict[str, Any], str | None]] | None = None,
+    existing: dict[str, Any] | None = None,
+    collection_asked: bool = False,
+    publish: bool = True,
+    shape_answer: bool = True,
+) -> "_WriteRefusal | _WriteDone":
+    """An update of one record, steps U1-U18 of docs/dron-write-semantics.md.
+
+    The submitted values are `changes` and `client_rev` (If-Match /
+    expected_rev), or `parse`, which returns both from the request body
+    and is called at U2, after the collection question (S10): a ValueError
+    it raises is the 400. `existing` is the row the route already looked
+    up (WebDAV finds a file by name); without it U3 looks `record_id` up.
+    collection_asked: the route asked U1 itself, through
+    _record_write_denied_before_lookup, before a lookup of its own.
+
+    Every gate after U3 judges `existing`, read before the write lock: they
     load the policy, read other collections and run the package's hook,
     which must not run under this collection's file lock. The write is
     therefore told which row was judged (`judged_rev`) and refuses with a
-    retryable 409 conflict if the row under the lock is any other -- a row
-    given to someone else, or changed by the hook's own writes, between
-    this check and the write. See object_records.RecordChangedError.
+    retryable 409 conflict if the row under the lock is any other (S52;
+    object_records.RecordChangedError).
     """
+    out = _WriteRefusal()
+    # U1: may this caller update this collection at all (no record yet)?
+    if not collection_asked and await _record_write_denied_before_lookup(
+        out, headers, object_permissions.UPDATE, collection=collection, now=now
+    ):
+        return out
+
+    # U2 parse, U3 look the record up.
+    try:
+        if parse is not None:
+            changes, client_rev = parse()
+        if existing is None:
+            existing = object_records.get_collection_record(collection, record_id, base_dir=_data_dir())
+    except ValueError as exc:
+        await _send_json(out, {"status": "error", "error": str(exc)}, status=400)
+        return out
+    except (object_collections.CollectionNotFoundError, object_records.RecordNotFoundError) as exc:
+        await _send_json(out, {"status": "error", "error": str(exc)}, status=404)
+        return out
+    assert changes is not None
+    if not _concurrency_enabled():
+        client_rev = None  # flag off: precondition ignored, last-write-wins
+
     judged_rev = object_records.compute_record_rev(existing)
     candidate = dict(existing)
     candidate.update(changes)
     candidate["id"] = record_id
 
+    # U4: the stored row; under enforcement, also the row as it would be.
     permission_check = await _authorize_collection_write(
-        send,
+        out,
         headers,
         object_permissions.UPDATE,
         collection=collection,
         method="PUT",
         record=existing,
         gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
+        now=now,
     )
     if permission_check is None:
-        return None
-
+        return out
     if _permission_enforcement_enabled():
         permission_check = await _authorize_collection_write(
-            send,
+            out,
             headers,
             object_permissions.UPDATE,
             collection=collection,
             method="PUT",
             record=candidate,
             gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
+            now=now,
         )
         if permission_check is None:
-            return None
+            return out
 
+    # U5: a changed owner_id (S13).
     if await _refuse_owner_change(
-        send,
+        out,
         headers,
         collection=collection,
         existing=existing,
         changes=changes,
         candidate=candidate,
         permission_check=permission_check,
+        now=now,
     ):
-        return None
+        return out
 
-    if permission_check["enforced"]:
-        try:
-            denied_fields = _schema_denied_write_fields(
-                collection,
-                changes.keys(),
-                subject=permission_check["subject"],
-                policy=permission_check["policy"],
-                record=candidate,
-            )
-        except ValueError as exc:
-            await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
-            return None
-        if denied_fields:
-            await _send_json(
-                send,
-                {
-                    "status": "error",
-                    "error": _field_write_denied_message(denied_fields),
-                    "code": "forbidden",
-                    "denied_fields": denied_fields,
-                },
-                status=403,
-            )
-            return None
+    # U6: field permissions on every key sent (S14).
+    if permission_check["enforced"] and await _refuse_denied_fields(
+        out, collection, changes.keys(), permission_check=permission_check, record=candidate
+    ):
+        return out
 
+    # U7: relation.requires on every pointer whose value changes (S15).
     if await _refuse_unreachable_relations(
-        send,
+        out,
         collection=collection,
         record=candidate,
         existing=existing,
         permission_check=permission_check,
     ):
-        return None
+        return out
 
+    # U8: the package's pre-write hook (S16, S19).
     hooked = await _apply_before_write_hook(
-        send,
+        out,
         headers,
         collection=collection,
         action="update",
@@ -11892,7 +12051,7 @@ async def _gated_record_update(
         changes=changes,
     )
     if hooked is None:
-        return None
+        return out
     if hooked is not candidate:
         # Persist only the delta the hook produced on top of the caller's own
         # changes: update_collection_record treats every submitted key as a
@@ -11907,71 +12066,63 @@ async def _gated_record_update(
                 final_changes[key] = value
         changes = final_changes
 
-    try:
-        record = object_records.update_collection_record(
-            collection,
-            record_id,
-            changes,
-            base_dir=_data_dir(),
-            actor=_record_change_actor(headers),
-            transition_subject=permission_check["subject"],
-            # A client's If-Match is compared against the keyed client rev,
-            # never the unkeyed fingerprint (object_records.client_record_rev).
-            expected_client_rev=expected_client_rev,
-            judged_rev=judged_rev,
-        )
-    except object_records.RecordNotFoundError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
-        return None
-    except object_records.VersionConflictError as exc:
-        # 63: the record changed since the caller read it -- no write, no
-        # side effects. The caller re-GETs to see current state (and its new
-        # `_rev`) and retries; the server does not echo the current row here.
-        # Also RecordChangedError: changed since THIS request's gates read it.
-        await _send_json(
-            send,
-            {"status": "error", "error": str(exc), "code": "conflict"},
-            status=409,
-        )
-        return None
-    except object_records.UniqueConstraintError as exc:
-        await _send_unique_violation(send, exc)
-        return None
-    except object_records.CheckRefusedError as exc:
-        await _send_check_refused(send, exc)
-        return None
-    except object_records.RecordLockedError as exc:
-        await _send_record_locked(send, exc)
-        return None
-    except object_records.TransitionNotAllowedError as exc:
-        await _send_json(
-            send,
-            {"status": "error", "error": str(exc), "code": "forbidden"},
-            status=403,
-        )
-        return None
-    except (object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError) as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return None
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
-        return None
-    except OSError as exc:
-        await _send_json(
-            send,
-            {"status": "error", "error": f"Could not save collection record: {exc}"},
-            status=500,
-        )
-        return None
+    # U9-U18: storage, under its lock.
+    final = changes
+    record = await _storage_write(out, _UPDATE_STORAGE_ANSWERS, lambda: object_records.update_collection_record(
+        collection,
+        record_id,
+        final,
+        base_dir=_data_dir(),
+        actor=_record_change_actor(headers),
+        transition_subject=permission_check["subject"],
+        # A client's If-Match is compared against the keyed client rev,
+        # never the unkeyed fingerprint (object_records.client_record_rev).
+        expected_client_rev=client_rev,
+        judged_rev=judged_rev,
+    ))
+    if record is None:
+        return out
+    return await _write_landed(
+        headers, collection=collection, record_id=record_id, record=record, now=now,
+        publish=publish, shape_answer=shape_answer,
+    )
 
-    # See the matching comment in _handle_collection_record_create: the
-    # attributed change is already durably appended by
-    # object_records.update_collection_record; this just re-reads it for
-    # publish.
-    change = _record_change_for_publish(collection, record_id)
-    if change is not None:
-        _publish_record_change_event(change, record=record)
-    return record
+
+async def _refuse_denied_fields(
+    send,
+    collection: str,
+    submitted_fields,
+    *,
+    permission_check: dict[str, Any],
+    record: dict[str, Any],
+) -> bool:
+    """Field permissions on the keys a write sends (S14): the 403 with
+    `denied_fields`, or a 500 when the schema cannot be read. True when a
+    refusal has been sent. Only asked under enforcement (by the caller)."""
+    try:
+        denied_fields = _schema_denied_write_fields(
+            collection,
+            submitted_fields,
+            subject=permission_check["subject"],
+            policy=permission_check["policy"],
+            record=record,
+        )
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
+        return True
+    if not denied_fields:
+        return False
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": _field_write_denied_message(denied_fields),
+            "code": "forbidden",
+            "denied_fields": denied_fields,
+        },
+        status=403,
+    )
+    return True
 
 
 async def _handle_collection_record_delete(
@@ -12084,6 +12235,7 @@ async def _record_write_denied_before_lookup(
     action: str,
     *,
     collection: str,
+    now: datetime | None = None,
 ) -> bool:
     """Deny unauthorized record writes before any record existence lookup.
 
@@ -12116,6 +12268,7 @@ async def _record_write_denied_before_lookup(
             action,
             policy=policy,
             collection=collection,
+            now=now,
         )
     except ValueError as exc:
         await _send_policy_unavailable(send, headers, _policy_unavailable_error(exc))
@@ -12145,6 +12298,7 @@ async def _authorize_collection_write(
     method: str,
     record: dict[str, Any],
     gate_message: str,
+    now: datetime | None = None,
 ) -> dict[str, Any] | None:
     if _permission_enforcement_enabled():
         return await _collection_permission_check(
@@ -12154,6 +12308,7 @@ async def _authorize_collection_write(
             collection=collection,
             method=method,
             record=record,
+            now=now,
         )
 
     if _permission_audit_enabled():
@@ -12164,6 +12319,7 @@ async def _authorize_collection_write(
             collection=collection,
             method=method,
             record=record,
+            now=now,
         )
         if permission_check is None:
             return None
@@ -15430,6 +15586,7 @@ def _record_for_write_answer(
     headers: dict[str, str],
     *,
     collection: str,
+    now: datetime | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """The row a write answers with, as a GET of it by this caller shows it.
 
@@ -15454,6 +15611,7 @@ def _record_for_write_answer(
             policy=policy,
             collection=collection,
             record=record,
+            now=now,
         )
         if not decision.allowed:
             return id_only, False
