@@ -15,7 +15,7 @@ import tarfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from object_namespace import DEFAULT_OBJECTS_DIR, OBJECTS_DIR_ENV
 from object_versions import DEFAULT_DATA_DIR
@@ -336,6 +336,20 @@ def _member_selected(name: str, selectors: list[str]) -> bool:
     return False
 
 
+def is_permission_audit_member(name: str) -> bool:
+    """True for data/permissions/audit.jsonl and its rotated segments.
+
+    A rollback (package restore) keeps these as they are on disk: the audit
+    trail records what happened since the snapshot, the rollback included.
+    """
+    parts = PurePosixPath(name).parts
+    return (
+        len(parts) == 3
+        and parts[:2] == ("data", "permissions")
+        and parts[2].startswith("audit")
+    )
+
+
 def restore_runtime_backup(
     backup_path: Path | str,
     *,
@@ -344,6 +358,7 @@ def restore_runtime_backup(
     overwrite: bool = False,
     prune_extra: bool = False,
     select: Sequence[str] | None = None,
+    preserve: Callable[[str], bool] | None = None,
 ) -> RestoreSummary:
     """Restore a runtime backup into explicit object and data directories.
 
@@ -351,6 +366,10 @@ def restore_runtime_backup(
     name equals one of the selectors or is nested under one (e.g.
     "data/collections/notes"). Combining ``select`` with ``prune_extra`` is
     refused — pruning is a whole-instance operation.
+
+    ``preserve``, when provided, names archive-relative files (e.g.
+    "data/permissions/audit.jsonl") that keep their current contents: the
+    archive's copy is not written and the file on disk is not pruned.
     """
     if prune_extra and not overwrite:
         raise BackupRestoreError("prune_extra requires overwrite=True")
@@ -371,6 +390,8 @@ def restore_runtime_backup(
     with tarfile.open(backup, "r:*") as archive:
         for member in archive.getmembers():
             if member.name == MANIFEST_NAME:
+                continue
+            if preserve is not None and member.isfile() and preserve(member.name):
                 continue
             if selectors is not None:
                 if not _member_selected(member.name, selectors):
@@ -398,6 +419,7 @@ def restore_runtime_backup(
                 objects_path,
                 data_path,
                 keep_paths,
+                preserve=preserve,
             )
 
         restored_files = 0
@@ -484,15 +506,28 @@ def _prune_extra_runtime_paths(
     objects_dir: Path,
     data_dir: Path,
     keep_paths: set[Path],
+    *,
+    preserve: Callable[[str], bool] | None = None,
 ) -> tuple[int, int]:
     pruned_files = 0
     pruned_dirs = 0
     for root in _restore_roots(objects_dir, data_dir):
         if not root.exists() or not root.is_dir():
             continue
+        archive_root = (
+            PurePosixPath("objects") if root == objects_dir
+            else PurePosixPath("data") / root.relative_to(data_dir).as_posix()
+        )
         paths = sorted(root.rglob("*"), key=lambda path: len(path.parts), reverse=True)
         for path in paths:
             if path.resolve(strict=False) in keep_paths:
+                continue
+            if (
+                preserve is not None
+                and not path.is_symlink()
+                and path.is_file()
+                and preserve((archive_root / path.relative_to(root).as_posix()).as_posix())
+            ):
                 continue
             if path.is_symlink() or path.is_file():
                 path.unlink()

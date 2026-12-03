@@ -6182,6 +6182,8 @@ async def _handle_package_restore(
             data_dir=_data_dir(),
             overwrite=True,
             prune_extra=True,
+            # A rollback of the runtime, not of the record of who did what.
+            preserve=object_backup.is_permission_audit_member,
         )
         requested_change = object_package_changes.append_package_change(
             package_id=package_id,

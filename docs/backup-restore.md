@@ -106,7 +106,10 @@ by the package are removed if they were not present in the snapshot. Pruning is
 limited to known runtime roots such as `objects/`, `data/state/`,
 `data/logs/`, `data/collections/`, `data/schemas/`, and
 `data/source_changes/`, `data/package_changes/`, `data/file_changes/`;
-`data/backups/` is left alone.
+`data/backups/` is left alone. The permission audit log
+(`data/permissions/audit.jsonl` and its rotated segments) is kept as it is
+on disk: the rollback does not erase the record of what happened since the
+snapshot.
 
 ## Verify
 
