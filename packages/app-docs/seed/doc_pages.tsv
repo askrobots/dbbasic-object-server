@@ -7690,8 +7690,21 @@ without it, and should check that the token may be used at the box named in
 `audience` is required and must be a string equal to this server's
 `DBBASIC_IDENTITY_AUDIENCE` -- a missing, different or list-valued audience
 authenticates nobody (cached as a refusal for 10 s). `user_id` is required;
-`username`, `account_id` and `roles` are optional. A token it does not
-recognise is `401` or `403`. Anything else (another status, a redirect, a
+`username`, `account_id` and `roles` are optional.
+
+The two refusals mean different things, so send the right one:
+
+- `401`: **the token is not valid** (unknown, expired, revoked, not usable
+  at this audience). The request itself was acceptable: the shared secret
+  matched and the audience is one the endpoint serves. One user's sign-in
+  fails; nothing is recorded.
+- `403`: **this server is not accepted**, whatever the token: a missing or
+  wrong `X-DBBASIC-Verify-Secret`, or an `X-DBBASIC-Audience` the endpoint
+  does not serve. Every sign-in fails, so the server records it for the
+  operator (below).
+
+For the caller both are the same: the token is refused and the request goes
+on as anonymous. Anything else (another status, a redirect, a
 timeout, a body over 64 KiB) means ""could not check"" and the caller gets
 `503`. Answers are cached, keyed by a SHA-256 of the header
 value -- raw tokens are never stored or logged -- in a cache bounded to 4,096
@@ -7701,20 +7714,27 @@ nothing in the upstream's answer extends it), a definite refusal (401, 403, or a
 principal) for 10 s. The lookup runs in a thread before routing so a slow
 upstream never blocks the event loop.
 
-An upstream that answers `200` without this server's audience, or with
-something that is not a JSON object, refuses every user it vouches for, which from outside looks like ""everyone is logged out"".
+An upstream that answers `403` (it refuses this server), or answers `200`
+without this server's audience, or with something that is not a JSON object,
+refuses every user it vouches for, which from outside looks like ""everyone is logged out"".
 The sign of it: an `auth` ops-log row, `event:
-identity_source_audience_refused`, `auth_method: identity_source:<name>` and
-`label: reason=audience_missing refused=<n>` (the answer has no `audience`
+identity_source_audience_refused` (one event for every ""the upstream is not
+accepting this server"" reason), `auth_method: identity_source:<name>` and
+`label: reason=upstream_forbidden refused=<n>` (the upstream answered `403`:
+check that `DBBASIC_IDENTITY_VERIFY_SECRET` here and the upstream's secret
+match, and that `DBBASIC_IDENTITY_AUDIENCE` matches the upstream's audience
+setting) or `reason=audience_missing` (the answer has no `audience`
 key -- an upstream not yet updated to echo it) or `reason=audience_mismatch`
 (the key is there but is not this server's name) or `reason=not_json` (the
 `200` is not a JSON object: an HTML page such as a login page the upstream
 redirected to, a list, text that does not parse), at most one row a minute
 per source and reason, `<n>` counting the answers refused since the previous
 row. `GET /admin/status` lists an alert saying the same in plain words for
-ten minutes after the last such answer; it clears at once when the upstream
-answers with the right audience. Neither quotes a token, a user, the URL or
-the audience value.
+ten minutes after the last such answer, naming every reason seen; it clears
+at once when the upstream answers `200` with the right audience. Neither
+quotes a token, a user, the URL, the secret or the audience value. A `401`
+leaves no row and no alert, even when every answer is one: on a quiet box
+that is just users with stale tokens.
 
 **A credential the server could not check is a 503, not ""anonymous"".** When
 all 8 verify slots are busy (each is held for at most the 3 s deadline, so a
