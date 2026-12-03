@@ -13203,6 +13203,7 @@ def _login_locked(identifier: str) -> bool:
     extend the lockout window by hammering a locked identifier.
     """
     attempts = _login_lockout_attempts()
+    identifier = _lockout_identifier(identifier)
     if attempts <= 0 or not identifier:
         return False
 
@@ -13238,6 +13239,16 @@ def _login_locked(identifier: str) -> bool:
     return False
 
 
+# The auth events _login_locked reads. Their identifier is recorded the way sign-in matches it (spaces
+# trimmed, case folded): counted per spelling, "Ann@x.org", "ANN@x.org" and " ann@x.org" each bought a
+# fresh run of tries against the one account, and a reset logged under the stored spelling cleared nothing.
+_LOCKOUT_EVENTS = frozenset({"login_failed", "login_locked", "login_succeeded", "password_reset"})
+
+
+def _lockout_identifier(identifier: Any) -> str:
+    return str(identifier or "").strip().casefold()
+
+
 def _append_ops_auth_event(
     event: str,
     *,
@@ -13246,6 +13257,8 @@ def _append_ops_auth_event(
     method: str | None = None,
     label: str | None = None,
 ) -> None:
+    if event in _LOCKOUT_EVENTS and identifier:
+        identifier = _lockout_identifier(identifier)
     try:
         object_ops_log.append_event(
             object_ops_log.AUTH,

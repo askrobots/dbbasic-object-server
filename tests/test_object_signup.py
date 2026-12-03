@@ -583,6 +583,39 @@ def test_a_reset_clears_the_login_lockout(open_signup, monkeypatch):
     assert headers[b"location"] == b"/"
 
 
+def _json_login(email, password):
+    import json
+    status, _, _ = raw_request("/identity/session", method="POST",
+                               body=json.dumps({"email": email, "password": password}).encode(),
+                               headers=[("content-type", "application/json")])
+    return status
+
+
+def test_the_login_lockout_counts_every_spelling_of_one_address(open_signup, monkeypatch):
+    """Sign-in matches the address ignoring case and surrounding spaces, but the lockout counted failures per
+    spelling, so changing one letter's case (or adding a space, endlessly, over JSON) bought fresh tries."""
+    data_dir = open_signup
+    monkeypatch.setenv(object_server.LOGIN_LOCKOUT_ATTEMPTS_ENV, "3")
+    user = object_signup.register("Ann@Example.org", base_dir=data_dir)["user"]
+    object_credentials.set_password(user["user_id"], PASSWORD, base_dir=data_dir)
+    object_identity.set_user_status(user["user_id"], "active", base_dir=data_dir)
+
+    _post("/login", {"email": "ann@example.org", "password": "wrong password"})
+    _post("/login", {"email": "ANN@example.org", "password": "wrong password"})
+    assert _json_login(" ann@example.org ", "wrong password") == 401
+
+    _, headers, _ = _post("/login", {"email": "aNn@example.org", "password": PASSWORD})
+    assert headers[b"location"] == b"/login?error=locked"
+    assert _json_login("ann@EXAMPLE.org  ", PASSWORD) == 429
+    assert _json_login("someone-else@example.org", PASSWORD) == 401      # still per address
+
+    # and a reset, logged under the address as stored ("Ann@Example.org"), ends the run of failures for all of them
+    token = object_signup.issue_token(object_signup.PASSWORD_RESET, user["user_id"], user["email"], base_dir=data_dir)
+    _post("/reset/confirm", {"token": token, "password": "a brand new password"})
+    _, headers, _ = _post("/login", {"email": "ann@example.org", "password": "a brand new password"})
+    assert headers[b"location"] == b"/"
+
+
 def test_admin_capabilities_show_why_signup_is_off(tmp_path, monkeypatch):
     monkeypatch.setenv(object_server.DATA_DIR_ENV, str(tmp_path))
     identity = object_server._admin_capabilities_payload()["identity"]

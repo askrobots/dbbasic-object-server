@@ -908,9 +908,12 @@ browser form redirects to `/login?error=locked`). A successful login resets
 the count; the lock clears on its own when the window passes. Locked attempts
 are recorded as `login_locked` ops events rather than new failures, so
 hammering a locked identifier does not extend the lock. Set attempts to `0`
-to disable. The counters are the `login_failed` rows in the ops event feed —
-`GET /admin/ops?kind=auth&identifier=...` shows exactly why an identifier is
-locked.
+to disable. The identifier is counted the way sign-in matches it: surrounding
+spaces trimmed and case folded, so every spelling of one address shares one
+count, and the login and reset events are recorded in that form. The counters
+are the `login_failed` rows in the ops event feed —
+`GET /admin/ops?kind=auth&identifier=...` (with the folded identifier) shows
+exactly why an identifier is locked.
 
 List sessions:
 
