@@ -114,7 +114,7 @@ What it does to each runtime root:
 | `data/state/`, `data/files/`, `data/user_files/` | rolled back |
 | `data/collections/`, `data/schemas/` | rolled back |
 | `data/package_baselines/`, `data/reconciles/` | rolled back (they describe the installed packages) |
-| `data/permissions/policy.json` | rolled back |
+| `data/permissions/policy.json` | rolled back, only after the policy difference is shown and confirmed (below) |
 | `data/permissions/audit.jsonl` and its rotated segments | **kept** as on disk |
 | `data/identity/users.tsv`, `accounts.tsv` | **kept** as on disk: a user disabled, or a role removed, since the snapshot stays that way |
 | `data/versions/` (object source versions) | **kept**; the restore adds a version |
@@ -135,6 +135,40 @@ rollback overwrote is lost: it can be brought back with the usual source
 rollback. The response's `history` gives the counts of entries added and any
 that could not be written (`failed`, `errors`); the runtime is restored
 either way.
+
+### The policy difference comes first
+
+Rolling back can put back an older, looser permission policy: a deny rule
+added since the snapshot to close a hole would silently disappear. So a
+package restore is two steps whenever it changes who may do what:
+
+1. `POST /packages/{id}/restore` with `{"change_id": "...", "preview": true}`
+   writes nothing and returns `policy_diff` (every rule added, removed or
+   changed, reordered rules, access mode, admin roles, user roles, role
+   metadata, and the field permissions in `data/schemas/`), a readable
+   `policy_diff_text`, and `policy_diff_hash`.
+2. The apply, `{"change_id": "...", "confirm": "restore-runtime",
+   "policy_diff_hash": "<from the preview>"}`, recomputes the difference and
+   is refused with `409` if the hash is missing (and the policy changes) or
+   is not the hash of the difference now -- the policy or the snapshot
+   changed since the preview. The 409 carries the current difference and
+   hash; look at it again before sending it back.
+
+Each change is marked `loosens` (someone may do something they may not do
+now), `tightens`, or `neutral` (labels, reasons), and `policy_diff.loosens`
+says whether any change loosens; the error and the text call a loosening
+restore out in capitals. A change that cannot be proven to tighten counts as
+loosening: a changed row filter or validity window, rules reordered (the
+first matching allow wins), any access-mode change other than to
+`role_based`. A snapshot without `policy.json` is compared as the server's
+default policy, since the restore prunes the live one.
+
+Fail closed: if either policy, or any schema in `data/schemas/`, cannot be
+read or parsed, the difference cannot be computed and the restore (and the
+preview) is refused with `409`. Fix or move the unreadable file first.
+
+A restore that does not change the policy needs no hash. The difference and
+its hash are recorded in the `rolled_back` package change.
 
 ## Verify
 
@@ -211,6 +245,27 @@ sudo -u dbbasic /opt/dbbasic-object-server/.venv/bin/python \
 sudo systemctl start dbbasic-object-server
 curl http://127.0.0.1:8001/health
 ```
+
+When `--overwrite` would change the permission policy (`policy.json`, or the
+field permissions in `data/schemas/`), the CLI prints the difference first
+-- loosening changes marked, the same classification as the package restore
+-- and asks for `yes` on a terminal. Anything else, or no terminal, refuses
+and restores nothing; pass `--yes` to apply non-interactively (the
+difference is still printed, or returned as `policy_diff` with `--json`).
+To see the difference without restoring:
+
+```bash
+python -m object_backup restore <backup>.tar.gz \
+  --objects-dir /var/lib/dbbasic-object-server/objects \
+  --data-dir   /var/lib/dbbasic-object-server/data \
+  --preview            # add --json for the structured difference
+```
+
+If either side's policy or a schema cannot be read, the overwrite is
+refused. Restores without `--overwrite` cannot replace a live policy and ask
+nothing. The full CLI restore is disaster recovery: unlike the package
+restore it does write back the histories, the audit log and the identity
+registry from the archive.
 
 Pruning is limited to known runtime roots (`objects/`, `data/state/`,
 `data/logs/`, `data/collections/`, `data/schemas/`, `data/source_changes/`,

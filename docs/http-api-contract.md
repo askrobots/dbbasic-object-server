@@ -3425,15 +3425,65 @@ Response:
 }
 ```
 
-Restore a package install restore point:
+Restore a package install restore point. It is two steps when the restore
+changes the permission policy. First preview (writes nothing, logs nothing):
 
 ```http
 POST /packages/{package_id}/restore
 Authorization: Token <token>
 Content-Type: application/json
 
-{"change_id": "c77681de-5b1e-4a5e-adc9-16701ca230f5", "confirm": "restore-runtime"}
+{"change_id": "c77681de-5b1e-4a5e-adc9-16701ca230f5", "preview": true}
 ```
+
+```json
+{
+  "status": "ok",
+  "preview": true,
+  "package_id": "hello-world",
+  "restore_point": {"path": "data/backups/20260630T120100Z-package-hello-world.tar.gz"},
+  "from_change": {"change_id": "c77681de-5b1e-4a5e-adc9-16701ca230f5", "action": "installed"},
+  "policy_diff": {
+    "changed": true,
+    "loosens": true,
+    "counts": {"loosens": 1, "tightens": 0, "neutral": 0},
+    "changes": [
+      {
+        "kind": "rule_removed",
+        "effect": "loosens",
+        "text": "deny role:editor delete on collection notes",
+        "before": {"effect": "deny", "principal": "role:editor", "actions": ["delete"], "collection": "notes"}
+      }
+    ]
+  },
+  "policy_diff_hash": "sha256:3f1c...",
+  "policy_diff_text": "Policy difference (now -> after the restore): 1 loosen, 0 tighten, 0 other.\nWARNING: this restore LOOSENS permissions: ..."
+}
+```
+
+`kind` is one of `rule_added`, `rule_removed`, `rule_changed` (`before` and
+`after`), `rules_reordered`, `access_mode`, `admin_role_added`,
+`admin_role_removed`, `user_role_added`, `user_role_removed`, `role_added`,
+`role_removed`, `role_changed`, `field_permissions`; `effect` is `loosens`,
+`tightens` or `neutral`. Then apply, sending back the hash of the
+difference that was shown:
+
+```http
+POST /packages/{package_id}/restore
+Authorization: Token <token>
+Content-Type: application/json
+
+{"change_id": "c77681de-5b1e-4a5e-adc9-16701ca230f5", "confirm": "restore-runtime",
+ "policy_diff_hash": "sha256:3f1c..."}
+```
+
+`409` when the policy changes and no `policy_diff_hash` was sent, when the
+hash is not that of the difference now (the policy or the snapshot changed
+since the preview), or when the difference cannot be computed (a policy or a
+schema that does not parse: fail closed, nothing is restored); the body
+carries `policy_diff` and `policy_diff_hash` when they could be computed, and
+a `failed` package change is logged. A restore that changes no policy needs
+no hash. See [backup-restore.md](backup-restore.md#the-policy-difference-comes-first).
 
 Package restore requires:
 
@@ -3484,6 +3534,8 @@ Response:
     "change_id": "c77681de-5b1e-4a5e-adc9-16701ca230f5",
     "action": "installed"
   },
+  "policy_diff": {"changed": true, "loosens": true, "counts": {"loosens": 1, "tightens": 0, "neutral": 0}, "changes": ["..."]},
+  "policy_diff_hash": "sha256:3f1c...",
   "history": {
     "source_versions": 2,
     "source_changes": 1,

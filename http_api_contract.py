@@ -146,6 +146,9 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "package_restore": frozenset(
         {"status", "restore", "changes", "restore_point", "from_change"}
     ),
+    "package_restore_preview": frozenset(
+        {"status", "preview", "policy_diff", "policy_diff_hash", "restore_point", "from_change"}
+    ),
     "package_changes": frozenset({"status", "package_id", "changes", "count", "total"}),
     "admin_changes": frozenset({"status", "changes", "count", "total"}),
     "admin_status": frozenset(

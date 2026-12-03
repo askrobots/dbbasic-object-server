@@ -68,6 +68,7 @@ import object_permission_audit
 import object_permission_store
 import object_permission_status
 import object_permissions
+import object_policy_diff
 import object_packages
 import object_rate_limit
 import object_reader
@@ -6244,10 +6245,12 @@ async def _handle_package_restore(
 
     from_change: dict[str, Any] | None = None
     restore_point: dict[str, Any] | None = None
+    preview = False
 
     try:
         payload = _parse_json_body(body)
-        if _required_payload_text(payload, "confirm") != "restore-runtime":
+        preview = isinstance(payload, dict) and payload.get("preview") is True
+        if not preview and _required_payload_text(payload, "confirm") != "restore-runtime":
             raise ValueError("Request JSON field 'confirm' must be 'restore-runtime'")
         change_id = _required_payload_text(payload, "change_id")
         from_change = object_package_changes.get_package_change(
@@ -6264,6 +6267,55 @@ async def _handle_package_restore(
             return
 
         restore_point = _restore_point_from_package_change(from_change)
+
+        # The policy difference comes first, and the apply must present the
+        # digest of the one the operator saw (step one is preview: true).
+        # Fail closed: if it cannot be computed, nothing is restored.
+        try:
+            policy_diff = object_policy_diff.restore_policy_diff(
+                restore_point["path"], _data_dir(), prune=True,
+            )
+        except object_policy_diff.PolicyDiffError as exc:
+            raise _PackageRestoreRefused(
+                f"Package restore refused: the policy difference cannot be computed ({exc})",
+                {},
+            ) from exc
+        policy_diff_hash = object_policy_diff.policy_diff_hash(
+            policy_diff, package_id=package_id, change_id=change_id,
+        )
+        policy_fields = {
+            "policy_diff": policy_diff,
+            "policy_diff_hash": policy_diff_hash,
+            "policy_diff_text": object_policy_diff.format_policy_diff(policy_diff),
+        }
+        if preview:
+            await _send_json(
+                send,
+                {
+                    "status": "ok",
+                    "preview": True,
+                    "package_id": package_id,
+                    "restore_point": restore_point,
+                    "from_change": from_change,
+                    **policy_fields,
+                },
+            )
+            return
+        presented_hash = payload.get("policy_diff_hash")
+        if presented_hash is None and policy_diff["changed"]:
+            raise _PackageRestoreRefused(
+                "Package restore changes the permission policy"
+                + (" and LOOSENS it" if policy_diff["loosens"] else "")
+                + ": preview it ({\"preview\": true}) and send back its policy_diff_hash",
+                policy_fields,
+            )
+        if presented_hash is not None and presented_hash != policy_diff_hash:
+            raise _PackageRestoreRefused(
+                "Package restore refused: the policy difference is not the one previewed "
+                "(the policy or the snapshot changed since); preview it again",
+                policy_fields,
+            )
+
         restored_files: list[tuple[str, bytes | None, bytes | None]] = []
         restore_summary = object_backup.restore_runtime_backup(
             restore_point["path"],
@@ -6294,6 +6346,8 @@ async def _handle_package_restore(
                 restore_point,
                 restore=restore_summary.to_dict(),
                 history=history,
+                policy_diff=policy_diff,
+                policy_diff_hash=policy_diff_hash,
             ),
             base_dir=_data_dir(),
         )
@@ -6307,13 +6361,38 @@ async def _handle_package_restore(
                 restore_point,
                 restore=restore_summary.to_dict(),
                 history=history,
+                policy_diff=policy_diff,
+                policy_diff_hash=policy_diff_hash,
             ),
             base_dir=_data_dir(),
         )
     except (object_packages.InvalidPackageIdError, object_package_changes.InvalidPackageChangeError) as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
+    except _PackageRestoreRefused as exc:
+        # A preview writes nothing, its refusals included.
+        failed_change = None if preview else _try_append_package_restore_failure(
+            package_id=package_id,
+            from_change=from_change,
+            restore_point=restore_point,
+            headers=headers,
+            error=str(exc),
+        )
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": str(exc),
+                **exc.fields,
+                "changes": _package_restore_changes(failed=failed_change),
+            },
+            status=409,
+        )
+        return
     except (ValueError, object_backup.BackupRestoreError) as exc:
+        if preview:
+            await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
         failed_change = _try_append_package_restore_failure(
             package_id=package_id,
             from_change=from_change,
@@ -6332,6 +6411,11 @@ async def _handle_package_restore(
         )
         return
     except OSError as exc:
+        if preview:
+            await _send_json(
+                send, {"status": "error", "error": f"Package restore preview failed: {exc}"}, status=500,
+            )
+            return
         failed_change = _try_append_package_restore_failure(
             package_id=package_id,
             from_change=from_change,
@@ -6358,6 +6442,8 @@ async def _handle_package_restore(
             "restore_point": restore_point,
             "from_change": from_change,
             "history": history,
+            "policy_diff": policy_diff,
+            "policy_diff_hash": policy_diff_hash,
             "changes": {
                 "requested": requested_change,
                 "rolled_back": rolled_back_change,
@@ -6553,6 +6639,8 @@ def _package_restore_change_details(
     *,
     restore: Mapping[str, Any] | None = None,
     history: Mapping[str, Any] | None = None,
+    policy_diff: Mapping[str, Any] | None = None,
+    policy_diff_hash: str | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
     details: dict[str, Any] = {
@@ -6569,9 +6657,20 @@ def _package_restore_change_details(
         details["restore"] = dict(restore)
     if history is not None:
         details["history"] = dict(history)
+    if policy_diff is not None:
+        details["policy_diff"] = dict(policy_diff)
+        details["policy_diff_hash"] = policy_diff_hash
     if error:
         details["error"] = error
     return details
+
+
+class _PackageRestoreRefused(ValueError):
+    """A package restore refused over its policy difference (409)."""
+
+    def __init__(self, message: str, fields: Mapping[str, Any]):
+        super().__init__(message)
+        self.fields = dict(fields)
 
 
 _RESTORE_HISTORY_MAX_ERRORS = 20

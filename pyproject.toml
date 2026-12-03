@@ -123,6 +123,7 @@ py-modules = [
     "object_permission_store",
     "object_permission_status",
     "object_permissions",
+    "object_policy_diff",
     "object_rate_limit",
     "object_record_changes",
     "object_records",

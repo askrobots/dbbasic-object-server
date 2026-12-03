@@ -830,7 +830,16 @@ def main(argv: list[str] | None = None) -> int:
     restore.add_argument("--prune-extra", action="store_true")
     restore.add_argument("--collection", action="append", default=[])
     restore.add_argument("--only", action="append", default=[])
-    restore.add_argument("--preview", action="store_true")
+    restore.add_argument(
+        "--preview", action="store_true",
+        help="print what the restore would change and write nothing: with one "
+             "--collection, its records; otherwise the permission-policy difference",
+    )
+    restore.add_argument(
+        "--yes", action="store_true",
+        help="apply an --overwrite restore that changes the permission policy "
+             "without asking (non-interactive use); the difference is still printed",
+    )
     restore.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
@@ -853,6 +862,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2 if result.missing_file_bytes else 0
         if args.command == "restore":
             select = [f"data/collections/{name}" for name in args.collection] + list(args.only)
+            if args.preview and not args.collection and not args.only:
+                diff, diff_hash = _restore_policy_diff(args)
+                _print_policy_diff(diff, diff_hash, json_output=args.json)
+                return 0
             if args.preview:
                 if len(args.collection) != 1 or args.only:
                     raise BackupRestoreError(
@@ -878,6 +891,17 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 _print_result(result, json_output=args.json)
                 return 0
+            policy_diff: dict[str, Any] | None = None
+            if args.overwrite:
+                # Only an overwrite can replace a live policy: show what it
+                # changes in who may do what, and apply it only when
+                # confirmed. Fail closed when it cannot be computed.
+                policy_diff, diff_hash = _restore_policy_diff(args, select=select or None)
+                if policy_diff["changed"]:
+                    if not args.json:
+                        _print_policy_diff(policy_diff, diff_hash, json_output=False)
+                    if not args.yes and not _confirmed_interactively(args):
+                        raise _PolicyNotConfirmed(policy_diff, diff_hash)
             result = restore_runtime_backup(
                 args.backup,
                 objects_dir=args.objects_dir,
@@ -886,8 +910,18 @@ def main(argv: list[str] | None = None) -> int:
                 prune_extra=args.prune_extra,
                 select=select or None,
             )
-            _print_result(result.to_dict(), json_output=args.json)
+            output = result.to_dict()
+            if policy_diff is not None and args.json:
+                output["policy_diff"] = policy_diff
+            _print_result(output, json_output=args.json)
             return 0
+    except _PolicyNotConfirmed as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc), "policy_diff": exc.diff,
+                              "policy_diff_hash": exc.diff_hash}, indent=2))
+        else:
+            print(f"ERROR: {exc}")
+        return 1
     except BackupError as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
@@ -896,6 +930,55 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     return 1
+
+
+class _PolicyNotConfirmed(BackupError):
+    def __init__(self, diff: dict[str, Any], diff_hash: str):
+        loosens = " and LOOSENS it" if diff.get("loosens") else ""
+        super().__init__(
+            f"the restore changes the permission policy{loosens}; nothing was restored. "
+            "Check the difference (restore --preview) and re-run with --yes to apply it"
+        )
+        self.diff = diff
+        self.diff_hash = diff_hash
+
+
+def _restore_policy_diff(
+    args: argparse.Namespace, *, select: Sequence[str] | None = None
+) -> tuple[dict[str, Any], str]:
+    import object_policy_diff
+
+    try:
+        diff = object_policy_diff.restore_policy_diff(
+            args.backup, args.data_dir, select=select, prune=bool(args.prune_extra),
+        )
+    except object_policy_diff.PolicyDiffError as exc:
+        raise BackupRestoreError(
+            f"restore refused: the permission-policy difference cannot be computed ({exc})"
+        ) from exc
+    return diff, object_policy_diff.policy_diff_hash(diff, backup=Path(args.backup).name)
+
+
+def _print_policy_diff(diff: dict[str, Any], diff_hash: str, *, json_output: bool) -> None:
+    import object_policy_diff
+
+    if json_output:
+        print(json.dumps({"policy_diff": diff, "policy_diff_hash": diff_hash}, indent=2))
+        return
+    print(object_policy_diff.format_policy_diff(diff))
+
+
+def _confirmed_interactively(args: argparse.Namespace) -> bool:
+    """Ask on a terminal; anything but "yes", or no terminal, is a no."""
+    import sys
+
+    if args.json or not sys.stdin.isatty():
+        return False
+    try:
+        answer = input("Apply this restore and its policy change? Type 'yes' to continue: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() == "yes"
 
 
 def _print_result(result: dict[str, Any], *, json_output: bool) -> None:

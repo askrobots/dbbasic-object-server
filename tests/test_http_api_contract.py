@@ -206,6 +206,17 @@ def test_contract_keeps_existing_introspection_query_flags():
             },
         ),
         (
+            "package_restore_preview",
+            {
+                "status": "ok",
+                "preview": True,
+                "policy_diff": {"changed": False, "loosens": False, "changes": []},
+                "policy_diff_hash": "sha256:00",
+                "restore_point": {"path": "data/backups/restore.tar.gz"},
+                "from_change": {"change_id": "chg_1"},
+            },
+        ),
+        (
             "package_changes",
             {
                 "status": "ok",
