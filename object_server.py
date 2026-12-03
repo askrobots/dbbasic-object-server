@@ -8903,17 +8903,9 @@ async def _handle_user_file(
         return
 
     if method == "DELETE":
-        if (
-            _session_cookie_token(headers)
-            and not _authorization_token(headers)
-            and not _cookie_request_origin_allowed(headers)
-        ):
-            await _send_json(
-                send,
-                {"status": "error", "error": "Cross-origin cookie writes are not allowed."},
-                status=403,
-            )
-            return
+        # A cross-origin DELETE that carries only the session cookie never
+        # gets here: app() refuses it for every route (403 "Cross-origin
+        # cookie request rejected") before any handler runs.
         if not await _remove_user_file(send, headers, record):
             return
         await _send_json(send, {"status": "ok", "deleted": True, "file_id": file_id})

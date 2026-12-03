@@ -159,6 +159,50 @@ def test_upload_download_share_delete_flow(tmp_path, monkeypatch):
     assert status == 404
 
 
+def test_a_cross_origin_cookie_delete_is_refused_by_the_global_check(tmp_path, monkeypatch):
+    """DELETE /api/files/{id} has no cross-origin check of its own (the one
+    it had could never run): app() refuses the request for every route, with
+    this status and body, before the handler is reached."""
+    data_dir = files_env(tmp_path, monkeypatch)
+    token, _ = create_identity_session({"user_id": "dan"})
+    body, content_type = multipart_body("file", "notes.txt", b"file bytes here")
+    status, _, uploaded = request(
+        "/api/files", method="POST", body=body,
+        headers=[("authorization", f"Bearer {token}"), ("content-type", content_type)],
+    )
+    assert status == 201, uploaded
+    file_id = uploaded["file"]["id"]
+    cookie = ("cookie", f"dbbasic_session={token}")
+
+    reached = []
+    real_handler = object_server._handle_user_file
+
+    async def spy(*args, **kwargs):
+        reached.append(args)
+        return await real_handler(*args, **kwargs)
+
+    monkeypatch.setattr(object_server, "_handle_user_file", spy)
+
+    for origin in ([("origin", "https://evil.example.com")], [("referer", "https://evil.example.com/page")]):
+        status, _, payload = request(
+            f"/api/files/{file_id}", method="DELETE",
+            headers=[cookie, ("host", "files.example.com")] + origin,
+        )
+        assert status == 403
+        assert payload == {"status": "error", "error": "Cross-origin cookie request rejected"}
+    assert reached == []
+    assert object_user_files.read_file("dan", file_id, base_dir=data_dir) == b"file bytes here"
+    assert [r["id"] for r in object_records.read_collection_records("files", base_dir=data_dir)] == [file_id]
+
+    # The same cookie from the box's own origin is the owner deleting a file.
+    status, _, payload = request(
+        f"/api/files/{file_id}", method="DELETE",
+        headers=[cookie, ("host", "files.example.com"), ("origin", "https://files.example.com")],
+    )
+    assert (status, payload) == (200, {"status": "ok", "deleted": True, "file_id": file_id})
+    assert len(reached) == 1
+
+
 def test_upload_respects_quota_and_session(tmp_path, monkeypatch):
     files_env(tmp_path, monkeypatch)
     monkeypatch.setenv(object_server.USER_FILES_QUOTA_ENV, "10")
