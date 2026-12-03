@@ -616,8 +616,15 @@ therefore judged as the record API would serve it to the viewer
 With enforcement off or audit-only nothing is redacted anywhere, and
 counts and sentences are the row-level ones described above, unchanged. If
 the mode cannot be determined, nothing is counted. A viewer who reads
-every field (an admin, in the shipped packages) sees the same numbers
-either way. The threshold a `{"setting": ...}` reads from `app_settings` is
+every field a declaration names sees the same numbers either way. Being an
+admin is not the same thing: the schema can hide a field from an admin as
+from anyone. Among the shipped packages (audited 2026-12-03) exactly two
+queues change, `thread_comments_to_moderate` and
+`profile_comments_to_moderate`: their `status` is hidden from everyone but
+the comment's owner and the `moderator` role, so with enforcement on an
+admin who is not also a moderator is no longer shown those counts (the
+record API does not show them `status` either). Moderators, and admins who
+are also moderators, see what they did. The threshold a `{"setting": ...}` reads from `app_settings` is
 the box's configuration, the same for every viewer, and is not redacted.
 
 A code provider's number, by contrast, is computed with no viewer, so it
