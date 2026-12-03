@@ -138,14 +138,14 @@ def _record(tree: Path, work: Path, out: Path) -> list[list]:
     return json.loads(out.read_text())
 
 
-def _holds_instant(row: object) -> bool:
-    return isinstance(row, dict) and any(isinstance(v, str) and INSTANT.search(v) for v in row.values())
-
-
 def _volatile_revs(body: str) -> set[str]:
-    """The `_rev` hashes in this response that belong to a row holding an
-    instant. A rev is a hash of the row, so it moves with the clock exactly
-    when the row does; every other rev stays in the comparison."""
+    """Every `_rev` in this response. A rev a client is given is a keyed
+    hash under a secret each box makes for itself (so it cannot be used to
+    test guesses of a hidden field), which means the two trees can never
+    agree on one: the comparison is of everything else. That a rev moves
+    when its row does, and only then, is held by tests/test_rev_oracle.py
+    and the If-Match steps of this session, which send back the rev each
+    tree handed out."""
     try:
         payload = json.loads(body)
     except ValueError:
@@ -154,20 +154,17 @@ def _volatile_revs(body: str) -> set[str]:
         return set()
     found: set[str] = set()
     rev = payload.get("_rev")
-    if isinstance(rev, str) and REV.fullmatch(rev) and _holds_instant(payload.get("record")):
+    if isinstance(rev, str) and REV.fullmatch(rev):
         found.add(rev)
-    revs, rows = payload.get("revs"), payload.get("records")
-    if isinstance(revs, dict) and isinstance(rows, list):
-        for row in rows:
-            rev = revs.get(row.get("id")) if isinstance(row, dict) else None
-            if isinstance(rev, str) and REV.fullmatch(rev) and _holds_instant(row):
-                found.add(rev)
+    revs = payload.get("revs")
+    if isinstance(revs, dict):
+        found.update(v for v in revs.values() if isinstance(v, str) and REV.fullmatch(v))
     return found
 
 
 def _normalise(text: str, tree: Path) -> str:
     for rev in _volatile_revs(text):
-        text = text.replace(rev, "<rev of a row holding an instant>")
+        text = text.replace(rev, "<rev: keyed per box>")
     text = BACKUP_BYTES.sub(r"\1<size of a compressed archive>", text)
     return INSTANT.sub("<instant>", text.replace(str(tree), "<tree>"))
 
@@ -263,7 +260,7 @@ INTENDED_EDITS: dict[str, list[tuple]] = {
          '"is_public": "false", "owner_id": "u2", "created_at": "<instant>", "zz": "", '
          '"diff_flag": "", "diff_flug": ""}, ', ''),
         ('"count": 36, "total": 36', '"count": 35, "total": 35'),
-        (', "' + _M31B_NOTE + '": "<rev of a row holding an instant>"', ''),
+        (', "' + _M31B_NOTE + '": "<rev: keyed per box>"', ''),
     ],
 }
 # Requests only this tree's session issues (the driver follows a 201 probe
