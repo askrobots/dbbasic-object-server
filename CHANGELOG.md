@@ -20,6 +20,48 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Every record write goes through one gated path
+
+A record create, update or delete arriving over the record API, the MCP
+bridge, file uploads, `DELETE /api/files` or WebDAV (PUT, DELETE, MOVE,
+COPY) now runs the same checks in the order docs/dron-write-semantics.md
+states, instead of a copy per route. A test fails if a handler writes around
+them. Three file routes were looser than the rest by accident and now match:
+
+- an upload asks field permissions, like any other create;
+- an upload asks `relation.requires`, so a signed-in user can no longer file
+  an upload under a project they cannot read (which made it readable to that
+  project's members);
+- the upload's answer shows only the fields the uploader may read.
+
+Everything else answers as before. Share grants, preferences, page views and
+chat history are not record writes by a caller and are marked as such.
+(5540ea8, 1f43584, fecc8f3, dd670b2, 9e2629c, 8938cc5)
+
+### Notifications and feeds no longer show fields the reader cannot read
+
+With permission enforcement on, a notification is checked for each recipient
+when it is delivered: the recipient must be an active user who may read the
+row; the text is built only from fields they may read; a rule matching on a
+field they cannot read does not fire for them; and a change confined to
+fields they cannot read tells them nothing. The activity feed titles a row
+from readable fields only, and the cafe counter's history shows only
+readable fields (app-counter 0.9.1, reinstall). With enforcement off or in
+audit mode nothing changes. Notifications already delivered are not
+re-checked if access is narrowed later. (1dce722, 314ed23, f89ed17)
+
+### DRON: manifests checked fully; policy and exchange documents described
+
+- A package install refuses the remaining manifest values the schema already
+  refused: a `null` section, and nav, attention, schedule and connector
+  values of the wrong kind. Clear an attention door by leaving `nav_id` out
+  (a blank `nav_id` is refused).
+- `dron/dron-policy.schema.json` describes the deployment policy file, and
+  `dron/dron-document.schema.json` the signed exchange envelope and its ten
+  document kinds. Neither changes how anything is loaded or signed.
+
+(4f7ee1a, 776703e, 38572ba, acf9602)
+
 ### The fast path for user code never started on free-threaded Python
 
 On a free-threaded Python build (3.14t) the warm worker that runs user
