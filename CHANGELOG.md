@@ -20,6 +20,17 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### The fast path for user code never started on free-threaded Python
+
+On a free-threaded Python build (3.14t) the warm worker that runs user
+objects stopped right after starting, without a word, so every call took
+the slower single-use path. The memory limit it set on itself was already
+below what that kind of interpreter reserves at start. The limit is now
+counted on top of that reservation on free-threaded builds; ordinary builds
+are unchanged. A spare worker taken at the instant its replacement finished
+was also not replaced, costing one slow call later. (878b63e, cfcf8f4,
+6189b35, 5a5c3be)
+
 ### A record's revision could be used to guess a hidden field
 
 The `_rev` returned with a record was a plain fingerprint of the whole
