@@ -1597,6 +1597,21 @@ def _emit_warning(line: str) -> None:
 _WORKER_LOG = _RateLimitedLog()
 
 
+def _parse_launcher_exit(body: bytes) -> int | None:
+    """The status in the launcher's ``{"exited": true, "status": N}``
+    message (N as subprocess reports it), or None for anything else."""
+    try:
+        message = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(message, dict) or message.get("exited") is not True:
+        return None
+    status = message.get("status")
+    if not isinstance(status, int) or isinstance(status, bool) or not -128 <= status <= 255:
+        return None
+    return status
+
+
 def _describe_status(status: int | None) -> str:
     """``status`` as subprocess reports it: negative for a signal."""
     if status is None:
@@ -1676,6 +1691,8 @@ class _Worker:
         self.pid = None
         self.ready = False
         self._stderr = None
+        self._launcher_status = None
+        self._launcher_buffer = bytearray()
         self.memory_limit = (config.get("limits") or {}).get("as")
         self.started = time.monotonic()
         if launched:
@@ -1804,8 +1821,8 @@ class _Worker:
             return self.process.poll() is None
         import select
 
-        if self.conn is None:
-            return False
+        if self.conn is None or self._launcher_status is not None or self._launcher_buffer:
+            return False  # gone, or the launcher has said (and we have read) that it ended
         readable, _w, _x = select.select([self.conn], [], [], 0)
         return not readable  # the launcher only ever closes on its side when it is gone
 
@@ -1888,13 +1905,41 @@ class _Worker:
 
     def status_now(self, wait: float = 0.0) -> int | None:
         """Its exit status if it has already ended (waiting at most
-        ``wait`` seconds), without killing it. None for a launched worker:
-        the launcher reaps those."""
+        ``wait`` seconds), without killing it. The launcher reaps a
+        launched worker and says how it ended on the worker's connection;
+        None when it has not (an older launcher never does)."""
         if self.process is None:
-            return None
+            return self._launcher_exit_status(wait)
         try:
             return self.process.wait(timeout=wait) if wait > 0 else self.process.poll()
         except Exception:
+            return None
+
+    def _launcher_exit_status(self, wait: float) -> int | None:
+        import select
+        import socket
+
+        if self.conn is None or self._launcher_status is not None:
+            return self._launcher_status
+        buffer = self._launcher_buffer
+        deadline = time.monotonic() + max(wait, 0.0)
+        try:
+            while True:
+                if len(buffer) >= 4:
+                    (length,) = _LENGTH.unpack(bytes(buffer[:4]))
+                    if length > 4096:
+                        return None
+                    if len(buffer) >= 4 + length:
+                        self._launcher_status = _parse_launcher_exit(bytes(buffer[4:4 + length]))
+                        return self._launcher_status
+                readable, _w, _x = select.select([self.conn], [], [], max(0.0, deadline - time.monotonic()))
+                if not readable:
+                    return None
+                chunk = self.conn.recv(4096, getattr(socket, "MSG_DONTWAIT", 0))
+                if not chunk:
+                    return None  # the launcher is gone
+                buffer.extend(chunk)
+        except (OSError, ValueError):
             return None
 
     def kill(self) -> None:
@@ -2084,6 +2129,8 @@ class _ForkedChild(_Worker):
         self.channel = "pipes"
         self.pid = None
         self._stderr = None
+        self._launcher_status = None
+        self._launcher_buffer = bytearray()
         self.memory_limit = server.worker.memory_limit
         self.started = time.monotonic()
         self.read_fd = read_fd
@@ -2750,7 +2797,8 @@ def run_user_object(
             code = worker.exit_code()
             gone = fail(_WORKER_ERROR_TYPE, f"Object worker exited without a result (exit code {code})")
             _log_worker_death("forked child" if isinstance(worker, _ForkedChild) else "single-use worker",
-                              worker, "exited without a result", status=code)
+                              worker, "exited without a result",
+                              status=code if code is not None else worker.status_now(0.1))
             if attempt > 0 or heard or not isinstance(worker, _ForkedChild):
                 return gone
         except (TypeError, ValueError, RecursionError) as exc:  # payload that cannot cross the wire

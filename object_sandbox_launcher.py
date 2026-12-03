@@ -49,6 +49,13 @@ What it does, all of it
    is the launcher's job. The launcher is a child subreaper: a sandbox
    process orphaned by its parent's death comes back to it and is reaped,
    instead of piling up as a zombie under the container's PID 1.
+5. If the worker ends by itself while the connection is open, the launcher
+   sends one more message on it, ``{"exited": true, "status": N}`` (N as
+   ``subprocess`` reports it: the exit status, or minus the signal number),
+   so the server can log why a worker died. Nothing else changes: the
+   connection stays open until the server closes it. A server that does
+   not read it loses nothing, and a launcher that does not send it (an
+   older one, or a kernel without pidfds) leaves the status unknown.
 
 The worker then boots exactly as before (rlimits, Landlock, the pipe
 protocol); the launcher never sees user code or the protocol.
@@ -276,6 +283,19 @@ def send_reply(conn: socket.socket, reply: dict) -> None:
     conn.sendall(_LENGTH.pack(len(body)) + body)
 
 
+def send_exit_notice(conn: socket.socket, returncode) -> bool:
+    """Tell the server how its worker ended. Never blocks and never raises:
+    the server may not be reading, or may be gone."""
+    if not isinstance(returncode, int) or isinstance(returncode, bool):
+        return False
+    body = json.dumps({"exited": True, "status": returncode}, separators=(",", ":")).encode("utf-8")
+    try:
+        conn.send(_LENGTH.pack(len(body)) + body, getattr(socket, "MSG_DONTWAIT", 0))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def peer_uid(conn: socket.socket) -> int:
     creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     _pid, uid, _gid = struct.unpack("3i", creds)
@@ -346,6 +366,7 @@ class Launcher:
         self._peer = peer
         self._libc = _libc() if sys.platform.startswith("linux") else None
         self.workers: dict[socket.socket, subprocess.Popen] = {}
+        self.exit_fds: dict[socket.socket, int] = {}  # connection -> pidfd watched for the worker's exit
 
     def status(self) -> dict:
         return {"ok": True, "v": PROTOCOL_VERSION, "sandbox_uid": self.sandbox_uid,
@@ -424,6 +445,43 @@ class Launcher:
         self.workers[conn] = proc
         return proc
 
+    def watch_exit(self, selector, conn: socket.socket, proc: subprocess.Popen) -> None:
+        """Have the loop wake when this worker ends by itself (a pidfd), so
+        its status reaches the server at once. Without pidfds nothing is
+        watched and the server is told nothing, as before."""
+        if not hasattr(os, "pidfd_open"):
+            return
+        try:
+            pidfd = os.pidfd_open(proc.pid)  # not reaped yet, so the pid is still ours
+        except OSError:
+            return
+        try:
+            selector.register(pidfd, selectors.EVENT_READ, ("exit", conn, proc))
+        except (OSError, ValueError, KeyError):
+            os.close(pidfd)
+            return
+        self.exit_fds[conn] = pidfd
+
+    def unwatch_exit(self, selector, conn: socket.socket) -> None:
+        pidfd = self.exit_fds.pop(conn, None)
+        if pidfd is None:
+            return
+        try:
+            selector.unregister(pidfd)
+        except (OSError, ValueError, KeyError):
+            pass
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
+
+    def report_exit(self, selector, conn: socket.socket, proc: subprocess.Popen) -> None:
+        """The worker ended while the server still holds its connection:
+        say how. The connection and the session are finished as always,
+        when the server closes its end."""
+        self.unwatch_exit(selector, conn)
+        send_exit_notice(conn, proc.poll())
+
     def finish(self, conn: socket.socket, proc: subprocess.Popen) -> None:
         """The server is done with this worker (or gone): kill and reap it
         and everything left in its session."""
@@ -473,8 +531,13 @@ class Launcher:
                     proc = self.accept(conn)
                     if proc is not None:
                         selector.register(conn, selectors.EVENT_READ, proc)
+                        self.watch_exit(selector, conn, proc)
+                elif isinstance(key.data, tuple):
+                    if key.data[1] in self.exit_fds:  # not finished earlier in this batch
+                        self.report_exit(selector, key.data[1], key.data[2])
                 else:
                     selector.unregister(key.fileobj)
+                    self.unwatch_exit(selector, key.fileobj)
                     self.finish(key.fileobj, key.data)
             self.reap_orphans()  # and workers that exited by themselves
 

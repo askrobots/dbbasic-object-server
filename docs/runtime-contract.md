@@ -129,6 +129,11 @@ one job (its docstring is the full argument):
   died comes back to it rather than becoming a zombie under the container's
   PID 1. The server cannot signal another uid, so killing is the launcher's
   job.
+- A worker that ends by itself while its connection is open is reported on
+  that connection: one message, `{"exited": true, "status": N}` (the exit
+  status, or minus the signal number), sent the moment it ends (a pidfd wakes
+  the launcher). The server uses it only for the warning described under
+  "Warm parents". A launcher that does not send it leaves the status unknown.
 - Root never runs anything the server can edit: deployments run a
   root-owned copy of the launcher with the root-owned interpreter (`python
   -I -S`). The worker script and its interpreter may be the server's: they
@@ -248,7 +253,9 @@ The startup banner, `object_sandbox.py --status` and `GET /admin/status`
 - **Said in the log.** The fallback is silent for callers, so it is logged.
   When a fork server or a spare exits or cannot be started, the server logs
   one warning (logger `dbbasic.object_sandbox`): the kind of worker and its
-  pid, its exit status or signal (unknown for a worker the launcher reaps),
+  pid, its exit status or signal (the launcher reports it for the workers it
+  reaps; unknown with a launcher from before that, until its root-owned copy
+  is replaced and restarted),
   how long it lived, and the memory limit it had. A second warning says that
   calls take the single-use path for 60 seconds. When the death looks like the
   memory limit (a `MemoryError` in its boot error or in what the interpreter

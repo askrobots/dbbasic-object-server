@@ -619,3 +619,161 @@ def test_an_abi_4_ruleset_still_denies_files_and_tcp(tmp_path):
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == {"read repo": "denied", "write tmp": "denied",
                                        "tcp connect": "denied", "tcp bind": "denied"}
+
+
+# -- how a launched worker ended ------------------------------------------------
+#
+# The launcher reaps its workers, so the server could not say why one died:
+# "exit status unknown", and no hint when it was the memory limit. The
+# launcher now says so on the worker's own connection.
+
+
+def test_only_a_well_formed_exit_message_gives_a_status():
+    parse = object_sandbox._parse_launcher_exit
+    assert parse(b'{"exited":true,"status":3}') == 3
+    assert parse(b'{"exited":true,"status":-9}') == -9
+    assert parse(b'{"exited":true,"status":0}') == 0
+    for body in (b"", b"not json", b"[]", b'"x"', b'{"status":3}', b'{"exited":false,"status":3}',
+                 b'{"exited":1,"status":3}', b'{"exited":true}', b'{"exited":true,"status":"9"}',
+                 b'{"exited":true,"status":true}', b'{"exited":true,"status":1.5}',
+                 b'{"exited":true,"status":4096}', b'{"exited":true,"status":-4096}', b"\xff\xfe"):
+        assert parse(body) is None, body
+
+
+def _launched_worker(conn):
+    """A _Worker as the launcher path leaves it, without starting anything."""
+    worker = object.__new__(object_sandbox._Worker)
+    worker.process = None
+    worker.conn = conn
+    worker._launcher_status = None
+    worker._launcher_buffer = bytearray()
+    worker._stderr = None
+    return worker
+
+
+def test_the_server_reads_what_the_launcher_says_about_a_dead_worker():
+    ours, theirs = socket.socketpair()
+    try:
+        worker = _launched_worker(ours)
+        assert worker.alive()
+        assert worker.status_now() is None  # still running: nothing said
+        assert launcher.send_exit_notice(theirs, -9) is True
+        assert worker.status_now(1.0) == -9
+        assert worker.status_now() == -9  # remembered
+        assert not worker.alive()         # read or not, it has ended
+    finally:
+        ours.close()
+        theirs.close()
+
+
+def test_an_exit_message_that_arrives_in_pieces_is_still_read():
+    ours, theirs = socket.socketpair()
+    try:
+        worker = _launched_worker(ours)
+        data = frame({"exited": True, "status": 3})
+        theirs.sendall(data[:5])
+        assert worker.status_now(0.05) is None
+        theirs.sendall(data[5:])
+        assert worker.status_now(1.0) == 3
+    finally:
+        ours.close()
+        theirs.close()
+
+
+@pytest.mark.parametrize("sent", [None, b"", frame(b"not json"), frame({"ok": True}), LENGTH.pack(1 << 30)])
+def test_a_launcher_that_says_nothing_useful_leaves_the_status_unknown(sent):
+    """An older launcher never sends the message; one that is gone closes."""
+    ours, theirs = socket.socketpair()
+    try:
+        worker = _launched_worker(ours)
+        if sent == b"":
+            theirs.close()
+        elif sent is not None:
+            theirs.sendall(sent)
+        started = time.monotonic()
+        assert worker.status_now(0.05) is None
+        assert time.monotonic() - started < 1.0
+        assert object_sandbox._describe_status(worker.status_now()) == "exit status unknown"
+    finally:
+        ours.close()
+        theirs.close()
+
+
+def test_the_exit_notice_never_raises_and_only_sends_a_real_status():
+    ours, theirs = socket.socketpair()
+    assert launcher.send_exit_notice(theirs, None) is False  # not reaped: nothing to say
+    assert launcher.send_exit_notice(theirs, True) is False
+    ours.close()
+    theirs.close()
+    assert launcher.send_exit_notice(theirs, 1) is False     # the server is gone
+
+
+def test_a_launched_workers_death_is_logged_with_its_status_and_the_hint(caplog):
+    import logging
+
+    object_sandbox._WORKER_LOG.reset()
+    caplog.set_level(logging.WARNING, logger="dbbasic.object_sandbox")
+    ours, theirs = socket.socketpair()
+    try:
+        worker = _launched_worker(ours)
+        worker.pid = 4242
+        worker.ready = True
+        worker.started = time.monotonic()
+        worker.memory_limit = 512 * 1024 * 1024
+        launcher.send_exit_notice(theirs, -9)
+        object_sandbox._log_worker_death("fork server", worker, "stopped answering", status=worker.status_now(1.0))
+    finally:
+        ours.close()
+        theirs.close()
+        object_sandbox._WORKER_LOG.reset()
+    [line] = [r.getMessage() for r in caplog.records if r.name == "dbbasic.object_sandbox"]
+    assert "fork server (pid 4242) stopped answering: killed by SIGKILL" in line
+    assert "memory limit 512 MiB" in line and object_sandbox.MEMORY_MB_ENV in line
+
+
+@needs_proc
+def test_the_launcher_reports_a_worker_that_ends_by_itself(monkeypatch):
+    import selectors
+    import signal
+    import subprocess
+
+    box = _launcher(monkeypatch)
+    selector = selectors.DefaultSelector()
+    ours, theirs = socket.socketpair()
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        box.workers[theirs] = proc
+        box.watch_exit(selector, theirs, proc)
+        assert theirs in box.exit_fds
+        assert selector.select(timeout=0.2) == []  # still running: nothing to report
+        proc.send_signal(signal.SIGKILL)
+        [(key, _events)] = selector.select(timeout=5)
+        assert key.data == ("exit", theirs, proc)
+        box.report_exit(selector, theirs, proc)
+        assert box.exit_fds == {}
+        assert _launched_worker(ours).status_now(1.0) == -signal.SIGKILL
+        assert theirs in box.workers  # the connection is still the server's to close
+    finally:
+        box.unwatch_exit(selector, theirs)
+        proc.kill()
+        proc.wait()
+        selector.close()
+        ours.close()
+        theirs.close()
+
+
+@needs_launcher
+def test_a_launched_worker_that_dies_has_a_known_status(walled):
+    worker = object_sandbox._Worker(object_sandbox._boot_config(), launched=True)
+    try:
+        worker.wait_ready(time.monotonic() + 10)
+        os.close(worker.write_fd)  # end of its input: it exits by itself, status 0
+        worker.write_fd = -1
+        deadline = time.monotonic() + 5
+        status = None
+        while status is None and time.monotonic() < deadline:
+            status = worker.status_now(0.2)
+        assert status == 0
+        assert not worker.alive()
+    finally:
+        worker.kill()
