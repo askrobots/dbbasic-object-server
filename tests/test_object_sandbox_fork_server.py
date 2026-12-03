@@ -617,3 +617,20 @@ def test_a_child_outliving_its_warm_parent_is_swept_by_the_launcher(tmp_path, mo
     assert _gone(pid)
     thread.join(10)
     assert results and not results[0].ok
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the fork server only calls libc on Linux")
+def test_a_fork_server_loads_libc_before_any_rlimit_tightens(monkeypatch):
+    """The fork server calls prctl through libc (ctypes). A free-threaded
+    interpreter has already reserved more address space than the 512 MiB
+    RLIMIT_AS (about 1 GiB at start-up), so ``import ctypes`` after the limit
+    is set raises MemoryError: the fork server died before its first fork,
+    no warm parent ever came up, and every call quietly took a single-use
+    spare. Without the wall (``unsafe-dev``) the boot must load libc first,
+    as the walled boot does."""
+    order = []
+    monkeypatch.setattr(object_sandbox, "_syscall", lambda: order.append("libc"))
+    monkeypatch.setattr(object_sandbox, "_set_rlimits", lambda *args, **kwargs: order.append("rlimits"))
+    config = dict(object_sandbox._boot_config(), mode=object_sandbox.UNSAFE_DEV, fork_server=True)
+    object_sandbox._worker_boot(None, config)
+    assert order == ["libc", "rlimits"]

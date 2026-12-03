@@ -749,6 +749,16 @@ def _worker_boot(channel: _WorkerChannel, config: dict[str, Any]) -> dict[str, A
         info = _apply_landlock(read_paths, abi)
         info["read_paths"] = read_paths
         return info
+    if fork_server and sys.platform.startswith("linux"):
+        # A fork server and its children call prctl through libc (ctypes),
+        # as the walled path above does. Load it now: ctypes imported after
+        # RLIMIT_AS is set raises MemoryError on a free-threaded build, whose
+        # allocator has already reserved more address space than the limit
+        # (about 1 GiB against the 512 MiB default), so every new mapping --
+        # an extension module's dlopen included -- is refused. The fork
+        # server then died before its first fork and every call quietly took
+        # a single-use spare.
+        _syscall()
     _set_rlimits(config["limits"], strict=False, fork_server=fork_server)
     return {"abi": 0}
 
