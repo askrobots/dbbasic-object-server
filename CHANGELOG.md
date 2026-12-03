@@ -20,6 +20,21 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A cancelled subscription or an account move did not take effect until the next sign-in
+
+A signed-in session kept the subscriptions and the account its user had at
+sign-in. A subscription cancelled on the user or on their account went on
+matching subscription rules until the session ended, and a person moved to
+another account, or taken out of one, kept the old account for account rules
+and row filters. A session now reads both from the user's current rows on
+every request, the same way it already reads roles. An account that is
+disabled or gone gives its users no subscriptions. A session created by an
+administrator with an explicit list of subscriptions keeps that list, less
+anything the user no longer has, and is now also held to the roles it was
+created with. API keys already read the user's current row. The cost is one
+file-status check per request for a user who belongs to an account (a0b05e9,
+e4c0c32).
+
 ### A page could fail once in a while on a busy server, for no reason of its own
 
 To answer quickly, the server keeps one sandboxed process started ahead of
