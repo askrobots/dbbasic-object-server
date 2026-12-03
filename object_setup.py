@@ -174,7 +174,9 @@ def complete(
             object_credentials.set_password(user_id, password, base_dir=base_dir)
             user = object_identity.create_user(
                 {"user_id": user_id, "email": email, "display_name": name, "roles": ["admin"]},
-                base_dir=base_dir)
+                base_dir=base_dir,
+                # the row under this id is the one set_password wrote just now (it replaced any leftover)
+                leftover_password=object_identity.LEFTOVER_PASSWORD_KEEP)
         except Exception:
             _take_back_password(user_id, base_dir)
             raise

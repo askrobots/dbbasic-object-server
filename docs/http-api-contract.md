@@ -618,6 +618,19 @@ Content-Type: application/json
 }
 ```
 
+A password still stored under the new `user_id` with no user behind it (left
+by a user removed from `users.tsv` by hand, or by a create that stopped half
+way) would be inherited by the new user, so the create is refused with `400`
+and the error says so; nothing is changed. Pick another id, or remove the old
+row with `object_identity_cli.py remove-password --user-id <id>`, which works
+for such an id although it has no user. The CLI's `create-user` refuses the
+same way. A signup, whose id is new and random, removes such a row instead and
+logs a warning (`dbbasic.object_identity`): its pending user must start with
+no password anyway. First-time setup and `create-superuser` write the chosen
+password before creating the user, replacing any such row, and take it back
+if creating the user then fails, so no admin is left without the password
+that was chosen for it.
+
 Single-record reads are:
 
 ```http

@@ -772,3 +772,11 @@ def test_the_login_lockout_counts_lookalike_spellings_together(open_signup, monk
     _, headers, _ = _post("/login", {"email": "ann@example.org", "password": PASSWORD})
     assert headers[b"location"] == b"/login?error=locked"
     assert object_server._lockout_identifier(FULLWIDTH_ANN) == "ann@example.org"
+
+
+def test_a_signup_never_inherits_a_password_left_under_its_new_id(tmp_path, monkeypatch):
+    object_credentials.set_password("recycled-id", "the old owner's pass", base_dir=tmp_path)
+    monkeypatch.setattr(object_identity.object_ids, "new_uuid4", lambda: "recycled-id")
+    user = object_signup.register("ann@example.org", base_dir=tmp_path)["user"]
+    assert user["user_id"] == "recycled-id" and user["status"] == "pending"
+    assert not object_credentials.has_password("recycled-id", base_dir=tmp_path)

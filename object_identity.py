@@ -6,6 +6,7 @@ import csv
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,6 +21,8 @@ from typing import Any, Iterable, Mapping, NamedTuple
 import object_ids
 import object_permissions
 from object_versions import DEFAULT_DATA_DIR
+
+_LOG = logging.getLogger("dbbasic.object_identity")
 
 IDENTITY_DIR = "identity"
 SESSIONS_FILE = "sessions.tsv"
@@ -202,6 +205,22 @@ class InvalidSessionPayloadError(ValueError):
 
 class InvalidIdentityPayloadError(ValueError):
     """Raised when a user or account payload is not usable."""
+
+
+class LeftoverPasswordError(InvalidIdentityPayloadError):
+    """A password is already stored under the user id being created, with no user behind it.
+
+    Left by a user removed from users.tsv without its credential, or by a
+    create that stopped half way. The new user would sign in with that
+    password, which nobody chose for them."""
+
+    def __init__(self, user_id: str) -> None:
+        super().__init__(
+            f"A password is already stored for user id {user_id}, which has no user (left from a removed user "
+            "or an interrupted create). The new user would inherit it, so nothing was created. Choose another "
+            f"user id, or remove the old password first (object_identity_cli remove-password --user-id {user_id})."
+        )
+        self.user_id = user_id
 
 
 @dataclass(frozen=True)
@@ -473,13 +492,31 @@ def account_refuses(
     return record is not None and not record.active
 
 
+LEFTOVER_PASSWORD_REFUSE = "refuse"
+LEFTOVER_PASSWORD_CLEAR = "clear"
+LEFTOVER_PASSWORD_KEEP = "keep"
+_LEFTOVER_PASSWORD_MODES = frozenset({LEFTOVER_PASSWORD_REFUSE, LEFTOVER_PASSWORD_CLEAR, LEFTOVER_PASSWORD_KEEP})
+
+
 def create_user(
     payload: Mapping[str, Any],
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
+    leftover_password: str = LEFTOVER_PASSWORD_REFUSE,
 ) -> dict[str, Any]:
-    """Create a user and return its public payload."""
+    """Create a user and return its public payload.
+
+    A password already stored under the new id (credentials.tsv outlives a
+    user removed by hand, and a create can stop between its two writes) would
+    become the new user's. ``leftover_password`` says what to do about it:
+    "refuse" (the default) raises LeftoverPasswordError and creates nothing;
+    "clear" removes it, logs a warning and creates the user, for a caller
+    whose user must start with no password anyway; "keep" is only for a
+    caller that wrote that password itself a moment ago for this very user
+    (first-time setup, create-superuser)."""
+    if leftover_password not in _LEFTOVER_PASSWORD_MODES:
+        raise ValueError(f"leftover_password must be one of: {', '.join(sorted(_LEFTOVER_PASSWORD_MODES))}")
     account_id = _optional_identity_id(payload.get("account_id"), "account_id")
     if account_id is not None:
         _find_account(account_id, base_dir=base_dir)
@@ -502,10 +539,26 @@ def create_user(
         users = _read_users(path)
         if any(existing.user_id == user.user_id for existing in users):
             raise InvalidIdentityPayloadError(f"User already exists: {user.user_id}")
+        if leftover_password != LEFTOVER_PASSWORD_KEEP:
+            _no_leftover_password(user.user_id, clear=leftover_password == LEFTOVER_PASSWORD_CLEAR, base_dir=base_dir)
         users.append(user)
         _write_users(path, users)
 
     return user.public_payload()
+
+
+def _no_leftover_password(user_id: str, *, clear: bool, base_dir: Path | str) -> None:
+    """Refuse, or remove, a password stored under an id that has no user yet (see create_user)."""
+    import object_credentials   # it imports this module
+
+    if not object_credentials.has_password(user_id, base_dir=base_dir):
+        return
+    if not clear:
+        raise LeftoverPasswordError(user_id)
+    # remove_password deletes the row first; if it then cannot end sessions left under the id, that raises
+    # and nothing is created, since a new user would take those sessions over
+    object_credentials.remove_password(user_id, base_dir=base_dir)
+    _LOG.warning("Removed a password left under user id %s, which had no user, before creating that user", user_id)
 
 
 def list_users(

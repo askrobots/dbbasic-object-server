@@ -443,6 +443,9 @@ def register(
             },
             base_dir=base_dir,
             now=now,
+            # a pending user has no password until the mailbox chooses one: a row already under the new
+            # (random) id can only be a leftover, so it goes, with a warning in the log
+            leftover_password=object_identity.LEFTOVER_PASSWORD_CLEAR,
         )
     return {"outcome": "created", "user": user}
 

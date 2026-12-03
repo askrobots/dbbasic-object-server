@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
+import pytest
+
 import object_identity
 
 
@@ -283,3 +285,27 @@ def test_create_session_rejects_missing_user_id(tmp_path):
         assert str(exc) == "user_id is required"
     else:
         raise AssertionError("missing user_id should fail")
+
+
+def test_create_user_does_not_hand_on_a_leftover_password(tmp_path, caplog):
+    import object_credentials
+
+    object_credentials.set_password("u_7", "the old owner's pass", base_dir=tmp_path)
+    with pytest.raises(object_identity.LeftoverPasswordError):
+        object_identity.create_user({"user_id": "u_7"}, base_dir=tmp_path)
+    assert object_identity.list_users(base_dir=tmp_path) == []
+    assert object_credentials.has_password("u_7", base_dir=tmp_path)    # refused, not destroyed
+
+    with caplog.at_level("WARNING", logger="dbbasic.object_identity"):
+        object_identity.create_user({"user_id": "u_7"}, base_dir=tmp_path,
+                                    leftover_password=object_identity.LEFTOVER_PASSWORD_CLEAR)
+    assert not object_credentials.has_password("u_7", base_dir=tmp_path)
+    assert "u_7" in caplog.text
+
+    object_credentials.set_password("u_8", "written by this caller", base_dir=tmp_path)
+    object_identity.create_user({"user_id": "u_8"}, base_dir=tmp_path,
+                                leftover_password=object_identity.LEFTOVER_PASSWORD_KEEP)
+    assert object_credentials.verify_password("u_8", "written by this caller", base_dir=tmp_path)
+
+    with pytest.raises(ValueError):
+        object_identity.create_user({"user_id": "u_9"}, base_dir=tmp_path, leftover_password="maybe")

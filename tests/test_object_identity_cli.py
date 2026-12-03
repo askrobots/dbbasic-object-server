@@ -115,3 +115,63 @@ def test_duplicate_user_fails_cleanly(tmp_path, capsys):
 
     assert run_cli(["create-user", "--user-id", "dan"], tmp_path) == 1
     assert "already exists" in capsys.readouterr().err
+
+
+def _leftover_password(tmp_path, user_id="dan"):
+    """A credential row with no user: what a user removed from users.tsv by hand leaves behind."""
+    object_credentials.set_password(user_id, "the old owner's pass", base_dir=tmp_path)
+
+
+def test_create_user_refuses_an_id_with_a_leftover_password(tmp_path, capsys):
+    _leftover_password(tmp_path)
+    assert run_cli(["create-user", "--user-id", "dan"], tmp_path) == 1
+    assert "already stored for user id dan" in capsys.readouterr().err
+    assert object_identity.list_users(base_dir=tmp_path) == []
+
+    # remove-password takes the leftover away even though there is no user, and then the id is free
+    assert run_cli(["remove-password", "--user-id", "dan"], tmp_path) == 0
+    assert "which has no user" in capsys.readouterr().out
+    assert run_cli(["create-user", "--user-id", "dan"], tmp_path) == 0
+    assert not object_credentials.has_password("dan", base_dir=tmp_path)
+
+
+def test_remove_password_for_an_unknown_id_with_nothing_stored_still_fails(tmp_path, capsys):
+    assert run_cli(["remove-password", "--user-id", "nobody"], tmp_path) == 1
+
+
+def test_create_superuser_leaves_nothing_when_the_password_cannot_be_written(tmp_path, monkeypatch, capsys):
+    """The admin used to be created before its password was set, so a failure writing the password left an
+    admin without the password the operator just chose."""
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("long enough password\n"))
+
+    def unwritable(*args, **kwargs):
+        raise OSError("credentials file is not writable")
+
+    monkeypatch.setattr(object_credentials, "_write_credentials", unwritable)
+    with pytest.raises(OSError):
+        run_cli(["create-superuser", "--user-id", "dan", "--password-stdin"], tmp_path)
+    assert object_identity.list_users(base_dir=tmp_path) == []
+
+
+def test_create_superuser_takes_the_password_back_when_the_user_cannot_be_made(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("long enough password\n"))
+    assert run_cli(["create-superuser", "--user-id", "dan", "--account-id", "no-such-account",
+                    "--password-stdin"], tmp_path) == 1
+    assert object_identity.list_users(base_dir=tmp_path) == []
+    assert not object_credentials.has_password("dan", base_dir=tmp_path)
+
+
+def test_create_superuser_never_touches_an_existing_users_password(tmp_path, monkeypatch, capsys):
+    run_cli(["create-user", "--user-id", "dan"], tmp_path)
+    object_credentials.set_password("dan", "dan's own password", base_dir=tmp_path)
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("long enough password\n"))
+    assert run_cli(["create-superuser", "--user-id", "dan", "--password-stdin"], tmp_path) == 1
+    assert object_credentials.verify_password("dan", "dan's own password", base_dir=tmp_path)
+
+
+def test_create_superuser_replaces_a_leftover_password_with_the_chosen_one(tmp_path, monkeypatch, capsys):
+    _leftover_password(tmp_path)
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("long enough password\n"))
+    assert run_cli(["create-superuser", "--user-id", "dan", "--password-stdin"], tmp_path) == 0
+    assert object_credentials.verify_password("dan", "long enough password", base_dir=tmp_path)
+    assert not object_credentials.verify_password("dan", "the old owner's pass", base_dir=tmp_path)

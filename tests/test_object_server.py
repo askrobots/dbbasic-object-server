@@ -380,6 +380,20 @@ def test_identity_users_create_list_filter_and_get(tmp_path, monkeypatch):
     assert fetched["user"] == created["user"]
 
 
+def test_identity_users_create_refuses_an_id_with_a_leftover_password(tmp_path, monkeypatch):
+    monkeypatch.setenv(object_server.DATA_DIR_ENV, str(tmp_path))
+    enable_admin_token(monkeypatch)
+    object_credentials.set_password("u_7", "the old owner's pass", base_dir=tmp_path)
+
+    status, _, payload = request("/identity/users", method="POST",
+                                 body=json.dumps({"user_id": "u_7"}).encode(), headers=auth_headers())
+
+    assert status == 400
+    assert "already stored for user id u_7" in payload["error"]
+    status, _, listed = request("/identity/users", headers=auth_headers())
+    assert listed["users"] == []
+
+
 def test_identity_user_password_set_replace_and_remove(tmp_path, monkeypatch):
     monkeypatch.setenv(object_server.DATA_DIR_ENV, str(tmp_path))
     enable_admin_token(monkeypatch)

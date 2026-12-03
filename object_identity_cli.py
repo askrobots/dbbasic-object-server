@@ -126,11 +126,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "create-superuser":
             password = _read_password(password_stdin=args.password_stdin)
-            user = object_identity.create_user(
-                _user_payload(args, roles=[ADMIN_ROLE]),
-                base_dir=base_dir,
-            )
-            object_credentials.set_password(user["user_id"], password, base_dir=base_dir)
+            user = _create_superuser(_user_payload(args, roles=[ADMIN_ROLE]), password, base_dir)
             print(f"Created superuser {user['user_id']} with role {ADMIN_ROLE} and password set")
             return 0
 
@@ -145,7 +141,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "remove-password":
-            object_identity.get_user(args.user_id, base_dir=base_dir)
+            try:
+                object_identity.get_user(args.user_id, base_dir=base_dir)
+            except LookupError:
+                # a password left under an id with no user (create-user refuses to hand it on): let it go
+                if not object_credentials.has_password(args.user_id, base_dir=base_dir):
+                    raise
+                object_credentials.remove_password(args.user_id, base_dir=base_dir)
+                print(f"Removed the password left under user id {args.user_id}, which has no user")
+                return 0
             removed = object_credentials.remove_password(args.user_id, base_dir=base_dir)
             print(
                 f"Password removed for user {args.user_id}; their sessions were signed out (API keys unchanged)"
@@ -192,6 +196,35 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.error(f"Unknown command: {args.command}")
     return 2
+
+
+def _create_superuser(payload: dict[str, object], password: str, base_dir: Path) -> dict[str, object]:
+    """Create an admin with this password, or nothing.
+
+    The password used to be set after the admin was made, so a failure there
+    (a bad password, an unwritable credentials file) left an admin with no
+    password. Now, as in first-time setup: refuse an id that is taken, write
+    the password (which replaces any left under the id by a removed user, and
+    ends sessions left under it), then create the user, and take the password
+    back if anything after the write fails."""
+    user_id = str(payload["user_id"])
+    object_credentials.hash_password(password)   # a password that won't do is refused before anything is written
+    try:
+        object_identity.get_user(user_id, base_dir=base_dir)
+    except LookupError:
+        pass
+    else:
+        raise object_identity.InvalidIdentityPayloadError(f"User already exists: {user_id}")
+    try:
+        object_credentials.set_password(user_id, password, base_dir=base_dir)
+        return object_identity.create_user(
+            payload, base_dir=base_dir, leftover_password=object_identity.LEFTOVER_PASSWORD_KEEP)
+    except BaseException:
+        try:
+            object_credentials.remove_password(user_id, base_dir=base_dir)
+        except object_credentials.SessionRevocationError:
+            pass   # the row is deleted before sessions are ended; no user was made to hold a session
+        raise
 
 
 def _base_dir(data_dir: Path | None) -> Path:
