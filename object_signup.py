@@ -489,7 +489,8 @@ def _activate_if_pending(row: Mapping[str, str], *, base_dir: Path | str, now: d
     # since, it no longer proves anything about this user
     if (user.get("email") or "").strip().casefold() != (row.get("email") or "").strip().casefold():
         return None
-    if user["status"] == object_identity.DISABLED_STATUS:
+    # only the two statuses a link may serve; disabled, and any status this version does not know, get nothing
+    if user["status"] not in (object_identity.ACTIVE_STATUS, object_identity.PENDING_STATUS):
         return None
     if user["status"] == object_identity.PENDING_STATUS:
         user = object_identity.set_user_status(user["user_id"], object_identity.ACTIVE_STATUS, base_dir=base_dir, now=now)

@@ -259,6 +259,28 @@ def test_a_link_from_before_links_were_bound_to_the_password_is_refused(tmp_path
     assert object_credentials.verify_password(user["user_id"], PASSWORD, base_dir=tmp_path)
 
 
+@pytest.mark.parametrize("status", ["disabled", "suspended", ""])
+def test_a_reset_link_does_nothing_for_a_user_who_is_no_longer_active_or_pending(tmp_path, status):
+    """Only "disabled" used to be refused: a status this version does not know (a hand edit, a newer
+    version's "suspended", an emptied cell) let the link set the password. Unknown is not active."""
+    import csv
+    user = _active_user_with_password(tmp_path)
+    token = object_signup.issue_token(object_signup.PASSWORD_RESET, user["user_id"], user["email"], base_dir=tmp_path)
+    path = object_identity.users_path(tmp_path)
+    with path.open(newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        fields, rows = reader.fieldnames, list(reader)
+    for row in rows:
+        row["status"] = status
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+
+    assert object_signup.reset_password(token, "a brand new password", base_dir=tmp_path) is None
+    assert object_credentials.verify_password(user["user_id"], PASSWORD, base_dir=tmp_path)
+
+
 def test_disabled_users_get_no_reset_link(tmp_path):
     user = object_signup.register("ann@example.org", base_dir=tmp_path, now=NOW)["user"]
     assert object_signup.reset_candidate("ANN@example.org", base_dir=tmp_path)["user_id"] == user["user_id"]
