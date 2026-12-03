@@ -1054,6 +1054,21 @@ def test_the_history_hides_a_field_the_caller_may_not_read(cafe):
     assert "Vane-Tempest" in json.dumps(body)
 
 
+def test_the_history_is_whole_when_permissions_are_not_enforced():
+    """The records API serves the same caller every field with enforcement
+    off, so the history is not narrower."""
+    with _cafe_box(enforce=False) as box:
+        schema_path = box.data_dir / "schemas" / "orders.json"
+        schema = json.loads(schema_path.read_text())
+        for field in schema["fields"]:
+            if field["name"] == "customer_name":
+                field["permissions"] = {"role:shift_lead": "hidden"}
+        schema_path.write_text(json.dumps(schema))
+        order = _put(box, "orders", number="O-7", customer_name="Mrs Vane")
+        status, body = _history(box, "lee", collection="orders", record_id=order["id"])
+        assert status == 200 and "Mrs Vane" in json.dumps(body)
+
+
 def test_the_history_shows_only_records_the_caller_may_read(cafe):
     _put(cafe, "orders", number="PO-9", customer_name="Mill", doc_type="purchase")
     cafe.add_user("stranger", roles=["shift_lead"])

@@ -169,7 +169,9 @@ def _view_for_recipient(
 ) -> dict[str, Any] | None:
     """The row as `user_id` may read it, or None when this change must not
     reach them. Decided now, at delivery time, by the same read decision and
-    field redaction the record API applies to that user:
+    field redaction the record API applies to that user, WHEN permissions are
+    enforced (object_access.enforcement_enabled; otherwise the row is
+    returned whole and nothing is withheld, as before):
 
     - the row itself is refused, or the policy / user cannot be read: nothing;
     - the rule's `match` names a field they cannot read: firing would tell
@@ -179,6 +181,14 @@ def _view_for_recipient(
 
     The returned view is all a template may render from, so a field they
     cannot read renders empty and is never named."""
+    try:
+        enforcing = object_access.enforcement_enabled()
+    except Exception:  # noqa: BLE001 - mode unknown: deliver nothing
+        return None
+    if not enforcing:
+        # Same as the record API with enforcement off or audit-only: it serves
+        # this user every row and field, so the whole row is theirs to see.
+        return dict(record)
     access = object_access.access_for_user(user_id, base_dir=base_dir)
     if access is None:
         return None

@@ -1740,13 +1740,18 @@ change together with that design.
 
 ### Notifications, activity feeds and history lines
 
-Anything shown to a user that is built from a change to a record follows
-the same read decision as the record, for that user, on that row, at the
-moment it is built. Fields a rule's `fields` / `denied_fields` or the
+With enforcement on (`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT`, the mode
+`/permissions/status` calls "enforced"; the daemon reads the same setting
+through `object_access.enforcement_enabled`), anything shown to a user that
+is built from a change to a record follows the same read decision as the
+record, for that user, on that row, at the moment it is built. With
+enforcement off or audit-only the record API serves that user every row and
+field, so notifications and history lines are delivered whole, exactly as
+before; if the mode cannot be determined, notifications are not delivered. Fields a rule's `fields` / `denied_fields` or the
 schema's field `permissions` hide from them are left out, and a change that
 touched only such fields produces nothing for them.
 
-- **Notify rules** (`app-notify`, in-app and email). A recipient gets a
+- **Notify rules** (`app-notify`, in-app and email), with enforcement on. A recipient gets a
   notification only if they are an active user who may read the row; its
   text is rendered from the row as that user may read it, so a template's
   `{salary_band}` renders empty for someone who cannot read it. A rule whose

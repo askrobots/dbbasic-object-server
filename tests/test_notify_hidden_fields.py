@@ -25,7 +25,7 @@ import object_daemon
 import object_identity
 import object_records
 from scripts.try_package import Sandbox
-from test_object_server import request
+from test_object_server import request as http_request
 
 REPO = Path(__file__).resolve().parents[1]
 RECORDS = "/collections/tickets/records"
@@ -60,9 +60,9 @@ def _packages(root):
     return root
 
 
-@pytest.fixture()
-def box(tmp_path):
-    sandbox = Sandbox(["tickets", "app-notify"], packages_dir=_packages(tmp_path))
+@pytest.fixture(params=[True], ids=["enforcing"])
+def box(tmp_path, request):
+    sandbox = Sandbox(["tickets", "app-notify"], packages_dir=_packages(tmp_path), enforce=request.param)
     sandbox.__enter__()
     sandbox.add_user("ann")
     sandbox.add_user("sam", roles=["support"])
@@ -190,7 +190,49 @@ def test_activity_title_is_not_taken_from_a_field_the_caller_cannot_read(box):
     assert status == 200 and "subject" not in body["record"]
     assert box.call("ann", "PUT", f"{RECORDS}/{tid}", {"memo": "hello"})[0] == 200
     token = object_identity.create_session({"user_id": "ann"}, base_dir=box.data_dir)["token"]
-    status, _, body = request("/api/activity", headers=[("authorization", f"Bearer {token}")])
+    status, _, body = http_request("/api/activity", headers=[("authorization", f"Bearer {token}")])
     assert status == 200
     assert "layoff list" not in json.dumps(body)
     assert [e["record_id"] for e in body["activity"]] == [tid]
+
+
+# Delivery follows the record API's mode (object_access.enforcement_enabled) ----
+
+@pytest.fixture()
+def open_box(tmp_path):
+    sandbox = Sandbox(["tickets", "app-notify"], packages_dir=_packages(tmp_path), enforce=False)
+    sandbox.__enter__()
+    sandbox.add_user("ann")
+    sandbox.add_user("sam", roles=["support"])
+    yield sandbox
+    sandbox.__exit__(None, None, None)
+
+
+def test_not_enforcing_delivers_as_before(open_box):
+    """With enforcement off the record API serves sam every field, so nothing
+    is withheld: the whole row renders, a hidden-field-only update notifies,
+    and a recipient id with no user row still gets its notification."""
+    box = open_box
+    tid = _ticket(box)
+    _rule(box, "r", {"mode": "users", "user_ids": ["sam", "nobody-by-that-name"]},
+          [{"channel": "in_app", "body_template": "{title} band={salary_band}"}])
+    run = _pass(box)
+    assert box.call("admin", "PUT", f"{RECORDS}/{tid}", {"salary_band": "Z"})[0] == 200
+    run(base_dir=box.data_dir)
+    assert sorted((n["user_id"], n["body"]) for n in _notes(box)) == [
+        ("nobody-by-that-name", "Printer band=Z"), ("sam", "Printer band=Z")]
+
+
+def test_mode_that_cannot_be_determined_delivers_nothing(box, monkeypatch):
+    import object_access
+    tid = _ticket(box)
+    _rule(box, "r", {"mode": "users", "user_ids": ["sam"]},
+          [{"channel": "in_app", "body_template": "{title}"}])
+    run = _pass(box)
+    assert box.call("admin", "PUT", f"{RECORDS}/{tid}", {"title": "Scanner"})[0] == 200
+
+    def broken():
+        raise OSError("settings unreadable")
+    monkeypatch.setattr(object_access, "enforcement_enabled", broken)
+    run(base_dir=box.data_dir)
+    assert _notes(box) == []

@@ -79,6 +79,7 @@ answer is the same function either way).
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -93,6 +94,20 @@ READ = object_permissions.READ
 UPDATE = object_permissions.UPDATE
 CREATE = object_permissions.CREATE
 DELETE = object_permissions.DELETE
+
+
+PERMISSION_ENFORCEMENT_ENV = "DBBASIC_ENABLE_PERMISSION_ENFORCEMENT"
+TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def enforcement_enabled() -> bool:
+    """Is the permission policy enforced? THE answer the server gives
+    (`/permissions/status` mode "enforced"): object_server's
+    `_permission_enforcement_enabled` is this function. A process that is not
+    the server (the daemon) reads the same setting through here. Audit-only
+    and off are both False: the record API then serves every row and field,
+    so a derived view (notification, feed, history) is not narrower."""
+    return os.environ.get(PERMISSION_ENFORCEMENT_ENV, "").strip().lower() in TRUE_VALUES
 
 
 def apply_read_decision(

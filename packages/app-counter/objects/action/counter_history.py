@@ -49,6 +49,12 @@ def _readable_entry(access, collection, entry):
     and a field they cannot read is not listed as changed (its name and the
     fact it changed are as hidden as its value)."""
     shown = {k: entry.get(k) for k in FIELDS}
+    try:
+        enforcing = object_access.enforcement_enabled()
+    except Exception:  # noqa: BLE001 - mode unknown: redact
+        enforcing = True
+    if not enforcing:
+        return shown     # the records API serves the caller whole rows too
     visible = set()
     for key in ("before", "after"):
         snapshot = entry.get(key)

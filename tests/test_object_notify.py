@@ -9,35 +9,13 @@ change-log-driven, no event-handler dependency).
 import json
 from pathlib import Path
 
-import pytest
-
 import object_daemon
 import object_identity
 import object_notify
 import object_packages
-import object_permission_store
-import object_permissions
 import object_records
 
 PACKAGES_ROOT = Path(__file__).resolve().parents[1] / "packages"
-
-
-@pytest.fixture()
-def world(tmp_path):
-    """A data dir where users 1, 3, 7, 9, a and b exist and any signed-in user
-    may read every task: delivery is checked against the recipient's read
-    decision, so a recipient has to be a real user with a policy."""
-    base = tmp_path / "world"
-    for uid in ("1", "3", "7", "9", "a", "b"):
-        object_identity.create_user({"user_id": uid, "email": f"{uid}@example.com", "display_name": uid},
-                                    base_dir=base)
-    object_permission_store.save_policy(
-        object_permissions.PermissionPolicy(
-            access_mode="role_based",
-            rules=(object_permissions.PermissionRule.allow(
-                "registered", {object_permissions.READ}, collection="tasks"),)),
-        base_dir=base)
-    return base
 
 
 # ---- event-pattern grammar ------------------------------------------------
@@ -54,7 +32,7 @@ def test_event_pattern_wildcards_and_action_mapping():
     assert not m("garbage", "tasks", "updated")
 
 
-def test_change_action_present_tense_maps_to_event_action(world):
+def test_change_action_present_tense_maps_to_event_action():
     """The change log stores create/update/delete; the grammar uses -ed. The
     engine maps one to the other so a `tasks.record.updated` rule fires on a
     stored `update` change."""
@@ -62,7 +40,7 @@ def test_change_action_present_tense_maps_to_event_action(world):
             "channels": json.dumps([{"channel": "in_app", "body_template": "hi"}])}
     change = {"collection": "tasks", "action": "update", "record_id": "t1",
               "changed_fields": ["status"], "after": {"owner_id": "9", "status": "x"}, "actor": "u"}
-    notes = object_notify.notifications_for_change(rule, change, base_dir=world)
+    notes = object_notify.notifications_for_change(rule, change, base_dir="/nonexistent")
     assert len(notes) == 1 and notes[0]["user_id"] == "9"
 
 
@@ -78,43 +56,43 @@ def _rule(**over):
     return base
 
 
-def test_match_fires_only_on_the_transition_not_later_edits(world):
+def test_match_fires_only_on_the_transition_not_later_edits():
     rule = _rule()
     # status became assigned in THIS write -> matches
     transition = {"collection": "tasks", "action": "update", "record_id": "t1",
                   "changed_fields": ["status", "assigned_to"],
                   "after": {"status": "assigned", "assigned_to": "7", "title": "A"}, "actor": "1"}
-    assert len(object_notify.notifications_for_change(rule, transition, base_dir=world)) == 1
+    assert len(object_notify.notifications_for_change(rule, transition, base_dir="/x")) == 1
     # a later title edit on an already-assigned task -> status NOT in changed_fields -> no re-fire
     later = {"collection": "tasks", "action": "update", "record_id": "t1",
              "changed_fields": ["title"],
              "after": {"status": "assigned", "assigned_to": "7", "title": "B"}, "actor": "1"}
-    assert object_notify.notifications_for_change(rule, later, base_dir=world) == []
+    assert object_notify.notifications_for_change(rule, later, base_dir="/x") == []
 
 
-def test_suppress_self_skips_the_actor_only(world):
+def test_suppress_self_skips_the_actor_only():
     # actor assigns themselves -> suppressed
     self_assign = {"collection": "tasks", "action": "update", "record_id": "t1",
                    "changed_fields": ["status", "assigned_to"],
                    "after": {"status": "assigned", "assigned_to": "7", "title": "A"}, "actor": "7"}
-    assert object_notify.notifications_for_change(_rule(), self_assign, base_dir=world) == []
+    assert object_notify.notifications_for_change(_rule(), self_assign, base_dir="/x") == []
     # someone else assigns 7 -> not suppressed
     other = dict(self_assign, actor="1")
-    assert len(object_notify.notifications_for_change(_rule(), other, base_dir=world)) == 1
+    assert len(object_notify.notifications_for_change(_rule(), other, base_dir="/x")) == 1
 
 
-def test_no_in_app_channel_writes_no_in_app_notification(world):
+def test_no_in_app_channel_writes_no_in_app_notification():
     # email-only rule: no in_app notification record...
     rule = _rule(channels=json.dumps([{"channel": "email", "subject_template": "s {title}", "body_template": "b"}]))
     change = {"collection": "tasks", "action": "update", "record_id": "t1", "changed_fields": ["status"],
               "after": {"status": "assigned", "assigned_to": "7", "title": "T"}, "actor": "1"}
-    assert object_notify.notifications_for_change(rule, change, base_dir=world) == []
+    assert object_notify.notifications_for_change(rule, change, base_dir="/x") == []
     # ...but the email channel DOES produce an intent
-    intents = object_notify.email_intents_for_change(rule, change, base_dir=world)
+    intents = object_notify.email_intents_for_change(rule, change, base_dir="/x")
     assert intents == [{"user_id": "7", "subject": "s T", "body": "b", "target": "tasks/t1"}]
 
 
-def test_email_intents_render_per_recipient_and_gate_on_match(world):
+def test_email_intents_render_per_recipient_and_gate_on_match():
     rule = _rule(channels=json.dumps([
         {"channel": "in_app", "body_template": "in-app {title}"},
         {"channel": "email", "subject_template": "Task: {title}", "body_template": "You got {title} ({urgency})"},
@@ -122,31 +100,31 @@ def test_email_intents_render_per_recipient_and_gate_on_match(world):
     fires = {"collection": "tasks", "action": "update", "record_id": "t1",
              "changed_fields": ["status", "assigned_to"],
              "after": {"status": "assigned", "assigned_to": "7", "title": "Fix bug", "urgency": "high"}, "actor": "1"}
-    intents = object_notify.email_intents_for_change(rule, fires, base_dir=world)
+    intents = object_notify.email_intents_for_change(rule, fires, base_dir="/x")
     assert intents[0]["user_id"] == "7" and intents[0]["subject"] == "Task: Fix bug"
     assert intents[0]["body"] == "You got Fix bug (high)"
     # a later edit that no longer satisfies the transition doesn't re-fire email
     later = {"collection": "tasks", "action": "update", "record_id": "t1", "changed_fields": ["title"],
              "after": {"status": "assigned", "assigned_to": "7", "title": "renamed"}, "actor": "1"}
-    assert object_notify.email_intents_for_change(rule, later, base_dir=world) == []
+    assert object_notify.email_intents_for_change(rule, later, base_dir="/x") == []
 
 
-def test_email_intents_empty_without_email_channel(world):
+def test_email_intents_empty_without_email_channel():
     change = {"collection": "tasks", "action": "update", "record_id": "t1", "changed_fields": ["status", "assigned_to"],
               "after": {"status": "assigned", "assigned_to": "7", "title": "T"}, "actor": "1"}
-    assert object_notify.email_intents_for_change(_rule(), change, base_dir=world) == []  # _rule() is in_app only
+    assert object_notify.email_intents_for_change(_rule(), change, base_dir="/x") == []  # _rule() is in_app only
 
 
-def test_recipient_modes_users_and_owner_and_field(world):
+def test_recipient_modes_users_and_owner_and_field():
     change = {"collection": "tasks", "action": "create", "record_id": "t1", "changed_fields": [],
               "after": {"owner_id": "3", "assigned_to": "7"}, "actor": "z"}
     ch = dict(event_pattern="tasks.record.created",
               channels=json.dumps([{"channel": "in_app", "body_template": "x"}]), match="", suppress_self="false")
-    owner = object_notify.notifications_for_change(dict(ch, recipients=json.dumps({"mode": "owner"})), change, base_dir=world)
+    owner = object_notify.notifications_for_change(dict(ch, recipients=json.dumps({"mode": "owner"})), change, base_dir="/x")
     assert owner[0]["user_id"] == "3"
-    field = object_notify.notifications_for_change(dict(ch, recipients=json.dumps({"mode": "field", "field": "assigned_to"})), change, base_dir=world)
+    field = object_notify.notifications_for_change(dict(ch, recipients=json.dumps({"mode": "field", "field": "assigned_to"})), change, base_dir="/x")
     assert field[0]["user_id"] == "7"
-    users = object_notify.notifications_for_change(dict(ch, recipients=json.dumps({"mode": "users", "user_ids": ["a", "b"]})), change, base_dir=world)
+    users = object_notify.notifications_for_change(dict(ch, recipients=json.dumps({"mode": "users", "user_ids": ["a", "b"]})), change, base_dir="/x")
     assert {n["user_id"] for n in users} == {"a", "b"}
 
 
@@ -172,8 +150,6 @@ def _notes(data_dir):
 
 def test_daemon_pass_notifies_on_assignment_and_is_idempotent(tmp_path):
     data_dir = _install(tmp_path)
-    object_identity.create_user({"user_id": "7", "email": "7@example.com", "display_name": "Seven"},
-                                base_dir=data_dir)
     # first run stamps the cursor at "now" -> never backfills history
     assert object_daemon.process_notifications(base_dir=data_dir) is None
     assert _notes(data_dir) == []
