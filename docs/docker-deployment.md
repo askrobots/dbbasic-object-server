@@ -218,9 +218,17 @@ Two variables let another app's users use this server with
 their own tokens:
 
 - `DBBASIC_IDENTITY_VERIFY_URL` -- the app's token verify endpoint (e.g.
-  `http://app:8000/api/auth/verify/` on the Compose network). Unset
-  means off. It must be a trusted internal service: every caller's token is
-  forwarded to it. Verified users are never admin.
+  `https://app:8443/api/auth/verify/` on the Compose network). Unset
+  means off. It must be `https://` (plain `http://` only to a loopback host:
+  a Compose service name is not loopback) and a trusted internal service:
+  every caller's token is forwarded to it. Verified users are never admin.
+- `DBBASIC_IDENTITY_VERIFY_SECRET` -- a shared secret this server sends to the
+  verify endpoint in `X-DBBASIC-Verify-Secret` so it can refuse anyone else.
+  Required for a non-loopback URL (16 to 512 visible characters); never
+  logged.
+- `DBBASIC_IDENTITY_AUDIENCE` -- this server's name. The verify endpoint
+  must answer with `"audience": "<this name>"`, or the token is refused.
+  Required.
 - `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` -- how long a verified token is
   trusted before the verify service is asked again. Default `30`. Lower it
   for faster revocation, or have the app call

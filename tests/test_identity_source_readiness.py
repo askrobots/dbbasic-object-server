@@ -38,6 +38,8 @@ def enforced(tmp_path, monkeypatch):
         VERIFY,
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, "test-shared-secret-0123")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, "box-test.example")
     save_permission_policy(
         data_dir,
         {
@@ -77,7 +79,11 @@ def test_identity_source_counts_as_a_sign_in_path(enforced, monkeypatch):
     assert object_server._permission_enforcement_problem() is None
 
 
-@pytest.mark.parametrize("bad", ["ftp://auth.example.com/verify/", "auth.example.com/verify", "   "])
+@pytest.mark.parametrize(
+    "bad",
+    ["ftp://auth.example.com/verify/", "auth.example.com/verify", "   ",
+     "http://auth.example.com/verify/"],
+)
 def test_invalid_verify_url_does_not_count(enforced, monkeypatch, bad):
     monkeypatch.setenv(VERIFY, bad)
     assert _blockers() == [NO_PATH]
@@ -94,3 +100,12 @@ def test_status_lists_the_identity_source_and_drops_the_no_sessions_warning(enfo
     assert after["permissions"]["identity_source_configured"] is True
     assert after["readiness"] == {"can_enable_enforcement": True, "blockers": []}
     assert not any("no active DBBASIC sessions" in w for w in after["warnings"])
+
+
+def test_a_remote_source_without_its_secret_or_audience_does_not_count(enforced, monkeypatch):
+    monkeypatch.setenv(VERIFY, "https://auth.example.com/verify/")
+    monkeypatch.delenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV)
+    assert _blockers() == [NO_PATH]
+    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, "test-shared-secret-0123")
+    monkeypatch.delenv(object_identity_sources.IDENTITY_AUDIENCE_ENV)
+    assert _blockers() == [NO_PATH]

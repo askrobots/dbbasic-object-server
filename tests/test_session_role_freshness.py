@@ -472,12 +472,13 @@ class _FakeVerify:
         self.calls = 0
         self.now = 1000.0
 
-    def fetch(self, url, authorization, timeout, max_bytes):
+    def fetch(self, url, authorization, timeout, max_bytes, extra_headers=None):
         self.calls += 1
         payload = self.answers.get(authorization)
         if payload is None:
             return 401, b"", "application/json"
-        return 200, json.dumps(payload).encode(), "application/json"
+        audience = (extra_headers or {}).get(object_identity_sources.AUDIENCE_HEADER)
+        return 200, json.dumps({"audience": audience, **payload}).encode(), "application/json"
 
     def clock(self):
         return self.now
@@ -485,7 +486,9 @@ class _FakeVerify:
 
 @pytest.fixture
 def upstream(data, monkeypatch):
-    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, "http://verify.invalid/api/auth/verify/")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, "https://verify.invalid/api/auth/verify/")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, "test-shared-secret-0123")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, "box-test.example")
     monkeypatch.delenv(object_identity_sources.POSITIVE_CACHE_ENV, raising=False)
     monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
     [source] = object_identity_sources.configured_sources()

@@ -17194,6 +17194,22 @@ def _note_reactions_posture() -> None:
               f"-- {problem['fix']}", file=sys.stderr)
 
 
+def _note_identity_sources() -> None:
+    """Say at boot when DBBASIC_IDENTITY_VERIFY_URL is set but the source is
+    refused (plain http to a remote host, no shared secret for a remote host,
+    no audience): it is not used, so its users cannot sign in, and the reason
+    belongs in the log rather than in a stream of anonymous requests. The
+    message never contains the secret. Never raises."""
+    try:
+        error = object_identity_sources.configuration_error()
+    except Exception as exc:  # noqa: BLE001
+        error = f"identity source configuration could not be checked ({type(exc).__name__})"
+    if error:
+        message = f"Identity source refused, none is in use: {error}"
+        _LOG.error(message)
+        print(f"[dbbasic] ERROR: {message}", file=sys.stderr)
+
+
 def _note_user_code_isolation() -> None:
     """Say at boot how user objects (u_<id>_*) will run, or why they will be
     refused -- the one line an operator needs after a deploy. With the
@@ -17236,6 +17252,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_reactions_posture()
             _note_wide_permission_rules()
             _note_user_code_isolation()
+            _note_identity_sources()
             refusal = _note_blocked_permission_enforcement()
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})

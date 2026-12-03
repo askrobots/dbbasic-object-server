@@ -599,17 +599,61 @@ JSON-looking body is not an answer.
 The first source is `http_verify`:
 
 ```text
-DBBASIC_IDENTITY_VERIFY_URL=http://app-internal:8000/api/auth/verify/
+DBBASIC_IDENTITY_VERIFY_URL=https://app-internal:8443/api/auth/verify/
+DBBASIC_IDENTITY_VERIFY_SECRET=<shared secret, 16-512 visible ASCII characters>
+DBBASIC_IDENTITY_AUDIENCE=box-a.example.com
 ```
 
-Off when unset. Setting a valid URL also counts as a user sign-in path in the
+Off when unset. The source is **refused** -- not used at all, an `ERROR`
+line at startup says why (never quoting the secret), and its users are not
+authenticated -- when:
+
+- the URL is not `https://`, unless its host is loopback (`127.0.0.0/8`,
+  `::1` or the name `localhost`; a Compose service name or a private
+  address is not loopback). A URL with `user:password@` is refused too.
+  The same check runs again before every call, and redirects are never
+  followed, so a credential never crosses plain http to another host;
+- the host is not loopback and `DBBASIC_IDENTITY_VERIFY_SECRET` is unset
+  (or is not 16 to 512 visible ASCII characters with no spaces);
+- `DBBASIC_IDENTITY_AUDIENCE` is unset or not a name (letters, digits and
+  `_ . : @ / -`, starting with a letter or digit, at most 256 characters).
+
+A configured source also counts as a user sign-in path in the
 enforcement readiness check (`/permissions/status` shows
 `permissions.identity_source_configured`). For a request carrying `Authorization: Token ...` (or
 `Bearer ...`) it sends that header verbatim in a `GET` with
 `Accept: application/json` to the URL (3 s socket timeout, 64 KiB response
-cap, no redirects followed, no proxy), and maps an HTTP 200 JSON body
-`{"user_id": <int|str>, "username": "..."}` (optional `account_id`,
-`roles`) to a principal. Answers are cached, keyed by a SHA-256 of the header
+cap, no redirects followed, no proxy), and maps an HTTP 200 JSON body naming
+this server as its audience to a principal.
+
+**Wire shape, for whoever implements the verify endpoint.** The request:
+
+```http
+GET /api/auth/verify/
+Authorization: Token <the caller's token, verbatim>
+Accept: application/json
+X-DBBASIC-Audience: box-a.example.com
+X-DBBASIC-Verify-Secret: <DBBASIC_IDENTITY_VERIFY_SECRET>
+```
+
+`X-DBBASIC-Verify-Secret` is omitted when no secret is configured (loopback
+only). The endpoint should compare it in constant time and refuse a request
+without it, and should check that the token may be used at the box named in
+`X-DBBASIC-Audience`. A token it recognises is answered `200` with
+`Content-Type: application/json`:
+
+```json
+{"audience": "box-a.example.com", "user_id": 7, "username": "alice",
+ "account_id": "acct_1", "roles": ["editor"]}
+```
+
+`audience` is required and must be a string equal to this server's
+`DBBASIC_IDENTITY_AUDIENCE` -- a missing, different or list-valued audience
+authenticates nobody (cached as a refusal for 10 s). `user_id` is required;
+`username`, `account_id` and `roles` are optional. A token it does not
+recognise is `401` or `403`. Anything else (another status, a redirect, a
+timeout, a body over 64 KiB) means "could not check" and the caller gets
+`503`. Answers are cached, keyed by a SHA-256 of the header
 value -- raw tokens are never stored or logged -- in a cache bounded to 4,096
 entries: positive answers for `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (default
 30, at most 3600), a definite refusal (401, 403, or a 200 that is not a valid
@@ -645,8 +689,9 @@ flight when the entry was forgotten does not store its answer.
 this server cannot pick different credentials.
 
 **Point it only at a trusted internal service you control.** Every caller's
-credential is sent to it, and whatever it answers is believed. Only `http`
-and `https` URLs are accepted; anything else configures no source.
+credential is sent to it, and whatever it answers for this audience is
+believed. Only `https` URLs (or `http` to loopback) are accepted; anything
+else configures no source.
 
 Because the verify service's user ids share the numeric id space with the
 local identity registry, a box should use one or the other as the owner of
@@ -890,8 +935,8 @@ the first one arrives through `/setup`, signup or the admin token), an active
 DBBASIC session, or a configured identity source (a valid
 `DBBASIC_IDENTITY_VERIFY_URL`; see below). The startup check counts an identity
 source as a sign-in path, so a deployment whose users sign in only through one
-reports no problem. A verify URL that is set but invalid (not `http://` or `https://`,
-or empty) does not count, and the server makes no network call at startup to
+reports no problem. A verify source that is set but refused (not `https://` or
+loopback `http://`, no secret for a remote host, no audience, or empty) does not count, and the server makes no network call at startup to
 check that the verifier answers.
 
 ## Access Modes

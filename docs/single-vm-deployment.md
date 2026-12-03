@@ -172,7 +172,12 @@ DBBASIC_ENABLE_SOURCE_WRITES=false
 DBBASIC_ENABLE_USER_SOURCE_WRITES=false
 # An external token verifier (e.g. a DRF app's /api/auth/verify/). Unset = off.
 # Must be a trusted internal service: every caller's token is sent to it.
+# https:// is required unless the host is loopback (127.0.0.0/8, ::1, localhost).
 # DBBASIC_IDENTITY_VERIFY_URL=http://127.0.0.1:8000/api/auth/verify/
+# This server's name; the verifier must echo it as "audience" (required).
+# DBBASIC_IDENTITY_AUDIENCE=box-a.example.com
+# Shared secret sent as X-DBBASIC-Verify-Secret (required for a non-loopback URL).
+# DBBASIC_IDENTITY_VERIFY_SECRET=<random, 16+ visible characters>
 # Seconds a verified token is trusted before re-asking (default 30). The app
 # can also POST /admin/identity/sources/forget (admin token) on revocation.
 # DBBASIC_IDENTITY_CACHE_TTL_SECONDS=30
@@ -296,7 +301,9 @@ DBBASIC_ENABLE_SOURCE_WRITES=true
 
 To let another app's users call this server with their own
 tokens, set `DBBASIC_IDENTITY_VERIFY_URL` to that app's verify endpoint on
-an internal address. Those users can then run their own `u_<id>_` objects
+an internal address (`https://`, or `http://` to a loopback host only),
+`DBBASIC_IDENTITY_AUDIENCE` to this server's name, and -- for a host that
+is not loopback -- `DBBASIC_IDENTITY_VERIFY_SECRET`. Those users can then run their own `u_<id>_` objects
 and list theirs plus the system objects marked `LISTED = True`; they are
 never admin. Their code may call only system objects marked
 `USER_CALLABLE = True`, and each user is held to the concurrency and storage

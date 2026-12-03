@@ -36,10 +36,22 @@ What was rejected:
 - Following redirects and honouring HTTP(S)_PROXY. Both would send the
   caller's credential somewhere the operator did not name. The opener here
   has no proxy handler and refuses redirects.
+- Plain http to anything but loopback. Every caller's credential crosses
+  that wire, and so does the answer we believe: `https` is required unless
+  the host is 127.0.0.0/8, ::1 or `localhost` (checked when the source is
+  configured and again before every call).
+- Trusting whoever answers. The two sides authenticate each other: this
+  server sends a shared secret (`X-DBBASIC-Verify-Secret`, from
+  DBBASIC_IDENTITY_VERIFY_SECRET; required for a non-loopback URL) so the
+  upstream knows the caller is a box it serves, and the upstream must name
+  this box in its answer (`"audience"`, equal to DBBASIC_IDENTITY_AUDIENCE)
+  so an answer minted for another service is not replayed here. A missing
+  or different audience authenticates nobody.
 """
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -52,6 +64,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
 IDENTITY_VERIFY_URL_ENV = "DBBASIC_IDENTITY_VERIFY_URL"
+# The server-to-server secret sent with each verify request. Never logged,
+# never in an error message, never in a repr.
+IDENTITY_VERIFY_SECRET_ENV = "DBBASIC_IDENTITY_VERIFY_SECRET"
+# This server's name as the upstream must write it in "audience".
+IDENTITY_AUDIENCE_ENV = "DBBASIC_IDENTITY_AUDIENCE"
+VERIFY_SECRET_HEADER = "X-DBBASIC-Verify-Secret"
+AUDIENCE_HEADER = "X-DBBASIC-Audience"
+MIN_SECRET_LENGTH = 16
 
 HTTP_VERIFY_TIMEOUT_SECONDS = 3.0
 HTTP_VERIFY_MAX_RESPONSE_BYTES = 64 * 1024
@@ -78,6 +98,9 @@ _CANONICAL_USER_ID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
 # The same shape object_identity accepts for account ids.
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# Visible ASCII, no spaces: it goes in an HTTP header verbatim.
+_SECRET_RE = re.compile(r"^[\x21-\x7e]{%d,512}$" % MIN_SECRET_LENGTH)
+_AUDIENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$")
 _MAX_ROLES = 32
 
 
@@ -160,14 +183,21 @@ def _optional_text(value: Any, limit: int = 200) -> str | None:
     return None
 
 
-def principal_from_verify_payload(payload: Any, *, source: str) -> Principal | None:
+def principal_from_verify_payload(
+    payload: Any, *, source: str, audience: str
+) -> Principal | None:
     """Map a DRF-style /api/auth/verify/ answer to a principal.
 
-    Shape: `{"user_id": <int|str>, "username": "..."}`, optionally
-    `account_id` and `roles`. `is_staff`/`is_superuser` are read by nobody:
-    see the module docstring.
+    Shape: `{"audience": "<this box>", "user_id": <int|str>, "username":
+    "..."}`, optionally `account_id` and `roles`. `audience` must be a string
+    equal to this server's configured audience; anything else (missing, a
+    list, another name) is an answer meant for someone else.
+    `is_staff`/`is_superuser` are read by nobody: see the module docstring.
     """
     if not isinstance(payload, Mapping):
+        return None
+    claimed = payload.get("audience")
+    if not audience or not isinstance(claimed, str) or claimed != audience:
         return None
     raw_id = payload.get("user_id")
     if isinstance(raw_id, bool):
@@ -194,25 +224,71 @@ def principal_from_verify_payload(payload: Any, *, source: str) -> Principal | N
     )
 
 
+def is_loopback_host(host: str | None) -> bool:
+    """True for `localhost`, 127.0.0.0/8 and ::1 -- nothing that needs DNS
+    beyond the name `localhost` itself, and no spelling tricks (`0x7f.1`,
+    `127.0.0.1.example.com` are not loopback)."""
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_transport(url: str) -> bool:
+    """Raise ValueError unless `url` may carry a credential: https, or http to
+    a loopback host. Returns whether the host is loopback."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"{IDENTITY_VERIFY_URL_ENV} must be an https:// URL "
+            "(http:// only for a loopback host)"
+        )
+    try:
+        host = parsed.hostname
+        parsed.port  # noqa: B018 -- raises ValueError on a bad port
+    except ValueError:
+        raise ValueError(f"{IDENTITY_VERIFY_URL_ENV} has an invalid host or port") from None
+    if not host:
+        raise ValueError(f"{IDENTITY_VERIFY_URL_ENV} must name a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{IDENTITY_VERIFY_URL_ENV} must not carry user:password@")
+    loopback = is_loopback_host(host)
+    if parsed.scheme != "https" and not loopback:
+        raise ValueError(
+            f"{IDENTITY_VERIFY_URL_ENV} must use https:// unless its host is loopback "
+            "(127.0.0.0/8, ::1, localhost)"
+        )
+    return loopback
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
         return None
 
 
 def _default_fetch(
-    url: str, authorization: str, timeout: float, max_bytes: int
+    url: str,
+    authorization: str,
+    timeout: float,
+    max_bytes: int,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[int, bytes, str]:
-    """GET `url` forwarding the caller's Authorization header verbatim.
+    """GET `url` forwarding the caller's Authorization header verbatim, plus
+    `extra_headers` (the shared secret and audience).
 
-    Returns (status, body, content_type). Raises on transport errors and oversized bodies.
-    `timeout` is urllib's per-socket-operation timeout.
+    Returns (status, body, content_type). Raises on transport errors, a URL
+    that is not https/loopback, and oversized bodies. `timeout` is urllib's
+    per-socket-operation timeout.
     """
+    check_transport(url)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    request = urllib.request.Request(
-        url,
-        method="GET",
-        headers={"Authorization": authorization, "Accept": "application/json"},
-    )
+    headers = dict(extra_headers or {})
+    headers.update({"Authorization": authorization, "Accept": "application/json"})
+    request = urllib.request.Request(url, method="GET", headers=headers)
     try:
         response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
@@ -226,7 +302,7 @@ def _default_fetch(
         return response.status, body, response.headers.get("Content-Type", "") or ""
 
 
-Fetch = Callable[[str, str, float, int], "tuple[int, bytes, str]"]
+Fetch = Callable[..., "tuple[int, bytes, str]"]
 
 
 def _is_json_content_type(value: str) -> bool:
@@ -245,10 +321,13 @@ class HttpVerifySource:
 
     The URL must point at a service the operator trusts and controls (an
     internal address of the app that issued the tokens): every caller's
-    credential is sent to it.
+    credential is sent to it. It must be https unless the host is loopback,
+    a non-loopback source needs `secret`, and every source needs `audience`.
     """
 
     url: str
+    audience: str = ""
+    secret: str = field(default="", repr=False)
     name: str = "http_verify"
     timeout: float = HTTP_VERIFY_TIMEOUT_SECONDS
     max_bytes: int = HTTP_VERIFY_MAX_RESPONSE_BYTES
@@ -266,9 +345,28 @@ class HttpVerifySource:
     )
 
     def __post_init__(self) -> None:
-        parsed = urllib.parse.urlsplit(self.url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"{IDENTITY_VERIFY_URL_ENV} must be an http:// or https:// URL")
+        loopback = check_transport(self.url)
+        if self.secret and not _SECRET_RE.fullmatch(self.secret):
+            raise ValueError(
+                f"{IDENTITY_VERIFY_SECRET_ENV} must be {MIN_SECRET_LENGTH} to 512 visible "
+                "ASCII characters with no spaces"
+            )
+        if not self.secret and not loopback:
+            raise ValueError(
+                f"{IDENTITY_VERIFY_SECRET_ENV} must be set for a {IDENTITY_VERIFY_URL_ENV} "
+                "whose host is not loopback"
+            )
+        if not _AUDIENCE_RE.fullmatch(self.audience or ""):
+            raise ValueError(
+                f"{IDENTITY_AUDIENCE_ENV} must be set (this server's name as the verify "
+                "service writes it in \"audience\": letters, digits and _ . : @ / -)"
+            )
+
+    def _outbound_headers(self) -> dict[str, str]:
+        headers = {AUDIENCE_HEADER: self.audience}
+        if self.secret:
+            headers[VERIFY_SECRET_HEADER] = self.secret
+        return headers
 
     @staticmethod
     def cache_key(authorization: str) -> str:
@@ -321,7 +419,14 @@ class HttpVerifySource:
     def _verify(self, authorization: str) -> tuple[Principal | None, bool]:
         """(principal, definite). Not definite = transport trouble: do not cache."""
         try:
-            result = self.fetch(self.url, authorization, self.timeout, self.max_bytes)
+            # Again at call time: a source is a plain object and its url can
+            # be changed after construction.
+            check_transport(self.url)
+            if not self.secret and not is_loopback_host(urllib.parse.urlsplit(self.url).hostname):
+                return None, False
+            result = self.fetch(
+                self.url, authorization, self.timeout, self.max_bytes, self._outbound_headers()
+            )
             status, body = result[0], result[1]
             content_type = result[2] if len(result) > 2 else ""
         except Exception:  # noqa: BLE001 -- any failure is "could not check"
@@ -336,7 +441,10 @@ class HttpVerifySource:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None, True
-        return principal_from_verify_payload(payload, source=self.name), True
+        return (
+            principal_from_verify_payload(payload, source=self.name, audience=self.audience),
+            True,
+        )
 
     def _store(self, key: str, principal: Principal | None, generation: int | None = None) -> None:
         now = self.clock()
@@ -378,9 +486,24 @@ _CONFIGURED_LOCK = threading.Lock()
 
 
 def _config_signature() -> tuple[str, ...]:
+    # The secret is held as a digest here, so changing it rebuilds the source
+    # without a second plain copy living in the signature.
+    secret = os.environ.get(IDENTITY_VERIFY_SECRET_ENV, "").strip()
     return (
         os.environ.get(IDENTITY_VERIFY_URL_ENV, "").strip(),
         os.environ.get(POSITIVE_CACHE_ENV, "").strip(),
+        hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest() if secret else "",
+        os.environ.get(IDENTITY_AUDIENCE_ENV, "").strip(),
+    )
+
+
+def _source_from_env(verify_url: str) -> HttpVerifySource:
+    """Raises ValueError (never naming the secret) for a refused configuration."""
+    return HttpVerifySource(
+        url=verify_url,
+        audience=os.environ.get(IDENTITY_AUDIENCE_ENV, "").strip(),
+        secret=os.environ.get(IDENTITY_VERIFY_SECRET_ENV, "").strip(),
+        positive_ttl=positive_cache_seconds(),
     )
 
 
@@ -411,8 +534,10 @@ def configured_sources() -> tuple[IdentitySource, ...]:
 
     Rebuilt when the env changes (tests flip it); otherwise the same
     instances are returned so their caches survive between requests. A
-    misconfigured URL yields no source at all -- nobody is authenticated by
-    a source the operator did not configure correctly.
+    misconfigured source (a URL that is not https or loopback, a missing
+    secret for a remote host, no audience) yields no source at all -- nobody
+    is authenticated by a source the operator did not configure correctly.
+    configuration_error() says why.
     """
     global _CONFIGURED
     signature = _config_signature()
@@ -423,9 +548,7 @@ def configured_sources() -> tuple[IdentitySource, ...]:
         verify_url = signature[0]
         if verify_url:
             try:
-                sources.append(
-                    HttpVerifySource(url=verify_url, positive_ttl=positive_cache_seconds())
-                )
+                sources.append(_source_from_env(verify_url))
             except ValueError:
                 pass
         _CONFIGURED = (signature, tuple(sources))
@@ -438,7 +561,7 @@ def configuration_error() -> str | None:
     if not verify_url:
         return None
     try:
-        HttpVerifySource(url=verify_url)
+        _source_from_env(verify_url)
     except ValueError as exc:
         return str(exc)
     return None

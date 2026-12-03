@@ -24,6 +24,9 @@ from tests.test_object_server import (
     request,
 )
 
+AUDIENCE = "box-test.example"
+SECRET = "s3cret-shared-between-boxes"
+
 TOKENS = {
     "tok-user-1": {"user_id": 1, "username": "alice"},
     "tok-user-2": {"user_id": "2", "username": "bob"},
@@ -41,6 +44,9 @@ class _Stub:
         self.mode = "ok"
         self.calls = 0
         self.seen_authorization: list[str] = []
+        self.seen_headers: list[dict[str, str]] = []
+        # What the stub writes in "audience" (None: leave it out).
+        self.audience: object = AUDIENCE
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -51,6 +57,12 @@ class _Stub:
                 stub.calls += 1
                 auth = self.headers.get("Authorization", "")
                 stub.seen_authorization.append(auth)
+                stub.seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+
+                def answer(payload):
+                    if stub.audience is None:
+                        return dict(payload)
+                    return {"audience": stub.audience, **payload}
                 if stub.mode == "slow":
                     time.sleep(1.5)
                 if stub.mode == "down":
@@ -63,11 +75,11 @@ class _Stub:
                     self.end_headers()
                     return
                 if stub.mode == "oversized":
-                    body = json.dumps({"user_id": 1, "pad": "x" * 200_000}).encode()
+                    body = json.dumps(answer({"user_id": 1, "pad": "x" * 200_000})).encode()
                 elif stub.mode == "not_json":
                     body = b"<html>hello</html>"
                 elif stub.mode in {"html_type", "json_charset"}:
-                    body = json.dumps({"user_id": 1}).encode()
+                    body = json.dumps(answer({"user_id": 1})).encode()
                     ctype = (
                         "text/html" if stub.mode == "html_type"
                         else "application/json; charset=utf-8"
@@ -87,7 +99,7 @@ class _Stub:
                         self.end_headers()
                         self.wfile.write(b'{"detail": "Invalid token."}')
                         return
-                    body = json.dumps(payload).encode()
+                    body = json.dumps(answer(payload)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -129,6 +141,8 @@ def box(tmp_path, monkeypatch, stub):
     monkeypatch.setenv("DBBASIC_ENABLE_SOURCE_WRITES", "true")
     monkeypatch.setenv(object_server.USER_SOURCE_WRITES_ENV, "true")
     monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, stub.url)
+    monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, AUDIENCE)
+    monkeypatch.delenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, raising=False)
     # Fresh source (and cache) per test.
     monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
     (root / "system").mkdir(parents=True)
@@ -181,7 +195,7 @@ def test_non_json_verify_answer_authenticates_nobody(box, stub):
 
 def test_slow_verify_service_times_out_to_unavailable(stub):
     stub.mode = "slow"
-    source = object_identity_sources.HttpVerifySource(url=stub.url, timeout=0.3)
+    source = object_identity_sources.HttpVerifySource(url=stub.url, audience=AUDIENCE, timeout=0.3)
     with pytest.raises(object_identity_sources.IdentityUnavailable):
         source.resolve({"authorization": "Token tok-user-1"})
 
@@ -210,7 +224,7 @@ def test_upstream_staff_and_admin_roles_never_make_an_admin(box):
 
 def test_cache_positive_and_negative_ttls_and_no_raw_token(stub):
     now = [1000.0]
-    source = object_identity_sources.HttpVerifySource(url=stub.url, clock=lambda: now[0])
+    source = object_identity_sources.HttpVerifySource(url=stub.url, audience=AUDIENCE, clock=lambda: now[0])
     good = {"authorization": "Token tok-user-1"}
     bad = {"authorization": "Token tok-nope"}
 
@@ -237,7 +251,7 @@ def test_cache_positive_and_negative_ttls_and_no_raw_token(stub):
 
 
 def test_cache_is_bounded(stub):
-    source = object_identity_sources.HttpVerifySource(url=stub.url, max_entries=3)
+    source = object_identity_sources.HttpVerifySource(url=stub.url, audience=AUDIENCE, max_entries=3)
     for i in range(10):
         source.resolve({"authorization": f"Token junk-{i}"})
     assert len(source._cache) <= 3
@@ -317,7 +331,7 @@ def test_transport_errors_are_not_cached_users_recover_at_once(box, stub):
 
 
 def test_definite_refusal_is_cached_but_5xx_is_not(stub):
-    source = object_identity_sources.HttpVerifySource(url=stub.url)
+    source = object_identity_sources.HttpVerifySource(url=stub.url, audience=AUDIENCE)
     assert source.resolve({"authorization": "Token nope"}) is None
     assert source.resolve({"authorization": "Token nope"}) is None
     assert stub.calls == 1
@@ -329,6 +343,7 @@ def test_definite_refusal_is_cached_but_5xx_is_not(stub):
 
 def test_cache_ttl_is_configurable_and_defaults_to_30(monkeypatch, stub):
     monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, stub.url)
+    monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, AUDIENCE)
     monkeypatch.delenv(object_identity_sources.POSITIVE_CACHE_ENV, raising=False)
     monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
     assert _the_source().positive_ttl == 30.0
@@ -396,7 +411,7 @@ def test_forget_rejects_raw_tokens_and_bad_bodies(box):
 
 
 def test_forgotten_while_in_flight_is_not_stored(stub):
-    source = object_identity_sources.HttpVerifySource(url=stub.url)
+    source = object_identity_sources.HttpVerifySource(url=stub.url, audience=AUDIENCE)
     key = source.cache_key("Token tok-user-1")
     generation = source._generation
     source.forget()
@@ -461,6 +476,186 @@ def test_verify_answer_must_be_json_content_type(box, stub):
     stub.mode = "json_charset"
     stub.calls = 0
     assert request("/identity", headers=tok("tok-user-2"))[2]["subject"]["user_id"] == "1"
+
+
+# --- transport and mutual trust ---------------------------------------------
+
+ids = object_identity_sources
+
+
+class _CountingFetch:
+    """A fetch that never touches the network; records what it was handed."""
+
+    def __init__(self, payload=None, status=200, ctype="application/json"):
+        self.calls = []
+        self.payload = payload if payload is not None else {"audience": AUDIENCE, "user_id": 5}
+        self.status = status
+        self.ctype = ctype
+
+    def __call__(self, url, authorization, timeout, max_bytes, extra_headers=None):
+        self.calls.append({"url": url, "authorization": authorization,
+                           "headers": dict(extra_headers or {})})
+        return self.status, json.dumps(self.payload).encode(), self.ctype
+
+
+def _env_source(monkeypatch, url, *, secret=None, audience=AUDIENCE):
+    monkeypatch.setenv(ids.IDENTITY_VERIFY_URL_ENV, url)
+    for env, value in ((ids.IDENTITY_VERIFY_SECRET_ENV, secret), (ids.IDENTITY_AUDIENCE_ENV, audience)):
+        if value is None:
+            monkeypatch.delenv(env, raising=False)
+        else:
+            monkeypatch.setenv(env, value)
+    monkeypatch.setattr(ids, "_CONFIGURED", None)
+    return ids.configured_sources(), ids.configuration_error()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://auth.example.com/api/auth/verify/",
+        "http://192.0.2.10/api/auth/verify/",
+        "http://127.0.0.1.example.com/verify/",
+        "http://0x7f.1/verify/",
+        "http://[::ffff:192.0.2.1]/verify/",
+        "https://user:pw@auth.example.com/verify/",
+        "https:///verify/",
+    ],
+)
+def test_plain_http_to_a_remote_host_is_refused_at_config(monkeypatch, url):
+    sources, error = _env_source(monkeypatch, url, secret=SECRET)
+    assert sources == ()
+    assert error and ids.IDENTITY_VERIFY_URL_ENV in error
+    assert SECRET not in error
+    with pytest.raises(ValueError):
+        ids.HttpVerifySource(url=url, audience=AUDIENCE, secret=SECRET)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000/verify/",
+        "http://127.9.8.7/verify/",
+        "http://[::1]:8000/verify/",
+        "http://localhost:8000/verify/",
+        "http://LOCALHOST/verify/",
+    ],
+)
+def test_loopback_may_use_http_and_needs_no_secret(monkeypatch, url):
+    sources, error = _env_source(monkeypatch, url)
+    assert error is None and len(sources) == 1
+
+
+def test_a_remote_https_source_needs_the_shared_secret(monkeypatch):
+    url = "https://auth.example.com/api/auth/verify/"
+    sources, error = _env_source(monkeypatch, url)
+    assert sources == () and ids.IDENTITY_VERIFY_SECRET_ENV in error
+    sources, error = _env_source(monkeypatch, url, secret="short")
+    assert sources == () and ids.IDENTITY_VERIFY_SECRET_ENV in error and "short" not in error
+    sources, error = _env_source(monkeypatch, url, secret=SECRET)
+    assert error is None and len(sources) == 1
+    assert SECRET not in repr(sources[0])
+
+
+def test_every_source_needs_an_audience(monkeypatch, stub):
+    for audience in (None, "", "two words", "../x"):
+        sources, error = _env_source(monkeypatch, stub.url, audience=audience)
+        assert sources == () and ids.IDENTITY_AUDIENCE_ENV in error, audience
+
+
+def test_secret_and_audience_are_sent_with_each_verify(stub):
+    source = ids.HttpVerifySource(url=stub.url, audience=AUDIENCE, secret=SECRET)
+    assert source.resolve({"authorization": "Token tok-user-1"}).user_id == "1"
+    [sent] = stub.seen_headers
+    assert sent["x-dbbasic-verify-secret"] == SECRET
+    assert sent["x-dbbasic-audience"] == AUDIENCE
+    assert sent["authorization"] == "Token tok-user-1"
+
+
+def test_a_remote_source_hands_the_secret_to_fetch():
+    fetch = _CountingFetch()
+    source = ids.HttpVerifySource(
+        url="https://auth.example.com/verify/", audience=AUDIENCE, secret=SECRET, fetch=fetch
+    )
+    assert source.resolve({"authorization": "Token abc"}).user_id == "5"
+    assert fetch.calls[0]["headers"] == {
+        ids.VERIFY_SECRET_HEADER: SECRET, ids.AUDIENCE_HEADER: AUDIENCE,
+    }
+
+
+def test_transport_is_checked_again_at_call_time():
+    """A source whose url is changed after construction never sends a credential over http."""
+    fetch = _CountingFetch()
+    source = ids.HttpVerifySource(
+        url="https://auth.example.com/verify/", audience=AUDIENCE, secret=SECRET, fetch=fetch
+    )
+    source.url = "http://auth.example.com/verify/"
+    with pytest.raises(ids.IdentityUnavailable):
+        source.resolve({"authorization": "Token abc"})
+    assert fetch.calls == []
+    # The real fetch refuses on its own as well, before opening anything.
+    with pytest.raises(ValueError):
+        ids._default_fetch("http://auth.example.com/verify/", "Token abc", 1.0, 1024, {})
+    # A loopback source whose secret was dropped stays usable; a remote one does not.
+    source.url = "https://auth.example.com/verify/"
+    source.secret = ""
+    with pytest.raises(ids.IdentityUnavailable):
+        source.resolve({"authorization": "Token abc"})
+    assert fetch.calls == []
+
+
+@pytest.mark.parametrize("audience", [None, "", "other-box.example", ["box-test.example"], 7])
+def test_an_answer_not_addressed_to_this_server_authenticates_nobody(box, stub, audience):
+    stub.audience = audience
+    _, _, payload = request("/identity", headers=tok("tok-user-1"))
+    assert payload["subject"]["user_id"] is None
+    status, _, _ = request("/objects", query_string="format=json", headers=tok("tok-user-1"))
+    assert status == 401
+
+
+def test_an_answer_naming_this_server_is_accepted(box, stub):
+    stub.audience = AUDIENCE
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] == "1"
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_redirects_are_never_followed(status):
+    """The default fetch refuses a redirect (to http or anywhere): not an answer, 503."""
+
+    class Redirecting(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Location", "http://auth.example.com/elsewhere")
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        source = ids.HttpVerifySource(
+            url=f"http://127.0.0.1:{server.server_address[1]}/v", audience=AUDIENCE
+        )
+        with pytest.raises(ids.IdentityUnavailable):
+            source.resolve({"authorization": "Token abc"})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_refused_source_is_an_error_at_startup_without_the_secret(monkeypatch, capsys):
+    _env_source(monkeypatch, "http://auth.example.com/verify/", secret=SECRET)
+    object_server._note_identity_sources()
+    err = capsys.readouterr().err
+    assert "ERROR: Identity source refused" in err and "https://" in err
+    assert SECRET not in err
+
+
+def test_a_good_source_says_nothing_at_startup(monkeypatch, capsys, stub):
+    _env_source(monkeypatch, stub.url)
+    object_server._note_identity_sources()
+    assert "Identity source" not in capsys.readouterr().err
 
 
 # --- per-user objects ---------------------------------------------------------

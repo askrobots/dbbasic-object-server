@@ -244,6 +244,8 @@ def test_identity_source_only_box_still_starts(tmp_path, monkeypatch):
     monkeypatch.setenv(object_server.ADMIN_TOKEN_ENV, TOKEN)
     monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
     monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, "https://auth.example.com/verify/")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, "test-shared-secret-0123")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, "box-test.example")
     object_permission_store.replace_policy(
         {"access_mode": "registered",
          "rules": [{"effect": "allow", "principal": "authenticated", "actions": ["read"],
