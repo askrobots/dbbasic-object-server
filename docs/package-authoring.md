@@ -115,16 +115,28 @@ Rules the server enforces:
   value (write `"true"`). The engine-only synonyms (`readonly`, `readOnly`,
   `computed: true`, `validation.regex`, `validation.required`,
   `validation.choices`, `validation.in`, `{"values": [...]}`) are refused with
-  the DRON spelling. Schemas already stored on a box, and the deployment's own
-  policy file, are read as before: only a package declaration is held to DRON.
+  the DRON spelling. So are values that used to install and then fail the
+  first write or render that touched them, or do nothing: a `validation.min`
+  or `max` that is not a number, a field `permissions` level other than `edit`,
+  `read` or `hidden` (`write` and `readonly` are the engine's spellings, not
+  DRON's), a `relation` with no collection, a `formula` or `rollup` on a field
+  that is not `"type": "computed"`, a rollup with no `collection`, `fk_field`
+  or `op`, an `op` other than `sum`, `count`, `min`, `max` or `avg`, or an op
+  other than `count` with no `field`, a `hooks.before_write` that is not an
+  object id, and a `views.list_mode` other than `table`, `board`, `tree`,
+  `calendar`, `cards` or `feed`: `Package schema is invalid:
+  schemas/orders.json: orders: views.list_mode 'grid' is not a list mode; write
+  one of table, board, tree, calendar, cards or feed`. Schemas already stored on
+  a box, ones saved through the schema API, and the deployment's own policy
+  file are read as before: only a package declaration is held to DRON.
   The DRON JSON Schema, [below](#editor-help-the-dron-schemas), catches the
   same mistakes earlier, in your editor or through `tests/test_dron_schema.py`,
   which validates every shipped manifest, schema and rules file against it (it
   needs no `jsonschema` package; it carries its own small validator). A package
   of your own is checked the same way once it sits under `packages/`:
-  `python -m pytest tests/test_dron_schema.py -k your-package-id`. The few
-  things only the schema refuses today (a `min` that is not a number, a rollup
-  op that is not one, and the like) are listed in that test.
+  `python -m pytest tests/test_dron_schema.py -k your-package-id`. The dry run
+  (`GET /packages/{package_id}?dry_run=true`) lists a refused declaration in
+  its `warnings`, with the same reason, before you install.
 
 ## What Install Actually Does Today
 

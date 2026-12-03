@@ -144,14 +144,40 @@ file used a synonym. The two shipped dead keys (`denominations.json`'s
 `maxlength`, `unit_prices.json`'s root `label`) were removed, not converted:
 `validation.max_length` would have started enforcing a length.
 
-What is still open, each pinned in `tests/test_dron_schema.py`:
+The same install-time refusal now covers the value checks that only the schema
+used to make, each of which was refused later (at a write, a request or a
+render) or silently never applied: a validation `min` or `max` that is not a
+number; a field permission level that is not `edit`, `read` or `hidden` (the
+engine's `write`, `readonly`, `none` and the like are refused with the level
+to write); a relation with no collection, or one that is not a collection
+name; a `formula` or a `rollup` on a field that is not `type: computed`; a
+rollup with no `collection`, `fk_field` or `op`, an `op` that is not `sum`,
+`count`, `min`, `max` or `avg`, or an op other than `count` with no `field`; a
+`hooks.before_write` that is not an object id; a `views.list_mode` that is not
+one of `table`, `board`, `tree`, `calendar`, `cards` or `feed`. The refusal
+names the file, the field or entry, the key and the allowed values, and the
+package dry run reports it in `warnings` with the same reason. No shipped
+package used any of them, so none was changed. `SCHEMA_STRICTER` in
+`tests/test_dron_schema.py`, the list of declarations the schema refuses and
+the loader accepted, is empty: a new entry is a disagreement to fix.
 
-- A few value checks only the schema makes: a validation `min` that is not a
-  number, a field permission level that is not one, a relation object with no
-  collection, a formula on a field that is not computed, a `sum` rollup with
-  no field or an unknown rollup op, a hook name that is not an object id, a
-  `list_mode` that is not one. Each is refused later (at a write, a request or
-  a render) or silently never applies.
+What is still open:
+
+- The schema refuses some shapes the loader still reads, and
+  `tests/test_dron_schema.py` does not pin them yet: a `min_length` or
+  `max_length` that is not a whole number of at least 0, a `pattern` that is
+  not a regular expression, a field with both `formula` and `rollup`, `hooks`
+  or `views` that is not an object, a rollup's `collection`, `fk_field` or
+  `field`, or a relation's `display_field`, that is not a name, and a few
+  other value shapes (a `label` that is not text, a `default` that is a list).
+  A bad `min_length` or `pattern` refuses every write of the field, and
+  `hooks` written as text declares no hook; the checks above were of the same
+  kind.
+- The schema is looser than the engine in one place: it accepts any key
+  mapped to a list of principals in a field's `permissions`, while the engine
+  reads a list only under `edit`, `read` or `hidden` and refuses the field at
+  the first request otherwise (`{"owner": ["role:a"]}`). The package loader
+  holds to the schema here, not to the engine.
 - The engine still honours the synonyms, and the loose values, in a schema
   already stored on a box (an operator's own, or one saved through the schema
   API) and in the deployment's own policy file: a box must not stop reading its
