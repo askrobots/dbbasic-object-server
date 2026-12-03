@@ -8547,7 +8547,7 @@ async def _handle_user_file_upload(
         if payload.get(_pk):
             fields[_pk] = str(payload[_pk])[:120]
 
-    stored = await _create_user_file(
+    created = await _create_user_file(
         send,
         headers,
         owner_id=session.user_id,
@@ -8556,9 +8556,14 @@ async def _handle_user_file_upload(
         content_type=upload.get("content_type") or "application/octet-stream",
         fields=fields,
     )
-    if stored is None:
+    if created is None:
         return
-    await _send_json(send, {"status": "ok", "file": stored, "url": f"/api/files/{stored['id']}"}, status=201)
+    # The file as its uploader may read it, as every write answers.
+    await _send_json(
+        send,
+        {"status": "ok", "file": created.answer, "url": f"/api/files/{created.record['id']}"},
+        status=201,
+    )
 
 
 def _user_files_quota_error(owner_id: str, adding: int, freeing: int = 0) -> str | None:
@@ -8581,13 +8586,14 @@ async def _create_user_file(
     content: bytes,
     content_type: str,
     fields: dict[str, str] | None = None,
-) -> dict[str, Any] | None:
-    """Store one new file: quota, the metadata record (permission-checked
-    and hooked like any create), then the bytes.
+) -> _WriteDone | None:
+    """Store one new file: quota, the metadata record through the write
+    path (_gated_create, every step of a record create), then the bytes.
 
-    Returns the stored record, or None when a response has already been
-    sent. Shared by the multipart upload and WebDAV PUT/COPY, so the two
-    ways in cannot drift apart on quota, gates or what a record holds.
+    Returns the write (its stored row, and the row as this caller may read
+    it), or None when a response has already been sent. Shared by the
+    multipart upload and WebDAV PUT/COPY, so the two ways in cannot drift
+    apart on quota, gates or what a record holds.
     """
     quota_error = _user_files_quota_error(owner_id, len(content))
     if quota_error is not None:
@@ -8610,54 +8616,25 @@ async def _create_user_file(
     }
     record.update(fields or {})
 
-    permission_check = await _authorize_collection_write(
-        send,
-        headers,
-        object_permissions.CREATE,
-        collection=USER_FILES_COLLECTION,
-        method="POST",
-        record=record,
-        gate_message=f"Collection record writes require {ADMIN_TOKEN_ENV}.",
-    )
-    if permission_check is None:
-        return None
-
-    hooked = await _apply_before_write_hook(
-        send,
+    outcome = await _gated_create(
         headers,
         collection=USER_FILES_COLLECTION,
-        action="create",
-        record=record,
-        existing=None,
-        changes=record,
+        values=record,
+        # The keys the caller chose: the upload's name, type and bytes, and
+        # the form's fields. id, owner_id and the defaults are the server's.
+        sent_fields=["filename", "content_type", "size", *(fields or {})],
+        now=datetime.now(timezone.utc),
+        # Kept difference: a file create publishes no change event, where a
+        # record API create does.
+        publish=False,
+        storage_answers=_FILE_CREATE_STORAGE_ANSWERS,
     )
-    if hooked is None:
-        return None
-    record = hooked
-
-    try:
-        stored = object_records.create_collection_record(
-            USER_FILES_COLLECTION, record, base_dir=_data_dir(), actor=_record_change_actor(headers)
-        )
-    except object_collections.CollectionNotFoundError:
-        await _send_json(
-            send,
-            {"status": "error", "error": "The files collection is not installed (app-files package)."},
-            status=404,
-        )
-        return None
-    except object_records.UniqueConstraintError as exc:
-        await _send_unique_violation(send, exc)
-        return None
-    except object_records.CheckRefusedError as exc:
-        await _send_check_refused(send, exc)
-        return None
-    except ValueError as exc:
-        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+    if isinstance(outcome, _WriteRefusal):
+        await outcome.replay(send)
         return None
 
     object_user_files.save_file(owner_id, file_id, content, base_dir=_data_dir())
-    return stored
+    return outcome
 
 
 def _share_target_record(collection: str, record_id: str) -> dict[str, str] | None:
@@ -12168,6 +12145,22 @@ _FILE_DELETE_STORAGE_ANSWERS: tuple = (
     (object_records.RecordLockedError, _locked_refusal),
     (object_records.CheckRefusedError, _check_refusal),
     ((LookupError, ValueError), _plain_refusal(404)),
+    (OSError, None),
+)
+
+
+# How the file routes answered a storage failure of a file's create before
+# they shared the record API's write path, tried first. Kept differences:
+# the not-installed sentence, a duplicate id as 400 (a fresh UUID; a hook
+# may not change it), and a disk error left to propagate where the record
+# API answers 500 with a JSON body.
+_FILE_CREATE_STORAGE_ANSWERS: tuple = (
+    (object_collections.CollectionNotFoundError,
+     lambda exc: (404, {"status": "error",
+                        "error": "The files collection is not installed (app-files package)."})),
+    (object_records.UniqueConstraintError, _unique_refusal),
+    (object_records.CheckRefusedError, _check_refusal),
+    (ValueError, _plain_refusal(400)),
     (OSError, None),
 )
 

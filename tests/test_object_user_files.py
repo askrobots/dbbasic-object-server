@@ -206,3 +206,99 @@ def test_a_file_whose_record_changes_after_its_gates_is_not_deleted(tmp_path, mo
     assert (status, refused.get("code")) == (409, "conflict"), refused
     assert object_records.get_collection_record("files", file_id, base_dir=data_dir)["owner_id"] == "mallory"
     assert object_user_files.read_file("dan", file_id, base_dir=data_dir) == b"file bytes here"
+
+
+# --- a file's create is a record create (the write path) --------------------
+#
+# The upload and WebDAV PUT/COPY create the file's record through the same
+# gated function as POST /collections/files/records (object_server
+# _gated_create). Before they shared it, a file create skipped the field
+# permission and relation.requires steps that a record create, and a file's
+# own WebDAV overwrite, ask, and the upload answered with the stored row
+# without the read decision every other write answer goes through.
+
+
+def _files_schema(data_dir, **extra_fields):
+    path = data_dir / "schemas" / "files.json"
+    schema = json.loads(path.read_text())
+    for field in schema["fields"]:
+        if field["name"] in extra_fields:
+            field.update(extra_fields.pop(field["name"]))
+    schema["fields"].extend({"name": name, **spec} for name, spec in extra_fields.items())
+    path.write_text(json.dumps(schema))
+
+
+def _upload(token, extra=()):
+    body, content_type = multipart_body("file", "notes.txt", b"file bytes", extra=extra)
+    return request(
+        "/api/files", method="POST", body=body,
+        headers=[("authorization", f"Bearer {token}"), ("content-type", content_type)],
+    )
+
+
+def _stored_files(data_dir):
+    return object_records.read_collection_records("files", base_dir=data_dir)
+
+
+def test_an_upload_asks_field_permissions_like_any_create(tmp_path, monkeypatch):
+    data_dir = files_env(tmp_path, monkeypatch)
+    _files_schema(data_dir, project_id={"permissions": {"registered": "read"}})
+    token, _ = create_identity_session({"user_id": "dan"})
+
+    status, _, refused = _upload(token, extra=[("project_id", "p1")])
+    assert (status, refused.get("code"), refused.get("denied_fields")) == (403, "forbidden", ["project_id"])
+    assert _stored_files(data_dir) == []
+    assert object_user_files.usage_bytes("dan", base_dir=data_dir) == 0
+
+    status, _, uploaded = _upload(token)
+    assert status == 201, uploaded
+
+
+def test_an_upload_asks_relation_requires_like_any_create(tmp_path, monkeypatch):
+    """S15 on a file's create: a project the uploader may not read is
+    answered like a missing one, and nothing is stored."""
+    data_dir = files_env(tmp_path, monkeypatch)
+    write_records(data_dir, "projects", "id\tname\towner_id\nmine\tMine\tdan\ntheirs\tTheirs\teve\n")
+    (data_dir / "schemas" / "projects.json").write_text(json.dumps(
+        {"fields": [{"name": "id"}, {"name": "name"}, {"name": "owner_id"}]}))
+    _files_schema(data_dir, project_id={"relation": {"collection": "projects", "requires": "read"}})
+    policy = json.loads(json.dumps(FILES_POLICY))
+    policy["rules"].append({
+        "effect": "allow", "principal": "registered", "actions": ["read"],
+        "collection": "projects", "row_filter": {"owner_id": "$user_id"}, "reason": "own projects",
+    })
+    save_permission_policy(data_dir, policy)
+    token, _ = create_identity_session({"user_id": "dan"})
+
+    status, _, refused = _upload(token, extra=[("project_id", "theirs")])
+    assert status == 400, refused
+    assert "references a missing record" in refused["error"]
+    assert _stored_files(data_dir) == []
+
+    status, _, uploaded = _upload(token, extra=[("project_id", "mine")])
+    assert status == 201, uploaded
+
+
+def test_an_upload_answers_with_what_the_uploader_may_read(tmp_path, monkeypatch):
+    """A caller allowed to create a file but not to read it gets its id
+    (and its URL) and nothing else, as a record create answers."""
+    data_dir = files_env(tmp_path, monkeypatch)
+    save_permission_policy(data_dir, {
+        "access_mode": "role_based",
+        "rules": [{
+            "effect": "allow", "principal": "registered", "actions": ["create"],
+            "collection": "files", "reason": "drop box: upload, never read back",
+        }, {
+            # without it the owner fallback lets an owner read their own row
+            "effect": "deny", "principal": "registered", "actions": ["read"],
+            "collection": "files", "reason": "drop box: nobody reads it back",
+        }],
+    })
+    token, _ = create_identity_session({"user_id": "dan"})
+
+    status, _, uploaded = _upload(token)
+    assert status == 201, uploaded
+    file_id = uploaded["file"]["id"]
+    assert uploaded["file"] == {"id": file_id}
+    assert uploaded["url"] == f"/api/files/{file_id}"
+    assert object_records.get_collection_record("files", file_id, base_dir=data_dir)["owner_id"] == "dan"
