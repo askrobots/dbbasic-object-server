@@ -601,7 +601,11 @@ def approval_refusal(approval: Mapping[str, Any] | None, *, kind: str, order_lin
         return "That approval has already been used."
     if text(approval.get("kind")) not in (kind, "correction"):
         return f"That approval is for a {text(approval.get('kind'))}, not a {kind.replace('_', ' ')}."
-    if text(approval.get("order_line_id")) and text(approval.get("order_line_id")) != text(order_line_id):
+    if not text(approval.get("order_line_id")):
+        # No blanket approvals: the schema refuses one at creation, and one
+        # written before that (or below the record API) is not honoured.
+        return "That approval does not name the item it approves."
+    if text(approval.get("order_line_id")) != text(order_line_id):
         return "That approval is for a different item."
     if cents(approval.get("max_amount_cents")) < amount:
         return (f"That approval covers up to {cents(approval.get('max_amount_cents'))}; this "

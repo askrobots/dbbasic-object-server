@@ -1215,3 +1215,50 @@ def test_the_owner_role_takes_payment_at_the_counter(cafe):
                              {"order_id": sale["order_id"], "method": "card"})
     assert status == 200 and body["amount_cents"] == 650, body
     assert _get(cafe, "invoices", sale["invoice_id"])["balance_due_cents"] == "0"
+
+
+def _plant_blanket_approval(box, **row):
+    """An approval naming no item, as 0.8.0 accepted and a box upgraded
+    from it may still hold: written under the old schema, then the schema
+    put back."""
+    import json
+    path = box.data_dir / "schemas" / "counter_approvals.json"
+    shipped = path.read_text(encoding="utf-8")
+    old = json.loads(shipped)
+    for field in old["fields"]:
+        field.get("validation", {}).pop("required_when", None)
+    path.write_text(json.dumps(old), encoding="utf-8")
+    try:
+        return object_records.create_collection_record(
+            "counter_approvals", {"kind": "correction", "max_amount_cents": "99999999", **row},
+            base_dir=box.data_dir)
+    finally:
+        path.write_text(shipped, encoding="utf-8")
+
+
+def test_an_approval_names_the_item_it_approves(cafe):
+    """0.8.0 accepted an approval with no item and a huge limit (201), and
+    the action honoured it for any item. One is now refused at creation,
+    and one already on file is not honoured."""
+    _setting(cafe, "counter.refund_approval_threshold_cents", "0")
+    sale = _paid_sale(cafe, ("soup", "1"))
+    soup = _line_of(cafe, sale, "soup")
+    for kind in ("correction", "refund", "credit_note", "remake", "goodwill"):
+        status, body = cafe.call("lee", "POST", "/collections/counter_approvals/records",
+                                 {"kind": kind, "max_amount_cents": "99999999"})
+        assert status == 400 and "order_line_id" in str(body), (kind, body)
+    assert _rows(cafe, "counter_approvals") == []
+    planted = _plant_blanket_approval(cafe, owner_id="lee")
+    before = _snapshot(cafe)
+    status, body = _correct(cafe, soup["id"], approval_id=planted["id"], reason_code="quality")
+    assert status == 403 and "does not name the item" in body["error"], body
+    assert _snapshot(cafe) == before
+    assert not _get(cafe, "counter_approvals", planted["id"]).get("used_at")
+    # One naming the item still works.
+    status, approval = cafe.call("lee", "POST", "/collections/counter_approvals/records",
+                                 {"kind": "refund", "order_line_id": soup["id"],
+                                  "max_amount_cents": "650"})
+    assert status == 201, approval
+    approval_id = approval["record"]["id"] if "record" in approval else approval["id"]
+    status, body = _correct(cafe, soup["id"], approval_id=approval_id, reason_code="quality")
+    assert status == 200 and body["approved_by"] == "lee", body
