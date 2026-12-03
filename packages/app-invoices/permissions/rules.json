@@ -2,7 +2,7 @@
   "retracted": [
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_invoices", "reason": "no package ships this object, so the grant made whatever was later created under the id runnable without a rule written for it (bug-reports/2026-11-28-06-14-43)"},
     {"effect": "allow", "principal": "public", "actions": ["execute"], "object_id": "site_invoice_view", "reason": "an earlier version's grant for an object this package no longer ships"},
-    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "invoices", "row_filter": {"owner_id": "$user_id"}, "reason": "withdrawn in 0.15.0: a machine-raised invoice is owned by the customer it bills, and delete let that customer erase what they owe (an issued invoice is voided, never deleted). Replaced by the same grant without delete"},
+    {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "invoices", "row_filter": {"owner_id": "$user_id"}, "reason": "withdrawn in 0.15.0: an invoice raised by checkout or by a subscription is owned by the customer it bills, and delete let that customer erase what they owe (an issued invoice is voided, never deleted). Replaced by the same grant without delete"},
     {"effect": "allow", "principal": "registered", "actions": ["create", "read", "update", "delete"], "collection": "invoice_lines", "row_filter": {"owner_id": "$user_id"}, "reason": "withdrawn in 0.15.0: deleting a line of a customer-owned invoice restated the bill. Replaced by the same grant without delete"}
   ],
   "rules": [
@@ -11,14 +11,14 @@
       "principal": "owner_fallback",
       "actions": ["delete"],
       "collection": "invoices",
-      "reason": "an issued invoice is voided, never deleted, and the person an invoice names as owner is, on a machine-raised one, the customer it bills. No rule grants delete; this switches the engine's owner fallback off for it, so the owner cannot erase the debt. Admins and in-process writers are unaffected"
+      "reason": "an issued invoice is voided, never deleted, and the person an invoice names as owner is the customer it bills when checkout or a subscription raised it, or the staff member who raised it when staff did, by hand or from hours. No rule grants delete; this switches the engine's owner fallback off for it, so the owner cannot erase the debt. Admins and in-process writers are unaffected"
     },
     {
       "effect": "deny",
       "principal": "owner_fallback",
       "actions": ["delete"],
       "collection": "invoice_lines",
-      "reason": "removing a line restates the bill it belongs to, and the line's owner is the invoice's owner -- on a machine-raised invoice, the customer. No rule grants delete; this switches the owner fallback off for it. Admins and in-process writers are unaffected"
+      "reason": "removing a line restates the bill it belongs to, and the line's owner is the invoice's owner -- the customer being billed when checkout or a subscription raised the invoice, the staff member who raised it when staff did, by hand or from hours. No rule grants delete; this switches the owner fallback off for it. Admins and in-process writers are unaffected"
     },
     {
       "effect": "allow",

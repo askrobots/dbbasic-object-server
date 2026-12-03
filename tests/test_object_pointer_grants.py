@@ -278,3 +278,51 @@ def test_an_admin_may_raise_the_invoice_for_anybody(make_site):
     assert response.status == 200, _text(response)
     (invoice,) = site.rows("invoices")
     assert (invoice["owner_id"], invoice["customer_id"]) == ("eve", "c-eve")
+
+
+# --- the rule: staff raise from hours belongs to the staff member who raised it --------------
+
+def _raised(make_site):
+    """boss (manager) bills dana's hour; dana is neither raiser nor manager."""
+    site, users = _tm_box(make_site)
+    assert _bill(site, users["boss"]).status == 200
+    (invoice,) = site.rows("invoices")
+    (line,) = site.rows("invoice_lines")
+    return site, users, invoice, line
+
+
+def test_an_employee_whose_hours_were_billed_cannot_see_or_change_the_invoice(make_site):
+    site, users, invoice, line = _raised(make_site)
+    dana = users["dana"]
+    assert invoice["owner_id"] == "boss"
+    for path in (f"/collections/invoices/records/{invoice['id']}",
+                 f"/collections/invoice_lines/records/{line['id']}"):
+        assert site.call(path, headers=dana).status in (403, 404)
+        assert site.call(path, method="PUT", headers=dana,
+                         payload={"notes": "mine now"}).status in (403, 404)
+    listing = site.call("/collections/invoices/records", headers=dana)
+    if listing.status == 200:
+        assert invoice["id"] not in listing.body.decode()
+    assert site.row("invoices", invoice["id"])["notes"] == invoice["notes"]
+    assert site.row("invoice_lines", line["id"])["owner_id"] == "boss"
+
+
+def test_an_admin_may_name_another_owner_for_the_invoice_and_its_lines(make_site):
+    site, _users_ = _tm_box(make_site)
+    assert _bill(site, site.admin, owner_id="eve").status == 200
+    (invoice,) = site.rows("invoices")
+    assert invoice["owner_id"] == "eve"
+    assert {line["owner_id"] for line in site.rows("invoice_lines")} == {"eve"}
+
+
+def test_the_raising_manager_may_regenerate_the_pay_link(make_site):
+    site, users, invoice, _line = _raised(make_site)
+    response = site.execute("action_regenerate_portal_link",
+                            {"invoice_id": invoice["id"]}, users["boss"])
+    assert response.status == 200, _text(response)
+    assert site.row("invoices", invoice["id"])["portal_token"]
+    # the billed employee is not the owner and may not
+    refused = site.execute("action_regenerate_portal_link",
+                           {"invoice_id": invoice["id"]}, users["dana"])
+    assert refused.status == 403, _text(refused)
+
