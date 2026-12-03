@@ -226,12 +226,12 @@ def test_cache_holds_one_entry_per_path_and_is_bounded(tmp_path, monkeypatch):
 # --- equivalence with the pre-cache implementation -------------------------
 
 
-def _load_original():
+def _load_original(scratch):
     source = subprocess.run(
         ["git", "show", "HEAD:object_identity.py"],
         cwd=REPO, capture_output=True, text=True, check=True,
     ).stdout
-    tmp = REPO / ".pytest_original_object_identity.py"
+    tmp = scratch / "original_object_identity.py"  # never written into the checkout
     try:
         tmp.write_text(source)
         spec = importlib.util.spec_from_file_location("object_identity_original", tmp)
@@ -245,7 +245,7 @@ def _load_original():
 
 def test_equivalent_to_original_implementation(tmp_path):
     try:
-        original = _load_original()
+        original = _load_original(tmp_path)
     except (subprocess.CalledProcessError, FileNotFoundError):
         pytest.skip("git history for object_identity.py is unavailable")
     if not hasattr(original, "_read_sessions") or hasattr(original, "_parse_sessions_file"):
