@@ -10627,6 +10627,7 @@ async def _handle_collections(
 
     try:
         collections = object_collections.list_collections(base_dir=_data_dir())
+        user_objects = object_collections.list_user_object_groups(base_dir=_data_dir())
     except (OSError, ValueError) as exc:
         await _send_collection_names_error(send, headers, exc)
         return
@@ -10637,6 +10638,9 @@ async def _handle_collections(
             "status": "ok",
             "collections": collections,
             "count": len(collections),
+            # User objects (u_<id>_<name>) belong to no collection; they are
+            # summarised per owner here instead.
+            "user_objects": user_objects,
         },
     )
 

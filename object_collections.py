@@ -66,7 +66,16 @@ def validate_collection_name(collection: str) -> bool:
 
 
 def collection_for_object_id(object_id: str) -> str | None:
-    """Infer the permission/UI collection for an object id."""
+    """Infer the collection NAME an object id stands for.
+
+    This decides which names are collections (collection_names,
+    is_known_collection), and there a user object `u_<id>_<name>` still
+    counts under whatever `<name>` starts with: record and schema routes
+    for that name answer because of it, and that is left alone.
+
+    It does not decide membership. A user object is no member of the
+    collection its name spells: see _summaries_by_collection.
+    """
     parsed = parse_user_object_id(object_id)
     if parsed is not None:
         _, name = parsed
@@ -85,6 +94,38 @@ def list_collections(
     policy = object_permission_store.load_policy(base_dir)
     summaries = _summaries_by_collection(sources, policy, base_dir=base_dir)
     return [summaries[name] for name in sorted(summaries)]
+
+
+def list_user_object_groups(
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Return user objects summarised per owner, in owner-id order.
+
+    `owner` is the user id as a string, as in GET /objects. There is no
+    `permission` block: a user object answers to its owner (and to rules
+    naming its object_id), not to any collection's rules.
+    """
+    groups: dict[int, list[CollectionObjectSummary]] = defaultdict(list)
+    for source in iter_object_sources(roots):
+        parsed = parse_user_object_id(source.object_id)
+        if parsed is None:
+            continue
+        groups[parsed[0]].append(_object_summary(source, base_dir=base_dir))
+
+    summaries = []
+    for user_id in sorted(groups):
+        objects = sorted(groups[user_id], key=lambda item: item.object_id)
+        summaries.append({
+            "owner": str(user_id),
+            "object_count": len(objects),
+            "file_count": sum(item.file_count for item in objects),
+            "state_object_count": sum(1 for item in objects if item.state_count > 0),
+            "log_object_count": sum(1 for item in objects if item.has_logs),
+            "objects": [item.to_dict() for item in objects],
+        })
+    return summaries
 
 
 def collection_names(
@@ -215,6 +256,15 @@ def _summaries_by_collection(
     for source in sources:
         collection = collection_for_object_id(source.object_id)
         if collection is None:
+            continue
+        if parse_user_object_id(source.object_id) is not None:
+            # The name stays a collection; the object is not one of its
+            # members. `u_1_tools_cli` used to be listed inside the system
+            # collection `tools` (owners ["1", "system"]) beside that
+            # collection's permission rules, which do not grant on it
+            # (object_server._object_permission_decision). User objects are
+            # summarised per owner by list_user_object_groups().
+            object_groups.setdefault(collection, [])
             continue
         object_groups[collection].append(_object_summary(source, base_dir=base_dir))
 

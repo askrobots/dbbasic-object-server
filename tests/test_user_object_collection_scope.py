@@ -149,3 +149,40 @@ def test_site_route_to_a_user_object_is_not_opened_by_a_system_collection_rule(
     assert json.loads(private["body"])["error"] == "no matching role rule"
     assert public["status"] == 200
     assert json.loads(public["body"])["ran"] is True
+
+
+def test_collections_listing_groups_user_objects_under_their_owner(tmp_path, monkeypatch):
+    objects_dir = tmp_path / "objects"
+    data_dir = tmp_path / "data"
+    source = "def GET(request):\n    return {}\n"
+    for relative in ("tools/export.py", "users/1/tools_cli.py", "users/1/deals.py"):
+        path = objects_dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    object_permission_store.replace_policy(
+        {"access_mode": "role_based", "rules": [TOOLS_PUBLIC]}, data_dir)
+    monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(objects_dir))
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", "unit-test-only-admin-token")
+    admin = {"authorization": "Token unit-test-only-admin-token"}
+
+    for path in ("/admin/collections", "/collections"):
+        sent = call(path, headers=admin)
+        payload = json.loads(sent["body"])
+
+        assert sent["status"] == 200
+        by_name = {item["name"]: item for item in payload["collections"]}
+        assert sorted(by_name) == ["deals", "tools"]
+        assert payload["count"] == 2
+        assert by_name["tools"]["object_count"] == 1
+        assert by_name["tools"]["owners"] == ["system"]
+        assert by_name["deals"]["object_count"] == 0
+        assert by_name["deals"]["owners"] == []
+        assert [group["owner"] for group in payload["user_objects"]] == ["1"]
+        assert [item["object_id"] for item in payload["user_objects"][0]["objects"]] == [
+            "u_1_deals", "u_1_tools_cli"]
+
+    deals = json.loads(call("/admin/collections/deals", headers=admin)["body"])
+    assert deals["collection"]["objects"] == []
+    detail = json.loads(call("/admin/collections/tools", headers=admin)["body"])
+    assert [item["object_id"] for item in detail["collection"]["objects"]] == ["tools_export"]

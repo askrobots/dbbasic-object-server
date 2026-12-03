@@ -2747,9 +2747,45 @@ Response:
       }
     }
   ],
-  "count": 1
+  "count": 1,
+  "user_objects": [
+    {
+      "owner": "42",
+      "object_count": 1,
+      "file_count": 0,
+      "state_object_count": 0,
+      "log_object_count": 0,
+      "objects": [
+        {
+          "object_id": "u_42_tools_export",
+          "path": "users/42/tools_export.py",
+          "owner": "42",
+          "kind": "user",
+          "state_count": 0,
+          "has_logs": false,
+          "file_count": 0
+        }
+      ]
+    }
+  ]
 }
 ```
+
+A system or package object belongs to the collection its id starts with
+(`site_home` to `site`). A user object `u_<id>_<name>` is a member of no
+collection, whatever its name: it is not counted in any entry of
+`collections` (`object_count`, `file_count`, `owners`, `kinds`, the detail
+route's `objects`) and is not governed by a collection's allow rules (see
+[permissions-model.md "Sharing"](permissions-model.md#sharing)). User objects
+are summarised per owner under `user_objects` (empty when there are none);
+`owner` is the user id as a string, as in `GET /objects`. `count` counts
+`collections` only. Before this, `u_42_tools_export` was listed inside
+`tools` with owners `["42", "system"]`.
+
+Which names are collections has not changed: the name a user object's
+`<name>` starts with is still a known collection (`u_42_deals` keeps `deals`
+listed, now with `object_count` 0 unless system objects share the name), so
+record and schema routes for it answer as before.
 
 Read one collection with object details:
 

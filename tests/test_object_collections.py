@@ -99,10 +99,61 @@ def test_list_collections_derives_summaries_from_sources_state_logs_files_and_po
             "principals": ["public", "role:admin"],
         },
     }
-    assert collections["deals"]["object_count"] == 2
-    assert collections["deals"]["owners"] == ["42"]
-    assert collections["deals"]["kinds"] == {"user": 2}
+    # `deals` exists because a rule names it; user 42's objects are not in it.
+    assert collections["deals"]["object_count"] == 0
+    assert collections["deals"]["owners"] == []
+    assert collections["deals"]["kinds"] == {}
     assert collections["deals"]["permission"]["principals"] == ["subscription:pro"]
+
+
+def test_user_objects_are_grouped_by_owner_and_never_under_a_system_collection(tmp_path):
+    root = tmp_path / "objects"
+    data_dir = tmp_path / "data"
+    write_source(root / "tools" / "export.py")
+    write_source(root / "users" / "1" / "tools_cli.py")
+    write_source(root / "users" / "1" / "deals.py")
+    write_source(root / "users" / "7" / "tools.py")
+    write_state(data_dir, "u_1_deals")
+    write_file(data_dir, "u_1_tools_cli", "notes.txt")
+    save_policy(
+        data_dir,
+        object_permissions.PermissionPolicy(
+            access_mode="role_based",
+            rules=(
+                object_permissions.PermissionRule.allow(
+                    "public", {object_permissions.EXECUTE}, collection="tools"),
+            ),
+        ),
+    )
+
+    collections = by_name(object_collections.list_collections(base_dir=data_dir, roots=[root]))
+    names = object_collections.collection_names(base_dir=data_dir, roots=[root])
+    tools = object_collections.get_collection("tools", base_dir=data_dir, roots=[root])
+    groups = object_collections.list_user_object_groups(base_dir=data_dir, roots=[root])
+
+    # Which names are collections is unchanged (`deals` still is one, record
+    # and schema routes rely on it); what changed is who is counted inside.
+    assert sorted(collections) == ["deals", "tools"]
+    assert names == {"deals", "tools"}
+    assert collections["deals"]["object_count"] == 0
+    assert collections["deals"]["owners"] == []
+    assert collections["deals"]["kinds"] == {}
+    assert collections["tools"]["object_count"] == 1
+    assert collections["tools"]["owners"] == ["system"]
+    assert collections["tools"]["file_count"] == 0
+    assert [item["object_id"] for item in tools["objects"]] == ["tools_export"]
+    deals = object_collections.get_collection("deals", base_dir=data_dir, roots=[root])
+    assert deals["objects"] == []
+
+    assert [group["owner"] for group in groups] == ["1", "7"]
+    assert groups[0]["object_count"] == 2
+    assert groups[0]["file_count"] == 1
+    assert groups[0]["state_object_count"] == 1
+    assert groups[0]["log_object_count"] == 0
+    assert [item["object_id"] for item in groups[0]["objects"]] == ["u_1_deals", "u_1_tools_cli"]
+    assert all(item["owner"] == "1" for item in groups[0]["objects"])
+    assert "permission" not in groups[0]
+    assert [item["object_id"] for item in groups[1]["objects"]] == ["u_7_tools"]
 
 
 def test_get_collection_includes_object_details(tmp_path):

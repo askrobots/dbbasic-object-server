@@ -263,8 +263,27 @@ INTENDED_EDITS: dict[str, list[tuple]] = {
         (', "' + _M31B_NOTE + '": "<rev: keyed per box>"', ''),
     ],
 }
+COLLECTIONS_COUNT_AT_END = re.compile(r'\}\], "count": (\d+)\}$')
+
+
+def _collections_gain_user_objects(body: str) -> str | None:
+    """The baseline /collections body with the per-owner summary of user
+    objects added after `count`; this session has no user objects, so the
+    list is empty. None unless the body ends with the collection count."""
+    if COLLECTIONS_COUNT_AT_END.search(body) is None:
+        return None
+    return COLLECTIONS_COUNT_AT_END.sub(
+        lambda m: '}], "count": ' + m.group(1) + ', "user_objects": []}', body)
+
+
 # The same edit at every step that issues the request (label suffix).
 INTENDED_EDITS_EVERY_STEP: dict[str, list[tuple]] = {
+    # GET /collections summarises user objects (u_<id>_<name>) per owner
+    # under "user_objects" instead of counting them inside the collection
+    # their name spells (docs/http-api-contract.md "Collections").
+    "/collections :: GET /collections": [
+        (_collections_gain_user_objects,),
+    ],
     # /permissions/status lists the stored policy's mistakes; this session's
     # policies have none (the policy-strict-save change).
     "/permissions-status :: GET /permissions/status": [
