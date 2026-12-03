@@ -266,3 +266,138 @@ def test_objects_listing_never_shows_another_users_object(site, mode):
     for headers in (None, USER_2):
         listing = call("/objects", headers)
         assert b"u_1_x" not in listing.get("body", b"")
+
+
+# POST /permissions/check previews a decision. For an object it must be the
+# decision the route gate makes: both call _object_permission_decision.
+
+ADMIN_TOKEN = "test-admin-token-for-the-check-route"
+SHARE_WITH_2 = {"effect": "allow", "principal": "user:2", "actions": ["execute", "read"],
+                "object_id": "u_1_x"}
+MEMBERS_RUN_TOOLS = {"effect": "allow", "principal": "registered", "actions": ["execute"],
+                     "collection": "tools"}
+
+
+def check(payload):
+    sent = {}
+
+    async def run():
+        scope = {
+            "type": "http", "method": "POST", "path": "/permissions/check", "query_string": b"",
+            "headers": [(b"authorization", f"Token {ADMIN_TOKEN}".encode()),
+                        (b"content-type", b"application/json")],
+        }
+        body = json.dumps(payload).encode()
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                sent["status"] = message["status"]
+            elif message["type"] == "http.response.body":
+                sent["body"] = sent.get("body", b"") + message.get("body", b"")
+
+        await object_server.app(scope, receive, send)
+
+    asyncio.run(run())
+    assert sent["status"] == 200, sent
+    return json.loads(sent["body"])["decision"]
+
+
+def gate(path, user_id, monkeypatch):
+    """What the route gate decided for a GET on a site route: the decision
+    it handed to the audit log, so an allowed request is seen as allowed
+    whatever the object does afterwards."""
+    seen = []
+    real = object_server._object_permission_decision
+
+    def spy(*args, **kwargs):
+        decision = real(*args, **kwargs)
+        seen.append(decision)
+        return decision
+
+    monkeypatch.setattr(object_server, "_object_permission_decision", spy)
+    response = call(path, {"X-DBBasic-User-Id": user_id} if user_id else None)
+    monkeypatch.setattr(object_server, "_object_permission_decision", real)
+    assert len(seen) == 1, seen
+    if not seen[0].allowed:
+        assert response["status"] == seen[0].http_status
+        assert json.loads(response["body"])["error"] == seen[0].reason
+    return object_permissions.decision_to_dict(seen[0]), response
+
+
+@pytest.mark.parametrize("mode", ["public", "registered", "role_based"])
+@pytest.mark.parametrize("user_id", [None, "1", "2", "5"])
+@pytest.mark.parametrize("path,object_id", [("/private-tool", "u_1_x"),
+                                            ("/public-tool", "tools_cli")])
+@pytest.mark.parametrize("rules", [(), (SHARE_WITH_2,), (MEMBERS_RUN_TOOLS,)],
+                         ids=["no-rules", "shared-with-2", "tools-rule"])
+def test_permissions_check_answers_what_the_gate_answers_for_an_object(
+        site, monkeypatch, mode, user_id, path, object_id, rules):
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", ADMIN_TOKEN)
+    site(mode, *rules)
+    subject = {"user_id": user_id} if user_id else None
+
+    gate_decision, response = gate(path, user_id, monkeypatch)
+    stored = check({"subject": subject, "action": "execute", "object_id": object_id})
+    inline = check({"subject": subject, "action": "execute", "object_id": object_id,
+                    "policy": {"access_mode": mode, "rules": list(rules)}})
+
+    assert stored == gate_decision
+    assert inline == gate_decision
+    if object_id == "tools_cli":
+        assert (response["status"] == 200) == gate_decision["allowed"]
+
+
+@pytest.mark.parametrize("mode", ["public", "registered"])
+def test_permissions_check_no_longer_says_allowed_for_someone_elses_user_object(
+        site, monkeypatch, mode):
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", ADMIN_TOKEN)
+    site(mode)
+
+    decision = check({"subject": {"user_id": "2"}, "action": "execute", "object_id": "u_1_x"})
+
+    assert decision["allowed"] is False
+    assert decision["reason"] == NOT_SHARED
+    assert decision["http_status"] == 403
+
+
+def test_permissions_check_reads_the_collection_out_of_the_object_id(site, monkeypatch):
+    # The gate never takes a collection from the caller; neither does the
+    # preview. Naming `tools` beside a user object does not put it in tools.
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", ADMIN_TOKEN)
+    site("role_based", MEMBERS_RUN_TOOLS)
+
+    user_object = check({"subject": {"user_id": "2"}, "action": "execute",
+                         "object_id": "u_1_x", "collection": "tools"})
+    misfiled = check({"subject": {"user_id": "2"}, "action": "execute",
+                      "object_id": "site_home", "collection": "tools"})
+    system_object = check({"subject": {"user_id": "2"}, "action": "execute",
+                           "object_id": "tools_cli"})
+
+    assert user_object["allowed"] is False
+    assert misfiled["allowed"] is False
+    assert system_object["allowed"] is True
+
+
+def test_permissions_check_for_a_collection_is_unchanged(site, monkeypatch):
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", ADMIN_TOKEN)
+    site("role_based", MEMBERS_RUN_TOOLS)
+    active = object_permissions.policy_from_dict(
+        {"access_mode": "role_based", "rules": [MEMBERS_RUN_TOOLS]})
+
+    for subject, payload in ((OTHER, {"user_id": "2", "roles": ["member"],
+                                      "subscriptions": ["pro"]}), (ANONYMOUS, None)):
+        expected = object_permissions.decision_to_dict(object_permissions.check_permission(
+            subject, "execute", policy=active, collection="tools"))
+        assert check({"subject": payload, "action": "execute", "collection": "tools"}) == expected
+
+
+def test_permissions_check_honours_now_for_an_object(site, monkeypatch):
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", ADMIN_TOKEN)
+    site("public", {**SHARE_WITH_2, "expires_at": "2030-01-01T00:00:00Z"})
+    ask = {"subject": {"user_id": "2"}, "action": "execute", "object_id": "u_1_x"}
+
+    assert check({**ask, "now": "2029-12-31T00:00:00Z"})["allowed"] is True
+    assert check({**ask, "now": "2030-01-02T00:00:00Z"})["reason"] == NOT_SHARED

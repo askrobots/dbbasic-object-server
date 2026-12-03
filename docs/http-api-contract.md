@@ -1494,6 +1494,17 @@ inline policy without saving it. Otherwise it evaluates against the persisted
 policy. The optional `now` field accepts an ISO timestamp for previewing
 temporary access windows.
 
+When the request names an `object_id`, the answer is the decision the object
+routes' gate makes, from the same function: the collection is read out of
+the id (`tools_export` is checked under `tools`) and a `collection` in the
+request is not used, and a user object `u_<id>_<name>` is decided as
+[permissions-model.md "Access Modes"](permissions-model.md#access-modes) and
+"Sharing" describe -- no collection rule and no access mode opens it to a
+non-owner. Earlier releases answered such a request from the collection the
+caller named and could say `allowed` where the route refused. The preview
+is the policy decision only: `/objects/{id}` still answers a non-owner of a
+user object `404` before any policy is asked.
+
 Response:
 
 ```json

@@ -5788,15 +5788,21 @@ async def _handle_permissions_check(
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
 
-    decision = object_permissions.check_permission(
-        subject,
-        action,
-        policy=policy,
-        collection=collection,
-        object_id=object_id,
-        record=record,
-        now=checked_at,
-    )
+    if object_id is not None:
+        # A question about an object is the route gate's question, so it
+        # gets the route gate's answer: same function, and the collection
+        # the gate would read out of the id, not one the caller names.
+        decision = _object_permission_decision(
+            subject, action, policy, object_id, record=record, now=checked_at)
+    else:
+        decision = object_permissions.check_permission(
+            subject,
+            action,
+            policy=policy,
+            collection=collection,
+            record=record,
+            now=checked_at,
+        )
     await _send_json(
         send,
         {
@@ -14928,8 +14934,18 @@ def _object_permission_decision(
     action: str,
     policy: object_permissions.PermissionPolicy,
     object_id: str,
+    *,
+    record: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
 ) -> object_permissions.PermissionDecision:
     """The policy decision for one action on one object.
+
+    The one function that decides for an object: the route gate
+    (`_send_permission_denied_if_needed`) and the POST /permissions/check
+    simulation both call it, so a preview cannot say "allowed" where the
+    gate refuses, or the reverse. `record` and `now` are only ever passed
+    by the simulation; the gate asks about the object alone, at the present
+    time.
 
     An object is checked under the collection its name starts with
     (`tools_export` under `tools`), so a rule written for a collection
@@ -14971,6 +14987,8 @@ def _object_permission_decision(
             policy=policy,
             collection=collection,
             object_id=object_id,
+            record=record,
+            now=now,
         )
     if any(rule.effect == "allow" and rule.collection is not None for rule in policy.rules):
         policy = dataclasses.replace(
@@ -14986,6 +15004,8 @@ def _object_permission_decision(
         policy=policy,
         collection=collection,
         object_id=object_id,
+        record=record,
+        now=now,
     )
     if not decision.allowed or policy.access_mode.lower() == "role_based":
         return decision
@@ -14997,6 +15017,8 @@ def _object_permission_decision(
         policy=dataclasses.replace(policy, access_mode="role_based"),
         collection=collection,
         object_id=object_id,
+        record=record,
+        now=now,
     )
     if without_mode.allowed:
         return without_mode

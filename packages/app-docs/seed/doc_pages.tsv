@@ -7228,6 +7228,11 @@ If `policy` is omitted, `/permissions/check` uses the persisted policy file.
 The optional `now` field accepts an ISO timestamp for testing temporary access
 windows.
 
+A check that names an `object_id` is answered by the same function the
+object routes' gate uses, so the preview and the gate cannot disagree: the
+collection comes from the id, not from the request, and a user object is
+decided as [Access Modes](#access-modes) and [Sharing](#sharing) describe.
+
 ## Route Enforcement
 
 The public server can enforce the persisted policy against object routes and
@@ -12891,6 +12896,17 @@ If the request includes a `policy` object, the server evaluates against that
 inline policy without saving it. Otherwise it evaluates against the persisted
 policy. The optional `now` field accepts an ISO timestamp for previewing
 temporary access windows.
+
+When the request names an `object_id`, the answer is the decision the object
+routes' gate makes, from the same function: the collection is read out of
+the id (`tools_export` is checked under `tools`) and a `collection` in the
+request is not used, and a user object `u_<id>_<name>` is decided as
+[permissions-model.md ""Access Modes""](/docs/permissions-model#access-modes) and
+""Sharing"" describe -- no collection rule and no access mode opens it to a
+non-owner. Earlier releases answered such a request from the collection the
+caller named and could say `allowed` where the route refused. The preview
+is the policy decision only: `/objects/{id}` still answers a non-owner of a
+user object `404` before any policy is asked.
 
 Response:
 

@@ -368,6 +368,11 @@ If `policy` is omitted, `/permissions/check` uses the persisted policy file.
 The optional `now` field accepts an ISO timestamp for testing temporary access
 windows.
 
+A check that names an `object_id` is answered by the same function the
+object routes' gate uses, so the preview and the gate cannot disagree: the
+collection comes from the id, not from the request, and a user object is
+decided as [Access Modes](#access-modes) and [Sharing](#sharing) describe.
+
 ## Route Enforcement
 
 The public server can enforce the persisted policy against object routes and
