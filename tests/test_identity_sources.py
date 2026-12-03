@@ -47,6 +47,10 @@ class _Stub:
         self.seen_headers: list[dict[str, str]] = []
         # What the stub writes in "audience" (None: leave it out).
         self.audience: object = AUDIENCE
+        # The shared secret the stub insists on (None: it checks none). A
+        # request without it is 403 whatever the token, as an upstream
+        # that checks X-DBBASIC-Verify-Secret answers.
+        self.expect_secret: str | None = None
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -65,6 +69,14 @@ class _Stub:
                     return {"audience": stub.audience, **payload}
                 if stub.mode == "slow":
                     time.sleep(1.5)
+                if stub.expect_secret is not None and (
+                    self.headers.get("X-DBBASIC-Verify-Secret") != stub.expect_secret
+                ):
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"detail": "Not allowed."}')
+                    return
                 if stub.mode == "down":
                     self.send_response(503)
                     self.end_headers()

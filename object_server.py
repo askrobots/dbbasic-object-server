@@ -16348,9 +16348,12 @@ def _identity_source_principal(
     return principal
 
 
-# An identity upstream that answers 200 without this server's audience, or
-# with something that is not a JSON object, authenticates nobody (object_identity_sources). Without a sign of it, that
-# looks like "everyone is logged out" with nothing pointing at the cause.
+# An identity upstream that refuses this server's verify requests (403: a
+# wrong or missing shared secret, an audience it does not serve), or answers
+# 200 without this server's audience, or with something that is not a JSON
+# object, authenticates nobody (object_identity_sources). Without a sign of
+# it, that looks like "everyone is logged out" with nothing pointing at the
+# cause. One event for all of these; the row's reason tells them apart.
 IDENTITY_AUDIENCE_OPS_EVENT = "identity_source_audience_refused"
 IDENTITY_AUDIENCE_OPS_SECONDS = 60.0
 # How long after the last such answer /admin/status keeps saying so.
@@ -16362,7 +16365,8 @@ _IDENTITY_AUDIENCE_LOGGED_LOCK = threading.Lock()
 
 def _identity_audience_refusals(sources=None) -> list[tuple[str, str, int, float]]:
     """(source name, reason, refusals so far, seconds since the last) for
-    every source whose upstream answered without the expected audience.
+    every source whose upstream refused this server or answered without the
+    expected audience.
     Never raises."""
     found: list[tuple[str, str, int, float]] = []
     try:
@@ -16408,8 +16412,9 @@ def _note_identity_audience_refusals(sources) -> None:
 
 def _identity_audience_alert() -> str | None:
     """The /admin/status alert while the identity upstream has recently
-    answered without the expected audience. Names settings and reasons,
-    never the audience value, the URL, a token or a user."""
+    refused this server (403) or answered without the expected audience.
+    Names settings and reasons, never the audience value, the secret, the
+    URL, a token or a user."""
     recent = [
         (name, reason)
         for name, reason, _count, age in _identity_audience_refusals()
@@ -16418,6 +16423,23 @@ def _identity_audience_alert() -> str | None:
     if not recent:
         return None
     reasons = {reason for _name, reason in recent}
+    url_env = object_identity_sources.IDENTITY_VERIFY_URL_ENV
+    audience_env = object_identity_sources.IDENTITY_AUDIENCE_ENV
+    see = f"See /admin/ops?kind=auth, event {IDENTITY_AUDIENCE_OPS_EVENT}."
+    forbidden = ""
+    if object_identity_sources.UPSTREAM_FORBIDDEN in reasons:
+        forbidden = (
+            f"The identity upstream ({url_env}) is refusing this server's verify requests "
+            f"(HTTP 403), so every sign-in through it is refused and those users arrive as "
+            f"anonymous. Check that {object_identity_sources.IDENTITY_VERIFY_SECRET_ENV} on this "
+            f"server and the upstream's shared secret match (it is sent in the "
+            f"{object_identity_sources.VERIFY_SECRET_HEADER} header), and that {audience_env} "
+            f"matches the upstream's audience setting (sent in the "
+            f"{object_identity_sources.AUDIENCE_HEADER} header)."
+        )
+        reasons.discard(object_identity_sources.UPSTREAM_FORBIDDEN)
+        if not reasons:
+            return f"{forbidden} {see}"
     phrases = [
         phrase
         for reason, phrase in (
@@ -16428,14 +16450,16 @@ def _identity_audience_alert() -> str | None:
         if reason in reasons
     ]
     what = ", or ".join(phrases) or "without the expected audience"
-    audience_env = object_identity_sources.IDENTITY_AUDIENCE_ENV
+    lead = f"{forbidden} It is also answering" if forbidden else (
+        f"The identity upstream ({url_env}) is answering"
+    )
     return (
-        f"The identity upstream ({object_identity_sources.IDENTITY_VERIFY_URL_ENV}) is answering "
+        f"{lead} "
         f"{what}, so user sign-ins through it are refused and those users arrive as anonymous. "
         f"Its 200 answer must be a JSON object (Content-Type application/json) that includes \"audience\" set to exactly the value of {audience_env} "
         f"on this server (it is sent to the upstream in the {object_identity_sources.AUDIENCE_HEADER} "
         f"header). Update the upstream, or correct {audience_env} here and restart. "
-        f"See /admin/ops?kind=auth, event {IDENTITY_AUDIENCE_OPS_EVENT}."
+        f"{see}"
     )
 
 

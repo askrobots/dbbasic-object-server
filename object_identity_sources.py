@@ -240,6 +240,11 @@ AUDIENCE_MISMATCH = "audience_mismatch"
 # A 200 whose body is not a JSON object at all: an HTML page (an upstream
 # that redirects to its login page), a list, something that does not parse.
 NOT_JSON = "not_json"
+# A 403 from the upstream: it refuses this server's request itself (a wrong
+# or missing X-DBBASIC-Verify-Secret, or an X-DBBASIC-Audience it does not
+# serve), whatever the token. A 401 is one token it does not know and is
+# not recorded.
+UPSTREAM_FORBIDDEN = "upstream_forbidden"
 
 
 def audience_problem(payload: Any, audience: str) -> str | None:
@@ -446,7 +451,8 @@ class HttpVerifySource:
         repr=False,
     )
     # reason -> (how many answers were refused for it, clock time of the
-    # last). Emptied by an answer that names this server. Reasons only:
+    # last): a 403, or a 200 not addressed to this server. Emptied by a 200
+    # that names this server. Reasons only:
     # nothing from the token or the answer is kept.
     _audience_refusals: dict[str, tuple[int, float]] = field(default_factory=dict, repr=False)
 
@@ -539,7 +545,10 @@ class HttpVerifySource:
             content_type = result[2] if len(result) > 2 else ""
         except Exception:  # noqa: BLE001 -- any failure is "could not check"
             return None, False
-        if status in (401, 403):
+        if status == 403:
+            self._note_audience(UPSTREAM_FORBIDDEN)
+            return None, True
+        if status == 401:
             return None, True
         if status != 200:
             return None, False  # 5xx, 429, redirects, 404: not an answer
@@ -560,9 +569,10 @@ class HttpVerifySource:
         )
 
     def _note_audience(self, problem: str | None) -> None:
-        """Remember that a 200 answer came back that is not a JSON object or
-        lacks this server's audience (or forget it, once one names this
-        server). Changes no answer."""
+        """Remember that the upstream refused this server (403) or answered
+        200 with something that is not a JSON object or lacks this server's
+        audience (or forget it all, once a 200 names this server). Changes
+        no answer."""
         now = self.clock()
         with self._lock:
             if problem is None:
@@ -573,8 +583,8 @@ class HttpVerifySource:
 
     def audience_refusals(self) -> dict[str, tuple[int, float]]:
         """reason -> (answers refused so far, seconds since the last one),
-        for NOT_JSON / AUDIENCE_MISSING / AUDIENCE_MISMATCH. Empty once the upstream
-        has answered with this server's audience."""
+        for UPSTREAM_FORBIDDEN / NOT_JSON / AUDIENCE_MISSING / AUDIENCE_MISMATCH.
+        Empty once the upstream has answered 200 with this server's audience."""
         now = self.clock()
         with self._lock:
             return {

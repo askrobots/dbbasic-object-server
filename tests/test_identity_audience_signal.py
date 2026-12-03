@@ -169,3 +169,101 @@ def test_not_json_has_its_own_minute_and_clears_with_a_good_answer(box, stub):
     object_identity_sources.forget()
     assert not _anonymous("tok-user-2")
     assert _alerts() == []
+
+
+# --- an upstream that refuses this server itself (HTTP 403) -----------------
+#
+# An upstream that checks X-DBBASIC-Verify-Secret and X-DBBASIC-Audience
+# answers 403 to a request that fails either, whatever the token. That is
+# not one user's bad token: it refuses everyone, so it gets the same row and
+# alert. A 401 is one token the upstream does not know and stays silent.
+
+UPSTREAM_SECRET = "made-up-upstream-secret-0123456789"
+WRONG_SECRET = "made-up-wrong-secret-9876543210ab"
+
+
+def _secret_here(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, raising=False)
+    else:
+        monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, value)
+    monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
+
+
+@pytest.mark.parametrize("here", [WRONG_SECRET, None])
+def test_an_upstream_refusing_this_server_is_a_row_and_an_alert(box, stub, monkeypatch, here):
+    stub.expect_secret = UPSTREAM_SECRET
+    _secret_here(monkeypatch, here)
+    assert _anonymous()  # the refusal is unchanged
+    status, _, _ = request("/objects", query_string="format=json", headers=tok("tok-user-1"))
+    assert status == 401  # as before: a token nobody vouched for
+    assert stub.calls == 1  # the refusal is cached as before
+    [row] = _rows()
+    assert row["auth_method"] == "identity_source:http_verify"
+    assert row["label"] == "reason=upstream_forbidden refused=1"
+    assert not row.get("user_id") and not row.get("identifier")
+    [alert] = _alerts()
+    assert "refusing this server's verify requests (HTTP 403)" in alert
+    assert "every sign-in through it is refused" in alert
+    assert "DBBASIC_IDENTITY_VERIFY_SECRET" in alert
+    assert "DBBASIC_IDENTITY_AUDIENCE" in alert
+    assert "audience\" key" not in alert  # not an audience-echo problem
+    dumped = json.dumps([row, alert])
+    for secret in (UPSTREAM_SECRET, WRONG_SECRET, "tok-user-1", "alice", stub.url,
+                   "127.0.0.1", AUDIENCE):
+        assert secret not in dumped
+
+
+def test_a_401_is_one_bad_token_and_leaves_no_row_and_no_alert(box, stub, monkeypatch):
+    stub.expect_secret = UPSTREAM_SECRET
+    _secret_here(monkeypatch, UPSTREAM_SECRET)
+    assert not _anonymous()
+    for token in ("tok-nobody", "tok-unknown", "tok-nope"):
+        assert _anonymous(token)
+    assert _rows() == []
+    assert _alerts() == []
+
+
+def test_the_forbidden_alert_clears_once_the_upstream_accepts_this_server(box, stub, monkeypatch):
+    stub.expect_secret = UPSTREAM_SECRET
+    _secret_here(monkeypatch, WRONG_SECRET)
+    assert _anonymous()
+    assert _alerts()
+    stub.expect_secret = WRONG_SECRET  # the upstream's secret is corrected
+    object_identity_sources.forget()
+    assert not _anonymous("tok-user-2")
+    assert _alerts() == []
+
+
+def test_one_forbidden_row_a_minute(box, stub, monkeypatch):
+    stub.expect_secret = UPSTREAM_SECRET
+    _secret_here(monkeypatch, WRONG_SECRET)
+    for token in ("tok-user-1", "tok-user-2", "tok-staff"):
+        assert _anonymous(token)
+    assert stub.calls == 3
+    assert [row["label"] for row in _rows()] == ["reason=upstream_forbidden refused=1"]
+
+    logged = object_server._IDENTITY_AUDIENCE_LOGGED
+    for key, (at, count) in list(logged.items()):
+        logged[key] = (at - object_server.IDENTITY_AUDIENCE_OPS_SECONDS - 1, count)
+    object_identity_sources.forget()
+    assert _anonymous("tok-user-1")
+    assert sorted(row["label"] for row in _rows()) == [
+        "reason=upstream_forbidden refused=1",
+        "reason=upstream_forbidden refused=3",
+    ]
+
+
+def test_forbidden_and_audience_missing_are_both_named(box, stub):
+    stub.audience = None
+    assert _anonymous("tok-user-1")
+    stub.expect_secret = UPSTREAM_SECRET  # this box sends none: 403
+    assert _anonymous("tok-user-2")
+    assert sorted(row["label"] for row in _rows()) == [
+        "reason=audience_missing refused=1",
+        "reason=upstream_forbidden refused=1",
+    ]
+    [alert] = _alerts()
+    assert "(HTTP 403)" in alert and "DBBASIC_IDENTITY_VERIFY_SECRET" in alert
+    assert 'without the "audience" key' in alert
+    assert UPSTREAM_SECRET not in alert
