@@ -489,6 +489,7 @@ def upstream(data, monkeypatch):
     monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, "https://verify.invalid/api/auth/verify/")
     monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, "test-shared-secret-0123")
     monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, "box-test.example")
+    monkeypatch.setenv(object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV, "staff")
     monkeypatch.delenv(object_identity_sources.POSITIVE_CACHE_ENV, raising=False)
     monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
     [source] = object_identity_sources.configured_sources()

@@ -594,13 +594,23 @@ the user id and `auth_method: identity_source:<name>` (never the token or its
 hash), at most one a minute per source and user id. A linked user id the
 local registry has disabled is refused too, as for trusted headers.
 
+**A source confers only the roles you allow.**
+`DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES` (comma-separated, e.g.
+`viewer,editor`) lists the role names the verify source may confer. **Unset
+or empty, it confers none**: the upstream says who somebody is, and only an
+operator decides which of its role names mean anything here. Roles the
+upstream names outside the list are dropped, and the drop is an `auth`
+ops-log row (`event: identity_source_roles_dropped`, `label:
+roles=<names>`, the user id; at most one a minute per source and user id).
+A malformed name in the setting refuses the source (an `ERROR` at startup).
+
 **A source can never make anyone admin.** `admin`, `superuser` and every
-role in the policy's `admin_roles` are stripped from what a source says
-(all roles are dropped if the policy cannot be read), upstream flags such as
-`is_staff`/`is_superuser` are not read, and the operator gates (admin
-token, admin session) never consult sources. Note that a policy's own
-`user_roles` entry for that user id still applies -- that is the operator
-granting it, not the upstream.
+role in the policy's `admin_roles` are stripped from what a source says even
+when the allowlist names them (all roles are dropped if the policy cannot be
+read), upstream flags such as `is_staff`/`is_superuser` are not read, and
+the operator gates (admin token, admin session) never consult sources. Note
+that a policy's own `user_roles` entry for that user id still applies --
+that is the operator granting it, not the upstream.
 
 The user id must be a canonical positive integer -- a JSON int, or a string
 of digits with no sign, whitespace or leading zero -- because it is the
@@ -895,7 +905,8 @@ restores everyone. A row that does not parse refuses that user's credentials
 without ending them, so fixing the row restores them.
 
 Users from an identity source (above) have no local session and no stored
-roles here: their roles are the upstream's latest answer, trusted for
+roles here: their roles are the upstream's latest answer (less anything
+outside `DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES`), trusted for
 `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s by default, at most 3600), or
 until `POST /admin/identity/sources/forget` drops it. That TTL is the bound on
 a role the upstream removed. A local row for the same id refuses them unless it

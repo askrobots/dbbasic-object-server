@@ -15,6 +15,11 @@ final form:
 
 - An *identity source* takes the request headers and returns a `Principal`
   or None. It does not know about permissions, objects or HTTP routing.
+- A source confers only the roles its allowlist names
+  (DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES for http_verify). Unset means none
+  at all: the upstream says who somebody is, and this box's operator says
+  which of the upstream's role names mean anything here. Dropped roles are
+  reported on the principal (`dropped_roles`) so the server can record them.
 - Sources are *configured* (from env today), *ordered* (first hit wins) and
   *fail closed*: an exception, a timeout, a non-200, an oversized or
   malformed answer all mean "not authenticated by this source". Nothing a
@@ -69,6 +74,8 @@ IDENTITY_VERIFY_URL_ENV = "DBBASIC_IDENTITY_VERIFY_URL"
 IDENTITY_VERIFY_SECRET_ENV = "DBBASIC_IDENTITY_VERIFY_SECRET"
 # This server's name as the upstream must write it in "audience".
 IDENTITY_AUDIENCE_ENV = "DBBASIC_IDENTITY_AUDIENCE"
+# Comma-separated roles the verify source may confer. Unset or empty: none.
+IDENTITY_ALLOWED_ROLES_ENV = "DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES"
 VERIFY_SECRET_HEADER = "X-DBBASIC-Verify-Secret"
 AUDIENCE_HEADER = "X-DBBASIC-Audience"
 MIN_SECRET_LENGTH = 16
@@ -113,6 +120,9 @@ class Principal:
     account_id: str | None = None
     roles: tuple[str, ...] = ()
     display_name: str | None = None
+    # Roles the upstream named that were not conferred (not allowlisted, or
+    # an admin name). Informational: for the server's ops log.
+    dropped_roles: tuple[str, ...] = ()
 
 
 class IdentityUnavailable(Exception):
@@ -174,6 +184,37 @@ def _clean_roles(value: Any, *, forbidden: Iterable[str] = ()) -> tuple[str, ...
     return tuple(roles)
 
 
+def _shaped_roles(value: Any) -> tuple[str, ...]:
+    """Every well-formed role name in an upstream list (deduplicated, capped)."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    roles: list[str] = []
+    for item in value[:_MAX_ROLES]:
+        if isinstance(item, str) and _ROLE_RE.fullmatch(item) and item not in roles:
+            roles.append(item)
+    return tuple(roles)
+
+
+def parse_allowed_roles(raw: str | None) -> frozenset[str]:
+    """The roles a source may confer, from a comma-separated setting.
+
+    Empty or unset is the empty set (no roles). A malformed name raises
+    ValueError, refusing the source rather than guessing what was meant.
+    """
+    roles: set[str] = set()
+    for item in (raw or "").split(","):
+        name = item.strip()
+        if not name:
+            continue
+        if not _ROLE_RE.fullmatch(name):
+            raise ValueError(
+                f"{IDENTITY_ALLOWED_ROLES_ENV} has a malformed role name "
+                "(letters, digits and _ . : - only, at most 64 characters)"
+            )
+        roles.add(name)
+    return frozenset(roles)
+
+
 def _optional_text(value: Any, limit: int = 200) -> str | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -215,12 +256,15 @@ def principal_from_verify_payload(
         if not isinstance(raw_account, str) or not _ACCOUNT_ID_RE.fullmatch(raw_account):
             return None
         account_id = raw_account
+    named = _shaped_roles(payload.get("roles"))
+    roles = _clean_roles(list(named))
     return Principal(
         user_id=user_id,
         source=source,
         account_id=account_id,
-        roles=_clean_roles(payload.get("roles")),
+        roles=roles,
         display_name=_optional_text(payload.get("username") or payload.get("display_name")),
+        dropped_roles=tuple(role for role in named if role not in roles),
     )
 
 
@@ -329,6 +373,8 @@ class HttpVerifySource:
     audience: str = ""
     secret: str = field(default="", repr=False)
     name: str = "http_verify"
+    # The roles this source may confer; the default confers none.
+    allowed_roles: frozenset[str] = frozenset()
     timeout: float = HTTP_VERIFY_TIMEOUT_SECONDS
     max_bytes: int = HTTP_VERIFY_MAX_RESPONSE_BYTES
     positive_ttl: float = POSITIVE_CACHE_SECONDS
@@ -494,6 +540,7 @@ def _config_signature() -> tuple[str, ...]:
         os.environ.get(POSITIVE_CACHE_ENV, "").strip(),
         hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest() if secret else "",
         os.environ.get(IDENTITY_AUDIENCE_ENV, "").strip(),
+        os.environ.get(IDENTITY_ALLOWED_ROLES_ENV, "").strip(),
     )
 
 
@@ -504,6 +551,7 @@ def _source_from_env(verify_url: str) -> HttpVerifySource:
         audience=os.environ.get(IDENTITY_AUDIENCE_ENV, "").strip(),
         secret=os.environ.get(IDENTITY_VERIFY_SECRET_ENV, "").strip(),
         positive_ttl=positive_cache_seconds(),
+        allowed_roles=parse_allowed_roles(os.environ.get(IDENTITY_ALLOWED_ROLES_ENV)),
     )
 
 
@@ -576,6 +624,10 @@ def resolve_principal(
 ) -> Principal | None:
     """First principal any source vouches for, admin roles stripped.
 
+    Only roles in the source's `allowed_roles` survive; a source without
+    that attribute confers none. Every role named but not conferred is in
+    the result's `dropped_roles`.
+
     A source that raises is skipped: it authenticated nobody. A source that
     says IdentityUnavailable is skipped too, but with `raise_unavailable`
     the error is re-raised when no other source vouched for the caller.
@@ -594,12 +646,22 @@ def resolve_principal(
         user_id = normalize_user_id(principal.user_id)
         if user_id is None:
             continue
+        allowed = getattr(source, "allowed_roles", None)
+        if not isinstance(allowed, (set, frozenset)):
+            allowed = frozenset()
+        named = _shaped_roles(list(principal.roles) + list(principal.dropped_roles))
+        roles = tuple(
+            role
+            for role in _clean_roles(list(principal.roles), forbidden=forbidden_roles)
+            if role in allowed
+        )
         return Principal(
             user_id=user_id,
             source=principal.source,
             account_id=principal.account_id,
-            roles=_clean_roles(list(principal.roles), forbidden=forbidden_roles),
+            roles=roles,
             display_name=principal.display_name,
+            dropped_roles=tuple(role for role in named if role not in roles),
         )
     if unavailable is not None and raise_unavailable:
         raise unavailable

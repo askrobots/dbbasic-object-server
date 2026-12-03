@@ -143,6 +143,7 @@ def box(tmp_path, monkeypatch, stub):
     monkeypatch.setenv(object_identity_sources.IDENTITY_VERIFY_URL_ENV, stub.url)
     monkeypatch.setenv(object_identity_sources.IDENTITY_AUDIENCE_ENV, AUDIENCE)
     monkeypatch.delenv(object_identity_sources.IDENTITY_VERIFY_SECRET_ENV, raising=False)
+    monkeypatch.delenv(object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV, raising=False)
     # Fresh source (and cache) per test.
     monkeypatch.setattr(object_identity_sources, "_CONFIGURED", None)
     (root / "system").mkdir(parents=True)
@@ -206,7 +207,9 @@ def test_non_numeric_or_boolean_user_id_is_rejected(box):
         assert payload["subject"]["user_id"] is None, name
 
 
-def test_upstream_staff_and_admin_roles_never_make_an_admin(box):
+def test_upstream_staff_and_admin_roles_never_make_an_admin(box, monkeypatch):
+    # Even an allowlist that names them does not let admin names through.
+    monkeypatch.setenv(object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV, "admin,superuser,editor")
     _, _, payload = request("/identity", headers=tok("tok-staff"))
     assert payload["subject"]["user_id"] == "3"
     assert payload["subject"]["roles"] == ["editor"]
@@ -275,6 +278,7 @@ def test_a_raising_source_is_skipped_not_trusted():
 
     class Fixed:
         name = "fixed"
+        allowed_roles = frozenset({"admin", "x"})
 
         def resolve(self, headers):
             return object_identity_sources.Principal(user_id="7", source="fixed", roles=("admin", "x"))
@@ -756,6 +760,92 @@ def test_cli_links_and_unlinks(tmp_path, capsys):
     assert "linked to identity source http_verify" in capsys.readouterr().out
     assert object_identity_cli.main(base + ["set-identity-source", "--user-id", "7",
                                             "--source", "../x"]) == 1
+
+
+# --- which roles an upstream may confer ---------------------------------------
+
+
+def _roles_dropped(box):
+    return object_ops_log.read_events(
+        base_dir=_data(box), kind=object_ops_log.AUTH, event="identity_source_roles_dropped"
+    )
+
+
+def test_by_default_an_upstream_confers_no_roles_and_the_drop_is_recorded(
+    box, monkeypatch, fresh_ops_throttle
+):
+    monkeypatch.setitem(TOKENS, "tok-roles", {"user_id": 4, "roles": ["staff", "viewer", "bad role!"]})
+    _, _, payload = request("/identity", headers=tok("tok-roles"))
+    assert payload["subject"]["user_id"] == "4"
+    assert payload["subject"]["roles"] == []
+    request("/identity", headers=tok("tok-roles"))
+    [event] = _roles_dropped(box)  # once, not per request
+    assert event["user_id"] == "4" and event["label"] == "roles=staff,viewer"
+    assert "tok-roles" not in json.dumps(event)
+
+
+def test_only_allowlisted_roles_are_conferred(box, monkeypatch, fresh_ops_throttle):
+    monkeypatch.setenv(object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV, " viewer , editor ")
+    monkeypatch.setitem(TOKENS, "tok-roles", {"user_id": 4, "roles": ["staff", "viewer", "admin"]})
+    _, _, payload = request("/identity", headers=tok("tok-roles"))
+    assert payload["subject"]["roles"] == ["viewer"]
+    [event] = _roles_dropped(box)
+    assert event["label"] == "roles=admin,staff"
+
+
+def test_no_drop_no_ops_row(box, monkeypatch):
+    monkeypatch.setenv(object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV, "viewer")
+    monkeypatch.setitem(TOKENS, "tok-roles", {"user_id": 4, "roles": ["viewer"]})
+    assert request("/identity", headers=tok("tok-roles"))[2]["subject"]["roles"] == ["viewer"]
+    assert _roles_dropped(box) == []
+
+
+def test_a_malformed_allowlist_refuses_the_source(monkeypatch, stub):
+    monkeypatch.setenv(object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV, "viewer,not a role")
+    sources, error = _env_source(monkeypatch, stub.url)
+    assert sources == () and object_identity_sources.IDENTITY_ALLOWED_ROLES_ENV in error
+
+
+def test_a_source_without_an_allowlist_confers_nothing():
+    class Bare:
+        name = "bare"
+
+        def resolve(self, headers):
+            return object_identity_sources.Principal(user_id="7", source="bare", roles=("x",))
+
+    principal = object_identity_sources.resolve_principal({}, [Bare()])
+    assert principal.roles == () and principal.dropped_roles == ("x",)
+
+
+# --- the account-active check covers remote users ------------------------------
+
+
+def test_a_remote_user_naming_a_disabled_account_is_refused(box, monkeypatch):
+    data = _data(box)
+    object_identity.create_account({"account_id": "acct_x"}, base_dir=data)
+    monkeypatch.setitem(TOKENS, "tok-acct", {"user_id": 11, "account_id": "acct_x"})
+    assert request("/identity", headers=tok("tok-acct"))[2]["subject"]["user_id"] == "11"
+    object_identity.set_account_status("acct_x", object_identity.DISABLED_STATUS, base_dir=data)
+    assert request("/identity", headers=tok("tok-acct"))[2]["subject"]["user_id"] is None
+    assert request("/objects", query_string="format=json", headers=tok("tok-acct"))[0] == 401
+
+
+def test_a_linked_remote_user_whose_local_account_is_disabled_is_refused(box):
+    data = _data(box)
+    object_identity.create_account({"account_id": "acct_y"}, base_dir=data)
+    object_identity.create_user(
+        {"user_id": "1", "account_id": "acct_y", "identity_source": "http_verify"}, base_dir=data
+    )
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] == "1"
+    object_identity.set_account_status("acct_y", object_identity.DISABLED_STATUS, base_dir=data)
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
+
+
+def test_a_linked_remote_user_disabled_here_is_refused(box):
+    data = _data(box)
+    object_identity.create_user({"user_id": "1", "identity_source": "http_verify"}, base_dir=data)
+    object_identity.set_user_status("1", object_identity.DISABLED_STATUS, base_dir=data)
+    assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
 
 
 # --- per-user objects ---------------------------------------------------------

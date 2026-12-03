@@ -15881,7 +15881,9 @@ def _identity_source_principal(
         headers, sources, forbidden_roles=forbidden, raise_unavailable=raise_unavailable
     )
     if principal is not None and strip_all_roles:
-        principal = dataclasses.replace(principal, roles=())
+        principal = dataclasses.replace(
+            principal, roles=(), dropped_roles=principal.roles + principal.dropped_roles
+        )
     return principal
 
 
@@ -15970,6 +15972,14 @@ def _subject_for_principal(
         return None
     if _registry_refuses(principal.user_id, principal.account_id):
         return None
+    if principal.dropped_roles:
+        # The source's allowlist (DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES) or
+        # the admin strip removed roles the upstream named: say which.
+        _note_identity_source_event(
+            "identity_source_roles_dropped",
+            principal,
+            label=("roles=" + ",".join(sorted(principal.dropped_roles)))[:512],
+        )
     return _with_shared_records(
         _with_accessible_projects(
             object_permissions.PermissionSubject(

@@ -229,6 +229,9 @@ their own tokens:
 - `DBBASIC_IDENTITY_AUDIENCE` -- this server's name. The verify endpoint
   must answer with `"audience": "<this name>"`, or the token is refused.
   Required.
+- `DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES` -- comma-separated roles the verify
+  endpoint may confer (e.g. `viewer,editor`). Default: none. Admin role
+  names are never conferred, listed or not.
 - `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` -- how long a verified token is
   trusted before the verify service is asked again. Default `30`. Lower it
   for faster revocation, or have the app call
