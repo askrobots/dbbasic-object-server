@@ -116,7 +116,26 @@ flowchart LR
 - Optional but recommended: a domain name with an `A` record pointing at
   the VM's IP, so Caddy can get you automatic HTTPS.
 
+## One-click installs
+
+An installer such as GitStable's ""Install on DigitalOcean"" runs
+`scripts/one-click-install.sh <release>` through the server's cloud-init
+(`cloud-init.yaml`, `DBBASIC.md`). It does steps 1 to 3 below for you, installs
+the apps to start with (home and menu, projects, notes, tasks,
+files), with two
+differences: HTTPS comes on the server's bare IP address (a Let's
+Encrypt IP certificate) until you add a domain, and no admin is created.
+Its permission policy is the rules those apps ship, enforced from the first start.
+The server answers only `/health` and `/setup` until you open `/setup` with
+the one-time setup code the installer showed you and choose your own email
+and password (`object_setup.py` says why it works that way). Lost the code?
+SSH in and do step 2: once an admin exists, setup is over.
+
 ## 1. Run the installer
+
+`--version 2026.11v1` installs that release instead of the newest `main`,
+and `/health` then names the release and commit.
+
 
 The installer is a readable script — download it, read it, run it. It
 installs dependencies, creates the service user and layout, builds a
@@ -246,8 +265,8 @@ the server with your permissions.
 ```bash
 cd /opt/dbbasic-object-server
 sudo -u dbbasic git pull --ff-only
-sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
-sudo systemctl restart dbbasic-object-server
+sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
+sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 
 Changes to live objects and schemas need no deploy at all — that is the
@@ -5004,6 +5023,10 @@ Use separate paths for server code, object source, and runtime data:
 - `/var/lib/dbbasic-object-server/objects` contains live object source files.
 - `/var/lib/dbbasic-object-server/data` contains state, logs, and versions.
 
+`objects` and `data` are mode 0700, owned by `dbbasic`: user objects run as a
+second user, `dbbasic-sandbox`, which must not be able to traverse, `stat` or
+`chmod` anything in them (see ""Kernel Requirements for User Code"").
+
 Keeping objects and data outside the checkout lets the server be upgraded
 without mixing application data into git history.
 
@@ -5031,7 +5054,7 @@ Clone and install the server:
 sudo -u dbbasic git clone <repository-url> /opt/dbbasic-object-server
 cd /opt/dbbasic-object-server
 sudo -u dbbasic python3 -m venv .venv
-sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
+sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
 ```
 
 ## Environment
@@ -5044,6 +5067,22 @@ DBBASIC_DATA_DIR=/var/lib/dbbasic-object-server/data
 DBBASIC_BACKUPS_DIR=/var/lib/dbbasic-object-server/data/backups
 DBBASIC_PACKAGES_DIR=/opt/dbbasic-object-server/packages
 DBBASIC_ENABLE_SOURCE_WRITES=false
+# Non-admin users writing their own u_<id>_ objects. Keep false until user
+# objects run sandboxed -- see ""User objects and external identity"" below.
+DBBASIC_ENABLE_USER_SOURCE_WRITES=false
+# An external token verifier (e.g. a DRF app's /api/auth/verify/). Unset = off.
+# Must be a trusted internal service: every caller's token is sent to it.
+# https:// is required unless the host is loopback (127.0.0.0/8, ::1, localhost).
+# DBBASIC_IDENTITY_VERIFY_URL=http://127.0.0.1:8000/api/auth/verify/
+# This server's name; the verifier must echo it as ""audience"" (required).
+# DBBASIC_IDENTITY_AUDIENCE=box-a.example.com
+# Shared secret sent as X-DBBASIC-Verify-Secret (required for a non-loopback URL).
+# DBBASIC_IDENTITY_VERIFY_SECRET=<random, 16+ visible characters>
+# Roles the verifier may confer (default: none; admin names never).
+# DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES=viewer,editor
+# Seconds a verified token is trusted before re-asking (default 30, at most 60). The app
+# can also POST /admin/identity/sources/forget (admin token) on revocation.
+# DBBASIC_IDENTITY_CACHE_TTL_SECONDS=30
 DBBASIC_ENABLE_FILE_WRITES=false
 DBBASIC_ENABLE_PACKAGE_INSTALLS=false
 DBBASIC_ENABLE_PACKAGE_RESTORE=false
@@ -5070,7 +5109,16 @@ DBBASIC_MAX_REQUEST_BYTES=1048576
 DBBASIC_MAX_OBJECT_FILE_BYTES=1048576
 DBBASIC_MAX_CONCURRENT_REQUESTS=64
 DBBASIC_MAX_CONCURRENT_EXECUTIONS=8
+# One customer's user objects may run this many at once (0 = no per-user cap).
+# Over it, that customer alone gets 429; others are unaffected.
+DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER=3
+# Per-customer storage quotas for u_<id>_ objects (0 = unlimited each):
+# objects owned, bytes of one object's state, bytes of all _files storage.
+DBBASIC_USER_MAX_OBJECTS=100
+DBBASIC_USER_MAX_STATE_BYTES=5242880
+DBBASIC_USER_MAX_FILES_BYTES=104857600
 DBBASIC_OBJECT_TIMEOUT_SECONDS=5
+DBBASIC_WORKER_POOL_SIZE=2
 DBBASIC_TRUSTED_IN_PROCESS_OBJECTS=site_home
 DBBASIC_RATE_LIMIT_REQUESTS=1000
 DBBASIC_RATE_LIMIT_WINDOW_SECONDS=60
@@ -5099,6 +5147,15 @@ DBBASIC_ENABLE_FEED=false
 DBBASIC_ENABLE_FILTERING=false
 DBBASIC_ENABLE_CONCURRENCY=false
 DBBASIC_ENABLE_SESSION_ADMIN_GATES=false
+# off | shadow | on. Makes a permission-filtered list cost what the user can
+# see instead of the whole collection (docs/permissions-model.md#row-filter-index).
+# Run `shadow` first: it serves the old result and logs any disagreement.
+DBBASIC_ROW_FILTER_INDEX=off
+# Copy new mail from members' own IMAP mailboxes into their inbox
+# (app-mail-sync; see docs/http-api-contract.md#mail-sync-imap-inbound).
+# The second line lets it reach mail servers on private addresses.
+DBBASIC_ENABLE_MAIL_SYNC=false
+DBBASIC_MAIL_SYNC_ALLOW_PRIVATE_HOSTS=false
 ```
 
 Generate a local token on the VM:
@@ -5142,6 +5199,28 @@ writes:
 DBBASIC_ENABLE_SOURCE_WRITES=true
 ```
 
+### User objects and external identity
+
+To let another app's users call this server with their own
+tokens, set `DBBASIC_IDENTITY_VERIFY_URL` to that app's verify endpoint on
+an internal address (`https://`, or `http://` to a loopback host only),
+`DBBASIC_IDENTITY_AUDIENCE` to this server's name, and -- for a host that
+is not loopback -- `DBBASIC_IDENTITY_VERIFY_SECRET`. Those users can then run their own `u_<id>_` objects
+and list theirs plus the system objects marked `LISTED = True`; they are
+never admin. Their code may call only system objects marked
+`USER_CALLABLE = True`, and each user is held to the concurrency and storage
+limits above (runtime-contract.md ""Fairness and quotas""). See
+[`permissions-model.md`](/docs/permissions-model#identity-sources).
+
+Letting them *write* code is a separate switch,
+`DBBASIC_ENABLE_USER_SOURCE_WRITES=true`. The server refuses user writes
+(403) unless user objects can run sandboxed on this host (the sandbox
+launcher running, Landlock ABI >= 4, not root; `python object_sandbox.py
+--status`), because without that wall a
+user write would be arbitrary Python running with the server's privileges.
+`DBBASIC_ENABLE_SOURCE_WRITES` does not imply it and it does not imply
+`DBBASIC_ENABLE_SOURCE_WRITES`.
+
 Leave file writes disabled on public staging until quotas, permissions, and
 content policy are ready for the use case. A controlled operator VM can enable
 them separately:
@@ -5164,11 +5243,37 @@ DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true
 ```
 
 Once set, enforcement is always effective: every request is decided by the
-policy, and `permissions.mode` reads `enforced`. The readiness checks in
-`/permissions/status` are advisory and never open the box: an invalid policy
-answers 503 to everyone but the admin token (which can repair it with
-`PUT /permissions/policy`), and `GET /admin/status` leads with the problem
-under `alerts`. Enforcement refuses to start only without `DBBASIC_ADMIN_TOKEN`.
+policy, and `permissions.mode` in `/permissions/status` reads `enforced`. The
+readiness checks in `/permissions/status` are advisory. A problem while
+enforced never opens the box; it shows in what the affected callers get:
+a corrupt or unreadable policy answers `503 permission_policy_unavailable` to
+everyone but the admin token (which can repair it with
+`PUT /permissions/policy`), an unreadable identity store answers
+`503 identity_store_unavailable` to signed-in callers, and with no sign-in
+path only the admin token and public grants get in. The server logs a
+`WARNING` for each problem at startup, `GET /admin/status` leads with it
+under `alerts`, and a problem that appears later is logged as an `ERROR`
+and recorded in `GET /admin/ops?kind=permission_readiness`. A policy with no
+grants is enforced as deny-all for everyone but admins, which is how a fresh
+box starts until it has a policy (see
+[permissions-model.md](/docs/permissions-model#route-enforcement) for the
+fresh-box order).
+
+The one thing enforcement refuses to start without is
+`DBBASIC_ADMIN_TOKEN`, the way in for every other problem. For one release
+`DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT=true` starts without it,
+still enforced (it used to start the server unenforced, and no longer does).
+`DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT` no longer does anything;
+remove it. To run without enforcement on purpose, leave
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` and use
+`DBBASIC_ENABLE_PERMISSION_AUDIT=true` to watch decisions.
+
+A hosted, multi-user box should also set
+`DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true`: the server then refuses to
+start, with a one-line `Refusing to start: ...` error, unless
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` (audit alone refuses too), so a
+lost or mistyped enforcement flag cannot bring the box up open. Unset, it
+changes nothing.
 
 `DBBASIC_PERMISSION_TRUST_HEADERS=true` is only appropriate when a trusted proxy
 or auth gateway strips client-supplied identity headers and writes fresh
@@ -5229,9 +5334,17 @@ limit stays in place because proxy configuration can drift.
 
 The concurrency limits are per process. Under overload, the server returns
 `503` rather than queueing unlimited work on a small VM. Future production
-hardening still needs CPU/memory isolation and a longer-lived worker pool.
+hardening still needs CPU/memory isolation.
 `DBBASIC_OBJECT_TIMEOUT_SECONDS` runs object methods in a worker process and
-returns `504` if the wall-clock timeout is exceeded.
+returns `504` if the wall-clock timeout is exceeded. On its own that means a
+new Python interpreter for every object call, including every page object and
+site route. `DBBASIC_WORKER_POOL_SIZE` (default `0`, off) keeps that many warm
+worker processes instead. Isolation, the `504` timeout and live source edits
+are unchanged; the interpreter start-up cost is not paid per request. Start
+with `2` on a small VM; each worker holds roughly 32 MB of RSS after serving a
+page. Size it near the number of objects you expect to run at once, and keep it
+at or below `DBBASIC_MAX_CONCURRENT_EXECUTIONS`. Measured numbers are in
+[`traffic-limits.md`](/docs/traffic-limits#warm-worker-pool).
 `DBBASIC_TRUSTED_IN_PROCESS_OBJECTS` is a comma-separated allowlist for
 reviewed server-owned objects that should keep the fast in-process path, such as
 the public homepage. Do not add user-created objects to this list.
@@ -5310,6 +5423,51 @@ Keep `DBBASIC_ENABLE_PACKAGE_INSTALLS=false` and
 reachable only from a private admin surface. The first install path writes
 objects and schemas, creates seed TSV files only when no data exists, and
 rejects permissions/migrations until merge/run semantics are explicit.
+
+## Reactions and Scheduled Passes
+
+Installing a package does not by itself make its reactions run. Three
+separate things have to be true, and a stock install has only some of them:
+
+- **Event handlers** (`HANDLES` objects: an invoice flipping to paid, a
+  journal composing, a sale moving stock) run only when
+  `DBBASIC_ENABLE_EVENT_HANDLERS=true` (writes made over HTTP) and/or
+  `DBBASIC_ENABLE_CHANGE_DISPATCH=true` (the daemon replays the change log,
+  which also reaches writes actions, runners and webhooks make at storage
+  level -- a Stripe payment, a checkout, a shipment). Both default off.
+  Turning them on is a deliberate act: read the open handler findings
+  (tax basis, order totals) before you do. **Change dispatch starts from
+  the moment its first pass runs**: writes made before then (payments that
+  landed while the flag was off) are NOT dispatched, and the first pass
+  says so -- `GET /daemon/status` carries `change_dispatch_baseline` and a
+  `change_dispatch_skipped_history` warning with the count. To replay them,
+  delete `.change_dispatch_cursor` in the data dir and start the daemon once
+  with `DBBASIC_CHANGE_DISPATCH_FROM=beginning` (or an ISO timestamp). Read
+  what your handlers do first: state-based reactions (invoice status, books,
+  stock) are idempotent, but a replay queues an order email per order.
+- **Scheduled passes** (invoice aging, recurring journals, the biller, the
+  usage rollup, tracking polls, and the methods objects schedule for
+  themselves with `_schedule`) run only in the daemon, `object_daemon.py`.
+  `install.sh` installs and starts it as `dbbasic-object-daemon.service`
+  (see ""systemd"" below); a hand-built VM needs that unit added.
+- **Cron schedules** -- every schedule the shipped packages declare --
+  need `croniter`, which is an optional extra (`scheduler`). `install.sh`
+  installs it (`.[server,scheduler]`), and so does the one-click install,
+  which runs `install.sh`. A hand-built VM installs it into the server's
+  virtualenv with `pip install -e '.[server,scheduler]'`; a box installed
+  before `install.sh` did so adds it the same way.
+
+None of this is silent any more. The server's startup log prints one
+`[dbbasic] Reactions NOT RUNNING (...)` line per gap, naming the handler
+objects or schedules affected and the setting that fixes it; the daemon's
+boot banner prints a `Reactions:` block; and
+`GET /daemon/status` reports `daemon.reactions` with `status`, the flags,
+whether a daemon heartbeat (`data/.daemon_heartbeat`, touched every 30s
+by a running daemon) is fresh, and a `problems` list
+(`handlers_inert`, `storage_writes_unreacted`, `cron_needs_croniter`,
+`daemon_not_running`). A cron task that cannot be scheduled also carries
+the reason in its own `error` field (`GET /daemon/scheduler/tasks`) and is
+logged as an ERROR once per daemon start.
 
 ## Minimal Object
 
@@ -5414,6 +5572,48 @@ Watch logs:
 sudo journalctl -u dbbasic-object-server -f
 ```
 
+### The daemon unit
+
+The background daemon (`object_daemon.py`: scheduled tasks, including the
+methods objects schedule for themselves with `_schedule`, the queue,
+change dispatch, retention and cleanup passes) is a second unit with the
+same user, code, env file and data directory, and no port. `install.sh`
+writes it; on a hand-built VM create
+`/etc/systemd/system/dbbasic-object-daemon.service`:
+
+```ini
+[Unit]
+Description=DBBASIC Object Server daemon (scheduler, queue, background passes)
+After=network-online.target dbbasic-object-server.service
+Wants=network-online.target
+
+[Service]
+User=dbbasic
+Group=dbbasic
+WorkingDirectory=/opt/dbbasic-object-server
+EnvironmentFile=/etc/dbbasic-object-server.env
+ExecStart=/opt/dbbasic-object-server/.venv/bin/python object_daemon.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/dbbasic-object-server
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now dbbasic-object-daemon
+sudo journalctl -u dbbasic-object-daemon -f
+```
+
+Run exactly one daemon per data directory: two would both run every due
+task. Restart it alongside the server after an upgrade or an env change
+(`sudo systemctl restart dbbasic-object-server dbbasic-object-daemon`).
+
 `--no-access-log` keeps successful request lines out of journald. DBBASIC keeps
 the useful application trail in object logs and `/health?metrics=true`, which
 are the surfaces Scroll should read. If access analytics are needed later,
@@ -5447,8 +5647,8 @@ Core server modules (`object_server.py`, `object_ai.py`, and every other
 ```bash
 cd /opt/dbbasic-object-server
 sudo -u dbbasic git pull --ff-only
-sudo -u dbbasic .venv/bin/python -m pip install -e '.[server]'
-sudo systemctl restart dbbasic-object-server
+sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
+sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 
 **Anything under `packages/<name>/` (objects, schemas, seed data) is
@@ -5466,9 +5666,38 @@ curl -s -X POST https://dbbasic.example.com/packages/app-shell/install \
   -d '{""allow_replace"": true}'
 ```
 
+To reinstall many packages (e.g. every one after an upgrade), take one
+backup and have each install reuse it instead of writing a full archive per
+package (about 237 MB each on a 3.3 GB data directory):
+
+```bash
+BACKUP=$(curl -s -X POST https://dbbasic.example.com/admin/backups \
+  -H ""Authorization: Token $DBBASIC_ADMIN_TOKEN"" | python3 -c 'import json,sys; print(json.load(sys.stdin)[""backup""][""id""])')
+for pkg in $(ls packages); do
+  curl -s -X POST ""https://dbbasic.example.com/packages/$pkg/install"" \
+    -H ""Authorization: Token $DBBASIC_ADMIN_TOKEN"" -H 'Content-Type: application/json' \
+    -d ""{\""allow_replace\"": true, \""restore_point\"": \""$BACKUP\""}""
+done
+```
+
+The loop's order does not matter. A package whose queues or doors are written
+into another package's collection (app-nav's `attention_sources`) installs
+cleanly even when that package is still the old release's, because those rows
+are held back until `app-nav` is installed and refreshes its schema; `app-nav`
+sorts late in this loop, so read `install.warnings` of the earlier installs as
+""waiting for app-nav"", not as failures, and expect `registered_for_others` in
+the app-nav response. The release gate's `upgrade` stage (`CONTRIBUTING.md`)
+runs exactly this loop from the previous tag.
+
 (swap `app-shell` for whichever package changed; `DBBASIC_ENABLE_PACKAGE_INSTALLS`
 must be `true`). Check the response's `install.objects[].status` — `""updated""`
-means a real change landed, `""unchanged""` means nothing to sync. A schema-only
+means a real change landed, `""unchanged""` means nothing to sync. Read
+`install.permission_retractions` too: it lists every permission rule the
+install removed because the package withdrew it, and every rule it left in
+place for you to decide about (`GET /permissions/unshipped` shows those for
+the whole box; see ""Package Rules And Upgrades"" in
+[`permissions-model.md`](/docs/permissions-model)). A package's tightened
+permission rules do not reach a running box until it is reinstalled. A schema-only
 change can also go straight to `PUT /admin/schemas/{collection}` with the
 updated schema JSON, same admin-token gate. Either way, **restart the
 service afterward** — object modules are cached in the running process, so
@@ -5476,7 +5705,7 @@ even a correctly-installed file has no effect until the next restart clears
 that cache:
 
 ```bash
-sudo systemctl restart dbbasic-object-server
+sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 
 To confirm a `packages/` deploy actually landed rather than trusting the
@@ -5569,6 +5798,19 @@ dbbasic.example.com {
     }
 
     handle /logout {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    # only when signup / password reset are turned on
+    handle /signup {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    handle /verify {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    handle /reset* {
         reverse_proxy 127.0.0.1:8001
     }
 
@@ -5738,6 +5980,68 @@ With that shape, outside users can only run the explicitly proxied objects. They
 cannot list every object, read source, write source, roll back source, or create
 new runnable code through the public hostname.
 
+## Kernel Requirements for User Code
+
+User-namespace objects (`u_<uid>_*`) run as a separate OS user behind a
+Landlock sandbox
+(runtime-contract.md ""User Object Isolation"").
+That needs **Linux >= 6.7 (Landlock ABI >= 4)** with Landlock enabled in the
+kernel's LSM list -- Ubuntu 24.04's 6.8 kernel qualifies -- a non-root service
+user, and the sandbox launcher unit below. Without the launcher user objects
+are refused whatever the kernel: as the server's own uid, user code could
+`chmod` and `stat` other customers' files. On a host that does not qualify,
+user objects return HTTP 503 and the log says why; admin, system and package
+objects are unaffected. Check a host with:
+
+```bash
+cd /opt/dbbasic-object-server
+sudo -u dbbasic .venv/bin/python object_sandbox.py --status   # exit 0: user objects can run here
+```
+
+### The sandbox launcher unit
+
+`scripts/install.sh` creates the `dbbasic-sandbox` user (its own group, no
+home, no shell, owns nothing) and `dbbasic-sandbox-launcher.service`, which
+runs a root-owned copy of the launcher with the system interpreter:
+
+```ini
+[Service]
+User=root
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/dbbasic/object_sandbox_launcher.py --socket /run/dbbasic-sandbox/launcher.sock --server-user dbbasic --sandbox-user dbbasic-sandbox --python /opt/dbbasic-object-server/.venv/bin/python --worker /opt/dbbasic-object-server/object_sandbox.py
+RuntimeDirectory=dbbasic-sandbox
+RuntimeDirectoryMode=0750
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_SYS_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=net
+# ... and the usual Protect*/Restrict* hardening; see scripts/install.sh
+```
+
+Workers inherit all of it: a read-only filesystem, no `/home`, a private
+`/tmp`, no other users' processes in `/proc`, a private network with only
+loopback, and no IP sockets at all. With `CAP_SYS_ADMIN` the launcher also
+gives each worker its own empty network namespace. The server and daemon
+units list it in `Wants=`/`After=` and reach it through
+`/run/dbbasic-sandbox/launcher.sock` (directory `root:dbbasic` 0750); the
+launcher answers only the `dbbasic` uid.
+
+The root-owned copy is refreshed each time `scripts/install.sh` runs, so an
+upgrade is: re-run the installer (or copy the file and `systemctl restart
+dbbasic-sandbox-launcher`). Never point the unit at the checkout's copy: the
+checkout is owned by `dbbasic`, and root must not run a file the server can
+edit.
+
+If a host cannot meet this, do not enable user code on it. Never set
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
+without the wall and exists for development machines (macOS).
+
 ## Backup
 
 The portable runtime backup set is:
@@ -5804,7 +6108,8 @@ This deployment shape is for staging and dogfooding.
 
 Known limits:
 
-- the current direct Python loader is not a production sandbox
+- the direct Python loader runs admin/system/package objects unsandboxed;
+  user-namespace objects run sandboxed (see ""Kernel Requirements for User Code"")
 - source writes still use an explicit admin gate and are disabled until
   `DBBASIC_ENABLE_SOURCE_WRITES=true`
 - admin-token gates can optionally accept active admin-role DBBASIC sessions
@@ -5882,11 +6187,57 @@ Object source and runtime data persist on the `objects` and `data` named
 volumes declared in `docker-compose.yml`, so `docker compose up --build`
 after a code change keeps existing objects, records, and identity intact.
 
-`docker-compose.yml` includes a commented-out, clearly-labeled optional
-`object-daemon` service for `object_daemon.py` (the scheduler/queue/event
-background worker). It is not required for the app to run; uncomment it
-only if you need scheduled tasks, queue processing, or webhook event
-delivery running in the background.
+`docker compose up` also starts a second service, `object-daemon`: the
+same image running `object_daemon.py` instead of uvicorn. See ""The Daemon""
+below.
+
+## The Daemon
+
+`object_daemon.py` is the server's background worker: scheduled tasks
+(the schedules packages declare, and the methods objects schedule for
+themselves with `_schedule(interval_seconds, method_name)`), the queue,
+change dispatch, and the retention and cleanup passes. The HTTP server
+never runs any of these itself, so without the daemon the box answers
+requests while everything time-driven silently stops -- an object that
+refreshes a cache every half hour serves the first copy forever.
+
+In `docker-compose.yml` it is the `object-daemon` service:
+
+- **Same image, same env file, same two volumes** as `object-server`; only
+  the command differs (`python object_daemon.py`). It publishes no port.
+- **Starts after `object-server` is healthy**, so the server's first boot
+  owns creating the data directory and the generated admin token.
+- **Its own health check.** The image's `HEALTHCHECK` asks port 8001,
+  which the daemon does not serve, so the service overrides it: a running
+  daemon rewrites `.daemon_heartbeat` in the data directory every 30
+  seconds, and the check passes while that file is under two minutes old.
+  The same heartbeat is what `GET /daemon/status` reads to report
+  `daemon_not_running`.
+- **Run exactly one.** Two daemons on the same volumes would both run
+  every due task. Do not scale this service.
+
+The scheduler pass needs the `scheduler` trigger object, which the
+`system-triggers` package installs; until it is installed the daemon's
+boot banner says `Scheduler: no scheduler object` and tasks wait. Cron
+schedules also need `croniter` (the `scheduler` extra), which the image
+installs: interval schedules (`_schedule`) and one-time tasks do not need
+it, but every schedule the shipped packages declare is cron, so without it
+no scheduled pass could run. The banner says `Croniter: available`, and
+`GET /daemon/status` reports `croniter_available: true`. (An image you build
+yourself from a different Dockerfile must install it too:
+`pip install 'croniter>=2.0'`; a daemon without it says so in the banner,
+in `GET /daemon/status` as the `cron_needs_croniter` problem, and in each
+cron task's own `error`.)
+
+On Coolify, deploy `docker-compose.yml` as a Compose resource and both
+services come up together. If you deploy the plain `Dockerfile` as an
+application instead, add a second application from the same repository
+with the start command `python object_daemon.py`, the same environment
+variables, and the same two volumes mounted at `/data/objects` and
+`/data/state`, with its health check disabled or pointed at the
+heartbeat as above.
+
+Logs: `docker compose logs -f object-daemon`.
 
 ## Coolify Deployment
 
@@ -5956,7 +6307,7 @@ survives ordinary code deploys.
 **A `packages/<name>/` change (in git) needs BOTH steps, not either/or.**
 An image rebuild brings the new `packages/` source into the image, but
 `/data/objects` and `/data/state/schemas` are the persistent volumes the
-running container actually serves from -- the same separate-copy split
+running container actually serves from — the same separate-copy split
 `docs/single-vm-deployment.md`'s Upgrade section documents for the bare-VM
 case, and the entrypoint does not auto-sync it. After the new image is
 live, still call `POST /packages/{id}/install` (`{""allow_replace"": true}`,
@@ -5970,7 +6321,7 @@ serving the old package code with no error anywhere.
 ## First Boot: the Admin Token
 
 If `DBBASIC_ADMIN_TOKEN` is not set, `scripts/docker-entrypoint.sh` (the
-image's container entrypoint) generates one, writes it to a file under the
+image's container entrypoint, after it has dropped to `dbbasic`) generates one, writes it to a file under the
 persistent data volume so it survives restarts and rebuilds, and prints it
 once, clearly, to the container's logs:
 
@@ -5989,6 +6340,195 @@ explicitly (in `.env` for Compose, or in Coolify's environment variables
 UI) rather than relying on the generated value. That gives you a token you
 control and can rotate deliberately, and it is required if you ever need to
 recreate the data volume from a backup.
+
+## User Objects and External Identity
+
+Two variables let another app's users use this server with
+their own tokens:
+
+- `DBBASIC_IDENTITY_VERIFY_URL` -- the app's token verify endpoint (e.g.
+  `https://app:8443/api/auth/verify/` on the Compose network). Unset
+  means off. It must be `https://` (plain `http://` only to a loopback host:
+  a Compose service name is not loopback) and a trusted internal service:
+  every caller's token is forwarded to it. Verified users are never admin.
+- `DBBASIC_IDENTITY_VERIFY_SECRET` -- a shared secret this server sends to the
+  verify endpoint in `X-DBBASIC-Verify-Secret` so it can refuse anyone else.
+  Required for a non-loopback URL (16 to 512 visible characters); never
+  logged.
+- `DBBASIC_IDENTITY_AUDIENCE` -- this server's name. The verify endpoint
+  must answer with `""audience"": ""<this name>""`, or the token is refused.
+  Required.
+- `DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES` -- comma-separated roles the verify
+  endpoint may confer (e.g. `viewer,editor`). Default: none. Admin role
+  names are never conferred, listed or not.
+- `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` -- how long a verified token is
+  trusted before the verify service is asked again. Default `30`, at most
+  `60` (a larger value is clamped, with a startup warning). Lower it
+  for faster revocation, or have the app call
+  `POST /admin/identity/sources/forget` when it revokes a token. While the
+  verify service is down, requests carrying a token get `503` + `Retry-After`.
+- `DBBASIC_ENABLE_USER_SOURCE_WRITES` -- default `false`. Lets those users
+  create and change their own `u_<id>_` objects. Writes are refused (403)
+  unless user objects can run sandboxed on this host (see ""Kernel
+  Requirements for User Code"" above), so the flag alone never hands account
+  holders code execution in the container.
+
+Per-customer limits for those users, all in `.env` (`0` turns one off):
+`DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER` (default 3, so one customer
+cannot fill the shared 8 slots), `DBBASIC_USER_MAX_OBJECTS` (100),
+`DBBASIC_USER_MAX_STATE_BYTES` (5 MiB per object) and
+`DBBASIC_USER_MAX_FILES_BYTES` (100 MiB per user). If you set
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`, every request is enforced,
+whatever else is wrong: an invalid policy answers `503` to everyone but the
+admin token (which repairs it with `PUT /permissions/policy`), and with no
+sign-in path such as `DBBASIC_ENABLE_PASSWORD_LOGIN=true` only the admin
+token and public grants get in. Each problem is a `WARNING` in the container
+log at startup and an alert in `GET /admin/status`. The entrypoint always
+provides an admin token, the one thing enforcement refuses to start without.
+An empty data directory with no policy yet starts enforced as deny-all, and
+the admin token bootstraps it. `DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT`
+no longer runs the container unenforced; to do that on purpose, set
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` (and
+`DBBASIC_ENABLE_PERMISSION_AUDIT=true` to watch decisions).
+
+A hosted, multi-user deployment should set
+`DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true` in `.env` as well: the
+container then refuses to start (one `Refusing to start: ...` line in the
+log, and uvicorn exits) unless `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`;
+audit mode alone refuses too. A lost or mistyped enforcement flag then
+stops the container instead of serving every customer unfenced. Unset, it
+changes nothing.
+
+Details: [`single-vm-deployment.md`](/docs/single-vm-deployment#user-objects-and-external-identity)
+and [`permissions-model.md`](/docs/permissions-model#identity-sources).
+
+## How the Image Is Built
+
+The code is copied into `/opt/dbbasic-object-server` and run from there; it is
+not pip-installed (an editable install put a finder on every interpreter
+start, about 8 ms each, including every sandbox worker boot). Only the
+dependencies are installed, in a layer before the source, so a code change
+rebuilds only the layers after it: `uvicorn` and `websockets` (the `server`
+extra) and `croniter` (the `scheduler` extra, for the daemon's cron
+schedules). The same list is in `pyproject.toml`; a test fails if the
+`Dockerfile` and the two extras ever disagree. The top-level
+modules are compiled at build time, so a start does not compile them and a
+read-only root filesystem works (keep `/data` writable). There is no `curl`
+in the image: the `HEALTHCHECK` is a one-line Python (`http.client`) request
+to `/health`, and `docker-compose.yml` uses the same command. From a shell
+in the container, run Python from `/opt/dbbasic-object-server` (the default
+working directory) so the modules import.
+
+### Which commit is running
+
+`GET /admin/status` (admin only; `/health` does not show it) reports
+`build_commit` next to `version`, and the startup line prints it, so a rebuild
+can be confirmed from the server itself. The image cannot find it on its own:
+the build context has no `.git` (a tree made with `git archive` never has
+one), so pass it in:
+
+```
+BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build
+docker build --build-arg BUILD_COMMIT=$(git rev-parse --short HEAD) -t dbbasic-object-server .
+```
+
+The build writes it to a `BUILD_COMMIT` file beside the server code. The
+server reads, in order, the `DBBASIC_BUILD_COMMIT` environment variable, then
+that file, and otherwise reports `null`. A value that is not 7 to 40 hex
+characters is treated as unknown. Compose with no `BUILD_COMMIT` set builds
+with an empty value.
+
+## Performance Defaults
+
+The image is built on `python:3.14-slim`, and `.env.example` sets
+`DBBASIC_WORKER_POOL_SIZE=4` with `DBBASIC_OBJECT_TIMEOUT_SECONDS=5`. Without
+the pool every object call starts a fresh Python interpreter (about 9 req/s on
+an Apple Silicon Mac in Docker); with four warm workers a trivial object GET
+measured roughly 1,700 req/s on Python 3.12 and 2,000 req/s on 3.14. Isolation
+and the timeout are unchanged. Set the pool to `0` to turn it off; see
+[`traffic-limits.md`](/docs/traffic-limits#warm-worker-pool).
+
+## Optional Tools Image
+
+The default image is the server (the server itself is stdlib-only; the image
+adds just `uvicorn`, `websockets` and `croniter`). Objects ported from older
+servers sometimes import a few third-party libraries (images, YAML, HTTP).
+For those, build the `tools` target, which adds pinned `pillow`, `pyyaml` and
+`requests` on top of the same server (about 40 MB more):
+
+```bash
+docker build --target tools -t dbbasic-object-server:tools .
+```
+
+`docker build .` and `docker-compose.yml` still build the default image.
+Heavy OCR and machine-learning stacks (tesseract, paddle, easyocr, opencv)
+are deliberately left out: run them as their own service and call it from an
+object.
+
+## Kernel Requirements for User Code
+
+User-namespace objects (`u_<uid>_*`) run as a separate OS user behind a
+Landlock sandbox
+(runtime-contract.md ""User Object Isolation"").
+That needs **Linux >= 6.7 (Landlock ABI >= 4)** with Landlock enabled in the
+kernel's LSM list -- Ubuntu 24.04's 6.8 kernel qualifies -- and the sandbox
+launcher the image starts by itself. On a host that does not qualify, user
+objects return HTTP 503 and the log says why; admin, system and package
+objects are unaffected. A container shares the host's kernel, so the ABI is a
+property of the Docker host (or the VM under Docker Desktop/OrbStack), and the
+container runtime's seccomp profile must allow the `landlock_*` syscalls
+(recent Docker defaults do). Check from inside the running container, as the
+server user:
+
+```bash
+docker compose exec -u dbbasic object-server python object_sandbox.py --status
+```
+
+The `verdict` line says whether user objects run and how: the sandbox uid,
+whether each worker has its own network namespace, the Landlock ABI, and
+whether UDP is controlled.
+
+### How the container starts
+
+The container starts as root, and the entrypoint
+(`/usr/local/bin/dbbasic-entrypoint`, a root-owned copy of
+`scripts/docker-entrypoint.sh`) does exactly two things with that:
+
+1. starts `object_sandbox_launcher.py` (a root-owned copy, run with `python -I
+   -S`) in the background. It is the only root process, and its only job is
+   to start each user-object worker as `dbbasic-sandbox`, a second user the
+   image creates that owns no file. If it ever exits, its workers die with it,
+   user objects are refused, and the entrypoint restarts it after 5 seconds;
+2. re-runs itself as `dbbasic` with `setpriv` (real, effective and saved ids;
+   no supplementary groups), and from there everything -- the admin-token
+   step, uvicorn or the daemon -- runs unprivileged, as before.
+
+It also closes `/data/objects` and `/data/state` to other users (mode 0700),
+which fixes volumes created by older images; the server checks again before
+every user-object run.
+
+- **No extra capabilities.** Docker's defaults (`SETUID`, `SETGID`, `CHOWN`,
+  `KILL`) are enough. A profile that drops them (`cap_drop: [ALL]`) breaks
+  the switch to `dbbasic`.
+- **`--cap-add SYS_ADMIN`** would let the launcher give every worker its own
+  empty network namespace (no network at all, UDP included, on any Landlock
+  ABI). It also hands the whole container a very broad capability, so it is
+  not the default; on an ABI 4 host without it, the status says
+  `udp: NOT controlled` (see runtime-contract.md ""What this does not cover"").
+- **One launcher per container.** The `object-daemon` service runs the same
+  entrypoint, so it has its own launcher for the user objects it runs on a
+  schedule; nothing is shared between the containers but the volumes.
+- **Started as non-root** (`--user`, Kubernetes `runAsNonRoot`) the entrypoint
+  skips the launcher and user objects are refused, with that reason in the
+  status. `DBBASIC_SANDBOX_LAUNCHER=off` does the same on purpose.
+- **One-off commands**: `docker compose exec` now defaults to root. Use
+  `docker compose exec -u dbbasic ...` for anything that writes to the
+  volumes (for example `object_identity_cli.py`), so the files stay the
+  server's.
+
+If a host cannot meet this, do not enable user code on it. Never set
+`DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
+without the wall and exists for development machines (macOS).
 
 ## See Also
 

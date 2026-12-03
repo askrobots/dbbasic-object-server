@@ -176,7 +176,7 @@ the server with your permissions.
 cd /opt/dbbasic-object-server
 sudo -u dbbasic git pull --ff-only
 sudo -u dbbasic .venv/bin/python -m pip install -e '.[server,scheduler]'
-sudo systemctl restart dbbasic-object-server
+sudo systemctl restart dbbasic-object-server dbbasic-object-daemon
 ```
 
 Changes to live objects and schemas need no deploy at all — that is the
