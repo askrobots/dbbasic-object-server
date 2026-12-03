@@ -21,6 +21,11 @@ So this suite checks the code, not the interpreter running it:
   every new name, only ones plausible here; extend it when one bites.
   A name used under a version check needs an allowance below, with the
   reason.
+- A few calls exist on every version but answer differently. Only the ones
+  that have bitten are listed: ``Path.glob``/``rglob`` with a plain name as
+  its last part (``glob(f"*/{RECORDS_FILE}")``) asks exists() before 3.12 and
+  lexists() from 3.12, so a dangling symlink is listed on one and not the
+  other (collections listing, red on 3.10 and 3.11 only).
 
 Walks every .py under the repository root except hidden directories
 (.git, .venv*, .claude, caches), build output and __pycache__. One
@@ -79,6 +84,14 @@ NOT_PATH_RECEIVERS = {"ast", "os"}
 
 # (relative path, name) -> why it is safe there.
 ALLOWED: dict[tuple[str, str], str] = {}
+NOT_RUNTIME_CODE = ("tests/", "scripts/")
+_PLAIN_TAIL_GLOB = "Path.glob() whose last part is a plain name"
+_DANGLING_NOT_MADE_HERE = (
+    "only a dangling symlink in the data directory differs (listed from 3.12, skipped before), "
+    "and nothing here creates one; use os.scandir + os.path.lexists if that ever matters"
+)
+for _file in ("object_activity.py", "deployment_checks.py", "object_records.py"):
+    ALLOWED[_file, _PLAIN_TAIL_GLOB] = _DANGLING_NOT_MADE_HERE
 
 
 def python_files() -> list[Path]:
@@ -114,6 +127,7 @@ _NAME_TRIGGERS = (
     + [_name_parts(module) for module in NEW_MODULES]
     + [{name} for name in NEW_BUILTINS]
     + [{name} for name in NEW_PATH_METHODS]
+    + [{"glob"}, {"rglob"}]
 )
 
 
@@ -205,6 +219,32 @@ def _dotted(node: ast.AST) -> str | None:
     return None
 
 
+def _has_plain_tail_glob(call: ast.Call) -> bool:
+    """``x.glob(pattern)`` / ``x.rglob(pattern)`` on a Path (not the glob
+    module) where the pattern is a literal or f-string whose last part has no
+    wildcard. A part that is only a formatted value counts as a plain name."""
+    func = call.func
+    if not (isinstance(func, ast.Attribute) and func.attr in ("glob", "rglob") and call.args):
+        return False
+    if _dotted(func.value) == "glob":  # glob.glob() takes lexists() on every version
+        return False
+    pattern, text = call.args[0], ""
+    if isinstance(pattern, ast.Constant) and isinstance(pattern.value, str):
+        text = pattern.value
+    elif isinstance(pattern, ast.JoinedStr):
+        for part in pattern.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                text += part.value
+            elif isinstance(part, ast.FormattedValue):
+                text += "\0"
+            else:
+                return False
+    else:
+        return False  # a name or a call: not decidable here
+    tail = text.rsplit("/", 1)[-1]
+    return bool(tail) and not any(char in tail for char in "*?[")
+
+
 def ast_problems(source: str) -> list[tuple[int, str]]:
     problems = []
     with warnings.catch_warnings():
@@ -233,6 +273,8 @@ def ast_problems(source: str) -> list[tuple[int, str]]:
                 for new, version in NEW_MODULES.items():
                     if name == new or name.startswith(new + "."):
                         problems.append((line, f"module {new} ({version})"))
+        elif isinstance(node, ast.Call) and _has_plain_tail_glob(node):
+            problems.append((line, f"{_PLAIN_TAIL_GLOB} (exists() before 3.12, lexists() from 3.12)"))
         elif isinstance(node, ast.Attribute):
             base = _dotted(node.value)
             if (base, node.attr) in NEW_NAMES:
@@ -271,6 +313,8 @@ def test_every_python_file_parses_and_imports_on_python_3_10():
         rel = path.relative_to(ROOT).as_posix()
         for line, problem in problems_in(path.read_text(encoding="utf-8")):
             name = problem.split(" (")[0]
+            if name == _PLAIN_TAIL_GLOB and rel.startswith(NOT_RUNTIME_CODE):
+                continue  # they glob this repository's own files, never a data directory
             if (rel, name) not in ALLOWED:
                 report.append(f"{rel}:{line}: {problem}")
     assert not report, ("Syntax or stdlib newer than requires-python (3.10):\n  " + "\n  ".join(report))
@@ -309,6 +353,14 @@ def test_the_fstring_check_flags_what_3_10_refuses_and_nothing_else(source, expe
     ("raise ExceptionGroup('x', [])", "ExceptionGroup"),
     ("p.walk()", ".walk()"),
     ("import ast, os\nast.walk(t)\nos.walk('.')", None),
+    ('root.glob(f"*/{RECORDS_FILE}")', "plain name"),
+    ('root.glob("*/records.tsv")', "plain name"),
+    ('root.rglob("records.tsv")', "plain name"),
+    ('root.glob("*.json")', None),
+    ('root.glob("*/log-*.tsv*")', None),
+    ('root.rglob("*")', None),
+    ('root.glob(pattern)', None),
+    ('import glob\nglob.glob("a/*/records.tsv")', None),
     ("from datetime import timezone\ntimezone.utc", None),
 ])
 def test_the_stdlib_check_flags_names_newer_than_3_10(source, expected):
