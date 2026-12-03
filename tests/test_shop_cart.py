@@ -1285,9 +1285,28 @@ def test_two_concurrent_deliveries_of_one_payment_ship_once(tmp_path,
     assert len(sales) == 1
 
     # And the loser says so rather than reporting a silent success.
+    # There are three honest ways to lose, depending on where the loser
+    # looked: the winner's compare-and-set landed between the loser's read
+    # and its own claim ("claimed"), or between the draft->confirmed step
+    # and the claim ("handling"), or BEFORE the loser read the order at all,
+    # in which case the loser sees `processing` (or later, `shipped`) and
+    # stops at the status guard ("order already <status>"). All three are
+    # refusals made before any write, so the invariants asserted above (one
+    # shipment, one sale move, quantities shipped once) are what prove the
+    # loser did nothing; the message only has to say it stood down.
     skipped = [r for r in out if r.get("skipped")]
     assert len(skipped) == 1
-    assert "claimed" in skipped[0]["skipped"] or "handling" in skipped[0]["skipped"]
+    reason = skipped[0]["skipped"]
+    assert ("claimed" in reason or "handling" in reason
+            or reason.startswith("order already ")), reason
+    assert not skipped[0].get("shipped"), skipped[0]
+    assert not skipped[0].get("shipment_id"), skipped[0]
+
+    # Exactly one winner, and it is the one that shipped.
+    winners = [r for r in out if not r.get("skipped")]
+    assert len(winners) == 1, out
+    assert winners[0].get("shipped") is True, out
+    assert winners[0].get("shipment_id") == shipments[0]["id"], out
 
 
 def test_an_order_waiting_on_the_pick_list_is_not_claimed(tmp_path, monkeypatch):
