@@ -693,6 +693,9 @@ a hand edit of the file:
 | password set, changed or removed by an admin (HTTP route or CLI) | every session revoked | not touched |
 | an admin changing or removing their own password with their session | every session revoked except the one making the request | not touched |
 | first password (signup confirmation, first-time setup, `create-superuser`) | nothing to revoke | not touched |
+| the user's account disabled (`PUT /identity/accounts/{id}/status`, `disable-account`) | refused on the next request and ended | refused on the next request, **kept** |
+| the account re-enabled | old sessions stay ended: sign in again | work again, unchanged |
+| the account's subscription removed (a billing lapse) | still signed in; `subscription:` rules stop matching on the next request | the same |
 
 Password changes revoke at the moment of the change, in the one function
 that writes the password (`object_credentials`), so it does not depend on
@@ -722,11 +725,55 @@ are the user's own plus their account's, read from `users.tsv` and
 a subscription cancelled on the user or on the account stops matching
 `subscription:` rules on the next request; a user moved to another account
 is in the new one (`account:` rules, `$account_id` row filters) on the next
-request, and a user taken out of one has no account. An account that is
-disabled, or whose row is gone, contributes no subscriptions (a disabled
-account still does not end its users' sessions; disable the users for that).
-API keys read the user's row on every request too and have the user's own
-subscriptions and account; they do not add the account's subscriptions.
+request, and a user taken out of one has no account. An account whose row is
+gone contributes no subscriptions; a disabled account refuses its users
+altogether (below). API keys read the user's row on every request too and
+have the user's own subscriptions and account; they do not add the account's
+subscriptions.
+
+#### Disabling an account, and a billing lapse
+
+Two different operations, for two different situations:
+
+- **Disable the account** (`PUT /identity/accounts/{id}/status`
+  `{"status": "disabled"}`, or `object_identity_cli.py disable-account
+  --account-id {id}`) when nobody from that account may use the box at all:
+  abuse, a compromised tenant, a contract ended. On the next request every
+  session and API key of its users is refused (whatever their roles, admin
+  included, as for a disabled admin user), its users cannot sign in, and
+  their sessions are ended. API keys are kept but refused, so a mistaken or
+  temporary disable does not break the customer's integrations for good.
+  Re-enabling (`{"status": "active"}`, `enable-account`) lets them sign in
+  again and makes the same keys work again; no session comes back. The admin
+  token, and admins who are not in the account, are never affected, so an
+  operator cannot lock themselves out this way. The route writes an
+  `account_status_set` ops line. Details in
+  [http-api-contract.md](http-api-contract.md) ("Account Status").
+- **Remove the subscription** for non-payment. A billing lapse is not a
+  disable: the customer has to be able to sign in to pay. Take the plan out
+  of the account's `subscriptions` (and the user's, if it was granted there):
+  on the next request `subscription:` rules stop matching, while the user
+  stays signed in, can sign in fresh, keeps the account (`account:` rules,
+  `$account_id` filters) and their API keys. Putting the subscription back
+  applies on the next request, with no new sign-in. There is no HTTP route
+  or CLI command that edits an account's subscriptions yet: today it is an
+  edit of the `subscriptions` column (a JSON list) of the account's row in
+  `data/identity/accounts.tsv`, by hand or by the billing integration, which
+  the server picks up on the next request because it re-reads the file
+  whenever it changes. Plan the rules so that what a lapsed customer still
+  needs (their invoices, the billing page) is granted to `registered` or
+  `account:` principals, not only to `subscription:` ones.
+
+To check this, `accounts.tsv` is consulted on every request of a user who
+has an account, by session or API key (one `stat`, re-parsed only when the
+file changes; users with no account do not touch it). If it cannot be read the request is
+`503 identity_store_unavailable` under enforcement and carries no credential
+otherwise, as for `users.tsv` (below); nothing is revoked or deleted. An
+account row that does not parse refuses its users without ending anything,
+so fixing the row restores them. A user whose `account_id` names an account
+with no row at all is not refused (as before); only a row that is not
+`active` refuses. A disable written outside the route ends each session the
+first time it is presented, like a user disabled by hand.
 
 Which roles, subscriptions and account a session has depends on how it was
 minted:
@@ -765,8 +812,12 @@ Users from an identity source (above) have no local session and no stored
 roles here: their roles are the upstream's latest answer, trusted for
 `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s by default, at most 3600), or
 until `POST /admin/identity/sources/forget` drops it. That TTL is the bound on
-a role the upstream removed. A local row for the same id that is disabled
-refuses them on the next request; local roles do not cap or add to theirs.
+a role the upstream removed. A local row for the same id that is disabled,
+or that names a local account that is disabled, refuses them on the next
+request, and so does an account id the upstream names when that account has
+a local row that is disabled; local roles do not cap or add to theirs. The
+trusted-header path (`X-DBBASIC-User-Id`, `X-DBBASIC-Account-Id`) refuses the
+same cases.
 
 Clients can inspect or revoke their own active session without the admin token:
 

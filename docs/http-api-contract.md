@@ -627,7 +627,8 @@ GET /identity/users/u_7
 
 `status` can be `active`, `disabled` or `pending` (a self-registered user who
 has not confirmed their email). Disabled accounts and users cannot mint new
-sessions.
+sessions. A disabled account also refuses every session and API key its users
+already hold; see "Account Status" below.
 
 A user who is not `active` also cannot *use* anything they already hold: every
 session token, session cookie and API key naming them stops authenticating on
@@ -643,6 +644,76 @@ Credentials naming a user id with no row at all keep working (admin-minted
 gateway sessions for unregistered ids are allowed) unless
 `DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS=true`, which refuses them at presentation
 as well as at minting.
+
+### Account Status
+
+Disable or re-enable one account. Same gate as the other `/identity/accounts`
+routes (the admin token, or an admin-role session when
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES=true`); `POST` and `PUT` are both
+accepted, other methods are `405`. The only body field is `status` (`active`,
+`disabled` or `pending`); a missing or unknown status, or any other field, is
+`400`, an unknown account `404`. There is no `/admin/identity/...` alias.
+
+```http
+PUT /identity/accounts/{account_id}/status
+Authorization: Token <admin-token>
+Content-Type: application/json
+
+{"status": "disabled"}
+```
+
+```json
+{"status": "ok", "account": {"account_id": "acme", "status": "disabled", "...": "..."},
+ "sessions_revoked": 3}
+```
+
+While an account is not `active`, every request from its users (users whose
+`account_id` is that account) is refused on the next request: session tokens,
+session cookies and API keys alike, checked on every request against
+`accounts.tsv` as it is on disk (stat-cached), so a status written by hand or
+by another process applies too. Its users cannot sign in, and no new API key
+is minted for them (`400 Account is not active`). An account row that does not
+parse refuses its users the same way.
+
+- **Sessions** of its users, and sessions minted naming the account, are
+  ended (marked revoked) when the account is disabled, so re-enabling does
+  not bring them back; `sessions_revoked` says how many. A disable written
+  outside this route ends each session when it is next presented.
+- **API keys** are kept. They are refused while the account is disabled and
+  work again, unchanged, when it is re-enabled: deleting them would break the
+  customer's integrations for good over a mistaken or temporary disable. To
+  take a key away, revoke it (`DELETE /identity/users/{user_id}/api-keys/{key_id}`)
+  or disable the user.
+- **Re-enabling** (`{"status": "active"}`) revokes nothing: users sign in
+  again and their keys work again. No session is restored.
+- The admin token, and admins who are not in the account, are not affected.
+  An admin-role user who is a member is refused like any member, as a
+  disabled admin user is.
+
+Each success writes one ops `auth` line (`GET /admin/ops?kind=auth&identifier={account_id}`):
+event `account_status_set`, the account as `identifier`, the acting admin as
+`user_id` and `auth_method` (`admin_token` or `admin_session`), and label
+`status=... sessions_revoked=N`. The CLI does the same without the ops line:
+`python object_identity_cli.py disable-account --account-id acme` and
+`enable-account --account-id acme`.
+
+The status is written before the sessions are ended. If they cannot be ended
+(for example `sessions.tsv` cannot be written), the account stays disabled,
+its users are still refused on every request, and the answer is `500`, never
+`ok` (the CLI exits 1):
+
+```json
+{"status": "error", "code": "account_sessions_not_ended", "account_id": "acme",
+ "account_disabled": true, "error": "Account acme was disabled, but ..."}
+```
+
+Fix the sessions file and disable the account again, which retries, before
+re-enabling it. That failure is logged as `account_sessions_not_ended`.
+
+Not for unpaid bills: a billing lapse is the account's subscription being
+removed, which stops `subscription:` rules matching on the next request and
+still lets the customer sign in to pay. See "Disabling an account, and a
+billing lapse" in [permissions-model.md](permissions-model.md).
 
 ### User Status, Roles And Offboarding
 
