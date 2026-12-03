@@ -197,6 +197,59 @@ Content-Type: application/json
 }
 ```
 
+### Saving a policy is checked; reading one is not
+
+A save (`PUT /permissions/policy`, or `object_permission_store.replace_policy`
+from a shell, which is how the starter policy is installed) is held to DRON
+(`dron/dron-policy.schema.json`, docs/dron.md), the same check a package's
+`rules.json` gets at install. Before anything is written it refuses:
+
+- a key it does not know, on the policy or on a rule, with the closest
+  spelling (`unknown key 'rowfilter' (did you mean 'row_filter'?)`): the
+  engine would drop it, and a dropped `row_filter` turns "each user their own
+  rows" into "every row";
+- an effect, action, principal, row-filter operator or `$`-variable that is not
+  one, a `valid_from`/`expires_at` that does not parse, and any value of the
+  wrong type the engine would quietly coerce (a number for a collection or a
+  role, a role listed twice, an `access_mode` left null).
+
+The answer is a `400` naming every mistake by rule index, package tag and key
+(`problems` in the body). Rules the stored policy already holds, as the engine
+reads them, are not judged again: a save is not refused over rules you did not
+just write, so `GET /permissions/policy` then `PUT` of the same document always
+saves, including on a box that carries rules from an older release.
+
+The stored file is different. A policy written by hand on disk, or left by an
+older release, is read exactly as before: **nothing is refused and no decision
+changes on upgrade.** Instead each mistake is reported, with what the engine is
+doing with it today and how to fix it:
+
+- an `/admin/status` alert ("Permission policy file has N mistake(s) that let
+  it allow MORE than written: rule 3 (package app-notes) key 'rowfilter': the
+  engine ignores this key, so this allow applies to every row ...");
+- `policy.findings` in `GET /permissions/status`, one entry per mistake
+  (`index`, `package`, `key`, `message`, `today`, `fix`, `serious`), and a
+  warning for each serious one;
+- `findings` in `GET /permissions/unshipped`;
+- a `[dbbasic] SERIOUS permission policy mistake, rule N key ...` startup
+  line per mistake while permission checks are on;
+- `findings` in a restore's policy-difference preview, for the file the
+  restore would put back.
+
+`serious` marks the mistakes that make the policy allow more than written: a
+key that would narrow an allow (`row_filter`, `collection`, `object_id`,
+`fields`, `denied_fields`, `valid_from`, `expires_at`) that is ignored or null,
+a deny that can never apply (a principal that matches nobody, an expiry that
+does not parse, a filter that matches no row), and an ignored `rules` or
+`admin_roles`. The text names rules by index and package tag and keys only:
+never a rule's `reason` or a user id. To fix one, edit the rule as the `fix`
+says and save the policy; the save checks your edit. Saving rewrites the file
+as the engine reads it, so a dropped key disappears from the file (and the
+report) on the next save even if you do not fix it: fix it first.
+
+Whether a stored rule that can only widen access should instead fail closed
+when read is an owner decision not made yet (docs/dron.md).
+
 Identity subjects can come from trusted headers, the admin token, or DBBASIC
 session tokens. The session tokens are backed by a small local registry:
 

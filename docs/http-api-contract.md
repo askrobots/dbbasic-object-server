@@ -1338,6 +1338,48 @@ Content-Type: application/json
 The policy is stored under `data/permissions/policy.json`. Missing policy files
 load as a conservative `role_based` policy with no grants.
 
+A saved policy is held to DRON (`dron/dron-policy.schema.json`). A policy
+with an unknown key on the policy or on a rule, an unknown effect, action,
+principal form, row-filter operator or `$`-variable, a value of the wrong type
+or a `valid_from`/`expires_at` that does not parse is refused with `400`
+before anything is written, naming each mistake:
+
+```json
+{
+  "status": "error",
+  "error": "Permission policy refused, nothing was saved: rule 1: unknown key 'rowfilter' (did you mean 'row_filter'?). A saved policy is held to DRON (dron/dron-policy.schema.json, docs/dron.md).",
+  "problems": [
+    {"index": 1, "package": null, "key": "rowfilter",
+     "message": "unknown key 'rowfilter' (did you mean 'row_filter'?)"}
+  ]
+}
+```
+
+`index` is the rule's position (`null` for a key of the policy itself) and
+`package` its package tag. A rule the stored policy already holds, read the
+same way, is not judged again, so the document `GET` returned always saves
+back unchanged. A policy the engine itself cannot read is refused with `400`
+and `error` only, as before.
+
+The stored file is read as it always was, mistakes included; they are
+reported, not refused: `policy.findings` in `GET /permissions/status`,
+`findings` in `GET /permissions/unshipped`, and an `/admin/status` alert. A
+finding:
+
+```json
+{
+  "index": 0,
+  "package": null,
+  "key": "rowfilter",
+  "message": "unknown key 'rowfilter' (did you mean 'row_filter'?)",
+  "serious": true,
+  "today": "the engine ignores this key, so this allow applies to every row, not only the rows the filter was meant to pick",
+  "fix": "rename it to 'row_filter' and save the policy"
+}
+```
+
+`serious` is `true` when the mistake makes the policy allow more than written.
+
 ## Permissions Status
 
 Scroll and operators can inspect whether the active identity and permission
@@ -1377,7 +1419,8 @@ Response:
     "access_mode": "role_based",
     "rules_count": 4,
     "allow_rules": 3,
-    "deny_rules": 1
+    "deny_rules": 1,
+    "findings": []
   },
   "readiness": {
     "can_enable_enforcement": true,
@@ -1386,6 +1429,10 @@ Response:
   "warnings": []
 }
 ```
+
+`policy.findings` lists the DRON mistakes in the stored policy file the engine
+reads loosely (see Permissions Policy above), each with what it does today and
+how to fix it; every `serious` one also gets a line in `warnings`.
 
 This endpoint is intentionally read-only. `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`
 turns enforcement on, always: `enforcement_enabled` equals
@@ -1628,9 +1675,13 @@ Response:
   "policy_rules": 12,
   "installed_packages": ["app-notes"],
   "wide_rules": [],
+  "findings": [],
   "warnings": []
 }
 ```
+
+`findings` lists the DRON mistakes in the stored policy file, by `index` and
+`key`, exactly as `policy.findings` in `GET /permissions/status` does.
 
 `state` is one of `operator`, `retracted`, `unaccounted`, `package_missing`;
 `index` is the rule's position in `GET /permissions/policy`. A listed rule

@@ -263,21 +263,43 @@ What is still open:
 - The engine still honours the synonyms, and the loose values, in a schema
   already stored on a box (an operator's own, or one saved through the schema
   API) and in the deployment's own policy file: a box must not stop reading its
-  own data over a key. Only a package declaration is held to DRON.
+  own data over a key. A package declaration is held to DRON, and so is a
+  policy an operator saves (next item).
 - The deployment policy document is described by `dron-policy.schema.json`
   (`access_mode`, `roles`, `user_roles`, `admin_roles`, `rules`; each rule is
-  the rule definition of `dron-permissions.schema.json`, reused). It is
-  description and tests only: the engine's reading of a stored policy
-  (`object_permissions.policy_from_dict`) is unchanged, and it is laxer in ways
-  that matter. An unknown key is ignored, so a misspelt rule key is dropped:
-  **a misspelt `row_filter` turns an allow into a rule covering every row**,
-  and a deny with an unknown principal, a `$`-variable that is not one or an
-  `expires_at` that is not a date is silently never applied. A package's
-  `rules.json` is refused for all of these at install; the box's own file is
-  not. The cases are listed in `tests/test_dron_schema.py`
-  (`POLICY_ENGINE_LAXER`) with which side is right. Run an operator-written
-  policy through the schema before saving it. Whether the stored policy should
-  be held to the schema is an owner decision, not made here.
+  the rule definition of `dron-permissions.schema.json`, reused). The engine's
+  reading of a stored policy (`object_permissions.policy_from_dict`) is laxer
+  in ways that matter: an unknown key is ignored, so a misspelt rule key is
+  dropped and **a misspelt `row_filter` turns an allow into a rule covering
+  every row**, and a deny with an unknown principal, a `$`-variable that is not
+  one or an `expires_at` that is not a date is silently never applied. The
+  cases are listed in `tests/test_dron_schema.py` (`POLICY_ENGINE_LAXER`),
+  with which side is right. Two moments are treated differently:
+  - **Saving is held to DRON.** `PUT /permissions/policy` (and
+    `object_permission_store.replace_policy`, which installs the starter
+    policy) refuses, before anything is written, a policy with an unknown key
+    on the policy or on a rule (with the closest spelling), an unknown effect,
+    action, principal form, row-filter operator or `$`-variable, a value of the
+    wrong type the engine would coerce, or a `valid_from`/`expires_at` that
+    does not parse: `400`, naming each rule by index and package tag, and the
+    key. It reuses the package check (`check_rule_declaration`). Rules the
+    stored policy already holds, read the same way by the engine, are not
+    judged again, so `GET /permissions/policy` then `PUT` it back always
+    saves, on a box carrying package rules from an older release too. All 13
+    `POLICY_ENGINE_LAXER` cases are refused at save.
+  - **Reading is reported, not refused.** A policy file written by hand or
+    left by an older release loads exactly as before and every decision is
+    the same. Each mistake is reported, with what the engine does with it
+    today and how to fix it: an `/admin/status` alert, `policy.findings` and
+    warnings in `/permissions/status`, `findings` in `/permissions/unshipped`,
+    a startup log line while permission checks are on, and `findings` in a
+    restore's policy-difference preview. The ones that make the policy allow
+    more than written (an ignored key that narrows an allow, a deny that can
+    never apply, an ignored `rules` or `admin_roles`) are marked `serious`.
+  - **Still the owner's decision:** whether a stored rule that can only widen
+    access (a deny that never applies, an allow whose filter key was dropped)
+    should fail closed when read, which would change what an existing box
+    does on upgrade. Until then it is reported, never enforced differently.
 - The exchange envelope is described by `dron-document.schema.json`: the
   envelope's keys and each document kind's body (purchase order, order
   confirmation, invoice, credit note, remittance, receipt, and the control
