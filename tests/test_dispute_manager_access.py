@@ -243,3 +243,96 @@ def test_a_currency_mismatch_is_still_refused_for_a_manager(tmp_path, monkeypatc
     refused = resolve(root, MANAGER, resolution_kind="credit", amount_cents="500")
     assert refused["status"] == 409 and refused["code"] == "currency_mismatch", refused
     assert td.entries(data_dir) == []
+
+
+# --- staff open a dispute about a shop sale ---------------------------------------
+# The record API lets a dispute point only at an order its writer may update,
+# which no staff role holds on the shop's orders, so a cashier taking the call
+# got 403. action_open_dispute is the staff door; the relation stays as it is.
+
+def open_dispute(root, identity, **payload):
+    payload.setdefault("kind", "delivery")
+    payload.setdefault("summary", "Parcel never arrived")
+    return td.run(root, "action_open_dispute", "POST", {**payload, "_identity": identity})
+
+
+def counter(tmp_path, monkeypatch, before=None):
+    data_dir, root = td.setup_env(tmp_path, monkeypatch)
+    td.install_rules(data_dir, *SHIPPED, "app-shipping")
+    td.product(data_dir)
+    td.order(data_dir)
+    td.order_line(data_dir, "line-1")
+    td.paid(data_dir)
+    td.wallet(data_dir)
+    if before is not None:
+        before(data_dir)
+    return data_dir, root
+
+
+def test_the_record_api_still_refuses_a_cashiers_pointer_at_a_shop_order(
+        tmp_path, monkeypatch):
+    """The relation is unchanged: the action is the staff door, not a looser
+    pointer rule every registered user would also get."""
+    data_dir, _ = counter(tmp_path, monkeypatch)
+    cara = object_access.Access(CASHIER, base_dir=data_dir)
+    refusal = cara.relation_refusal("disputes", {"order_id": "ord-1"})
+    assert refusal is not None and refusal[0] == 403
+
+
+def test_a_cashier_opens_a_dispute_about_a_shop_order(tmp_path, monkeypatch):
+    data_dir, root = counter(tmp_path, monkeypatch)
+    opened = open_dispute(root, CASHIER, order_id="ord-1", payment_id="pay-1",
+                          customer_email="ada@example.test")
+    assert opened.get("ok") is True, opened
+    row = object_records.get_collection_record("disputes", opened["dispute_id"],
+                                               base_dir=data_dir)
+    assert row["status"] == "open" and row["owner_id"] == "cara"
+    assert row["opened_by"] == "cara" and row["order_id"] == "ord-1"
+    assert row["resolution_kind"] == "" and row["resolution_ref"] == ""
+
+    # ...and a manager settles it, once.
+    done = resolve(root, MANAGER, dispute_id=opened["dispute_id"],
+                   resolution_kind="credit", amount_cents="1000")
+    assert done.get("ok") is True, done
+    assert len(td.entries(data_dir)) == 1
+
+
+def test_a_cashier_names_the_orders_own_shipment(tmp_path, monkeypatch):
+    def shipments(data_dir):
+        for sid, oid in (("shp-1", "ord-1"), ("shp-x", "ord-x")):
+            if oid == "ord-x":
+                td.order(data_dir, "ord-x", number="SO-X")
+            object_records.create_collection_record(
+                "shipments", {"id": sid, "order_id": oid, "owner_id": "shop"},
+                base_dir=data_dir)
+    data_dir, root = counter(tmp_path, monkeypatch, before=shipments)
+    assert open_dispute(root, CASHIER, order_id="ord-1",
+                        shipment_id="shp-1").get("ok") is True
+    wrong = open_dispute(root, CASHIER, order_id="ord-1", shipment_id="shp-x")
+    assert wrong["status"] == 409 and wrong["code"] == "order_mismatch", wrong
+    # Without an order, a shipment staff may not read is answered as missing.
+    alone = open_dispute(root, CASHIER, shipment_id="shp-1")
+    assert alone["status"] == 404 and "shp-1" not in alone["error"], alone
+
+
+def test_a_customer_cannot_use_the_staff_door(tmp_path, monkeypatch):
+    data_dir, root = counter(tmp_path, monkeypatch)
+    for identity in (CUSTOMER, {"user_id": "ada"}, None):
+        refused = open_dispute(root, identity, order_id="ord-1")
+        assert refused["status"] in (401, 403), (identity, refused)
+    assert td.disputes(data_dir) == []
+
+
+def test_opening_refuses_what_does_not_belong_together(tmp_path, monkeypatch):
+    def mallorys_order(data_dir):
+        td.order(data_dir, "ord-m", owner="mallory", number="SO-M", invoice_id="inv-1")
+    data_dir, root = counter(tmp_path, monkeypatch, before=mallorys_order)
+    # A payment named beside an order must be on that order's bill and account.
+    refused = open_dispute(root, CASHIER, order_id="ord-m", payment_id="pay-1")
+    assert refused["status"] == 409 and refused["code"] == "order_mismatch", refused
+    # An unknown order is a 404 that does not echo the id.
+    missing = open_dispute(root, CASHIER, order_id="ord-nope")
+    assert missing["status"] == 404 and "ord-nope" not in missing["error"]
+    bad = open_dispute(root, CASHIER, order_id="ord-1", kind="vibes")
+    assert bad["status"] == 400
+    assert td.disputes(data_dir) == []

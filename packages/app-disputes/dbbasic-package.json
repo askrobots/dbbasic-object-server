@@ -20,6 +20,10 @@
     {
       "id": "action_resolve_dispute",
       "path": "objects/action/resolve_dispute.py"
+    },
+    {
+      "id": "action_open_dispute",
+      "path": "objects/action/open_dispute.py"
     }
   ],
   "schemas": [
