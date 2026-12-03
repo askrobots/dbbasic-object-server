@@ -824,6 +824,19 @@ nothing in the upstream's answer extends it), a definite refusal (401, 403, or a
 principal) for 10 s. The lookup runs in a thread before routing so a slow
 upstream never blocks the event loop.
 
+An upstream that answers `200` without this server's audience refuses every
+user it vouches for, which from outside looks like "everyone is logged out".
+The sign of it: an `auth` ops-log row, `event:
+identity_source_audience_refused`, `auth_method: identity_source:<name>` and
+`label: reason=audience_missing refused=<n>` (the answer has no `audience`
+key -- an upstream not yet updated to echo it) or `reason=audience_mismatch`
+(the key is there but is not this server's name), at most one row a minute
+per source and reason, `<n>` counting the answers refused since the previous
+row. `GET /admin/status` lists an alert saying the same in plain words for
+ten minutes after the last such answer; it clears at once when the upstream
+answers with the right audience. Neither quotes a token, a user, the URL or
+the audience value.
+
 **A credential the server could not check is a 503, not "anonymous".** When
 all 8 verify slots are busy (each is held for at most the 3 s deadline, so a
 slow upstream cannot keep them), or the verify service is unreachable, times out

@@ -5324,6 +5324,7 @@ def _admin_status_payload() -> dict[str, Any]:
                 backup_alert,
                 _login_lockout_alert(),
                 _identity_source_alert(),
+                _identity_audience_alert(),
                 _policy_findings_alert(policy_error),
             )
             if alert
@@ -16305,11 +16306,99 @@ def _identity_source_principal(
     principal = object_identity_sources.resolve_principal(
         headers, sources, forbidden_roles=forbidden, raise_unavailable=raise_unavailable
     )
+    _note_identity_audience_refusals(sources)
     if principal is not None and strip_all_roles:
         principal = dataclasses.replace(
             principal, roles=(), dropped_roles=principal.roles + principal.dropped_roles
         )
     return principal
+
+
+# An identity upstream that answers 200 without this server's audience
+# authenticates nobody (object_identity_sources). Without a sign of it, that
+# looks like "everyone is logged out" with nothing pointing at the cause.
+IDENTITY_AUDIENCE_OPS_EVENT = "identity_source_audience_refused"
+IDENTITY_AUDIENCE_OPS_SECONDS = 60.0
+# How long after the last such answer /admin/status keeps saying so.
+IDENTITY_AUDIENCE_ALERT_SECONDS = 600.0
+# (source, reason) -> (monotonic time of the last ops row, refusals counted by then).
+_IDENTITY_AUDIENCE_LOGGED: dict[tuple[str, str], tuple[float, int]] = {}
+_IDENTITY_AUDIENCE_LOGGED_LOCK = threading.Lock()
+
+
+def _identity_audience_refusals(sources=None) -> list[tuple[str, str, int, float]]:
+    """(source name, reason, refusals so far, seconds since the last) for
+    every source whose upstream answered without the expected audience.
+    Never raises."""
+    found: list[tuple[str, str, int, float]] = []
+    try:
+        if sources is None:
+            sources = object_identity_sources.configured_sources()
+        for source in sources:
+            read = getattr(source, "audience_refusals", None)
+            if not callable(read):
+                continue
+            name = str(getattr(source, "name", "") or "identity_source")
+            for reason, (count, age) in sorted(read().items()):
+                found.append((name, str(reason), int(count), float(age)))
+    except Exception:  # noqa: BLE001 -- reporting must not break a request
+        return []
+    return found
+
+
+def _note_identity_audience_refusals(sources) -> None:
+    """One AUTH ops row a minute per source and reason while the upstream
+    answers without the expected audience. The row holds the reason, the
+    source name and a count -- nothing from the token or the answer. Never
+    raises, and changes nothing about the refusal."""
+    for name, reason, count, _age in _identity_audience_refusals(sources):
+        key = (name, reason)
+        now = time.monotonic()
+        with _IDENTITY_AUDIENCE_LOGGED_LOCK:
+            last = _IDENTITY_AUDIENCE_LOGGED.get(key)
+            if last is not None:
+                if count == last[1]:
+                    continue  # nothing new since the last row
+                if count > last[1] and now - last[0] < IDENTITY_AUDIENCE_OPS_SECONDS:
+                    continue
+            if len(_IDENTITY_AUDIENCE_LOGGED) >= 64:
+                _IDENTITY_AUDIENCE_LOGGED.clear()
+            _IDENTITY_AUDIENCE_LOGGED[key] = (now, count)
+        since = count - last[1] if last is not None and count > last[1] else count
+        _append_ops_auth_event(
+            IDENTITY_AUDIENCE_OPS_EVENT,
+            method=f"identity_source:{name}",
+            label=f"reason={reason} refused={since}",
+        )
+
+
+def _identity_audience_alert() -> str | None:
+    """The /admin/status alert while the identity upstream has recently
+    answered without the expected audience. Names settings and reasons,
+    never the audience value, the URL, a token or a user."""
+    recent = [
+        (name, reason)
+        for name, reason, _count, age in _identity_audience_refusals()
+        if age < IDENTITY_AUDIENCE_ALERT_SECONDS
+    ]
+    if not recent:
+        return None
+    reasons = {reason for _name, reason in recent}
+    if reasons == {object_identity_sources.AUDIENCE_MISSING}:
+        what = "without the \"audience\" key"
+    elif reasons == {object_identity_sources.AUDIENCE_MISMATCH}:
+        what = "with an \"audience\" that is not this server's name"
+    else:
+        what = "without the \"audience\" key, or with one that is not this server's name"
+    audience_env = object_identity_sources.IDENTITY_AUDIENCE_ENV
+    return (
+        f"The identity upstream ({object_identity_sources.IDENTITY_VERIFY_URL_ENV}) is answering "
+        f"{what}, so user sign-ins through it are refused and those users arrive as anonymous. "
+        f"Its 200 answer must include \"audience\" set to exactly the value of {audience_env} "
+        f"on this server (it is sent to the upstream in the {object_identity_sources.AUDIENCE_HEADER} "
+        f"header). Update the upstream, or correct {audience_env} here and restart. "
+        f"See /admin/ops?kind=auth, event {IDENTITY_AUDIENCE_OPS_EVENT}."
+    )
 
 
 def _registry_refuses(user_id: str | None, asserted_account_id: str | None) -> bool:

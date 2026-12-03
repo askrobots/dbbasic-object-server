@@ -235,6 +235,28 @@ def _optional_text(value: Any, limit: int = 200) -> str | None:
     return None
 
 
+AUDIENCE_MISSING = "audience_missing"
+AUDIENCE_MISMATCH = "audience_mismatch"
+
+
+def audience_problem(payload: Any, audience: str) -> str | None:
+    """Why a 200 verify answer is not addressed to this server, or None.
+
+    AUDIENCE_MISSING: a JSON object with no "audience" key (an upstream that
+    has not been updated to echo it). AUDIENCE_MISMATCH: the key is there but
+    is not this server's name. This only names the reason for an operator;
+    principal_from_verify_payload does the refusing.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    if "audience" not in payload:
+        return AUDIENCE_MISSING
+    claimed = payload.get("audience")
+    if not audience or not isinstance(claimed, str) or claimed != audience:
+        return AUDIENCE_MISMATCH
+    return None
+
+
 def principal_from_verify_payload(
     payload: Any, *, source: str, audience: str
 ) -> Principal | None:
@@ -420,6 +442,10 @@ class HttpVerifySource:
         default_factory=lambda: threading.BoundedSemaphore(MAX_CONCURRENT_VERIFICATIONS),
         repr=False,
     )
+    # reason -> (how many answers were refused for it, clock time of the
+    # last). Emptied by an answer that names this server. Reasons only:
+    # nothing from the token or the answer is kept.
+    _audience_refusals: dict[str, tuple[int, float]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.positive_ttl = _clamped_ttl(self.positive_ttl, POSITIVE_CACHE_SECONDS)
@@ -520,10 +546,35 @@ class HttpVerifySource:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None, True
+        self._note_audience(audience_problem(payload, self.audience), payload)
         return (
             principal_from_verify_payload(payload, source=self.name, audience=self.audience),
             True,
         )
+
+    def _note_audience(self, problem: str | None, payload: Any) -> None:
+        """Remember that an answer came back without this server's audience
+        (or forget it, once one names this server). Changes no answer."""
+        if problem is None and not isinstance(payload, Mapping):
+            return
+        now = self.clock()
+        with self._lock:
+            if problem is None:
+                self._audience_refusals.clear()
+            else:
+                count = self._audience_refusals.get(problem, (0, 0.0))[0]
+                self._audience_refusals[problem] = (count + 1, now)
+
+    def audience_refusals(self) -> dict[str, tuple[int, float]]:
+        """reason -> (answers refused so far, seconds since the last one),
+        for AUDIENCE_MISSING / AUDIENCE_MISMATCH. Empty once the upstream
+        has answered with this server's audience."""
+        now = self.clock()
+        with self._lock:
+            return {
+                reason: (count, max(0.0, now - at))
+                for reason, (count, at) in self._audience_refusals.items()
+            }
 
     def _store(self, key: str, principal: Principal | None, generation: int | None = None) -> None:
         now = self.clock()
