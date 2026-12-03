@@ -300,6 +300,9 @@ What is still open:
     restore's policy-difference preview. The ones that make the policy allow
     more than written (an ignored key that narrows an allow, a deny that can
     never apply, an ignored `rules` or `admin_roles`) are marked `serious`.
+    A package install, which rewrites the file, writes a rule with a serious
+    finding back as the file held it, so the finding is not lost and no
+    decision changes.
   - **An allow that is wider than written can be switched off.** With
     `DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` on, every stored allow rule
     with a serious finding (a narrowing key that is ignored or null) grants

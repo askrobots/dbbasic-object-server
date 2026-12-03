@@ -441,17 +441,67 @@ def test_a_stopped_rule_whose_stored_form_is_gone_is_not_saved_as_applied(tmp_pa
     assert box.file_text() == before
 
 
-def test_off_an_install_writes_the_policy_exactly_as_it_always_did(tmp_path, monkeypatch):
-    """Unchanged, and worth knowing: with the setting off a package install
-    rewrites the file as the engine reads it, so the misspelt key and its
-    finding are gone and the rule is simply an allow on every row."""
+def test_off_an_install_keeps_the_stored_mistake_its_finding_and_every_decision(tmp_path, monkeypatch):
+    """A package install loads the policy, adds its rules and saves. It used
+    to write the typo'd rule back as the engine reads it: the misspelt key
+    gone, the finding and alert gone, the rule now simply "an allow on every
+    row". It is written back as the file held it, so the engine reads it as
+    it did and the report survives."""
     box = FailClosedBox(tmp_path, monkeypatch)
-    box.write_by_hand(policy(TYPO, NEWS_PUBLIC))
+    deny = {"effect": "deny", "principal": "sales", "actions": ["read"], "collection": "leads"}
+    box.write_by_hand(policy(TYPO, deny, LEADS_OWN, NEWS_PUBLIC))
+    before = box.answers()
+    findings = object_permission_store.stored_policy_findings(box.data)
+    assert sorted((f["index"], f["key"], f["serious"]) for f in findings) == [
+        (0, "rowfilter", True), (1, "principal", True)]
+    loaded = object_permission_store.load_policy(box.data).rules[:4]
+
     _install_notes(box)
+
+    assert box.answers() == before  # byte for byte
+    assert box.ids("contacts", SALES_7) == ["c1", "c2"]  # still every row: off changes no decision
     stored = json.loads(box.file_text())
-    assert "rowfilter" not in stored["rules"][0] and not stored["rules"][0].get("row_filter")
+    assert len(stored["rules"]) > 4
+    assert stored["rules"][0] == TYPO and stored["rules"][1] == deny
+    assert object_permission_store.load_policy(box.data).rules[:4] == loaded
+    assert object_permission_store.stored_policy_findings(box.data) == findings
+    status, admin_status = box.call("/admin/status", headers=box.admin)
+    [alert] = [a for a in admin_status["alerts"] if "Permission policy file has" in a]
+    assert "rule 0 key 'rowfilter'" in alert and APPLIED_WIDELY in alert
+    assert box.raw("/collections/notes/records", [("x-dbbasic-user-id", "7")])[0] == 200
+
+    # A second pass (retraction and merge both run) changes nothing more.
+    object_packages.install_package("app-notes", root=PACKAGES_ROOT, base_dir=box.data,
+                                    object_roots=[box.objects], allow_replace=True)
+    assert json.loads(box.file_text())["rules"][0] == TYPO
+    assert box.answers() == before
+
+    # And the operator can still fix it: their own save is written as given.
+    status, body = box.call("/permissions/policy", headers=box.admin)
+    body["policy"]["rules"][0]["row_filter"] = {"owner_id": "$user_id"}
+    body["policy"]["rules"][1]["principal"] = "role:nobody"
+    assert box.call("/permissions/policy", "PUT", body["policy"], box.admin)[0] == 200
     assert object_permission_store.stored_policy_findings(box.data) == []
-    assert box.ids("contacts", SALES_7) == ["c1", "c2"]
+    assert box.ids("contacts", SALES_7) == ["c1"]
+
+
+def test_off_a_policy_without_a_stored_mistake_is_saved_as_it_always_was(tmp_path, monkeypatch):
+    box = FailClosedBox(tmp_path, monkeypatch)
+    box.write_by_hand(policy({**OWN_ROWS, "effect": "ALLOW"}, NEWS_PUBLIC))  # not serious
+    loaded = object_permission_store.load_policy(box.data)
+    object_permission_store.save_policy(loaded, box.data)
+    assert json.loads(box.file_text()) == object_permissions.policy_to_dict(loaded)
+
+
+def test_a_written_twin_of_a_stored_mistake_is_not_given_the_mistake(tmp_path, monkeypatch):
+    """One stored rule with the typo, one written the wide way on purpose:
+    only one rule gets the stored form back."""
+    box = FailClosedBox(tmp_path, monkeypatch)
+    box.write_by_hand(policy(_widened(), TYPO))
+    object_permission_store.save_policy(object_permission_store.load_policy(box.data), box.data)
+    rules = json.loads(box.file_text())["rules"]
+    assert [("rowfilter" in rule) for rule in rules].count(True) == 1 and len(rules) == 2
+    assert len(object_permission_store.stored_policy_findings(box.data)) == 1
 
 
 # ---- on, and the findings cannot be worked out: no policy ---------------------

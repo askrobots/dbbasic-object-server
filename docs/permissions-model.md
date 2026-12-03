@@ -261,6 +261,14 @@ the stored file). Fix the rule or remove it in the same save; any other edit
 waits until then. For an ignored `rulez` or `admin_role`, write the `rules` or
 `admin_roles` you meant. Smaller (non-serious) findings never block a save.
 
+A package install does not erase a serious finding either. Installing (or
+retiring a package's rules) rewrites the policy file, and it used to write
+every rule as the engine reads it, so a misspelt `rowfilter` came back as a
+plain allow on every row and the alert went away. A stored rule with a
+serious finding is now written back exactly as the file held it, mistake
+included. The engine reads it the same way, so no decision changes, and the
+finding stays reported until you fix the rule with your own save.
+
 ### Not applying an allow that is wider than written
 
 `DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` (default: off; `1`, `true`, `yes`
@@ -288,8 +296,7 @@ allow rule carries `applied`:
   DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS to stop applying it",
   `"applied": true`.
 
-With the setting off nothing changes: every decision is what it was, and so
-is the policy a package install writes. Rules a package installs carry no
+With the setting off no decision changes. Rules a package installs carry no
 findings, so they are unaffected either way. If the findings cannot be worked
 out while the setting is on, the policy is treated as one that cannot be read:
 requests are refused the way they are for a policy file that does not parse,

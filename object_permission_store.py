@@ -161,28 +161,44 @@ def _drop_cached_policy(key: str | None) -> None:
 def save_policy(
     policy: object_permissions.PermissionPolicy,
     base_dir: Path | str = DEFAULT_DATA_DIR,
+    *,
+    keep_stored_mistakes: bool = True,
 ) -> Path:
     """Atomically save the permission policy.
 
-    A rule load_policy marked not_applied (a stored allow with a serious
-    finding, while DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS is on) is
-    written back exactly as the file holds it, mistake included. Written
-    as the engine reads it, the misspelt key would be gone, and with it the
-    finding: a package install would switch the rule back on, on every row,
-    with nobody having decided that. If the stored rule cannot be found
-    again, nothing is written and ValueError is raised. A policy with no
-    such rule (always, with the setting off) is written as before.
+    A rule the stored file holds with a SERIOUS finding (a misspelt
+    `row_filter` the engine ignores, a deny that can never apply) is written
+    back exactly as the file holds it, mistake included, when `policy` still
+    carries it as the engine reads it. Every writer that loads the policy,
+    changes something else and saves (a package install, a retraction) goes
+    through here, and written as the engine reads it the misspelt key would
+    be gone: the rule would become "an allow on every row" as if somebody
+    had written that, and the finding and its alert would vanish. The
+    engine reads the stored form and the rewritten form the same way
+    (object_permissions.canonical_rule_key), so no decision changes; this
+    holds whatever DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS says, and with
+    it on it is also what keeps a stopped rule stopped.
+
+    A rule load_policy marked not_applied MUST be written in its stored
+    form: if that cannot be found again, nothing is written and ValueError
+    is raised. A rule that is not marked and has no stored form with a
+    serious finding is written as the engine reads it, as always.
+
+    `keep_stored_mistakes=False` is for replace_policy only: an operator's
+    own save, already checked, is written as given.
     """
     path = policy_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.tmp")
     payload = object_permissions.policy_to_dict(policy)
-    stopped = [index for index, rule in enumerate(policy.rules)
-               if rule.not_applied and rule.effect == "allow"]
-    if stopped:
-        as_stored = _stopped_rules_as_stored(base_dir)
+    if keep_stored_mistakes:
+        as_stored = _serious_rules_as_stored(base_dir)
+        keys = [object_permissions.canonical_rule_key(rule) for rule in payload["rules"]]
+        stopped = [index for index, rule in enumerate(policy.rules)
+                   if rule.not_applied and rule.effect == "allow"]
+        # Stopped rules first: each must get its stored form back.
         for index in stopped:
-            matches = as_stored.get(object_permissions.canonical_rule_key(payload["rules"][index]))
+            matches = as_stored.get(keys[index])
             if not matches:
                 raise ValueError(
                     f"Permission policy not saved: rule {index} is an allow that is not applied "
@@ -190,25 +206,37 @@ def save_policy(
                     "rule it came from could not be found again; fix or remove it first "
                     "(GET /permissions/status lists it)."
                 )
-            payload["rules"][index] = matches.pop(0) if len(matches) > 1 else matches[0]
+            payload["rules"][index] = matches.pop(0)
+        for index in range(len(keys)):
+            if index not in stopped and as_stored.get(keys[index]):
+                payload["rules"][index] = as_stored[keys[index]].pop(0)
 
     temp_path.write_text(_json_dump(payload))
     temp_path.replace(path)
     return path
 
 
-def _stopped_rules_as_stored(base_dir: Path | str) -> dict[str | None, list[Any]]:
-    """{the rule as the engine reads it: [the rule as the file holds it]} for
-    the stored allow rules with a serious finding."""
-    stored = read_stored_payload(base_dir)
+def _serious_rules_as_stored(base_dir: Path | str) -> dict[str | None, list[Any]]:
+    """{the rule as the engine reads it: [the rule as the file holds it, in
+    file order]} for the stored rules with a serious finding, allow or deny.
+    Empty when there is no stored policy or it cannot be judged."""
     found: dict[str | None, list[Any]] = {}
     try:
-        indexes = sorted(object_permissions.widened_allow_indexes(stored))
-    except Exception:  # noqa: BLE001 -- nothing found: the save is refused
-        return found
-    for index in indexes:
-        rule = stored["rules"][index]
-        found.setdefault(object_permissions.canonical_rule_key(rule), []).append(rule)
+        stored = read_stored_payload(base_dir)
+        if stored is None:
+            return found
+        indexes = sorted({
+            finding["index"]
+            for finding in object_permissions.stored_policy_findings(stored, fail_closed=False)
+            if finding["serious"] and finding["index"] is not None
+        })
+        for index in indexes:
+            rule = stored["rules"][index]
+            key = object_permissions.canonical_rule_key(rule)
+            if key is not None:
+                found.setdefault(key, []).append(rule)
+    except Exception:  # noqa: BLE001 -- nothing kept: a stopped rule then refuses the save
+        return {}
     return found
 
 
@@ -241,7 +269,7 @@ def replace_policy(
     kept = object_permissions.widened_findings_kept(stored, payload) if stored is not None else []
     if kept:
         raise object_permissions.WidenedRuleKeptError(kept)
-    save_policy(policy, base_dir=base_dir)
+    save_policy(policy, base_dir=base_dir, keep_stored_mistakes=False)
     return policy
 
 
