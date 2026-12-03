@@ -265,6 +265,55 @@ def test_restore_runtime_backup_can_prune_extra_runtime_files(tmp_path):
     assert (restored_data / "backups" / "keep-this.tar.gz").exists()
 
 
+def test_restore_runtime_backup_reports_what_it_changes_and_keeps_histories(tmp_path):
+    objects_dir, data_dir = make_runtime_tree(tmp_path)
+    backup = tmp_path / "runtime.tar.gz"
+    object_backup.create_runtime_backup(backup, objects_dir=objects_dir, data_dir=data_dir)
+
+    write_file(objects_dir / "site" / "home.py", "def GET(request): return {'edited': 1}\n")
+    write_file(objects_dir / "new" / "thing.py", "def GET(request): return {}\n")
+    changes_file = data_dir / "source_changes" / "site_home" / "changes.jsonl"
+    changes_file.write_text(changes_file.read_text() + '{"action":"source_update","version_id":2}\n')
+    write_file(data_dir / "record_changes" / "new" / "archive" / "changes-1.jsonl.gz", b"gz")
+
+    seen = []
+    object_backup.restore_runtime_backup(
+        backup,
+        objects_dir=objects_dir,
+        data_dir=data_dir,
+        overwrite=True,
+        prune_extra=True,
+        preserve=object_backup.is_package_restore_preserved,
+        on_change=lambda name, before, after: seen.append((name, before, after)),
+    )
+
+    # Only files whose bytes changed (or that are pruned: these two, and the
+    # tree's cache/temp files the archive leaves out) are reported.
+    by_name = {name: (before, after) for name, before, after in seen}
+    assert set(by_name) == {
+        "objects/new/thing.py",
+        "objects/site/home.py",
+        "objects/__pycache__/cached.pyc",
+        "objects/.secret.py",
+        "data/state/site_home/.state.tsv.tmp",
+    }
+    assert by_name["objects/new/thing.py"][1] is None
+    assert by_name["objects/site/home.py"][0] == b"def GET(request): return {'edited': 1}\n"
+    # The histories are kept as they are on disk: not rewound, not pruned.
+    assert "version_id\":2" in changes_file.read_text()
+    assert (data_dir / "record_changes" / "new" / "archive" / "changes-1.jsonl.gz").exists()
+
+
+def test_history_members_are_exactly_the_history_roots():
+    assert object_backup.is_history_member("data/versions/site_home/v1.txt")
+    assert object_backup.is_history_member("data/record_changes/notes/archive/changes-1.jsonl.gz")
+    assert object_backup.is_history_member("data/logs/site_home/log.tsv")
+    assert not object_backup.is_history_member("data/versions")
+    assert not object_backup.is_history_member("data/collections/notes/records.tsv")
+    assert not object_backup.is_history_member("data/permissions/policy.json")
+    assert not object_backup.is_history_member("objects/versions/x.py")
+
+
 def test_restore_runtime_backup_prune_requires_overwrite(tmp_path):
     objects_dir, data_dir = make_runtime_tree(tmp_path)
     backup = tmp_path / "runtime.tar.gz"

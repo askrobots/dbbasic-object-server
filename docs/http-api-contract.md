@@ -3449,6 +3449,14 @@ change rows. This is intentionally a whole-runtime rollback, not a selective
 package uninstall, and the restore path must live under the configured backup
 directory.
 
+It never rewinds a history. The permission audit log, the identity registry
+and every history store (`data/versions/`, `source_changes/`,
+`schema_versions/`, `record_changes/`, `package_changes/`, `file_changes/`,
+`logs/`) are kept as they are on disk, and the restore is added to each
+history it touches as a new entry naming the actor, the time and the
+snapshot; `history` in the response counts them. See
+[backup-restore.md](backup-restore.md#restore-points) for the full table.
+
 Response:
 
 ```json
@@ -3475,6 +3483,15 @@ Response:
   "from_change": {
     "change_id": "c77681de-5b1e-4a5e-adc9-16701ca230f5",
     "action": "installed"
+  },
+  "history": {
+    "source_versions": 2,
+    "source_changes": 1,
+    "schema_versions": 0,
+    "record_changes": 3,
+    "file_changes": 0,
+    "failed": 0,
+    "errors": []
   },
   "changes": {
     "requested": {

@@ -103,15 +103,38 @@ not an arbitrary package path. That package-scoped HTTP route
 is separate from full-runtime restore, which stays CLI-only. It calls
 `restore_runtime_backup(..., overwrite=True, prune_extra=True)` so files created
 by the package are removed if they were not present in the snapshot. Pruning is
-limited to known runtime roots such as `objects/`, `data/state/`,
-`data/logs/`, `data/collections/`, `data/schemas/`, and
-`data/source_changes/`, `data/package_changes/`, `data/file_changes/`;
-`data/backups/` is left alone. The permission audit log
-(`data/permissions/audit.jsonl` and its rotated segments) is kept as it is
-on disk: the rollback does not erase the record of what happened since the
-snapshot. So is the identity registry (`data/identity/users.tsv` and
-`accounts.tsv`): a user disabled, or a role removed, since the snapshot
-stays that way.
+limited to the runtime roots; `data/backups/` is left alone.
+
+A package restore rolls back the runtime, not the record of what happened.
+What it does to each runtime root:
+
+| Root | Package restore |
+| --- | --- |
+| `objects/` | rolled back to the snapshot (files added since are removed) |
+| `data/state/`, `data/files/`, `data/user_files/` | rolled back |
+| `data/collections/`, `data/schemas/` | rolled back |
+| `data/package_baselines/`, `data/reconciles/` | rolled back (they describe the installed packages) |
+| `data/permissions/policy.json` | rolled back |
+| `data/permissions/audit.jsonl` and its rotated segments | **kept** as on disk |
+| `data/identity/users.tsv`, `accounts.tsv` | **kept** as on disk: a user disabled, or a role removed, since the snapshot stays that way |
+| `data/versions/` (object source versions) | **kept**; the restore adds a version |
+| `data/source_changes/` | **kept**; the restore adds a `source_rollback`, `source_create` or `source_destroy` entry |
+| `data/schema_versions/` | **kept**; the restore adds a version |
+| `data/record_changes/` (and `archive/`) | **kept**; the restore adds a `create`/`update`/`delete` entry per row it changed |
+| `data/file_changes/` | **kept**; the restore adds a `file_create`/`file_update`/`file_delete` entry |
+| `data/package_changes/` | **kept**; the restore adds `restore_requested` and `rolled_back` |
+| `data/logs/` (object logs, rotated logs) | **kept** |
+
+Every entry the restore adds names who ran it (the actor), when, and the
+snapshot (`package_restore: {package_id, from_change_id, restore_point}` in a
+source or file change's `details`, and the message
+`Package restore: <id> rolled back to before change <change_id>` on versions
+and record changes). An object source the restore replaces or removes is
+saved as a version first when no version already holds it, so nothing the
+rollback overwrote is lost: it can be brought back with the usual source
+rollback. The response's `history` gives the counts of entries added and any
+that could not be written (`failed`, `errors`); the runtime is restored
+either way.
 
 ## Verify
 

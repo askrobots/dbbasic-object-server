@@ -10074,9 +10074,12 @@ def test_package_restore_api_restores_install_restore_point_and_prunes_new_files
     )
 
     assert status == 200
+    # The install's own entry was written after the snapshot; the rollback
+    # keeps it and adds itself on top.
     assert [change["action"] for change in history["changes"]] == [
         "rolled_back",
         "restore_requested",
+        "installed",
         "install_requested",
     ]
 

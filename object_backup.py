@@ -55,6 +55,22 @@ RUNTIME_DATA_FILES = (
     "identity/users.tsv",
     "identity/accounts.tsv",
 )
+# The runtime roots that are a record of what happened rather than the state
+# it left: per-object source versions and change logs, per-schema versions,
+# per-collection record change logs (and their gzip archives), the package
+# change log, per-object file change logs and object logs. A package
+# rollback keeps every one of them as it is on disk and records itself as a
+# new entry (object_server._record_package_restore_history); only a full
+# CLI restore (disaster recovery) writes them back from the archive.
+HISTORY_DATA_DIRS = (
+    "versions",
+    "source_changes",
+    "schema_versions",
+    "record_changes",
+    "package_changes",
+    "file_changes",
+    "logs",
+)
 USER_FILES_RECORDS_MEMBER = "data/collections/files/records.tsv"
 USER_FILES_PREFIX = "data/user_files/"
 SKIP_PARTS = {"__pycache__", ".git", ".venv", "node_modules"}
@@ -360,9 +376,24 @@ def is_identity_registry_member(name: str) -> bool:
     return name in {f"data/{member}" for member in RUNTIME_DATA_FILES}
 
 
+def is_history_member(name: str) -> bool:
+    """True for a file under one of HISTORY_DATA_DIRS (data/versions/...).
+
+    A package rollback keeps these as they are on disk: a history records
+    what happened since the snapshot, and the rollback is added to it as a
+    new entry instead of rewinding it.
+    """
+    parts = PurePosixPath(name).parts
+    return len(parts) >= 3 and parts[0] == "data" and parts[1] in HISTORY_DATA_DIRS
+
+
 def is_package_restore_preserved(name: str) -> bool:
     """What POST /packages/{id}/restore leaves as it is on disk."""
-    return is_permission_audit_member(name) or is_identity_registry_member(name)
+    return (
+        is_permission_audit_member(name)
+        or is_identity_registry_member(name)
+        or is_history_member(name)
+    )
 
 
 def restore_runtime_backup(
@@ -374,6 +405,7 @@ def restore_runtime_backup(
     prune_extra: bool = False,
     select: Sequence[str] | None = None,
     preserve: Callable[[str], bool] | None = None,
+    on_change: Callable[[str, bytes | None, bytes | None], None] | None = None,
 ) -> RestoreSummary:
     """Restore a runtime backup into explicit object and data directories.
 
@@ -385,6 +417,13 @@ def restore_runtime_backup(
     ``preserve``, when provided, names archive-relative files (e.g.
     "data/permissions/audit.jsonl") that keep their current contents: the
     archive's copy is not written and the file on disk is not pruned.
+
+    ``on_change``, when provided, is called as ``on_change(name, before,
+    after)`` just before a file whose contents the restore actually changes
+    is written or pruned: ``name`` is archive-relative, ``before`` is what is
+    on disk (None when nothing is) and ``after`` the archive's copy (None
+    when the file is pruned). Files rewritten with identical bytes are not
+    reported. Callers use it to add the restore to the histories.
     """
     if prune_extra and not overwrite:
         raise BackupRestoreError("prune_extra requires overwrite=True")
@@ -435,6 +474,7 @@ def restore_runtime_backup(
                 data_path,
                 keep_paths,
                 preserve=preserve,
+                on_change=on_change,
             )
 
         restored_files = 0
@@ -448,8 +488,13 @@ def restore_runtime_backup(
             extracted = archive.extractfile(member)
             if extracted is None:
                 raise BackupRestoreError(f"cannot read archive member: {member.name}")
+            payload = extracted.read()
+            if on_change is not None:
+                before = _current_bytes(destination)
+                if before != payload:
+                    on_change(member.name, before, payload)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            _write_restored_file(destination, extracted.read(), member)
+            _write_restored_file(destination, payload, member)
             restored_files += 1
             restored_bytes += member.size
 
@@ -523,6 +568,7 @@ def _prune_extra_runtime_paths(
     keep_paths: set[Path],
     *,
     preserve: Callable[[str], bool] | None = None,
+    on_change: Callable[[str, bytes | None, bytes | None], None] | None = None,
 ) -> tuple[int, int]:
     pruned_files = 0
     pruned_dirs = 0
@@ -545,6 +591,12 @@ def _prune_extra_runtime_paths(
             ):
                 continue
             if path.is_symlink() or path.is_file():
+                if on_change is not None and not path.is_symlink():
+                    on_change(
+                        (archive_root / path.relative_to(root).as_posix()).as_posix(),
+                        _current_bytes(path),
+                        None,
+                    )
                 path.unlink()
                 pruned_files += 1
                 continue
@@ -555,6 +607,13 @@ def _prune_extra_runtime_paths(
                     continue
                 pruned_dirs += 1
     return pruned_files, pruned_dirs
+
+
+def _current_bytes(path: Path) -> bytes | None:
+    """What a regular file holds now; None for nothing, a link or a directory."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    return path.read_bytes()
 
 
 def _iter_backup_members(

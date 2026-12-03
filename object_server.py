@@ -31,7 +31,7 @@ import urllib.request
 from collections import Counter, deque
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 import http_api_contract
@@ -6264,15 +6264,25 @@ async def _handle_package_restore(
             return
 
         restore_point = _restore_point_from_package_change(from_change)
+        restored_files: list[tuple[str, bytes | None, bytes | None]] = []
         restore_summary = object_backup.restore_runtime_backup(
             restore_point["path"],
             objects_dir=_primary_objects_dir(),
             data_dir=_data_dir(),
             overwrite=True,
             prune_extra=True,
-            # A rollback of the runtime, not of the record of who did what
-            # nor of who may sign in.
+            # A rollback of the runtime, not of the record of who did what,
+            # of who may sign in, nor of the histories: the restore is added
+            # to them below instead.
             preserve=object_backup.is_package_restore_preserved,
+            on_change=lambda name, before, after: restored_files.append((name, before, after)),
+        )
+        history = _record_package_restore_history(
+            restored_files,
+            package_id=package_id,
+            from_change=from_change,
+            restore_point=restore_point,
+            actor=_record_change_actor(headers),
         )
         requested_change = object_package_changes.append_package_change(
             package_id=package_id,
@@ -6283,6 +6293,7 @@ async def _handle_package_restore(
                 from_change,
                 restore_point,
                 restore=restore_summary.to_dict(),
+                history=history,
             ),
             base_dir=_data_dir(),
         )
@@ -6295,6 +6306,7 @@ async def _handle_package_restore(
                 from_change,
                 restore_point,
                 restore=restore_summary.to_dict(),
+                history=history,
             ),
             base_dir=_data_dir(),
         )
@@ -6345,6 +6357,7 @@ async def _handle_package_restore(
             "restore": restore_summary.to_dict(),
             "restore_point": restore_point,
             "from_change": from_change,
+            "history": history,
             "changes": {
                 "requested": requested_change,
                 "rolled_back": rolled_back_change,
@@ -6539,6 +6552,7 @@ def _package_restore_change_details(
     restore_point: Mapping[str, Any],
     *,
     restore: Mapping[str, Any] | None = None,
+    history: Mapping[str, Any] | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
     details: dict[str, Any] = {
@@ -6553,9 +6567,166 @@ def _package_restore_change_details(
     }
     if restore is not None:
         details["restore"] = dict(restore)
+    if history is not None:
+        details["history"] = dict(history)
     if error:
         details["error"] = error
     return details
+
+
+_RESTORE_HISTORY_MAX_ERRORS = 20
+
+
+def _record_package_restore_history(
+    restored_files: list[tuple[str, bytes | None, bytes | None]],
+    *,
+    package_id: str,
+    from_change: Mapping[str, Any],
+    restore_point: Mapping[str, Any],
+    actor: str,
+) -> dict[str, Any]:
+    """Add a package restore to the per-object histories it changed.
+
+    The restore keeps every history as it is on disk
+    (object_backup.HISTORY_DATA_DIRS); this appends what the restore itself
+    did, as the edit, rollback and destroy routes would have: who, when and
+    from which snapshot. An object source it replaced or removed is saved
+    as a version first when no version holds it, so nothing the rollback
+    overwrote is lost. Entries are additive and best effort, like the
+    routes' own change logs (the runtime is already restored); each one
+    that cannot be written is counted and named in ``errors``.
+    """
+    data_dir = Path(_data_dir())
+    objects_dir = Path(_primary_objects_dir())
+    correlation_id = object_correlation.current_correlation_id()
+    change_id = str(from_change.get("change_id") or "")
+    message = f"Package restore: {package_id} rolled back to before change {change_id}"
+    before_message = f"Before package restore: {package_id} (change {change_id})"
+    restore_ref = {
+        "package_id": package_id,
+        "from_change_id": change_id,
+        "restore_point": Path(str(restore_point.get("path") or "")).name,
+    }
+    counts = {
+        "source_versions": 0,
+        "source_changes": 0,
+        "schema_versions": 0,
+        "record_changes": 0,
+        "file_changes": 0,
+    }
+    errors: list[str] = []
+    failed = 0
+    versions: object_versions.VersionManager | None = None
+    schema_versions: object_schema_versions.SchemaVersionManager | None = None
+
+    for name, before, after in restored_files:
+        parts = PurePosixPath(name).parts
+        try:
+            if parts[0] == "objects":
+                try:
+                    object_id = object_namespace.object_id_from_path(
+                        objects_dir.joinpath(*parts[1:]), objects_dir,
+                    )
+                except ValueError:
+                    continue  # not an object source (a helper or data file)
+                versions = versions or object_versions.VersionManager(data_dir)
+                before_text = before.decode("utf-8") if before is not None else None
+                after_text = after.decode("utf-8") if after is not None else None
+                from_version: int | None = None
+                if before_text is not None:
+                    latest = versions.get_version(object_id)
+                    if latest is None or latest["content"] != before_text:
+                        from_version = versions.save_version(
+                            object_id, before_text, actor, before_message, correlation_id,
+                        )
+                        counts["source_versions"] += 1
+                    else:
+                        from_version = int(latest["version_id"])
+                if after_text is not None:
+                    version_id = versions.save_version(
+                        object_id, after_text, actor, message, correlation_id,
+                    )
+                    counts["source_versions"] += 1
+                    action = "source_rollback" if before_text is not None else "source_create"
+                else:
+                    assert from_version is not None
+                    version_id, action, from_version = from_version, "source_destroy", None
+                object_source_changes.append_source_change(
+                    object_id=object_id,
+                    action=action,
+                    version_id=version_id,
+                    from_version_id=from_version,
+                    actor=actor,
+                    message=message,
+                    correlation_id=correlation_id,
+                    details={"package_restore": restore_ref},
+                    base_dir=data_dir,
+                )
+                counts["source_changes"] += 1
+            elif parts[:2] == ("data", "schemas") and len(parts) == 3 and parts[2].endswith(".json"):
+                schema = parts[2][: -len(".json")]
+                schema_versions = schema_versions or object_schema_versions.SchemaVersionManager(data_dir)
+                latest = schema_versions.get_version(schema)
+                if before is not None and (latest is None or latest["content"] != before.decode("utf-8")):
+                    schema_versions.save_version(schema, before.decode("utf-8"), actor, before_message)
+                    counts["schema_versions"] += 1
+                if after is not None:
+                    schema_versions.save_version(schema, after.decode("utf-8"), actor, message)
+                    counts["schema_versions"] += 1
+            elif (
+                parts[:2] == ("data", "collections")
+                and len(parts) == 4
+                and parts[3] == "records.tsv"
+            ):
+                collection = parts[2]
+                before_rows = object_backup_index._parse_tsv_by_id(before)
+                after_rows = object_backup_index._parse_tsv_by_id(after)
+                for record_id in sorted(set(before_rows) | set(after_rows)):
+                    old_row = before_rows.get(record_id)
+                    new_row = after_rows.get(record_id)
+                    if old_row == new_row:
+                        continue
+                    action = "create" if old_row is None else "delete" if new_row is None else "update"
+                    try:
+                        object_record_changes.append_record_change(
+                            collection=collection,
+                            record_id=record_id,
+                            action=action,
+                            before=old_row,
+                            after=new_row,
+                            actor=actor,
+                            message=message,
+                            correlation_id=correlation_id,
+                            base_dir=data_dir,
+                        )
+                        counts["record_changes"] += 1
+                    except Exception as exc:  # one bad row must not hide the rest
+                        failed += 1
+                        if len(errors) < _RESTORE_HISTORY_MAX_ERRORS:
+                            errors.append(f"{name} {record_id}: {exc}")
+            elif parts[:2] == ("data", "files") and len(parts) >= 4:
+                object_file_changes.append_file_change(
+                    object_id=parts[2],
+                    action=(
+                        "file_delete" if after is None
+                        else "file_create" if before is None
+                        else "file_update"
+                    ),
+                    file_name="/".join(parts[3:]),
+                    file_size=len(after) if after is not None else None,
+                    actor=actor,
+                    message=message,
+                    correlation_id=correlation_id,
+                    details={"package_restore": restore_ref},
+                    base_dir=data_dir,
+                )
+                counts["file_changes"] += 1
+        except Exception as exc:  # additive and best effort: see docstring
+            failed += 1
+            if len(errors) < _RESTORE_HISTORY_MAX_ERRORS:
+                errors.append(f"{name}: {exc}")
+
+    return {**counts, "failed": failed, "errors": errors}
 
 
 def _try_append_package_restore_failure(
