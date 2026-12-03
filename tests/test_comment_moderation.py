@@ -436,3 +436,92 @@ def test_the_guestbook_count_opens_a_page_listing_the_pending_queue(guestbook):
     assert lines[1].startswith("  list profile_comments as mo: 3 row(s)"), lines
     for who in ("ann", "bob", "anon"):
         assert "Not available" in view_rows(guestbook, who, entry["path"])[1], who
+
+# =============================================================================
+# Upgrading a box that has the previous version of either package
+# =============================================================================
+
+# The commenters' rule's reason as app-worker 0.1.x shipped it. The installer
+# matches rules on everything but `reason` (object_packages._rule_merge_key),
+# so the rule's new reason is not a different rule: no retraction, no second
+# copy, and an upgraded box keeps this text until someone edits it.
+OLD_WORKER_REASON = (
+    "v1 guestbook posting is signed-in only (see schemas/profile_comments.json and "
+    "dbbasic-package.json for the deferred anonymous path); a commenter manages their own "
+    "comment, including its own pending/approved/rejected moves via the schema's guarded "
+    "transitions -- this is the same cross-user moderation gap app-forum documents: the "
+    "PROFILE owner cannot moderate someone ELSE's comment through this rule, only the "
+    "commenter can move their own")
+
+NEW_RULES = {"app-thread": ("thread_comments", {("role:moderator", ("update",))}),
+             "app-worker": ("profile_comments", {("role:moderator", ("read",)),
+                                                 ("role:moderator", ("update",))})}
+
+
+def _previous_version(package_id, root):
+    """The package as its previous version shipped its rules: copied, with the
+    moderator rules, the attention count and the app-nav dependency taken out
+    and the commenters' old reason put back."""
+    import shutil
+    shutil.copytree(PACKAGES / package_id, root / package_id)
+    collection, added = NEW_RULES[package_id]
+    rules_path = root / package_id / "permissions" / "rules.json"
+    payload = json.loads(rules_path.read_text())
+    payload["rules"] = [r for r in payload["rules"]
+                        if (r["principal"], tuple(r["actions"])) not in added
+                        or r.get("collection") != collection]
+    for rule in payload["rules"]:
+        if (package_id == "app-worker" and rule["principal"] == "registered"
+                and rule.get("collection") == "profile_comments"):
+            rule["reason"] = OLD_WORKER_REASON
+    rules_path.write_text(json.dumps(payload))
+    manifest_path = root / package_id / "dbbasic-package.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("attention")
+    manifest["dependencies"] = []
+    manifest_path.write_text(json.dumps(manifest))
+
+
+def _key(rule):
+    return object_packages._rule_merge_key(rule)
+
+
+@pytest.mark.parametrize("package_id", sorted(NEW_RULES))
+@pytest.mark.parametrize("recorded_baseline", [True, False])
+def test_reinstalling_over_the_previous_version_leaves_each_rule_once(
+        package_id, recorded_baseline, tmp_path):
+    old_root, data, objects = tmp_path / "old", tmp_path / "data", tmp_path / "objects"
+    objects.mkdir()
+    _previous_version(package_id, old_root)
+    object_packages.install_package(package_id, root=old_root, base_dir=data,
+                                    object_roots=[objects])
+    if not recorded_baseline:      # a box from before baselines recorded rules
+        import object_package_baselines
+        path = object_package_baselines.baseline_path(package_id, base_dir=data)
+        baseline = json.loads(path.read_text())
+        baseline.pop("permissions", None)
+        path.write_text(json.dumps(baseline))
+    collection, added = NEW_RULES[package_id]
+    live = object_permission_store.load_policy(data).rules
+    assert not [r for r in live if (r.principal, tuple(sorted(r.actions))) in added
+                and r.collection == collection]
+
+    for _ in range(2):             # the upgrade, then a reinstall of the same version
+        result = object_packages.install_package(
+            package_id, root=PACKAGES, base_dir=data, object_roots=[objects],
+            allow_replace=True)
+        assert result["permission_retractions"] == []
+
+    live = object_permission_store.load_policy(data).rules
+    mine = [r for r in live if r.package == package_id]
+    assert len({_key(r) for r in mine}) == len(mine)                  # no duplicates
+    shipped_rules = json.loads(
+        (PACKAGES / package_id / "permissions" / "rules.json").read_text())["rules"]
+    assert sorted(_key(object_permissions.rule_from_dict(r)) for r in shipped_rules) == \
+        sorted(_key(r) for r in mine)                                 # nothing left over
+    assert {(r.principal, tuple(sorted(r.actions))) for r in mine
+            if r.collection == collection} >= added
+    if package_id == "app-worker":
+        [commenters] = [r for r in mine if r.principal == "registered"
+                        and r.collection == "profile_comments"]
+        assert commenters.reason == OLD_WORKER_REASON
