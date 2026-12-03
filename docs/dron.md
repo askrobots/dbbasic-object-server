@@ -114,6 +114,10 @@ lists them.
 
 The JSON Schema says what is well formed. The replay says what the engine
 does with it. Neither alone is the definition.
+[dron-write-semantics.md](dron-write-semantics.md) writes out what the engine
+does with one create, update or delete: the order of every check that can
+refuse it, which refusal wins, and what each refusal answers, every statement
+pinned by a test.
 
 ## Versioning
 

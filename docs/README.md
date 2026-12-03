@@ -95,6 +95,10 @@ flowchart TB
 - [dron.md](dron.md) — DRON 0.1, the portable description of an app's data and
   rules (collections, manifest, permissions), with the JSON Schema files in
   `dron/` that define it and the tests that keep them true to the loaders.
+- [dron-write-semantics.md](dron-write-semantics.md) — what the engine does
+  with one create, update or delete: the order of its checks, which refusal
+  wins, what a refusal leaves behind, blanks, derived values and clocks, and
+  the open questions found writing it down.
 - [box-to-box-exchange.md](box-to-box-exchange.md) — how one company's box
   sends signed business documents (orders, confirmations, invoices, credit
   notes, remittances, goods receipts) to another's: phase 0 is built
