@@ -352,6 +352,15 @@ it goes away in a later release. To serve without enforcement on purpose,
 set `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` and
 `DBBASIC_ENABLE_PERMISSION_AUDIT=true`.
 
+**Requiring enforcement.** A hosted, multi-user box should set
+`DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true`. The server then refuses to
+start unless the mode is `enforced` (`off` and `audit` both refuse), with
+one line: `Refusing to start: DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true and
+permission enforcement is off; set DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true.`
+It is opt-in and changes nothing unset. Like the admin-token refusal it is
+checked in the ASGI lifespan, so a server run with the lifespan turned off
+(`uvicorn --lifespan off`) skips it.
+
 `DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT` no longer does anything (it
 used to force enforcement despite the readiness checks, which is now what
 always happens); the server says so at startup. Remove it.

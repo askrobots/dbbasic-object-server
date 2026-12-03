@@ -141,3 +141,57 @@ def test_healthy_server_has_no_alerts_and_starts(tmp_path, monkeypatch):
     status, _, payload = request("/admin/status", headers=[("authorization", f"Token {TOKEN}")])
     assert status == 200 and payload["alerts"] == []
     assert run_lifespan()[0]["type"] == "lifespan.startup.complete"
+
+
+# --- DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT -----------------------------------
+# A hosted, multi-user box must never come up with enforcement off. The flag
+# is opt-in: unset, a box with enforcement off or in audit starts as before.
+
+@pytest.fixture
+def requirable(no_token, monkeypatch):
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", TOKEN)
+    monkeypatch.delenv(object_server.PERMISSION_ENFORCEMENT_ENV)
+    monkeypatch.delenv(object_server.PERMISSION_AUDIT_ENV, raising=False)
+    monkeypatch.delenv(object_server.REQUIRE_PERMISSION_ENFORCEMENT_ENV, raising=False)
+    return no_token
+
+
+@pytest.mark.parametrize("mode", ["off", "audit"])
+def test_required_enforcement_refuses_to_start_unless_enforced(requirable, monkeypatch, caplog,
+                                                               capsys, mode):
+    if mode == "audit":
+        monkeypatch.setenv(object_server.PERMISSION_AUDIT_ENV, "true")
+    monkeypatch.setenv(object_server.REQUIRE_PERMISSION_ENFORCEMENT_ENV, "1")
+    with caplog.at_level(logging.ERROR):
+        sent = run_lifespan()
+    assert sent[0]["type"] == "lifespan.startup.failed"
+    message = sent[0]["message"]
+    assert message.startswith("Refusing to start:") and "\n" not in message
+    assert object_server.REQUIRE_PERMISSION_ENFORCEMENT_ENV in message
+    assert f"enforcement is {mode}" in message
+    assert f"{object_server.PERMISSION_ENFORCEMENT_ENV}=true" in message
+    assert any("Refusing to start" in r.getMessage() for r in caplog.records)
+    assert "ERROR" in capsys.readouterr().err
+
+
+def test_required_enforcement_refuses_an_enforcement_flag_that_is_not_true(requirable, monkeypatch):
+    monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "ture")
+    monkeypatch.setenv(object_server.REQUIRE_PERMISSION_ENFORCEMENT_ENV, "true")
+    assert run_lifespan()[0]["type"] == "lifespan.startup.failed"
+
+
+def test_required_enforcement_starts_when_enforced(requirable, monkeypatch):
+    monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
+    monkeypatch.setenv(object_server.REQUIRE_PERMISSION_ENFORCEMENT_ENV, "true")
+    assert run_lifespan()[0]["type"] == "lifespan.startup.complete"
+
+
+@pytest.mark.parametrize("required", [None, "false", "0"])
+@pytest.mark.parametrize("mode", ["off", "audit"])
+def test_without_the_requirement_off_and_audit_start_as_before(requirable, monkeypatch,
+                                                               required, mode):
+    if mode == "audit":
+        monkeypatch.setenv(object_server.PERMISSION_AUDIT_ENV, "true")
+    if required is not None:
+        monkeypatch.setenv(object_server.REQUIRE_PERMISSION_ENFORCEMENT_ENV, required)
+    assert run_lifespan()[0]["type"] == "lifespan.startup.complete"

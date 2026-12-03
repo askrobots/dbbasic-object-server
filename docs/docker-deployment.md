@@ -250,6 +250,14 @@ no longer runs the container unenforced; to do that on purpose, set
 `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` (and
 `DBBASIC_ENABLE_PERMISSION_AUDIT=true` to watch decisions).
 
+A hosted, multi-user deployment should set
+`DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true` in `.env` as well: the
+container then refuses to start (one `Refusing to start: ...` line in the
+log, and uvicorn exits) unless `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true`;
+audit mode alone refuses too. A lost or mistyped enforcement flag then
+stops the container instead of serving every customer unfenced. Unset, it
+changes nothing.
+
 Details: [`single-vm-deployment.md`](single-vm-deployment.md#user-objects-and-external-identity)
 and [`permissions-model.md`](permissions-model.md#identity-sources).
 

@@ -359,6 +359,13 @@ remove it. To run without enforcement on purpose, leave
 `DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=false` and use
 `DBBASIC_ENABLE_PERMISSION_AUDIT=true` to watch decisions.
 
+A hosted, multi-user box should also set
+`DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true`: the server then refuses to
+start, with a one-line `Refusing to start: ...` error, unless
+`DBBASIC_ENABLE_PERMISSION_ENFORCEMENT=true` (audit alone refuses too), so a
+lost or mistyped enforcement flag cannot bring the box up open. Unset, it
+changes nothing.
+
 `DBBASIC_PERMISSION_TRUST_HEADERS=true` is only appropriate when a trusted proxy
 or auth gateway strips client-supplied identity headers and writes fresh
 `X-DBBASIC-*` headers itself.

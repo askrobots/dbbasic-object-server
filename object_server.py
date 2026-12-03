@@ -132,6 +132,8 @@ PERMISSION_ENFORCEMENT_ENV = "DBBASIC_ENABLE_PERMISSION_ENFORCEMENT"
 PERMISSION_UNREADY_ENFORCEMENT_ENV = "DBBASIC_ALLOW_UNREADY_PERMISSION_ENFORCEMENT"
 # Explicit "yes, start even though the enforcement I asked for is blocked".
 ALLOW_BLOCKED_ENFORCEMENT_START_ENV = "DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT"
+# A hosted, multi-user box sets this so it can never come up with enforcement off.
+REQUIRE_PERMISSION_ENFORCEMENT_ENV = "DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT"
 PERMISSION_AUDIT_ENV = "DBBASIC_ENABLE_PERMISSION_AUDIT"
 PERMISSION_TRUST_HEADERS_ENV = "DBBASIC_PERMISSION_TRUST_HEADERS"
 REQUIRE_KNOWN_IDENTITY_USERS_ENV = "DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS"
@@ -14933,6 +14935,11 @@ def _note_blocked_permission_enforcement() -> str | None:
     """At boot: say what enforcement is doing. Returns the message when the
     server must refuse to start, else None.
 
+    DBBASIC_REQUIRE_PERMISSION_ENFORCEMENT=true refuses to start unless the
+    mode is "enforced" (audit and off both refuse): a hosted, multi-user
+    box sets it so a lost or mistyped enforcement flag cannot bring it up
+    open. Unset, nothing changes.
+
     The only refusal left is enforcement without an admin token: the token
     is the way in for every other problem (a corrupt policy, an unreadable
     identity store, no sign-in path), and nothing else works when the policy
@@ -14941,6 +14948,14 @@ def _note_blocked_permission_enforcement() -> str | None:
     of them (with DBBASIC_ALLOW_START_WITH_BLOCKED_ENFORCEMENT) hears here
     that it is now enforced.
     """
+    if _env_enabled(REQUIRE_PERMISSION_ENFORCEMENT_ENV) and _permission_mode() != "enforced":
+        refusal = (
+            f"Refusing to start: {REQUIRE_PERMISSION_ENFORCEMENT_ENV}=true and permission "
+            f"enforcement is {_permission_mode()}; set {PERMISSION_ENFORCEMENT_ENV}=true."
+        )
+        _LOG.error(refusal)
+        print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
+        return refusal
     if _env_enabled(PERMISSION_UNREADY_ENFORCEMENT_ENV):
         print(
             f"[dbbasic] {PERMISSION_UNREADY_ENFORCEMENT_ENV} is no longer needed: requested "
