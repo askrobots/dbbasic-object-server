@@ -67,7 +67,25 @@ BASELINE_ENV = "DBBASIC_DIFFERENTIAL_BASELINE"
 # installing app-nav registers nav entries / attention sources of packages
 # installed before it (25 responses changed, all from those two; recorded in
 # the commit messages of db9b96c and 4992704). 143d5c1 passed up to 9f84876.
-DEFAULT_BASELINE = "3cc9672"
+# Moved to 21ae8b6 (on the public main branch) after the permission-enforcement
+# series. Against 3cc9672 the session differed in 102 of 2,276 responses, every
+# one from a change whose commit message says it was meant (CHANGELOG: "A server
+# asked to enforce permissions could quietly stop enforcing them", 2026-12-02):
+#   - 66: /permissions/status and /identity gained fields (permissions.mode,
+#     ae847aa; identity_source_configured / identity_source_refused, 31c2b9c;
+#     the unready-override warning now says it does nothing, c7a7372; the
+#     readiness blockers when the policy file is gone, 0b75c1c);
+#   - 6: a record asked for by id that the caller may not read answers 404
+#     like a missing one, was 403 (193e698);
+#   - 27: while the policy file is invalid, everyone but the admin token gets
+#     503 permission_policy_unavailable (was 500, 67849ee), and the admin
+#     token's own requests answer or report the problem instead of crashing
+#     (1faa042; its audit rows now carry the admin decision);
+#   - 2: a policy file that is removed denies non-admins (was: served every
+#     record), 0b75c1c;
+#   - 1: search over a broken schema file answers 503 (was an uncaught
+#     ValueError), 41d01ff.
+DEFAULT_BASELINE = "21ae8b6"
 
 # An instant: ISO-8601 with or without fraction and zone, or the compact
 # form backup file names use (20261129T040600910545Z). Each thing masked is a
