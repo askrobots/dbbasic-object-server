@@ -40,15 +40,102 @@ def redact_record(
     roots: Iterable[Path] | None = None,
 ) -> dict[str, Any]:
     """Return ``record`` with schema-hidden fields removed."""
-    fields = _schema_field_map(collection, base_dir=base_dir, roots=roots)
-    if not fields:
-        return dict(record)
-
+    constrained = _redaction_plan(collection, base_dir=base_dir, roots=roots)
     visible = dict(record)
-    for name, field in fields.items():
-        if field_access(field, subject=subject, policy=policy, record=record) == HIDDEN:
+    for name, entries, default in constrained:
+        if _resolve_access(entries, default, subject=subject, policy=policy,
+                           record=record) == HIDDEN:
             visible.pop(name, None)
     return visible
+
+
+# (str(base_dir), collection) -> (the schema object the plan was parsed from,
+# the plan or the ValueError parsing raised). There is no invalidation here:
+# object_schemas.get_schema returns the SAME object for as long as the schema
+# file has the stat it was read under and a new one after any change, so an
+# entry is used only while `get_schema` still hands back the object it was
+# built from. A schema that object_schemas does not cache (derived, or read
+# inside its racy window) is a new object on every call and is parsed every
+# time, as before.
+_REDACTION_PLANS: dict[tuple[str, str], tuple[Any, Any]] = {}
+_REDACTION_PLANS_MAX = 512
+
+
+def _redaction_plan(
+    collection: str,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> list[tuple[str, list[tuple[str, str]], str | None]]:
+    """(name, principal entries, default) for every schema field that
+    declares permissions, in schema order: what ``redact_record`` asks about
+    per row, parsed once per schema instead of once per row (a 1,000-row
+    attention count parsed every field's permissions 1,000 times).
+
+    Raises what parsing raised, every time, exactly as the per-row parse
+    did: a schema with a malformed ``permissions`` redacts nothing and
+    refuses (callers fail closed on ValueError)."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir, roots=roots)
+    except object_schemas.SchemaNotFoundError:
+        return []
+    try:
+        key = (str(base_dir), collection)
+        entry = _REDACTION_PLANS.get(key)
+    except TypeError:
+        key, entry = None, None
+    if entry is not None and entry[0] is schema:
+        plan = entry[1]
+    else:
+        try:
+            plan = _parse_redaction_plan(schema)
+        except ValueError as exc:
+            plan = exc
+        if key is not None:
+            if len(_REDACTION_PLANS) >= _REDACTION_PLANS_MAX:
+                _REDACTION_PLANS.clear()
+            _REDACTION_PLANS[key] = (schema, plan)
+    if isinstance(plan, ValueError):
+        raise ValueError(*plan.args)
+    return plan
+
+
+def _parse_redaction_plan(schema: Mapping[str, Any]) -> list[tuple[str, list[tuple[str, str]], str | None]]:
+    fields = schema.get("fields", [])
+    if not isinstance(fields, list):
+        return []
+    by_name = {
+        field["name"]: field
+        for field in fields
+        if isinstance(field, Mapping) and isinstance(field.get("name"), str)
+    }
+    plan = []
+    for name, field in by_name.items():
+        entries, default = _permission_entries(
+            field.get("permissions"), field_name=str(field.get("name", "")))
+        if entries or default is not None:
+            plan.append((name, entries, default))
+    return plan
+
+
+def _resolve_access(
+    entries: list[tuple[str, str]],
+    default: str | None,
+    *,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+    record: Mapping[str, Any] | None,
+) -> str | None:
+    if not entries and default is None:
+        return None
+    matches = [
+        access
+        for principal, access in entries
+        if object_permissions.principal_matches(principal, subject, policy, record=record)
+    ]
+    if matches:
+        return min(matches, key=lambda access: _ACCESS_RANK[access])
+    return default
 
 
 def denied_write_fields(
@@ -94,17 +181,7 @@ def field_access(
     """
     permissions = field.get("permissions")
     entries, default = _permission_entries(permissions, field_name=str(field.get("name", "")))
-    if not entries and default is None:
-        return None
-
-    matches = [
-        access
-        for principal, access in entries
-        if object_permissions.principal_matches(principal, subject, policy, record=record)
-    ]
-    if matches:
-        return min(matches, key=lambda access: _ACCESS_RANK[access])
-    return default
+    return _resolve_access(entries, default, subject=subject, policy=policy, record=record)
 
 
 def _schema_field_map(
