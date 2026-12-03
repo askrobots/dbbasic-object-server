@@ -2875,6 +2875,46 @@ def _verdict(status: dict[str, Any]) -> str:
             f"UDP {status['udp']}; warm parents {status['warm_parents']['status']}")
 
 
+def _not_the_service_user(status: dict[str, Any], uid: int, groups: set[int], socket_info: Any) -> bool:
+    """True when ``--status`` found no launcher only because of who ran it.
+    The launcher answers the server's uid alone and its socket is
+    root:<server group> 0660 in a 0750 directory, so root (or any other
+    user) sees "no launcher" on a host where the server itself is served.
+    ``socket_info`` is the socket's stat result, PermissionError when this
+    user may not even look, or None when there is no socket."""
+    import stat as stat_module
+
+    if status["available"] or status["mode"] == UNSAFE_DEV or status["uid_separation"]:
+        return False
+    if isinstance(socket_info, PermissionError):
+        return True
+    if socket_info is None or not stat_module.S_ISSOCK(socket_info.st_mode):
+        return False
+    return uid == 0 and socket_info.st_gid != 0 or uid != 0 and socket_info.st_gid not in groups
+
+
+def _status_for_operator() -> dict[str, Any]:
+    """isolation_status() plus the verdict line ``--status`` prints. Run by
+    someone other than the service user, a missing launcher answer says
+    nothing about the server, so the verdict says to run it as that user
+    instead of REFUSED. ``available`` (the exit status) is unchanged."""
+    status = isolation_status()
+    status["verdict"] = _verdict(status)
+    if not status["available"] and hasattr(os, "getuid"):
+        try:
+            socket_info: Any = os.stat(status["launcher_socket"])
+        except PermissionError as exc:
+            socket_info = exc
+        except OSError:
+            socket_info = None
+        if _not_the_service_user(status, os.getuid(), {os.getgid(), *os.getgroups()}, socket_info):
+            status["verdict"] = (
+                "cannot tell as this user: run this as the service user (docker compose exec -u dbbasic ..., "
+                "or sudo -u dbbasic ...). The sandbox launcher answers only the server's own user, and this "
+                f"is uid {os.getuid()}, so the result above says nothing about whether user objects run")
+    return status
+
+
 if __name__ == "__main__":
     if "--worker" in sys.argv[1:]:
         # Leave without interpreter teardown once the answer is sent: nothing
@@ -2890,8 +2930,7 @@ if __name__ == "__main__":
     if "--status" in sys.argv[1:]:
         # Operator check: can this host run user objects? Exit 0 = yes.
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        status = isolation_status()
-        status["verdict"] = _verdict(status)
+        status = _status_for_operator()
         print(json.dumps(status, indent=2))
         raise SystemExit(0 if status["available"] else 1)
     print("usage: python object_sandbox.py --worker | --status", file=sys.stderr)

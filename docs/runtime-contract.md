@@ -347,7 +347,9 @@ automatically where the wall is missing.
 `python object_sandbox.py --status` (run it as the server user: `sudo -u
 dbbasic ...`, or `docker compose exec -u dbbasic ...`) prints the verdict and
 each layer: `uid_separation`, `sandbox_uid`, `network_namespace`,
-`landlock_abi`, `udp`, and the reason when refused. `GET /admin/status`
+`landlock_abi`, `udp`, and the reason when refused. Run as root or any other
+user it cannot reach the launcher: the verdict then says to run it as the
+service user, and the exit status is still 1. `GET /admin/status`
 reports the same under `capabilities.user_code_isolation`, and the server and
 daemon print the verdict at startup.
 

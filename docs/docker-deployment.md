@@ -368,6 +368,12 @@ The `verdict` line says whether user objects run and how: the sandbox uid,
 whether each worker has its own network namespace, the Landlock ABI, and
 whether UDP is controlled.
 
+The `-u dbbasic` matters. The launcher answers only the server's own user, so
+the same command as root (the default for `docker compose exec`) cannot see
+it. The verdict then reads `cannot tell as this user: run this as the service
+user (docker compose exec -u dbbasic ...` rather than `REFUSED`, and the
+command still exits 1: it has not checked anything.
+
 ### How the container starts
 
 The container starts as root, and the entrypoint
