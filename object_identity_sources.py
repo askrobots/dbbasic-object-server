@@ -87,6 +87,10 @@ POSITIVE_CACHE_ENV = "DBBASIC_IDENTITY_CACHE_TTL_SECONDS"
 # it is also how long a revoked token keeps working unless the upstream calls
 # POST /admin/identity/sources/forget.
 POSITIVE_CACHE_SECONDS = 30.0
+# The ceiling on any cached answer, whatever the setting says (a larger one
+# is clamped, with a startup warning) and whatever the upstream's answer
+# says (nothing in it is read as a lifetime).
+MAX_CACHE_SECONDS = 60.0
 NEGATIVE_CACHE_SECONDS = 10.0
 # The cache is bounded: a stream of random tokens can only ever occupy this
 # many entries (expired ones go first, then the oldest).
@@ -391,6 +395,8 @@ class HttpVerifySource:
     )
 
     def __post_init__(self) -> None:
+        self.positive_ttl = _clamped_ttl(self.positive_ttl, POSITIVE_CACHE_SECONDS)
+        self.negative_ttl = _clamped_ttl(self.negative_ttl, NEGATIVE_CACHE_SECONDS)
         loopback = check_transport(self.url)
         if self.secret and not _SECRET_RE.fullmatch(self.secret):
             raise ValueError(
@@ -495,6 +501,8 @@ class HttpVerifySource:
     def _store(self, key: str, principal: Principal | None, generation: int | None = None) -> None:
         now = self.clock()
         ttl = self.positive_ttl if principal is not None else self.negative_ttl
+        # Again here: the fields are plain attributes and can be changed later.
+        ttl = _clamped_ttl(ttl, 0.0)
         with self._lock:
             if generation is not None and generation != self._generation:
                 return  # a forget happened while this lookup was in flight
@@ -555,17 +563,45 @@ def _source_from_env(verify_url: str) -> HttpVerifySource:
     )
 
 
-def positive_cache_seconds() -> float:
+def _clamped_ttl(value: Any, fallback: float) -> float:
+    """A cache lifetime in [0, MAX_CACHE_SECONDS]; `fallback` for nonsense."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return fallback
+    return float(min(max(value, 0.0), MAX_CACHE_SECONDS))
+
+
+def _configured_cache_seconds() -> float | None:
+    """The setting as a number, or None when unset or not a usable number."""
     raw = os.environ.get(POSITIVE_CACHE_ENV, "").strip()
     if not raw:
-        return POSITIVE_CACHE_SECONDS
+        return None
     try:
         value = float(raw)
     except ValueError:
-        return POSITIVE_CACHE_SECONDS
-    if value != value or value < 0 or value > 3600:
-        return POSITIVE_CACHE_SECONDS
+        return None
+    if value != value or value < 0:
+        return None
     return value
+
+
+def positive_cache_seconds() -> float:
+    """DBBASIC_IDENTITY_CACHE_TTL_SECONDS, default 30, clamped to 60."""
+    value = _configured_cache_seconds()
+    if value is None:
+        return POSITIVE_CACHE_SECONDS
+    return min(value, MAX_CACHE_SECONDS)
+
+
+def cache_ttl_warning() -> str | None:
+    """A sentence for startup when the configured lifetime was clamped."""
+    value = _configured_cache_seconds()
+    if value is None or value <= MAX_CACHE_SECONDS:
+        return None
+    return (
+        f"{POSITIVE_CACHE_ENV}={os.environ.get(POSITIVE_CACHE_ENV, '').strip()} is above the "
+        f"{int(MAX_CACHE_SECONDS)} s ceiling; verified identities are cached for "
+        f"{int(MAX_CACHE_SECONDS)} s."
+    )
 
 
 def forget(token_hash: str | None = None) -> int:

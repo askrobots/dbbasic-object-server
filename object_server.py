@@ -17255,7 +17255,8 @@ def _note_identity_sources() -> None:
     refused (plain http to a remote host, no shared secret for a remote host,
     no audience): it is not used, so its users cannot sign in, and the reason
     belongs in the log rather than in a stream of anonymous requests. The
-    message never contains the secret. Never raises."""
+    message never contains the secret. Also warn when the cache lifetime
+    setting was clamped to its 60 s ceiling. Never raises."""
     try:
         error = object_identity_sources.configuration_error()
     except Exception as exc:  # noqa: BLE001
@@ -17264,6 +17265,18 @@ def _note_identity_sources() -> None:
         message = f"Identity source refused, none is in use: {error}"
         _LOG.error(message)
         print(f"[dbbasic] ERROR: {message}", file=sys.stderr)
+        return
+    try:
+        warning = (
+            object_identity_sources.cache_ttl_warning()
+            if object_identity_sources.configured_sources()
+            else None
+        )
+    except Exception:  # noqa: BLE001
+        warning = None
+    if warning:
+        _LOG.warning(warning)
+        print(f"[dbbasic] WARNING: {warning}", file=sys.stderr)
 
 
 def _note_user_code_isolation() -> None:

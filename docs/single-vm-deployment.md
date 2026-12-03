@@ -180,7 +180,7 @@ DBBASIC_ENABLE_USER_SOURCE_WRITES=false
 # DBBASIC_IDENTITY_VERIFY_SECRET=<random, 16+ visible characters>
 # Roles the verifier may confer (default: none; admin names never).
 # DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES=viewer,editor
-# Seconds a verified token is trusted before re-asking (default 30). The app
+# Seconds a verified token is trusted before re-asking (default 30, at most 60). The app
 # can also POST /admin/identity/sources/forget (admin token) on revocation.
 # DBBASIC_IDENTITY_CACHE_TTL_SECONDS=30
 DBBASIC_ENABLE_FILE_WRITES=false

@@ -683,7 +683,8 @@ timeout, a body over 64 KiB) means "could not check" and the caller gets
 `503`. Answers are cached, keyed by a SHA-256 of the header
 value -- raw tokens are never stored or logged -- in a cache bounded to 4,096
 entries: positive answers for `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (default
-30, at most 3600), a definite refusal (401, 403, or a 200 that is not a valid
+30; a larger value than 60 is clamped to 60 with a `WARNING` at startup, and
+nothing in the upstream's answer extends it), a definite refusal (401, 403, or a 200 that is not a valid
 principal) for 10 s. The lookup runs in a thread before routing so a slow
 upstream never blocks the event loop.
 
@@ -907,7 +908,7 @@ without ending them, so fixing the row restores them.
 Users from an identity source (above) have no local session and no stored
 roles here: their roles are the upstream's latest answer (less anything
 outside `DBBASIC_IDENTITY_VERIFY_ALLOWED_ROLES`), trusted for
-`DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s by default, at most 3600), or
+`DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s by default, never more than 60), or
 until `POST /admin/identity/sources/forget` drops it. That TTL is the bound on
 a role the upstream removed. A local row for the same id refuses them unless it
 is linked to the source (`identity_source`, above). A linked row that is disabled,

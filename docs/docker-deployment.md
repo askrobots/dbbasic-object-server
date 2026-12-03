@@ -233,7 +233,8 @@ their own tokens:
   endpoint may confer (e.g. `viewer,editor`). Default: none. Admin role
   names are never conferred, listed or not.
 - `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` -- how long a verified token is
-  trusted before the verify service is asked again. Default `30`. Lower it
+  trusted before the verify service is asked again. Default `30`, at most
+  `60` (a larger value is clamped, with a startup warning). Lower it
   for faster revocation, or have the app call
   `POST /admin/identity/sources/forget` when it revokes a token. While the
   verify service is down, requests carrying a token get `503` + `Retry-After`.

@@ -848,6 +848,51 @@ def test_a_linked_remote_user_disabled_here_is_refused(box):
     assert request("/identity", headers=tok("tok-user-1"))[2]["subject"]["user_id"] is None
 
 
+# --- the cache lifetime ceiling ---------------------------------------------------
+
+
+@pytest.mark.parametrize("raw, expected", [("60", 60.0), ("61", 60.0), ("3600", 60.0),
+                                           ("1e9", 60.0), ("inf", 60.0), ("45", 45.0),
+                                           ("0", 0.0), ("-5", 30.0), ("nan", 30.0)])
+def test_a_configured_cache_lifetime_is_clamped_to_60(monkeypatch, stub, raw, expected):
+    monkeypatch.setenv(object_identity_sources.POSITIVE_CACHE_ENV, raw)
+    [source], _ = _env_source(monkeypatch, stub.url)
+    assert source.positive_ttl == expected
+
+
+def test_a_clamped_lifetime_warns_at_startup(monkeypatch, stub, capsys):
+    monkeypatch.setenv(object_identity_sources.POSITIVE_CACHE_ENV, "3600")
+    _env_source(monkeypatch, stub.url)
+    object_server._note_identity_sources()
+    err = capsys.readouterr().err
+    assert "WARNING" in err and object_identity_sources.POSITIVE_CACHE_ENV in err and "60 s" in err
+    monkeypatch.setenv(object_identity_sources.POSITIVE_CACHE_ENV, "60")
+    _env_source(monkeypatch, stub.url)
+    object_server._note_identity_sources()
+    assert "WARNING" not in capsys.readouterr().err
+
+
+def test_no_cached_answer_outlives_60_seconds(stub, monkeypatch):
+    """Not a constructor argument, not a later attribute change, not the upstream's say-so."""
+    monkeypatch.setitem(TOKENS, "tok-long", {"user_id": 8, "cache_ttl": 86400, "expires_in": 86400,
+                                              "max_age": 86400})
+    now = [1000.0]
+    source = object_identity_sources.HttpVerifySource(
+        url=stub.url, audience=AUDIENCE, positive_ttl=3600, negative_ttl=3600,
+        clock=lambda: now[0],
+    )
+    assert source.positive_ttl == 60.0 and source.negative_ttl == 60.0
+    source.positive_ttl = 10_000  # changed after construction
+    headers = {"authorization": "Token tok-long"}
+    assert source.resolve(headers).user_id == "8"
+    now[0] += 59
+    source.resolve(headers)
+    assert stub.calls == 1
+    now[0] += 2
+    source.resolve(headers)
+    assert stub.calls == 2
+
+
 # --- per-user objects ---------------------------------------------------------
 
 HELLO = "def GET(request):\n    return {'hello': 'v1'}\n"
