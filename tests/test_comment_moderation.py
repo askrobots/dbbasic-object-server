@@ -265,3 +265,174 @@ def test_the_count_opens_a_page_listing_the_pending_queue(thread):
         assert "Not available" in view_rows(thread, who, entry["path"])[1], who
     assert view_rows(thread, "admin", entry["path"])[1].startswith(
         "  list thread_comments as admin: 3 row(s)")
+
+# =============================================================================
+# profile_comments (app-worker)
+# =============================================================================
+
+GUESTBOOK = "/collections/profile_comments/records"
+
+
+@pytest.fixture()
+def guestbook():
+    with Sandbox(["app-worker"]) as box:
+        box.add_user("ann")
+        box.add_user("bob")
+        box.add_user("mo", roles=["moderator"])
+        box.add_user("bot", roles=["moderator"])
+        status, body = box.call("admin", "POST", "/collections/profiles/records",
+                                {"owner_id": "pat", "display_name": "Pat", "slug": "pat"})
+        assert status == 201, body
+        box.profile_id = body["record"]["id"]
+        box.ids = {}
+        # Every comment lands pending, over the API, as its author wrote it.
+        for name, author, text in (("wait", "ann", "please approve"),
+                                   ("wait2", "ann", "me too"),
+                                   ("mine", "mo", "mo's own")):
+            status, body = box.call(author, "POST", GUESTBOOK,
+                                    {"profile_id": box.profile_id, "content": text})
+            assert status == 201 and body["record"]["status"] == "pending", body
+            box.ids[name] = body["record"]["id"]
+        yield box
+
+
+def _path(box, name):
+    return f"{GUESTBOOK}/{box.ids[name]}"
+
+
+def _row(box, name):
+    return _stored(box, "profile_comments", box.ids[name])
+
+
+def test_a_moderator_lists_the_pending_guestbook_queue(guestbook):
+    status, body = guestbook.call("mo", "GET", f"{GUESTBOOK}?status=pending")
+    assert status == 200, body
+    rows = {r["id"]: r for r in body["records"]}
+    assert set(rows) == set(guestbook.ids.values())
+    assert {r["status"] for r in rows.values()} == {"pending"}
+
+
+def test_a_moderator_approves_and_rejects_someone_elses_guestbook_comment(guestbook):
+    status, body = guestbook.call("mo", "PUT", _path(guestbook, "wait"), {"status": "approved"})
+    assert status == 200, body
+    assert body["record"]["status"] == "approved"
+    status, body = guestbook.call("mo", "PUT", _path(guestbook, "wait2"), {"status": "rejected"})
+    assert status == 200, body
+    for who in ("bob", None):
+        status, body = guestbook.call(who, "GET", GUESTBOOK)
+        assert [r["id"] for r in body["records"]] == [guestbook.ids["wait"]]
+    status, body = guestbook.call("ann", "GET", _path(guestbook, "wait2"))
+    assert (status, body["record"]["status"]) == (200, "rejected")
+
+
+def test_the_guestbook_moves_a_moderator_may_make_are_the_declared_ones(guestbook):
+    path = _path(guestbook, "wait")
+    assert guestbook.call("mo", "PUT", path, {"status": "approved"})[0] == 200
+    # un-approving is declared, to rejected; rejected is final; nothing returns to pending
+    assert guestbook.call("mo", "PUT", path, {"status": "pending"})[0] == 400
+    assert guestbook.call("mo", "PUT", path, {"status": "rejected"})[0] == 200
+    assert guestbook.call("mo", "PUT", path, {"status": "approved"})[0] == 400
+    assert _row(guestbook, "wait")["status"] == "rejected"
+
+
+@pytest.mark.parametrize("change", [
+    {"content": "rewritten by a moderator"},
+    {"author_name": "Someone Else"},
+    {"author_url": "https://example.test/spam"},
+    {"author_email": "x@example.test"},
+    {"profile_id": "another-profile"},
+    {"owner_id": "mo"},
+    {"owner_id": "bob"},
+    {"status": "approved", "content": "approved, and also rewritten"},
+])
+def test_a_moderator_cannot_change_anything_but_status_on_the_guestbook(guestbook, change):
+    before = _row(guestbook, "wait")
+    status, body = guestbook.call("mo", "PUT", _path(guestbook, "wait"), change)
+    assert status == 403, body
+    assert _row(guestbook, "wait") == before
+
+
+def test_a_moderator_cannot_delete_someone_elses_guestbook_comment(guestbook):
+    assert guestbook.call("mo", "DELETE", _path(guestbook, "wait"))[0] in (403, 404)
+    assert _row(guestbook, "wait")["status"] == "pending"
+
+
+def test_a_moderator_cannot_approve_their_own_guestbook_comment(guestbook):
+    for target in ("approved", "rejected"):
+        status, body = guestbook.call("mo", "PUT", _path(guestbook, "mine"), {"status": target})
+        assert status == 403 and body["denied_fields"] == ["status"]
+    assert _row(guestbook, "mine")["status"] == "pending"
+    status, body = guestbook.call("mo", "PUT", _path(guestbook, "mine"), {"content": "edited"})
+    assert status == 200, body
+
+
+def test_an_ai_agent_with_only_an_api_key_and_the_role_moderates_the_guestbook(guestbook):
+    status, body = guestbook.call("bot", "GET", f"{GUESTBOOK}?status=pending")
+    assert status == 200 and len(body["records"]) == 3
+    assert guestbook.call("bot", "PUT", _path(guestbook, "wait"), {"status": "approved"})[0] == 200
+    assert guestbook.call("bot", "PUT", _path(guestbook, "wait2"), {"status": "rejected"})[0] == 200
+    assert guestbook.call("bot", "PUT", _path(guestbook, "mine"), {"status": "approved"})[0] == 200
+    status, body = guestbook.call("bot", "PUT", _path(guestbook, "wait"), {"content": "spam"})
+    assert status == 403 and body["denied_fields"] == ["content"]
+
+
+def test_the_author_another_user_and_a_visitor_cannot_set_guestbook_status(guestbook):
+    path = _path(guestbook, "wait")
+    status, body = guestbook.call("ann", "PUT", path, {"status": "approved"})
+    assert status == 403 and body["denied_fields"] == ["status"]
+    assert guestbook.call("ann", "PUT", path, {"content": "fixed typo"})[0] == 200
+    assert guestbook.call("bob", "PUT", path, {"status": "approved"})[0] == 403
+    assert guestbook.call(None, "PUT", path, {"status": "approved"})[0] in (401, 403)
+    assert _row(guestbook, "wait")["status"] == "pending"
+
+
+def test_what_the_author_another_user_and_a_visitor_read_on_the_guestbook_is_unchanged(guestbook):
+    status, body = guestbook.call("ann", "GET", GUESTBOOK)
+    assert sorted(r["status"] for r in body["records"]) == ["pending", "pending"]
+    for who in ("bob", None):
+        status, body = guestbook.call(who, "GET", GUESTBOOK)
+        assert (status, body["records"]) == (200, [])
+        assert guestbook.call(who, "GET", _path(guestbook, "wait"))[0] == 404
+
+
+def test_the_admin_token_is_unchanged_on_the_guestbook(guestbook):
+    status, body = guestbook.call("admin", "GET", _path(guestbook, "wait"))
+    assert status == 200 and "status" not in body["record"]
+    status, body = guestbook.call("admin", "PUT", _path(guestbook, "wait"), {"status": "approved"})
+    assert status == 403 and body["denied_fields"] == ["status"]
+    status, body = guestbook.call("admin", "PUT", _path(guestbook, "wait"), {"content": "staff edit"})
+    assert status == 200, body
+
+
+def test_a_user_without_the_role_gains_nothing_from_the_new_guestbook_rules(guestbook):
+    policy = object_permission_store.load_policy(guestbook.data_dir)
+    before = _without_moderator_writes(policy, "profile_comments")
+    assert len(before.rules) == len(policy.rules) - 2
+    rows = object_records.read_collection_records("profile_comments", base_dir=guestbook.data_dir)
+    for subject in (object_permissions.PermissionSubject(user_id="ann"),
+                    object_permissions.PermissionSubject(user_id="bob"),
+                    object_permissions.PermissionSubject()):
+        assert _decisions(policy, subject, "profile_comments", rows) == \
+            _decisions(before, subject, "profile_comments", rows)
+
+
+def test_moderators_have_an_attention_count_of_other_peoples_pending_guestbook_comments(guestbook):
+    count = lambda identity: _attention("app-worker", "profile_comments_to_moderate",
+                                        guestbook, identity)
+    assert count({"user_id": "mo", "roles": ["moderator"]}) == 2
+    assert count({"user_id": "bot", "roles": ["moderator"]}) == 3
+    assert count({"user_id": "ann"}) == 0
+    assert count({"user_id": "bob"}) == 0
+    guestbook.call("mo", "PUT", _path(guestbook, "wait"), {"status": "approved"})
+    assert count({"user_id": "mo", "roles": ["moderator"]}) == 1
+
+
+
+def test_the_guestbook_count_opens_a_page_listing_the_pending_queue(guestbook):
+    manifest = json.loads((PACKAGES / "app-worker" / "dbbasic-package.json").read_text())
+    [entry] = manifest["attention"]
+    assert entry["path"] == "/guestbook/pending"
+    lines = view_rows(guestbook, "mo", entry["path"])
+    assert lines[1].startswith("  list profile_comments as mo: 3 row(s)"), lines
+    for who in ("ann", "bob", "anon"):
+        assert "Not available" in view_rows(guestbook, who, entry["path"])[1], who

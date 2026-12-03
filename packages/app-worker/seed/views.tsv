@@ -1,0 +1,2 @@
+id	title	route	layout	blocks	owner_id	is_public	pinned	created_at
+view_profile_comments_pending	Guestbook comments waiting for a moderator	/guestbook/pending	single	"[{""kind"": ""list"", ""collection"": ""profile_comments"", ""title"": ""Guestbook comments waiting for a moderator"", ""where"": {""status"": ""pending""}, ""sort"": ""oldest"", ""title_field"": ""content"", ""row_actions"": false, ""link"": false}]"		true	false	2026-01-01T00:00:00

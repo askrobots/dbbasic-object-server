@@ -44,7 +44,21 @@
       "actions": ["create", "read", "update", "delete"],
       "collection": "profile_comments",
       "row_filter": {"owner_id": "$user_id"},
-      "reason": "v1 guestbook posting is signed-in only (see schemas/profile_comments.json and dbbasic-package.json for the deferred anonymous path); a commenter manages their own comment, including its own pending/approved/rejected moves via the schema's guarded transitions -- this is the same cross-user moderation gap app-forum documents: the PROFILE owner cannot moderate someone ELSE's comment through this rule, only the commenter can move their own"
+      "reason": "v1 guestbook posting is signed-in only (see schemas/profile_comments.json and dbbasic-package.json for the deferred anonymous path); a commenter writes, edits and deletes their own comment and reads it in any state, but cannot move its status (the schema makes status read-only to its author): moderators do that, under the role:moderator rules below. The PROFILE owner has no say over comments on their profile"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:moderator",
+      "actions": ["read"],
+      "collection": "profile_comments",
+      "reason": "moderators read every guestbook comment, pending and rejected included: the pending ones are the queue they work"
+    },
+    {
+      "effect": "allow",
+      "principal": "role:moderator",
+      "actions": ["update"],
+      "collection": "profile_comments",
+      "reason": "moderators approve and reject other people's guestbook comments by moving status; the schema's field permissions make every other field editable by the comment's author and admins only, so status is all this update can change, and status is read-only on a moderator's own comment. No delete: a moderated comment is rejected, not erased"
     },
     {
       "effect": "allow",

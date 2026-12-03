@@ -1,8 +1,8 @@
 {
   "name": "profile_comments",
   "title": "Profile Comments",
-  "version": 3,
-  "description": "Moderated guestbook comments on a public profile. A faithful port of the source system's ProfileComment model: author_name/author_email/author_url plus a pending/approved/rejected moderation status and the submitter's ip_address. v1 posture (see permissions/rules.json and dbbasic-package.json): guestbook posting is signed-in only, not anonymous -- the source's anonymous-submission path needs the anti-abuse stack in plan/vocabulary/02-public-write-hardening-spec.md (rate limits, honeypot, timing token), which this package does not build. The author_name/author_email/author_url fields are carried from the source's anonymous-guestbook shape even though v1 has no anonymous path, so no migration is needed when that path lands. v2: profile_id declares relation.requires read (profiles are public). v3: status is readable by the comment's author and editable by role:moderator (it was hidden from everyone, admin token included), the same grant thread_comments.status has.",
+  "version": 4,
+  "description": "Moderated guestbook comments on a public profile. A faithful port of the source system's ProfileComment model: author_name/author_email/author_url plus a pending/approved/rejected moderation status and the submitter's ip_address. v1 posture (see permissions/rules.json and dbbasic-package.json): guestbook posting is signed-in only, not anonymous -- the source's anonymous-submission path needs the anti-abuse stack in plan/vocabulary/02-public-write-hardening-spec.md (rate limits, honeypot, timing token), which this package does not build. The author_name/author_email/author_url fields are carried from the source's anonymous-guestbook shape even though v1 has no anonymous path, so no migration is needed when that path lands. v2: profile_id declares relation.requires read (profiles are public). v3: status is readable by the comment's author and editable by role:moderator (it was hidden from everyone, admin token included), the same grant thread_comments.status has. v4: comment moderation works over the API: role:moderator reads every comment and may update one, and that update can only move status -- profile_id, author_name, author_url, content and owner_id are editable by the comment's author and admins only (`default: read`) -- and never on the moderator's own comment.",
   "fields": [
     {
       "name": "id"
@@ -12,13 +12,15 @@
       "type": "relation",
       "required": true,
       "relation": {"collection": "profiles", "display_field": "display_name", "requires": "read"},
-      "label": "Profile"
+      "label": "Profile",
+      "permissions": {"owner": "edit", "role:admin": "edit", "role:superuser": "edit", "default": "read"}
     },
     {
       "name": "author_name",
       "type": "text",
       "label": "Name",
-      "validation": {"max_length": 120}
+      "validation": {"max_length": 120},
+      "permissions": {"owner": "edit", "role:admin": "edit", "role:superuser": "edit", "default": "read"}
     },
     {
       "name": "author_email",
@@ -33,14 +35,16 @@
       "name": "author_url",
       "type": "text",
       "label": "URL",
-      "validation": {"max_length": 300}
+      "validation": {"max_length": 300},
+      "permissions": {"owner": "edit", "role:admin": "edit", "role:superuser": "edit", "default": "read"}
     },
     {
       "name": "content",
       "type": "textarea",
       "required": true,
       "label": "Comment",
-      "validation": {"min_length": 1, "max_length": 2000}
+      "validation": {"min_length": 1, "max_length": 2000},
+      "permissions": {"owner": "edit", "role:admin": "edit", "role:superuser": "edit", "default": "read"}
     },
     {
       "name": "status",
@@ -54,15 +58,10 @@
         "default": "hidden"
       },
       "transitions": {
-        "pending": [
-          {"to": "approved", "when": {"owner_id": "$user_id"}},
-          {"to": "rejected", "when": {"owner_id": "$user_id"}}
-        ],
-        "approved": [
-          {"to": "rejected", "when": {"owner_id": "$user_id"}}
-        ]
+        "pending": ["approved", "rejected"],
+        "approved": ["rejected"]
       },
-      "help": "Matches the source: every new comment lands pending and only an approved comment is publicly visible (see permissions/rules.json's row_filter), so other readers only ever receive approved rows and this field tells them nothing; it is hidden from them. The author may read it (so their own pending or rejected comment says so); a moderator may edit it. It was `public: hidden`, and since `public` matches everyone and the most restrictive match wins, nobody -- the author, moderators and the admin token included -- could read or set it through the API, so the transitions below could never run. Same grant as thread_comments.status. The transitions are still guarded on the COMMENTER's owner_id, and no rule lets a moderator update someone else's comment: cross-user moderation (by the profile owner or a moderator) is the gap app-forum documents for is_solution, not built here. The commenter can no longer approve their own comment (read, not edit)."
+      "help": "Matches the source: every new comment lands pending and only an approved comment is publicly visible (see permissions/rules.json's row_filter), so other readers only ever receive approved rows and this field tells them nothing; it is hidden from them. The author may read it (so their own pending or rejected comment says so); a moderator may edit it. It was `public: hidden`, and since `public` matches everyone and the most restrictive match wins, nobody -- the author, moderators and the admin token included -- could read or set it through the API, so the transitions below could never run. Same grant as thread_comments.status. Since v4 a moderator moves it on other people's comments: permissions/rules.json grants role:moderator read of every comment and update, and every other client-writable field is the author's and admins' alone, so status is all that update can change. Approving is pending -> approved, rejecting is pending -> rejected, and an approved comment can be taken back to rejected; rejected is final. The moves are no longer guarded: they were guarded on the comment BEING the mover's own (owner_id == $user_id), which let only the commenter move it, and since v3 not even them, so they could never run for anybody. Who may move status is decided by this field's permissions alone, as on thread_comments: a moderator, and not on their own comment (`owner: read` is the more restrictive match). A guard cannot say 'not your own' (a transition guard takes literal and $-variable equalities only). The commenter cannot move it (read, not edit); the admin token is not named, so it neither reads nor sets it. Moderation by the PROFILE owner is still not built."
     },
     {
       "name": "ip_address",
@@ -80,7 +79,8 @@
     {
       "name": "owner_id",
       "type": "text",
-      "label": "Owner"
+      "label": "Owner",
+      "permissions": {"owner": "edit", "role:admin": "edit", "role:superuser": "edit", "default": "read"}
     }
   ],
   "forms": {

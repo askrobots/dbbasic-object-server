@@ -51,7 +51,8 @@ def test_get_package_normalizes_app_worker_manifest():
         "follows",
         "profile_comments",
     }
-    assert package["dependencies"] == []
+    # Since 0.2.0: an attention count (app-nav) that opens a seeded view (app-views).
+    assert [dep["id"] for dep in package["dependencies"]] == ["app-nav", "app-views"]
 
 
 def test_dry_run_app_worker_package_is_safe(tmp_path):
@@ -176,17 +177,14 @@ def test_profile_comments_status_enum_and_defaults():
     assert status_field["default"] == "pending"
 
 
-def test_profile_comments_guarded_transitions_match_the_brief():
+def test_profile_comments_transitions_match_the_brief():
     by_name = {f["name"]: f for f in _comments_schema()["fields"]}
     transitions = by_name["status"]["transitions"]
-    owner_guard = {"owner_id": "$user_id"}
-
-    pending_targets = {entry["to"]: entry["when"] for entry in transitions["pending"]}
-    assert pending_targets == {"approved": owner_guard, "rejected": owner_guard}
-
-    approved_targets = {entry["to"]: entry["when"] for entry in transitions["approved"]}
-    assert approved_targets == {"rejected": owner_guard}
-
+    # Unguarded since 0.2.0: the guard was owner_id == $user_id (only the
+    # commenter could move it), which since status became `owner: read`
+    # nobody could use. Who moves status is the field permission's call
+    # (role:moderator, not on their own comment): tests/test_comment_moderation.py.
+    assert transitions == {"pending": ["approved", "rejected"], "approved": ["rejected"]}
     # rejected is terminal: no entry in the transitions map at all.
     assert "rejected" not in transitions
 
