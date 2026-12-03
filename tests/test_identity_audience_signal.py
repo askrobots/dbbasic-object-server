@@ -127,3 +127,45 @@ def test_one_row_a_minute_per_reason(box, stub, monkeypatch):
         "reason=audience_missing refused=1",
         "reason=audience_missing refused=2",
     ]
+
+
+@pytest.mark.parametrize("mode", ["html_type", "not_json", "a_list"])
+def test_a_200_that_is_not_a_json_object_is_a_not_json_row_and_alert(box, stub, monkeypatch, mode):
+    """An upstream that redirects to its login page answers 200 HTML."""
+    if mode == "a_list":
+        # A JSON list where an object belongs.
+        source = object_identity_sources.configured_sources()[0]
+        monkeypatch.setattr(
+            source, "fetch", lambda *args: (200, b'[{"user_id": 1}]', "application/json")
+        )
+    else:
+        stub.mode = mode
+    assert _anonymous()  # the refusal is unchanged
+    [row] = _rows()
+    assert row["label"] == "reason=not_json refused=1"
+    assert row["auth_method"] == "identity_source:http_verify"
+    [alert] = _alerts()
+    assert "something that is not a JSON object" in alert
+    assert "sign-ins through it are refused" in alert
+    dumped = json.dumps([row, alert])
+    for secret in ("tok-user-1", "hello", stub.url, "127.0.0.1", AUDIENCE):
+        assert secret not in dumped
+
+
+def test_not_json_has_its_own_minute_and_clears_with_a_good_answer(box, stub):
+    stub.mode = "not_json"
+    assert _anonymous("tok-user-1")
+    assert _anonymous("tok-user-2")
+    stub.mode = "ok"
+    stub.audience = None
+    assert _anonymous("tok-staff")
+    assert sorted(row["label"] for row in _rows()) == [
+        "reason=audience_missing refused=1",
+        "reason=not_json refused=1",
+    ]
+    [alert] = _alerts()
+    assert "not a JSON object" in alert and 'without the "audience" key' in alert
+    stub.audience = AUDIENCE
+    object_identity_sources.forget()
+    assert not _anonymous("tok-user-2")
+    assert _alerts() == []

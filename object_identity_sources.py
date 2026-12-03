@@ -237,18 +237,21 @@ def _optional_text(value: Any, limit: int = 200) -> str | None:
 
 AUDIENCE_MISSING = "audience_missing"
 AUDIENCE_MISMATCH = "audience_mismatch"
+# A 200 whose body is not a JSON object at all: an HTML page (an upstream
+# that redirects to its login page), a list, something that does not parse.
+NOT_JSON = "not_json"
 
 
 def audience_problem(payload: Any, audience: str) -> str | None:
     """Why a 200 verify answer is not addressed to this server, or None.
 
-    AUDIENCE_MISSING: a JSON object with no "audience" key (an upstream that
+    NOT_JSON: not a JSON object. AUDIENCE_MISSING: a JSON object with no "audience" key (an upstream that
     has not been updated to echo it). AUDIENCE_MISMATCH: the key is there but
     is not this server's name. This only names the reason for an operator;
     principal_from_verify_payload does the refusing.
     """
     if not isinstance(payload, Mapping):
-        return None
+        return NOT_JSON
     if "audience" not in payload:
         return AUDIENCE_MISSING
     claimed = payload.get("audience")
@@ -540,23 +543,26 @@ class HttpVerifySource:
             return None, True
         if status != 200:
             return None, False  # 5xx, 429, redirects, 404: not an answer
-        if len(body) > self.max_bytes or not _is_json_content_type(content_type):
+        if not _is_json_content_type(content_type):
+            self._note_audience(NOT_JSON)
+            return None, True
+        if len(body) > self.max_bytes:
             return None, True
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
+            self._note_audience(NOT_JSON)
             return None, True
-        self._note_audience(audience_problem(payload, self.audience), payload)
+        self._note_audience(audience_problem(payload, self.audience))
         return (
             principal_from_verify_payload(payload, source=self.name, audience=self.audience),
             True,
         )
 
-    def _note_audience(self, problem: str | None, payload: Any) -> None:
-        """Remember that an answer came back without this server's audience
-        (or forget it, once one names this server). Changes no answer."""
-        if problem is None and not isinstance(payload, Mapping):
-            return
+    def _note_audience(self, problem: str | None) -> None:
+        """Remember that a 200 answer came back that is not a JSON object or
+        lacks this server's audience (or forget it, once one names this
+        server). Changes no answer."""
         now = self.clock()
         with self._lock:
             if problem is None:
@@ -567,7 +573,7 @@ class HttpVerifySource:
 
     def audience_refusals(self) -> dict[str, tuple[int, float]]:
         """reason -> (answers refused so far, seconds since the last one),
-        for AUDIENCE_MISSING / AUDIENCE_MISMATCH. Empty once the upstream
+        for NOT_JSON / AUDIENCE_MISSING / AUDIENCE_MISMATCH. Empty once the upstream
         has answered with this server's audience."""
         now = self.clock()
         with self._lock:

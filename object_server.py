@@ -16314,8 +16314,8 @@ def _identity_source_principal(
     return principal
 
 
-# An identity upstream that answers 200 without this server's audience
-# authenticates nobody (object_identity_sources). Without a sign of it, that
+# An identity upstream that answers 200 without this server's audience, or
+# with something that is not a JSON object, authenticates nobody (object_identity_sources). Without a sign of it, that
 # looks like "everyone is logged out" with nothing pointing at the cause.
 IDENTITY_AUDIENCE_OPS_EVENT = "identity_source_audience_refused"
 IDENTITY_AUDIENCE_OPS_SECONDS = 60.0
@@ -16384,17 +16384,21 @@ def _identity_audience_alert() -> str | None:
     if not recent:
         return None
     reasons = {reason for _name, reason in recent}
-    if reasons == {object_identity_sources.AUDIENCE_MISSING}:
-        what = "without the \"audience\" key"
-    elif reasons == {object_identity_sources.AUDIENCE_MISMATCH}:
-        what = "with an \"audience\" that is not this server's name"
-    else:
-        what = "without the \"audience\" key, or with one that is not this server's name"
+    phrases = [
+        phrase
+        for reason, phrase in (
+            (object_identity_sources.NOT_JSON, "with something that is not a JSON object (an HTML page, such as a login page it redirects to, a list, or text that does not parse)"),
+            (object_identity_sources.AUDIENCE_MISSING, "without the \"audience\" key"),
+            (object_identity_sources.AUDIENCE_MISMATCH, "with an \"audience\" that is not this server's name"),
+        )
+        if reason in reasons
+    ]
+    what = ", or ".join(phrases) or "without the expected audience"
     audience_env = object_identity_sources.IDENTITY_AUDIENCE_ENV
     return (
         f"The identity upstream ({object_identity_sources.IDENTITY_VERIFY_URL_ENV}) is answering "
         f"{what}, so user sign-ins through it are refused and those users arrive as anonymous. "
-        f"Its 200 answer must include \"audience\" set to exactly the value of {audience_env} "
+        f"Its 200 answer must be a JSON object (Content-Type application/json) that includes \"audience\" set to exactly the value of {audience_env} "
         f"on this server (it is sent to the upstream in the {object_identity_sources.AUDIENCE_HEADER} "
         f"header). Update the upstream, or correct {audience_env} here and restart. "
         f"See /admin/ops?kind=auth, event {IDENTITY_AUDIENCE_OPS_EVENT}."
