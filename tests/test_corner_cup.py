@@ -1172,3 +1172,46 @@ def test_a_role_the_rules_do_not_name_for_an_action_is_refused_with_enforcement_
                         {"collection": "orders"})[0] == 403
         assert box.call("cara", "POST", "/objects/action_counter_customer_history", {})[0] == 403
         assert box.call("admin", "POST", "/objects/action_counter_customer_history", {})[0] == 200
+
+
+def test_a_cashier_pays_only_an_issued_bill_with_money_open(cafe):
+    """0.8.0 skipped the issued filter when it was handed an invoice_id: a
+    cashier recorded a 500,000 cash payment on a draft, a void and a credit
+    note. All of them now get the answer a missing id gets, and nothing is
+    written."""
+    _put(cafe, "invoices", id="b2b-draft", number="B-1", total_cents="500000",
+         status="draft", owner_id="mo", customer_name="Big Client")
+    _put(cafe, "invoices", id="b2b-void", number="B-2", total_cents="500000",
+         status="void", owner_id="mo", customer_name="Big Client")
+    _put(cafe, "invoices", id="b2b-credit", number="CN-1", total_cents="500000",
+         status="sent", doc_type="credit_note", owner_id="mo", customer_name="Big Client")
+    _put(cafe, "invoices", id="b2b-quote", number="Q-1", total_cents="500000",
+         status="sent", doc_type="quote", owner_id="mo", customer_name="Big Client")
+    before = _snapshot(cafe)
+    status, missing = cafe.call("cara", "POST", "/objects/action_counter_pay",
+                                {"invoice_id": "no-such-bill", "amount_cents": "500000"})
+    assert status == 404, missing
+    for invoice_id in ("b2b-draft", "b2b-void", "b2b-credit", "b2b-quote"):
+        for user in ("cara", "mo"):
+            assert cafe.call(user, "POST", "/objects/action_counter_pay",
+                             {"invoice_id": invoice_id, "amount_cents": "500000",
+                              "method": "cash"}) == (404, missing), (invoice_id, user)
+    assert _snapshot(cafe) == before
+    # A normal sale still takes its payment, and not more than is open.
+    sale = _sell(cafe, ("soup", "1"))
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_pay",
+                             {"invoice_id": sale["invoice_id"], "amount_cents": "651"})
+    assert status == 409, body
+    status, body = cafe.call("cara", "POST", "/objects/action_counter_pay",
+                             {"invoice_id": sale["invoice_id"]})
+    assert status == 200 and body["amount_cents"] == 650, body
+
+
+def test_the_owner_role_takes_payment_at_the_counter(cafe):
+    """The owner role reads invoices and has no update on them, as every
+    counter role; reading is what the action needs, so the owner pays."""
+    sale = _sell(cafe, ("soup", "1"))
+    status, body = cafe.call("own", "POST", "/objects/action_counter_pay",
+                             {"order_id": sale["order_id"], "method": "card"})
+    assert status == 200 and body["amount_cents"] == 650, body
+    assert _get(cafe, "invoices", sale["invoice_id"])["balance_due_cents"] == "0"

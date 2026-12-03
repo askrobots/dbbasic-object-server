@@ -10,9 +10,14 @@ owner's login. Granting cashiers create on payments would not do: a
 payment's invoice_id declares relation.requires update, so they would also
 need update on invoices -- the power to reprice and void bills.
 
-So this action records it, in process, for a bill the caller may read: the
-amount defaults to the open balance, and the ledger's locked check
-(hook_payments.LOCKED_CHECK, every writer) still refuses anything over it.
+So this action records it, in process, for a bill the caller may read and
+that is issued (not a draft, a void, a quote or a credit note) with money
+still open on it; anything else gets the answer a missing id gets, before
+anything is written. The amount defaults to the open balance and may not
+exceed it, and the ledger's locked check (hook_payments.LOCKED_CHECK, every
+writer) still refuses anything over it. Only the roles app-counter's rules
+give execute on this action run it (object_corrections.staff_refusal),
+whatever the server's enforcement setting.
 The payment is filed under the bill's owner, as checkout and the Stripe
 webhook file theirs, and attributed to the cashier in the change log
 (actor "action_counter_pay:<user>").
@@ -57,16 +62,25 @@ def _post(request):
                 order, object_records.read_collection_records("invoices", base_dir=base))
             bills = [b for b in bills if object_corrections.issued(b)
                      and access.can("read", "invoices", b)]
+            # The one still owing first; a settled one answers "nothing is owed".
+            bills.sort(key=lambda b: object_corrections.cents(b.get("balance_due_cents")) <= 0)
             invoice = bills[0] if bills else None
-    if invoice is None:
+    # Only an issued bill takes a payment here: not a draft, a void, a quote
+    # or a credit note, whichever way it was named. All of those get the
+    # answer a missing or unreadable id gets, before anything is written.
+    if not object_corrections.issued(invoice):
         return {"status": 404, "error": "No bill to take payment for."}
     method = text(request.get("method") or "cash")
     if method not in METHODS:
         return {"status": 400, "error": f"method is one of {', '.join(METHODS)}."}
     balance = object_corrections.cents(invoice.get("balance_due_cents"))
+    if balance <= 0:
+        return {"status": 409, "error": "Nothing is owed on this bill."}
     amount = object_corrections.cents(request.get("amount_cents") or balance)
     if amount <= 0:
-        return {"status": 409, "error": "Nothing is owed on this bill."}
+        return {"status": 400, "error": "amount_cents is a whole number of cents above zero."}
+    if amount > balance:
+        return {"status": 409, "error": f"This bill has {balance} open; nothing was recorded."}
     row = {"id": object_ids.new_uuid4(), "invoice_id": text(invoice.get("id")),
            "amount_cents": str(amount), "method": method,
            "received_on": date.today().isoformat(), "status": "received",
