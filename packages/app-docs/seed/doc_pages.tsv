@@ -3113,6 +3113,11 @@ code, versioned and rolled back through the normal schema history.
   check is `^https?://\S+$`, not `^https?://` (that would only match the
   literal scheme and reject every real URL). The `^`/`$` anchors are
   therefore redundant but fine to keep for readability.
+  A pattern is written in the DRON dialect, a subset Python and JavaScript
+  read alike: no lookbehind, named groups, inline flags (`(?i)`),
+  backreferences or `\b`; `\d` and `\w` are ASCII. A package with a pattern
+  outside it is refused at install with what to write instead. See
+  ""Regular expressions"" in dron.md.
 
 ## Schema Root Keys
 
