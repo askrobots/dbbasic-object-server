@@ -1,9 +1,9 @@
 {
   "name": "thread_comments",
   "title": "Comments",
-  "version": 4,
+  "version": 5,
   "storage": "append",
-  "description": "Generic discussion: one comment shape attachable to a record in any collection via parent_collection/parent_id. This is the thread block's data shape landed early -- no widget, config records, or moderation surfaces yet; the schema matches the full design so no re-migration is ever needed. v4: reply_to_id declares relation.requires read.",
+  "description": "Generic discussion: one comment shape attachable to a record in any collection via parent_collection/parent_id. This is the thread block's data shape landed early -- no widget, config records, or moderation surfaces yet; the schema matches the full design so no re-migration is ever needed. v4: reply_to_id declares relation.requires read. v5: moderators (role:moderator) may update any comment, and that update can only move status: every other client-writable field is editable by the comment's author and admins only (`default: read`), so a moderator reads a comment's text, thread and reply target but cannot rewrite them; status itself stays read-only on a moderator's own comment (the most restrictive match wins).",
   "fields": [
     {
       "name": "id"
@@ -12,13 +12,25 @@
       "name": "parent_collection",
       "type": "text",
       "required": true,
-      "label": "Parent collection"
+      "label": "Parent collection",
+      "permissions": {
+        "owner": "edit",
+        "role:admin": "edit",
+        "role:superuser": "edit",
+        "default": "read"
+      }
     },
     {
       "name": "parent_id",
       "type": "text",
       "required": true,
-      "label": "Parent record"
+      "label": "Parent record",
+      "permissions": {
+        "owner": "edit",
+        "role:admin": "edit",
+        "role:superuser": "edit",
+        "default": "read"
+      }
     },
     {
       "name": "reply_to_id",
@@ -27,7 +39,14 @@
       "relation": {
         "collection": "thread_comments",
         "display_field": "body",
-     "requires": "read"}
+        "requires": "read"
+      },
+      "permissions": {
+        "owner": "edit",
+        "role:admin": "edit",
+        "role:superuser": "edit",
+        "default": "read"
+      }
     },
     {
       "name": "body",
@@ -37,6 +56,12 @@
       "validation": {
         "min_length": 1,
         "max_length": 4000
+      },
+      "permissions": {
+        "owner": "edit",
+        "role:admin": "edit",
+        "role:superuser": "edit",
+        "default": "read"
       }
     },
     {
@@ -56,6 +81,12 @@
       "label": "Name",
       "validation": {
         "max_length": 80
+      },
+      "permissions": {
+        "owner": "edit",
+        "role:admin": "edit",
+        "role:superuser": "edit",
+        "default": "read"
       }
     },
     {
@@ -68,7 +99,7 @@
         "removed"
       ],
       "default": "published",
-      "help": "Moderation is enforced by the read rules (permissions/rules.json): other readers only ever receive published rows, so this field tells them nothing and is hidden from them; the author may read it (so their own removed comment says so) and a moderator may edit it. It was `public: hidden` beside `role:moderator: edit`, and since `public` matches everyone and the most restrictive match wins, nobody -- moderators included -- could read or set it through the API.",
+      "help": "Moderation is enforced by the read rules (permissions/rules.json): other readers only ever receive published rows, so this field tells them nothing and is hidden from them; the author may read it (so their own removed comment says so) and a moderator may edit it. It was `public: hidden` beside `role:moderator: edit`, and since `public` matches everyone and the most restrictive match wins, nobody -- moderators included -- could read or set it through the API. Since v5 a moderator moves it on other people's comments (permissions/rules.json grants role:moderator update, and the other fields are author-and-admin-only, so status is all that update can change) but not on their own (`owner: read` is the more restrictive match). The moves are the map below: approving is pending -> published, rejecting is pending -> removed, and a published comment can be taken back to flagged or removed. The admin token is not named, so it neither reads nor sets status.",
       "permissions": {
         "owner": "read",
         "role:moderator": "edit",

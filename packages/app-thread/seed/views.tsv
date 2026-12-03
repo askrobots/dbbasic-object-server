@@ -1,0 +1,2 @@
+id	title	route	layout	blocks	owner_id	is_public	pinned	created_at
+view_thread_comments_pending	Comments waiting for a moderator	/comments/pending	single	"[{""kind"": ""list"", ""collection"": ""thread_comments"", ""title"": ""Comments waiting for a moderator"", ""where"": {""status"": ""pending""}, ""sort"": ""oldest"", ""title_field"": ""body"", ""row_actions"": false, ""link"": false}]"		true	false	2026-01-01T00:00:00

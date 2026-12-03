@@ -1,12 +1,12 @@
 {
   "id": "app-thread",
   "name": "Thread",
-  "version": "0.1.1",
-  "description": "Generic comments: the thread_comments collection (attachable to a record in any collection via parent_collection/parent_id) plus window.dbbasicThread, the comment widget a collection mounts by declaring capabilities.comments. Replaces per-app comment tables. 0.1.1: a row a registered user writes could point at anybody's record, because the rules asked only that the new row be the writer's own. Every pointer a non-admin can write now declares relation.requires (thread_comments.reply_to_id read), so over the API a row points only at a record its writer may see, or, where it moves money, stock or state of what it points at, may update; a record they may not see is answered like a missing one (docs/permissions-model.md, 'Pointing at a record you may not act on').",
+  "version": "0.2.0",
+  "description": "Generic comments: the thread_comments collection (attachable to a record in any collection via parent_collection/parent_id) plus window.dbbasicThread, the comment widget a collection mounts by declaring capabilities.comments. Replaces per-app comment tables. 0.1.1: a row a registered user writes could point at anybody's record, because the rules asked only that the new row be the writer's own. Every pointer a non-admin can write now declares relation.requires (thread_comments.reply_to_id read), so over the API a row points only at a record its writer may see, or, where it moves money, stock or state of what it points at, may update; a record they may not see is answered like a missing one (docs/permissions-model.md, 'Pointing at a record you may not act on'). 0.2.0: comment moderation works over the API. role:moderator, which could already read every comment and was named as the editor of status, may now update a comment, and that update can change nothing but status: parent_collection, parent_id, reply_to_id, body and author_name are editable by the comment's author and admins only, and a moderator cannot move the status of their own comment. A moderator (a person, or an AI agent holding a moderator's API key) publishes a pending comment (pending -> published), removes it, or flags or removes a published one; nobody else's access changes, and moderators get no delete. New attention count for moderators: other people's comments waiting in pending (thread_comments_to_moderate), opening a new page, /comments/pending (a seeded view: the pending comments the viewer may read; it lists, the decisions are a status PUT over the API). Depends on app-nav and app-views for them. On upgrade: reinstall the package, then give the role to whoever moderates (docs/permissions-model.md, 'Comment moderation').",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },
-  "dependencies": [],
+  "dependencies": ["app-nav", "app-views"],
   "objects": [
     {
       "id": "site_thread",
@@ -24,7 +24,21 @@
       "path": "permissions/rules.json"
     }
   ],
-  "seed": [],
+  "seed": [
+    {"collection": "views", "path": "seed/views.tsv"},
+    {"collection": "site_routes", "path": "seed/site_routes.tsv"}
+  ],
+  "attention": [
+    {
+      "id": "thread_comments_to_moderate",
+      "collection": "thread_comments",
+      "where": {"status": "pending", "owner_id": {"op": "ne", "value": "$user_id"}},
+      "label": "Comments to moderate",
+      "path": "/comments/pending",
+      "group": "Publishing",
+      "severity": "normal"
+    }
+  ],
   "migrations": [],
   "nav_optional": true
 }

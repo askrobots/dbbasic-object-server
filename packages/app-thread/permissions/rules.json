@@ -53,6 +53,15 @@
     },
     {
       "effect": "allow",
+      "principal": "role:moderator",
+      "actions": [
+        "update"
+      ],
+      "collection": "thread_comments",
+      "reason": "moderators publish, flag and remove other people's comments by moving status; the schema's field permissions make every other field editable by the comment's author and admins only, so status is all this update can change, and status is read-only on a moderator's own comment. No delete: a moderated comment is removed by status, not erased"
+    },
+    {
+      "effect": "allow",
       "principal": "public",
       "actions": [
         "execute"
