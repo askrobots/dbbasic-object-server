@@ -353,14 +353,15 @@ compared with the current UTC time. A bound without an offset, a date alone
 included, is read as UTC; the server's zone plays no part.
 
 **S92.** An ordered condition (`gte`, `lte`, `gt`, `lt`) in a row filter,
-transition guard or attention count compares as numbers when both sides parse
-as numbers, else as dates and times when both parse as ISO dates or
-datetimes, else as text. A date alone is midnight with no zone. Two values
-without zones compare; two with zones compare as instants; one with a zone and
-one without never match, either way round, so the condition is false: an
-allow with a date bound grants nothing on a zoned datetime, and a deny with a
-date bound refuses nothing on one ([open question](#open-questions)). `eq`,
-`ne` and `in` compare text.
+attention count or list filter compares as numbers when both sides parse as
+numbers, else as instants when both parse as ISO dates or datetimes, else as
+text when the bound is plain text (neither a number nor a date). Dates and
+datetimes are read as S91 reads a rule's window: a trailing `Z` is UTC, a
+value without an offset is UTC, and a date alone is UTC midnight; the
+server's zone plays no part. So a date bound and a `created_at` stamped with
+`Z` (S90) compare: a deny on rows before a date refuses them, and an allow
+after a date grants them. A transition guard's `when` takes equality
+conditions only. `eq`, `ne` and `in` compare text.
 
 **S93.** `older_than_days` ages a date alone in calendar days against the
 server process's local date, and a datetime in elapsed days from the current
@@ -370,6 +371,19 @@ never old.
 **S94.** The numeric comparison in S92 is a floating-point comparison: two
 integers beyond 2^53 that differ can compare equal.
 
+**S95.** An ordered condition that cannot be judged has no answer of its own;
+what it means depends on what a match does. It cannot be judged when the
+row lacks the field, when the bound resolves to nothing or to a set (a
+`$`-variable the caller has no value for, `$accessible_projects`), or when
+the bound is a number or a date and the stored value is not one of the same
+kind: blank, spaces, or other text. In an allow rule, an attention count or a
+list filter it does not match, so it grants, counts and lists nothing. In a
+deny rule (and the `owner_fallback` opt-out) it holds, so the deny refuses.
+The conditions of one filter are ANDed, so a deny whose other condition is
+plainly false (another owner, a status the deny does not name) still spares
+the row; a deny that should spare blank rows says so with
+`{"op": "ne", "value": ""}` beside its bound.
+
 ## Open questions
 
 Behaviour found while writing this page that is inconsistent, surprising or
@@ -377,12 +391,6 @@ unsafe. None is changed here. Each is pinned as it is today, or, where today's
 outcome is unsafe, by a strict `xfail` test asserting the safe outcome, so a
 fix shows up as a test to update together with this page.
 
-1. **A date bound never matches a zoned datetime, so a deny over dates can
-   refuse nothing (S92; strict xfail).** `object_permissions.py:1711-1727`
-   catches the `TypeError` from comparing a naive and an aware datetime and
-   answers "no match"; `object_permissions.py:1730-1757` reads a date alone as
-   naive. This engine stamps `created_at` with `Z` (S90), so the most natural
-   rule, a deny on `created_at` before a date, never refuses anything.
 2. **The row permission is judged on a row read before the lock (S52; strict
    xfail).** `object_server.py:11685` reads the row, `11767-11790` judge it,
    and the write re-reads it under the lock at `object_records.py:1263`
@@ -438,17 +446,18 @@ fix shows up as a test to update together with this page.
     (`object_records.py:4833-4835`). On a server west of UTC, a row created
     in the evening carries tomorrow's date.
 12. **What is a date depends on the Python running the engine (S6).**
-    `object_records.py:5784-5795` (and `object_permissions.py:1753-1757` for
+    `object_records.py:5784-5795` (and `object_permissions._filter_datetime` for
     filters) use `fromisoformat`, which accepts compact and week forms from
     Python 3.11 on. The same request is accepted on one supported Python and
-    refused on another.
+    refused on another. In a filter, a stored compact date is a date on 3.11
+    and later and, on 3.10, a value a date bound cannot judge (S95).
 13. **A lifecycle does not bind a create (S27).** The create path
     (`object_records.py:1019-1190`) never calls `_validate_field_transitions`
     (`object_records.py:5261`), and a blank stored state may move anywhere
     (`object_records.py:5308`): a client may create a row directly in its
     final state unless a field permission or a hook says otherwise.
 14. **Rule comparisons are floating point, formulas are exact (S71, S94).**
-    `object_permissions.py:1745-1750` uses `float`.
+    `object_permissions._filter_number` uses `float`.
 15. **The hook runs before validation (S16, S60).** It is handed unvalidated
     input (`object_server.py:11480`, `11837`) and its execution log records a
     run for a write that validation then refuses.
@@ -506,6 +515,6 @@ fix shows up as a test to update together with this page.
 | S91 | `tests/test_object_permissions.py::test_time_boxed_rule_models_temporary_pay_per_view_access` | window ends exclusive |
 | S92 | `tests/test_object_permissions.py::test_record_matches_filter_ordered_ops_numeric` | numbers, not text |
 | S92 | `tests/test_object_permissions.py::test_record_matches_filter_ordered_ops_dates` | dates |
-| S92 | `tests/test_object_permissions.py::test_record_matches_filter_ordered_op_on_missing_field_never_matches` | missing never matches |
+| S92, S95 | `tests/test_object_permissions.py::test_record_matches_filter_ordered_op_on_missing_field_never_matches` | missing does not match a filter |
 | S93 | `tests/test_attention_declared.py::test_older_than_days_ages_a_date_in_calendar_days` | calendar days |
 | S93 | `tests/test_attention_declared.py::test_older_than_days_ages_a_datetime_in_elapsed_days_and_an_empty_one_not_at_all` | elapsed days, blank |

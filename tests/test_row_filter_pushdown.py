@@ -520,7 +520,9 @@ def test_comparison_table_holds_through_the_pushdown():
     checked = 0
     for op, expected, subject, outcomes in table.COMPARISON_TABLE:
         records = [table.record_with("f", states.get(state, state)) for state in outcomes]
-        want = [position for position, matches in enumerate(outcomes.values()) if matches]
+        # An allow rule is checked here, and an allow does not match a
+        # comparison that cannot be judged ("UNKNOWN" in the table).
+        want = [position for position, matches in enumerate(outcomes.values()) if matches is True]
         shapes = [{"op": op, "value": expected}] + ([expected] if op == "eq" else [])
         for shape in shapes:
             policy = permissions.PermissionPolicy(

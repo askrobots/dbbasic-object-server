@@ -1610,6 +1610,32 @@ a missing field read as null, so a missing field matches `ne` for any real
 field does match `ne` against an unresolved `X`. A rule that depends on
 that corner should say what it means with a second clause.
 
+The ordered operators (`gte`, `lte`, `gt`, `lt`) compare numbers as numbers
+and ISO dates and datetimes as instants in UTC: a trailing `Z` or an offset
+says the zone, a value with no offset is UTC, and a date alone is UTC
+midnight. So `{"created_at": {"op": "lt", "value": "2026-01-01"}}` compares
+with the `created_at` the server stamps (`...Z`). Before 2026-12-03 a date
+alone was read with no zone, comparing it with a stamped datetime failed,
+and the failure was read as "no match": such a deny refused nothing and
+such an allow granted nothing.
+
+An ordered condition can also be impossible to judge: the record has no
+such field, the bound is a `$`-variable with no value (or a set), or the
+bound is a number or a date and the stored value is blank or text. That is
+the one place the effect changes the answer:
+
+| rule | cannot judge |
+|---|---|
+| allow (and attention counts, list filters) | no match: grants nothing |
+| deny (and the `owner_fallback` opt-out) | the deny holds: refused |
+
+A deny's other conditions still decide, since a filter's conditions are
+ANDed: a deny that names a status or an owner still spares a row with
+another one. A deny that should spare blank rows says so beside its bound:
+`{"approved_at": [{"op": "lt", "value": "2026-01-01"}, {"op": "ne", "value": ""}]}`.
+A bound that is plain text (neither a number nor a date) is compared as
+text and can always be judged.
+
 Field rules model cases like hiding salary, internal notes, cost, or private
 metadata:
 

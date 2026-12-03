@@ -2759,7 +2759,10 @@ narrow what the caller may already read): `?status=open` (equality), or
 `lte`, `gt`, `lt`; `in` takes a comma-separated list, at most 50 values). An
 unknown field, an unknown operator, a field the caller may not read, or a value
 the field's type refuses is `400` with `"code": "invalid_filter"` and the
-offending name in `"param"`. In particular **there is no `?search=` parameter**:
+offending name in `"param"`. The ordered operators compare date and datetime
+values as UTC instants (no offset is UTC, a date alone is UTC midnight), so
+`?created_at.gte=2026-01-01` matches the server's `...Z` stamps; a row whose
+value is blank matches no ordered filter. In particular **there is no `?search=` parameter**:
 `GET /collections/contacts/records?search=ann` is refused as an unknown field,
 and the error says so. Text search is a separate route,
 `GET /api/search?q=ann&collections=contacts`, over the fields the schema lists

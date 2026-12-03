@@ -413,9 +413,13 @@ COMPARISON_TABLE = [
     ("ne", "", SEVEN, {"missing": True, "None": True, "empty": False, "7": True}),
     ("ne", "$accessible_projects", ANONYMOUS, {"missing": True, "None": True, "empty": True, "p1": True}),
     ("ne", "$accessible_projects", SEVEN, {"missing": True, "None": True, "empty": True, "p1": False}),
-    # ordered: never on a missing/None field, never against a None value.
-    ("gte", "$user_id", ANONYMOUS, {"missing": False, "None": False, "empty": False, "7": False}),
-    ("gte", "7", SEVEN, {"missing": False, "None": False, "empty": False, "7": True}),
+    # ordered: a missing/None/blank field against a number bound, or any
+    # field against a None value, cannot be compared (UNKNOWN): an allow
+    # does not match it, and a deny holds -- the one place effect changes
+    # the answer (docs/dron-write-semantics.md S92). It used to be "no
+    # match" for both, which let a deny refuse nothing.
+    ("gte", "$user_id", ANONYMOUS, {"missing": "UNKNOWN", "None": "UNKNOWN", "empty": "UNKNOWN", "7": "UNKNOWN"}),
+    ("gte", "7", SEVEN, {"missing": "UNKNOWN", "None": "UNKNOWN", "empty": "UNKNOWN", "7": True}),
 ]
 
 _FIELD_STATES = {"missing": MISSING, "None": None, "empty": ""}
@@ -437,9 +441,13 @@ def test_comparison_table(op, expected, subject, state, matches):
     columns were True); every other row is pinned so that a planner built to
     mirror this engine has something to be wrong against. Each row is checked
     in both spellings an `eq` has, and through an allow rule AND a deny rule,
-    because effect must not change what "matches" means."""
+    because effect must not change what "matches" means -- except for an
+    ordered condition that cannot be compared (UNKNOWN), where an allow does
+    not match and a deny holds."""
     record = record_with("f", _FIELD_STATES.get(state, state))
     shapes = [{"op": op, "value": expected}] + ([expected] if op == "eq" else [])
+    deny_matches = True if matches == "UNKNOWN" else matches
+    matches = False if matches == "UNKNOWN" else matches
 
     for shape in shapes:
         assert permissions.record_matches_filter(record, {"f": shape}, subject) is matches
@@ -460,7 +468,7 @@ def test_comparison_table(op, expected, subject, state, matches):
         ).allowed is matches
         assert permissions.check_permission(
             subject, "read", policy=deny, collection="t", record=record
-        ).allowed is (not matches)
+        ).allowed is (not deny_matches)
 
 
 def test_ne_is_unchanged_and_is_not_the_negation_of_eq_for_a_null_value():

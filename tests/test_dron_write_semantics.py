@@ -856,22 +856,51 @@ def test_a_rule_window_reads_a_bound_without_an_offset_as_utc(tmp_path):
         restore()
 
 
-def test_an_ordered_comparison_of_a_date_with_a_zoned_datetime_never_matches():
+def test_an_ordered_comparison_reads_dates_and_datetimes_in_utc():
     """Pins S92 at the engine function rules, guards and attention counts share."""
     subject = object_permissions.PermissionSubject(user_id="ann")
 
     def matches(stored, op, value):
         return object_permissions.record_matches_filter({"f": stored}, {"f": {"op": op, "value": value}}, subject)
 
-    for op in ("gte", "gt", "lte", "lt"):
-        for stored in ("2026-05-01T10:00:00Z", "2026-05-01T10:00:00+00:00"):
-            assert not matches(stored, op, "2000-01-01") and not matches(stored, op, "2999-01-01"), (stored, op)
-    assert matches("2026-05-01T10:00:00", "gte", "2026-05-01")              # naive: midnight, no zone
-    assert matches("2026-05-01T10:00:00Z", "gte", "2026-05-01T09:00:00+00:00")   # both zoned: instants
-    assert matches("2026-05-01T10:00:00Z", "lte", "2026-05-01T10:00:00+00:00")
+    for stored in ("2026-05-01T10:00:00Z", "2026-05-01T10:00:00+00:00", "2026-05-01T10:00:00"):
+        assert matches(stored, "gte", "2000-01-01") and matches(stored, "gt", "2000-01-01"), stored
+        assert matches(stored, "lte", "2999-01-01") and matches(stored, "lt", "2999-01-01"), stored
+        assert not matches(stored, "lt", "2000-01-01") and not matches(stored, "gt", "2999-01-01"), stored
+        # A date alone is UTC midnight, either way round.
+        assert matches(stored, "gte", "2026-05-01") and matches(stored, "lt", "2026-05-02"), stored
+        assert matches("2026-05-01", "lte", stored) and not matches("2026-05-01", "gte", stored), stored
+    # No offset is UTC, so a naive and a zoned value are the same instant.
+    assert matches("2026-05-01T10:00:00", "gte", "2026-05-01T10:00:00Z")
+    assert matches("2026-05-01T10:00:00", "lte", "2026-05-01T10:00:00Z")
+    assert matches("2026-05-01T10:00:00Z", "gt", "2026-05-01T11:00:00+05:00")   # 06:00 UTC
     assert matches("2026-05-01", "lt", "2026-05-02")
     assert matches("9", "lt", "10")                                          # numbers before text
     assert not matches("2026-05-01T10:00:00Z", "eq", "2026-05-01T10:00:00+00:00")   # eq is the text
+
+
+def test_a_value_that_cannot_be_compared_matches_no_allow_and_holds_a_deny():
+    """Pins S95 at the engine function, in both readings."""
+    subject = object_permissions.PermissionSubject(user_id="ann")
+    cases = [  # (stored value or MISSING, bound)
+        ("", "2026-01-01"), ("soon", "2026-01-01"), (None, "2026-01-01"), ("", "3"), ("abc", "3"),
+        ("2026-05-01", "3"), ("7", "$account_id"), ("7", "$accessible_projects"),
+    ]
+    for stored, bound in cases:
+        record = {} if stored is None else {"f": stored}
+        for op in ("gte", "gt", "lte", "lt"):
+            row_filter = {"f": {"op": op, "value": bound}}
+            assert object_permissions.record_matches_filter(record, row_filter, subject) is False, (stored, bound)
+            assert object_permissions._record_matches_filter(record, row_filter, subject, unknown=True), \
+                (stored, bound)
+            # The deny's other conditions still decide: one that is false spares the row.
+            spared = {**row_filter, "owner_id": "bob"}
+            assert not object_permissions._record_matches_filter(
+                {**record, "owner_id": "ann"}, spared, subject, unknown=True), (stored, bound)
+    # A plain-text bound is compared as text, as before: it can always be judged.
+    assert object_permissions.record_matches_filter({"f": "apple"}, {"f": {"op": "lt", "value": "b"}}, subject)
+    assert not object_permissions._record_matches_filter(
+        {"f": "cherry"}, {"f": {"op": "lt", "value": "b"}}, subject, unknown=True)
 
 
 def test_an_ordered_comparison_of_two_numbers_is_a_float_comparison():
@@ -903,28 +932,75 @@ def test_a_date_bound_grants_and_refuses_a_naive_datetime(tmp_path):
         assert refusal(box.call("ann", "PUT", f"{SPECS}/naive", {"title": "u"})) == (403, "forbidden")
 
 
-def test_a_date_bound_does_not_grant_on_a_zoned_datetime(tmp_path):
-    """Pins S92 over HTTP: an allow with a date bound does not match a value
-    carrying a zone, so it grants nothing (fails closed)."""
+def test_a_date_bound_grants_on_a_zoned_datetime_as_an_instant(tmp_path):
+    """Pins S92 over HTTP: an allow with a date bound matches a value carrying
+    a zone by comparing instants (the date is UTC midnight)."""
     with sandbox(tmp_path, rules=DATED_RULES) as box:
         people(box, "ann", "bob")
         object_records.create_collection_record(
             "specs", {"id": "zoned", "title": "t", "owner_id": "ann", "when_at": "2026-05-01T10:00:00Z"},
             base_dir=box.data_dir)
-        assert box.call("bob", "GET", f"{SPECS}/zoned")[0] == 404
+        assert box.call("bob", "GET", f"{SPECS}/zoned")[0] == 200
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Open question (docs/dron-write-semantics.md): a deny whose date "
-                                       "bound meets a zoned datetime does not match, so it refuses nothing")
 def test_a_date_bound_deny_refuses_a_zoned_datetime(tmp_path):
-    """Pins S92: the unsafe half, as the safe outcome a fix must produce."""
+    """Pins S92: a deny with a date bound refuses a row stamped with a zone,
+    the shape this engine stamps created_at in."""
     with sandbox(tmp_path, rules=DATED_RULES) as box:
         people(box, "ann")
         object_records.create_collection_record(
             "specs", {"id": "zoned", "title": "t", "owner_id": "ann", "when_at": "2026-05-01T10:00:00Z"},
             base_dir=box.data_dir)
         assert refusal(box.call("ann", "PUT", f"{SPECS}/zoned", {"title": "u"})) == (403, "forbidden")
+        assert stored(box, "specs", "zoned")["title"] == "t"
+
+
+def test_a_row_the_date_bound_cannot_judge_is_not_granted_and_stays_denied(tmp_path):
+    """Pins S95 over HTTP: a blank when_at is neither before nor after a date,
+    so the allow does not grant it and the deny refuses it; a deny whose
+    other condition is false still spares it."""
+    spared = [{**DATED_RULES[0]}, {**DATED_RULES[1], "row_filter": {**DATED_RULES[1]["row_filter"],
+                                                                    "lvl": "settled"}}]
+    with sandbox(tmp_path, rules=DATED_RULES) as box:
+        people(box, "ann", "bob")
+        box.call("ann", "POST", SPECS, {"id": "blank", "title": "t"})
+        assert box.call("bob", "GET", f"{SPECS}/blank")[0] == 404
+        assert refusal(box.call("ann", "PUT", f"{SPECS}/blank", {"title": "u"})) == (403, "forbidden")
+    with sandbox(tmp_path / "spared", rules=spared) as box:
+        people(box, "ann")
+        box.call("ann", "POST", SPECS, {"id": "blank", "title": "t"})
+        assert box.call("ann", "PUT", f"{SPECS}/blank", {"title": "u"})[0] == 200
+
+
+def test_guards_attention_and_list_filters_read_a_date_bound_in_utc(tmp_path):
+    """Pins S92, S95 at the other places an ordered condition is judged: an
+    attention count and a list filter. A transition guard cannot hold one."""
+    with sandbox(tmp_path) as box:
+        people(box, "ann")
+        for record_id, when_at in (("z", "2026-05-01T10:00:00Z"), ("o", "2026-05-01T23:30:00-05:00"),
+                                   ("blank", "")):
+            box.call("ann", "POST", SPECS, {"id": record_id, "title": "t", "when_at": when_at})
+        # A list filter: o is 04:30 UTC on 2 May.
+        status, body = box.call("ann", "GET", f"{SPECS}?when_at.gte=2026-05-02")
+        assert status == 200 and [row["id"] for row in body["records"]] == ["o"]
+        status, body = box.call("ann", "GET", f"{SPECS}?when_at.lt=2026-05-02")
+        assert status == 200 and [row["id"] for row in body["records"]] == ["z"]
+        # An attention count.
+        compiled = object_attention._split_where(object_attention.parse_where(
+            {"when_at": {"op": "lt", "value": "2026-05-02"}}, require_equality=False))
+        rows = [stored(box, "specs", record_id) for record_id in ("z", "o", "blank")]
+        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        assert [row["id"] for row in rows
+                if object_attention._matches(row, compiled, None, now=now, today=now.date())] == ["z"]
+        # A transition guard's `when` takes equality conditions only, so an
+        # ordered condition never reaches a guard.
+        def guarded(schema):
+            for field in schema["fields"]:
+                if field["name"] == "status":
+                    field["transitions"]["draft"] = [
+                        {"to": "archived", "when": {"when_at": {"op": "lt", "value": "2026-05-02"}}}]
+        with pytest.raises(ValueError, match="'when' values must be non-empty strings"):
+            _with_schema(box, guarded, lambda: None)
 
 
 def test_older_than_days_ages_a_date_against_the_servers_local_date(tmp_path):

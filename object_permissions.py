@@ -924,9 +924,12 @@ def record_matches_filter(
     ``in``'s value (and a $-variable that resolves to a tuple, e.g.
     ``$accessible_projects``) is treated as a membership set. ``gte``/
     ``lte``/``gt``/``lt`` compare numerically when both sides parse as a
-    number, then as an ISO date/datetime, else fall back to string
-    comparison -- callers that need a guaranteed-correct ordered compare
-    (58's HTTP/MCP surfaces) type-validate the value against the field's
+    number, then as ISO dates/datetimes read in UTC (no offset is UTC, a
+    date alone is UTC midnight), else as text when the bound is plain text.
+    Against a number or date bound, a missing, blank or other value cannot
+    be compared and does not match here; a deny rule reads that the other
+    way (see ``_record_matches_filter``). Callers that need a
+    guaranteed-correct ordered compare (58's HTTP/MCP surfaces) type-validate the value against the field's
     schema type before it ever reaches this matcher.
     """
     return _record_matches_filter(record, row_filter, subject)
@@ -1051,7 +1054,8 @@ def _matching_rule(
         if (
             record is not None
             and rule.row_filter
-            and not _record_matches_filter(record, rule.row_filter, subject, collection=collection)
+            and not _record_matches_filter(
+                record, rule.row_filter, subject, collection=collection, unknown=(effect == "deny"))
         ):
             continue
         return rule
@@ -1563,7 +1567,7 @@ def _owner_fallback_opt_out(
             continue
         if rule.row_filter and (
             record is None
-            or not _record_matches_filter(record, rule.row_filter, subject, collection=collection)
+            or not _record_matches_filter(record, rule.row_filter, subject, collection=collection, unknown=True)
         ):
             continue
         return rule
@@ -1591,13 +1595,22 @@ def _record_matches_filter(
     subject: PermissionSubject,
     *,
     collection: str | None = None,
+    unknown: bool = False,
 ) -> bool:
+    """Every condition holds. ``unknown=True`` is for a filter that REFUSES
+    when it matches (a deny rule, the owner-fallback opt-out): an ordered
+    condition that cannot be judged then counts as holding, so the refusal
+    stands rather than turning into "no match, so allowed". Conditions are
+    ANDed, so a deny's other conditions still decide: one that is plainly
+    false (another owner, a status the deny does not name) still spares
+    the row. Everything else (allow rules, transition guards, attention
+    counts, list filters) keeps the default: cannot judge, does not match."""
     for key, expected in row_filter.items():
         actual = _string_value(record.get(key))
         for condition in _iter_conditions(expected):
             op, raw_value = _condition_op_value(condition)
             resolved = _resolve_filter_value(raw_value, subject, collection=collection)
-            if not _condition_matches(op, actual, resolved):
+            if not _condition_matches(op, actual, resolved, unknown=unknown):
                 return False
     return True
 
@@ -1666,7 +1679,10 @@ def _equality_match_values(op: str, resolved: Any) -> Collection[str]:
     return {str(item) for item in members if item is not None}
 
 
-def _condition_matches(op: str, actual: str | None, resolved: Any) -> bool:
+def _condition_matches(op: str, actual: str | None, resolved: Any, *, unknown: bool = False) -> bool:
+    """Does one condition hold? ``unknown`` is the answer for an ordered
+    condition that cannot be judged (``_ordered_condition_matches``): False
+    where a match grants or selects something, True where it refuses."""
     if op == "in":
         allowed = _equality_match_values(op, resolved)
         return actual is not None and actual in allowed
@@ -1704,17 +1720,30 @@ def _condition_matches(op: str, actual: str | None, resolved: Any) -> bool:
             return actual is None or actual not in {_string_value(item) for item in resolved}
         return actual != _string_value(resolved)
     if op in _ORDERED_FILTER_OPERATORS:
-        return _ordered_condition_matches(op, actual, resolved)
+        verdict = _ordered_condition_matches(op, actual, resolved)
+        return unknown if verdict is None else verdict
     raise ValueError(f"Unknown filter operator: {op}")
 
 
-def _ordered_condition_matches(op: str, actual: str | None, resolved: Any) -> bool:
-    if actual is None:
-        return False
-    expected = _string_value(resolved)
-    if expected is None:
-        return False
+def _ordered_condition_matches(op: str, actual: str | None, resolved: Any) -> bool | None:
+    """One ordered condition: True, False, or None when it cannot be judged.
+
+    None (UNKNOWN) is returned when there is nothing to compare: a field the
+    row does not have, a bound that resolved to nothing or to a set, or a
+    bound that is a number or a date while the stored value is not one of
+    the same kind (blank, or text). The caller decides what UNKNOWN means,
+    by what the condition is for (see ``_record_matches_filter``): an allow
+    does not match, a deny holds. Before, every one of these answered
+    "no match", which for a deny meant "allowed" -- a deny over dates
+    refused nothing on a row stamped with a zone, because comparing a naive
+    and an aware datetime raised TypeError and that was read as no match.
+    """
+    if actual is None or resolved is None or isinstance(resolved, (tuple, list, set, frozenset)):
+        return None
+    expected = str(resolved)
     left, right = _comparable_filter_pair(actual, expected)
+    if left is None:
+        return None
     try:
         if op == "gte":
             return left >= right
@@ -1723,22 +1752,28 @@ def _ordered_condition_matches(op: str, actual: str | None, resolved: Any) -> bo
         if op == "gt":
             return left > right
         return left < right
-    except TypeError:
-        return False
+    except TypeError:  # pragma: no cover - the pair is always one kind
+        return None
 
 
 def _comparable_filter_pair(actual: str, expected: str) -> tuple[Any, Any]:
     """Return both sides coerced to the same comparable type.
 
-    Tries a numeric parse first, then an ISO date/datetime parse (which
-    also accepts a date-only string); falls back to the raw strings, which
-    still compares correctly for zero-padded ISO date/datetime text.
+    Numbers first, then ISO dates and datetimes, both read in UTC (see
+    ``_filter_datetime``), so any two of those order as instants and never
+    raise. When neither parse fits both sides: a bound that is itself a
+    number or a date cannot be compared with the stored value, and
+    ``(None, None)`` says so; a bound that is plain text is compared with
+    the stored text as text, which also orders zero-padded ISO text.
     """
-    for parse in (_filter_number, _filter_datetime):
-        left = parse(actual)
-        right = parse(expected)
-        if left is not None and right is not None:
-            return left, right
+    left_number, right_number = _filter_number(actual), _filter_number(expected)
+    if left_number is not None and right_number is not None:
+        return left_number, right_number
+    left_time, right_time = _filter_datetime(actual), _filter_datetime(expected)
+    if left_time is not None and right_time is not None:
+        return left_time, right_time
+    if right_number is not None or right_time is not None:
+        return None, None
     return actual, expected
 
 
@@ -1751,9 +1786,17 @@ def _filter_number(value: str) -> float | None:
 
 
 def _filter_datetime(value: str) -> datetime | None:
+    """An ISO date or datetime as an aware UTC instant, else None.
+
+    The same reading as a rule's time window (``_parse_timestamp``, S91 of
+    docs/dron-write-semantics.md) and as the engine's own stamps: a trailing
+    ``Z`` is UTC, a value with no offset is UTC, and a date alone is UTC
+    midnight. So a date bound and a ``created_at`` stamped with ``Z`` compare,
+    which they did not while a date alone was read as a naive datetime.
+    """
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
+        return _normalize_datetime(datetime.fromisoformat(value.replace("Z", "+00:00")))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
