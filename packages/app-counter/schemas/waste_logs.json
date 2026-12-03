@@ -1,7 +1,7 @@
 {
   "name": "waste_logs",
   "title": "Waste Log",
-  "version": 1,
+  "version": 2,
   "description": "What was thrown away, why, by whom, and where it went. Two ways to count it, because a kitchen has both: BY COUNT for a whole item off the shelf (three croissants, stale) -- a waste stock move goes with it, so the shelf is right -- and BY WEIGHT for what nobody counts (a bin of peelings, the day's coffee grounds), recorded per bin or category and turned into an ESTIMATED cost by the shop's cost per kilo (counter.waste_cost_per_kg_cents, or counter.waste_cost_per_kg_cents.<category>), stamped on the row at the moment it is recorded (docs/logic-decisions.md #1). Weight moves no stock: it is not an item the shelf counted. An estimate that cannot be made (no cost per kilo set) is left blank with a warning, never written as zero. DESTINATION says where it went (trash, compost, animal feed, donation, rendering, digester) and recipient_contact_id who took it. Some destinations need a licence or registration in some places (feeding food waste to animals is restricted or banned in many; rendering and digesters are licensed trades); this records needs_licence and the licence number and expiry the shop gives, and stamps licence_warning when a licence is marked needed but none is given or it has expired. It RECORDS AND WARNS; it never decides what is legal, because that depends on the place, the waste and the recipient, and a box that claimed to know would be claiming more than it can prove. Written only by action_counter_waste (the reason code is checked against correction_reasons; the person is the row's owner). Never edited or deleted afterwards. Corner Cup (a Haiku simulation of a counter cafe) had no waste log at all: waste was a stock move or nothing.",
   "views": {
     "list_mode": "table",
@@ -33,6 +33,8 @@
      "validation": {"max_length": 300}},
     {"name": "stock_move_id", "type": "text", "read_only": true, "label": "Waste move",
      "validation": {"max_length": 64}},
+    {"name": "approval_id", "type": "text", "read_only": true, "label": "Approval",
+     "description": "The counter_approvals row (kind waste) that let a cashier write off more than counter.waste_approval_quantity in one entry."},
     {"name": "note", "type": "text", "label": "Note", "validation": {"max_length": 300}},
     {"name": "occurred_at", "type": "datetime", "label": "When"},
     {"name": "owner_id", "type": "text", "label": "Recorded by"},

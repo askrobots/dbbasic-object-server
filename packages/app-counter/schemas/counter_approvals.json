@@ -1,24 +1,30 @@
 {
   "name": "counter_approvals",
   "title": "Counter Approvals",
-  "version": 2,
-  "description": "A manager's yes to a correction a cashier may not make alone: a refund or credit note above the store threshold (counter.refund_approval_threshold_cents), one citing a reason code marked needs_manager, goodwill, a remake. The approver is the row's owner -- the server stamps owner_id with whoever created it and refuses a create that names somebody else -- and only shift leads, managers and the owner may create one, so the row existing is the approval. It is single use: the action that spends it stamps used_at and used_for with a compare-and-set, so one yes cannot pay out twice. Nobody edits or deletes an approval afterwards (the owner fallback is off); a mistaken one is simply never used. An approval names the item it approves (order_line_id); one with no item is refused when it is created, and one already on file is never honoured (version 2: a blank, any-item approval with a huge limit was accepted). Corner Cup (a Haiku simulation of a counter cafe) found refunds and post-payment edits with no approval at all.",
+  "version": 3,
+  "description": "A manager's yes to a correction a cashier may not make alone: a refund or credit note above the store threshold (counter.refund_approval_threshold_cents), one citing a reason code marked needs_manager, goodwill, a remake, or waste of more than counter.waste_approval_quantity in one entry. The approver is the row's owner -- the server stamps owner_id with whoever created it and refuses a create that names somebody else -- and only shift leads, managers and the owner may create one, so the row existing is the approval. It is single use: the action that spends it stamps used_at and used_for with a compare-and-set, so one yes cannot pay out twice. Nobody edits or deletes an approval afterwards (the owner fallback is off); a mistaken one is simply never used. An approval names the item it approves (order_line_id; for waste, product_id and max_quantity); one with no item is refused when it is created, and one already on file is never honoured (version 2: a blank, any-item approval with a huge limit was accepted). Corner Cup (a Haiku simulation of a counter cafe) found refunds and post-payment edits with no approval at all.",
   "views": {
     "list_mode": "table",
     "list_fields": ["created_at", "kind", "max_amount_cents", "reason_code", "owner_id", "used_at"]
   },
   "forms": {
-    "default": {"fields": ["kind", "order_line_id", "max_amount_cents", "reason_code", "note"]}
+    "default": {"fields": ["kind", "order_line_id", "product_id", "max_quantity", "max_amount_cents", "reason_code", "note"]}
   },
   "fields": [
     {"name": "id"},
     {"name": "kind", "type": "enum", "required": true, "default": "correction", "label": "Approves",
-     "enum": ["correction", "refund", "credit_note", "goodwill", "remake"],
-     "description": "What it approves; correction covers a refund or a credit note."},
+     "enum": ["correction", "refund", "credit_note", "goodwill", "remake", "waste"],
+     "description": "What it approves; correction covers a refund or a credit note. waste approves writing off more of one product than a cashier may alone (counter.waste_approval_quantity)."},
     {"name": "order_line_id", "type": "text", "label": "Order line",
      "validation": {"max_length": 64,
                     "required_when": {"kind": ["correction", "refund", "credit_note", "goodwill", "remake"]}},
      "description": "The item it approves a correction of. Required: there is no blanket approval, and the action that spends one refuses an approval naming no item."},
+    {"name": "product_id", "type": "text", "label": "Product",
+     "validation": {"max_length": 64, "required_when": {"kind": ["waste"]}},
+     "description": "For a waste approval: the product it approves writing off."},
+    {"name": "max_quantity", "type": "number", "label": "Up to (how many)",
+     "validation": {"exclusive_min": 0, "required_when": {"kind": ["waste"]}},
+     "description": "For a waste approval: the most it approves writing off, in one entry."},
     {"name": "max_amount_cents", "type": "integer", "required": true, "default": "0", "label": "Up to (cents)",
      "validation": {"min": 0}},
     {"name": "reason_code", "type": "text", "label": "Reason code", "validation": {"max_length": 64}},

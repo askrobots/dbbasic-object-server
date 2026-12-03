@@ -1262,3 +1262,121 @@ def test_an_approval_names_the_item_it_approves(cafe):
     approval_id = approval["record"]["id"] if "record" in approval else approval["id"]
     status, body = _correct(cafe, soup["id"], approval_id=approval_id, reason_code="quality")
     assert status == 200 and body["approved_by"] == "lee", body
+
+
+def _approve_waste(box, user="lee", **row):
+    status, body = box.call(user, "POST", "/collections/counter_approvals/records",
+                            {"kind": "waste", **row})
+    return status, (body.get("record", body) if isinstance(body, dict) else body)
+
+
+def test_a_cashier_writes_off_a_few_alone_and_more_with_an_approval(cafe):
+    """0.8.0 let a cashier write off any quantity alone (19 of 20 soups on
+    the shelf). Up to counter.waste_approval_quantity (unset: 3, what the
+    counter bins in an ordinary entry) needs nobody; above it, a waste
+    approval naming the product, spent once."""
+    _setting(cafe, "shop.stock_location", "shelf")
+    status, body = _waste(cafe, mode="count", product_id="soup", quantity="3")
+    assert status == 200, body
+    before = _snapshot(cafe)
+    status, body = _waste(cafe, mode="count", product_id="soup", quantity="4")
+    assert status == 403 and body["approval_required"] is True, body
+    assert _snapshot(cafe) == before
+    # An approval must name the product and how many.
+    assert _approve_waste(cafe, max_quantity="10")[0] == 400
+    assert _approve_waste(cafe, product_id="soup")[0] == 400
+    assert _approve_waste(cafe, user="cara", product_id="soup", max_quantity="10")[0] == 403
+    status, tea_ok = _approve_waste(cafe, product_id="tea", max_quantity="10")
+    assert status == 201, tea_ok
+    status, small = _approve_waste(cafe, product_id="soup", max_quantity="5")
+    assert status == 201, small
+    status, approval = _approve_waste(cafe, product_id="soup", max_quantity="10")
+    assert status == 201, approval
+    sale = _sell(cafe, ("soup", "1"))
+    status, refund_ok = cafe.call("lee", "POST", "/collections/counter_approvals/records",
+                                  {"kind": "correction", "max_amount_cents": "99999",
+                                   "order_line_id": _line_of(cafe, sale, "soup")["id"]})
+    assert status == 201, refund_ok
+    refund_ok = refund_ok["record"]
+    before = _snapshot(cafe)
+    for wrong in (tea_ok, small, refund_ok):
+        status, body = _waste(cafe, mode="count", product_id="soup", quantity="10",
+                              approval_id=wrong["id"])
+        assert status == 403, (wrong, body)
+    assert _snapshot(cafe) == before
+    status, body = _waste(cafe, mode="count", product_id="soup", quantity="10",
+                          approval_id=approval["id"])
+    assert status == 200, body
+    row = _get(cafe, "waste_logs", body["waste_log_id"])
+    assert row["approval_id"] == approval["id"] and row["quantity"] == "10"
+    assert _get(cafe, "counter_approvals", approval["id"])["used_for"] == f"waste_logs/{row['id']}"
+    status, body = _waste(cafe, mode="count", product_id="soup", quantity="4",
+                          approval_id=approval["id"])
+    assert status == 403 and "already been used" in body["error"], body
+    # A shift lead approves their own, as with corrections.
+    assert _waste(cafe, user="lee", mode="count", product_id="soup", quantity="4")[0] == 200
+
+
+def test_the_waste_limit_is_a_setting_and_fails_closed(cafe):
+    _setting(cafe, "shop.stock_location", "shelf")
+    _setting(cafe, "counter.waste_approval_quantity", "1")
+    assert _waste(cafe, mode="count", product_id="soup", quantity="1")[0] == 200
+    assert _waste(cafe, mode="count", product_id="soup", quantity="2")[0] == 403
+    [setting] = [r for r in _rows(cafe, "app_settings")
+                 if r["key"] == "counter.waste_approval_quantity"]
+    object_records.update_collection_record("app_settings", setting["id"], {"value": "lots"},
+                                            base_dir=cafe.data_dir)
+    assert _waste(cafe, mode="count", product_id="soup", quantity="1")[0] == 403
+
+
+def test_waste_reads_the_product_as_the_action_and_confirms_no_ids():
+    """0.8.0 read the product unchecked for any signed-in caller, and its
+    404 named the id, so anybody could confirm which products exist. The
+    action is the grant: a staff member wastes a product they cannot read
+    over the record API (no read grant on products was added for this), a
+    caller who is not staff is refused before any product lookup, and a
+    missing id gets one answer, the same for every staff role. A deny rule
+    the box writes for a role on a product still wins."""
+    import dataclasses
+    import object_permission_store
+    import object_permissions
+    for enforce in (True, False):
+        with _cafe_box(enforce) as box:
+            _setting(box, "shop.stock_location", "shelf")
+            # The till cannot read the catalogue over the record API...
+            import object_access
+            till = object_access.Access({"user_id": "cara", "roles": ["cashier"]},
+                                        base_dir=box.data_dir)
+            assert till.get("products", "soup") is None
+            if enforce:
+                assert box.call("cara", "GET", "/collections/products/records/soup")[0] in (403, 404)
+            # ...and still writes off what it binned.
+            status, body = _waste(box, mode="count", product_id="soup", quantity="1")
+            assert status == 200, (enforce, body)
+            before = _snapshot(box)
+            answers = {}
+            for user in ("cara", "lee", "mo", "own"):
+                status, body = _waste(box, user=user, mode="count",
+                                      product_id="no-such-product", quantity="1")
+                assert status == 404 and "no-such-product" not in body["error"], body
+                answers[user] = body
+            assert len({repr(b) for b in answers.values()}) == 1, answers
+            # Not staff: the same 403 for a real product and a missing one.
+            real = _waste(box, user="cust", mode="count", product_id="soup", quantity="1")
+            missing = _waste(box, user="cust", mode="count", product_id="no-such-product",
+                             quantity="1")
+            assert real[0] == 403 and real == missing, (enforce, real, missing)
+            assert _snapshot(box) == before
+            # A deny rule naming the cashier for one product wins, and reads
+            # as a missing product.
+            policy = object_permission_store.load_policy(box.data_dir)
+            hidden = object_permissions.rule_from_dict(
+                {"effect": "deny", "principal": "role:cashier", "actions": ["read"],
+                 "collection": "products", "row_filter": {"id": "tea"},
+                 "reason": "a product the till does not touch"})
+            object_permission_store.save_policy(
+                dataclasses.replace(policy, rules=policy.rules + (hidden,)), box.data_dir)
+            assert _waste(box, mode="count", product_id="tea", quantity="1") == (
+                404, answers["cara"])
+            assert _snapshot(box) == before
+            assert _waste(box, user="lee", mode="count", product_id="tea", quantity="1")[0] == 200

@@ -615,6 +615,30 @@ def approval_refusal(approval: Mapping[str, Any] | None, *, kind: str, order_lin
     return None
 
 
+def waste_approval_refusal(approval: Mapping[str, Any] | None, *, product_id: str,
+                           quantity: Decimal, caller: str) -> str | None:
+    """Does this counter_approvals row approve writing off this much of
+    this product? Only a waste approval naming the product, for at least
+    the quantity, unused, from somebody else; a correction approval does
+    not cover waste."""
+    if approval is None:
+        return "That approval does not exist."
+    if text(approval.get("used_at")):
+        return "That approval has already been used."
+    if text(approval.get("kind")) != "waste":
+        return f"That approval is for a {text(approval.get('kind'))}, not waste."
+    if not text(approval.get("product_id")):
+        return "That approval does not name the item it approves."
+    if text(approval.get("product_id")) != text(product_id):
+        return "That approval is for a different item."
+    if qty(approval.get("max_quantity")) < quantity:
+        return (f"That approval covers up to {fmt_qty(qty(approval.get('max_quantity')))}; this "
+                f"waste is {fmt_qty(quantity)}.")
+    if text(approval.get("owner_id")) == text(caller):
+        return "An approval is given by somebody other than the person asking for it."
+    return None
+
+
 # --- who may run a counter action ----------------------------------------------------
 #
 # The counter actions write payments, refunds, credit notes and stock moves
@@ -653,3 +677,29 @@ def staff_refusal(access: Any, object_id: str, *, doing: str) -> dict | None:
     if decision.allowed:
         return None
     return {"status": 403, "error": f"Only the shop's staff {doing}."}
+
+
+def denied_by_rule(access: Any, action: str, collection: str, record: Mapping[str, Any]) -> bool:
+    """Does an explicit deny rule refuse the caller ``action`` on this record?
+
+    For a role-granted action that reads a record under its own authority
+    rather than as the caller: the caller's grants do not decide, but a
+    deny the box wrote for them still wins. Only the deny rules are asked
+    (an admin passes, as with every rule); an unreadable policy refuses.
+    ``action`` is read or execute: the deny-only policy allows those by
+    its access mode, so any other action would read as denied.
+    """
+    if action not in object_permissions.PUBLIC_READ_ACTIONS:
+        raise ValueError(f"denied_by_rule asks read or execute, not {action!r}")
+    policy = getattr(access, "policy", None)
+    if policy is None:
+        return True
+    denies_only = dataclasses.replace(
+        policy, access_mode="public",
+        rules=tuple(rule for rule in policy.rules if rule.effect == "deny"))
+    try:
+        decision = object_permissions.check_permission(
+            access.subject, action, policy=denies_only, collection=collection, record=record)
+    except (TypeError, ValueError):
+        return True
+    return not decision.allowed

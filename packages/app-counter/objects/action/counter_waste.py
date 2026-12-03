@@ -25,13 +25,26 @@ this action can do at the counter is SAY when that journal will not happen
 chart -- and it does, in `books_warning`, instead of letting the move sit
 unbooked in silence (Corner Cup's empty journals).
 
-Staff (cashier and up); the row's owner is the person who recorded it.
+Staff (cashier and up, checked here whatever the server's enforcement
+setting: object_corrections.staff_refusal); the row's owner is the person
+who recorded it. By count, the product is read under the action's own
+authority, as the other counter actions reach records the cashier holds
+no update on (the action is the grant); a deny rule naming the caller for
+it still wins and is answered as a missing product, and a caller who is
+not staff is refused before any lookup, so the answer confirms no ids. A
+cashier writes off up to counter.waste_approval_quantity of it
+in one entry (unset: DEFAULT_LIMIT; not a number: 0). Above that the entry
+cites a counter_approvals row of kind waste naming the product and at
+least the quantity, given by somebody else and spent once; whoever may
+give approvals approves their own, as with corrections. By weight nothing
+leaves the shelf and no limit applies.
 """
 
 from __future__ import annotations
 
 import os
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 import object_access
 import object_collections
@@ -45,6 +58,14 @@ import object_stock
 
 ACTOR = "action_counter_waste"
 PER_KG = "counter.waste_cost_per_kg_cents"
+LIMIT_KEY = "counter.waste_approval_quantity"
+# Unset: a cashier writes off up to this many of one product in one entry
+# without an approval. The refund threshold's unset value is 0 (approval
+# always), but here that would stop the ordinary waste a counter records
+# every day (Corner Cup's cashier binning three soups from a burnt pot), so
+# the default is the smallest that keeps that working. A value that is not
+# a number is 0: approval always, never no limit.
+DEFAULT_LIMIT = Decimal("3")
 
 
 def _base_dir():
@@ -58,6 +79,17 @@ def _settings(base):
     except object_collections.CollectionNotFoundError:
         return {}
     return {object_corrections.text(r.get("key")): object_corrections.text(r.get("value")) for r in rows}
+
+
+def _limit(settings):
+    raw = settings.get(LIMIT_KEY, "")
+    if not raw:
+        return DEFAULT_LIMIT
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+    return value if value.is_finite() and value > 0 else Decimal("0")
 
 
 def _books_warning(base, settings, reason):
@@ -127,16 +159,38 @@ def _post(request):
         expires_on=row["licence_expires_on"], today=today)
     warnings = [row["licence_warning"]] if row["licence_warning"] else []
     move = None
+    approval = None
     if mode == "count":
         product_id = text(request.get("product_id"))
         quantity = object_corrections.qty(request.get("quantity") or "1")
-        if not product_id or quantity <= 0:
+        if not product_id or not quantity.is_finite() or quantity <= 0:
             return {"status": 400, "error": "By count: product_id and a quantity above zero."}
+        # Read under the action's own authority: the action is the grant
+        # (staff_refusal above ran first, so a caller who is not staff never
+        # reaches this lookup and its answer confirms no ids). A deny rule
+        # that names the caller for this product still wins, and is answered
+        # as a missing product.
         try:
-            # access: the item named is only checked for being stocked and costed; nothing of it is returned
+            # access: staff action after staff_refusal above; only whether the item is stocked and its cost are used, nothing of it is returned, and a deny rule is honoured below
             product = object_records.get_collection_record("products", product_id, base_dir=base)
-        except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError):
-            return {"status": 404, "error": f"No product {product_id}."}
+        except (object_records.RecordNotFoundError, object_records.InvalidRecordIdError,
+                object_collections.CollectionNotFoundError):
+            product = None
+        if product is None or object_corrections.denied_by_rule(access, "read", "products", product):
+            return {"status": 404, "error": "No such product to record waste of."}
+        limit = _limit(settings)
+        if quantity > limit and not access.can("create", "counter_approvals", None):
+            approval_id = text(request.get("approval_id"))
+            if not approval_id:
+                return {"status": 403, "approval_required": True,
+                        "error": (f"Writing off more than {object_corrections.fmt_qty(limit)} in "
+                                  f"one entry needs a manager's approval ({LIMIT_KEY}). Ask a "
+                                  f"manager to approve it and pass approval_id.")}
+            approval = access.get("counter_approvals", approval_id)
+            refusal = object_corrections.waste_approval_refusal(
+                approval, product_id=product_id, quantity=quantity, caller=access.user_id)
+            if refusal:
+                return {"status": 403, "approval_required": True, "error": refusal}
         row.update({"product_id": product_id, "quantity": object_corrections.fmt_qty(quantity)})
         if object_reservations.tracked(product):
             shelf = settings.get("shop.stock_location", "")
@@ -179,17 +233,39 @@ def _post(request):
         row["estimated_cost_cents"] = str(estimate)
     books_warning = _books_warning(base, settings, "waste") if move else ""
     actor = f"{ACTOR}:{access.user_id}"
+    if approval is not None:
+        row["approval_id"] = text(approval.get("id"))
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        try:
+            # access: system write after access check above (access.get on the approval)
+            object_records.update_collection_record(
+                "counter_approvals", approval["id"], {"used_at": now, "used_for": f"waste_logs/{log_id}"},
+                base_dir=base, actor=actor, preserve_read_only=True,
+                expected_rev=object_records.compute_record_rev(approval))
+        except Exception as exc:  # noqa: BLE001
+            return {"status": 409, "error": f"That approval could not be spent ({str(exc)[:160]}); "
+                                            f"it may have just been used. Nothing was recorded."}
+    moved = False
     try:
         if move:
             # access: system write after access check above (staff action; the waste of a stocked item)
             object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor)
+            moved = True
         # access: system write after access check above (the caller's own waste record)
         object_records.create_collection_record("waste_logs", row, base_dir=base, actor=actor,
                                                 preserve_read_only=True)
     except Exception as exc:  # noqa: BLE001
+        if approval is not None and not moved:
+            try:
+                # access: system write after access check above (giving back the approval this call spent)
+                object_records.update_collection_record(
+                    "counter_approvals", approval["id"], {"used_at": "", "used_for": ""},
+                    base_dir=base, actor=actor, preserve_read_only=True)
+            except Exception:  # noqa: BLE001
+                pass
         return {"status": getattr(exc, "status", None) or 409,
                 "error": (f"Nothing more was recorded: {str(exc)[:200]}"
-                          + (f" (the stock move {move['id']} was written)" if move else ""))}
+                          + (f" (the stock move {move['id']} was written)" if moved else ""))}
     out = {"status": 200, "ok": True, "waste_log_id": log_id,
            "estimated_cost_cents": estimate, "stock_move_id": move["id"] if move else "",
            "warnings": warnings}

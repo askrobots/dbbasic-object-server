@@ -1767,6 +1767,45 @@ same lock: a type changed in the middle of a deal's write cannot slip
 between the check and the append. A hook that cannot read the type raises,
 which refuses the write (fail closed); so does the check (`503`).
 
+### An action that is the grant
+
+Some actions exist to write what their caller may not write over the record
+API. app-counter's are the example: a cashier records a payment, a credit
+note, a refund or a waste stock move whose relation declares `requires:
+update` on an invoice, payment or product the cashier may only read. That
+is deliberate (giving cashiers update on invoices would let them reprice
+and void bills), so these role-granted actions are exempt from
+`Access.relation_refusal`: asking it would refuse the very write the action
+is for. The action is the grant, and therefore it must check, itself, what
+the relation check and the record API would otherwise have checked:
+
+- **The caller's role.** The server asks the `execute` rule only with
+  enforcement on. Ask it inside the action too, from the rules that already
+  name the roles (`object_corrections.staff_refusal(access, object_id,
+  doing=...)` counts only role grants, admins and denies), so it holds with
+  enforcement off and a plain user is refused.
+- **The record's state.** Only the states the action is for: a counter
+  payment only for an issued invoice (not a draft, a void, a quote or a
+  credit note) with money open, whichever way the record was named.
+- **Scope.** Read a record whose reach the caller's own read decides (the
+  order, the invoice) through `object_access` as the caller. Where the
+  action itself is the grant for a record the role does not read (the
+  product a cashier writes off), read it under the action's authority only
+  after the role check, still honour a deny rule that names the caller
+  (`object_corrections.denied_by_rule`), and do not widen the role's read
+  grants to make the lookup work. Either way a refused record gets the
+  answer a missing one gets, without echoing the id, so the action is no
+  oracle for ids.
+- **Limits.** Anything the caller may do alone only up to a setting (a
+  refund amount, a waste quantity) needs an approval above it that names
+  the item it approves and is spent once; an approval that names no item is
+  refused when it is written and not honoured if one is already on file.
+  A limit that is unset or unreadable fails closed unless the shop's
+  ordinary work needs a small default, and the description says which.
+
+Refuse before the first write, and say in the action's docstring which of
+these it relies on.
+
 ## Seeded Views And Site Routes
 
 Most app pages are not code. A page is a record in the `views` collection
