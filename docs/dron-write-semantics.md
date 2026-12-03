@@ -431,24 +431,26 @@ fix shows up as a test to update together with this page.
    `required` text field accepts `"   "`.
 5. **The admin token is exempt from some gates and not others (S12-S14,
    S27).** Under enforcement it passes every rule and the owner check
-   (`object_server.py:11061`) but is bound by field permissions
-   (`object_server.py:11443`, `11803`; no admin case in
+   (`object_server._refuse_owner_change`) but is bound by field permissions
+   (`object_server._refuse_denied_fields`, step 5 of `_gated_create` and U6
+   of `_gated_update`; no admin case in
    `object_field_permissions.py:54-80`) and by transition guards
    (`object_records.py:5330` waives guards only for a call with no subject).
    With enforcement off, field permissions are not asked at all.
 6. **Writes tell a row-filtered caller which ids exist (S21).**
-   `object_server.py:12022-12080` lets any caller with a row-filtered grant
-   past the collection check; `11683-11700` (update) and `11939-11953`
-   (delete) then answer `404` for a missing id and `403` for someone else's.
+   `object_server._record_write_denied_before_lookup` lets any caller with a
+   row-filtered grant past the collection check; `_gated_update` (U3, U4)
+   and `_gated_delete` then answer `404` for a missing id and `403` for
+   someone else's.
    Reads answer `404` for both.
 7. **Create and update order their first checks differently (S10, S18,
    S20).** A create parses its body before asking permission
-   (`object_server.py:11368-11372`); an update asks first
-   (`object_server.py:11675-11681`). A create validates before looking for a
+   (`object_server._gated_create`, step 1); an update asks first
+   (`object_server._gated_update`, U1). A create validates before looking for a
    duplicate id (`object_records.py:1084-1127`); an update looks the row up
    first.
 8. **Several refusals carry no `code` (S61).** Validation `400`s, `404`, and
-   the duplicate-id `409` (`object_server.py:11506-11508`) are told apart only
+   the duplicate-id `409` (`object_server._CREATE_STORAGE_ANSWERS`) are told apart only
    by status and sentence, so a client (or a second engine's conformance run)
    cannot match them by `code`.
 9. **A refused rollup refresh is silent (S76).** `object_records.py:5214-5215`
@@ -481,7 +483,7 @@ fix shows up as a test to update together with this page.
 14. **Rule comparisons are floating point, formulas are exact (S71, S94).**
     `object_permissions._filter_number` uses `float`.
 15. **The hook runs before validation (S16, S60).** It is handed unvalidated
-    input (`object_server.py:11480`, `11837`) and its execution log records a
+    input (`object_server._gated_create` step 7, `_gated_update` U8) and its execution log records a
     run for a write that validation then refuses.
 16. **A rev repeats when a row does (S56).** `_rev` is a keyed hash of the
     row's content, not a write counter, so a row whose fields all return to

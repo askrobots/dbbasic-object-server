@@ -583,6 +583,7 @@ async def _capture_page_view(
 
         def _write() -> None:
             try:
+                # write-path: server-authored analytics row, no caller values written
                 object_records.create_collection_record(
                     object_analytics.PAGE_VIEWS_COLLECTION, record,
                     base_dir=base_dir, actor="server:analytics",
@@ -8718,6 +8719,7 @@ async def _handle_share(send, method: str, query, body: bytes, headers: dict[str
         "granted_by": requester,
     }
     try:
+        # write-path: record_shares has no policy rules by design; the target-ownership check above is its only gate
         stored = object_records.create_collection_record(
             RECORD_SHARES_COLLECTION, grant, base_dir=_data_dir(),
             actor=_record_change_actor(headers), preserve_read_only=True,
@@ -8765,6 +8767,7 @@ async def _handle_share_revoke(send, method: str, grant_id: str, headers: dict[s
     if not (is_admin or owns_target or grant.get("granted_by") == requester):
         await _send_json(send, {"status": "error", "error": "Not allowed to revoke this grant."}, status=403)
         return
+    # write-path: record_shares has no policy rules by design; the owner/granter/admin check above is its only gate
     object_records.delete_collection_record(
         RECORD_SHARES_COLLECTION, grant_id, base_dir=_data_dir(), actor=_record_change_actor(headers)
     )
@@ -9892,6 +9895,7 @@ async def _handle_ai_chat(
             "created_at": _utc_now_iso(),
         }
         try:
+            # write-path: the server's own history of a chat turn it just answered
             object_records.create_collection_record(
                 "shell_commands", turn_record, base_dir=_data_dir(), actor=session.user_id)
         except Exception:
@@ -9913,6 +9917,7 @@ async def _handle_ai_chat(
         if cost_cents is not None:
             usage_record["cost_cents"] = cost_cents
         try:
+            # write-path: the server's own spend bookkeeping for a provider call
             object_records.create_collection_record(
                 AI_USAGE_COLLECTION,
                 usage_record,
@@ -12466,6 +12471,7 @@ def _upsert_user_pref(user_id: str, key: str, value: str) -> dict[str, str]:
     """
     existing = _find_user_pref(user_id, key)
     if existing is not None:
+        # write-path: the caller's own preference row, keyed by the session's identity
         return object_records.update_collection_record(
             USER_PREFS_COLLECTION,
             existing["id"],
@@ -12474,6 +12480,7 @@ def _upsert_user_pref(user_id: str, key: str, value: str) -> dict[str, str]:
             roots=get_object_roots(),
             actor=user_id,
         )
+    # write-path: the caller's own preference row, keyed by the session's identity
     return object_records.create_collection_record(
         USER_PREFS_COLLECTION,
         {
