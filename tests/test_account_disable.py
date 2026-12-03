@@ -139,6 +139,15 @@ def seen(token):
     return subject["user_id"], subject["account_id"], subject["subscriptions"]
 
 
+def refused_as_unusable(token):
+    """A member of an account whose row is broken: 403 account_unusable
+    under enforcement, no credential otherwise (test_account_row_fail_closed.py)."""
+    status, payload = call("GET", "/identity", token=token)
+    if enforced():
+        return status == 403 and payload["code"] == "account_unusable"
+    return status == 200 and payload["subject"]["user_id"] is None
+
+
 def can_read(token, collection):
     status, _ = call("GET", f"/collections/{collection}/records", token=token)
     assert status in (200, 401, 403), status
@@ -342,7 +351,7 @@ def test_an_account_row_that_does_not_parse_refuses_without_ending_anything(data
     path = object_identity.accounts_path(data)
     good = path.read_text()
     path.write_text(good.replace("\tactive\t", "\tsuspended\t"))
-    assert seen(session) == (None, None, []) and seen(key) == (None, None, [])
+    assert refused_as_unusable(session) and refused_as_unusable(key)
     assert not stored_session(data, session).revoked_at and len(key_ids(data)) == 1
     path.write_text(good)
     assert seen(session)[0] == "bob" and seen(key)[0] == "bob"
@@ -363,7 +372,7 @@ def test_the_status_route_keeps_account_rows_it_cannot_parse(data):
     assert status == 200, result
     assert "globex\t\tsuspended\t" in path.read_text()
     assert object_identity.account_refuses("globex", base_dir=data)
-    assert seen(gail) == (None, None, [])
+    assert refused_as_unusable(gail)
 
 
 def test_an_unreadable_accounts_file_is_503_for_a_key_under_enforcement_and_deletes_nothing(data):

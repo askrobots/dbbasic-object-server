@@ -205,6 +205,33 @@ class AccountSessionsNotEndedError(RuntimeError):
         self.account_id = account_id
 
 
+ACCOUNT_ROW_MISSING = "missing"
+ACCOUNT_ROW_UNPARSED = "unparsed"
+
+
+class AccountUnusableError(ValueError):
+    """A registered user's row names an account whose row is missing or broken.
+
+    Fail closed: such a user cannot sign in, and their sessions and API keys
+    are refused (member_account).  It used to be the opposite for a missing
+    row, which "refused nobody": deleting an account's row, or losing
+    accounts.tsv, left its members signed in as if the account were fine.
+    Nothing is ended or deleted, so restoring the row restores them.
+
+    reason is ACCOUNT_ROW_MISSING (no row for the id, or no accounts.tsv at
+    all) or ACCOUNT_ROW_UNPARSED (a row, or one of several rows, for the id
+    that does not parse).  A ValueError so that a caller that does not know
+    it refuses with a 400/401, never a 500 or a session.
+    """
+
+    def __init__(self, user_id: str, account_id: str, reason: str) -> None:
+        detail = "has no row" if reason == ACCOUNT_ROW_MISSING else "has a row that does not parse"
+        super().__init__(f"Account {account_id} of user {user_id} {detail} in accounts.tsv")
+        self.user_id = user_id
+        self.account_id = account_id
+        self.reason = reason
+
+
 class InvalidSessionPayloadError(ValueError):
     """Raised when a session payload is not usable."""
 
@@ -628,7 +655,10 @@ def account_refuses(
 ) -> bool:
     """True when credentials of a member of this account must be refused:
     the account has a row and it is not active (or does not parse).  An id
-    with no row refuses nothing (see account_record)."""
+    with no row refuses nothing (see account_record): this is for an account
+    id someone else asserts (a gateway, an identity source).  For the
+    account a local user's row names, use member_account, which refuses a
+    missing row too."""
     record = account_record(account_id, base_dir=base_dir)
     return record is not None and not record.active
 
@@ -637,6 +667,32 @@ LEFTOVER_PASSWORD_REFUSE = "refuse"
 LEFTOVER_PASSWORD_CLEAR = "clear"
 LEFTOVER_PASSWORD_KEEP = "keep"
 _LEFTOVER_PASSWORD_MODES = frozenset({LEFTOVER_PASSWORD_REFUSE, LEFTOVER_PASSWORD_CLEAR, LEFTOVER_PASSWORD_KEEP})
+
+
+def member_account(
+    user_id: str,
+    account_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> AccountRecord | None:
+    """The account a registered user's row names, failing closed.
+
+    None when the row names no account: a single-user install, or a user
+    created before accounts existed (an empty account_id, or a users.tsv
+    with no account_id column), never looks at accounts.tsv.  Otherwise the
+    account's AccountRecord, which may be inactive (the caller refuses that,
+    see _refused_by_account).  Raises AccountUnusableError when the account
+    has no row (or there is no accounts.tsv) or its row does not parse, and
+    OSError when accounts.tsv cannot be read.
+    """
+    if not isinstance(account_id, str) or not account_id.strip():
+        return None
+    record = account_record(account_id, base_dir=base_dir)
+    if record is None:
+        raise AccountUnusableError(user_id, account_id.strip(), ACCOUNT_ROW_MISSING)
+    if not record.parsed:
+        raise AccountUnusableError(user_id, account_id.strip(), ACCOUNT_ROW_UNPARSED)
+    return record
 
 
 def create_user(
@@ -1030,7 +1086,6 @@ def create_session(
     token = secrets.token_urlsafe(32)
     user_id = _required_text(payload.get("user_id"), "user_id")
     user = _lookup_user(user_id, base_dir=base_dir)
-    account = _session_account(payload, user, base_dir=base_dir)
 
     if user is None and require_known_user:
         raise UserNotFoundError(f"User not found: {user_id}")
@@ -1040,6 +1095,13 @@ def create_session(
         user_id, base_dir=base_dir
     ) == STANDING_INACTIVE:
         raise InvalidSessionPayloadError(f"User is not active: {user_id}")
+    # A registered user's account must have a row that parses (fail closed,
+    # AccountUnusableError) and be active, read as resolve_session_token
+    # reads it on every request.
+    member = member_account(user.user_id, user.account_id, base_dir=base_dir) if user is not None else None
+    if member is not None and not member.active:
+        raise InvalidSessionPayloadError(f"Account is not active: {user.account_id}")
+    account = _session_account(payload, user, base_dir=base_dir)
     if account is not None and not account.is_active():
         raise InvalidSessionPayloadError(f"Account is not active: {account.account_id}")
 
@@ -1178,6 +1240,7 @@ def resolve_session_token(
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
     require_known_user: bool = False,
+    raise_account_unusable: bool = False,
 ) -> IdentitySession | None:
     """Return the active session matching a raw token, if any.
 
@@ -1198,7 +1261,14 @@ def resolve_session_token(
     The same holds for the user's account (or, for an ad hoc session with no
     user row, the account it was minted naming): while its row in
     accounts.tsv is not active the session is refused, and ended unless the
-    row does not parse (set_account_status).
+    row does not parse (set_account_status).  A registered user whose row
+    names an account with no row at all, or whose account row does not
+    parse, is refused too (member_account), and nothing is ended; with
+    raise_account_unusable the caller gets AccountUnusableError instead of
+    None, to tell the user and the operator why.  A user whose row names no
+    account never reads accounts.tsv.  An ad hoc session (no user row)
+    naming an account with no row is not refused: gateways name accounts
+    this box need not know.
 
     Raises OSError when users.tsv or accounts.tsv cannot be read, or when
     users.tsv is missing and the session is bound to a registered user: the
@@ -1243,7 +1313,12 @@ def resolve_session_token(
         if record.roles is not None:
             _end_session(session, base_dir=base_dir, now=now)
         return None
-    account = account_record(record.account_id, base_dir=base_dir)
+    try:
+        account = member_account(session.user_id, record.account_id, base_dir=base_dir)
+    except AccountUnusableError:
+        if raise_account_unusable:
+            raise
+        return None
     if _refused_by_account(session, account, base_dir=base_dir, now=now):
         return None
     current = record.roles or ()

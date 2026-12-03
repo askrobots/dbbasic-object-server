@@ -290,6 +290,7 @@ handled by what the enforced request path does about it:
 |---|---|---|
 | no admin token (`DBBASIC_ADMIN_TOKEN`) | the policy's decisions; nobody can use the admin APIs over HTTP | the server refuses to start without one (below) |
 | identity store unreadable (`data/identity/*.tsv`) | a request carrying a session or API key: `503` `identity_store_unavailable` with `Retry-After`; a request without one: what the policy grants anonymous callers | fix the file on the box; the admin token still works for diagnosis |
+| a user's account row missing or broken (their `account_id` has no row in `accounts.tsv`, there is no `accounts.tsv`, or the row does not parse) | that user's sessions and API keys: `403` `account_unusable`; their sign-in: `403` `account_unusable` after the right password; other users: unaffected | restore or fix the row (`GET /admin/ops?kind=auth&event=account_unusable` names the user, account and reason); or move the user out of the account |
 | policy invalid or unreadable | `503` `permission_policy_unavailable`; the parse error is shown only to the admin token | `PUT /permissions/policy` with the admin token, or the shell |
 | `password` access mode (no verifier exists) | `401` unless an explicit allow rule matches | `PUT /permissions/policy` with another mode |
 | no non-admin sign-in path (the last session expired, the last user was disabled, none configured) | anonymous: what the policy grants anonymous callers, the rest `401`/`403` | the admin token: create users and mint sessions; `/setup` on a waiting one-click box; turn on a sign-in path and restart |
@@ -778,8 +779,23 @@ file changes; users with no account do not touch it). If it cannot be read the r
 otherwise, as for `users.tsv` (below); nothing is revoked or deleted. An
 account row that does not parse refuses its users without ending anything,
 so fixing the row restores them. A user whose `account_id` names an account
-with no row at all is not refused (as before); only a row that is not
-`active` refuses. A disable written outside the route ends each session the
+with no row at all (or when there is no `accounts.tsv`) is refused the same
+way; this used to refuse nobody. Both are fail-closed refusals with their
+own code: under enforcement every request with such a user's session or API
+key is `403 account_unusable` (a fixed message; the admin token sees which
+account and why in `error_detail` on admin routes), otherwise the
+credential carries no authority; signing in is `403 account_unusable` in
+both modes, and only after the right password, so nobody learns of it
+without one (the browser form redirects to `/login?error=account`). Each
+refusal writes an `account_unusable` ops `auth` line naming the user, the
+account and `reason=missing` or `reason=unparsed` (at most one a minute per
+user, account, reason and method). Nothing is ended or deleted, so
+restoring the row restores everyone. Users whose row names no account (a
+single-user install, users created before accounts existed: an empty
+`account_id` or no such column) never read `accounts.tsv` and are not
+affected by its state. An ad hoc session for a user id with no row, and an
+account id asserted by a gateway or identity source, are not refused for
+naming an account this box has no row for. A disable written outside the route ends each session the
 first time it is presented, like a user disabled by hand.
 
 Which roles, subscriptions and account a session has depends on how it was

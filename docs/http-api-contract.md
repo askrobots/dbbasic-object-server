@@ -687,7 +687,8 @@ session cookies and API keys alike, checked on every request against
 `accounts.tsv` as it is on disk (stat-cached), so a status written by hand or
 by another process applies too. Its users cannot sign in, and no new API key
 is minted for them (`400 Account is not active`). An account row that does not
-parse refuses its users the same way.
+parse, or a missing row for an account a user's row names, refuses its users
+too, with `403 account_unusable` (see Route Enforcement).
 
 - **Sessions** of its users, and sessions minted naming the account, are
   ended (marked revoked) when the account is disabled, so re-enabling does
@@ -1497,6 +1498,19 @@ while enforcement is on:
   `Retry-After: 2` header when a request carries a session or API key and the
   identity store cannot be read. A request without a credential is anonymous
   and the policy decides.
+- `403` `{"code": "account_unusable", "error": "This account can't be used
+  right now. Contact the person who runs this server."}` when a request
+  carries a session or API key of a user whose `account_id` names an account
+  with no row in `accounts.tsv` (or there is no `accounts.tsv`), or whose
+  account row does not parse. Not enforced, such a credential carries no
+  authority instead. Password sign-in for such a user answers the same `403`
+  (after the right password; a wrong one is still `401 Invalid
+  credentials`), the browser form redirects to `/login?error=account`, and
+  `POST /identity/sessions` and `POST /identity/users/{id}/api-keys` answer
+  it with `error_detail` for the admin token. Each refusal writes an
+  `account_unusable` ops `auth` line (`identifier` the account, `user_id`,
+  `auth_method`, label `reason=missing` or `reason=unparsed`). Restore or fix
+  the row; nothing was ended. Users with no account are never affected.
 
 Audit-only mode records the same decisions without changing responses (it
 serves exactly what no permission flag serves, admin gates included):

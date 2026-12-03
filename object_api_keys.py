@@ -141,7 +141,14 @@ def create_api_key(
     if standing == object_identity.STANDING_ABSENT and require_known_user:
         raise object_identity.UserNotFoundError(f"User not found: {normalized_user_id}")
     record = object_identity.user_record(normalized_user_id, base_dir=base_dir)
-    if record is not None and object_identity.account_refuses(record.account_id, base_dir=base_dir):
+    # AccountUnusableError (a ValueError) for an account with no row or a
+    # row that does not parse: no key for a user who could not use it.
+    account = (
+        object_identity.member_account(normalized_user_id, record.account_id, base_dir=base_dir)
+        if record is not None
+        else None
+    )
+    if account is not None and not account.active:
         raise InvalidApiKeyError(f"Account is not active: {record.account_id}")
     raw_token = TOKEN_PREFIX + secrets.token_urlsafe(_TOKEN_BYTES)
     key_id = secrets.token_hex(12)
@@ -202,6 +209,7 @@ def resolve_api_key(
     base_dir: Path | str = DEFAULT_DATA_DIR,
     require_known_user: bool = False,
     raise_unavailable: bool = False,
+    raise_account_unusable: bool = False,
 ) -> str | None:
     """Return the user_id a raw API-key token authenticates as, or None. Rejects
     anything without the `dbk_` prefix immediately (so a session token never
@@ -221,7 +229,10 @@ def resolve_api_key(
     account is disabled (accounts.tsv, stat-cached) is refused too but never
     deleted, so re-enabling the account restores it unchanged; an
     accounts.tsv that cannot be read raises OSError like users.tsv. A key
-    carries no roles: the caller reads them from the user's row on every
+    whose owner's row names an account with no row, or a row that does not
+    parse, is refused and kept (object_identity.member_account); with
+    raise_account_unusable that is AccountUnusableError rather than None. A
+    key carries no roles: the caller reads them from the user's row on every
     request.
 
     Deliberately does NOT update last_used_at -- that would be a file write on
@@ -257,7 +268,15 @@ def resolve_api_key(
                 if record.roles is not None:
                     _end_key(meta, base_dir=base_dir)
                 return None
-            if object_identity.account_refuses(record.account_id, base_dir=base_dir):
+            try:
+                account = object_identity.member_account(
+                    meta.user_id, record.account_id, base_dir=base_dir
+                )
+            except object_identity.AccountUnusableError:
+                if raise_account_unusable:
+                    raise
+                return None
+            if account is not None and not account.active:
                 # Refused, never deleted: the key works again, unchanged,
                 # when the account is re-enabled (set_account_status).
                 return None

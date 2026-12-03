@@ -517,6 +517,10 @@ async def app(scope: dict[str, Any], receive, send) -> None:
             if response_started:
                 raise
             await _send_identity_store_unavailable(send_with_metrics)
+        except AccountUnusable:
+            if response_started:
+                raise
+            await _send_account_unusable(send_with_metrics)
     finally:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
@@ -656,6 +660,9 @@ async def _handle_websocket(scope: dict[str, Any], receive, send) -> None:
         subject = _permission_subject(headers)
     except IdentityStoreUnavailable:
         await send({"type": "websocket.close", "code": 1013})  # try again later
+        return
+    except AccountUnusable:
+        await send({"type": "websocket.close", "code": 1008})
         return
     if subject.user_id is None and "admin" not in subject.roles:
         await send({"type": "websocket.close", "code": 1008})
@@ -1921,6 +1928,10 @@ async def _handle_identity_user_api_keys(
         except object_api_keys.InvalidApiKeyError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
+        except object_identity.AccountUnusableError as exc:
+            _log_account_unusable(exc, "api_key_mint")
+            await _send_account_unusable(send, headers, exc)
+            return
         _append_ops_auth_event(event="api_key_created", identifier=user_id, label=meta["key_id"])
         # The ONLY time the raw token is ever returned.
         await _send_json(send, {"status": "ok", "token": raw_token, **meta})
@@ -2386,8 +2397,15 @@ async def _handle_identity_sessions(
         except object_identity.AccountNotFoundError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
             return
+        except object_identity.AccountUnusableError as exc:
+            _log_account_unusable(exc, "admin_session_mint")
+            await _send_account_unusable(send, headers, exc)
+            return
         except ValueError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        except OSError as exc:
+            await _send_identity_store_error(send, exc, headers)
             return
 
         await _send_json(send, {"status": "ok", **result}, status=201)
@@ -2479,8 +2497,15 @@ async def _handle_identity_current_session(
         except object_identity.AccountNotFoundError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
             return
+        except object_identity.AccountUnusableError as exc:
+            _log_account_unusable(exc, "session_login")
+            await _send_account_unusable(send)
+            return
         except ValueError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        except OSError:
+            await _send_identity_store_unavailable(send)
             return
 
         _append_ops_auth_event(
@@ -2569,6 +2594,14 @@ async def _handle_identity_password_login(
             base_dir=_data_dir(),
             require_known_user=True,
         )
+    except object_identity.AccountUnusableError as exc:
+        # Only after the right password: nobody learns of it without one.
+        _log_account_unusable(exc, "password")
+        await _send_account_unusable(send)
+        return
+    except OSError:
+        await _send_identity_store_unavailable(send)
+        return
     except ValueError:
         _append_ops_auth_event("login_failed", identifier=attempted, method="password")
         await asyncio.sleep(PASSWORD_LOGIN_FAILURE_DELAY_SECONDS)
@@ -2895,6 +2928,8 @@ async def _handle_login(
         notice = None
         if query.get("error") == "locked":
             error = LOGIN_LOCKED_MESSAGE
+        elif query.get("error") == "account":
+            error = ACCOUNT_UNUSABLE_MESSAGE
         elif query.get("error"):
             error = "Invalid email or password."
         elif query.get("reset"):
@@ -2967,6 +3002,17 @@ async def _handle_login(
             base_dir=_data_dir(),
             require_known_user=True,
         )
+    except object_identity.AccountUnusableError as exc:
+        # Only after the right password: nobody learns of it without one.
+        _log_account_unusable(exc, "password_form")
+        account_location = f"{http_api_contract.LOGIN_PATH}?error=account"
+        if next_path != "/":
+            account_location += f"&next={urllib.parse.quote(next_path)}"
+        await _send_redirect(send, account_location)
+        return
+    except OSError:
+        await _send_identity_store_unavailable(send)
+        return
     except ValueError:
         _append_ops_auth_event("login_failed", identifier=email, method="password_form")
         await asyncio.sleep(PASSWORD_LOGIN_FAILURE_DELAY_SECONDS)
@@ -3351,6 +3397,10 @@ async def _handle_verify_email(send, method: str, query: dict[str, str], body: b
             base_dir=_data_dir(),
             require_known_user=True,
         )
+    except object_identity.AccountUnusableError as exc:
+        _log_account_unusable(exc, "verify_link")
+        await _send_redirect(send, f"{http_api_contract.LOGIN_PATH}?error=account")
+        return
     except ValueError:
         await _send_redirect(send, f"{http_api_contract.LOGIN_PATH}?verified=1")
         return
@@ -15648,11 +15698,16 @@ def _resolve_session_token(token: str | None) -> object_identity.IdentitySession
     naming a user id the registry has no row for (a deleted row must not
     leave its sessions working).
     """
-    return object_identity.resolve_session_token(
-        token,
-        base_dir=_data_dir(),
-        require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
-    )
+    try:
+        return object_identity.resolve_session_token(
+            token,
+            base_dir=_data_dir(),
+            require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
+            raise_account_unusable=True,
+        )
+    except object_identity.AccountUnusableError as exc:
+        _account_unusable(exc, "session")
+        return None
 
 
 def _resolve_api_key_user(token: str | None) -> str | None:
@@ -15668,7 +15723,11 @@ def _resolve_api_key_user(token: str | None) -> str | None:
             base_dir=_data_dir(),
             require_known_user=_env_enabled(REQUIRE_KNOWN_IDENTITY_USERS_ENV),
             raise_unavailable=True,
+            raise_account_unusable=True,
         )
+    except object_identity.AccountUnusableError as exc:
+        _account_unusable(exc, "api_key")
+        return None
     except (OSError, ValueError) as exc:
         _identity_store_failed(exc)
         return None
@@ -15723,6 +15782,69 @@ async def _send_identity_store_error(
     await _send_json(send, payload, status=503)
 
 
+ACCOUNT_UNUSABLE_CODE = "account_unusable"
+ACCOUNT_UNUSABLE_MESSAGE = (
+    "This account can't be used right now. Contact the person who runs this server."
+)
+ACCOUNT_UNUSABLE_LOG_INTERVAL_SECONDS = 60.0
+_ACCOUNT_UNUSABLE_LOGGED: dict[tuple[str, str, str, str], float] = {}
+_ACCOUNT_UNUSABLE_LOGGED_LOCK = threading.Lock()
+
+
+class AccountUnusable(Exception):
+    """A credential's user belongs to an account whose row is missing or broken.
+
+    object_identity.AccountUnusableError, seen at the credential doors
+    (_resolve_session_token, _resolve_api_key_user). Under enforcement it
+    answers 403 account_unusable (app() catches it), so the user and the
+    operator see why instead of a bare 401/403; otherwise the credential is
+    simply refused, as an unreadable store is (_identity_store_failed).
+    Never a 500 and never the user's authority. Deliberately not an
+    OSError/ValueError: callers that read those as "no credential" or
+    "store unreadable" must not swallow it.
+    """
+
+
+def _account_unusable(exc: "object_identity.AccountUnusableError", method: str) -> None:
+    """Log an account_unusable ops line (at most one a minute per user,
+    account, reason and method) and, under enforcement, raise AccountUnusable."""
+    _log_account_unusable(exc, method)
+    if _permission_enforcement_enabled():
+        raise AccountUnusable(str(exc)) from exc
+
+
+def _log_account_unusable(exc: "object_identity.AccountUnusableError", method: str) -> None:
+    key = (exc.user_id, exc.account_id, exc.reason, method)
+    now = time.monotonic()
+    with _ACCOUNT_UNUSABLE_LOGGED_LOCK:
+        last = _ACCOUNT_UNUSABLE_LOGGED.get(key)
+        if last is not None and now - last < ACCOUNT_UNUSABLE_LOG_INTERVAL_SECONDS:
+            return
+        if len(_ACCOUNT_UNUSABLE_LOGGED) >= 1024:
+            _ACCOUNT_UNUSABLE_LOGGED.clear()
+        _ACCOUNT_UNUSABLE_LOGGED[key] = now
+    _append_ops_auth_event(
+        ACCOUNT_UNUSABLE_CODE,
+        identifier=exc.account_id,
+        user_id=exc.user_id,
+        method=method,
+        label=f"reason={exc.reason}",
+    )
+
+
+async def _send_account_unusable(send, headers: dict[str, str] | None = None, exc: BaseException | None = None) -> None:
+    """403 account_unusable. The detail (which account, why) goes to the
+    operator only; the user gets the fixed message."""
+    payload: dict[str, Any] = {
+        "status": "error",
+        "error": ACCOUNT_UNUSABLE_MESSAGE,
+        "code": ACCOUNT_UNUSABLE_CODE,
+    }
+    if exc is not None and headers is not None and _request_is_operator(headers):
+        payload["error_detail"] = str(exc)
+    await _send_json(send, payload, status=403)
+
+
 def _identity_store_failed(exc: BaseException) -> None:
     """Raise IdentityStoreUnavailable when enforced; otherwise the old reading (no credential)."""
     if _permission_enforcement_enabled():
@@ -15767,15 +15889,27 @@ def _registry_refuses(user_id: str | None, asserted_account_id: str | None) -> b
     """True when this box's registry refuses a user someone else vouches for
     (an identity source, a trusted-header gateway): the user's row is not
     active, the account their row names is not active, or the account the
-    vouching party names has a row here that is not active. An id with no
-    row refuses nothing. Raises OSError when users.tsv or accounts.tsv
+    vouching party names has a row here that is not active. The account a
+    local user row names also refuses when it has no row or a row that does
+    not parse (fail closed, object_identity.member_account); an asserted
+    account id with no row here, or a user id with no row, refuses nothing.
+    Raises OSError when users.tsv or accounts.tsv
     cannot be read, as user_standing always has."""
     base_dir = _data_dir()
     record = object_identity.user_record(user_id, base_dir=base_dir)
     if record is not None and not record.active:
         return True
-    accounts = {asserted_account_id, record.account_id if record is not None else None}
-    return any(object_identity.account_refuses(account, base_dir=base_dir) for account in accounts)
+    if record is not None:
+        # The local row's own account fails closed: no row, or a row that
+        # does not parse, refuses (object_identity.member_account).
+        try:
+            account = object_identity.member_account(user_id, record.account_id, base_dir=base_dir)
+        except object_identity.AccountUnusableError as exc:
+            _log_account_unusable(exc, "vouched")
+            return True
+        if account is not None and not account.active:
+            return True
+    return object_identity.account_refuses(asserted_account_id, base_dir=base_dir)
 
 
 def _subject_for_principal(
@@ -16016,7 +16150,9 @@ def _current_identity_session(headers: dict[str, str]) -> object_identity.Identi
 
     try:
         return _resolve_session_token(token)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AccountUnusable):
+        # AccountUnusable: refused here (no session); the request's
+        # permission subject (_permission_identity) is what answers 403.
         return None
 
 
@@ -16431,7 +16567,7 @@ def _admin_token_gate_error(
 def _admin_session_authorized(token: str) -> bool:
     try:
         session = _resolve_session_token(token)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AccountUnusable):
         return False
     if session is None:
         return False
