@@ -290,7 +290,7 @@ handled by what the enforced request path does about it:
 |---|---|---|
 | no admin token (`DBBASIC_ADMIN_TOKEN`) | the policy's decisions; nobody can use the admin APIs over HTTP | the server refuses to start without one (below) |
 | identity store unreadable (`data/identity/*.tsv`) | a request carrying a session or API key: `503` `identity_store_unavailable` with `Retry-After`; a request without one: what the policy grants anonymous callers | fix the file on the box; the admin token still works for diagnosis |
-| a user's account row missing or broken (their `account_id` has no row in `accounts.tsv`, there is no `accounts.tsv`, or the row does not parse) | that user's sessions and API keys: `403` `account_unusable`; their sign-in: `403` `account_unusable` after the right password; other users: unaffected | restore or fix the row (`GET /admin/ops?kind=auth&event=account_unusable` names the user, account and reason); or move the user out of the account |
+| a user's account row missing or broken (their `account_id` has no row in `accounts.tsv`, there is no `accounts.tsv`, or the row does not parse), or their rows in `users.tsv` naming different accounts | that user's sessions and API keys: `403` `account_unusable`; their sign-in: `403` `account_unusable` after the right password; other users: unaffected | restore or fix the row (`GET /admin/ops?kind=auth&event=account_unusable` names the user, account and reason); or move the user out of the account; for `reason=conflicting`, remove the duplicate user row |
 | policy invalid or unreadable | `503` `permission_policy_unavailable`; the parse error is shown only to the admin token | `PUT /permissions/policy` with the admin token, or the shell |
 | `password` access mode (no verifier exists) | `401` unless an explicit allow rule matches | `PUT /permissions/policy` with another mode |
 | no non-admin sign-in path (the last session expired, the last user was disabled, none configured) | anonymous: what the policy grants anonymous callers, the rest `401`/`403` | the admin token: create users and mint sessions; `/setup` on a waiting one-click box; turn on a sign-in path and restart |
@@ -872,7 +872,12 @@ both modes, and only after the right password, so nobody learns of it
 without one (the browser form redirects to `/login?error=account`). Each
 refusal writes an `account_unusable` ops `auth` line naming the user, the
 account and `reason=missing` or `reason=unparsed` (at most one a minute per
-user, account, reason and method). Nothing is ended or deleted, so
+user, account, reason and method). A user with several rows in `users.tsv`
+that name different accounts (or where one names none) is refused the same
+way, `reason=conflicting`, with every account named as the `identifier`
+(`acme,globex`; `(none)` for a row naming none): those rows used to merge
+into a user with no account, which skipped every account check. Duplicate
+rows that agree are read as before. Nothing is ended or deleted, so
 restoring the row restores everyone. Users whose row names no account (a
 single-user install, users created before accounts existed: an empty
 `account_id` or no such column) never read `accounts.tsv` and are not

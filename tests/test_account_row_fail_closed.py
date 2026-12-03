@@ -286,3 +286,64 @@ def test_the_library_refuses_by_default_and_explains_on_request(data):
         object_api_keys.resolve_api_key(key, base_dir=data, raise_account_unusable=True)
     with pytest.raises(object_identity.AccountUnusableError):
         object_identity.create_session({"user_id": "bob"}, base_dir=data)
+
+
+# ---- a user with rows that disagree about the account --------------------------
+
+def duplicate_user_row(data, user_id, account_id):
+    """Append a second users.tsv row for the user, naming another account ("" for none)."""
+    path = object_identity.users_path(data)
+    lines = path.read_text().splitlines()
+    header = lines[0].split("\t")
+    [row] = [line for line in lines[1:] if line.split("\t")[0] == user_id]
+    fields = row.split("\t")
+    fields[header.index("account_id")] = account_id
+    path.write_text("\n".join(lines + ["\t".join(fields)]) + "\n")
+
+
+@pytest.mark.parametrize("other", ["globex", ""])
+def test_rows_naming_different_accounts_are_refused_not_read_as_no_account(data, other):
+    """Two rows for bob, one in acme and one in globex (disabled) or in none: the
+    merged row used to name no account, which skipped every account check."""
+    add_account("globex")
+    call("PUT", "/identity/accounts/globex/status", {"status": "disabled"}, admin=True)
+    session, minted, key = bob_signed_in()
+    duplicate_user_row(data, "bob", other)
+
+    for token in (session, minted, key):
+        assert refused(token)
+    status, payload = password_login("bob")
+    assert status == 403 and payload["code"] == "account_unusable", payload
+    status, payload = call("POST", "/identity/sessions", {"user_id": "bob"}, admin=True)
+    assert status == 403 and "different accounts" in payload["error_detail"], payload
+
+    named = "acme,globex" if other else "(none),acme"
+    lines = unusable_lines(data)
+    assert {line["identifier"] for line in lines} == {named}
+    assert {line["label"] for line in lines} == {"reason=conflicting"}
+    assert {"session", "api_key", "password"} <= {line["auth_method"] for line in lines}
+    with pytest.raises(object_identity.AccountUnusableError) as caught:
+        object_identity.resolve_session_token(session, base_dir=data, raise_account_unusable=True)
+    assert caught.value.reason == "conflicting"
+
+
+def test_trusted_headers_cannot_assert_a_user_whose_rows_disagree(data, monkeypatch):
+    monkeypatch.setenv(object_server.PERMISSION_TRUST_HEADERS_ENV, "true")
+    add_account("acme")
+    add_account("globex")
+    add_user("bob", "acme")
+    duplicate_user_row(data, "bob", "globex")
+    status, payload = call("GET", "/identity", headers=[("x-dbbasic-user-id", "bob")])
+    assert payload["subject"]["user_id"] is None and payload["auth"]["method"] == "anonymous"
+
+
+def test_duplicate_rows_that_agree_are_unaffected(data):
+    session, _, key = bob_signed_in()
+    duplicate_user_row(data, "bob", "acme")
+    assert seen(session) == ("bob", "acme", ["pro"]) and seen(key) == ("bob", "acme", [])
+    add_user("nina")
+    nina = login("nina")
+    duplicate_user_row(data, "nina", "")
+    assert seen(nina) == ("nina", None, [])
+    assert login("nina") is not None
+    assert unusable_lines(data) == []

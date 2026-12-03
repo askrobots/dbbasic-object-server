@@ -1518,15 +1518,19 @@ while enforcement is on:
   right now. Contact the person who runs this server."}` when a request
   carries a session or API key of a user whose `account_id` names an account
   with no row in `accounts.tsv` (or there is no `accounts.tsv`), or whose
-  account row does not parse. Not enforced, such a credential carries no
+  account row does not parse, or who has several rows in `users.tsv` naming
+  different accounts (or one naming none). Not enforced, such a credential carries no
   authority instead. Password sign-in for such a user answers the same `403`
   (after the right password; a wrong one is still `401 Invalid
   credentials`), the browser form redirects to `/login?error=account`, and
   `POST /identity/sessions` and `POST /identity/users/{id}/api-keys` answer
   it with `error_detail` for the admin token. Each refusal writes an
   `account_unusable` ops `auth` line (`identifier` the account, `user_id`,
-  `auth_method`, label `reason=missing` or `reason=unparsed`). Restore or fix
-  the row; nothing was ended. Users with no account are never affected.
+  `auth_method`, label `reason=missing`, `reason=unparsed` or
+  `reason=conflicting`; for `conflicting` the `identifier` is every account
+  the rows name, comma-separated, `(none)` for a row naming none). Restore or
+  fix the row, or remove the duplicate user row; nothing was ended. Users with
+  no account are never affected, nor are duplicate rows that agree.
 
 Audit-only mode records the same decisions without changing responses (it
 serves exactly what no permission flag serves, admin gates included):

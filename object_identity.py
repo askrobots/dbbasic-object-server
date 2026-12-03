@@ -167,6 +167,11 @@ class UserRecord(NamedTuple):
     subscriptions: tuple[str, ...] | None = None
     # The identity source the row is linked to (USER_FIELDS), or None.
     identity_source: str | None = None
+    # Set when the id has several rows that parse and name different
+    # accounts (an empty account_id counts as one): every account named,
+    # sorted, "" for none.  account_id is then None, and member_account
+    # refuses the user (ACCOUNT_ROWS_CONFLICTING).
+    conflicting_accounts: tuple[str, ...] = ()
 
 
 class AccountRecord(NamedTuple):
@@ -215,6 +220,7 @@ class AccountSessionsNotEndedError(RuntimeError):
 
 ACCOUNT_ROW_MISSING = "missing"
 ACCOUNT_ROW_UNPARSED = "unparsed"
+ACCOUNT_ROWS_CONFLICTING = "conflicting"
 
 
 class AccountUnusableError(ValueError):
@@ -227,14 +233,21 @@ class AccountUnusableError(ValueError):
     Nothing is ended or deleted, so restoring the row restores them.
 
     reason is ACCOUNT_ROW_MISSING (no row for the id, or no accounts.tsv at
-    all) or ACCOUNT_ROW_UNPARSED (a row, or one of several rows, for the id
-    that does not parse).  A ValueError so that a caller that does not know
-    it refuses with a 400/401, never a 500 or a session.
+    all), ACCOUNT_ROW_UNPARSED (a row, or one of several rows, for the id
+    that does not parse) or ACCOUNT_ROWS_CONFLICTING (the user has several
+    rows in users.tsv naming different accounts; account_id is then those
+    ids joined with "," and "(none)" for a row naming none).  A ValueError
+    so that a caller that does not know it refuses with a 400/401, never a
+    500 or a session.
     """
 
     def __init__(self, user_id: str, account_id: str, reason: str) -> None:
-        detail = "has no row" if reason == ACCOUNT_ROW_MISSING else "has a row that does not parse"
-        super().__init__(f"Account {account_id} of user {user_id} {detail} in accounts.tsv")
+        if reason == ACCOUNT_ROWS_CONFLICTING:
+            message = f"User {user_id} has rows in users.tsv naming different accounts: {account_id}"
+        else:
+            detail = "has no row" if reason == ACCOUNT_ROW_MISSING else "has a row that does not parse"
+            message = f"Account {account_id} of user {user_id} {detail} in accounts.tsv"
+        super().__init__(message)
         self.user_id = user_id
         self.account_id = account_id
         self.reason = reason
@@ -715,7 +728,20 @@ def member_account(
     see _refused_by_account).  Raises AccountUnusableError when the account
     has no row (or there is no accounts.tsv) or its row does not parse, and
     OSError when accounts.tsv cannot be read.
+
+    Also raises AccountUnusableError (ACCOUNT_ROWS_CONFLICTING), whatever
+    account_id says, when the user has several rows in users.tsv naming
+    different accounts: their merged record names no account, and must not
+    pass for a user with none (which would skip every account check).
+    OSError when users.tsv cannot be read.
     """
+    record = user_record(user_id, base_dir=base_dir)
+    if record is not None and record.conflicting_accounts:
+        raise AccountUnusableError(
+            user_id,
+            ",".join(account or "(none)" for account in record.conflicting_accounts),
+            ACCOUNT_ROWS_CONFLICTING,
+        )
     if not isinstance(account_id, str) or not account_id.strip():
         return None
     record = account_record(account_id, base_dir=base_dir)
@@ -1773,11 +1799,14 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
     A row that fails to parse is inactive, not missing, and an id that appears
     twice is active only if every one of its rows is, holds only the roles and
     subscriptions every one of its rows gives it, and has an account only if
-    every row names the same one.
+    every row names the same one.  When rows that parse name different
+    accounts (or one names none), conflicting_accounts lists them, so that
+    member_account refuses the user rather than read "no account".
     """
     if not path.exists():
         return {}
     standings: dict[str, UserRecord] = {}
+    accounts_named: dict[str, set[str]] = {}
     with path.open(newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
             if not row:
@@ -1792,6 +1821,7 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
                     user.is_active(), user.roles, user.account_id, user.subscriptions,
                     user.identity_source,
                 )
+                accounts_named.setdefault(user_id, set()).add(user.account_id or "")
             except (InvalidIdentityPayloadError, ValueError, TypeError, AttributeError):
                 record = UserRecord(False, None)
             earlier = standings.get(user_id)
@@ -1806,6 +1836,9 @@ def _parse_user_standings(path: Path) -> dict[str, UserRecord]:
                     else None,
                 )
             standings[user_id] = record
+    for user_id, named in accounts_named.items():
+        if len(named) > 1:
+            standings[user_id] = standings[user_id]._replace(conflicting_accounts=tuple(sorted(named)))
     return standings
 
 
