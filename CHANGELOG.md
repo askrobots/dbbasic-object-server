@@ -20,6 +20,15 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### For people who build on it: the tests can run in about a quarter of the time
+
+The full test run took seven to eight minutes on a laptop in one process.
+`scripts/test_fast.sh` runs the same tests across several processes at once
+and finishes in about a minute and a half. It refuses to pass if the processes
+together ran a different number of tests than the plain run selects, so a test
+cannot be dropped without notice. The plain `pytest` command is unchanged and
+stays the reference. No test and no product code changed (9dc3ca6).
+
 Everything after the `2026.11v3` tag.
 
 ### A file's owner could still read and delete it over WebDAV when the policy said no (2026-12-02)
