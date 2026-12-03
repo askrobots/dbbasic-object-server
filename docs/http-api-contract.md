@@ -962,6 +962,14 @@ may include `label` and `ttl_seconds`. Role, account, and subscription
 overrides are rejected. The password is verified against the scrypt hash in
 `data/identity/credentials.tsv` set through the password routes above. Email
 matching is case-insensitive and must resolve to exactly one active user.
+Addresses are compared by their Unicode NFKC form, case folded, so a lookalike
+spelling (fullwidth letters, ligatures, a combining accent) finds the same
+user. A user whose stored address matches the typed one ignoring case only is
+preferred, so two users stored before this folding, under addresses that now
+fold together, each still sign in with their own spelling. Stored addresses
+are not rewritten. Mixed-script lookalikes (a Cyrillic letter for a Latin one)
+are different addresses: telling them apart needs the Unicode confusables
+table, which is out of scope.
 
 Success returns `201` with the same session-plus-one-time-token shape as other
 session mints. Any failure — unknown user, wrong password, disabled user or
@@ -980,7 +988,8 @@ the count; the lock clears on its own when the window passes. Locked attempts
 are recorded as `login_locked` ops events rather than new failures, so
 hammering a locked identifier does not extend the lock. Set attempts to `0`
 to disable. The identifier is counted the way sign-in matches it: surrounding
-spaces trimmed and case folded, so every spelling of one address shares one
+spaces trimmed, Unicode NFKC normalised and case folded, so every spelling of
+one address (lookalike forms included) shares one
 count, and the login and reset events are recorded in that form. The counters
 are the `login_failed` rows in the ops event feed —
 `GET /admin/ops?kind=auth&identifier=...` (with the folded identifier) shows
@@ -1096,6 +1105,11 @@ Reset needs the same except the policy and enforcement checks.
 
 What happens:
 
+- An address is refused at signup, setup and reset when it has a control
+  character or an invisible format character (zero-width space or joiner, a
+  bidi override or isolate, a soft hyphen, a byte order mark). An address whose
+  NFKC case-folded form is an existing user's is that user's address: signup
+  answers as it does for a taken address and makes no second user.
 - A signup creates its own account and a user with status `pending`, with no
   password and no name, which, like `disabled`, cannot sign in or hold a
   session. The form takes neither because a stranger could type someone

@@ -47,6 +47,7 @@ import os
 import re
 import secrets
 import threading
+import unicodedata
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -78,6 +79,8 @@ NO_CREDENTIAL = "none"
 MAX_EMAIL_LENGTH = 254
 MAX_DISPLAY_NAME_LENGTH = 120
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# control, format (zero-width, bidi), surrogate, private use, line and paragraph separators
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
@@ -379,9 +382,18 @@ def _write_tokens(path: Path, rows: list[dict[str, str]]) -> None:
 
 
 def normalize_email(value: str | None) -> str:
+    """The address as typed, trimmed, once it looks like one; SignupError otherwise.
+
+    An address with a control character or an invisible format character
+    (zero-width space or joiner, a bidi override, a soft hyphen) is refused:
+    those make one address display as another. Lookalike forms that Unicode
+    NFKC folds together are not refused here but matched as one address
+    (object_identity.email_key)."""
     email = (value or "").strip()
     if len(email) > MAX_EMAIL_LENGTH or not _EMAIL_RE.match(email):
         raise SignupError("Enter a valid email address.")
+    if any(unicodedata.category(char) in _HIDDEN_CATEGORIES for char in email):
+        raise SignupError("That email address has an invisible or control character in it. Type it again.")
     return email
 
 
@@ -408,7 +420,9 @@ def register(
     """
     email = normalize_email(email)
     with _REGISTER_LOCK:
-        existing = object_identity.find_users_by_email(email, base_dir=base_dir)
+        # every spelling of the address counts, lookalike forms included: an address that folds to one an
+        # existing user has is that user's, and gets the "already has an account" email, not a second account
+        existing = object_identity.find_users_by_address(email, base_dir=base_dir)
         if existing:
             pending = [u for u in existing if u["status"] == object_identity.PENDING_STATUS]
             if pending and len(existing) == len(pending):
@@ -508,10 +522,9 @@ def reset_candidate(email: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> d
         email = normalize_email(email)
     except SignupError:
         return None
-    users = [
-        u for u in object_identity.find_users_by_email(email, base_dir=base_dir)
-        if u["status"] in (object_identity.ACTIVE_STATUS, object_identity.PENDING_STATUS)
-    ]
+    users = object_identity.find_users_by_address(
+        email, statuses=(object_identity.ACTIVE_STATUS, object_identity.PENDING_STATUS), base_dir=base_dir,
+    )
     return users[0] if len(users) == 1 else None
 
 

@@ -11,6 +11,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -543,6 +544,49 @@ def find_users_by_email(
         for user in _read_users(users_path(base_dir))
         if (user.email or "").strip().casefold() == wanted
     ]
+
+
+def email_key(value: Any) -> str:
+    """One address's identity: spaces trimmed, Unicode NFKC normalised and case folded.
+
+    NFKC folds compatibility forms that look the same as plain letters
+    (fullwidth letters such as U+FF41, the "fi" ligature U+FB01, an accented
+    letter written precomposed or combining), and casefold folds case (German
+    sharp s and "ss" too), so every way of writing one
+    address maps to one key. Normalised again after folding, as casefold can
+    undo NFKC. Mixed-script lookalikes (Cyrillic U+0430 for Latin "a") are
+    different characters and keep different keys: telling those apart needs
+    the confusables table, which the standard library does not have."""
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    return unicodedata.normalize("NFKC", text.casefold()).strip()
+
+
+def find_users_by_address(
+    email: str,
+    *,
+    statuses: Iterable[str] | None = None,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> list[dict[str, Any]]:
+    """The users an address names, for sign-in, signup and reset, optionally only in these statuses.
+
+    Users whose stored address matches ignoring case (find_users_by_email's
+    rule) when there are any; otherwise those whose address has the same
+    email_key. The case-only match comes first so that two users stored before
+    lookalikes were folded together, under addresses that now share a key,
+    each still sign in under their own spelling instead of both being
+    refused as ambiguous."""
+    wanted = (email or "").strip().casefold()
+    key = email_key(email)
+    if not wanted or not key:
+        return []
+    allowed = None if statuses is None else frozenset(statuses)
+    users = [
+        user for user in _read_users(users_path(base_dir))
+        if allowed is None or user.status in allowed
+    ]
+    exact = [user for user in users if (user.email or "").strip().casefold() == wanted]
+    found = exact or [user for user in users if user.email and email_key(user.email) == key]
+    return [user.public_payload() for user in found]
 
 
 def set_user_status(

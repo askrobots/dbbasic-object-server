@@ -693,3 +693,82 @@ def test_admin_capabilities_show_why_signup_is_off(tmp_path, monkeypatch):
     assert identity["signup_enabled"] is False
     assert any("DBBASIC_ENABLE_SIGNUP" in b for b in identity["signup_blockers"])
     assert identity["public_url_env"] == "DBBASIC_PUBLIC_URL"
+
+
+# ---- lookalike addresses ------------------------------------------------------
+
+FULLWIDTH_ANN = "\uff41nn@example.org"        # "\uff41nn": looks like ann@example.org, NFKC folds it to that
+
+
+def _active(data_dir, user_id, email, password=PASSWORD):
+    object_identity.create_user({"user_id": user_id, "email": email}, base_dir=data_dir)
+    object_credentials.set_password(user_id, password, base_dir=data_dir)
+
+
+def test_a_lookalike_address_is_the_same_address_at_signup(open_signup):
+    data_dir = open_signup
+    user = object_signup.register("ann@example.org", base_dir=data_dir)["user"]
+    object_identity.set_user_status(user["user_id"], "active", base_dir=data_dir)
+
+    for lookalike in (FULLWIDTH_ANN, "ANN@EXAMPLE.ORG", "ann@ex\uff41mple.org"):
+        result = object_signup.register(lookalike, base_dir=data_dir)
+        assert result["outcome"] == "exists" and result["user"]["user_id"] == user["user_id"]
+    assert len(object_identity.list_users(base_dir=data_dir)) == 1
+
+    status, headers, _ = _post("/signup", {"email": FULLWIDTH_ANN})
+    assert headers[b"location"] == b"/signup?sent=1"
+    (mail,) = _mail(data_dir)
+    assert mail["subject"] == "You already have an account" and mail["to"] == "ann@example.org"
+
+
+@pytest.mark.parametrize("hidden", ["\u200b", "\u200d", "\u202e", "\u2066", "\u00ad", "\ufeff", "\x07"])
+def test_an_address_with_an_invisible_or_control_character_is_refused(tmp_path, hidden):
+    with pytest.raises(object_signup.SignupError):
+        object_signup.register(f"ann{hidden}@example.org", base_dir=tmp_path)
+    assert object_identity.list_users(base_dir=tmp_path) == []
+
+
+def test_sign_in_and_reset_find_a_user_by_a_lookalike_spelling(open_signup):
+    data_dir = open_signup
+    _active(data_dir, "ann", "ann@example.org")
+    _, headers, _ = _post("/login", {"email": FULLWIDTH_ANN, "password": PASSWORD})
+    assert headers[b"location"] == b"/"
+    assert object_signup.reset_candidate(FULLWIDTH_ANN, base_dir=data_dir)["user_id"] == "ann"
+
+
+def test_a_user_stored_under_a_lookalike_form_is_still_found(open_signup):
+    """No migration: stored addresses are folded when compared, so a user saved under any form is found by
+    that form and by its plain one."""
+    data_dir = open_signup
+    _active(data_dir, "ann", FULLWIDTH_ANN)
+    for typed in (FULLWIDTH_ANN, "ann@example.org"):
+        _, headers, _ = _post("/login", {"email": typed, "password": PASSWORD})
+        assert headers[b"location"] == b"/", typed
+    assert object_signup.register("ann@example.org", base_dir=data_dir)["outcome"] == "exists"
+
+
+def test_two_users_stored_before_folding_each_keep_signing_in(open_signup):
+    """Two users stored under addresses that now share a key are not locked out as ambiguous: the spelling
+    each was stored under still finds exactly that user."""
+    data_dir = open_signup
+    _active(data_dir, "plain", "ann@example.org", "plain password 1")
+    _active(data_dir, "wide", FULLWIDTH_ANN, "wide password 22")
+    _, headers, _ = _post("/login", {"email": "ann@example.org", "password": "plain password 1"})
+    assert headers[b"location"] == b"/"
+    _, headers, _ = _post("/login", {"email": FULLWIDTH_ANN, "password": "wide password 22"})
+    assert headers[b"location"] == b"/"
+    assert object_signup.reset_candidate("ANN@example.org", base_dir=data_dir)["user_id"] == "plain"
+    assert object_signup.reset_candidate(FULLWIDTH_ANN, base_dir=data_dir)["user_id"] == "wide"
+    # a third spelling names both, so it names nobody
+    assert object_signup.reset_candidate("\uff41\uff4e\uff4e@example.org", base_dir=data_dir) is None
+
+
+def test_the_login_lockout_counts_lookalike_spellings_together(open_signup, monkeypatch):
+    data_dir = open_signup
+    monkeypatch.setenv(object_server.LOGIN_LOCKOUT_ATTEMPTS_ENV, "2")
+    _active(data_dir, "ann", "ann@example.org")
+    _post("/login", {"email": "ann@example.org", "password": "wrong password"})
+    _post("/login", {"email": FULLWIDTH_ANN, "password": "wrong password"})
+    _, headers, _ = _post("/login", {"email": "ann@example.org", "password": PASSWORD})
+    assert headers[b"location"] == b"/login?error=locked"
+    assert object_server._lockout_identifier(FULLWIDTH_ANN) == "ann@example.org"

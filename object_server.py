@@ -2985,7 +2985,7 @@ def _signup_rate_limited(identity: str, limit: int) -> bool:
 
 
 def _email_address_rate_limited(email: str) -> bool:
-    return _signup_rate_limited(f"signup-email:{email.strip().casefold()}", EMAILS_PER_HOUR_PER_ADDRESS)
+    return _signup_rate_limited(f"signup-email:{object_identity.email_key(email)}", EMAILS_PER_HOUR_PER_ADDRESS)
 
 
 def _send_verification_link(user: Mapping[str, Any]) -> bool:
@@ -3622,17 +3622,11 @@ def _password_login_user(login: Mapping[str, Any]) -> dict[str, Any] | None:
     email = login["email"]
     if not isinstance(email, str) or not email.strip():
         return None
-    normalized_email = email.strip().casefold()
     try:
-        users = object_identity.list_users(base_dir=_data_dir())
+        matches = object_identity.find_users_by_address(
+            email, statuses=(object_identity.ACTIVE_STATUS,), base_dir=_data_dir())
     except ValueError:
         return None
-    matches = [
-        user
-        for user in users
-        if (user.get("email") or "").casefold() == normalized_email
-        and user.get("status") == "active"
-    ]
     if len(matches) != 1:
         return None
     return matches[0]
@@ -13343,7 +13337,9 @@ _LOCKOUT_EVENTS = frozenset({"login_failed", "login_locked", "login_succeeded", 
 
 
 def _lockout_identifier(identifier: Any) -> str:
-    return str(identifier or "").strip().casefold()
+    # NFKC as well as case: sign-in also finds a user by a lookalike form of the address (fullwidth
+    # letters, ligatures), and each such form must not buy its own run of tries
+    return object_identity.email_key(identifier)
 
 
 def _append_ops_auth_event(
