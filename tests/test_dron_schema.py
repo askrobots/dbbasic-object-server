@@ -804,6 +804,20 @@ AGREE = [
     ("collection: a formula on a field that is not computed", "collection", set_field(3, formula="qty + 1"), False, False),
     ("collection: a rollup on a field that is not computed", "collection",
      set_field(3, rollup={"collection": "gadgets", "fk_field": "w", "op": "count"}), False, False),
+    # Once SCHEMA_STRICTER: a rollup the engine could never compute.
+    ("collection: a sum rollup with no field", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "sum"}), False, False),
+    ("collection: a rollup op that is not one", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "median", "field": "c"}), False, False),
+    ("collection: a rollup op in capitals", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "SUM", "field": "c"}), False, False),
+    ("collection: a rollup with no op", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "field": "c"}), False, False),
+    ("collection: a rollup with no collection", "collection",
+     add_field(name="t", type="computed", rollup={"fk_field": "w", "op": "count"}), False, False),
+    ("collection: a rollup with no fk_field", "collection",
+     add_field(name="t", type="computed", rollup={"collection": "gadgets", "op": "count"}), False, False),
+    ("collection: a rollup that is not an object", "collection", add_field(name="t", type="computed", rollup="gadgets"), False, False),
     # --- package --------------------------------------------------------
     ("package: not an object", "package", lambda p: [], False, False),
     ("package: no id", "package", drop("id"), False, False),
@@ -927,12 +941,6 @@ AGREE = [
 # moved to AGREE as they were fixed, with a note saying so.
 SCHEMA_STRICTER = [
     # collection
-    ("collection: a sum rollup with no field", "collection",
-     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "sum"}),
-     "such a rollup silently reads 0 forever"),
-    ("collection: a rollup op that is not one", "collection",
-     add_field(name="t", type="computed", rollup={"collection": "gadgets", "fk_field": "w", "op": "median", "field": "c"}),
-     "the engine skips a rollup with an unknown op, so the field never computes"),
     ("collection: a hook name that is not an object id", "collection", put("hooks", {"before_write": "bad name!"}),
      "the hook then never resolves"),
     ("collection: a list_mode that is not one", "collection", put("views", {"list_mode": "grid"}),

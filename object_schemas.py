@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import object_collections
+import object_computed
 import object_permissions
 from object_versions import DEFAULT_DATA_DIR
 
@@ -613,6 +614,12 @@ def _is_numeric_bound(value: Any) -> bool:
     return isinstance(value, str) and _NUMERIC_BOUND_RE.fullmatch(value) is not None
 
 
+def _one_of(choices: Iterable[str]) -> str:
+    """'a, b or c', in the order given."""
+    names = list(choices)
+    return ", ".join(names[:-1]) + " or " + names[-1]
+
+
 def _did_you_mean(value: str, choices: Iterable[str]) -> str:
     match = difflib.get_close_matches(value, sorted(choices), n=1, cutoff=0.6)
     return f" (did you mean {match[0]!r}?)" if match else ""
@@ -712,19 +719,51 @@ def check_declaration(schema: str, payload: Any) -> None:
         for key, allowed in _DECLARED_FIELD_OBJECTS.items():
             if isinstance(field.get(key), Mapping):
                 _refuse_unknown_keys(field[key], allowed, where=f"{where} {key}")
-        # The engine fills a formula or a rollup only on a computed field and
-        # keeps the key on any other, so the field stayed blank.
-        for key in ("formula", "rollup"):
-            if key in field and field_type != "computed":
-                shown = f"type {field_type!r}" if "type" in field else "type 'text' (the default)"
-                raise ValueError(
-                    f'{where}: {key} is only evaluated on a field with "type": "computed", '
-                    f'and this one is {shown}')
+        _check_computed(field, where=where)
         if "relation" in field:
             _check_relation(field["relation"], where=where)
         if "permissions" in field:
             _check_field_permissions(field["permissions"], where=where)
         _check_guard_variables(field.get("transitions"), where=where)
+
+
+def _check_computed(field: Mapping[str, Any], *, where: str) -> None:
+    """A formula or a rollup is filled in only on a computed field (the engine
+    kept the key on any other and the field stayed blank), and a rollup the
+    engine cannot compute (no collection, fk_field or op, an op it does not
+    know, a sum with no field) was skipped without a word."""
+    field_type = field.get("type")
+    for key in ("formula", "rollup"):
+        if key in field and field_type != "computed":
+            shown = f"type {field_type!r}" if "type" in field else "type 'text' (the default)"
+            raise ValueError(
+                f'{where}: {key} is only evaluated on a field with "type": "computed", '
+                f'and this one is {shown}')
+    if "rollup" not in field:
+        return
+    rollup = field["rollup"]
+    here = f"{where} rollup"
+    ops = _one_of(sorted(object_computed.ROLLUP_OPS))
+    if not isinstance(rollup, Mapping):
+        raise ValueError(
+            f"{here} must be an object with collection, fk_field and op, not {rollup!r}")
+    for key, meaning in (
+        ("collection", "the child collection to aggregate"),
+        ("fk_field", "the child field that holds this record's id"),
+        ("op", f"write one of {ops}"),
+    ):
+        if key not in rollup:
+            raise ValueError(f"{here}: no {key} ({meaning})")
+    op = rollup["op"]
+    if op not in object_computed.ROLLUP_OPS:
+        if isinstance(op, str) and op.strip().lower() in object_computed.ROLLUP_OPS:
+            raise ValueError(f"{here}: op {op!r} is not DRON; write {op.strip().lower()!r}")
+        hint = _did_you_mean(op, object_computed.ROLLUP_OPS) if isinstance(op, str) else ""
+        raise ValueError(f"{here}: op {op!r} is not a rollup op; write one of {ops}{hint}")
+    if op != "count" and "field" not in rollup:
+        raise ValueError(
+            f"{here}: op {op!r} needs a field, the child field it aggregates "
+            "(only count works without one)")
 
 
 def _check_relation(relation: Any, *, where: str) -> None:

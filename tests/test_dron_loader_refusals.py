@@ -437,6 +437,42 @@ def test_a_formula_or_rollup_on_a_computed_field_is_accepted():
     object_schemas.normalize_declaration("widgets", _schema_with({"type": "computed", "rollup": GOOD_ROLLUP}))
 
 
+def _rollup(**keys):
+    rollup = {**GOOD_ROLLUP, **keys}
+    return {"type": "computed", "rollup": {k: v for k, v in rollup.items() if v is not None}}
+
+
+@pytest.mark.parametrize("field,expected", [
+    # Skipped by the engine without a word: the field never computed.
+    (_rollup(op="median"), "field 'note' rollup: op 'median' is not a rollup op; write one of avg, count, max, min or sum"),
+    (_rollup(op="sun"), "op 'sun' is not a rollup op; write one of avg, count, max, min or sum (did you mean 'sum'?)"),
+    (_rollup(op="Sum"), "field 'note' rollup: op 'Sum' is not DRON; write 'sum'"),
+    (_rollup(op=5), "rollup: op 5 is not a rollup op"),
+    (_rollup(op=None), "field 'note' rollup: no op (write one of avg, count, max, min or sum)"),
+    # A sum with no field added up nothing and read 0 for ever.
+    (_rollup(field=None), "field 'note' rollup: op 'sum' needs a field, the child field it aggregates (only count works without one)"),
+    (_rollup(op="avg", field=None), "rollup: op 'avg' needs a field"),
+    (_rollup(op="min", field=None), "rollup: op 'min' needs a field"),
+    (_rollup(collection=None), "field 'note' rollup: no collection (the child collection to aggregate)"),
+    (_rollup(fk_field=None), "field 'note' rollup: no fk_field (the child field that holds this record's id)"),
+    ({"type": "computed", "rollup": "gadgets"}, "field 'note' rollup must be an object with collection, fk_field and op, not 'gadgets'"),
+])
+def test_a_rollup_that_could_never_compute_refuses_the_install_and_says_where(tmp_path, field, expected):
+    message = _refused_install_and_dry_run(tmp_path, schema=_schema_with(field))
+    assert "schemas/widgets.json" in message and "widgets: field 'note' rollup" in message
+    assert expected in message
+
+
+def test_every_rollup_shape_dron_defines_is_accepted():
+    import object_computed
+    import object_schemas
+
+    for op in object_computed.ROLLUP_OPS:
+        object_schemas.normalize_declaration("widgets", _schema_with(_rollup(op=op)))
+    # A count has nothing to read from the child rows, so it needs no field; a where narrows the children.
+    object_schemas.normalize_declaration("widgets", _schema_with(_rollup(op="count", field=None, where={"status": "ok"})))
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param(_schema_with({"validation": {"min": "abc"}}), id="a min that is not a number"),
     pytest.param(_schema_with({"permissions": {"default": "maybe", "owner": "readonly"}}),
@@ -444,6 +480,7 @@ def test_a_formula_or_rollup_on_a_computed_field_is_accepted():
     pytest.param(_schema_with({"relation": {"display_field": "name"}}), id="a relation with no collection"),
     pytest.param(_schema_with({"formula": "id + 1"}), id="a formula on a field that is not computed"),
     pytest.param(_schema_with({"rollup": GOOD_ROLLUP}), id="a rollup on a field that is not computed"),
+    pytest.param(_schema_with(_rollup(op="median", field=None)), id="a rollup that could never compute"),
 ])
 def test_a_stored_schema_keeps_loading_with_a_value_dron_refuses(tmp_path, stored):
     """A box must not stop reading its own data over a value: what is already
