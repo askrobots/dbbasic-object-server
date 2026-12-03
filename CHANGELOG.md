@@ -49,6 +49,75 @@ refused none are sent. A refused file reads the same as a missing one.
 Nothing changes with enforcement off. Found while fixing the WebDAV
 gap. `8c2183b`
 
+### A manager could hand any record to another person by editing its owner (2026-12-03)
+
+Creating a record under someone else's name was already refused, but
+editing an existing record's owner was never asked about. Anyone holding
+a blanket "may update" on a collection, a manager on invoices, expenses
+and time logs, or the person a task is assigned to, could change who
+owns a row, and the new owner then got an owner's rights over it: on an
+invoice, reading the bill and resetting the client's pay link. Now an
+update may only change the owner if the caller could have created the
+record under that owner: an admin, or a role the package has expressly
+given "on behalf" rights. Sending a record back with its owner unchanged
+is not a change and still works. No shipped app reassigns ownership this
+way today; one that wants a role to do so must grant it. `447841f`
+
+### A bill raised from logged hours went to whoever logged the first hour (2026-12-03)
+
+An invoice generated from time and materials took its owner from the
+request, or failing that from the first time entry billed, so an
+employee could end up owning the client's whole bill. It now belongs to
+the staff member who raised it, like one typed by hand; only an admin
+can put it under another sign-in; and the customer it names must be one
+the caller may see. The client is unaffected: they read and pay through
+the emailed pay link. `26b2074` `3eac85a`
+
+### A cashier could record payment against any invoice, and other gaps at the counter (2026-12-03)
+
+The counter's actions are deliberately their own permission: a cashier
+takes payment without being allowed to edit invoices. But the actions
+did not check enough themselves.
+- Given an invoice id, "pay" accepted drafts, void invoices and credit
+  notes, and one test recorded a 500,000 cash payment on each. It now
+  takes payment only for an issued bill with money open, never more than
+  is open, and everything else gets one answer. `88158bd`
+- With permission enforcement off, any signed-in user could run the
+  counter actions. Each now checks the caller's staff role itself.
+  `7df7975`
+- A refund approval that named no item was a blank cheque. An approval
+  must now name what it approves, and old blank ones are not honoured.
+  `68074a1`
+- A cashier could write off any quantity of stock alone. Above a per-entry
+  setting (3 unless the shop changes it) waste needs a second person's
+  approval. Cashiers gain no new sight of products or costs. `fe7f2f3`
+After upgrading, reinstall the counter app: two of its schemas changed.
+
+### The "witness" on a cash count was whatever name the counter typed (2026-12-03)
+
+Where an account requires a second person at a cash count, the counter
+could type any name, a colleague's or an invented one, and the count was
+rated as witnessed. A shortage then looked attested by someone who never
+saw it. The witness must now be another active user, and the count stays
+"named, not confirmed" and rated weak until that person confirms it from
+their own sign-in by stating the figure themselves. A different figure
+marks the count disputed. The count and its over/short entry are still
+booked at once: the platform records, it does not hold up the close.
+On one shared device the second closer signs in, or confirms from their
+own phone. There is no page for this yet, only the action.
+`18bc33e`
+
+### Credit from a resolved complaint could be sent to the wrong wallet (2026-12-03)
+
+Resolving a dispute with store credit accepted any wallet id, so the
+person resolving it could send a customer's credit to their own wallet,
+a friend's, or a gift card, and could tell from the answers which wallet
+ids exist. The credit now goes only to a wallet belonging to the
+customer on the order (the order, not the complaint's editable email,
+decides who that is), a named wallet must be one of theirs, and every
+refusal reads the same. An admin can still name another wallet.
+`969cddf`
+
 ### Changing someone's password did not sign out whoever was using the old one (2026-12-02)
 
 When an admin set or removed a user's password, by the admin route or
