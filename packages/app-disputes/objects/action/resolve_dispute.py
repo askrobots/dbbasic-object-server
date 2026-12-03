@@ -31,6 +31,19 @@ dispute. When the collection is absent the action says so and names the
 app, rather than inventing a credit nobody can spend or -- worse --
 closing the dispute as though one had been issued.
 
+**A credit lands in the customer's wallet, and only theirs.** The
+customer is the order's customer, or the dispute's customer_email when
+it names no order; a wallet is theirs when its owner is that email or
+the one active user carrying it, it is a balance or store_credit wallet
+(never a gift card, which belongs to the shop and to whoever holds its
+code), and it is active. A body wallet_id only picks among those. It
+used to select ANY wallet, so whoever resolved a real complaint could
+send the customer's credit to their own wallet, a friend's or a gift
+card, and an unknown id answered differently from somebody else's, so
+the door also said which wallet ids exist. Every id that is not the
+customer's now gets the one answer a customer with no wallet gets, and
+writes nothing; only an admin may name another wallet.
+
 **A replacement is a real order, confirmed.** Not a draft: the order
 schema's own words are that "a draft is not a commitment", and a
 resolution that points at a document promising nothing is precisely the
@@ -81,6 +94,7 @@ from datetime import date, datetime, timedelta, timezone
 import object_access
 import object_collections
 import object_execution
+import object_identity
 import object_ids
 import object_records
 import python_object_runtime
@@ -209,30 +223,89 @@ def _payment_for(base, dispute, order):
     return candidates[0] if candidates else None
 
 
-def _wallet_for(base, request, dispute, order):
-    """Whose credit this is. Explicit wallet_id wins; otherwise the
-    customer's own wallet, matched on the wallet's owner.
+# Kinds a credit may land in as "the customer's wallet". A gift card is
+# not: its owner_id is the shop that sold it and it is spent by whoever
+# holds the code (wallets.json), so it belongs to no customer.
+CUSTOMER_WALLET_KINDS = ("store_credit", "balance")
 
-    Deliberately no invention: a shop that sells to guests has no wallet
-    for most of its customers, and issuing credit into a wallet nobody
-    owns would be a number the customer can never spend.
+
+def _customer_keys(base, dispute, order):
+    """The owner_ids a wallet of this dispute's customer can carry.
+
+    WHO the customer is: the order's customer when the dispute names an
+    order, and the dispute's customer_email only when it names none. The
+    dispute's field is plain editable text, so it never outranks the
+    order. A dispute that names an order the resolver may not act on
+    (`order` came back empty) has a customer nobody here can see, and gets
+    no keys at all rather than falling back to the editable field.
+
+    HOW a wallet is keyed to them: wallets are owned by a user id (the
+    wallets rules filter on $user_id; action_run_template opens and spends
+    the caller's own), while app-shop's checkout stamps an order with only
+    the email the buyer typed -- no customer_id, and orders.customer_id is
+    a contacts row, not a user. So the email is resolved to the ONE active
+    user carrying it (signup verifies the address before a user is
+    active); none, or more than one, resolves to nobody. A wallet keyed by
+    the email itself still matches, compared without case.
+    """
+    if _text(dispute.get("order_id")):
+        email = _text(order.get("customer_email"))
+    else:
+        email = _text(dispute.get("customer_email"))
+    if not email:
+        return set()
+    keys = {email.casefold()}
+    try:
+        users = object_identity.find_users_by_email(email, base_dir=base)
+    except Exception:
+        users = []
+    active = [user for user in users
+              if _text(user.get("status")) == object_identity.ACTIVE_STATUS
+              and _text(user.get("user_id"))]
+    if len(active) == 1:
+        keys.add(_text(active[0]["user_id"]).casefold())
+    return keys
+
+
+def _is_customers_wallet(row, keys):
+    return (bool(keys)
+            and _text(row.get("owner_id")).casefold() in keys
+            and (_text(row.get("kind")) or "balance") in CUSTOMER_WALLET_KINDS
+            and _truthy(row.get("is_active") or "true"))
+
+
+def _wallet_for(base, request, access, dispute, order):
+    """Whose credit this is: a wallet of the dispute's customer.
+
+    A body wallet_id only CHOOSES among that customer's wallets. Any other
+    id -- somebody else's wallet, a gift card, an inactive wallet, an id
+    that does not exist -- gets exactly the answer a customer with no
+    wallet gets, so the action cannot be used to send a customer's credit
+    elsewhere or to learn which wallet ids exist. Only an admin may name
+    another wallet (it still has to exist).
+
+    Without a wallet_id: the customer's store_credit wallet first, then
+    their balance wallet. Deliberately no invention: a shop that sells to
+    guests has no wallet for most of its customers, and issuing credit
+    into a wallet nobody owns would be a number the customer can never
+    spend.
     """
     wallets = _rows("wallets", base)
     if wallets is None:
         return None, "wallets"
+    keys = _customer_keys(base, dispute, order)
+    theirs = [row for row in wallets if _is_customers_wallet(row, keys)]
     wanted = _text(request.get("wallet_id"))
     if wanted:
-        for row in wallets:
+        pool = wallets if access.is_admin else theirs
+        for row in pool:
             if _text(row.get("id")) == wanted:
                 return row, ""
-        return None, "no_such_wallet"
-    keys = {_text(dispute.get("customer_email")),
-            _text(order.get("customer_email")),
-            _text(order.get("customer_id"))}
-    keys.discard("")
-    for row in wallets:
-        if _text(row.get("owner_id")) in keys:
-            return row, ""
+        return None, "no_wallet_for_customer"
+    theirs.sort(key=lambda row: CUSTOMER_WALLET_KINDS.index(
+        _text(row.get("kind")) or "balance"))
+    if theirs:
+        return theirs[0], ""
     return None, "no_wallet_for_customer"
 
 
@@ -717,12 +790,13 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   f"{basis['paid_cents']}, less refunds and "
                                   f"other disputes' credits). Nothing was "
                                   f"issued; the dispute is still open.")}
-            wallet, problem = _wallet_for(base, request, dispute, order)
+            wallet, problem = _wallet_for(base, request, access, dispute, order)
             if wallet is None:
                 return {"status": 409,
                         "error": (f"No wallet to credit ({problem}). A credit "
                                   f"has to land somewhere the customer can "
-                                  f"spend it: pass wallet_id, or open a wallet "
+                                  f"spend it: pass the id of one of the "
+                                  f"customer's own wallets, or open a wallet "
                                   f"for this customer first. A credit issued "
                                   f"into a wallet nobody owns is a number that "
                                   f"never becomes money."),
