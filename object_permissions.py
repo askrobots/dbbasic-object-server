@@ -1000,6 +1000,156 @@ def finding_text(finding: Mapping[str, Any]) -> str:
     return f"{_where(finding)}{key}: {finding['today']}; {finding['fix']}"
 
 
+# --- warnings: a policy that saves and works, but probably not as meant ----------
+#
+# "Record and warn, never decide": none of these refuses a save or changes a
+# decision, and none is `serious` (that word stays "allows more than written":
+# a spelling mistake the engine read loosely). They are findings of the same
+# shape (index, package, key, message, today, fix, serious False) plus
+# kind "warning", returned in the save answer and listed with the stored
+# findings in GET /permissions/status. A rule a package shipped (it carries
+# a `package` tag) is the package's own business and is never warned about.
+
+_WRITE_ACTIONS = ("create", "update", "delete")
+_BROAD_PRINCIPALS = {"registered": "every signed-in user", "public": "everyone, signed in or not"}
+_WRITE_PHRASES = {"create": "add rows to", "update": "change every row of", "delete": "delete every row of"}
+_ROW_FILTER_FIX = (
+    'add a row_filter such as {"owner_id": "$user_id"} so each user reaches only their own rows, '
+    "or give the rule to a role instead"
+)
+
+
+def _warning(index: int | None, rule: Any, key: str, message: str, today: str, fix: str) -> dict[str, Any]:
+    package = rule.get("package") if isinstance(rule, Mapping) else None
+    return {"index": index, "package": package if isinstance(package, str) else None, "key": key,
+            "message": message, "today": today, "fix": fix, "serious": False, "kind": "warning"}
+
+
+def _join_words(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def policy_warnings(
+    payload: Any,
+    *,
+    collections: Collection[str] | None = None,
+    held_roles: Collection[str] | None = None,
+    exempt: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """The warnings for a policy payload; changes and refuses nothing.
+
+    `collections` are the names that exist (object_collections.existing_
+    collection_names, plus any the caller trusts); None skips the missing
+    collection check. `held_roles` are the roles users hold (identity users);
+    None skips the role check. `exempt` holds canonical_rule_keys of rules
+    never warned about (the starter policy's). A payload the engine cannot read gives none:
+    the save check and the invalid-policy alert already speak for it.
+    """
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("rules", []), list):
+        return []
+    try:
+        policy_from_dict(payload)
+    except (ValueError, TypeError):
+        return []
+    warnings: list[dict[str, Any]] = []
+    rules = payload.get("rules", [])
+    parsed: list[PermissionRule | None] = []
+    for rule in rules:
+        try:
+            parsed.append(rule_from_dict(rule))
+        except (ValueError, TypeError):
+            parsed.append(None)
+    shipped = {i for i, rule in enumerate(parsed) if rule is not None and rule.package}
+    shipped_collections = {parsed[i].collection for i in shipped if parsed[i].collection}
+
+    seen: dict[str, int] = {}
+    for index, rule in enumerate(parsed):
+        if rule is None or index in shipped:
+            continue
+        key = canonical_rule_key(rules[index])
+        if key in exempt:  # the starter policy's own rules: deliberate, and every fresh box has them
+            continue
+        if key in seen:
+            warnings.append(_warning(
+                index, rules[index], "", f"rule {index} is the same as rule {seen[key]}",
+                f"rule {index} is the same as rule {seen[key]}; it adds nothing and decides nothing",
+                f"remove rule {index} and save the policy"))
+        elif key is not None:
+            seen[key] = index
+        if (rule.effect == "allow" and rule.collection and not rule.object_id and not rule.row_filter
+                and rule.principal in _BROAD_PRINCIPALS):
+            wanted = [a for a in _WRITE_ACTIONS if a in rule.actions or "*" in rule.actions]
+            if wanted:
+                who = _BROAD_PRINCIPALS[rule.principal]
+                what = _join_words([f"{_WRITE_PHRASES[a]} {rule.collection}" for a in wanted])
+                warnings.append(_warning(
+                    index, rules[index], "",
+                    f"{rule.principal} may {_join_words(wanted)} in {rule.collection} with no row_filter",
+                    f"{who} can {what}; the rule has no row_filter",
+                    _ROW_FILTER_FIX))
+        if collections is not None and rule.collection and rule.collection not in collections \
+                and rule.collection not in shipped_collections:
+            close = difflib.get_close_matches(rule.collection, sorted(collections), n=1, cutoff=0.6)
+            fix = ("check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
+                   + " -- a collection created later is matched once it exists")
+            protects = "protects nothing" if rule.effect == "deny" else "grants nothing yet"
+            warnings.append(_warning(
+                index, rules[index], "collection",
+                f"collection {rule.collection!r} does not exist (no schema, no records, no object)",
+                f"no collection named {rule.collection!r} exists yet, so this {rule.effect} {protects}", fix))
+
+    if held_roles is not None:
+        warnings.extend(_role_warnings(payload, parsed, rules, shipped, held_roles))
+    return warnings
+
+
+def _role_warnings(payload: Mapping[str, Any], parsed: list, rules: list, shipped: set[int],
+                   held_roles: Collection[str]) -> list[dict[str, Any]]:
+    declared = payload.get("roles")
+    declared_names = {name for name in declared if isinstance(name, str)} if isinstance(declared, Mapping) else set()
+    admin = payload.get("admin_roles", ("admin", "superuser"))
+    declared_names |= {name for name in admin if isinstance(name, str)} if isinstance(admin, (list, tuple)) else set()
+    user_roles = payload.get("user_roles")
+    assigned: set[str] = set()
+    if isinstance(user_roles, Mapping):
+        for held in user_roles.values():
+            if isinstance(held, list):
+                assigned |= {name for name in held if isinstance(name, str)}
+    named_in_rules: dict[str, int] = {}
+    for index, rule in enumerate(parsed):
+        if rule is not None and rule.principal.startswith("role:"):
+            named_in_rules.setdefault(rule.principal.removeprefix("role:"), index)
+    out: list[dict[str, Any]] = []
+    known = set(held_roles) | declared_names | assigned | set(named_in_rules)
+
+    def hint(name: str, pool: Collection[str]) -> str:
+        close = difflib.get_close_matches(name, sorted(pool - {name}), n=1, cutoff=0.6)
+        return f"; did you mean {close[0]!r}?" if close else ""
+
+    for name, index in sorted(named_in_rules.items(), key=lambda item: item[1]):
+        if index in shipped or name in held_roles or name in declared_names or name in assigned:
+            continue
+        out.append(_warning(
+            index, rules[index], "principal",
+            f"role {name!r} is held by no user and named nowhere else",
+            f"no user holds the role {name!r}, so this rule matches nobody today",
+            f"check the spelling{hint(name, known)}, or give the role to a user"))
+    if isinstance(user_roles, Mapping):
+        warned: set[str] = set()
+        for held in user_roles.values():
+            for name in held if isinstance(held, list) else []:
+                if (not isinstance(name, str) or name in warned or name in held_roles
+                        or name in declared_names or name in named_in_rules):
+                    continue
+                warned.add(name)
+                out.append(_warning(
+                    None, None, "user_roles",
+                    f"role {name!r} is given to a user but no rule and no other user mentions it",
+                    f"the role {name!r} grants nothing: no rule names role:{name} and no user holds it otherwise",
+                    f"check the spelling{hint(name, known)}, or add a rule for role:{name}"))
+    return out
+
+
 def _explain_problem(problem: Mapping[str, Any], rule: Any) -> tuple[bool, str, str]:
     """(serious, today, fix) for one problem of a policy the engine reads."""
     key = problem["key"]

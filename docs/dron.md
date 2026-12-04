@@ -411,6 +411,12 @@ What is still open:
     restore's policy-difference preview. The ones that make the policy allow
     more than written (an ignored key that narrows an allow, a deny that can
     never apply, an ignored `rules` or `admin_roles`) are marked `serious`.
+    Beside them are non-serious **warnings** (`kind: "warning"`, also in the
+    `PUT /permissions/policy` answer as `warnings`): a create/update/delete
+    allow for `registered` or `public` with no `row_filter`, a rule naming a
+    collection or role that does not exist (with a did-you-mean), an exact
+    duplicate rule. They never refuse a save, raise an alert or change a
+    decision (docs/permissions-model.md).
     A package install, which rewrites the file, writes a rule or a
     misspelt top-level key (`rulez`, `admin_role`) with a serious finding
     back as the file held it, so the finding is not lost and no decision

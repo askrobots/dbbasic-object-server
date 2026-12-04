@@ -316,10 +316,41 @@ def stored_rule_payloads(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[Any]:
     return list(rules) if isinstance(rules, list) else []
 
 
+def policy_warnings(payload: Any, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """The warnings (object_permissions.policy_warnings) for `payload`, with
+    what this box holds as context: the collections that exist (a schema, a
+    records file, an object; plus the starter policy's own) and the roles its
+    users hold. A context that cannot be read skips the check that needs it.
+    Report only; never raises."""
+    collections = None
+    held_roles = None
+    try:
+        import object_collections  # late: object_collections imports this module
+
+        collections = object_collections.existing_collection_names(base_dir=base_dir)
+        collections |= {rule["collection"] for rule in starter_policy_payload()["rules"] if "collection" in rule}
+    except Exception:  # noqa: BLE001
+        collections = None
+    try:
+        import object_identity
+
+        held_roles = {role for user in object_identity.list_users(base_dir=base_dir)
+                      for role in user.get("roles") or ()}
+    except Exception:  # noqa: BLE001
+        held_roles = None
+    try:
+        exempt = {object_permissions.canonical_rule_key(rule) for rule in starter_policy_payload()["rules"]}
+        return object_permissions.policy_warnings(
+            payload, collections=collections, held_roles=held_roles, exempt=exempt)
+    except Exception:  # noqa: BLE001 -- a report must never take a route down
+        return []
+
+
 def stored_policy_findings(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
     """What the engine does today with each DRON mistake in the stored
-    policy file (object_permissions.stored_policy_findings). Report only;
-    what load_policy does with a serious allow depends on
+    policy file (object_permissions.stored_policy_findings). The warnings
+    (policy_warnings) are not in here: /permissions/status and the startup
+    log add them, and no alert counts them. Report only; what load_policy does with a serious allow depends on
     DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS, and the finding says which.
     Never raises."""
     payload = read_stored_payload(base_dir)
@@ -329,6 +360,12 @@ def stored_policy_findings(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict
         return object_permissions.stored_policy_findings(payload)
     except Exception:  # noqa: BLE001 -- a report must never take a route down
         return []
+
+
+def stored_policy_warnings(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """policy_warnings for the stored policy file; [] when there is none."""
+    payload = read_stored_payload(base_dir)
+    return [] if payload is None else policy_warnings(payload, base_dir)
 
 
 #: The staff roles a business assigns (decision 5, owner, 2026-11-30): keep

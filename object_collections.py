@@ -142,18 +142,32 @@ def collection_names(
     36 ms on a 57-package install (160 objects) and the answer was thrown
     away. Nothing is cached here: every call reads the disk.
     """
-    sources = iter_object_sources(roots)
     policy = object_permission_store.load_policy(base_dir)
-    names = {
-        collection
-        for collection in (collection_for_object_id(source.object_id) for source in sources)
-        if collection is not None
-    }
+    names = existing_collection_names(base_dir=base_dir, roots=roots)
     names.update(
         rule.collection
         for rule in policy.rules
         if rule.collection is not None and validate_collection_name(rule.collection)
     )
+    return names
+
+
+def existing_collection_names(
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> set[str]:
+    """The names that exist without the policy's say-so: an object id's first
+    segment, a records file, a schema file. collection_names() adds the names
+    the policy's rules mention, which proves nothing about whether a rule's
+    collection exists; the policy warnings ask this instead."""
+    names = {
+        collection
+        for collection in (
+            collection_for_object_id(source.object_id) for source in iter_object_sources(roots)
+        )
+        if collection is not None
+    }
     names.update(_iter_record_collections(base_dir))
     names.update(_iter_schema_collections(base_dir))
     return names

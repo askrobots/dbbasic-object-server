@@ -7112,6 +7112,34 @@ doing with it today and how to fix it:
 - `findings` in a restore's policy-difference preview, for the file the
   restore would put back.
 
+The `/admin/status` alert for a serious mistake ends ""These rules ARE in
+effect right now, as the engine reads them and not as written ..."": a
+widened allow is applied in full, and a deny that cannot apply protects
+nothing, until you fix and save the policy (or switch on the fail-closed
+setting below, which stops applying the widened allows).
+
+**Warnings.** A policy can save, work and still not be what you meant. Saving
+it is never refused for these; they are `kind: ""warning""` findings (never
+`serious`, no alert, no decision changes), returned as `warnings` in the
+`PUT /permissions/policy` answer and listed in `policy.findings` of
+`GET /permissions/status` and in the startup log (`[dbbasic] Permission policy
+warning, ...`):
+
+- a write for everyone: an allow of `create`, `update` or `delete` (or `*`) to
+  `registered` or `public` on a collection with no `row_filter` and no
+  `object_id` (""every signed-in user can delete every row of orders; the rule
+  has no row_filter"");
+- a rule naming a collection that does not exist (no schema, no records, no
+  object), with a did-you-mean; a deny on a misspelt name protects nothing. A
+  collection created later clears it;
+- a role no user holds and nothing else mentions: a `role:` principal that is
+  not in `roles`, `user_roles` or held by any identity user, or a `user_roles`
+  entry no rule names and no user holds otherwise, with a did-you-mean;
+- two rules that read exactly the same.
+
+A rule carrying a `package` tag, and the starter policy's own rules, are never
+warned about.
+
 `serious` marks the mistakes that make the policy allow more than written: a
 key that would narrow an allow (`row_filter`, `collection`, `object_id`,
 `fields`, `denied_fields`, `valid_from`, `expires_at`) that is ignored or null,

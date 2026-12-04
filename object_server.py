@@ -5368,6 +5368,9 @@ def _policy_findings_alert(policy_error: str | None) -> str | None:
     Names rules by index and package tag and keys, never a rule's reason."""
     if policy_error is not None:
         return None  # the invalid-policy alert says more
+    # Warnings (a broad write, a collection or role that does not exist, a
+    # duplicate) are not in this list: they are not "mistakes the engine
+    # reads loosely", and /permissions/status lists them.
     findings = object_permission_store.stored_policy_findings(_data_dir())
     if not findings:
         return None
@@ -5690,6 +5693,7 @@ async def _handle_permissions_policy(
             payload = _parse_json_body(body)
             policy_payload = _policy_payload_from_request(payload)
             policy = object_permission_store.replace_policy(policy_payload, _data_dir())
+            warnings = object_permission_store.policy_warnings(policy_payload, _data_dir())
         except object_permissions.PolicyDeclarationError as exc:
             # Held to DRON at save: each mistake by rule index, package tag
             # and key, so a console can point at it. Nothing was written.
@@ -5715,6 +5719,9 @@ async def _handle_permissions_policy(
             {
                 "status": "ok",
                 "policy": object_permissions.policy_to_dict(policy),
+                # Saved as written; these only say what looks like a mistake
+                # (object_permissions.policy_warnings). Nothing was refused.
+                "warnings": warnings,
             },
         )
         return
@@ -18100,11 +18107,14 @@ def _note_policy_findings() -> None:
     try:
         if not _permission_checks_enabled():
             return
-        findings = object_permission_store.stored_policy_findings(_data_dir())
+        findings = (object_permission_store.stored_policy_findings(_data_dir())
+                    + object_permission_store.stored_policy_warnings(_data_dir()))
     except Exception:  # noqa: BLE001
         return
     for finding in findings:
-        label = "SERIOUS permission policy mistake" if finding["serious"] else "Permission policy mistake"
+        label = ("Permission policy warning" if finding.get("kind") == "warning"
+                 else "SERIOUS permission policy mistake" if finding["serious"]
+                 else "Permission policy mistake")
         print(f"[dbbasic] {label}, {object_permissions.finding_text(finding)} "
               f"-- GET /permissions/status, then PUT /permissions/policy (docs/permissions-model.md)",
               file=sys.stderr)

@@ -119,7 +119,11 @@ def policy_status(*, base_dir: Path | str, with_findings: bool = False) -> dict[
         # changes a decision (object_permissions.stored_policy_findings). A
         # serious one on an allow rule also carries `applied`: False while
         # DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS stops the rule applying.
-        "findings": object_permission_store.stored_policy_findings(base_dir) if with_findings else [],
+        # Then the warnings (kind "warning", never serious): a policy that
+        # saves and works but probably not as meant (object_permissions.
+        # policy_warnings). They never change a decision either.
+        "findings": (object_permission_store.stored_policy_findings(base_dir)
+                     + object_permission_store.stored_policy_warnings(base_dir)) if with_findings else [],
     }
 
 
