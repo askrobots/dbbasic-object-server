@@ -33,13 +33,19 @@ is not checked against any user list: the box often has none (identity
 sources), and refusing unknown ids would tell any signed-in user which ids
 exist. A share to an id nobody holds grants nothing until somebody does.
 
+ONE SPELLING PER OBJECT. ``u_01_book`` resolves to the same source file as
+``u_1_book``. A share is kept and looked up under the canonical id only
+(``u_<id without leading zeros>_<name>``); any other spelling is refused on
+write and is shared with nobody on read. Shares stored under an alias did
+not show in the owner's list of the object and outlived its destroy.
+
 BOUNDS. At most MAX_GRANTEES_PER_OBJECT grantees per object, and an owner has
 at most DBBASIC_USER_MAX_OBJECTS objects, so an owner's file is bounded. The
-audit trail (``audit.jsonl``: who shared what with whom, and who took it
-back) keeps its newest AUDIT_MAX_ROWS rows. It is a file of its own, not the
-ops log, because the login lockout counts failures out of the ops log's
-capped window and a user granting and revoking in a loop must not be able to
-push those out.
+audit trail (who shared what with whom, and who took it back) is one file
+per owner, ``audit/<owner>.jsonl``, keeping its newest AUDIT_MAX_ROWS rows:
+an owner granting and revoking in a loop pushes out only their own history.
+It is not the ops log, because the login lockout counts failures out of the
+ops log's capped window and such a loop must not be able to push those out.
 
 READS FAIL CLOSED: a missing, unreadable or malformed file is "shared with
 nobody". Writes refuse to replace a file they could not read.
@@ -68,14 +74,14 @@ except ImportError:  # pragma: no cover
 
 SHARES_DIR = "object_shares"
 OWNERS_DIR = "owners"
-AUDIT_FILE = "audit.jsonl"
+AUDIT_DIR = "audit"
 STORE_VERSION = 1
 
 # The object's own HTTP-style methods, in the order they are reported.
 METHODS = ("GET", "POST", "PUT", "DELETE")
 DEFAULT_METHODS = ("GET",)
 MAX_GRANTEES_PER_OBJECT = 50
-AUDIT_MAX_ROWS = 5000
+AUDIT_MAX_ROWS = 1000  # per owner
 HISTORY_LIMIT = 50
 
 GRANT = "grant"
@@ -121,10 +127,22 @@ def normalize_methods(value: Any) -> tuple[str, ...]:
     return tuple(method for method in METHODS if method in names)
 
 
+def canonical_object_id(object_id: str) -> str | None:
+    """`u_<id>_<name>` with the id's leading zeros removed; None when the id
+    is not a user object's."""
+    parsed = parse_user_object_id(object_id)
+    if parsed is None:
+        return None
+    return f"u_{parsed[0]}_{parsed[1]}"
+
+
 def _owner_of(object_id: str) -> str:
     parsed = parse_user_object_id(object_id)
     if parsed is None:
         raise InvalidShareError("only a user object (u_<id>_<name>) can be shared this way")
+    if canonical_object_id(object_id) != object_id:
+        raise InvalidShareError(
+            f"shares are kept under the object's own id: {canonical_object_id(object_id)}")
     return str(parsed[0])
 
 
@@ -143,8 +161,9 @@ def _owner_file(owner: str, base_dir: Path | str) -> Path:
     return Path(base_dir) / SHARES_DIR / OWNERS_DIR / f"{int(owner)}.json"
 
 
-def audit_path(base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:
-    return Path(base_dir) / SHARES_DIR / AUDIT_FILE
+def audit_path(owner: Any, base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:
+    """One owner's audit trail. `owner` is a user id (digits)."""
+    return Path(base_dir) / SHARES_DIR / AUDIT_DIR / f"{int(owner)}.jsonl"
 
 
 @contextmanager
@@ -181,8 +200,8 @@ def _parse(text: str) -> dict[str, dict[str, dict[str, Any]]]:
         raise ValueError("share file is not an object with an 'objects' map")
     objects: dict[str, dict[str, dict[str, Any]]] = {}
     for object_id, grantees in payload["objects"].items():
-        if parse_user_object_id(object_id) is None or not isinstance(grantees, dict):
-            raise ValueError("share file names something that is not a user object")
+        if canonical_object_id(object_id) != object_id or not isinstance(grantees, dict):
+            raise ValueError("share file names something that is not a user object's own id")
         clean: dict[str, dict[str, Any]] = {}
         for grantee, entry in grantees.items():
             if object_identity_sources.normalize_user_id(grantee) != grantee:
@@ -280,7 +299,7 @@ def _audit(
     }
     if correlation_id:
         entry["correlation_id"] = correlation_id
-    path = audit_path(base_dir)
+    path = audit_path(owner, base_dir)
     try:
         with _locked(path):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,6 +337,8 @@ def allowed_methods(
     parsed = parse_user_object_id(object_id)
     grantee = object_identity_sources.normalize_user_id(user_id)
     if parsed is None or grantee is None or grantee == str(parsed[0]):
+        return frozenset()
+    if canonical_object_id(object_id) != object_id:
         return frozenset()
     entry = _read(_owner_file(str(parsed[0]), base_dir), strict=False).get(object_id, {}).get(grantee)
     return frozenset(entry["methods"]) if entry else frozenset()
@@ -473,9 +494,9 @@ def history(
     limit: int = HISTORY_LIMIT,
 ) -> list[dict[str, Any]]:
     """The newest audit rows about one object, newest first."""
-    _owner_of(object_id)
+    owner = _owner_of(object_id)
     try:
-        lines = audit_path(base_dir).read_text(encoding="utf-8").splitlines()
+        lines = audit_path(owner, base_dir).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
     rows: list[dict[str, Any]] = []

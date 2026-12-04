@@ -1371,13 +1371,20 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
         if path.startswith(f"{http_api_contract.OBJECTS_PATH}/"):
             object_id = path.removeprefix(f"{http_api_contract.OBJECTS_PATH}/")
             if _foreign_user_object(object_id, headers) and not _shared_run_request(
-                object_id, method, query, headers
+                object_id, method, query, body, headers
             ):
                 await _send_foreign_user_object_not_found(send, object_id)
                 return
-            if query.get("shares") == "true":
+            if (
+                query.get("shares") == "true"
+                and _env_enabled(USER_OBJECT_SHARING_ENV)
+                and parse_user_object_id(object_id) is not None
+            ):
                 # Owner and operator only: _shared_run_request never admits
-                # a grantee to this, so a share cannot be passed on.
+                # a grantee to this, so a share cannot be passed on. With
+                # sharing off, and for a system object always, `shares` is
+                # an ordinary query key the object receives, as it was
+                # before sharing existed.
                 await _handle_object_shares(send, method, object_id, query, body, headers)
                 return
             if method == "GET":
@@ -1502,6 +1509,7 @@ async def _handle_site_route(
         payload,
         headers,
         permission_action=permission_action,
+        server_keys=("_path", "_cookies"),
     )
     return True
 
@@ -8003,6 +8011,9 @@ async def _handle_object_post(
         return
 
     if payload.get("action") == "rollback":
+        # "rollback" is in _OBJECT_OWNER_ONLY_POST_ACTIONS, so the router
+        # cannot have admitted a grantee whose JSON body says it; this is
+        # the same answer for a body the router could not read (a form).
         if _foreign_user_object(object_id, headers):
             # A grantee's POST share runs the object's POST method; it is
             # never a source write. The stranger's answer, not the 403 the
@@ -8287,7 +8298,8 @@ async def _handle_object_destroy(
     if parse_user_object_id(object_id) is not None:
         try:
             object_user_shares.remove_object(
-                object_id, actor=author, correlation_id=correlation_id, base_dir=_data_dir())
+                object_user_shares.canonical_object_id(object_id),
+                actor=author, correlation_id=correlation_id, base_dir=_data_dir())
         except (OSError, ValueError) as exc:
             print(
                 f"object server: shares of destroyed {object_id!r} were not removed "
@@ -8342,48 +8354,29 @@ async def _handle_object_shares(
     it. The owner rule is asked again here all the same: this handler is the
     only writer of the store, and what it writes opens an object.
 
-    Revoking and reading work with sharing switched off (the shares are
-    kept, just not honoured, and an owner must be able to clear them before
-    it is switched back on); granting does not.
+    Reached only for a user object and only with sharing switched on (the
+    router): off, `?shares=true` is a query key like any other.
+
+    The id must be the canonical spelling. `u_01_book` names the same file
+    as `u_1_book`; shares kept under the alias were invisible in the
+    owner's list of `u_1_book` and outlived its destroy.
     """
-    if parse_user_object_id(object_id) is None:
-        gate_error = _admin_token_gate_error(
-            headers, f"Object introspection requires {ADMIN_TOKEN_ENV}.")
-        if gate_error is not None:
-            status, message = gate_error
-            await _send_json(send, {"status": "error", "error": message}, status=status)
-            return
+    if _foreign_user_object(object_id, headers) or parse_user_object_id(object_id) is None:
+        await _send_foreign_user_object_not_found(send, object_id)
+        return
+    canonical = object_user_shares.canonical_object_id(object_id)
+    if canonical != object_id:
         await _send_json(
             send,
             {
                 "status": "error",
-                "error": (
-                    "Only a user object (u_<id>_<name>) has a share list; a system "
-                    "object is opened by a permission rule."
-                ),
+                "error": f"Shares are kept under the object's own id: use {canonical}.",
             },
             status=400,
         )
         return
-    if _foreign_user_object(object_id, headers):
-        await _send_foreign_user_object_not_found(send, object_id)
-        return
     if method not in {"GET", "PUT", "DELETE"}:
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
-        return
-    enabled = _env_enabled(USER_OBJECT_SHARING_ENV)
-    if method == "PUT" and not enabled:
-        await _send_json(
-            send,
-            {
-                "status": "error",
-                "error": (
-                    f"Sharing user objects is disabled. The operator sets "
-                    f"{USER_OBJECT_SHARING_ENV}=true to allow it."
-                ),
-            },
-            status=403,
-        )
         return
     if await _send_permission_denied_if_needed(
         send,
@@ -8409,6 +8402,17 @@ async def _handle_object_shares(
                 correlation_id=object_correlation.current_correlation_id(),
                 base_dir=base_dir,
             )
+            # Destroy removes the source, then the shares. A grant that
+            # checked before the first and wrote after the second would be
+            # waiting for the next object of this name: look again.
+            try:
+                _ensure_object_source_exists(object_id)
+            except object_source.ObjectSourceNotFoundError:
+                object_user_shares.remove_object(
+                    object_id, actor=_share_actor(headers),
+                    correlation_id=object_correlation.current_correlation_id(),
+                    base_dir=base_dir)
+                raise
             answer: dict[str, Any] = {"share": share}
         elif method == "DELETE":
             payload = _parse_json_body(body)
@@ -8452,7 +8456,6 @@ async def _handle_object_shares(
         {
             "status": "ok",
             "object_id": object_id,
-            "sharing_enabled": enabled,
             **answer,
             "shares": shares,
         },
@@ -8467,6 +8470,7 @@ async def _execute_object_method(
     headers: dict[str, str],
     *,
     permission_action: str,
+    server_keys: tuple[str, ...] = (),
 ) -> None:
     # The owner rule before the gate, on every path that runs an object by
     # id, not only /objects/{id} (which already asked it). A site route,
@@ -8528,6 +8532,14 @@ async def _execute_object_method(
         )
         return
 
+    # A user object answering somebody who is not its owner -- a user it is
+    # shared with, or the operator -- is one person's code answering
+    # another person's browser on this box's origin. See
+    # _user_object_payload and _user_object_response_headers.
+    serves_other = parsed_owner is not None and not _caller_owns_user_object(object_id, headers)
+    if parsed_owner is not None:
+        payload = _user_object_payload(payload, server_keys, serves_other=serves_other)
+
     execution_request = object_execution.ObjectExecutionRequest(
         object_id=object_id,
         method=method,
@@ -8587,11 +8599,105 @@ async def _execute_object_method(
             )
         else:
             status, response_headers, response_body = response
+            if parsed_owner is not None:
+                response_headers = _user_object_response_headers(
+                    response_headers, serves_other=serves_other)
             await _send_response(send, status=status, headers=response_headers, body=response_body)
             return
 
     _append_ops_execution_error(object_id, method, result, headers)
+    if serves_other and not _is_admin_caller(headers) and result.error is not None:
+        # An exception's text is the owner's data as much as the answer is:
+        # `KeyError: '555-0101'`, a traceback line quoting a row. The user
+        # an object is shared with gets the status and the correlation id;
+        # the text is in the owner's logs (?logs=true) and the ops log.
+        result = dataclasses.replace(
+            result,
+            error=dataclasses.replace(
+                result.error, message="the object raised an error", traceback=""),
+        )
     await _send_execution_error(send, result)
+
+
+# Request keys only the server sets (the site router: _path, _cookies; the
+# webhook route: _raw_body, _headers). _identity is overwritten for every
+# object by _payload_with_identity.
+_SERVER_PAYLOAD_KEYS = frozenset({"_path", "_cookies", "_raw_body", "_headers"})
+# Cookies a user object neither reads nor sets, for any caller: the session
+# is a credential, the visitor token must not be joined to a user
+# (_object_visible_cookies), and `session_id` is the name older deployments
+# and many apps in front of this server use for a session.
+_USER_OBJECT_FORBIDDEN_COOKIES = frozenset({
+    SESSION_COOKIE_NAME.lower(), object_analytics.VISITOR_COOKIE_NAME.lower(), "session_id",
+})
+# What a user object's answer may carry to somebody who is not its owner.
+_USER_OBJECT_SHARED_RESPONSE_HEADERS = frozenset({
+    "content-type", "cache-control", "content-language", "content-disposition",
+})
+
+
+def _user_object_payload(
+    payload: dict[str, Any], server_keys: tuple[str, ...], *, serves_other: bool
+) -> dict[str, Any]:
+    """What a user object is told about the request, beyond the caller's own
+    fields.
+
+    A server-reserved key reaches it only when the route set it. On
+    /objects/{id} the whole body is the caller's, so a user an object was
+    shared with could send `_cookies`, `_path`, `_headers` or `_raw_body`
+    and the owner's code had no way to tell them from the real thing.
+
+    Cookies: never the session-shaped ones. And none at all when the caller
+    is not the owner: a site route would otherwise hand the visitor's app
+    cookies (a basket token, another app's preference) to code another
+    customer wrote.
+    """
+    clean = {
+        key: value for key, value in payload.items()
+        if key not in _SERVER_PAYLOAD_KEYS or key in server_keys
+    }
+    if "_cookies" in clean:
+        cookies = clean["_cookies"] if isinstance(clean["_cookies"], dict) and not serves_other else {}
+        clean["_cookies"] = {
+            name: value for name, value in cookies.items()
+            if str(name).lower() not in _USER_OBJECT_FORBIDDEN_COOKIES
+        }
+    return clean
+
+
+def _user_object_response_headers(
+    headers: list[tuple[str, str]], *, serves_other: bool
+) -> list[tuple[str, str]]:
+    """A user object's response headers, as they may leave the server.
+
+    For every caller, the owner included: no `set-cookie` naming the session
+    cookie. An object that could set `dbbasic_session` could sign its
+    visitor in as somebody the author chose (session fixation).
+
+    For a caller who is not the owner (a user it is shared with, the
+    operator looking at a customer's page): only the headers in
+    _USER_OBJECT_SHARED_RESPONSE_HEADERS, so no cookie at all, no redirect
+    and no policy header of the object's choosing; and the two headers
+    /dav puts on an uploaded file for the same reason. The page is on this
+    box's origin, where the viewer is signed in: without `sandbox` its
+    script runs as the viewer and can read and change everything the
+    viewer can. `sandbox` with no allowances gives the document an opaque
+    origin and runs no script; JSON answers are unaffected.
+    """
+    kept: list[tuple[str, str]] = []
+    for name, value in headers:
+        lowered = name.lower()
+        if lowered == "set-cookie":
+            cookie_name = value.split(";", 1)[0].split("=", 1)[0].strip().lower()
+            if serves_other or cookie_name in _USER_OBJECT_FORBIDDEN_COOKIES:
+                continue
+        elif serves_other and lowered not in _USER_OBJECT_SHARED_RESPONSE_HEADERS:
+            continue
+        kept.append((name, value))
+    if serves_other:
+        kept.append(("x-content-type-options", "nosniff"))
+        kept.append(("content-security-policy", "sandbox"))
+    return kept
 
 
 def _payload_with_identity(
@@ -15158,19 +15264,32 @@ def _share_admits(object_id: str, headers: dict[str, str], method: str) -> bool:
     return method in _shared_methods(object_id, _numeric_caller_user_id(headers))
 
 
-# Every query key that turns GET /objects/{id} into something other than
-# running the object's GET method (_handle_object_get's branches, plus the
-# share list). tests/test_user_object_sharing.py reads _handle_object_get's
-# source and fails when a branch is added there and not here.
-_OBJECT_GET_PRESENCE_KEYS = frozenset({"version", "file"})
-_OBJECT_GET_TRUE_FLAGS = frozenset({
-    "versions", "state", "logs", "source_changes", "changes", "files",
-    "schedules", "metadata", "source", "shares",
+# Everything /objects/{id} does for an owner besides running the object's
+# own method: each query flag the router and its handlers recognise, and
+# each POST body `action` the server takes for itself. ONE list, read by
+# _shared_run_request, so a request carrying any of them is never admitted
+# through a share whatever its method. tests/test_user_object_sharing.py
+# reads the router's and the handlers' source and fails when one of them
+# starts recognising a flag or an action that is not listed here.
+_OBJECT_OWNER_ONLY_PRESENCE_KEYS = frozenset({"version", "file"})
+_OBJECT_OWNER_ONLY_TRUE_FLAGS = frozenset({
+    "versions", "state", "logs", "source_changes", "changes", "files", "file",
+    "schedules", "metadata", "source", "shares", "destroy",
 })
+_OBJECT_OWNER_ONLY_POST_ACTIONS = frozenset({"rollback"})
+# The functions the guard test reads besides the /objects/{id} router.
+_OBJECT_ROUTE_HANDLERS = (
+    "_handle_object_get", "_handle_object_post", "_handle_object_body_method",
+    "_handle_object_source_put", "_handle_object_destroy", "_handle_object_shares",
+)
 
 
 def _shared_run_request(
-    object_id: str, method: str, query: dict[str, str], headers: dict[str, str]
+    object_id: str,
+    method: str,
+    query: dict[str, str],
+    body: bytes,
+    headers: dict[str, str],
 ) -> bool:
     """True when a non-owner's /objects/{id} request is one a share admits.
 
@@ -15181,19 +15300,27 @@ def _shared_run_request(
     a rollback, a destroy -- because those bypass the object's code, and
     with it whatever the owner wrote to hide from this caller. For each of
     them a grantee gets the stranger's 404.
+
+    The flags are refused on every method, not only the one that reads
+    them today: stricter than needed, and it cannot fall behind a handler.
     """
-    if query.get("shares") == "true":
+    if any(key in query for key in _OBJECT_OWNER_ONLY_PRESENCE_KEYS):
         return False
-    if method == "GET" and (
-        any(key in query for key in _OBJECT_GET_PRESENCE_KEYS)
-        or any(query.get(flag) == "true" for flag in _OBJECT_GET_TRUE_FLAGS)
-    ):
+    if any(query.get(flag) == "true" for flag in _OBJECT_OWNER_ONLY_TRUE_FLAGS):
         return False
-    if method == "PUT" and query.get("source") == "true":
+    if not _share_admits(object_id, headers, method):
         return False
-    if method == "DELETE" and query.get("destroy") == "true":
-        return False
-    return _share_admits(object_id, headers, method)
+    if method == "POST" and body.strip():
+        # Asked last, so a stranger's body is never parsed. A body that is
+        # not a JSON object is left to the handler (_handle_object_post
+        # asks the owner rule again for whatever it parses out of a form).
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("action") in _OBJECT_OWNER_ONLY_POST_ACTIONS:
+            return False
+    return True
 
 
 def _share_admits_subject(

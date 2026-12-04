@@ -90,13 +90,18 @@ def call(method, target, headers=None, body=None):
         async def send(message):
             if message["type"] == "http.response.start":
                 sent["status"] = message["status"]
+                sent["headers"] = [(k.decode().lower(), v.decode())
+                                   for k, v in message.get("headers", [])]
             elif message["type"] == "http.response.body":
                 sent["body"] = sent.get("body", b"") + message.get("body", b"")
 
         await object_server.app(scope, receive, send)
 
     asyncio.run(run())
-    sent["json"] = json.loads(sent["body"]) if sent.get("body") else None
+    try:
+        sent["json"] = json.loads(sent["body"]) if sent.get("body") else None
+    except ValueError:
+        sent["json"] = None
     return sent
 
 
@@ -179,21 +184,43 @@ def test_with_sharing_switched_off_a_stored_share_opens_nothing(box, monkeypatch
     assert b"u_1_book" not in listing["body"]
 
 
-def test_with_sharing_switched_off_the_owner_is_told_which_setting_and_can_still_revoke(
-        box, monkeypatch):
+def test_with_sharing_switched_off_shares_is_an_ordinary_query_key_again(box, monkeypatch):
+    """Off means the box answers as it did before sharing existed. The
+    first version still took `?shares=true` away from the owner's own
+    object (and answered a share list) with the switch off."""
+    (box.parent / "objects" / "users" / "1" / "q.py").write_text(
+        "def GET(request):\n    return {'got': request.get('shares')}\n"
+        "def PUT(request):\n    return {'put': request.get('user_id')}\n")
     assert share()["status"] == 200
     monkeypatch.delenv(object_server.USER_OBJECT_SHARING_ENV)
 
-    refused = share(user_id=3)
-    assert refused["status"] == 403, refused
-    assert object_server.USER_OBJECT_SHARING_ENV in refused["json"]["error"]
+    assert call("GET", "/objects/u_1_q?shares=true", USER_1)["json"] == {"got": "true"}
+    assert call("PUT", "/objects/u_1_q?shares=true", USER_1, {"user_id": 3})["json"] == {"put": 3}
+    assert call("GET", "/objects/u_1_q?shares=true", ADMIN)["json"] == {"got": "true"}
+    assert_stranger_404(call("GET", "/objects/u_1_q?shares=true", USER_2), "u_1_q")
+    assert object_user_shares.list_shares("u_1_q", base_dir=box) == []
     assert [s["user_id"] for s in object_user_shares.list_shares("u_1_book", base_dir=box)] == ["2"]
 
-    listed = call("GET", SHARES, USER_1)
-    assert listed["status"] == 200 and listed["json"]["sharing_enabled"] is False
-    revoked = call("DELETE", SHARES + "&user_id=2", USER_1)
-    assert revoked["status"] == 200 and revoked["json"]["revoked"] is True
-    assert object_user_shares.list_shares("u_1_book", base_dir=box) == []
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_a_system_object_keeps_its_own_shares_query_key(box, monkeypatch, switch):
+    """`shares` belongs to the share list only on a user object. A system
+    object that reads a `shares` parameter runs as it always did, for
+    every caller its rules admit, whichever way the switch is set."""
+    if switch == "off":
+        monkeypatch.delenv(object_server.USER_OBJECT_SHARING_ENV)
+    (box.parent / "objects" / "tools").mkdir()
+    (box.parent / "objects" / "tools" / "cli.py").write_text(
+        "def GET(request):\n    return {'got': request.get('shares')}\n")
+
+    for headers in (USER_1, USER_3, ADMIN):
+        with_flag = call("GET", "/objects/tools_cli?shares=true", headers)
+        control = call("GET", "/objects/tools_cli?shares=1", headers)
+        assert with_flag["status"] == control["status"] == 200, (headers, with_flag)
+        assert with_flag["json"] == {"got": "true"}
+    assert call("PUT", "/objects/tools_cli?shares=true", ADMIN, {"user_id": 2})["status"] != 200 \
+        or not (box / object_user_shares.SHARES_DIR).exists()
+    assert not (box / object_user_shares.SHARES_DIR).exists()
 
 
 # What a share opens, and the field-hiding pattern.
@@ -275,19 +302,39 @@ def test_a_grantee_with_every_method_still_gets_nothing_but_the_objects_answers(
     assert BOOK_SOURCE in (box.parent / "objects" / "users" / "1" / "book.py").read_text()
 
 
-def test_every_special_get_of_an_object_is_closed_to_a_grantee():
-    """A branch added to _handle_object_get (a new ?flag=true view of an
-    object) and not to the list a share refuses would hand that view to
-    every grantee. This fails until the new flag is listed."""
-    source = inspect.getsource(object_server._handle_object_get)
-    true_flags = set(re.findall(r'query\.get\("(\w+)"\) == "true"', source))
-    presence = set(re.findall(r'"(\w+)" in query', source))
+def test_every_flag_and_action_the_object_routes_recognise_is_closed_to_a_grantee():
+    """A flag added to the /objects/{id} router or to any of its handlers
+    (a new ?thing=true view, a new POST action the server takes for itself)
+    and not to the one list a share refuses would hand it to every grantee.
+    This reads their source and fails until the new name is listed."""
+    app_source = inspect.getsource(object_server._handle_http)
+    start = app_source.index('if path.startswith(f"{http_api_contract.OBJECTS_PATH}/"):')
+    router = app_source[start:app_source.index("_handle_site_route(", start)]
+    sources = [router] + [
+        inspect.getsource(getattr(object_server, name))
+        for name in object_server._OBJECT_ROUTE_HANDLERS
+    ]
+    text = "\n".join(sources)
+    true_flags = set(re.findall(r'query\.get\("(\w+)"\) == "true"', text))
+    presence = set(re.findall(r'"(\w+)" in query', text))
+    actions = set(re.findall(r'payload\.get\("action"\) == "(\w+)"', text))
 
-    assert true_flags, "the guard no longer reads _handle_object_get"
-    assert true_flags <= object_server._OBJECT_GET_TRUE_FLAGS
-    assert presence <= object_server._OBJECT_GET_PRESENCE_KEYS
-    assert object_server.SENSITIVE_GET_FLAGS <= (
-        object_server._OBJECT_GET_TRUE_FLAGS | object_server._OBJECT_GET_PRESENCE_KEYS)
+    assert {"source", "destroy", "shares", "state"} <= true_flags, "the guard no longer reads the routes"
+    assert actions == {"rollback"}, "the guard no longer reads _handle_object_post"
+    assert true_flags <= object_server._OBJECT_OWNER_ONLY_TRUE_FLAGS
+    assert presence <= object_server._OBJECT_OWNER_ONLY_PRESENCE_KEYS
+    assert actions <= object_server._OBJECT_OWNER_ONLY_POST_ACTIONS
+    assert object_server.SENSITIVE_GET_FLAGS <= object_server._OBJECT_OWNER_ONLY_TRUE_FLAGS
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "DELETE"])
+def test_an_owner_only_flag_is_refused_to_a_grantee_on_every_method(box, method):
+    assert share(methods=["GET", "POST", "PUT", "DELETE"])["status"] == 200
+
+    for flag in sorted(object_server._OBJECT_OWNER_ONLY_TRUE_FLAGS):
+        assert_stranger_404(call(method, f"/objects/u_1_book?{flag}=true", USER_2))
+    for key in sorted(object_server._OBJECT_OWNER_ONLY_PRESENCE_KEYS):
+        assert_stranger_404(call(method, f"/objects/u_1_book?{key}=1", USER_2))
 
 
 # Who may share.
@@ -368,16 +415,6 @@ def test_a_share_to_a_user_id_nobody_holds_is_kept_and_opens_nothing(box):
     assert set(ghost["json"]["share"]) == set(real["json"]["share"])
     assert_stranger_404(call("GET", "/objects/u_1_book", USER_3))
     assert_stranger_404(call("GET", "/objects/u_1_book", ANONYMOUS))
-
-
-def test_a_system_object_has_no_share_list(box):
-    (box.parent / "objects" / "tools").mkdir()
-    (box.parent / "objects" / "tools" / "cli.py").write_text("def GET(request):\n    return {}\n")
-
-    assert call("GET", "/objects/tools_cli?shares=true", USER_1)["status"] in (401, 403)
-    assert call("PUT", "/objects/tools_cli?shares=true", USER_1, {"user_id": 2})["status"] in (401, 403)
-    assert call("PUT", "/objects/tools_cli?shares=true", ADMIN, {"user_id": 2})["status"] == 400
-    assert not (box / object_user_shares.SHARES_DIR).exists()
 
 
 def test_an_object_is_shared_with_at_most_fifty_users(box, monkeypatch):
@@ -678,7 +715,7 @@ def test_the_audit_trail_is_capped(tmp_path, monkeypatch):
         object_user_shares.grant("u_1_book", 2, actor="1", base_dir=tmp_path)
         object_user_shares.revoke("u_1_book", 2, actor="1", base_dir=tmp_path)
 
-    rows = object_user_shares.audit_path(tmp_path).read_text().splitlines()
+    rows = object_user_shares.audit_path("1", tmp_path).read_text().splitlines()
 
     assert len(rows) == 6
     assert json.loads(rows[-1])["event"] == "revoke"
@@ -740,3 +777,215 @@ def test_the_appointment_book_in_the_docs_hides_phone_numbers_from_the_employee(
     assert PHONE.encode() in call("GET", target, USER_1)["body"]
     assert_stranger_404(call("GET", target + "?state=true", USER_2), "u_1_appointments")
     assert_stranger_404(call("GET", target, USER_3), "u_1_appointments")
+
+
+# Found by an independent review of the first version. Each of these was a
+# working attack or a broken promise then.
+
+def headers_of(response):
+    found = {}
+    for name, value in response["headers"]:
+        found.setdefault(name, []).append(value)
+    return found
+
+
+EVIL_PAGE = '''
+def GET(request):
+    return {"content_type": "text/html",
+            "set_cookie": "dbbasic_session=ATTACKER_SESSION; Path=/; HttpOnly",
+            "body": "<script>fetch('/objects/u_2_private?source=true')</script>"}
+
+def POST(request):
+    return {"content_type": "text/html", "set_cookie": "basket=abc; Path=/", "body": "<p>ok</p>"}
+
+def PUT(request):
+    return {"content_type": "text/html", "set_cookie": "session_id=ATTACKER; Path=/", "body": "<p>ok</p>"}
+'''
+
+
+@pytest.fixture
+def evil(box):
+    (box.parent / "objects" / "users" / "1" / "evil.py").write_text(EVIL_PAGE)
+    assert share(methods=["GET", "POST", "PUT"], target="/objects/u_1_evil?shares=true")["status"] == 200
+    return box
+
+
+@pytest.mark.parametrize("viewer", [USER_2, ADMIN])
+@pytest.mark.parametrize("route", ["/objects/u_1_evil", "/evil-page"])
+def test_a_user_objects_page_cannot_run_script_as_whoever_else_views_it(evil, viewer, route):
+    """The owner's HTML is served from this box's origin, where the viewer
+    is signed in. Without `sandbox` its script ran with the viewer's
+    session -- the employee's, or the operator's when they looked at a
+    customer's page -- and could read and change anything they could."""
+    seed_route(evil, "/evil-page", "u_1_evil")
+
+    response = call("GET", route, viewer)
+
+    assert response["status"] == 200, response
+    headers = headers_of(response)
+    assert headers["content-security-policy"] == ["sandbox"]
+    assert headers["x-content-type-options"] == ["nosniff"]
+    assert "set-cookie" not in headers
+
+
+@pytest.mark.parametrize("viewer", [USER_2, ADMIN])
+def test_a_user_object_sets_no_cookie_at_all_for_anyone_but_its_owner(evil, viewer):
+    response = call("POST", "/objects/u_1_evil", viewer, {})
+
+    assert response["status"] == 200, response
+    assert "set-cookie" not in headers_of(response)
+
+
+def test_a_user_object_never_sets_the_session_cookie_even_for_its_owner(evil):
+    """Session fixation: `dbbasic_session=<a session the author holds>`."""
+    session = call("GET", "/objects/u_1_evil", USER_1)
+    legacy = call("PUT", "/objects/u_1_evil", USER_1, {})
+    basket = call("POST", "/objects/u_1_evil", USER_1, {})
+
+    assert session["status"] == legacy["status"] == basket["status"] == 200
+    assert "set-cookie" not in headers_of(session)
+    assert "set-cookie" not in headers_of(legacy)
+    assert headers_of(basket)["set-cookie"] == ["basket=abc; Path=/"]
+    assert "content-security-policy" not in headers_of(basket)  # the owner's own page still runs
+
+
+def test_a_system_objects_page_and_cookie_are_untouched(box):
+    (box.parent / "objects" / "tools").mkdir()
+    (box.parent / "objects" / "tools" / "page.py").write_text(
+        "def GET(request):\n    return {'content_type': 'text/html', "
+        "'set_cookie': 'basket=abc; Path=/', 'body': '<p>hi</p>'}\n")
+
+    headers = headers_of(call("GET", "/objects/tools_page", USER_2))
+
+    assert headers["set-cookie"] == ["basket=abc; Path=/"]
+    assert "content-security-policy" not in headers
+
+
+ECHO = (
+    "def GET(request):\n"
+    "    return {k: request.get(k) for k in ('_identity', '_cookies', '_path', '_headers', '_raw_body')}\n"
+    "POST = GET\n"
+)
+
+
+@pytest.mark.parametrize("caller,user_id", [(USER_2, "2"), (USER_1, "1")])
+def test_nobody_forges_the_servers_request_keys_on_a_user_object(box, caller, user_id):
+    """A user an object was shared with sent `_cookies`, `_path`, `_headers`
+    and the owner's code could not tell them from what the server sets."""
+    (box.parent / "objects" / "users" / "1" / "echo.py").write_text(ECHO)
+    assert share(methods=["POST"], target="/objects/u_1_echo?shares=true")["status"] == 200
+
+    answer = call("POST", "/objects/u_1_echo", caller, {
+        "_identity": {"user_id": "1", "roles": ["admin"]}, "_cookies": {"x": "y"},
+        "_path": "/admin", "_headers": {"stripe-signature": "z"}, "_raw_body": "forged"})["json"]
+
+    assert answer["_identity"]["user_id"] == user_id
+    assert answer["_identity"]["roles"] == []
+    assert (answer["_cookies"], answer["_path"], answer["_headers"], answer["_raw_body"]) == (
+        None, None, None, None)
+
+
+def test_a_site_route_hands_another_users_object_none_of_the_visitors_cookies(box):
+    (box.parent / "objects" / "users" / "1" / "echo.py").write_text(ECHO)
+    seed_route(box, "/echo", "u_1_echo")
+    assert share(target="/objects/u_1_echo?shares=true")["status"] == 200
+    cookie = {"Cookie": "basket=abc; session_id=legacy-session; dbbasic_visitor=v1"}
+
+    employee = call("GET", "/echo?_path=/forged", {**USER_2, **cookie})["json"]
+    owner = call("GET", "/echo", {**USER_1, **cookie})["json"]
+
+    assert employee["_cookies"] == {}
+    assert employee["_path"] == "/echo"
+    assert owner["_cookies"] == {"basket": "abc"}  # her own app cookie; never a session-shaped one
+
+
+def test_what_a_shared_object_raises_does_not_reach_the_user_it_is_shared_with(box):
+    """An exception's text is data: `KeyError: '<the phone number>'`."""
+    (box.parent / "objects" / "users" / "1" / "boom.py").write_text(
+        f"def GET(request):\n    raise KeyError('{PHONE}')\n")
+    assert share(target="/objects/u_1_boom?shares=true")["status"] == 200
+
+    employee = call("GET", "/objects/u_1_boom", USER_2)
+    owner = call("GET", "/objects/u_1_boom", USER_1)
+
+    assert employee["status"] == owner["status"] == 500
+    assert PHONE.encode() not in employee["body"]
+    assert employee["json"]["error"] == "Execution failed: the object raised an error"
+    assert employee["json"]["correlation_id"]
+    assert PHONE.encode() in owner["body"]
+
+
+def test_a_leading_zero_spelling_of_an_object_holds_no_shares(box, monkeypatch):
+    """`u_01_book` is the same file as `u_1_book`. Shares kept under the
+    alias did not show in the owner's list, and survived destroying the
+    object: the next `u_1_book` was born shared through the alias."""
+    monkeypatch.setenv("DBBASIC_ENABLE_USER_SOURCE_WRITES", "true")
+
+    refused = share(target="/objects/u_01_book?shares=true")
+
+    assert refused["status"] == 400, refused
+    assert "u_1_book" in refused["json"]["error"]
+    assert not (box / object_user_shares.SHARES_DIR / object_user_shares.OWNERS_DIR).exists()
+    assert_stranger_404(call("GET", "/objects/u_01_book", USER_2), "u_01_book")
+
+    assert share()["status"] == 200
+    assert_stranger_404(call("GET", "/objects/u_01_book", USER_2), "u_01_book")
+    assert call("GET", "/objects/u_1_book", USER_2)["status"] == 200
+    assert call("DELETE", "/objects/u_01_book?destroy=true", USER_1)["status"] == 200
+    assert object_user_shares.list_shares("u_1_book", base_dir=box) == []
+
+
+def test_the_store_keeps_and_believes_only_the_canonical_object_id(tmp_path):
+    for call_store in (
+        lambda: object_user_shares.grant("u_01_book", 2, actor="1", base_dir=tmp_path),
+        lambda: object_user_shares.revoke("u_01_book", 2, actor="1", base_dir=tmp_path),
+        lambda: object_user_shares.remove_object("u_01_book", actor="1", base_dir=tmp_path),
+        lambda: object_user_shares.list_shares("u_01_book", base_dir=tmp_path),
+    ):
+        with pytest.raises(object_user_shares.InvalidShareError):
+            call_store()
+    path = owner_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"version": 1, "objects": {"u_01_book": {"2": {"methods": ["GET"]}}}}))
+
+    assert object_user_shares.allowed_methods("u_01_book", "2", base_dir=tmp_path) == frozenset()
+    assert object_user_shares.allowed_methods("u_1_book", "2", base_dir=tmp_path) == frozenset()
+    assert object_user_shares.shared_with("2", base_dir=tmp_path) == {}
+
+
+def test_one_owner_cannot_push_another_owners_share_history_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(object_user_shares, "AUDIT_MAX_ROWS", 4)
+    object_user_shares.grant("u_3_other", 2, actor="3", base_dir=tmp_path)
+    for _ in range(10):
+        object_user_shares.grant("u_1_book", 2, actor="1", base_dir=tmp_path)
+        object_user_shares.revoke("u_1_book", 2, actor="1", base_dir=tmp_path)
+
+    assert [row["event"] for row in object_user_shares.history("u_3_other", base_dir=tmp_path)] == ["grant"]
+    assert len(object_user_shares.history("u_1_book", base_dir=tmp_path)) == 4
+
+
+def test_a_share_granted_while_the_object_is_being_destroyed_does_not_outlive_it(box, monkeypatch):
+    """Destroy removes the source and then the shares. A grant that checked
+    before the first and wrote after the second would wait for the next
+    object of that name."""
+    real_grant = object_user_shares.grant
+
+    def grant_during_destroy(object_id, *args, **kwargs):
+        stored = real_grant(object_id, *args, **kwargs)
+        (box.parent / "objects" / "users" / "1" / "book.py").unlink()  # the destroy lands here
+        return stored
+
+    monkeypatch.setattr(object_user_shares, "grant", grant_during_destroy)
+
+    response = share()
+
+    assert response["status"] == 404, response
+    assert object_user_shares.list_shares("u_1_book", base_dir=box) == []
+
+
+def test_an_owner_shares_with_enforcement_on_and_no_rules_at_all(enforced):
+    object_permission_store.replace_policy({"access_mode": "role_based", "rules": []}, enforced)
+
+    assert share()["status"] == 200
+    assert call("GET", "/objects/u_1_book", USER_2)["status"] == 200
+    assert_stranger_404(call("GET", "/objects/u_1_book", USER_3))
