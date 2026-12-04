@@ -137,7 +137,9 @@ def test_recipe_a_a_role_reads_every_row_while_only_owners_write(tmp_path):
         for who, method, payload in (("carol", "PUT", {"title": "x"}), ("carol", "DELETE", None),
                                      ("bob", "PUT", {"title": "x"})):
             status, body = box.call(who, method, f"{RECORDS}/{ann_one}", payload)
-            assert (status, body["error"]) == (403, "no matching role rule"), (who, method)
+            action = {"PUT": "update", "DELETE": "delete"}[method]
+            assert (status, body["error"]) == (
+                403, f"no matching role rule for {action} on collection deals"), (who, method)
 
         assert box.call("ann", "POST", RECORDS, {"title": "x", "owner_id": "ann"})[0] == 201
         # Left out, owner_id is the caller's (stamped before the rule is asked).

@@ -1180,7 +1180,7 @@ python scripts/try_package.py deals \
   entering records for others) may create a row another user owns
   (docs/permissions-model.md, "Who owns a record you create"). The server fills
   in only `owner_id`; any other field a rule filters on must be sent, and a
-  create without it is answered `403 {"error": "no matching role rule"}`,
+  create without it is answered `403 {"error": "no matching role rule for create on collection deals"}`,
   which reads as "no permission" and is really "your record does not match
   your own grant".
 - Enforcement is on; `--no-enforce` turns it off, and then only the admin token
@@ -1339,8 +1339,8 @@ being signed in, still owns whatever she creates through the first. With
 | `carol GET ...records?limit=2&offset=2` | `200`, `count: 1`, `total: 3`, `has_more: false` |
 | `carol GET ...records?owner_id=ann` | `200`, `total: 2`: filters apply after the grant |
 | `carol GET /api/search?q=Ann&collections=deals` | `200`, Ann's deals |
-| `carol PUT` or `DELETE` on Ann's deal | `403 no matching role rule` |
-| `bob PUT` on Ann's deal | `403 no matching role rule` |
+| `carol PUT` or `DELETE` on Ann's deal | `403 no matching role rule for update` (or `delete`) `on collection deals` |
+| `bob PUT` on Ann's deal | `403 no matching role rule for update on collection deals` |
 | `ann POST` with `owner_id: "ann"`, or without it | `201`, owned by `ann`; with `"bob"`: `403` |
 
 Listing, paging and filtering are all done after the permission filter, so

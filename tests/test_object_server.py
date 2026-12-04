@@ -4572,7 +4572,7 @@ def test_collection_record_create_enforcement_uses_row_filter(tmp_path, monkeypa
     )
 
     assert denied_status == 403
-    assert denied_payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert denied_payload == {"status": "error", "error": "no matching role rule for create on collection contacts", "code": "forbidden"}
     assert allowed_status == 201
     assert allowed_payload["record"] == {"id": "c2", "name": "Ada", "owner_id": "7"}
 
@@ -4623,9 +4623,9 @@ def test_collection_record_update_enforcement_checks_existing_and_candidate(tmp_
     assert allowed_status == 200
     assert allowed_payload["record"] == {"id": "c1", "name": "Ada Lovelace", "owner_id": "7"}
     assert steal_status == 403
-    assert steal_payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert steal_payload == {"status": "error", "error": "no matching role rule for update on collection contacts", "code": "forbidden"}
     assert other_status == 403
-    assert other_payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert other_payload == {"status": "error", "error": "no matching role rule for update on collection contacts", "code": "forbidden"}
 
 
 def write_schema(data_dir, collection, fields):
@@ -4817,7 +4817,7 @@ def test_collection_record_delete_enforcement_uses_row_filter(tmp_path, monkeypa
     list_status, _, list_payload = request("/collections/contacts/records", headers=auth_headers())
 
     assert denied_status == 403
-    assert denied_payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert denied_payload == {"status": "error", "error": "no matching role rule for delete on collection contacts", "code": "forbidden"}
     assert allowed_status == 200
     assert allowed_payload["deleted"] is True
     assert allowed_payload["record"] == {"id": "c1", "name": "Ada", "owner_id": "7"}
@@ -4865,7 +4865,7 @@ def test_collection_records_enforcement_request_with_default_policy_is_enforced_
     status, _, payload = request("/collections/contacts/records")
 
     assert status == 403
-    assert payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert payload == {"status": "error", "error": "no matching role rule for read on collection contacts", "code": "forbidden"}
     entries = object_permission_audit.get_permission_audit(data_dir)
     assert entries[-1]["action"] == "read"
     assert entries[-1]["collection"] == "contacts"
@@ -4886,7 +4886,7 @@ def test_collection_records_enforcement_can_force_default_policy(tmp_path, monke
     status, _, payload = request("/collections/contacts/records")
 
     assert status == 403
-    assert payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert payload == {"status": "error", "error": "no matching role rule for read on collection contacts", "code": "forbidden"}
     entries = object_permission_audit.get_permission_audit(data_dir)
     assert entries[-1]["action"] == "read"
     assert entries[-1]["collection"] == "contacts"
@@ -6821,7 +6821,7 @@ def test_permission_enforcement_request_with_default_policy_is_enforced_not_shad
     status, _, payload = request("/objects/site_home")
 
     assert status == 403
-    assert payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert payload == {"status": "error", "error": "no matching role rule for execute on collection site", "code": "forbidden"}
     entries = object_permission_audit.get_permission_audit(data_dir)
     assert entries[-1]["action"] == "execute"
     assert entries[-1]["object_id"] == "site_home"
@@ -6844,7 +6844,7 @@ def test_permission_enforcement_can_force_default_policy(tmp_path, monkeypatch):
     status, _, payload = request("/objects/site_home")
 
     assert status == 403
-    assert payload == {"status": "error", "error": "no matching role rule", "code": "forbidden"}
+    assert payload == {"status": "error", "error": "no matching role rule for execute on collection site", "code": "forbidden"}
     entry = object_permission_audit.get_permission_audit(data_dir)[-1]
     assert entry["decision"]["allowed"] is False
     assert entry["enforced"] is True

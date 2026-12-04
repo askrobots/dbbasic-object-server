@@ -253,6 +253,11 @@ widened allow is applied in full, and a deny that cannot apply protects
 nothing, until you fix and save the policy (or switch on the fail-closed
 setting below, which stops applying the widened allows).
 
+A refusal under `role_based` says what was checked: `403 no matching role rule
+for delete on collection orders` (or `... on object <id>`). It repeats only what
+the caller asked about, so a misspelt collection shows; it never names a rule,
+a role, a reason or anyone else's data, for an admin or anyone else.
+
 **Warnings.** A policy can save, work and still not be what you meant. Saving
 it is never refused for these; they are `kind: "warning"` findings (never
 `serious`, no alert, no decision changes), returned as `warnings` in the

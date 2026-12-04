@@ -208,3 +208,28 @@ def test_unreadable_context_skips_the_checks_that_need_it():
     assert object_permissions.policy_warnings({"rules": rules}) == []
     assert object_permissions.policy_warnings({"rules": "nope"}, collections=set(), held_roles=set()) == []
     assert object_permissions.policy_warnings({"rules": rules}, collections=set()) != []
+
+
+# ---- F6: a role-based refusal says what was checked --------------------------
+
+
+def test_a_refusal_names_the_action_and_collection_asked_about_and_nothing_else(tmp_path, monkeypatch):
+    box = OrdersBox(tmp_path, monkeypatch)
+    secret = "made-up reason that must not reach a customer"
+    box.save({"effect": "allow", "principal": "role:manager", "actions": ["read"], "collection": "orders",
+              "reason": secret}, roles={"manager": {}})
+
+    status, body = box.call("/collections/orders/records/o1", "DELETE", headers=CUSTOMER)
+    assert status == 403 and body["code"] == "forbidden"
+    assert body["error"] == "no matching role rule for delete on collection orders"
+    # A misspelt collection in the caller's own request shows up in the text, so a typo is visible.
+    status, body = box.call("/collections/ordres/records", headers=CUSTOMER)
+    assert (status, body["error"]) == (403, "no matching role rule for read on collection ordres")
+    assert secret not in json.dumps(body) and "manager" not in json.dumps(body)
+    assert box.call("/collections/orders/records", headers=CUSTOMER)[0] == 403  # still refused
+
+
+def test_the_reason_helper_covers_object_and_bare_checks():
+    reason = object_permissions._no_role_rule_reason
+    assert reason("execute", None, "site_home") == "no matching role rule for execute on object site_home"
+    assert reason("read", None, None) == "no matching role rule for read"

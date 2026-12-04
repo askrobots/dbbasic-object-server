@@ -1568,6 +1568,18 @@ def principal_matches(
     )
 
 
+def _no_role_rule_reason(action: str, collection: str | None, object_id: str | None) -> str:
+    """The reason for a role-based fall-through deny. It says which action
+    and resource were checked, so a typo'd collection or a missing grant is
+    visible -- and only what the caller asked about: never a rule, a role,
+    a record or another user's data."""
+    if collection:
+        return f"no matching role rule for {action} on collection {collection}"
+    if object_id:
+        return f"no matching role rule for {action} on object {object_id}"
+    return f"no matching role rule for {action}"
+
+
 def _access_mode_decision(
     subject: PermissionSubject,
     access_mode: str,
@@ -1611,7 +1623,7 @@ def _access_mode_decision(
         )
 
     if mode == "role_based":
-        return PermissionDecision.deny("no matching role rule")
+        return PermissionDecision.deny(_no_role_rule_reason(action, collection, object_id))
 
     if mode == "private":
         return _owner_fallback(

@@ -87,7 +87,7 @@ def test_enforcement_is_on_and_roles_decide(packages):
         # server stamps it before the rule is asked; tests/test_create_owner_id.py.)
         status, body = box.call("ann", "POST", "/collections/widgets/records",
                                 {"title": "x", "owner_id": "bob"})
-        assert (status, body["code"], body["error"]) == (403, "forbidden", "no matching role rule")
+        assert (status, body["code"], body["error"]) == (403, "forbidden", "no matching role rule for create on collection widgets")
 
         listing = {who: box.call(who, "GET", "/collections/widgets/records")
                    for who in ("ann", "bob", "carol", "admin", "anon")}
