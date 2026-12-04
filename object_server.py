@@ -98,6 +98,7 @@ import object_sandbox
 import object_schedule
 import object_namespace
 import object_user_access
+import object_user_shares
 from object_namespace import (
     get_base_object_roots,
     get_object_roots,
@@ -116,6 +117,10 @@ SOURCE_WRITES_ENV = "DBBASIC_ENABLE_SOURCE_WRITES"
 # untrusted code. Refused anyway where user objects can't run sandboxed --
 # see _user_code_isolation_error.
 USER_SOURCE_WRITES_ENV = "DBBASIC_ENABLE_USER_SOURCE_WRITES"
+# An owner sharing their u_<id>_ objects with other users, by user id
+# (docs/user-object-sharing.md). Off: no share is written and none is
+# honoured, so every route answers exactly as it did before sharing existed.
+USER_OBJECT_SHARING_ENV = "DBBASIC_ENABLE_USER_OBJECT_SHARING"
 FILE_WRITES_ENV = "DBBASIC_ENABLE_FILE_WRITES"
 ADMIN_TOKEN_ENV = "DBBASIC_ADMIN_TOKEN"
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -1286,7 +1291,7 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                     await _send_json(send, {"status": "error", "error": message}, status=status)
                     return
 
-                await _send_json(send, _list_objects_payload())
+                await _send_json(send, _list_objects_payload(operator=True))
                 return
 
             if method == "POST":
@@ -1365,8 +1370,15 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
 
         if path.startswith(f"{http_api_contract.OBJECTS_PATH}/"):
             object_id = path.removeprefix(f"{http_api_contract.OBJECTS_PATH}/")
-            if _foreign_user_object(object_id, headers):
+            if _foreign_user_object(object_id, headers) and not _shared_run_request(
+                object_id, method, query, headers
+            ):
                 await _send_foreign_user_object_not_found(send, object_id)
+                return
+            if query.get("shares") == "true":
+                # Owner and operator only: _shared_run_request never admits
+                # a grantee to this, so a share cannot be passed on.
+                await _handle_object_shares(send, method, object_id, query, body, headers)
                 return
             if method == "GET":
                 await _handle_object_get(send, object_id, query, headers)
@@ -4056,7 +4068,7 @@ async def _handle_admin_objects(
         await _send_json(send, {"status": "error", "error": message}, status=status)
         return
 
-    await _send_json(send, _list_objects_payload())
+    await _send_json(send, _list_objects_payload(operator=True))
 
 
 async def _handle_admin_object(
@@ -5779,11 +5791,20 @@ async def _handle_permissions_check(
         object_id = _optional_payload_text(payload, "object_id")
         record = _optional_record_payload(payload)
         checked_at = _optional_datetime_payload(payload, "now")
+        check_method = _optional_payload_text(payload, "method")
+        if check_method is not None:
+            check_method = check_method.strip().upper()
+            if check_method not in _METHOD_PERMISSION_ACTION:
+                raise ValueError("Request JSON field 'method' must be GET, POST, PUT or DELETE")
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
 
-    if object_id is not None and _foreign_user_object_for_subject(object_id, subject, policy):
+    if (
+        object_id is not None
+        and _foreign_user_object_for_subject(object_id, subject, policy)
+        and not _share_admits_subject(object_id, subject, action, check_method)
+    ):
         # Every route that runs or reads an object by id answers a
         # non-owner the owner rule's 404 before the gate is asked (snoop
         # F3: the preview said "allowed: registered rule" where the real
@@ -7982,6 +8003,12 @@ async def _handle_object_post(
         return
 
     if payload.get("action") == "rollback":
+        if _foreign_user_object(object_id, headers):
+            # A grantee's POST share runs the object's POST method; it is
+            # never a source write. The stranger's answer, not the 403 the
+            # source gate would give (which says the object is there).
+            await _send_foreign_user_object_not_found(send, object_id)
+            return
         await _handle_object_rollback_post(send, object_id, payload, headers)
         return
 
@@ -8255,6 +8282,19 @@ async def _handle_object_destroy(
     # What the object scheduled for itself (_schedule) goes with it; a
     # package's declared schedules stay with the package.
     unscheduled = object_schedule.remove_object_tasks(object_id, base_dir=_data_dir())
+    # So do its shares, whether or not sharing is switched on right now: an
+    # object created later under this name must not be born shared.
+    if parse_user_object_id(object_id) is not None:
+        try:
+            object_user_shares.remove_object(
+                object_id, actor=author, correlation_id=correlation_id, base_dir=_data_dir())
+        except (OSError, ValueError) as exc:
+            print(
+                f"object server: shares of destroyed {object_id!r} were not removed "
+                f"({type(exc).__name__})",
+                file=sys.stderr,
+                flush=True,
+            )
 
     await _send_json(
         send,
@@ -8277,6 +8317,148 @@ async def _handle_object_destroy(
     )
 
 
+def _share_actor(headers: dict[str, str]) -> str:
+    """Who a share's audit row says made the change: the owner's user id,
+    or the operator (with the admin session's user id when there is one)."""
+    if not _is_admin_caller(headers):
+        return _numeric_caller_user_id(headers) or "unknown"
+    name = _source_actor_from_headers(headers)
+    return "operator" if name == "api" else f"operator:{name}"
+
+
+async def _handle_object_shares(
+    send,
+    method: str,
+    object_id: str,
+    query: dict[str, str],
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """GET / PUT / DELETE /objects/{id}?shares=true: a user object's share
+    list, for its owner and the operator (docs/user-object-sharing.md).
+
+    The router has already answered everybody else the stranger's 404, a
+    grantee included, so a share is never passed on by the person holding
+    it. The owner rule is asked again here all the same: this handler is the
+    only writer of the store, and what it writes opens an object.
+
+    Revoking and reading work with sharing switched off (the shares are
+    kept, just not honoured, and an owner must be able to clear them before
+    it is switched back on); granting does not.
+    """
+    if parse_user_object_id(object_id) is None:
+        gate_error = _admin_token_gate_error(
+            headers, f"Object introspection requires {ADMIN_TOKEN_ENV}.")
+        if gate_error is not None:
+            status, message = gate_error
+            await _send_json(send, {"status": "error", "error": message}, status=status)
+            return
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": (
+                    "Only a user object (u_<id>_<name>) has a share list; a system "
+                    "object is opened by a permission rule."
+                ),
+            },
+            status=400,
+        )
+        return
+    if _foreign_user_object(object_id, headers):
+        await _send_foreign_user_object_not_found(send, object_id)
+        return
+    if method not in {"GET", "PUT", "DELETE"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    enabled = _env_enabled(USER_OBJECT_SHARING_ENV)
+    if method == "PUT" and not enabled:
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": (
+                    f"Sharing user objects is disabled. The operator sets "
+                    f"{USER_OBJECT_SHARING_ENV}=true to allow it."
+                ),
+            },
+            status=403,
+        )
+        return
+    if await _send_permission_denied_if_needed(
+        send,
+        headers,
+        object_permissions.SHARE,
+        object_id=object_id,
+        method=method,
+    ):
+        return
+
+    base_dir = _data_dir()
+    try:
+        # Only an object that exists is shared: a share written ahead of
+        # the object would be waiting for whatever is created under the name.
+        _ensure_object_source_exists(object_id)
+        if method == "PUT":
+            payload = _parse_json_body(body)
+            share = object_user_shares.grant(
+                object_id,
+                payload.get("user_id"),
+                payload.get("methods"),
+                actor=_share_actor(headers),
+                correlation_id=object_correlation.current_correlation_id(),
+                base_dir=base_dir,
+            )
+            answer: dict[str, Any] = {"share": share}
+        elif method == "DELETE":
+            payload = _parse_json_body(body)
+            revoked = object_user_shares.revoke(
+                object_id,
+                payload.get("user_id", query.get("user_id")),
+                actor=_share_actor(headers),
+                correlation_id=object_correlation.current_correlation_id(),
+                base_dir=base_dir,
+            )
+            answer = {"revoked": revoked}
+        else:
+            answer = {"history": object_user_shares.history(object_id, base_dir=base_dir)}
+        shares = object_user_shares.list_shares(object_id, base_dir=base_dir)
+    except InvalidObjectIdError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except object_source.ObjectSourceNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+    except object_user_shares.ShareLimitError as exc:
+        await _send_json(
+            send,
+            {"status": "error", "error": str(exc), "limit": "user_object_share_grantees"},
+            status=403,
+        )
+        return
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except OSError:
+        await _send_json(
+            send,
+            {"status": "error", "error": "The share list could not be read; nothing was changed."},
+            status=500,
+        )
+        return
+
+    await _send_json(
+        send,
+        {
+            "status": "ok",
+            "object_id": object_id,
+            "sharing_enabled": enabled,
+            **answer,
+            "shares": shares,
+        },
+    )
+
+
 async def _execute_object_method(
     send,
     object_id: str,
@@ -8291,8 +8473,11 @@ async def _execute_object_method(
     # a site_hosts home/404 object or a host prefix naming a user namespace
     # went straight to the gate, and a wide allow rule let user2 run
     # user1's object through a route user2 wrote. A non-owner now gets
-    # exactly the 404 /objects/{id} gives them.
-    if _foreign_user_object(object_id, headers):
+    # exactly the 404 /objects/{id} gives them. The one exception is the
+    # owner's own share list (object_user_shares): a user it names, for a
+    # method it names. Asked here as well as in the /objects/{id} router so
+    # a site route to a shared object gives a grantee the same answer.
+    if _foreign_user_object(object_id, headers) and not _share_admits(object_id, headers, method):
         await _send_foreign_user_object_not_found(send, object_id)
         return
 
@@ -8425,9 +8610,25 @@ def _payload_with_identity(
     return request_payload
 
 
-def _list_objects_payload(owner_user_id: str | None = None) -> dict[str, Any]:
-    """Every object, or (owner_user_id given) that user's plus system ones."""
+def _list_objects_payload(
+    owner_user_id: str | None = None, *, operator: bool = False
+) -> dict[str, Any]:
+    """Every object, or (owner_user_id given) that user's plus system ones
+    and the ones other users share with them.
+
+    Sharing adds keys only where a share exists, so a box with none answers
+    as before: `shared_methods` on an object somebody shared with the caller
+    (what they may call), `shared_with` on an object the caller owns, or for
+    the operator any user object, that is shared (the grantee ids).
+    """
     sources = iter_object_sources()
+    shared_to_me: dict[str, list[str]] = {}
+    shared_by: dict[str, list[str]] = {}
+    if _env_enabled(USER_OBJECT_SHARING_ENV):
+        if owner_user_id is not None:
+            shared_to_me = object_user_shares.shared_with(owner_user_id, base_dir=_data_dir())
+        if owner_user_id is not None or operator:
+            shared_by = object_user_shares.all_shares(base_dir=_data_dir())
     if owner_user_id is not None:
         # A customer sees their own objects plus the system ones that said
         # they may be listed (LISTED = True); never the rest of the box.
@@ -8435,12 +8636,22 @@ def _list_objects_payload(owner_user_id: str | None = None) -> dict[str, Any]:
             source
             for source in sources
             if _object_owner(source.object_id) == owner_user_id
+            or source.object_id in shared_to_me
             or (
                 _object_owner(source.object_id) == "system"
                 and object_user_access.is_listed(source.path)
             )
         ]
-    objects = [_object_source_payload(source) for source in sources]
+    objects = []
+    for source in sources:
+        entry: dict[str, Any] = _object_source_payload(source)
+        if source.object_id in shared_to_me:
+            entry["shared_methods"] = shared_to_me[source.object_id]
+        elif source.object_id in shared_by and (
+            operator or _object_owner(source.object_id) == owner_user_id
+        ):
+            entry["shared_with"] = shared_by[source.object_id]
+        objects.append(entry)
     return {
         "status": "ok",
         "objects": objects,
@@ -11268,9 +11479,10 @@ async def _refuse_unrunnable_site_target(
         {
             "status": "error",
             "error": (
-                f"{field} names {target!r}, which you may not run through "
-                f"/objects/{{id}}; a site route may only point at an object its "
-                "writer may run. Nothing was written."
+                f"{field} names {target!r}, which you may not put on a URL: a "
+                "site route may only point at an object its writer may run "
+                f"through /objects/{{id}}, and at a user object only when its "
+                "writer owns it. Nothing was written."
             ),
             "code": "forbidden",
             "field": field,
@@ -14923,6 +15135,83 @@ async def _send_foreign_user_object_not_found(send, object_id: str) -> None:
     )
 
 
+def _shared_methods(object_id: str, user_id: Any) -> frozenset[str]:
+    """The methods a share lets `user_id` call on a user object; empty when
+    sharing is off, when there is no such share, and on any failure to read
+    the store. Never touches the object, so it cannot say whether one exists."""
+    if not _env_enabled(USER_OBJECT_SHARING_ENV):
+        return frozenset()
+    try:
+        return object_user_shares.allowed_methods(object_id, user_id, base_dir=_data_dir())
+    except (OSError, ValueError):
+        return frozenset()
+
+
+def _shared_actions(object_id: str, user_id: Any) -> tuple[str, ...]:
+    """A share's methods as the permission actions the object routes ask."""
+    methods = _shared_methods(object_id, user_id)
+    return tuple(sorted({_METHOD_PERMISSION_ACTION[method] for method in methods}))
+
+
+def _share_admits(object_id: str, headers: dict[str, str], method: str) -> bool:
+    """True when the caller is a grantee of this user object for `method`."""
+    return method in _shared_methods(object_id, _numeric_caller_user_id(headers))
+
+
+# Every query key that turns GET /objects/{id} into something other than
+# running the object's GET method (_handle_object_get's branches, plus the
+# share list). tests/test_user_object_sharing.py reads _handle_object_get's
+# source and fails when a branch is added there and not here.
+_OBJECT_GET_PRESENCE_KEYS = frozenset({"version", "file"})
+_OBJECT_GET_TRUE_FLAGS = frozenset({
+    "versions", "state", "logs", "source_changes", "changes", "files",
+    "schedules", "metadata", "source", "shares",
+})
+
+
+def _shared_run_request(
+    object_id: str, method: str, query: dict[str, str], headers: dict[str, str]
+) -> bool:
+    """True when a non-owner's /objects/{id} request is one a share admits.
+
+    A share grants calling the object's own methods and nothing else: what
+    the object's code chooses to answer. It never grants the things only
+    the owner and the operator see or do -- source, state, logs, files,
+    versions, changes, schedules, metadata, the share list, a source write,
+    a rollback, a destroy -- because those bypass the object's code, and
+    with it whatever the owner wrote to hide from this caller. For each of
+    them a grantee gets the stranger's 404.
+    """
+    if query.get("shares") == "true":
+        return False
+    if method == "GET" and (
+        any(key in query for key in _OBJECT_GET_PRESENCE_KEYS)
+        or any(query.get(flag) == "true" for flag in _OBJECT_GET_TRUE_FLAGS)
+    ):
+        return False
+    if method == "PUT" and query.get("source") == "true":
+        return False
+    if method == "DELETE" and query.get("destroy") == "true":
+        return False
+    return _share_admits(object_id, headers, method)
+
+
+def _share_admits_subject(
+    object_id: str,
+    subject: object_permissions.PermissionSubject,
+    action: str,
+    method: str | None,
+) -> bool:
+    """`_share_admits` for POST /permissions/check, which is asked about an
+    action and, optionally, a method. With a method: exactly the route's
+    answer for that call. Without one: whether any method the share names
+    is gated under this action (GET and POST are both `execute`)."""
+    methods = _shared_methods(object_id, subject.user_id)
+    if method is not None:
+        return method in methods and _METHOD_PERMISSION_ACTION[method] == action.lower()
+    return any(_METHOD_PERMISSION_ACTION[name] == action.lower() for name in methods)
+
+
 def _user_code_isolation_error() -> str | None:
     """None when users may write their own objects' code; otherwise why not.
 
@@ -15052,6 +15341,16 @@ async def _send_policy_unavailable(send, headers: dict[str, str], error: str) ->
 
 
 USER_OBJECT_NOT_SHARED_REASON = "user object is not shared with this caller"
+USER_OBJECT_SHARED_REASON = "shared by the object's owner"
+# The permission action each of an object's methods is gated under, as
+# _handle_object_get / _handle_object_post / _handle_object_body_method and
+# the site router choose it.
+_METHOD_PERMISSION_ACTION = {
+    "GET": object_permissions.EXECUTE,
+    "POST": object_permissions.EXECUTE,
+    "PUT": object_permissions.UPDATE,
+    "DELETE": object_permissions.DELETE,
+}
 
 
 def _object_permission_decision(
@@ -15121,6 +15420,24 @@ def _object_permission_decision(
             now=now,
         )
     is_owner = subject.user_id is not None and subject.user_id == str(owner[0])
+    # The owner's share list, as the rule it amounts to. It is the only
+    # thing besides an operator's own object_id rule that says yes to a
+    # non-owner here, and it names one user and this one object, so it
+    # cannot widen. Deny rules are asked first by the engine and still win,
+    # and a mode's 401 / 402 never arises: a grantee is always signed in.
+    shared_actions = () if is_owner else _shared_actions(object_id, subject.user_id)
+    if shared_actions:
+        policy = dataclasses.replace(
+            policy,
+            rules=policy.rules + (
+                object_permissions.PermissionRule.allow(
+                    f"user:{object_identity_sources.normalize_user_id(subject.user_id)}",
+                    list(shared_actions),
+                    object_id=object_id,
+                    reason=USER_OBJECT_SHARED_REASON,
+                ),
+            ),
+        )
 
     def opens_nothing_here(rule: object_permissions.PermissionRule) -> bool:
         if rule.effect != "allow":

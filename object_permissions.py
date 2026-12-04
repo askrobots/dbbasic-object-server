@@ -1087,6 +1087,19 @@ def policy_warnings(
                     f"{rule.principal} may {_join_words(wanted)} in {rule.collection} with no row_filter",
                     f"{who} can {what}; the rule has no row_filter",
                     _ROW_FILTER_FIX))
+        user_object = parse_user_object_id(rule.object_id) if rule.object_id else None
+        if rule.effect == "allow" and user_object is not None \
+                and rule.principal != f"user:{user_object[0]}":
+            # The rule an operator writes to share a user object, and which
+            # no route honours (docs/user-object-sharing.md): it saved
+            # cleanly and nothing happened, with nothing to say why.
+            warnings.append(_warning(
+                index, rules[index], "object_id",
+                f"object_id {rule.object_id!r} is a user object; a policy rule does not share one",
+                f"{rule.object_id!r} still answers everyone but user {user_object[0]} and the operator "
+                "404 on every route; this rule opens it to nobody",
+                f"share it by user id instead (its owner or the operator): "
+                f"PUT /objects/{rule.object_id}?shares=true -- docs/user-object-sharing.md"))
         if collections is not None and rule.collection and rule.collection not in collections \
                 and rule.collection not in shipped_collections:
             close = difflib.get_close_matches(rule.collection, sorted(collections), n=1, cutoff=0.6)
