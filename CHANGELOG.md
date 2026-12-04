@@ -20,6 +20,33 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Owners can share their own objects with named users
+
+With `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`, the owner of `u_<id>_<name>`
+can let named users call chosen methods of it (`PUT /objects/{id}?shares=true
+{"user_id": 2, "methods": ["GET"]}`; `GET` lists, `DELETE` revokes, and both
+work while sharing is off so an owner can clean up first). A share grants the
+object's answers, never its source, state, logs, files or versions; only
+named user ids, never a role, `registered` or `public`; nobody but the owner
+or the operator can share. Everyone else still gets the same 404 as for a
+missing object, on `/objects/{id}`, site routes and `/permissions/check`
+alike. Shares live in their own store, outside the policy, so no operator
+rule reaches them; a share names the object exactly as its file is spelled
+(no zero-padded or case aliases); destroy removes them; each owner has an
+audit trail. Hiding fields is done in the object itself, from `_identity`:
+see docs/user-object-sharing.md. Off by default.
+(ff2bd96, e4b980d, c8ef179, c333807, 3099463, 33ae1c2)
+
+**Changes on every box, sharing on or off** (from two security reviews): a
+user object's answer to anyone but its owner (a grantee or the operator) is
+sandboxed (`content-security-policy: sandbox`, `nosniff`), sets no cookies
+and passes only content headers, so its script never runs with the viewer's
+session; a user object can never set a session cookie, even for its owner;
+every user object answer is `cache-control: private` with `vary: Cookie,
+Authorization`; `_path`, `_cookies`, `_headers` and `_raw_body` sent by a
+caller are dropped unless the route set them; an owner's `GET` or `DELETE
+?shares=true` is the share list, not a call to the object. app-docs 0.1.3.
+
 ### CI green again
 
 GitHub's runners moved to Node 24, whose regular expressions (ECMAScript
