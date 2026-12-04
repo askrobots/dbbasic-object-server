@@ -20,6 +20,49 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Users' own objects stay private on every route
+
+Found by a simulated attacker. With site routes on and an allow rule that
+named no collection or object, a signed-in user could point a site route (or
+a site host's home, not-found page or prefix) at another user's own object
+and run it. Every route that runs an object by id now applies the owner rule
+first, as `/objects/{id}` does: a non-owner gets the same 404. Writing a
+`site_routes` or `site_hosts` record that points at an object the writer
+could not run is refused (403). An allow rule naming no collection and no
+object no longer opens another user's own object, and `POST
+/permissions/check` gives the same answer as the real call. Sharing a user
+object by `object_id` therefore works on no route yet (it used to through
+site routes); the docs say so. `GET /collections` and
+`/collections/{name}` answer a signed-in non-admin 403 "operator-only"
+instead of 401, and permission audit rows for a user object name no
+collection. (37c696b, 4a0e353, f92bd4e, e052f29)
+
+**Upgrade note:** existing site routes or site hosts that point at a user
+object now answer non-owners 404; change them through the operator.
+
+### Policy mistakes are warned about when saved
+
+Saving a policy now returns `warnings` (also in `GET /permissions/status`
+findings and the startup log) for: write or delete granted to every
+signed-in user or everyone with no `row_filter`; a rule naming a collection
+that does not exist (a misspelt deny protects nothing), with a did-you-mean;
+a role nobody holds or a `user_roles` role no rule uses; duplicate rules.
+Warnings never refuse a save or change a decision. The stored-policy alert
+now says plainly that a widened rule is in effect. Role-based refusals say
+which action and collection or object were checked ("no matching role rule
+for delete on collection orders"); clients that matched the old text exactly
+need updating. app-docs 0.1.2. (d972c02, 19853da, 07d898f, db5640d)
+
+### Identity upstream outage is reported
+
+When the identity upstream is unreachable, times out or answers 5xx, users
+get 503 as before, and now `/admin/status` says the upstream is down instead
+of showing an older "refusing (403)" alert. The docs explain that a wrong
+secret and a wrong audience look the same by design, and the cache timings
+an operator will see. Docs also corrected: sharing over HTTP, `files_dir` is
+system-only, the on-disk layout in Docker, the user-code memory cap
+(`DBBASIC_USER_CODE_MEMORY_MB`, default 512). (c4c662c, 3e6e71f, e72424a)
+
 ### An identity upstream that refuses this server is reported
 
 When the identity upstream answers 403 (this server's shared secret or
