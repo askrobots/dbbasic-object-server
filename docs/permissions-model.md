@@ -1736,33 +1736,27 @@ PermissionRule.allow(
 )
 ```
 
-A user object is shared only this way, by `object_id`: only a rule that
-names the `object_id` can open it to a non-owner, and no collection rule or
-access mode does. **Not available yet: sharing a user object through
-`/objects/{id}`.** That route answers every non-owner `404` before the policy
-is asked, whatever rules exist (`u_<id>_*`, in every access mode), so a rule
-like the one above is honoured by the gate (site routes, overrides, the
-`/permissions/check` preview) but does not make `GET /objects/u_42_shared_report`
-work for user 99. Whether such a rule should reach `/objects/{id}` is an open
-decision. An object is
-checked under the collection its name starts with (`tools_export` under
-`tools`), but a user object `u_<id>_<name>` is in no collection's scope:
-an allow rule that names a collection never grants on it, whatever the
-owner called it (`u_42_tools_export` is not opened by a grant on `tools`).
-Nor does an allow rule naming no resource at all (no `collection`, no
-`object_id`, such as a `registered` read+execute rule) open it to anyone
-but its owner; for the owner it applies as before. Only a rule naming the
-`object_id` shares a user object.
+A user object `u_<id>_<name>` is in no collection's scope: an allow rule
+that names a collection never grants on it, whatever the owner called it
+(`u_42_tools_export` is not opened by a grant on `tools`), while other
+objects are checked under the collection their name starts with
+(`tools_export` under `tools`). Nor does an allow rule naming no resource at
+all (no `collection`, no `object_id`, such as a `registered` read+execute
+rule) open it to anyone but its owner; for the owner it applies as before.
+The access mode does not share it either: see [Access Modes](#access-modes).
 Deny rules that name the collection still apply to it, as they always did.
-The access mode does not share it either: see
-[Access Modes](#access-modes).
+Only a rule naming the `object_id`, like the one above, is meant to share a
+user object.
 
-Over HTTP a share by `object_id` currently opens nothing: `/objects/{id}`
-and every other route that runs an object by id (site routes included)
-apply the owner rule first and answer anyone but the owner and the
-operator `404`. The rule is what the engine and an in-process caller
-consult; making the routes honour it would loosen the owner rule and is
-not done.
+**Not available yet: sharing a user object over HTTP.** `/objects/{id}` and
+every other route that runs an object by id (site routes and site hosts
+included) apply the owner rule first and answer anyone but the owner and
+the operator `404`, whatever rules exist. So the rule above is what the
+engine and an in-process caller consult, but it does not make
+`GET /objects/u_42_shared_report` work for user 99, and a site route or
+site host record pointing at another user's object is refused when it is
+written. Making the routes honour such a rule would loosen the owner rule;
+whether to do that is an open decision.
 
 Account sharing uses the same shape:
 

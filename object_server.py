@@ -16529,8 +16529,12 @@ def _identity_source_principal(
         )
     finally:
         # Also when the upstream was unavailable (the caller gets 503): that
-        # is a reason too. The note never raises and changes no answer.
-        _note_identity_audience_refusals(sources)
+        # is a reason too. The note changes no answer, and a failure to write
+        # the ops row must not turn that 503 (or any answer) into a 500.
+        try:
+            _note_identity_audience_refusals(sources)
+        except Exception:
+            pass
     if principal is not None and strip_all_roles:
         principal = dataclasses.replace(
             principal, roles=(), dropped_roles=principal.roles + principal.dropped_roles
