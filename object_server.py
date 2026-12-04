@@ -15051,9 +15051,14 @@ def _object_permission_decision(
 
     For a user object, an ALLOW rule that names a collection is therefore
     left out of the decision: a user object is in no system collection's
-    scope. What still grants on it is the owner fallback, a rule naming its
-    `object_id` (sharing), a rule naming no resource at all, and the access
-    mode. DENY rules -- the `owner_fallback` opt-out included -- are kept
+    scope. Nor does an ALLOW rule naming no resource at all (no collection,
+    no object_id) open it to anyone but its owner: the old starter policy's
+    `registered` read+execute rule granted every signed-in account every
+    user object wherever the owner rule was not asked first (snoop F1/F2),
+    while the docs said only a rule naming the object shares one. For the
+    owner such a rule is kept, so the owner loses nothing. What still grants
+    on it is the owner fallback, a rule naming its `object_id` (sharing),
+    for the owner a rule naming no resource, and the access mode. DENY rules -- the `owner_fallback` opt-out included -- are kept
     exactly as they were, collection match and all: dropping them would let
     through a request that is refused today, and this change only ever
     refuses more.
@@ -15081,13 +15086,21 @@ def _object_permission_decision(
             record=record,
             now=now,
         )
-    if any(rule.effect == "allow" and rule.collection is not None for rule in policy.rules):
+    is_owner = subject.user_id is not None and subject.user_id == str(owner[0])
+
+    def opens_nothing_here(rule: object_permissions.PermissionRule) -> bool:
+        if rule.effect != "allow":
+            return False
+        if rule.collection is not None:
+            return True
+        # A wide rule (no collection, no object_id) is kept for the owner
+        # only: for anyone else just a rule naming this object_id shares it.
+        return rule.object_id is None and not is_owner
+
+    if any(opens_nothing_here(rule) for rule in policy.rules):
         policy = dataclasses.replace(
             policy,
-            rules=tuple(
-                rule for rule in policy.rules
-                if not (rule.effect == "allow" and rule.collection is not None)
-            ),
+            rules=tuple(rule for rule in policy.rules if not opens_nothing_here(rule)),
         )
     decision = object_permissions.check_permission(
         subject,

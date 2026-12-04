@@ -138,6 +138,12 @@ role) and read every collection, and the row filters packages ship on
 `wallets`, `notes` and the rest decided nothing. With open signup,
 "signed-in" means anyone with an email address.
 
+Such a rule no longer reaches another user's own objects (`u_<id>_<name>`):
+for a user object, an allow rule naming no collection and no `object_id` is
+kept for the owner only, as an allow rule naming a collection is dropped
+for everyone (see [Sharing](#sharing)). Everything else it grants, it still
+grants.
+
 New boxes no longer get it. **An existing box still has it**, and nothing
 removes it for you: it carries no `package` tag, so a package upgrade's
 retraction never touches it, and the server will not delete an operator's rule
@@ -1685,6 +1691,10 @@ checked under the collection its name starts with (`tools_export` under
 `tools`), but a user object `u_<id>_<name>` is in no collection's scope:
 an allow rule that names a collection never grants on it, whatever the
 owner called it (`u_42_tools_export` is not opened by a grant on `tools`).
+Nor does an allow rule naming no resource at all (no `collection`, no
+`object_id`, such as a `registered` read+execute rule) open it to anyone
+but its owner; for the owner it applies as before. Only a rule naming the
+`object_id` shares a user object.
 Deny rules that name the collection still apply to it, as they always did.
 The access mode does not share it either: see
 [Access Modes](#access-modes).

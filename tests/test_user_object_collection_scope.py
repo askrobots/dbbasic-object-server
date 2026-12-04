@@ -76,6 +76,39 @@ def test_rule_naming_the_user_object_still_shares_it():
     assert not decide(OTHER, "update", "u_1_tools_cli", share).allowed
 
 
+# A rule naming no collection and no object_id (a "wide" rule, like the old
+# starter policy's `registered` read+execute) does not open a user object to
+# anyone but its owner either (snoop F2): only a rule naming the object_id
+# shares it. The owner keeps what they had.
+
+WIDE = {"effect": "allow", "principal": "registered", "actions": ["*"],
+        "reason": "signed-in users can do everything"}
+WIDE_PUBLIC = {"effect": "allow", "principal": "public", "actions": ["read", "execute"]}
+
+
+@pytest.mark.parametrize("mode", ["role_based", "public", "registered", "private"])
+@pytest.mark.parametrize("action", ["read", "execute", "update", "delete", "source", "state"])
+def test_wide_rule_does_not_reach_someone_elses_user_object(mode, action):
+    assert not decide(OTHER, action, "u_1_x", WIDE, WIDE_PUBLIC, access_mode=mode).allowed
+    assert not decide(ANONYMOUS, action, "u_1_x", WIDE, WIDE_PUBLIC, access_mode=mode).allowed
+
+
+@pytest.mark.parametrize("mode", ["role_based", "public", "registered"])
+def test_wide_rule_still_covers_system_objects_and_the_owner(mode):
+    assert decide(OTHER, "execute", "tools_cli", WIDE, access_mode=mode).allowed
+    assert decide(OWNER, "execute", "u_1_x", WIDE, access_mode=mode).allowed
+    # The owner keeps a wide grant the fallback does not give (create).
+    assert decide(OWNER, "create", "u_1_x", WIDE, access_mode=mode).allowed
+
+
+def test_rule_naming_the_object_still_shares_it_beside_a_wide_rule():
+    share = {"effect": "allow", "principal": "user:2", "actions": ["read"],
+             "object_id": "u_1_x", "reason": "shared by owner"}
+
+    assert decide(OTHER, "read", "u_1_x", WIDE, share).reason == "shared by owner"
+    assert not decide(OTHER, "execute", "u_1_x", WIDE, share).allowed
+
+
 def test_rule_naming_collection_and_user_object_does_not_grant():
     # Refused rather than guessed at: the collection half can no longer match.
     both = {"effect": "allow", "principal": "user:2", "actions": ["read"],
