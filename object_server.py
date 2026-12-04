@@ -16512,10 +16512,14 @@ def _identity_source_principal(
         strip_all_roles = False
     except (OSError, ValueError):
         forbidden, strip_all_roles = (), True
-    principal = object_identity_sources.resolve_principal(
-        headers, sources, forbidden_roles=forbidden, raise_unavailable=raise_unavailable
-    )
-    _note_identity_audience_refusals(sources)
+    try:
+        principal = object_identity_sources.resolve_principal(
+            headers, sources, forbidden_roles=forbidden, raise_unavailable=raise_unavailable
+        )
+    finally:
+        # Also when the upstream was unavailable (the caller gets 503): that
+        # is a reason too. The note never raises and changes no answer.
+        _note_identity_audience_refusals(sources)
     if principal is not None and strip_all_roles:
         principal = dataclasses.replace(
             principal, roles=(), dropped_roles=principal.roles + principal.dropped_roles
@@ -16601,6 +16605,15 @@ def _identity_audience_alert() -> str | None:
     url_env = object_identity_sources.IDENTITY_VERIFY_URL_ENV
     audience_env = object_identity_sources.IDENTITY_AUDIENCE_ENV
     see = f"See /admin/ops?kind=auth, event {IDENTITY_AUDIENCE_OPS_EVENT}."
+    if object_identity_sources.UPSTREAM_UNAVAILABLE in reasons:
+        # The newest problem is an outage (the source keeps only one of the
+        # two kinds at a time), so say that and not an older refusal.
+        return (
+            f"The identity upstream ({url_env}) is unreachable, timing out or answering with "
+            f"an error (5xx or another unexpected status), so requests that carry a sign-in "
+            f"token are answered 503 until it is back. Check that the service behind "
+            f"{url_env} is running and reachable from this server. {see}"
+        )
     forbidden = ""
     if object_identity_sources.UPSTREAM_FORBIDDEN in reasons:
         forbidden = (

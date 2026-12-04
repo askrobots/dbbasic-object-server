@@ -7721,9 +7721,14 @@ The sign of it: an `auth` ops-log row, `event:
 identity_source_audience_refused` (one event for every ""the upstream is not
 accepting this server"" reason), `auth_method: identity_source:<name>` and
 `label: reason=upstream_forbidden refused=<n>` (the upstream answered `403`:
-check that `DBBASIC_IDENTITY_VERIFY_SECRET` here and the upstream's secret
+check **both** that `DBBASIC_IDENTITY_VERIFY_SECRET` here and the upstream's secret
 match, and that `DBBASIC_IDENTITY_AUDIENCE` matches the upstream's audience
-setting) or `reason=audience_missing` (the answer has no `audience`
+setting. A wrong secret and a wrong audience look exactly the same, by
+design: the upstream answers `403` for both so that a probe cannot tell
+which one it got right, and the alert cannot tell you either. Change one
+setting at a time) or `reason=upstream_unavailable` (the upstream could not
+be reached, timed out, or answered `5xx`, `429`, a redirect or `404`; users
+get `503`) or `reason=audience_missing` (the answer has no `audience`
 key -- an upstream not yet updated to echo it) or `reason=audience_mismatch`
 (the key is there but is not this server's name) or `reason=not_json` (the
 `200` is not a JSON object: an HTML page such as a login page the upstream
@@ -7731,7 +7736,19 @@ redirected to, a list, text that does not parse), at most one row a minute
 per source and reason, `<n>` counting the answers refused since the previous
 row. `GET /admin/status` lists an alert saying the same in plain words for
 ten minutes after the last such answer, naming every reason seen; it clears
-at once when the upstream answers `200` with the right audience. Neither
+at once when the upstream answers `200` with the right audience. The newest
+problem wins between an outage and a refusal: an `upstream_unavailable`
+replaces an older `403` alert (so a stale ""refusing"" text never hides an
+outage), and a later `403` or bad `200` replaces the outage.
+What the operator sees is delayed by the caches: a signed-in user keeps
+working for up to `DBBASIC_IDENTITY_CACHE_TTL_SECONDS` (30 s) after the
+upstream breaks, and a refusal is remembered for 10 s after it is fixed, so
+the alert appears when a token that is not cached reaches the upstream and a
+user may stay anonymous for up to 10 s after the repair (the alert clears on
+the first `200`).
+`capabilities.identity.identity_source_refused` is for a source refused at
+**startup** only (a bad URL, secret or audience); it stays `null` while the
+upstream refuses at runtime, so read `alerts` and the ops row for those. Neither
 quotes a token, a user, the URL, the secret or the audience value. A `401`
 leaves no row and no alert, even when every answer is one: on a quiet box
 that is just users with stale tokens.

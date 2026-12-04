@@ -245,6 +245,11 @@ NOT_JSON = "not_json"
 # serve), whatever the token. A 401 is one token it does not know and is
 # not recorded.
 UPSTREAM_FORBIDDEN = "upstream_forbidden"
+# The upstream could not be reached, timed out, or answered something that is
+# not an answer (5xx, 429, a redirect, 404). Callers get 503. The newest
+# problem wins: this one replaces the refusals above, and any of them replaces
+# this one (see _note_audience).
+UPSTREAM_UNAVAILABLE = "upstream_unavailable"
 
 
 def audience_problem(payload: Any, audience: str) -> str | None:
@@ -544,6 +549,7 @@ class HttpVerifySource:
             status, body = result[0], result[1]
             content_type = result[2] if len(result) > 2 else ""
         except Exception:  # noqa: BLE001 -- any failure is "could not check"
+            self._note_audience(UPSTREAM_UNAVAILABLE)
             return None, False
         if status == 403:
             self._note_audience(UPSTREAM_FORBIDDEN)
@@ -551,6 +557,7 @@ class HttpVerifySource:
         if status == 401:
             return None, True
         if status != 200:
+            self._note_audience(UPSTREAM_UNAVAILABLE)
             return None, False  # 5xx, 429, redirects, 404: not an answer
         if not _is_json_content_type(content_type):
             self._note_audience(NOT_JSON)
@@ -577,13 +584,20 @@ class HttpVerifySource:
         with self._lock:
             if problem is None:
                 self._audience_refusals.clear()
+            elif problem == UPSTREAM_UNAVAILABLE:
+                # Newest wins: an outage replaces an older refusal, so a stale
+                # "refusing (403)" alert cannot hide it.
+                count = self._audience_refusals.get(problem, (0, 0.0))[0]
+                self._audience_refusals.clear()
+                self._audience_refusals[problem] = (count + 1, now)
             else:
+                self._audience_refusals.pop(UPSTREAM_UNAVAILABLE, None)
                 count = self._audience_refusals.get(problem, (0, 0.0))[0]
                 self._audience_refusals[problem] = (count + 1, now)
 
     def audience_refusals(self) -> dict[str, tuple[int, float]]:
         """reason -> (answers refused so far, seconds since the last one),
-        for UPSTREAM_FORBIDDEN / NOT_JSON / AUDIENCE_MISSING / AUDIENCE_MISMATCH.
+        for UPSTREAM_UNAVAILABLE / UPSTREAM_FORBIDDEN / NOT_JSON / AUDIENCE_MISSING / AUDIENCE_MISMATCH.
         Empty once the upstream has answered 200 with this server's audience."""
         now = self.clock()
         with self._lock:

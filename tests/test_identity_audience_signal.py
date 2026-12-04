@@ -267,3 +267,51 @@ def test_forbidden_and_audience_missing_are_both_named(box, stub):
     assert "(HTTP 403)" in alert and "DBBASIC_IDENTITY_VERIFY_SECRET" in alert
     assert 'without the "audience" key' in alert
     assert UPSTREAM_SECRET not in alert
+
+
+# --- an upstream that is down (503 for users) -------------------------------
+#
+# The newest problem wins: an outage must not hide behind an older 403 alert,
+# and a 403 after an outage replaces the outage. The first 200 clears all.
+
+
+def _503(token="tok-user-1"):
+    status, _, _ = request("/identity", headers=tok(token))
+    return status == 503
+
+
+@pytest.mark.parametrize("mode", ["down", "redirect"])
+def test_an_unavailable_upstream_is_a_row_and_an_alert(box, stub, mode):
+    stub.mode = mode
+    assert _503()
+    [row] = _rows()
+    assert row["label"] == "reason=upstream_unavailable refused=1"
+    [alert] = _alerts()
+    assert "unreachable, timing out or answering with an error" in alert
+    assert "503" in alert and "(HTTP 403)" not in alert
+    dumped = json.dumps([row, alert])
+    for secret in ("tok-user-1", "alice", stub.url, "127.0.0.1", AUDIENCE):
+        assert secret not in dumped
+    stub.mode = "ok"
+    assert not _anonymous("tok-user-2")
+    assert _alerts() == []
+
+
+def test_an_outage_replaces_a_stale_403_alert_and_a_403_replaces_the_outage(
+    box, stub, monkeypatch
+):
+    stub.expect_secret = UPSTREAM_SECRET
+    _secret_here(monkeypatch, WRONG_SECRET)
+    assert _anonymous()
+    [alert] = _alerts()
+    assert "(HTTP 403)" in alert
+    stub.expect_secret = None
+    stub.mode = "down"
+    assert _503("tok-user-2")
+    [alert] = _alerts()
+    assert "unreachable" in alert and "(HTTP 403)" not in alert
+    stub.mode = "ok"
+    stub.expect_secret = UPSTREAM_SECRET
+    assert _anonymous("tok-staff")
+    [alert] = _alerts()
+    assert "(HTTP 403)" in alert and "unreachable" not in alert
