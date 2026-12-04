@@ -10607,6 +10607,27 @@ async def _handle_search(
     await _send_json(send, payload)
 
 
+def _operator_only_gate_error(
+    headers: dict[str, str],
+    missing_token_message: str,
+    route: str,
+) -> tuple[int, str] | None:
+    """The admin gate, answering a signed-in non-operator 403 rather than 401.
+
+    `_admin_token_gate_error` says 401 "Unauthorized" to every caller that
+    is not the operator, and to a user who IS signed in that reads as "sign
+    in" (snoop F4). They are signed in; the route is simply not theirs. No
+    credential, or one nobody could verify (an anonymous subject), keeps
+    the 401.
+    """
+    gate_error = _admin_token_gate_error(headers, missing_token_message)
+    if gate_error is None or gate_error[0] != 401:
+        return gate_error
+    if _permission_subject(headers).user_id is None:
+        return gate_error
+    return (403, f"{route} is operator-only: it needs {ADMIN_TOKEN_ENV} or an admin session.")
+
+
 async def _handle_collections(
     send,
     method: str,
@@ -10616,9 +10637,10 @@ async def _handle_collections(
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
         return
 
-    gate_error = _admin_token_gate_error(
+    gate_error = _operator_only_gate_error(
         headers,
         f"Collection listing requires {ADMIN_TOKEN_ENV}.",
+        "Collection listing",
     )
     if gate_error is not None:
         status, message = gate_error
@@ -10684,9 +10706,10 @@ async def _handle_collection_get(
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
         return
 
-    gate_error = _admin_token_gate_error(
+    gate_error = _operator_only_gate_error(
         headers,
         f"Collection detail requires {ADMIN_TOKEN_ENV}.",
+        "Collection detail",
     )
     if gate_error is not None:
         status, message = gate_error

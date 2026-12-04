@@ -2849,8 +2849,12 @@ does not store a separate collection table yet. This keeps the existing
 API.
 
 The public server keeps collection summary routes read-only and admin-token
-gated for now. Missing collections return `404`; unsafe collection names return
-`400`.
+gated for now (an admin session too, under
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES`). A request with no credential, or one
+nobody could verify, gets `401` `"Unauthorized"`; a signed-in user who is
+not the operator gets `403` with
+`"Collection listing is operator-only: ..."` (or `"Collection detail ..."`).
+Missing collections return `404`; unsafe collection names return `400`.
 
 ## Collection Records
 

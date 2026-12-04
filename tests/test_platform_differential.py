@@ -198,6 +198,10 @@ def _comparable(entry: list, tree: Path) -> tuple:
 # u2 may not file a note under a project u2 cannot see. It is answered
 # exactly like a missing project, and so it is absent from u2's list after
 # the share; the note filed AFTER the share still lands.
+#
+# err collections as user (a signed-in non-admin asks GET /collections):
+# it was 401 "Unauthorized", which reads as "sign in"; the caller is signed
+# in and the route is the operator's, so it is 403 saying so (snoop F4).
 _M06 = "m06 schema file broken/"
 _M31B = "m31b other user "
 _M31B_PROJECT = "6cd67bd8-0bc8-4a13-ac29-893061a5361b"
@@ -223,6 +227,11 @@ INTENDED: dict[str, tuple[int, int, str, str]] = {
         '"owner_id": "u2", "created_at": "<instant>", "zz": "", "diff_flag": "", "diff_flug": ""}}',
         '{"status": "error", "error": "Record field \'project_id\' references a missing record: '
         'projects/' + _M31B_PROJECT + '"}'),
+    "err collections as user :: GET /collections": (
+        401, 403,
+        '{"status": "error", "error": "Unauthorized"}',
+        '{"status": "error", "error": "Collection listing is operator-only: it needs '
+        'DBBASIC_ADMIN_TOKEN or an admin session."}'),
 }
 # Same status; the body differs only by these replacements (old -> new, and
 # optionally how many times old occurs; default exactly once).
