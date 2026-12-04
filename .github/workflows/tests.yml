@@ -37,5 +37,21 @@ jobs:
           python -m pip install -e ".[test,exchange]" \
             || echo "::warning::exchange extra did not install on Python ${{ matrix.python-version }}; exchange tests will skip"
 
+      - name: Report the platform
+        # The sandbox takes different paths by kernel and Landlock ABI, so a
+        # failure here and not on a laptop often comes down to these lines.
+        run: |
+          uname -r
+          python -c "import object_sandbox as s; print('landlock abi', s.landlock_abi(), 'minimum', s.MIN_LANDLOCK_ABI, 'launcher', s.launcher_info())" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Run tests
-        run: pytest
+        run: pytest -rfE --junitxml=build/junit.xml
+
+      - name: Name the failing tests
+        # Job logs need a signed-in account even on a public repository;
+        # annotations do not (GET /repos/{repo}/check-runs/{job}/annotations).
+        # One annotation lists every failure, then one per failure up to
+        # GitHub's limit of ten errors a step.
+        if: failure()
+        run: python scripts/junit_annotations.py build/junit.xml
