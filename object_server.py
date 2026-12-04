@@ -5772,7 +5772,13 @@ async def _handle_permissions_check(
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
 
-    if object_id is not None:
+    if object_id is not None and _foreign_user_object_for_subject(object_id, subject, policy):
+        # Every route that runs or reads an object by id answers a
+        # non-owner the owner rule's 404 before the gate is asked (snoop
+        # F3: the preview said "allowed: registered rule" where the real
+        # call said "Object not found"). The preview answers the same.
+        decision = _foreign_user_object_decision(object_id)
+    elif object_id is not None:
         # A question about an object is the route gate's question, so it
         # gets the route gate's answer: same function, and the collection
         # the gate would read out of the id, not one the caller names.
@@ -8269,6 +8275,16 @@ async def _execute_object_method(
     *,
     permission_action: str,
 ) -> None:
+    # The owner rule before the gate, on every path that runs an object by
+    # id, not only /objects/{id} (which already asked it). A site route,
+    # a site_hosts home/404 object or a host prefix naming a user namespace
+    # went straight to the gate, and a wide allow rule let user2 run
+    # user1's object through a route user2 wrote. A non-owner now gets
+    # exactly the 404 /objects/{id} gives them.
+    if _foreign_user_object(object_id, headers):
+        await _send_foreign_user_object_not_found(send, object_id)
+        return
+
     if await _send_permission_denied_if_needed(
         send,
         headers,
@@ -11145,6 +11161,91 @@ async def _refuse_owner_change(
     return True
 
 
+# The object ids a site routing record makes reachable by URL, per collection
+# (object_site_routes): a route's target, and a host's home and 404 objects.
+_SITE_TARGET_FIELDS = {
+    object_site_routes.SITE_ROUTES_COLLECTION: ("object_id",),
+    object_site_routes.SITE_HOSTS_COLLECTION: ("home_object", "not_found_object"),
+}
+
+
+def _site_prefix_reaches_foreign_namespace(prefix: str, headers: dict[str, str]) -> bool:
+    """True when a site_hosts `prefix` puts somebody else's user objects on
+    URLs: convention routing maps `/<rest>` to `<prefix>_<rest>`, so prefix
+    `u_1` serves `u_1_*` and prefix `u` serves every user's namespace."""
+    if prefix == "u":
+        return True
+    parsed = parse_user_object_id(f"{prefix}_x")
+    return parsed is not None and _numeric_caller_user_id(headers) != str(parsed[0])
+
+
+async def _refuse_unrunnable_site_target(
+    send,
+    headers: dict[str, str],
+    *,
+    collection: str,
+    record: Mapping[str, Any],
+    permission_check: dict[str, Any],
+) -> bool:
+    """Refuse a site_routes / site_hosts row pointing at an object its writer
+    could not run through /objects/{id}. True when a refusal has been sent.
+
+    A route only maps a URL; the request through it is judged again when it
+    runs (`_execute_object_method`). This refuses the write as well, so a
+    signed-in user given create on site_routes cannot publish a URL onto
+    another user's object at all (snoop F1: `/rey-prices -> u_1_prices`).
+    The question is the one /objects/{id} asks: the owner rule, then
+    `_object_permission_decision` for `execute`, against the same policy and
+    subject the write was judged under. Decided from the id alone, so the
+    answer says nothing about whether the object exists. The admin token
+    (and an unenforced box, where only it can write) is not asked: the
+    operator may point a route anywhere, and the run is still gated.
+    """
+    fields = _SITE_TARGET_FIELDS.get(collection)
+    if fields is None or not permission_check.get("enforced") or _is_admin_caller(headers):
+        return False
+    refused: tuple[str, str] | None = None
+    for field in fields:
+        target = str(record.get(field) or "").strip()
+        if not target:
+            continue
+        if _foreign_user_object(target, headers):
+            refused = (field, target)
+            break
+        try:
+            decision = _object_permission_decision(
+                permission_check["subject"], object_permissions.EXECUTE,
+                permission_check["policy"], target)
+        except ValueError:
+            refused = (field, target)
+            break
+        if not decision.allowed:
+            refused = (field, target)
+            break
+    if refused is None and collection == object_site_routes.SITE_HOSTS_COLLECTION:
+        prefix = str(record.get("prefix") or "").strip()
+        if prefix and _site_prefix_reaches_foreign_namespace(prefix, headers):
+            refused = ("prefix", prefix)
+    if refused is None:
+        return False
+    field, target = refused
+    await _send_json(
+        send,
+        {
+            "status": "error",
+            "error": (
+                f"{field} names {target!r}, which you may not run through "
+                f"/objects/{{id}}; a site route may only point at an object its "
+                "writer may run. Nothing was written."
+            ),
+            "code": "forbidden",
+            "field": field,
+        },
+        status=403,
+    )
+    return True
+
+
 async def _refuse_unreachable_relations(
     send,
     *,
@@ -11865,6 +11966,13 @@ async def _gated_create(
     if hooked is None:
         return out
 
+    # A site route or host may only point at an object its writer may run;
+    # judged after the hook, on the row that would be stored.
+    if await _refuse_unrunnable_site_target(
+        out, headers, collection=collection, record=hooked, permission_check=permission_check
+    ):
+        return out
+
     # 8-12: storage; the duplicate id, `unique` and `locked_checks` under its lock.
     record = await _storage_write(
         out,
@@ -12010,6 +12118,10 @@ async def _gated_update(
         changes=changes,
     )
     if hooked is None:
+        return out
+    if await _refuse_unrunnable_site_target(
+        out, headers, collection=collection, record=hooked, permission_check=permission_check
+    ):
         return out
     if hooked is not candidate:
         # Persist only the delta the hook produced on top of the caller's own
@@ -14738,6 +14850,29 @@ def _foreign_user_object(object_id: str, headers: dict[str, str]) -> bool:
     if _is_admin_caller(headers):
         return False
     return not _caller_owns_user_object(object_id, headers)
+
+
+def _foreign_user_object_for_subject(
+    object_id: str,
+    subject: object_permissions.PermissionSubject,
+    policy: object_permissions.PermissionPolicy,
+) -> bool:
+    """`_foreign_user_object` for a subject described rather than signed in
+    (POST /permissions/check). The operator is a subject holding one of the
+    policy's admin roles: that is the admin token's subject, and an admin
+    session's under DBBASIC_ENABLE_SESSION_ADMIN_GATES."""
+    parsed = parse_user_object_id(object_id)
+    if parsed is None:
+        return False
+    if object_permissions.subject_has_admin_role(subject, policy):
+        return False
+    return object_identity_sources.normalize_user_id(subject.user_id) != str(parsed[0])
+
+
+def _foreign_user_object_decision(object_id: str) -> object_permissions.PermissionDecision:
+    """The owner rule's refusal as a decision: what /objects/{id} answers."""
+    return object_permissions.PermissionDecision.deny(
+        f"Object not found: {object_id}", code="not_found", http_status=404)
 
 
 async def _send_foreign_user_object_not_found(send, object_id: str) -> None:

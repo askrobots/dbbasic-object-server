@@ -10,6 +10,11 @@ yes: the object ran for an anonymous caller.
 For a user object the mode now grants to the owner only. Everyone else
 needs what they need in `role_based`: an admin role, or a rule naming the
 `object_id`. Nothing refused before is allowed now.
+
+Since then a site route also applies the owner rule before the gate
+(tests/test_site_route_owner_rule.py), so over HTTP a non-owner gets the
+404 /objects/{id} gives them whatever the policy says; the decisions below
+are the gate's, which the operator and the owner still meet.
 """
 
 import asyncio
@@ -201,14 +206,17 @@ def site(tmp_path, monkeypatch):
 USER_2 = {"X-DBBasic-User-Id": "2"}
 
 
+NOT_FOUND = "Object not found: u_1_x"
+
+
 def test_public_mode_site_route_to_a_user_object_refuses_an_anonymous_caller(site):
     site("public")
 
     private = call("/private-tool")
     public = call("/public-tool")
 
-    assert private["status"] == 403
-    assert json.loads(private["body"])["error"] == NOT_SHARED
+    assert private["status"] == 404
+    assert json.loads(private["body"])["error"] == NOT_FOUND
     assert b"ran" not in private["body"]
     assert public["status"] == 200
     assert json.loads(public["body"])["ran"] is True
@@ -220,10 +228,10 @@ def test_registered_mode_site_route_to_a_user_object_refuses_another_user(site):
     private = call("/private-tool", USER_2)
     public = call("/public-tool", USER_2)
 
-    assert private["status"] == 403
-    assert json.loads(private["body"])["error"] == NOT_SHARED
+    assert private["status"] == 404
+    assert json.loads(private["body"])["error"] == NOT_FOUND
     assert public["status"] == 200
-    assert call("/private-tool")["status"] == 401
+    assert call("/private-tool")["status"] == 404
 
 
 @pytest.mark.parametrize("mode", ["public", "registered"])
@@ -237,16 +245,18 @@ def test_site_route_to_a_user_object_is_not_refused_to_its_owner_by_the_gate(sit
 
 
 @pytest.mark.parametrize("mode", ["public", "registered"])
-def test_site_route_to_a_user_object_shared_by_a_rule_passes_the_gate(site, mode):
+def test_site_route_to_a_user_object_answers_a_shared_user_what_objects_route_does(site, mode):
+    # A rule naming the object passes the gate (test_rule_naming_the_object_
+    # still_shares_it), but /objects/{id} answers a non-owner 404 before the
+    # gate is asked, and a site route now answers exactly the same.
     site(mode, {"effect": "allow", "principal": "user:2", "actions": ["execute", "read"],
                 "object_id": "u_1_x"})
 
-    shared = call("/private-tool", USER_2)
-    stranger = call("/private-tool", {"X-DBBasic-User-Id": "5"})
-
-    assert json.loads(shared["body"]).get("error") != NOT_SHARED
-    assert json.loads(stranger["body"])["error"] == NOT_SHARED
-    assert stranger["status"] == 403
+    for headers in (USER_2, {"X-DBBasic-User-Id": "5"}):
+        routed = call("/private-tool", headers)
+        direct = call("/objects/u_1_x", headers)
+        assert routed["status"] == direct["status"] == 404
+        assert json.loads(routed["body"])["error"] == NOT_FOUND
 
 
 @pytest.mark.parametrize("mode", ["public", "registered", "role_based"])
@@ -269,7 +279,9 @@ def test_objects_listing_never_shows_another_users_object(site, mode):
 
 
 # POST /permissions/check previews a decision. For an object it must be the
-# decision the route gate makes: both call _object_permission_decision.
+# answer the real call gives: the owner rule's 404 for someone else's user
+# object, otherwise the decision the route gate makes (both call
+# _object_permission_decision).
 
 ADMIN_TOKEN = "test-admin-token-for-the-check-route"
 SHARE_WITH_2 = {"effect": "allow", "principal": "user:2", "actions": ["execute", "read"],
@@ -305,6 +317,10 @@ def check(payload):
     return json.loads(sent["body"])["decision"]
 
 
+def path_object(path):
+    return {"/private-tool": "u_1_x", "/public-tool": "tools_cli"}[path]
+
+
 def gate(path, user_id, monkeypatch):
     """What the route gate decided for a GET on a site route: the decision
     it handed to the audit log, so an allowed request is seen as allowed
@@ -320,6 +336,12 @@ def gate(path, user_id, monkeypatch):
     monkeypatch.setattr(object_server, "_object_permission_decision", spy)
     response = call(path, {"X-DBBasic-User-Id": user_id} if user_id else None)
     monkeypatch.setattr(object_server, "_object_permission_decision", real)
+    if not seen:
+        # The owner rule answered before the gate was asked.
+        assert response["status"] == 404, response
+        decision = object_server._foreign_user_object_decision(path_object(path))
+        assert json.loads(response["body"])["error"] == decision.reason
+        return object_permissions.decision_to_dict(decision), response
     assert len(seen) == 1, seen
     if not seen[0].allowed:
         assert response["status"] == seen[0].http_status
@@ -359,8 +381,8 @@ def test_permissions_check_no_longer_says_allowed_for_someone_elses_user_object(
     decision = check({"subject": {"user_id": "2"}, "action": "execute", "object_id": "u_1_x"})
 
     assert decision["allowed"] is False
-    assert decision["reason"] == NOT_SHARED
-    assert decision["http_status"] == 403
+    assert decision["reason"] == NOT_FOUND
+    assert decision["http_status"] == 404
 
 
 def test_permissions_check_reads_the_collection_out_of_the_object_id(site, monkeypatch):
@@ -396,8 +418,8 @@ def test_permissions_check_for_a_collection_is_unchanged(site, monkeypatch):
 
 def test_permissions_check_honours_now_for_an_object(site, monkeypatch):
     monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", ADMIN_TOKEN)
-    site("public", {**SHARE_WITH_2, "expires_at": "2030-01-01T00:00:00Z"})
-    ask = {"subject": {"user_id": "2"}, "action": "execute", "object_id": "u_1_x"}
+    site("role_based", {**MEMBERS_RUN_TOOLS, "expires_at": "2030-01-01T00:00:00Z"})
+    ask = {"subject": {"user_id": "2"}, "action": "execute", "object_id": "tools_cli"}
 
     assert check({**ask, "now": "2029-12-31T00:00:00Z"})["allowed"] is True
-    assert check({**ask, "now": "2030-01-02T00:00:00Z"})["reason"] == NOT_SHARED
+    assert check({**ask, "now": "2030-01-02T00:00:00Z"})["allowed"] is False

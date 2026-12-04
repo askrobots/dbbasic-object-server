@@ -57,6 +57,11 @@ plan, and what the public server has grown since:
   and correlation ids all apply. Publishing a page is two audited steps:
   create the object, grant `execute` to `public` (or whichever principal).
   A file appearing on disk never silently becomes public under enforcement.
+  A user object (`u_<id>_<name>`) behind a route answers everyone but its
+  owner and the operator `404`, exactly as `/objects/{id}` does, and a
+  `site_routes` / `site_hosts` record naming an object its writer could not
+  run through `/objects/{id}` is refused (`403`, `"field"` names the column)
+  -- see [http-api-contract.md "User objects"](http-api-contract.md#user-objects-non-admin-callers).
 - **The route table lives in records, not object state.** Records give the
   table schema validation, change history, rollback, Scroll editing, and MCP
   tools for free. Editing the sitemap is a data change with an audit trail.

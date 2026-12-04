@@ -4229,6 +4229,18 @@ permission engine's own checks still apply to the owner afterwards. System
 objects are unaffected: their execution follows the usual permission rules
 and their introspection stays admin-only.
 
+The same rule runs first on every other path that runs an object by id: a
+[site route](site-routing.md) (`site_routes` record, a `site_hosts`
+`home_object` / `not_found_object`, or a host `prefix` whose convention
+names land in a user namespace), `/webhooks/{name}` and
+`/.well-known/dbbasic`. A non-owner gets the same `404` there. A
+`site_routes` or `site_hosts` record that points at an object its writer
+could not run through `/objects/{id}` (the owner rule, then the policy's
+`execute` decision) is refused on create and update with `403`,
+`"code": "forbidden"` and `"field"` naming the column; the operator's admin
+token is not asked. `POST /permissions/check` answers a non-owner subject
+asking about a user object with the same 404 (`"code": "not_found"`).
+
 ## Execute Object
 
 ```http

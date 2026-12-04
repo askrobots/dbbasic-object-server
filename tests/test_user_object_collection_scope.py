@@ -145,8 +145,9 @@ def test_site_route_to_a_user_object_is_not_opened_by_a_system_collection_rule(
     private = call("/private-tool")
     public = call("/public-tool")
 
-    assert private["status"] == 403
-    assert json.loads(private["body"])["error"] == "no matching role rule"
+    # The owner rule answers first now, as on /objects/{id}.
+    assert private["status"] == 404
+    assert json.loads(private["body"])["error"] == "Object not found: u_1_tools_cli"
     assert public["status"] == 200
     assert json.loads(public["body"])["ran"] is True
 

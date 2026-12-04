@@ -375,10 +375,18 @@ If `policy` is omitted, `/permissions/check` uses the persisted policy file.
 The optional `now` field accepts an ISO timestamp for testing temporary access
 windows.
 
-A check that names an `object_id` is answered by the same function the
-object routes' gate uses, so the preview and the gate cannot disagree: the
+A check that names an `object_id` is answered as the real call is. For a
+user object and a subject that is neither its owner nor holds an admin
+role, that is the owner rule's `404` (`"allowed": false`,
+`"code": "not_found"`, `"reason": "Object not found: <id>"`), which every
+route that runs or reads an object by id answers before the gate is asked.
+Otherwise it is the same function the object routes' gate uses: the
 collection comes from the id, not from the request, and a user object is
 decided as [Access Modes](#access-modes) and [Sharing](#sharing) describe.
+(A subject with an admin role is answered as the operator: the admin token
+is such a subject. An admin-role session is the operator only under
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES`; the preview cannot tell the two
+apart.)
 
 ## Route Enforcement
 
@@ -1190,20 +1198,13 @@ mode's grant reaches user `<id>` alone, and everybody else is decided as in
 refuses (anonymous under `registered`, no subscription under
 `subscription`) gets the mode's `401` / `402` as before.
 
-This matters where the gate is asked about a user object on someone else's
-behalf: a site route or an override whose `object_id` is a user object.
-(`/objects/{id}` already answers a non-owner `404` before the gate is
-asked, in every mode.) Earlier releases ran such a route for any caller the
-mode let in. To keep a route to a user object open to others, add a rule
-naming the object:
-
-```json
-{"effect": "allow", "principal": "public", "actions": ["read", "execute"],
- "object_id": "u_42_report"}
-```
-
-Use `registered`, `role:<name>` or `user:<id>` as the principal to open it
-to fewer callers.
+This mattered where the gate was asked about a user object on someone
+else's behalf: a site route or an override whose `object_id` is a user
+object. Earlier releases ran such a route for any caller the mode let in.
+Site routes now apply the owner rule before the gate, as `/objects/{id}`
+always did, so a non-owner gets `404` there in every mode, whatever rule
+names the object (see [Sharing](#sharing)); the decision above is what the
+owner and the operator meet.
 
 ## Rules
 
@@ -1687,6 +1688,13 @@ owner called it (`u_42_tools_export` is not opened by a grant on `tools`).
 Deny rules that name the collection still apply to it, as they always did.
 The access mode does not share it either: see
 [Access Modes](#access-modes).
+
+Over HTTP a share by `object_id` currently opens nothing: `/objects/{id}`
+and every other route that runs an object by id (site routes included)
+apply the owner rule first and answer anyone but the owner and the
+operator `404`. The rule is what the engine and an in-process caller
+consult; making the routes honour it would loosen the owner rule and is
+not done.
 
 Account sharing uses the same shape:
 
