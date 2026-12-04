@@ -20,6 +20,13 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### CI says which tests failed
+
+A failing CI run now lists its failing tests as annotations, which anyone
+can read through GitHub's API (the job log needs a signed-in account), and
+reports the kernel and Landlock version the sandbox found there.
+`scripts/junit_annotations.py` does the listing. (8253134)
+
 ### Users' own objects stay private on every route
 
 Found by a simulated attacker. With site routes on and an allow rule that
