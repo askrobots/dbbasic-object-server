@@ -289,10 +289,11 @@ def test_a_hand_written_typo_still_decides_as_before_and_is_reported(tmp_path, m
     assert "rule 0 key 'rowfilter'" in alert
     assert "this allow applies to every row" in alert
     assert "rename it to 'row_filter'" in alert
-    assert "Nothing was changed" in alert
+    # The widened allow is in effect: the alert says so, never "nothing was changed".
+    assert "These rules ARE in effect right now" in alert and "Nothing was changed" not in alert
 
     status, permissions = box.call("/permissions/status", headers=box.admin)
-    [finding] = permissions["policy"]["findings"]
+    [finding] = [f for f in permissions["policy"]["findings"] if f.get("kind") != "warning"]
     assert finding["serious"] is True and finding["index"] == 0 and finding["key"] == "rowfilter"
     assert any("rule 0 key 'rowfilter'" in w for w in permissions["warnings"])
 

@@ -161,7 +161,7 @@ def test_off_the_finding_says_the_rule_applies_more_widely_and_names_the_setting
     box.write_by_hand(policy(TYPO))
 
     status, permissions = box.call("/permissions/status", headers=box.admin)
-    [finding] = permissions["policy"]["findings"]
+    [finding] = [f for f in permissions["policy"]["findings"] if f.get("kind") != "warning"]
     assert finding["serious"] is True and finding["applied"] is True
     assert finding["today"] == (
         "the engine ignores this key, so this allow applies to every row, not only the rows "
@@ -172,7 +172,8 @@ def test_off_the_finding_says_the_rule_applies_more_widely_and_names_the_setting
     status, admin_status = box.call("/admin/status", headers=box.admin)
     [alert] = [a for a in admin_status["alerts"] if "Permission policy file has" in a]
     assert APPLIED_WIDELY in alert and NOT_APPLIED not in alert
-    assert "Nothing was changed; the box decides as it did." in alert
+    assert "These rules ARE in effect right now" in alert and "Nothing was changed" not in alert
+    assert f"set {SETTING} and restart" in alert
     assert REASON not in alert + json.dumps(permissions)
 
 
@@ -244,7 +245,7 @@ def test_on_the_finding_the_alert_and_the_status_say_the_rule_is_not_applied(tmp
     box.write_by_hand(policy(NEWS_PUBLIC, {**TYPO, "package": "app-contacts"}))
 
     status, permissions = box.call("/permissions/status", headers=box.admin)
-    [finding] = permissions["policy"]["findings"]
+    [finding] = [f for f in permissions["policy"]["findings"] if f.get("kind") != "warning"]
     assert (finding["index"], finding["package"], finding["key"]) == (1, "app-contacts", "rowfilter")
     assert finding["serious"] is True and finding["applied"] is False
     assert finding["today"] == (

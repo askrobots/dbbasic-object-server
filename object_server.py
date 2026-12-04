@@ -5383,7 +5383,11 @@ def _policy_findings_alert(policy_error: str | None) -> str | None:
         state = (
             f"{stopped} allow rule(s) named here are not applied "
             f"({object_permissions.FAIL_CLOSED_WIDENED_ALLOWS_ENV} is on); nothing else was changed."
-            if stopped else "Nothing was changed; the box decides as it did."
+            if stopped else
+            "These rules ARE in effect right now, as the engine reads them and not as written "
+            "(a widened allow applies in full; a deny that cannot apply protects nothing); "
+            "to stop applying the widened allows at once, set "
+            f"{object_permissions.FAIL_CLOSED_WIDENED_ALLOWS_ENV} and restart."
         )
         return (
             f"Permission policy file has {len(serious)} mistake(s) that let it allow MORE than "
