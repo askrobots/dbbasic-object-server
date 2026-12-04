@@ -262,7 +262,27 @@ def test_the_recorded_ecmascript_answers_are_what_node_gives_today():
     done = subprocess.run(
         [node, str(REFERENCE_SCRIPT)], input=json.dumps(_cases()), capture_output=True, text=True,
         encoding="utf-8", timeout=120, check=True)
-    assert json.loads(done.stdout) == json.loads(REFERENCE.read_text(encoding="utf-8"))
+    today = json.loads(done.stdout)
+    recorded = json.loads(REFERENCE.read_text(encoding="utf-8"))
+    # Every match answer must be the same on every ECMAScript engine. Whether
+    # a pattern the dialect refuses compiles there is only recorded, and for
+    # the scoped inline flags it depends on the engine's age: ECMAScript 2025
+    # (Node 24) accepts `(?i:...)`, earlier engines do not.
+    for pattern in NEWER_ECMASCRIPT_ONLY:
+        today["refused_compiles_in_ecmascript"].pop(pattern)
+        recorded["refused_compiles_in_ecmascript"].pop(pattern)
+    assert today == recorded
+
+
+# Refused forms that compile only in newer ECMAScript engines (regexp modifiers,
+# ES2025). The dialect refuses them either way: older engines reject them.
+NEWER_ECMASCRIPT_ONLY = ("(?i:abc)", "(?-i:a)")
+
+
+def test_the_newer_ecmascript_forms_are_still_refused():
+    for pattern in NEWER_ECMASCRIPT_ONLY:
+        assert pattern in dict(REFUSED)
+        assert object_schemas.pattern_problem(pattern)
 
 
 def test_the_agreement_is_not_empty():

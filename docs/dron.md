@@ -120,7 +120,9 @@ written first, last or as `\-`.
 
 Everything else is refused, because the two engines read it differently or
 only one reads it: lookbehind (`(?<=`, `(?<!`), named groups, inline flags
-(`(?i)`; write `[Aa]`), backreferences (`\1`, `\k`), possessive quantifiers
+(`(?i)`; write `[Aa]`; the scoped form `(?i:...)` is refused too, although
+ECMAScript 2025 engines such as Node 24 accept it, since older ones do not),
+backreferences (`\1`, `\k`), possessive quantifiers
 (`a++`) and atomic groups, conditionals and comments, `\b` and `\B`, `\A`,
 `\Z` and `\z` (write `^` and `$`), Unicode properties (`\p{...}`), `\0`,
 control and named characters, the long form `\u{...}`, a count written
