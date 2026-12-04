@@ -62,6 +62,11 @@ def GET(request):
 request body or query string. Anonymous requests still receive the key with
 `user_id` set to `None`.
 
+A user object that its owner shares with other users uses the same key to
+decide what each of them sees, for example to leave phone numbers out of a
+list for everyone but the owner: see
+[user-object-sharing.md](user-object-sharing.md).
+
 ## Runtime Helpers
 
 Loaded object modules receive a small set of runtime helpers. The current public

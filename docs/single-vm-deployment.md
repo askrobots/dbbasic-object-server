@@ -170,6 +170,10 @@ DBBASIC_ENABLE_SOURCE_WRITES=false
 # Non-admin users writing their own u_<id>_ objects. Keep false until user
 # objects run sandboxed -- see "User objects and external identity" below.
 DBBASIC_ENABLE_USER_SOURCE_WRITES=false
+# Owners sharing their u_<id>_ objects with other users by user id. Off:
+# nobody but the owner and the operator reaches a user object.
+# See user-object-sharing.md.
+DBBASIC_ENABLE_USER_OBJECT_SHARING=false
 # An external token verifier (e.g. a DRF app's /api/auth/verify/). Unset = off.
 # Must be a trusted internal service: every caller's token is sent to it.
 # https:// is required unless the host is loopback (127.0.0.0/8, ::1, localhost).

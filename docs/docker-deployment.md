@@ -250,6 +250,10 @@ their own tokens:
   unless user objects can run sandboxed on this host (see "Kernel
   Requirements for User Code" above), so the flag alone never hands account
   holders code execution in the container.
+- `DBBASIC_ENABLE_USER_OBJECT_SHARING` -- default `false`. Lets the owner of
+  a `u_<id>_` object share it with other users by user id
+  ([user-object-sharing.md](user-object-sharing.md)). Off, only the owner
+  and the operator reach a user object, and stored shares are ignored.
 
 Per-customer limits for those users, all in `.env` (`0` turns one off):
 `DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER` (default 3, so one customer

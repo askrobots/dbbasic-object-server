@@ -578,6 +578,11 @@ def GET(request):
 request body or query string. Anonymous requests still receive the key with
 `user_id` set to `None`.
 
+A user object that its owner shares with other users uses the same key to
+decide what each of them sees, for example to leave phone numbers out of a
+list for everyone but the owner: see
+[user-object-sharing.md](/docs/user-object-sharing).
+
 ## Runtime Helpers
 
 Loaded object modules receive a small set of runtime helpers. The current public
@@ -5489,10 +5494,14 @@ plan, and what the public server has grown since:
   and correlation ids all apply. Publishing a page is two audited steps:
   create the object, grant `execute` to `public` (or whichever principal).
   A file appearing on disk never silently becomes public under enforcement.
-  A user object (`u_<id>_<name>`) behind a route answers everyone but its
-  owner and the operator `404`, exactly as `/objects/{id}` does, and a
-  `site_routes` / `site_hosts` record naming an object its writer could not
-  run through `/objects/{id}` is refused (`403`, `""field""` names the column)
+  A user object (`u_<id>_<name>`) behind a route answers each caller
+  exactly what `/objects/{id}` does: its owner and the operator run it, a
+  user the owner [shared it with](/docs/user-object-sharing) runs the methods
+  the share names, everyone else gets `404`. A `site_routes` / `site_hosts`
+  record naming an object its writer could not run through `/objects/{id}`
+  is refused (`403`, `""field""` names the column), and so is one naming a
+  user object its writer does not own: a share lets a user call the object,
+  not put it on a URL
   -- see [http-api-contract.md ""User objects""](/docs/http-api-contract#user-objects-non-admin-callers).
 - **The route table lives in records, not object state.** Records give the
   table schema validation, change history, rollback, Scroll editing, and MCP
@@ -7294,7 +7303,9 @@ A check that names an `object_id` is answered as the real call is. For a
 user object and a subject that is neither its owner nor holds an admin
 role, that is the owner rule's `404` (`""allowed"": false`,
 `""code"": ""not_found""`, `""reason"": ""Object not found: <id>""`), which every
-route that runs or reads an object by id answers before the gate is asked.
+route that runs or reads an object by id answers before the gate is asked
+(unless the owner shared the object with that subject for what is asked:
+see [Sharing](#sharing); an optional `""method""` asks about one call).
 Otherwise it is the same function the object routes' gate uses: the
 collection comes from the id, not from the request, and a user object is
 decided as [Access Modes](#access-modes) and [Sharing](#sharing) describe.
@@ -8124,9 +8135,9 @@ An access mode never opens a user object (`u_<id>_<name>`) to anyone but
 its owner. `public`, `registered` and `subscription` allow read and execute
 without a rule on system and package objects only; on a user object the
 mode's grant reaches user `<id>` alone, and everybody else is decided as in
-`role_based`: an admin role or an allow rule naming the `object_id` (see
-[Sharing](#sharing)), otherwise `403` with
-`""user object is not shared with this caller""`. A caller the mode itself
+`role_based`: an admin role, the owner's share list (see
+[Sharing](#sharing)) or an allow rule naming the `object_id`, otherwise
+`403` with `""user object is not shared with this caller""`. A caller the mode itself
 refuses (anonymous under `registered`, no subscription under
 `subscription`) gets the mode's `401` / `402` as before.
 
@@ -8135,8 +8146,9 @@ else's behalf: a site route or an override whose `object_id` is a user
 object. Earlier releases ran such a route for any caller the mode let in.
 Site routes now apply the owner rule before the gate, as `/objects/{id}`
 always did, so a non-owner gets `404` there in every mode, whatever rule
-names the object (see [Sharing](#sharing)); the decision above is what the
-owner and the operator meet.
+names the object, unless the owner shared the object with them (see
+[Sharing](#sharing)); the decision above is what the owner, the operator
+and the users it is shared with meet.
 
 ## Rules
 
@@ -8601,40 +8613,54 @@ filter matches the record as it would be. Anything else is
 
 ## Sharing
 
-Sharing is just a rule:
+### Sharing a user object
 
-```python
-PermissionRule.allow(
-    ""user:99"",
-    [""read"", ""update""],
-    object_id=""u_42_shared_report"",
-    reason=""shared by owner"",
-)
+A user object `u_<id>_<name>` is shared by its owner, not by a policy rule.
+The owner names another user id and the methods that user may call:
+
+```http
+PUT /objects/u_42_shared_report?shares=true
+
+{""user_id"": 99, ""methods"": [""GET""]}
 ```
 
-A user object `u_<id>_<name>` is in no collection's scope: an allow rule
-that names a collection never grants on it, whatever the owner called it
-(`u_42_tools_export` is not opened by a grant on `tools`), while other
-objects are checked under the collection their name starts with
-(`tools_export` under `tools`). Nor does an allow rule naming no resource at
-all (no `collection`, no `object_id`, such as a `registered` read+execute
-rule) open it to anyone but its owner; for the owner it applies as before.
-The access mode does not share it either: see [Access Modes](#access-modes).
-Deny rules that name the collection still apply to it, as they always did.
-Only a rule naming the `object_id`, like the one above, is meant to share a
-user object.
+After that, user 99 can `GET /objects/u_42_shared_report` and receives what
+the object's code answers them. Everybody else still gets `404`. The switch
+`DBBASIC_ENABLE_USER_OBJECT_SHARING=true` must be on (default off). The
+whole design, the reference and how to hide fields from the people an
+object is shared with are in
+[user-object-sharing.md](/docs/user-object-sharing).
 
-**Not available yet: sharing a user object over HTTP.** `/objects/{id}` and
-every other route that runs an object by id (site routes and site hosts
-included) apply the owner rule first and answer anyone but the owner and
-the operator `404`, whatever rules exist. So the rule above is what the
-engine and an in-process caller consult, but it does not make
-`GET /objects/u_42_shared_report` work for user 99, and a site route or
-site host record pointing at another user's object is refused when it is
-written. Making the routes honour such a rule would loosen the owner rule;
-whether to do that is an open decision.
+What the policy does and does not do for a user object:
 
-Account sharing uses the same shape:
+- A user object is in no collection's scope: an allow rule that names a
+  collection never grants on it, whatever the owner called it
+  (`u_42_tools_export` is not opened by a grant on `tools`), while other
+  objects are checked under the collection their name starts with
+  (`tools_export` under `tools`).
+- An allow rule naming no resource at all (no `collection`, no `object_id`,
+  such as a `registered` read+execute rule) does not open it to anyone but
+  its owner; for the owner it applies as before.
+- The access mode does not share it either: see
+  [Access Modes](#access-modes).
+- An allow rule naming its `object_id`
+  (`PermissionRule.allow(""user:99"", [""read""], object_id=""u_42_shared_report"")`)
+  is read by the engine and by in-process callers, and opens **no route**:
+  `/objects/{id}`, site routes and site hosts answer anyone but the owner,
+  the operator and the users in the owner's share list `404`, whatever
+  rules exist. Saving such a rule returns a warning that says so. The
+  operator shares an object the same way its owner does.
+- Deny rules still apply, to the owner and to the users it is shared with:
+  a deny naming the object, or the collection its name starts with, refuses
+  a call the share would have let through.
+
+With enforcement on, a call through a share is decided as an allow rule
+for that one user on that one object, with the reason
+`shared by the object's owner`; that is what the permission audit records.
+
+### Sharing records
+
+Sharing records is just a rule. Account sharing:
 
 ```python
 PermissionRule.allow(
@@ -9088,6 +9114,392 @@ shape:
 
 That lets Scroll show permission previews, generated matrices, ""test as role"",
 and AI-generated rules without becoming the authority.
+"
+user-object-sharing	Sharing A User Object	Security & Limits	605	How the owner of a user object shares it with other users by user id, what a share grants and never grants, how the object hides fields from the people it is shared with, and why it works this way.	"A user object (`u_<id>_<name>`) belongs to user `<id>`. Until its owner
+shares it, only the owner and the operator can reach it; everybody else
+gets `404`, the same answer a missing object gets.
+
+This page says how an owner shares an object with other users, what the
+other users get, how to hide fields from them, and why it works this way.
+It is for operators and for people who write objects.
+
+## In short
+
+- The operator switches sharing on for the box:
+  `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`. It is off by default.
+- The owner shares one object with one user id at a time. No rule in the
+  permission policy is involved, and the owner needs no help from the
+  operator.
+- A share lets that user **call the object**: by default `GET` only, and
+  `POST`, `PUT`, `DELETE` if the owner names them. The user gets what the
+  object's code answers and nothing else. They never get the source, the
+  stored state, the logs, the files or the versions.
+- The object's code sees who is calling (`request[""_identity""]`) and decides
+  what to answer. That is how fields are hidden.
+- The owner takes a share back at any time. It stops working on the next
+  request.
+- Nothing is shared until an owner shares it. An upgrade opens nothing.
+
+## Walkthrough: an appointment book
+
+Priya (user 1) keeps an appointment book. Her employee (user 2) should see
+the day's list, but not the customers' phone numbers.
+
+### 1. Write the object so it decides what each caller sees
+
+```python
+import json
+
+OWNER = ""1""
+
+
+def _appointments():
+    return json.loads(_state_manager.get(""appointments"", ""[]""))
+
+
+def GET(request):
+    caller = request[""_identity""][""user_id""]
+    rows = _appointments()
+    if caller == OWNER:
+        return {""appointments"": rows}
+    # Anyone else this object is shared with: no phone numbers.
+    return {""appointments"": [{""dog"": row[""dog""], ""time"": row[""time""]} for row in rows]}
+
+
+def POST(request):
+    if request[""_identity""][""user_id""] != OWNER:
+        return {""status_code"": 403, ""error"": ""Only the owner adds appointments.""}
+    rows = _appointments()
+    rows.append({""dog"": request[""dog""], ""time"": request[""time""], ""phone"": request[""phone""]})
+    _state_manager.set(""appointments"", json.dumps(rows))
+    return {""added"": len(rows)}
+```
+
+Write this part first. A share hands the other person whatever your code
+returns to them. An object that returns everything to every caller shares
+everything.
+
+`request[""_identity""]` is set by the server and cannot be forged by the
+caller (see [object-authoring.md ""Request Identity""](/docs/object-authoring#request-identity)).
+Build the answer from the fields you mean to show, as above. Do not start
+from the full row and delete the secret fields: a field you add later would
+then be shown until you remember to delete it too.
+
+### 2. Share it
+
+```http
+PUT /objects/u_1_appointments?shares=true
+Authorization: Token <priya's token>
+Content-Type: application/json
+
+{""user_id"": 2}
+```
+
+```json
+{
+  ""status"": ""ok"",
+  ""object_id"": ""u_1_appointments"",
+  ""sharing_enabled"": true,
+  ""share"": {""user_id"": ""2"", ""methods"": [""GET""], ""granted_at"": ""2026-12-04T10:00:00.000000Z"", ""granted_by"": ""1""},
+  ""shares"": [
+    {""user_id"": ""2"", ""methods"": [""GET""], ""granted_at"": ""2026-12-04T10:00:00.000000Z"", ""granted_by"": ""1""}
+  ]
+}
+```
+
+User 2 can now `GET /objects/u_1_appointments` and receives the list without
+phone numbers. User 3, and a caller who is not signed in, still get `404`.
+
+### 3. Let them do more, or less
+
+`methods` says which of the object's methods the user may call. Sending the
+same `user_id` again replaces the list:
+
+```json
+{""user_id"": 2, ""methods"": [""GET"", ""POST""]}
+```
+
+| Method | Runs | Shared by default |
+| --- | --- | --- |
+| `GET` | the object's `GET` | yes |
+| `POST` | the object's `POST` | no |
+| `PUT` | the object's `PUT` | no |
+| `DELETE` | the object's `DELETE` | no |
+
+A method the share does not name answers the user `404`, the same as an
+object that is not shared with them at all.
+
+### 4. See who has it, and take it back
+
+```http
+GET /objects/u_1_appointments?shares=true
+```
+
+answers the current `shares` and a `history` of the last 50 changes to this
+object's shares (who shared with whom, who took it back, and when).
+
+```http
+DELETE /objects/u_1_appointments?shares=true&user_id=2
+```
+
+takes the share away (`""revoked"": true`, or `false` when there was none).
+The user's next request gets `404`. Destroying the object removes all its
+shares, so an object created later under the same name starts unshared.
+
+## Reference
+
+### Who may share
+
+The object's owner, and the operator (the admin token, or an admin session
+when `DBBASIC_ENABLE_SESSION_ADMIN_GATES` is on). Nobody else:
+
+- A user the object is shared with cannot share it further, cannot change
+  their own share and cannot read the share list. Each of those requests
+  gets the `404` a stranger gets.
+- A user cannot share an object in another user's namespace. Same `404`.
+- No rule in the permission policy writes or reads a share. The share list
+  is not a collection, so a wide rule cannot reach it.
+
+With permission enforcement on, the owner's request also passes the policy
+under the action `share`. The owner fallback allows it, so no rule is
+needed; an operator who wants to stop one user sharing can write a deny rule
+for `share` naming that user.
+
+### Who can be shared with
+
+One user id per share: a positive whole number, not the owner's own.
+
+Not a role, not an account, not `registered`, not `public`. Those are
+refused (`400`). The reasons:
+
+- The owner cannot see who holds a role or belongs to an account, so they
+  could not know who they had let in.
+- ""Everybody signed in"" is how the last hole here happened: an operator's
+  wide rule reached every user's objects. A share that names one person
+  cannot become that.
+- A public user object would put code written by a customer on the
+  operator's domain for anyone to visit. That is the operator's decision,
+  not the customer's; see [Open questions](#open-questions).
+
+The id is not checked against a list of users. The box often has no such
+list (users can come from an
+[identity source](/docs/permissions-model#identity-sources)), and refusing ids
+that do not exist would tell any signed-in user which ids do. A share to an
+id nobody holds is stored and grants nothing until somebody signs in with
+that id. So check the id before you share: you are naming a number, not a
+person.
+
+An object can be shared with at most 50 users. The 51st is refused (`403`,
+`""limit"": ""user_object_share_grantees""`).
+
+### What a share grants, and what it never grants
+
+A share grants calling the object's methods through:
+
+- `GET` / `POST` / `PUT` / `DELETE /objects/{id}`, and
+- a [site route](/docs/site-routing) that the **owner** (or the operator)
+  pointed at the object.
+
+The user's request runs the owner's code, in the owner's sandbox, with the
+caller's own `_identity`. It counts against the **owner's** limits
+(`DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER`, state and file quotas): the
+object and what it stores are the owner's.
+
+A share never grants the following. For each, a user the object is shared
+with gets the same `404` as a stranger:
+
+| Request | Why not |
+| --- | --- |
+| `?source=true`, `?versions=true`, `?version=N`, `?changes=true`, `?source_changes=true` | the code shows how fields are hidden, and may hold more |
+| `?state=true` | the stored data, with every field the code hides |
+| `?logs=true`, `?files=true`, `?file=...`, `?metadata=true`, `?schedules=true` | written by the owner's code for the owner |
+| `?shares=true` (any method) | a share is not passed on |
+| `PUT ?source=true`, `POST {""action"": ""rollback""}`, `DELETE ?destroy=true` | changing the object is the owner's |
+| writing a `site_routes` / `site_hosts` record that names the object | publishing it on a URL is the owner's |
+
+This is the whole reason field hiding works. Every one of those requests
+goes around the object's code; the object's code is the only place the
+owner's choice about phone numbers lives.
+
+In-process calls are unchanged: user code calling `_runtime.load_object`
+gets nothing new from a share.
+
+### Hiding fields
+
+There is no field list on a share. The object decides, from
+`request[""_identity""]`, as in the walkthrough. That is deliberate:
+
+- The server cannot know which keys of an object's answer are sensitive. An
+  object returns any shape it likes (a list, nested rows, an HTML page), so
+  a list of field names on the share would miss whatever it did not match,
+  and would fail open.
+- The collection API already has server-side field rules (`denied_fields`,
+  see [permissions-model.md ""Row And Field Rules""](/docs/permissions-model#row-and-field-rules))
+  because records have a declared schema. Data that needs that guarantee
+  belongs in a collection.
+
+What the server does guarantee is the other half: a user the object is
+shared with can only get what the code returns to them, because every way
+around the code is closed (the table above).
+
+### The same answer on every route
+
+| Caller | `/objects/{id}` | Owner's site route | `POST /permissions/check` |
+| --- | --- | --- | --- |
+| Owner, operator | as before | as before | as before |
+| Shared with, method named | the object's answer | the object's answer | `allowed`, reason `shared by the object's owner` |
+| Shared with, method not named | `404` | `404` | `not_found` (`404`) |
+| Anyone else | `404` | `404` | `not_found` (`404`) |
+
+The `404` is byte for byte the one a missing object gets
+(`""Object not found: <id>""`). It is decided from the object's id and the
+owner's share list, before any object file is read, so neither the answer
+nor how long it takes says whether the object exists.
+
+`POST /permissions/check` takes an optional `""method""` (`GET`, `POST`, `PUT`
+or `DELETE`) beside `object_id`. With it, the answer is the one that call
+would get. Without it, the answer is for the `action` alone: `GET` and
+`POST` are both checked as `execute`, so a `GET`-only share answers
+`allowed` for `execute`. Send `method` when the difference matters.
+
+### The operator's policy
+
+- **It cannot open a user object.** A collection rule, a rule naming no
+  resource (`registered` may read and execute everything), an access mode
+  (`public`, `registered`, `subscription`): none of them reaches a user
+  object for anyone but its owner. That has not changed.
+- **A rule naming the object's id does not share it either.**
+  `allow user:2 execute object_id=u_1_appointments` is still read by the
+  permission engine for in-process callers, and still opens no route. Saving
+  such a rule now returns a warning that says so and points here. The
+  operator shares an object the same way the owner does, with
+  `PUT /objects/{id}?shares=true`.
+- **It can refuse.** With enforcement on, a call through a share is judged by
+  the policy like any other, and deny rules win. `deny user:2 execute
+  object_id=u_1_appointments` stops user 2 (`403`) whatever the owner shared.
+- **It records.** With the permission audit on, each call through a share is
+  an audit row with the reason `shared by the object's owner`.
+
+### Listing
+
+`GET /objects`:
+
+- for a user, includes the objects shared with them, each with
+  `""shared_methods"": [""GET""]` and the owner's id in `""owner""`;
+- for an owner, adds `""shared_with"": [""2""]` to each of their objects that is
+  shared;
+- for the operator, adds `""shared_with""` to every shared user object.
+
+Objects with no share look exactly as before.
+
+### Records and files on disk
+
+| Path under the data directory | Holds |
+| --- | --- |
+| `object_shares/owners/<owner id>.json` | that owner's shares: object, user id, methods, when, by whom |
+| `object_shares/audit.jsonl` | one row per share made, changed or taken back; the newest 5000 rows are kept |
+
+Audit rows carry `timestamp`, `event` (`grant`, `revoke`,
+`object_destroyed`), `object_id`, `owner_user_id`, `user_id`, `methods`,
+`actor` (the owner's user id, or `operator`) and the request's
+`correlation_id`.
+
+A share file that is missing, unreadable or not in the expected shape
+shares nothing. A write never replaces a file it could not read (`500`,
+nothing changed), so a damaged file is repaired by hand or removed, not
+silently emptied.
+
+### Switching it off
+
+`DBBASIC_ENABLE_USER_OBJECT_SHARING` unset or `false`:
+
+- no share is honoured: every route answers as if none existed;
+- a new share is refused (`403`, naming the variable);
+- the owner can still read the list and take shares back, so the list can
+  be cleared before sharing is switched on again.
+
+Stored shares are kept while it is off and work again when it is switched
+back on.
+
+### Upgrading
+
+Nothing opens. The switch is off by default; with it on, an object is
+shared only after its owner or the operator shares it. A policy rule that
+names a user object behaves as it did before (it opens no route), and now
+warns when the policy is saved.
+
+One refusal message changed: a `site_routes` / `site_hosts` record that
+names an object its writer may not publish now says
+`""... which you may not put on a URL ...""`. The status (`403`), `code` and
+`field` are the same.
+
+## Why this design
+
+### Decisions
+
+1. **The owner shares, without the operator.** The object is the owner's
+   data. The operator can already read it and can share it too, but is not
+   required.
+2. **Shares live in their own store, outside the policy and outside
+   collections.** The owner rule is not a policy decision (it holds with
+   enforcement off), so its one exception is not either.
+3. **Named users only.**
+4. **A share grants the object's answers, not the object.** `GET` by
+   default.
+5. **Field hiding is the object's job; closing every way around the object
+   is the server's.**
+6. **Off by default.**
+
+### Alternatives rejected
+
+- **Policy rules naming the object's id** (what the docs used to describe).
+  Only the operator can save the policy, so an owner could never share
+  anything herself. Letting owners add rules to the policy would put
+  customer-written rules into the one document the operator reviews, and
+  through the save checks, the warnings and DRON, which are built for an
+  operator's rules. And it would do nothing on a box without enforcement,
+  where the owner rule still applies.
+- **The `record_shares` collection and `/api/share`** (the `app-share`
+  package). It already does ""owner shares a record with a user"". But it is
+  an optional package, and it is a collection: on a box whose operator wrote
+  a wide rule, any signed-in user could write a grant row for any object,
+  and read everybody's grants. That is the hole this design must not
+  reopen.
+- **A grants collection like `project_access`.** The same weakness, and
+  ""only the owner of the object may write the grant"" is not something a row
+  filter can check.
+- **Sharing with roles, accounts, `registered` or `public`.** See
+  [Who can be shared with](#who-can-be-shared-with).
+- **Sharing read access to state or source.** State holds every field. A
+  share of state cannot hide phone numbers.
+- **A field list on the share, applied by the server to the object's
+  answer.** It fails open on any answer shape it does not understand.
+- **Letting a user the object is shared with write a site route to it.** It
+  would not open the object to anyone new (each request through a route is
+  judged again), but it lets someone else choose where the owner's object
+  appears. Publishing stays with the owner.
+- **Checking that the user id exists.** It would tell callers which user
+  ids exist.
+
+## Open questions
+
+These are choices with a real downside either way. The conservative answer
+is what is built.
+
+1. **Should sharing be on by default?** It is off. On would mean owners on
+   boxes that already allow user objects can share after an upgrade without
+   the operator doing anything.
+2. **Public or all-signed-in shares.** Not built. A user may want a public
+   page; that makes the operator the host of customer-written pages on its
+   own domain. If wanted, it should be a separate operator switch, and
+   probably a per-user allowance.
+3. **Who pays for a shared object's use.** Calls through a share count
+   against the owner's concurrency limit and quotas. A user the object is
+   shared with can therefore use up the owner's three concurrent runs. The
+   owner can take the share back; there is no per-grantee limit.
+4. **Sharing by role or account inside one customer** (""everyone at my
+   company""). Not built: it needs the owner to be able to see who is in the
+   group.
 "
 secrets-and-credentials	Secrets, Credentials, and the Trust Boundary	Security & Limits	610	Where secrets live in DBBASIC, why a secret is never a record field, and the honest threat model behind the write-only identity vault.	"This is the doctrine for **where secrets live** in DBBASIC and why. It matters
 to anyone writing a package that touches a credential — a user's third-party
@@ -9776,6 +10188,10 @@ DBBASIC_ENABLE_SOURCE_WRITES=false
 # Non-admin users writing their own u_<id>_ objects. Keep false until user
 # objects run sandboxed -- see ""User objects and external identity"" below.
 DBBASIC_ENABLE_USER_SOURCE_WRITES=false
+# Owners sharing their u_<id>_ objects with other users by user id. Off:
+# nobody but the owner and the operator reaches a user object.
+# See user-object-sharing.md.
+DBBASIC_ENABLE_USER_OBJECT_SHARING=false
 # An external token verifier (e.g. a DRF app's /api/auth/verify/). Unset = off.
 # Must be a trusted internal service: every caller's token is sent to it.
 # https:// is required unless the host is loopback (127.0.0.0/8, ::1, localhost).
@@ -11092,6 +11508,10 @@ their own tokens:
   unless user objects can run sandboxed on this host (see ""Kernel
   Requirements for User Code"" above), so the flag alone never hands account
   holders code execution in the container.
+- `DBBASIC_ENABLE_USER_OBJECT_SHARING` -- default `false`. Lets the owner of
+  a `u_<id>_` object share it with other users by user id
+  ([user-object-sharing.md](/docs/user-object-sharing)). Off, only the owner
+  and the operator reach a user object, and stored shares are ignored.
 
 Per-customer limits for those users, all in `.env` (`0` turns one off):
 `DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER` (default 3, so one customer
@@ -13017,9 +13437,17 @@ request is not used, and a user object `u_<id>_<name>` is decided as
 [permissions-model.md ""Access Modes""](/docs/permissions-model#access-modes) and
 ""Sharing"" describe -- no collection rule and no access mode opens it to a
 non-owner. Earlier releases answered such a request from the collection the
-caller named and could say `allowed` where the route refused. The preview
-is the policy decision only: `/objects/{id}` still answers a non-owner of a
-user object `404` before any policy is asked.
+caller named and could say `allowed` where the route refused. A non-owner
+subject asking about a user object gets the owner rule's answer, as the
+route gives it: `allowed: false`, `""code"": ""not_found""`, `http_status` 404,
+unless the owner [shared the object](#sharing-a-user-object) with that
+subject for what is asked.
+
+An optional `""method""` (`GET`, `POST`, `PUT` or `DELETE`; anything else is
+`400`) beside `object_id` asks about one call. It matters only for a shared
+user object: with it the answer is the one that call would get; without it
+the answer is for the `action` alone, and `GET` and `POST` are both checked
+as `execute`.
 
 Response:
 
@@ -13366,6 +13794,13 @@ do by default); `owner` is that user id string for their objects and
 `""system""` for the rest. Another user's objects, and every system object that
 has not said it is listed, are never shown. Listing is discovery only: it
 changes nothing about who may run an object. Anonymous callers get `401`.
+
+With [user object sharing](#sharing-a-user-object) on, a user's list also
+holds the objects other users shared with them, each with
+`""shared_methods"": [""GET""]` (what they may call) and the owner's id in
+`owner`; an owner's own shared objects, and for the operator every shared
+user object, carry `""shared_with"": [""2""]` (the user ids). An object with no
+share has neither key.
 
 ## Admin Object Inspection
 
@@ -15738,16 +16173,19 @@ for that user only. The operator is not limited this way.
 
 **Owner rule (fail closed).** A user object `u_<id>_<name>` is read (source,
 state, logs, metadata, files, versions), executed, updated, rolled back and
-destroyed only by user `<id>` and by the operator. Every other caller --
-another user, an anonymous request, a token nobody could verify -- gets
-exactly the answer a missing object gets:
+destroyed only by user `<id>` and by the operator. The one exception is a
+user the owner shared it with, who may call the methods the share names and
+nothing else (see [Sharing a user object](#sharing-a-user-object)). Every
+other caller -- another user, an anonymous request, a token nobody could
+verify -- gets exactly the answer a missing object gets:
 
 ```json
 {""status"": ""error"", ""error"": ""Object not found: u_1_hello"", ""correlation_id"": ""...""}
 ```
 
-with status `404`, decided from the id alone before any file is touched, so
-neither the body nor the timing reveals whether the object exists. (404 was
+with status `404`, decided from the id (and the owner's share list) before
+any object file is touched, so neither the body nor the timing reveals
+whether the object exists. (404 was
 chosen over 403 for that reason.) This rule applies whether or not
 permission enforcement is on, and runs before it; with enforcement on, the
 permission engine's own checks still apply to the owner afterwards. System
@@ -15758,13 +16196,81 @@ The same rule runs first on every other path that runs an object by id: a
 [site route](/docs/site-routing) (`site_routes` record, a `site_hosts`
 `home_object` / `not_found_object`, or a host `prefix` whose convention
 names land in a user namespace), `/webhooks/{name}` and
-`/.well-known/dbbasic`. A non-owner gets the same `404` there. A
+`/.well-known/dbbasic`. A non-owner gets the same `404` there, and a user
+the object is shared with gets there what `/objects/{id}` gives them. A
 `site_routes` or `site_hosts` record that points at an object its writer
 could not run through `/objects/{id}` (the owner rule, then the policy's
-`execute` decision) is refused on create and update with `403`,
+`execute` decision), or at a user object its writer does not own (a share
+is not enough), is refused on create and update with `403`,
 `""code"": ""forbidden""` and `""field""` naming the column; the operator's admin
 token is not asked. `POST /permissions/check` answers a non-owner subject
-asking about a user object with the same 404 (`""code"": ""not_found""`).
+asking about a user object with the same 404 (`""code"": ""not_found""`),
+unless the object is shared with that subject for what is asked.
+
+### Sharing a user object
+
+```http
+GET    /objects/{object_id}?shares=true
+PUT    /objects/{object_id}?shares=true
+DELETE /objects/{object_id}?shares=true&user_id={user_id}
+```
+
+For the object's owner and the operator. Everybody else, a user the object
+is already shared with included, gets the owner rule's `404`. Design,
+walkthrough and the field-hiding pattern:
+[user-object-sharing.md](/docs/user-object-sharing).
+
+Sharing is off unless `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`. While it
+is off no share is honoured on any route and `PUT` is `403` naming the
+variable; `GET` and `DELETE` still work.
+
+`PUT` shares the object with one user, or replaces that user's methods:
+
+```json
+{""user_id"": 2, ""methods"": [""GET"", ""POST""]}
+```
+
+- `user_id`: a positive whole number other than the owner's. A role, an
+  account, `registered` or `public` is `400`. The id is not checked against
+  any user list.
+- `methods`: optional, default `[""GET""]`; a non-empty list drawn from `GET`,
+  `POST`, `PUT`, `DELETE` (the object's own methods). Anything else is `400`.
+- The object must exist (`404` otherwise).
+- At most 50 users per object; one more is `403` with
+  `""limit"": ""user_object_share_grantees""`.
+
+```json
+{
+  ""status"": ""ok"",
+  ""object_id"": ""u_1_appointments"",
+  ""sharing_enabled"": true,
+  ""share"": {""user_id"": ""2"", ""methods"": [""GET"", ""POST""], ""granted_at"": ""2026-12-04T10:00:00.000000Z"", ""granted_by"": ""1""},
+  ""shares"": [
+    {""user_id"": ""2"", ""methods"": [""GET"", ""POST""], ""granted_at"": ""2026-12-04T10:00:00.000000Z"", ""granted_by"": ""1""}
+  ]
+}
+```
+
+`DELETE` takes `user_id` in the query or in a JSON body and answers
+`""revoked"": true` (or `false` when there was no such share) with the
+remaining `shares`. `GET` answers `shares` and `history`, the newest 50
+audit rows for this object (`timestamp`, `event` of `grant` / `revoke` /
+`object_destroyed`, `user_id`, `methods`, `actor`, `owner_user_id`,
+`correlation_id`). `granted_by` and `actor` are the owner's user id, or
+`operator`.
+
+With permission enforcement on, each of the three also passes the policy
+under the action `share` (the owner fallback allows the owner).
+
+What a share opens: `GET` / `POST` / `PUT` / `DELETE /objects/{object_id}`
+for the methods it names, with no `?source` / `?state` / `?logs` /
+`?files` / `?file` / `?metadata` / `?versions` / `?version` / `?changes` /
+`?source_changes` / `?schedules` / `?shares` / `?destroy` flag and no
+`{""action"": ""rollback""}` body, and the same methods through a site route the
+owner or the operator pointed at the object. For every other request the
+user gets the owner rule's `404`. Calls run the owner's code with the
+caller's `_identity` and count against the owner's limits. Destroying the
+object (`DELETE ?destroy=true`) removes its shares.
 
 ## Execute Object
 

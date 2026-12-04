@@ -418,7 +418,9 @@ A check that names an `object_id` is answered as the real call is. For a
 user object and a subject that is neither its owner nor holds an admin
 role, that is the owner rule's `404` (`"allowed": false`,
 `"code": "not_found"`, `"reason": "Object not found: <id>"`), which every
-route that runs or reads an object by id answers before the gate is asked.
+route that runs or reads an object by id answers before the gate is asked
+(unless the owner shared the object with that subject for what is asked:
+see [Sharing](#sharing); an optional `"method"` asks about one call).
 Otherwise it is the same function the object routes' gate uses: the
 collection comes from the id, not from the request, and a user object is
 decided as [Access Modes](#access-modes) and [Sharing](#sharing) describe.
@@ -1248,9 +1250,9 @@ An access mode never opens a user object (`u_<id>_<name>`) to anyone but
 its owner. `public`, `registered` and `subscription` allow read and execute
 without a rule on system and package objects only; on a user object the
 mode's grant reaches user `<id>` alone, and everybody else is decided as in
-`role_based`: an admin role or an allow rule naming the `object_id` (see
-[Sharing](#sharing)), otherwise `403` with
-`"user object is not shared with this caller"`. A caller the mode itself
+`role_based`: an admin role, the owner's share list (see
+[Sharing](#sharing)) or an allow rule naming the `object_id`, otherwise
+`403` with `"user object is not shared with this caller"`. A caller the mode itself
 refuses (anonymous under `registered`, no subscription under
 `subscription`) gets the mode's `401` / `402` as before.
 
@@ -1259,8 +1261,9 @@ else's behalf: a site route or an override whose `object_id` is a user
 object. Earlier releases ran such a route for any caller the mode let in.
 Site routes now apply the owner rule before the gate, as `/objects/{id}`
 always did, so a non-owner gets `404` there in every mode, whatever rule
-names the object (see [Sharing](#sharing)); the decision above is what the
-owner and the operator meet.
+names the object, unless the owner shared the object with them (see
+[Sharing](#sharing)); the decision above is what the owner, the operator
+and the users it is shared with meet.
 
 ## Rules
 
@@ -1725,40 +1728,54 @@ filter matches the record as it would be. Anything else is
 
 ## Sharing
 
-Sharing is just a rule:
+### Sharing a user object
 
-```python
-PermissionRule.allow(
-    "user:99",
-    ["read", "update"],
-    object_id="u_42_shared_report",
-    reason="shared by owner",
-)
+A user object `u_<id>_<name>` is shared by its owner, not by a policy rule.
+The owner names another user id and the methods that user may call:
+
+```http
+PUT /objects/u_42_shared_report?shares=true
+
+{"user_id": 99, "methods": ["GET"]}
 ```
 
-A user object `u_<id>_<name>` is in no collection's scope: an allow rule
-that names a collection never grants on it, whatever the owner called it
-(`u_42_tools_export` is not opened by a grant on `tools`), while other
-objects are checked under the collection their name starts with
-(`tools_export` under `tools`). Nor does an allow rule naming no resource at
-all (no `collection`, no `object_id`, such as a `registered` read+execute
-rule) open it to anyone but its owner; for the owner it applies as before.
-The access mode does not share it either: see [Access Modes](#access-modes).
-Deny rules that name the collection still apply to it, as they always did.
-Only a rule naming the `object_id`, like the one above, is meant to share a
-user object.
+After that, user 99 can `GET /objects/u_42_shared_report` and receives what
+the object's code answers them. Everybody else still gets `404`. The switch
+`DBBASIC_ENABLE_USER_OBJECT_SHARING=true` must be on (default off). The
+whole design, the reference and how to hide fields from the people an
+object is shared with are in
+[user-object-sharing.md](user-object-sharing.md).
 
-**Not available yet: sharing a user object over HTTP.** `/objects/{id}` and
-every other route that runs an object by id (site routes and site hosts
-included) apply the owner rule first and answer anyone but the owner and
-the operator `404`, whatever rules exist. So the rule above is what the
-engine and an in-process caller consult, but it does not make
-`GET /objects/u_42_shared_report` work for user 99, and a site route or
-site host record pointing at another user's object is refused when it is
-written. Making the routes honour such a rule would loosen the owner rule;
-whether to do that is an open decision.
+What the policy does and does not do for a user object:
 
-Account sharing uses the same shape:
+- A user object is in no collection's scope: an allow rule that names a
+  collection never grants on it, whatever the owner called it
+  (`u_42_tools_export` is not opened by a grant on `tools`), while other
+  objects are checked under the collection their name starts with
+  (`tools_export` under `tools`).
+- An allow rule naming no resource at all (no `collection`, no `object_id`,
+  such as a `registered` read+execute rule) does not open it to anyone but
+  its owner; for the owner it applies as before.
+- The access mode does not share it either: see
+  [Access Modes](#access-modes).
+- An allow rule naming its `object_id`
+  (`PermissionRule.allow("user:99", ["read"], object_id="u_42_shared_report")`)
+  is read by the engine and by in-process callers, and opens **no route**:
+  `/objects/{id}`, site routes and site hosts answer anyone but the owner,
+  the operator and the users in the owner's share list `404`, whatever
+  rules exist. Saving such a rule returns a warning that says so. The
+  operator shares an object the same way its owner does.
+- Deny rules still apply, to the owner and to the users it is shared with:
+  a deny naming the object, or the collection its name starts with, refuses
+  a call the share would have let through.
+
+With enforcement on, a call through a share is decided as an allow rule
+for that one user on that one object, with the reason
+`shared by the object's owner`; that is what the permission audit records.
+
+### Sharing records
+
+Sharing records is just a rule. Account sharing:
 
 ```python
 PermissionRule.allow(
