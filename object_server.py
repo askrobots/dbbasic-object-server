@@ -15165,7 +15165,11 @@ async def _send_permission_denied_if_needed(
 
     subject = _permission_subject(headers)
     enforced = _permission_enforcement_enabled()
-    collection = _object_collection(object_id)
+    # The audit label only. A user object is in no collection's scope, so
+    # its entry names none: `u_1_appointments` was filed under
+    # "appointments", a name its owner chose. The decision still reads the
+    # prefix (deny rules naming the collection keep applying).
+    collection = None if parse_user_object_id(object_id) else _object_collection(object_id)
 
     policy, policy_error = _load_policy_for_request(headers)
     decision = None

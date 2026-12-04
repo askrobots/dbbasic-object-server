@@ -1666,6 +1666,11 @@ Response:
 }
 ```
 
+`collection` is the collection an object's id starts with (`site_home` in
+`site`). A user object `u_<id>_<name>` is in no collection's scope, so its
+entries carry `"collection": null`, whatever its owner named it, and a
+`collection=` filter does not match them; filter by `object_id` instead.
+
 The rules in the active policy that no installed package ships -- the
 operator's own, plus anything an upgrade left in place because it could not
 prove a package put it there -- are listed by a read-only, admin-gated
