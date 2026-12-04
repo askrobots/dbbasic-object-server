@@ -308,12 +308,67 @@ INTENDED_EXTRA: dict[str, int] = {
 }
 
 
+# A role-based refusal now says which action and resource were checked
+# (policy-warnings change, docs/permissions-model.md): the same 403 and the
+# same body, but for "no matching role rule" followed by " for <action> on
+# collection <name>" (or "on object <id>"). Intended at EVERY request that
+# gets that refusal, so it is a rule on the text, not a list of requests.
+_REFUSAL_OLD = 'no matching role rule"'
+_REFUSAL_NEW = re.compile(r'no matching role rule for [a-z]+ on (?:collection|object) [^"]*"')
+
+
+def _refusal_names_what_was_checked(a: tuple, b: tuple) -> bool:
+    """b is a (baseline) with each bare refusal (an error body, or an audit
+    row's reason) now naming action and resource."""
+    return (a[1] == b[1] and _REFUSAL_OLD in a[3]
+            and _REFUSAL_NEW.sub(_REFUSAL_OLD, b[3]) == a[3])
+
+
+# GET /permissions/status lists warnings (kind "warning") among
+# policy.findings (policy-warnings change, docs/permissions-model.md). The
+# session's policies hold a broad write and a rule for a collection that does
+# not exist (loose_coll, ghost_coll), so from m00b on there are some. Intended
+# at every step: the same answer once the warnings are taken out of the list.
+def _status_gains_warnings(a: tuple, b: tuple) -> bool:
+    if not a[0].endswith("permissions-status :: GET /permissions/status") or a[1] != b[1]:
+        return False
+    try:
+        old, new = json.loads(a[3]), json.loads(b[3])
+        findings = new["policy"]["findings"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    kept = [f for f in findings if f.get("kind") != "warning"]
+    if any(f.get("serious") or f.get("kind") != "warning" for f in findings if f not in kept):
+        return False
+    new["policy"]["findings"] = kept
+    if "findings" not in old["policy"] and not kept:
+        del new["policy"]["findings"]  # the baseline predates the key itself (see below)
+    return new == old
+
+
+# A saved policy's answer carries "warnings" (the same warnings, kind
+# "warning"): the same answer with that key taken out.
+def _save_answer_gains_warnings(a: tuple, b: tuple) -> bool:
+    if not a[0].endswith(":: PUT /permissions/policy") or a[1] != b[1]:
+        return False
+    try:
+        old, new = json.loads(a[3]), json.loads(b[3])
+        warnings = new.pop("warnings")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return (all(w.get("kind") == "warning" and not w.get("serious") for w in warnings)
+            and "warnings" not in old and new == old)
+
+
 def _intended(a: tuple, b: tuple) -> bool:
     """Whether the difference between comparable entries a (baseline) and b
     is exactly one stated above."""
     label = a[0]
     if a[2] != b[2]:
         return False
+    if _refusal_names_what_was_checked(a, b) or _status_gains_warnings(a, b) \
+            or _save_answer_gains_warnings(a, b):
+        return True
     if label in INTENDED:
         return (a[1], b[1], a[3], b[3]) == INTENDED[label]
     edits = INTENDED_EDITS.get(label)

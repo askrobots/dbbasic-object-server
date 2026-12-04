@@ -6821,7 +6821,7 @@ def test_permission_enforcement_request_with_default_policy_is_enforced_not_shad
     status, _, payload = request("/objects/site_home")
 
     assert status == 403
-    assert payload == {"status": "error", "error": "no matching role rule for execute on collection site", "code": "forbidden"}
+    assert payload == {"status": "error", "error": "no matching role rule for execute on object site_home", "code": "forbidden"}
     entries = object_permission_audit.get_permission_audit(data_dir)
     assert entries[-1]["action"] == "execute"
     assert entries[-1]["object_id"] == "site_home"
@@ -6844,7 +6844,7 @@ def test_permission_enforcement_can_force_default_policy(tmp_path, monkeypatch):
     status, _, payload = request("/objects/site_home")
 
     assert status == 403
-    assert payload == {"status": "error", "error": "no matching role rule for execute on collection site", "code": "forbidden"}
+    assert payload == {"status": "error", "error": "no matching role rule for execute on object site_home", "code": "forbidden"}
     entry = object_permission_audit.get_permission_audit(data_dir)[-1]
     assert entry["decision"]["allowed"] is False
     assert entry["enforced"] is True

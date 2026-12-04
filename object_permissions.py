@@ -1573,10 +1573,10 @@ def _no_role_rule_reason(action: str, collection: str | None, object_id: str | N
     and resource were checked, so a typo'd collection or a missing grant is
     visible -- and only what the caller asked about: never a rule, a role,
     a record or another user's data."""
-    if collection:
-        return f"no matching role rule for {action} on collection {collection}"
     if object_id:
         return f"no matching role rule for {action} on object {object_id}"
+    if collection:
+        return f"no matching role rule for {action} on collection {collection}"
     return f"no matching role rule for {action}"
 
 

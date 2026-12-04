@@ -233,3 +233,10 @@ def test_the_reason_helper_covers_object_and_bare_checks():
     reason = object_permissions._no_role_rule_reason
     assert reason("execute", None, "site_home") == "no matching role rule for execute on object site_home"
     assert reason("read", None, None) == "no matching role rule for read"
+
+
+def test_a_warning_adds_no_status_warning_line_and_no_alert(tmp_path, monkeypatch):
+    box = OrdersBox(tmp_path, monkeypatch)
+    box.save(BROAD_DELETE)
+    _, status = box.call("/permissions/status", headers=box.admin)
+    assert not [w for w in status["warnings"] if "smaller mistake" in w or "more than written" in w]

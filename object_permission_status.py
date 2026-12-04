@@ -310,7 +310,7 @@ def status_warnings(
                     "Permission policy allows more than written, "
                     f"{object_permissions.finding_text(finding)}."
                 )
-        smaller = sum(1 for finding in findings if not finding["serious"])
+        smaller = sum(1 for finding in findings if not finding["serious"] and finding.get("kind") != "warning")
         if smaller:
             warnings.append(
                 f"Permission policy has {smaller} smaller mistake(s) the engine reads loosely; "
