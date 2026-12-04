@@ -20,6 +20,15 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### CI green again
+
+GitHub's runners moved to Node 24, whose regular expressions (ECMAScript
+2025) accept scoped inline flags such as `(?i:abc)`. A DRON regex test had
+recorded that JavaScript refuses them, so CI failed on every Python version
+from c50658a to 9cf2f7b; local runs, on Node 20, passed. Nothing in DRON
+changed: the dialect still refuses inline flags so a pattern means the same
+on every engine, and every match answer is still compared exactly. (4866571)
+
 ### CI says which tests failed
 
 A failing CI run now lists its failing tests as annotations, which anyone
