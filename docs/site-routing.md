@@ -64,7 +64,9 @@ plan, and what the public server has grown since:
   record naming an object its writer could not run through `/objects/{id}`
   is refused (`403`, `"field"` names the column), and so is one naming a
   user object its writer does not own: a share lets a user call the object,
-  not put it on a URL
+  not put it on a URL. A user object answering anyone but its owner through
+  a route is sent with `content-security-policy: sandbox`, sets no cookie
+  and is told none of the visitor's cookies
   -- see [http-api-contract.md "User objects"](http-api-contract.md#user-objects-non-admin-callers).
 - **The route table lives in records, not object state.** Records give the
   table schema validation, change history, rollback, Scroll editing, and MCP

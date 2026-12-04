@@ -70,6 +70,13 @@ Build the answer from the fields you mean to show, as above. Do not start
 from the full row and delete the secret fields: a field you add later would
 then be shown until you remember to delete it too.
 
+Do not put a hidden value into anything else you return either: an error
+message of your own, a count, a link. When your code raises an exception,
+the server does not show its text to the other person (they get
+`"Execution failed: the object raised an error"` and a correlation id; the
+text is in your `?logs=true`), but an error you *return* is an answer like
+any other.
+
 ### 2. Share it
 
 ```http
@@ -84,7 +91,6 @@ Content-Type: application/json
 {
   "status": "ok",
   "object_id": "u_1_appointments",
-  "sharing_enabled": true,
   "share": {"user_id": "2", "methods": ["GET"], "granted_at": "2026-12-04T10:00:00.000000Z", "granted_by": "1"},
   "shares": [
     {"user_id": "2", "methods": ["GET"], "granted_at": "2026-12-04T10:00:00.000000Z", "granted_by": "1"}
@@ -130,6 +136,11 @@ DELETE /objects/u_1_appointments?shares=true&user_id=2
 takes the share away (`"revoked": true`, or `false` when there was none).
 The user's next request gets `404`. Destroying the object removes all its
 shares, so an object created later under the same name starts unshared.
+
+Use the object's own id in these requests. `u_01_appointments` reaches the
+same object as `u_1_appointments` for its owner, but shares are kept under
+`u_1_appointments` only: the other spelling is refused here (`400`) and is
+shared with nobody.
 
 ## Reference
 
@@ -191,7 +202,8 @@ caller's own `_identity`. It counts against the **owner's** limits
 object and what it stores are the owner's.
 
 A share never grants the following. For each, a user the object is shared
-with gets the same `404` as a stranger:
+with gets the same `404` as a stranger. The query flags are refused to them
+on every method, not only the one that reads the flag:
 
 | Request | Why not |
 | --- | --- |
@@ -208,6 +220,42 @@ owner's choice about phone numbers lives.
 
 In-process calls are unchanged: user code calling `_runtime.load_object`
 gets nothing new from a share.
+
+### What the other person's browser is protected from
+
+A shared object is one person's code answering another person's browser,
+on this box's own address, where that other person is signed in. So when a
+user object answers anyone who is not its owner (a user it is shared with,
+or the operator looking at a customer's object), on `/objects/{id}` and on
+a site route alike:
+
+- The response carries `Content-Security-Policy: sandbox` and
+  `X-Content-Type-Options: nosniff`. An HTML page is shown, but its scripts
+  do not run and it cannot act as the viewer. Without this, a script in the
+  owner's page would run with the viewer's session.
+- It sets no cookie, and carries no header but `content-type`,
+  `cache-control`, `content-language` and `content-disposition`.
+- The object is told none of the viewer's cookies (`_cookies` is empty on a
+  site route).
+- Text from an exception the object raises is not shown to a user it is
+  shared with (the operator still sees it).
+
+And for every caller, the owner included:
+
+- A user object can never set the session cookie (`dbbasic_session`), the
+  analytics visitor cookie or a cookie named `session_id`, and is never
+  told them.
+- The request keys the server sets (`_identity`, and on a site route `_path`
+  and `_cookies`) cannot be supplied by the caller: `_path`, `_cookies`,
+  `_headers` and `_raw_body` sent in a request to a user object are
+  dropped.
+
+A shared object is therefore good for data (JSON) and for plain pages. A
+page that needs its own JavaScript works for its owner only.
+
+**Changed for the operator:** before this, the operator opening a
+customer's HTML object saw it run its scripts, with the operator's own
+session. It is now sandboxed like any other non-owner view.
 
 ### Hiding fields
 
@@ -282,7 +330,7 @@ Objects with no share look exactly as before.
 | Path under the data directory | Holds |
 | --- | --- |
 | `object_shares/owners/<owner id>.json` | that owner's shares: object, user id, methods, when, by whom |
-| `object_shares/audit.jsonl` | one row per share made, changed or taken back; the newest 5000 rows are kept |
+| `object_shares/audit/<owner id>.jsonl` | one row per share of that owner's objects made, changed or taken back; the newest 1000 rows per owner are kept, so one owner cannot push out another's history |
 
 Audit rows carry `timestamp`, `event` (`grant`, `revoke`,
 `object_destroyed`), `object_id`, `owner_user_id`, `user_id`, `methods`,
@@ -299,12 +347,17 @@ silently emptied.
 `DBBASIC_ENABLE_USER_OBJECT_SHARING` unset or `false`:
 
 - no share is honoured: every route answers as if none existed;
-- a new share is refused (`403`, naming the variable);
-- the owner can still read the list and take shares back, so the list can
-  be cleared before sharing is switched on again.
+- the share routes do not exist: `?shares=true` is an ordinary query key
+  again, passed to the object like any other, exactly as before sharing
+  was added.
 
 Stored shares are kept while it is off and work again when it is switched
-back on.
+back on. To start clean instead, remove the `object_shares` directory
+while it is off. Destroying an object removes its shares either way.
+
+With sharing on, `?shares=true` on a **user** object is the share list and
+no longer reaches the object's code. A system object's `shares` query key
+is never touched.
 
 ### Upgrading
 
@@ -313,10 +366,19 @@ shared only after its owner or the operator shares it. A policy rule that
 names a user object behaves as it did before (it opens no route), and now
 warns when the policy is saved.
 
-One refusal message changed: a `site_routes` / `site_hosts` record that
-names an object its writer may not publish now says
-`"... which you may not put on a URL ..."`. The status (`403`), `code` and
-`field` are the same.
+Three things change on every box, whatever the switch says (see
+[What the other person's browser is protected from](#what-the-other-persons-browser-is-protected-from)):
+
+- The operator viewing a user object gets the sandboxed response: no
+  script runs, no cookie is set.
+- A user object can no longer set `dbbasic_session`, the visitor cookie or
+  `session_id`, and is no longer told a `session_id` cookie; `_path`,
+  `_cookies`, `_headers` and `_raw_body` sent by the caller to a user
+  object are dropped.
+- One refusal message: a `site_routes` / `site_hosts` record that names an
+  object its writer may not publish now says
+  `"... which you may not put on a URL ..."`. The status (`403`), `code`
+  and `field` are the same.
 
 ## Why this design
 
@@ -385,3 +447,8 @@ is what is built.
 4. **Sharing by role or account inside one customer** ("everyone at my
    company"). Not built: it needs the owner to be able to see who is in the
    group.
+5. **Shared pages that run their own JavaScript.** Not possible: a user
+   object's page is sandboxed for everyone but its owner, because it is
+   served from the box's own address. Allowing it safely needs each user's
+   objects on an address of their own (a subdomain per user), which is a
+   deployment decision.
