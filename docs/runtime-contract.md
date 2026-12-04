@@ -382,6 +382,15 @@ daemon print the verdict at startup.
 | `DBBASIC_USER_MAX_FILES_BYTES` | 100 MiB | all of a user's `_files` storage (`0` = off) |
 | `DBBASIC_SANDBOX_LAUNCHER` | `on` | Docker entrypoint only: `off` starts no launcher (user objects are then refused) |
 
+The memory cap is `RLIMIT_AS`, a limit on one worker's address space (not
+on resident memory), 512 MB by default, set per worker on Linux (user objects
+only run where Landlock is available, so only on Linux). An allocation below
+the cap succeeds: a 300 MB `bytearray` runs under the default, and one past
+it raises `MemoryError` in the object. There is no separate per-user or total
+memory quota across concurrent workers beyond `DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_USER`
+and the pool sizes; raise or lower `DBBASIC_USER_CODE_MEMORY_MB` to change the
+cap.
+
 ### Fairness and quotas
 
 One customer must not be able to use up what everyone shares.
@@ -595,6 +604,14 @@ Server frames and absolute paths (`/opt/...`, the data directory) are left
 out, and the structured `traceback` field is empty. System and admin objects
 keep the full traceback.
 
+The owner of a user object does see what their own code produced: the file
+name of their object, line numbers and source lines named in the error, and
+whatever text the exception carries. If that text is a path (a
+`FileNotFoundError`, or code that prints `__file__`), the path is shown. This
+is intended: owners debug their own code from it, and only the owner gets it
+(a non-owner gets `404`). The frames are filtered to the user's own file, but
+an object can still put a server path in its own output.
+
 ## Object HTTP Responses
 
 The runtime returns plain Python values. The ASGI/web layer turns those values
@@ -730,8 +747,11 @@ Values used by scheduler, queue, and events are JSON strings stored by key.
 State storage intentionally matches the working prototype:
 
 ```text
-data/state/{object_id}/state.tsv
+<DBBASIC_DATA_DIR>/state/{object_id}/state.tsv
 ```
+
+(`DBBASIC_DATA_DIR` defaults to `data`; in the Docker image it is `/data/state`,
+so the file is `/data/state/state/{object_id}/state.tsv`.)
 
 Rows are either:
 

@@ -80,12 +80,15 @@ _logger.warning(message, **fields)
 _logger.error(message, **fields)
 ```
 
-State is stored under `data/state/{object_id}/state.tsv`. Writers
+State is stored under `<DBBASIC_DATA_DIR>/state/{object_id}/state.tsv` (`DBBASIC_DATA_DIR` defaults
+to `data`, so `data/state/{object_id}/state.tsv`; the Docker image sets it to
+`/data/state`, which makes the path `/data/state/state/{object_id}/state.tsv`:
+the second `state` is the subdirectory, not a mistake). Writers
 (`set`, `delete`, `increment`, ...) hold a per-file lock (thread lock plus an
 `flock` on `state.tsv.lock`), so `increment` is exact across threads, warm
 pool workers and spawned processes. A non-numeric existing value raises
 `TypeError` and is left unchanged. Logs are stored under
-`data/logs/{object_id}/log.tsv`. The active log is plain TSV. Rotated logs are
+`<DBBASIC_DATA_DIR>/logs/{object_id}/log.tsv`. The active log is plain TSV. Rotated logs are
 gzip-compressed by default and can still be read by the server.
 
 User-namespace objects (`u_<uid>_*`) get these same helpers as proxies
@@ -101,10 +104,13 @@ _files.get(filename) -> bytes                     # FileNotFoundError if missing
 _files.delete(filename) -> None                   # a missing file is not an error
 _files.list() -> [{"name": str, "size": int, "modified": float}, ...]
 _files.exists(filename) -> bool
-_files.files_dir                                  # pathlib.Path of the directory
+_files.files_dir                                  # pathlib.Path of the directory (system objects only)
 ```
 
-Files live in `<DBBASIC_DATA_DIR>/files/<object_id>/` and are the same files
+`files_dir` is not available to user objects (`u_<id>_*`): reading it raises
+`PermissionError`, because the sandbox cannot open that directory. Use
+`put`/`get`/`delete`/`list`/`exists`. Files live in `<DBBASIC_DATA_DIR>/files/<object_id>/`
+(`/data/state/files/<object_id>/` in the Docker image; the sandbox cannot see it) and are the same files
 the HTTP object-file API serves (`object_files.py` does all path handling).
 Each object's `_files` is bound to its own object id and cannot name another's.
 Names may contain `/` subdirectories; `..`, absolute paths, NUL, empty names

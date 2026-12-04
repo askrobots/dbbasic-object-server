@@ -4440,8 +4440,11 @@ Response:
 State is currently read from:
 
 ```text
-data/state/{object_id}/state.tsv
+<DBBASIC_DATA_DIR>/state/{object_id}/state.tsv
 ```
+
+`DBBASIC_DATA_DIR` defaults to `data`; the Docker image sets it to
+`/data/state`, so there the file is `/data/state/state/{object_id}/state.tsv`.
 
 Rows may be `key<TAB>value` or `key<TAB>value<TAB>timestamp`. The public server
 currently exposes state read-only.

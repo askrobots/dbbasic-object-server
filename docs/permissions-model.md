@@ -1703,7 +1703,15 @@ PermissionRule.allow(
 )
 ```
 
-A user object is shared only this way, by `object_id`. An object is
+A user object is shared only this way, by `object_id`: only a rule that
+names the `object_id` can open it to a non-owner, and no collection rule or
+access mode does. **Not available yet: sharing a user object through
+`/objects/{id}`.** That route answers every non-owner `404` before the policy
+is asked, whatever rules exist (`u_<id>_*`, in every access mode), so a rule
+like the one above is honoured by the gate (site routes, overrides, the
+`/permissions/check` preview) but does not make `GET /objects/u_42_shared_report`
+work for user 99. Whether such a rule should reach `/objects/{id}` is an open
+decision. An object is
 checked under the collection its name starts with (`tools_export` under
 `tools`), but a user object `u_<id>_<name>` is in no collection's scope:
 an allow rule that names a collection never grants on it, whatever the
