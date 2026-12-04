@@ -1377,14 +1377,16 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                 return
             if (
                 query.get("shares") == "true"
-                and _env_enabled(USER_OBJECT_SHARING_ENV)
                 and parse_user_object_id(object_id) is not None
+                and (_env_enabled(USER_OBJECT_SHARING_ENV) or method in {"GET", "DELETE"})
             ):
                 # Owner and operator only: _shared_run_request never admits
                 # a grantee to this, so a share cannot be passed on. With
-                # sharing off, and for a system object always, `shares` is
-                # an ordinary query key the object receives, as it was
-                # before sharing existed.
+                # sharing off the owner still reads the list and revokes
+                # (GET, DELETE): shares are kept while it is off, and an
+                # owner must be able to clear them before it comes back on.
+                # Every other method then, and a system object always, gets
+                # `shares` as an ordinary query key, as before sharing existed.
                 await _handle_object_shares(send, method, object_id, query, body, headers)
                 return
             if method == "GET":
@@ -8273,6 +8275,10 @@ async def _handle_object_destroy(
     author = _source_actor_from_headers(headers)
     message = "Destroyed via API"
     correlation_id = object_correlation.current_correlation_id()
+    # The id its shares are kept under, read while the file is still there:
+    # the request may spell it another way (u_01_book; u_1_BOOK where the
+    # filesystem ignores case).
+    shared_as = _user_object_disk_id(object_id)
 
     try:
         version_id = object_source.destroy_object_source(
@@ -8295,11 +8301,10 @@ async def _handle_object_destroy(
     unscheduled = object_schedule.remove_object_tasks(object_id, base_dir=_data_dir())
     # So do its shares, whether or not sharing is switched on right now: an
     # object created later under this name must not be born shared.
-    if parse_user_object_id(object_id) is not None:
+    if shared_as is not None:
         try:
             object_user_shares.remove_object(
-                object_user_shares.canonical_object_id(object_id),
-                actor=author, correlation_id=correlation_id, base_dir=_data_dir())
+                shared_as, actor=author, correlation_id=correlation_id, base_dir=_data_dir())
         except (OSError, ValueError) as exc:
             print(
                 f"object server: shares of destroyed {object_id!r} were not removed "
@@ -8354,17 +8359,30 @@ async def _handle_object_shares(
     it. The owner rule is asked again here all the same: this handler is the
     only writer of the store, and what it writes opens an object.
 
-    Reached only for a user object and only with sharing switched on (the
-    router): off, `?shares=true` is a query key like any other.
+    Reached only for a user object, and with sharing switched off only for
+    GET and DELETE (the router): reading and revoking, never granting.
 
-    The id must be the canonical spelling. `u_01_book` names the same file
-    as `u_1_book`; shares kept under the alias were invisible in the
+    The id must be the object's one true spelling: the name of its source
+    file as it is on disk (_user_object_disk_id). `u_01_book` names the
+    same file as `u_1_book`, and so does `u_1_BOOK` on a filesystem that
+    ignores case; shares kept under either alias were invisible in the
     owner's list of `u_1_book` and outlived its destroy.
     """
     if _foreign_user_object(object_id, headers) or parse_user_object_id(object_id) is None:
         await _send_foreign_user_object_not_found(send, object_id)
         return
-    canonical = object_user_shares.canonical_object_id(object_id)
+    canonical = _user_object_disk_id(object_id)
+    if canonical is None:
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": f"Object not found: {object_id}",
+                "correlation_id": object_correlation.current_correlation_id(),
+            },
+            status=404,
+        )
+        return
     if canonical != object_id:
         await _send_json(
             send,
@@ -8377,6 +8395,16 @@ async def _handle_object_shares(
         return
     if method not in {"GET", "PUT", "DELETE"}:
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    if method == "PUT" and not _env_enabled(USER_OBJECT_SHARING_ENV):
+        # The router does not send a PUT here with sharing off; this is the
+        # only writer of the store, so it does not rely on that.
+        await _send_json(
+            send,
+            {"status": "error",
+             "error": f"Sharing user objects is disabled ({USER_OBJECT_SHARING_ENV})."},
+            status=403,
+        )
         return
     if await _send_permission_denied_if_needed(
         send,
@@ -8456,6 +8484,7 @@ async def _handle_object_shares(
         {
             "status": "ok",
             "object_id": object_id,
+            "sharing_enabled": _env_enabled(USER_OBJECT_SHARING_ENV),
             **answer,
             "shares": shares,
         },
@@ -8685,8 +8714,14 @@ def _user_object_response_headers(
     origin and runs no script; JSON answers are unaffected.
     """
     kept: list[tuple[str, str]] = []
+    cache_directives: list[str] = []
     for name, value in headers:
         lowered = name.lower()
+        if lowered == "cache-control":
+            cache_directives.extend(part.strip() for part in value.split(",") if part.strip())
+            continue
+        if lowered == "vary":
+            continue
         if lowered == "set-cookie":
             cookie_name = value.split(";", 1)[0].split("=", 1)[0].strip().lower()
             if serves_other or cookie_name in _USER_OBJECT_FORBIDDEN_COOKIES:
@@ -8694,6 +8729,17 @@ def _user_object_response_headers(
         elif serves_other and lowered not in _USER_OBJECT_SHARED_RESPONSE_HEADERS:
             continue
         kept.append((name, value))
+    # One URL, a different answer per caller (that is the whole of field
+    # hiding), and the owner's is not sandboxed. A shared cache in front of
+    # the box must never keep one caller's answer for the next: `private`
+    # always, the object's own freshness directives kept, anything that
+    # speaks to shared caches removed.
+    freshness = [
+        directive for directive in cache_directives
+        if directive.split("=", 1)[0].strip().lower() not in {"public", "private", "s-maxage"}
+    ]
+    kept.append(("cache-control", ", ".join(["private", *freshness])))
+    kept.append(("vary", "Cookie, Authorization"))
     if serves_other:
         kept.append(("x-content-type-options", "nosniff"))
         kept.append(("content-security-policy", "sandbox"))
@@ -15241,16 +15287,56 @@ async def _send_foreign_user_object_not_found(send, object_id: str) -> None:
     )
 
 
+def _user_object_disk_id(object_id: str) -> str | None:
+    """The one id a user object's shares are kept under: `u_<n>_<stem>` for
+    the source file `users/<n>/<stem>.py` exactly as the directory lists it.
+    None when no such file is there.
+
+    resolve_object_id opens `users/<n>/<name>.py`, and what that finds is
+    the filesystem's business: on one that ignores case (APFS, NTFS, a
+    Docker Desktop bind mount) `u_1_BOOK` is `users/1/book.py`. So the
+    spelling is taken from the directory listing, compared as strings, and
+    the answer is the same on every filesystem: an exact entry if there is
+    one, else an entry that differs only in case, else nothing.
+    """
+    parsed = parse_user_object_id(object_id)
+    if parsed is None:
+        return None
+    user_id, name = parsed
+    wanted = f"{name}.py"
+    for root in get_object_roots():
+        try:
+            entries = os.listdir(root / "users" / str(user_id))
+        except OSError:
+            continue
+        if wanted in entries:
+            return f"u_{user_id}_{name}"
+        folded = sorted(entry for entry in entries if entry.casefold() == wanted.casefold())
+        if folded:
+            return f"u_{user_id}_{folded[0][:-3]}"
+    return None
+
+
 def _shared_methods(object_id: str, user_id: Any) -> frozenset[str]:
     """The methods a share lets `user_id` call on a user object; empty when
     sharing is off, when there is no such share, and on any failure to read
-    the store. Never touches the object, so it cannot say whether one exists."""
+    the store.
+
+    The store is asked first and by the exact id, and only reads the
+    owner's share file: for a caller with no share nothing about the object
+    is looked at, so the answer cannot say whether one exists. Only when a
+    share matched is the directory read, to confirm that the id asked for
+    is the source file's own spelling and not an alias of it.
+    """
     if not _env_enabled(USER_OBJECT_SHARING_ENV):
         return frozenset()
     try:
-        return object_user_shares.allowed_methods(object_id, user_id, base_dir=_data_dir())
+        methods = object_user_shares.allowed_methods(object_id, user_id, base_dir=_data_dir())
     except (OSError, ValueError):
         return frozenset()
+    if methods and _user_object_disk_id(object_id) != object_id:
+        return frozenset()
+    return methods
 
 
 def _shared_actions(object_id: str, user_id: Any) -> tuple[str, ...]:

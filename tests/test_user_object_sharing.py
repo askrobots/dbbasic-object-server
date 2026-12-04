@@ -184,22 +184,35 @@ def test_with_sharing_switched_off_a_stored_share_opens_nothing(box, monkeypatch
     assert b"u_1_book" not in listing["body"]
 
 
-def test_with_sharing_switched_off_shares_is_an_ordinary_query_key_again(box, monkeypatch):
-    """Off means the box answers as it did before sharing existed. The
-    first version still took `?shares=true` away from the owner's own
-    object (and answered a share list) with the switch off."""
+def test_with_sharing_switched_off_the_owner_still_reads_and_revokes_and_nothing_else(
+        box, monkeypatch):
+    """Shares are kept while the switch is off and work again when it comes
+    back on, so an owner must be able to see and clear them meanwhile.
+    Granting is not possible, and a PUT's `shares` key goes to the object
+    as it did before sharing existed."""
     (box.parent / "objects" / "users" / "1" / "q.py").write_text(
-        "def GET(request):\n    return {'got': request.get('shares')}\n"
-        "def PUT(request):\n    return {'put': request.get('user_id')}\n")
+        "def PUT(request):\n    return {'put': request.get('user_id'), 'got': request.get('shares')}\n")
     assert share()["status"] == 200
+    assert share(target="/objects/u_1_q?shares=true")["status"] == 200
     monkeypatch.delenv(object_server.USER_OBJECT_SHARING_ENV)
 
-    assert call("GET", "/objects/u_1_q?shares=true", USER_1)["json"] == {"got": "true"}
-    assert call("PUT", "/objects/u_1_q?shares=true", USER_1, {"user_id": 3})["json"] == {"put": 3}
-    assert call("GET", "/objects/u_1_q?shares=true", ADMIN)["json"] == {"got": "true"}
-    assert_stranger_404(call("GET", "/objects/u_1_q?shares=true", USER_2), "u_1_q")
-    assert object_user_shares.list_shares("u_1_q", base_dir=box) == []
-    assert [s["user_id"] for s in object_user_shares.list_shares("u_1_book", base_dir=box)] == ["2"]
+    assert_stranger_404(call("GET", "/objects/u_1_book", USER_2))
+    assert_stranger_404(call("GET", SHARES, USER_2))
+    assert_stranger_404(call("DELETE", SHARES + "&user_id=2", USER_3))
+    listed = call("GET", SHARES, USER_1)
+    assert listed["status"] == 200 and listed["json"]["sharing_enabled"] is False
+    assert [s["user_id"] for s in listed["json"]["shares"]] == ["2"]
+
+    put = call("PUT", "/objects/u_1_q?shares=true", USER_1, {"user_id": 3})
+    assert put["json"] == {"put": 3, "got": None}  # the object ran; its body is the JSON sent
+    assert [s["user_id"] for s in object_user_shares.list_shares("u_1_q", base_dir=box)] == ["2"]
+
+    revoked = call("DELETE", SHARES + "&user_id=2", USER_1)
+    assert revoked["status"] == 200 and revoked["json"]["revoked"] is True
+    assert call("DELETE", "/objects/u_1_q?shares=true&user_id=2", ADMIN)["json"]["revoked"] is True
+    monkeypatch.setenv(object_server.USER_OBJECT_SHARING_ENV, "true")
+    assert_stranger_404(call("GET", "/objects/u_1_book", USER_2))
+    assert_stranger_404(call("PUT", "/objects/u_1_q", USER_2, {}), "u_1_q")
 
 
 @pytest.mark.parametrize("switch", ["on", "off"])
@@ -989,3 +1002,110 @@ def test_an_owner_shares_with_enforcement_on_and_no_rules_at_all(enforced):
     assert share()["status"] == 200
     assert call("GET", "/objects/u_1_book", USER_2)["status"] == 200
     assert_stranger_404(call("GET", "/objects/u_1_book", USER_3))
+
+
+# Second review: spellings the filesystem treats as one name.
+
+def test_a_case_alias_of_an_object_holds_no_shares_and_uses_none(box):
+    """On a filesystem that ignores case (APFS, NTFS, a Docker Desktop bind
+    mount) `u_1_BOOK` is users/1/book.py. A share kept under that spelling
+    did not show in the list of `u_1_book` and survived its destroy. The
+    answers here do not depend on the filesystem: the spelling is read from
+    the directory listing."""
+    refused = share(target="/objects/u_1_BOOK?shares=true")
+
+    assert refused["status"] == 400, refused
+    assert "u_1_book" in refused["json"]["error"]
+    assert not (box / object_user_shares.SHARES_DIR / object_user_shares.OWNERS_DIR).exists()
+    assert call("DELETE", "/objects/u_1_BOOK?shares=true&user_id=2", USER_1)["status"] == 400
+    assert call("GET", "/objects/u_1_BOOK?shares=true", USER_1)["status"] == 400
+
+    assert share()["status"] == 200
+    assert call("GET", "/objects/u_1_book", USER_2)["status"] == 200
+    assert_stranger_404(call("GET", "/objects/u_1_BOOK", USER_2), "u_1_BOOK")
+    assert_stranger_404(call("GET", "/objects/u_1_Book", USER_2), "u_1_Book")
+
+
+def test_a_share_stored_under_another_spelling_than_the_file_opens_nothing(box):
+    """Whatever got an alias into the store (an older build, a hand edit):
+    the lookup believes a share only for the id the source file is named."""
+    object_user_shares.grant("u_1_BOOK", 2, actor="1", base_dir=box)
+
+    assert_stranger_404(call("GET", "/objects/u_1_BOOK", USER_2), "u_1_BOOK")
+    assert_stranger_404(call("GET", "/objects/u_1_book", USER_2))
+    assert "u_1_book" not in listed_ids(USER_2)
+
+
+def test_the_disk_id_is_the_listed_file_name_on_any_filesystem(box):
+    users = box.parent / "objects" / "users" / "1"
+
+    assert object_server._user_object_disk_id("u_1_book") == "u_1_book"
+    assert object_server._user_object_disk_id("u_1_BOOK") == "u_1_book"
+    assert object_server._user_object_disk_id("u_01_Book") == "u_1_book"
+    assert object_server._user_object_disk_id("u_1_nothing") is None
+    assert object_server._user_object_disk_id("tools_cli") is None
+
+    (users / "Mixed.py").write_text("def GET(request):\n    return {}\n")
+    assert object_server._user_object_disk_id("u_1_mixed") == "u_1_Mixed"
+    assert object_server._user_object_disk_id("u_1_Mixed") == "u_1_Mixed"
+
+
+def test_destroying_through_an_alias_drops_the_shares_kept_under_the_files_name(box, monkeypatch):
+    """Simulates the case-insensitive resolution so this runs the same on
+    Linux: destroy `u_1_BOOK`, which there is users/1/book.py."""
+    import object_source
+
+    monkeypatch.setenv("DBBASIC_ENABLE_USER_SOURCE_WRITES", "true")
+    assert share()["status"] == 200
+    real_destroy = object_source.destroy_object_source
+
+    def destroy_ignoring_case(object_id, **kwargs):
+        return real_destroy(object_id=object_id.lower(), **kwargs)
+
+    monkeypatch.setattr(object_source, "destroy_object_source",
+                        lambda object_id, **kwargs: destroy_ignoring_case(object_id, **kwargs))
+
+    destroyed = call("DELETE", "/objects/u_1_BOOK?destroy=true", USER_1)
+
+    assert destroyed["status"] == 200, destroyed
+    assert object_user_shares.list_shares("u_1_book", base_dir=box) == []
+    created = call("POST", "/objects", USER_1,
+                   {"name": "book", "code": "def GET(request):\n    return {'new': 'private'}\n"})
+    assert created["status"] == 201, created
+    assert_stranger_404(call("GET", "/objects/u_1_book", USER_2))
+    assert_stranger_404(call("GET", "/objects/u_1_BOOK", USER_2), "u_1_BOOK")
+
+
+# Second review: one URL answers each caller differently, so no shared cache
+# may keep an answer.
+
+CACHED = '''
+def GET(request):
+    return {"content_type": "text/html", "body": "<p>hi</p>"}
+
+def POST(request):
+    return ({"status": 200}["status"], {"Cache-Control": "public, max-age=60, s-maxage=600", "Vary": "X-Nothing"}, "x")
+
+def PUT(request):
+    return {"rows": []}
+'''
+
+
+@pytest.mark.parametrize("viewer", [USER_1, USER_2, ADMIN])
+def test_no_user_object_answer_may_be_kept_by_a_shared_cache(box, viewer):
+    """The owner's answer has the phone numbers and is not sandboxed. A
+    proxy that cached it for the URL would serve it to the employee."""
+    (box.parent / "objects" / "users" / "1" / "cached.py").write_text(CACHED)
+    assert share(methods=["GET", "POST", "PUT"], target="/objects/u_1_cached?shares=true")["status"] == 200
+
+    html = headers_of(call("GET", "/objects/u_1_cached", viewer))
+    public = headers_of(call("POST", "/objects/u_1_cached", viewer, {}))
+    plain = headers_of(call("PUT", "/objects/u_1_cached", viewer, {}))
+
+    assert html["cache-control"] == ["private, no-store"]
+    assert plain["cache-control"] == ["private"]
+    for headers in (html, public, plain):
+        assert headers["vary"] == ["Cookie, Authorization"]
+        directives = [d.strip().split("=")[0] for d in headers["cache-control"][0].split(",")]
+        assert directives[0] == "private"
+        assert "public" not in directives and "s-maxage" not in directives

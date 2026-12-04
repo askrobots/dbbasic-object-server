@@ -34,10 +34,14 @@ sources), and refusing unknown ids would tell any signed-in user which ids
 exist. A share to an id nobody holds grants nothing until somebody does.
 
 ONE SPELLING PER OBJECT. ``u_01_book`` resolves to the same source file as
-``u_1_book``. A share is kept and looked up under the canonical id only
-(``u_<id without leading zeros>_<name>``); any other spelling is refused on
-write and is shared with nobody on read. Shares stored under an alias did
-not show in the owner's list of the object and outlived its destroy.
+``u_1_book``, and on a filesystem that ignores case so does ``u_1_BOOK``. A
+share is kept and looked up under one id only. This module refuses the
+leading-zero spellings itself (any id that is not ``u_<id without leading
+zeros>_<name>``) and matches ids as exact strings; it cannot see the
+filesystem, so the CALLER passes the id spelled as the source file is on
+disk (object_server._user_object_disk_id) and nothing else. Shares stored
+under an alias did not show in the owner's list of the object and outlived
+its destroy.
 
 BOUNDS. At most MAX_GRANTEES_PER_OBJECT grantees per object, and an owner has
 at most DBBASIC_USER_MAX_OBJECTS objects, so an owner's file is bounded. The
