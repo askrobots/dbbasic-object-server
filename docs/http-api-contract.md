@@ -4285,11 +4285,14 @@ walkthrough and the field-hiding pattern:
 [user-object-sharing.md](user-object-sharing.md).
 
 Sharing is off unless `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`. While it
-is off no share is honoured on any route and these routes do not exist:
-`shares` is an ordinary query key the object receives. With it on,
-`?shares=true` on a user object is the share list; on a system object the
-key is never intercepted. The id must be the object's own spelling
-(`u_1_x`, not `u_01_x`): the alias is `400` here and is shared with nobody.
+is off no share is honoured on any route and `PUT` is not a share route
+(`shares` is an ordinary query key the object receives); `GET` and `DELETE`
+still answer the owner and the operator, so shares can be read and taken
+back. On a system object the key is never intercepted. The id must be the
+object's own spelling, the name of its source file as `GET /objects` lists
+it (`u_1_x`; not `u_01_x`, and not `u_1_X` where the filesystem ignores
+case): another spelling is `400` naming the right id, and is shared with
+nobody.
 
 `PUT` shares the object with one user, or replaces that user's methods:
 
@@ -4310,6 +4313,7 @@ key is never intercepted. The id must be the object's own spelling
 {
   "status": "ok",
   "object_id": "u_1_appointments",
+  "sharing_enabled": true,
   "share": {"user_id": "2", "methods": ["GET", "POST"], "granted_at": "2026-12-04T10:00:00.000000Z", "granted_by": "1"},
   "shares": [
     {"user_id": "2", "methods": ["GET", "POST"], "granted_at": "2026-12-04T10:00:00.000000Z", "granted_by": "1"}
@@ -4349,7 +4353,9 @@ user it is shared with, an execution error's text is replaced by
 `correlation_id` unchanged). Earlier releases served the operator a
 customer's page unsandboxed.
 
-**A user object and any caller, its owner included:** a `set_cookie` naming
+**A user object and any caller, its owner included:** the response carries
+`cache-control: private` (plus the object's own directives other than
+`public` and `s-maxage`) and `vary: Cookie, Authorization`; a `set_cookie` naming
 `dbbasic_session`, `dbbasic_visitor` or `session_id` is dropped, those
 cookies are never in `_cookies`, and `_path`, `_cookies`, `_headers` and
 `_raw_body` sent by the caller are removed from the request (only the site

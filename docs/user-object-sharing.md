@@ -70,6 +70,12 @@ Build the answer from the fields you mean to show, as above. Do not start
 from the full row and delete the secret fields: a field you add later would
 then be shown until you remember to delete it too.
 
+If your object returns an HTML page, escape everything the other person
+can send before you put it into the page (`html.escape(value)`), including
+what they sent earlier and you stored. Your own view of your object is not
+sandboxed, so a script they managed to store would run in your browser with
+your session.
+
 Do not put a hidden value into anything else you return either: an error
 message of your own, a count, a link. When your code raises an exception,
 the server does not show its text to the other person (they get
@@ -91,6 +97,7 @@ Content-Type: application/json
 {
   "status": "ok",
   "object_id": "u_1_appointments",
+  "sharing_enabled": true,
   "share": {"user_id": "2", "methods": ["GET"], "granted_at": "2026-12-04T10:00:00.000000Z", "granted_by": "1"},
   "shares": [
     {"user_id": "2", "methods": ["GET"], "granted_at": "2026-12-04T10:00:00.000000Z", "granted_by": "1"}
@@ -137,10 +144,12 @@ takes the share away (`"revoked": true`, or `false` when there was none).
 The user's next request gets `404`. Destroying the object removes all its
 shares, so an object created later under the same name starts unshared.
 
-Use the object's own id in these requests. `u_01_appointments` reaches the
-same object as `u_1_appointments` for its owner, but shares are kept under
-`u_1_appointments` only: the other spelling is refused here (`400`) and is
-shared with nobody.
+Use the object's own id in these requests: the one `GET /objects` lists,
+which is the name of its source file. `u_01_appointments` reaches the same
+object as `u_1_appointments` for its owner, and on a server whose
+filesystem ignores upper and lower case so does `u_1_Appointments`. Shares
+are kept under the file's own spelling only: any other spelling is refused
+here (`400`, naming the right id) and is shared with nobody.
 
 ## Reference
 
@@ -242,6 +251,11 @@ a site route alike:
 
 And for every caller, the owner included:
 
+- Every answer is sent with `Cache-Control: private` (the object's own
+  `no-store` or `max-age` is kept; `public` and `s-maxage` are removed) and
+  `Vary: Cookie, Authorization`. One address gives each caller a different
+  answer, so a cache in front of the box must never keep the owner's answer
+  and hand it to someone else.
 - A user object can never set the session cookie (`dbbasic_session`), the
   analytics visitor cookie or a cookie named `session_id`, and is never
   told them.
@@ -347,17 +361,20 @@ silently emptied.
 `DBBASIC_ENABLE_USER_OBJECT_SHARING` unset or `false`:
 
 - no share is honoured: every route answers as if none existed;
-- the share routes do not exist: `?shares=true` is an ordinary query key
-  again, passed to the object like any other, exactly as before sharing
-  was added.
+- nothing can be shared: `PUT ?shares=true` is not a share route, and the
+  `shares` key is passed to the object like any other, exactly as before
+  sharing was added;
+- the owner and the operator can still read the list
+  (`GET ?shares=true`, with `"sharing_enabled": false`) and take shares
+  back (`DELETE ?shares=true&user_id=N`).
 
 Stored shares are kept while it is off and work again when it is switched
-back on. To start clean instead, remove the `object_shares` directory
-while it is off. Destroying an object removes its shares either way.
+back on, which is why reading and revoking stay available. Destroying an
+object removes its shares either way.
 
-With sharing on, `?shares=true` on a **user** object is the share list and
-no longer reaches the object's code. A system object's `shares` query key
-is never touched.
+On a **user** object, `GET` and `DELETE` with `?shares=true` are always the
+share list, and with sharing on so is `PUT`; they do not reach the object's
+code. A system object's `shares` query key is never touched.
 
 ### Upgrading
 
@@ -375,6 +392,11 @@ Three things change on every box, whatever the switch says (see
   `session_id`, and is no longer told a `session_id` cookie; `_path`,
   `_cookies`, `_headers` and `_raw_body` sent by the caller to a user
   object are dropped.
+- Every user object answer carries `Cache-Control: private` and
+  `Vary: Cookie, Authorization`; an object that asked for `public` or
+  `s-maxage` caching no longer gets it.
+- `GET` and `DELETE /objects/u_<id>_<name>?shares=true` are the share list
+  for the owner and the operator, even with sharing off.
 - One refusal message: a `site_routes` / `site_hosts` record that names an
   object its writer may not publish now says
   `"... which you may not put on a URL ..."`. The status (`403`), `code`
