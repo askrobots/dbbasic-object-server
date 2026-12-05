@@ -138,6 +138,9 @@ NEUTRAL = frozenset({
     "in_locked_check",
     "recompute_computed_fields",
     "committed_prefix_len",
+    # A records file's column names, from its header line: no row is read
+    # (the configuration warnings ask which fields a collection holds).
+    "stored_field_names",
 })
 RECORD_IO = READERS | WRITERS
 
