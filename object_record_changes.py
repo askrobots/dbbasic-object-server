@@ -114,7 +114,12 @@ def build_record_change(
     """The entry append_record_change would store, without storing it. The
     replication journal carries it, so it is built before the data write
     and written (write_record_change) after, where it always was."""
-    record_changes_file(collection)  # the same collection-name check
+    # The name check only: record_changes_file (two resolve() calls) runs
+    # once, when the entry is written, as it did before this was split out.
+    if not object_collections.validate_collection_name(collection):
+        raise object_collections.InvalidCollectionNameError(
+            f"Invalid collection name: {collection}"
+        )
     if not object_records.validate_record_id(record_id):
         raise object_records.InvalidRecordIdError(f"Invalid record id: {record_id}")
     if action not in VALID_ACTIONS:

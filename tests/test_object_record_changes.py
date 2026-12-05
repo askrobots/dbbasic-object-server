@@ -124,3 +124,22 @@ def test_record_changes_ignore_corrupt_lines(tmp_path):
     assert payload["changes"] == [
         {"action": "create", "collection": "contacts", "record_id": "c1"}
     ]
+
+
+def test_build_record_change_checks_the_name_without_resolving_paths(monkeypatch):
+    # Building an entry is on every write's path: it checks the name only,
+    # and resolves no change-log path (that is the write's job, once).
+    def no_path(*_args, **_kwargs):
+        raise AssertionError("build_record_change resolved the change-log path")
+
+    monkeypatch.setattr(object_record_changes, "record_changes_file", no_path)
+    entry = object_record_changes.build_record_change(
+        collection="contacts", record_id="c1", action="create",
+        before=None, after={"id": "c1"}, actor="admin",
+    )
+    assert entry["collection"] == "contacts"
+    with pytest.raises(object_collections.InvalidCollectionNameError):
+        object_record_changes.build_record_change(
+            collection="../x", record_id="c1", action="create",
+            before=None, after={"id": "c1"}, actor="admin",
+        )
