@@ -2228,6 +2228,291 @@ def process_connectors(*, base_dir: Path | str = "data") -> dict | None:
 
 # --- Main ---
 
+def _primary_passes(base_dir, runtime, loop: "DaemonLoop") -> float:
+    """Every pass, in order: a primary, or a box with replication off. This
+    is the loop body main() ran before followers existed, moved here
+    unchanged so a test can pin it (tests/test_replication_daemon.py).
+    Returns the moment main() sleeps from, as before."""
+    if runtime is not None:
+        try:
+            process_scheduler(runtime)
+        except Exception as e:
+            log(f"Scheduler error: {e}", 'ERROR')
+
+        try:
+            process_queue(runtime)
+        except Exception as e:
+            log(f"Queue error: {e}", 'ERROR')
+
+        try:
+            process_events(runtime)
+        except Exception as e:
+            log(f"Events error: {e}", 'ERROR')
+
+    try:
+        cleanup_ratelimit(base_dir=base_dir)
+    except Exception as e:
+        log(f"Cleanup error: {e}", 'ERROR')
+
+    try:
+        process_compactions(base_dir=base_dir)
+    except Exception as e:
+        log(f"Compaction error: {e}", 'ERROR')
+
+    try:
+        process_replication_prune(base_dir=base_dir)
+    except Exception as e:
+        log(f"Replication prune error: {e}", 'ERROR')
+
+    try:
+        process_stale_transitions(base_dir=base_dir)
+    except Exception as e:
+        log(f"Auto-transition error: {e}", 'ERROR')
+
+    try:
+        process_rollups(base_dir=base_dir)
+    except Exception as e:
+        log(f"Rollup error: {e}", 'ERROR')
+
+    try:
+        process_materializations(base_dir=base_dir)
+    except Exception as e:
+        log(f"Materialize error: {e}", 'ERROR')
+
+    try:
+        process_notifications(base_dir=base_dir)
+    except Exception as e:
+        log(f"Notify error: {e}", 'ERROR')
+
+    try:
+        object_change_dispatch.dispatch_pending(base_dir=base_dir)
+    except Exception as e:
+        log(f"Change dispatch error: {e}", 'ERROR')
+
+    try:
+        process_email_outbox(base_dir=base_dir)
+    except Exception as e:
+        log(f"Email error: {e}", 'ERROR')
+
+    try:
+        process_connectors(base_dir=base_dir)
+    except Exception as e:
+        log(f"Connectors error: {e}", 'ERROR')
+
+    try:
+        process_analytics_retention(base_dir=base_dir)
+    except Exception as e:
+        log(f"Analytics retention error: {e}", 'ERROR')
+
+    try:
+        process_change_log_retention(base_dir=base_dir)
+    except Exception as e:
+        log(f"Change log retention error: {e}", 'ERROR')
+
+    try:
+        process_restore_point_retention(base_dir=base_dir)
+    except Exception as e:
+        log(f"Restore point retention error: {e}", 'ERROR')
+
+    try:
+        process_scheduled_backup(base_dir=base_dir)
+    except Exception as e:
+        log(f"Scheduled backup error: {e}", 'ERROR')
+
+    try:
+        process_attention(base_dir=base_dir)
+    except Exception as e:
+        log(f"Attention error: {e}", 'ERROR')
+
+    now = time.time()
+    if now - loop.last_event_cleanup >= EVENT_CLEANUP_INTERVAL_SECONDS:
+        loop.last_event_cleanup = now
+        try:
+            cleanup_events(base_dir=base_dir)
+        except Exception as e:
+            log(f"Event cleanup error: {e}", 'ERROR')
+    return now
+
+
+# --- a follower box (object_replication, replication plan phase 5) ----------------------
+#
+# On a follower the daemon runs: the heartbeat, the pull pass, the digest
+# pass and cleanup_ratelimit (plus sync_attention, the divergence's third
+# record). Every other pass is skipped: the scheduler, the queue, events,
+# change dispatch, auto-transitions, rollups, materializations,
+# notifications, mail, connectors, compaction, the journal prune, the
+# retention passes, scheduled backups and the attention providers. Their
+# work is the primary's, and its results arrive as entries; run here too,
+# each would happen twice (a second email, a second handler, a rollup
+# written over a followed collection), or be refused as a follower write.
+# The boot banner and GET /daemon/status say "follower: reactions off".
+
+REPLICATION_DIGEST_INTERVAL_ENV = "DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS"
+_DEFAULT_REPLICATION_DIGEST_INTERVAL = 300
+# Pages per pull_once call. The pull pass calls again while the primary says
+# there is more, beating the heartbeat between calls, up to
+# FOLLOWER_PULL_CALLS per pass so the other passes still run while a
+# follower catches up on a long journal.
+FOLLOWER_PULL_PAGES = 20
+FOLLOWER_PULL_CALLS = 50
+
+FOLLOWER_PASSES = ("_beat", "process_follower_pull", "process_follower_digest",
+                   "cleanup_ratelimit", "sync_attention")
+
+
+class DaemonLoop:
+    """What one daemon process remembers between passes."""
+
+    def __init__(self) -> None:
+        self.last_event_cleanup = 0.0
+        self.last_digest = 0.0
+        # Entries were stored since the last digest: the next idle pull
+        # (caught up, nothing new) runs the digest pass.
+        self.digest_after_catch_up = False
+        self.last_pull_state: str | None = None
+
+
+def follower_banner(primary: str) -> str:
+    return (f"Follower: reactions off -- following {primary}; this daemon runs only its "
+            f"heartbeat, the pull, the digest pass (every {_digest_interval()}s and when idle "
+            "after catching up) and the rate-limit cleanup")
+
+
+def _digest_interval() -> int:
+    return max(1, _env_int(REPLICATION_DIGEST_INTERVAL_ENV, _DEFAULT_REPLICATION_DIGEST_INTERVAL))
+
+
+def _follower_settings_or_exit():
+    """object_replication.follower_settings for this box at start, or None
+    (not a follower). A follower setting that is wrong stops the daemon,
+    named, as journal.settings does."""
+    import object_replication
+
+    try:
+        return object_replication.follower_settings()
+    except object_replication_journal.ReplicationConfigError as exc:
+        print(f"Refusing to start: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def run_passes(base_dir, runtime, loop: DaemonLoop, *, follower: bool | None = None) -> float:
+    """One poll: the heartbeat, then a follower's passes or every pass.
+    Returns the moment the passes ended (main sleeps from it)."""
+    if follower is None:
+        import object_replication
+
+        follower = object_replication.configured()
+    _beat(base_dir)
+    if not follower:
+        return _primary_passes(base_dir, runtime, loop)
+    try:
+        pulled = process_follower_pull(base_dir=base_dir, loop=loop)
+    except Exception as e:
+        log(f"Replication pull error: {e}", 'ERROR')
+        pulled = []
+    try:
+        process_follower_digest(base_dir=base_dir, loop=loop, pulled=pulled)
+    except Exception as e:
+        log(f"Replication digest error: {e}", 'ERROR')
+    try:
+        cleanup_ratelimit(base_dir=base_dir)
+    except Exception as e:
+        log(f"Cleanup error: {e}", 'ERROR')
+    try:
+        sync_attention(base_dir=base_dir)
+    except Exception as e:
+        log(f"Replication attention error: {e}", 'ERROR')
+    return time.time()
+
+
+def process_follower_pull(*, base_dir: Path | str = "data", loop: DaemonLoop | None = None,
+                          transport=None, now: float | None = None) -> list[dict]:
+    """The pull pass: object_replication.pull_once, which honours
+    follower.json's backoff (next_attempt_at) and does nothing while the
+    pull is stopped; called again at once while it says ``more`` (the
+    primary's has_more outlasted its pages), up to FOLLOWER_PULL_CALLS.
+    Logs what was stored and each change of state, not every quiet pass.
+    Returns each call's summary."""
+    import object_replication
+
+    summaries: list[dict] = []
+    for _call in range(FOLLOWER_PULL_CALLS):
+        summary = object_replication.pull_once(base_dir, transport=transport, now=now,
+                                               max_pages=FOLLOWER_PULL_PAGES)
+        summaries.append(summary)
+        if not summary.get("more") or not _running:
+            break
+        _beat(base_dir)
+    applied = sum(int(s.get("applied") or 0) for s in summaries)
+    last = summaries[-1]
+    if applied or any(s.get("reseeded") for s in summaries):
+        log(f"Replication: stored {applied} entr{'y' if applied == 1 else 'ies'}"
+            + (" after a reseed" if any(s.get("reseeded") for s in summaries) else "")
+            + f"; at seq {last.get('seq')}")
+    state = last.get("state")
+    if loop is not None and state and state != loop.last_pull_state and not last.get("waited"):
+        if loop.last_pull_state is not None or state != object_replication.STATE_OK:
+            detail = object_replication.follower_status(base_dir).get("last_error")
+            log(f"Replication: follower {state}" + (f" ({detail})" if detail else ""),
+                'INFO' if state == object_replication.STATE_OK else 'WARN')
+        loop.last_pull_state = state
+    return summaries
+
+
+def process_follower_digest(*, base_dir: Path | str = "data", loop: DaemonLoop,
+                            pulled: list[dict] | None = None, transport=None,
+                            now: float | None = None) -> dict | None:
+    """The digest pass (object_replication.digest_once): every
+    DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS (default 300), and when
+    idle after catching up -- a pull stored entries, and a later one found
+    nothing new -- at most once per interval or 30 s, whichever is shorter.
+    Only while the follower is ok. Returns digest_once's answer, or None
+    when it was not due."""
+    import object_replication
+
+    moment = time.time() if now is None else now
+    pulled = pulled or []
+    if any(s.get("applied") or s.get("reseeded") for s in pulled):
+        loop.digest_after_catch_up = True
+    last = pulled[-1] if pulled else None
+    idle = (last is not None and last.get("state") == object_replication.STATE_OK
+            and not last.get("applied") and not last.get("more")
+            and not last.get("waited") and not last.get("busy"))
+    interval = _digest_interval()
+    since = moment - loop.last_digest
+    due = since >= interval or (loop.digest_after_catch_up and idle
+                                and since >= min(interval, 30))
+    if not due:
+        return None
+    state = object_replication.read_follower_state(base_dir) or {}
+    if state.get("state") != object_replication.STATE_OK:
+        return None
+    loop.last_digest = moment
+    result = object_replication.digest_once(base_dir, transport=transport, now=moment)
+    if result.get("busy"):
+        loop.last_digest = 0.0
+        return result
+    loop.digest_after_catch_up = False
+    if result.get("diverged"):
+        divergence = result["diverged"]
+        log(f"Replication: the digest of {divergence.get('stream')} differs from the "
+            "primary's; the follower is stopped until a reseed is asked for", 'ERROR')
+    elif result.get("error"):
+        log(f"Replication digest: {result['error']}", 'WARN')
+    return result
+
+
+def sync_attention(*, base_dir: Path | str = "data") -> str | None:
+    """object_replication.sync_attention: one attention item while the
+    follower is stopped by a divergence, none otherwise."""
+    import object_replication
+
+    outcome = object_replication.sync_attention(base_dir)
+    if outcome:
+        log(f"Replication: attention item {outcome}")
+    return outcome
+
+
 def shutdown(signum, frame):
     global _running
     log("Shutting down...")
@@ -2288,6 +2573,8 @@ def main():
         print(f"Refusing to start: {_exc}", file=sys.stderr)
         raise SystemExit(2)
 
+    follower = _follower_settings_or_exit()
+
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
 
@@ -2319,6 +2606,8 @@ def main():
               f"collections {', '.join(sorted(_replication.collections))}")
         for _warning in object_replication_journal.settings_warnings(base_dir, roots=_object_roots()):
             print(f"Replication WARNING: {_warning}", file=sys.stderr)
+    if follower is not None:
+        print(follower_banner(follower.primary))
     print(f"Compaction interval: {_env_int(COMPACTION_INTERVAL_SECONDS_ENV, _DEFAULT_COMPACTION_INTERVAL_SECONDS)}s")
     _startup_rules = auto_transition_rules_from_env()
     print(
@@ -2366,7 +2655,10 @@ def main():
     # weeks later as invoices that never flipped to paid.
     try:
         _reactions = object_daemon_status.reactions_status(base_dir=base_dir)
-        if not _reactions["problems"]:
+        if follower is not None:
+            print(f"Reactions: {object_daemon_status.FOLLOWER_REACTIONS_OFF} (they run on the "
+                  "primary; their results arrive as entries)")
+        elif not _reactions["problems"]:
             print("Reactions: every installed handler and schedule can run")
         else:
             print("Reactions: NOT ALL RUNNING")
@@ -2436,108 +2728,10 @@ def main():
         runtime = _NativeRuntime()
     else:
         runtime = None
-    last_event_cleanup = 0.0
+    loop = DaemonLoop()
 
     while _running:
-        _beat(base_dir)
-        if runtime is not None:
-            try:
-                process_scheduler(runtime)
-            except Exception as e:
-                log(f"Scheduler error: {e}", 'ERROR')
-
-            try:
-                process_queue(runtime)
-            except Exception as e:
-                log(f"Queue error: {e}", 'ERROR')
-
-            try:
-                process_events(runtime)
-            except Exception as e:
-                log(f"Events error: {e}", 'ERROR')
-
-        try:
-            cleanup_ratelimit(base_dir=base_dir)
-        except Exception as e:
-            log(f"Cleanup error: {e}", 'ERROR')
-
-        try:
-            process_compactions(base_dir=base_dir)
-        except Exception as e:
-            log(f"Compaction error: {e}", 'ERROR')
-
-        try:
-            process_replication_prune(base_dir=base_dir)
-        except Exception as e:
-            log(f"Replication prune error: {e}", 'ERROR')
-
-        try:
-            process_stale_transitions(base_dir=base_dir)
-        except Exception as e:
-            log(f"Auto-transition error: {e}", 'ERROR')
-
-        try:
-            process_rollups(base_dir=base_dir)
-        except Exception as e:
-            log(f"Rollup error: {e}", 'ERROR')
-
-        try:
-            process_materializations(base_dir=base_dir)
-        except Exception as e:
-            log(f"Materialize error: {e}", 'ERROR')
-
-        try:
-            process_notifications(base_dir=base_dir)
-        except Exception as e:
-            log(f"Notify error: {e}", 'ERROR')
-
-        try:
-            object_change_dispatch.dispatch_pending(base_dir=base_dir)
-        except Exception as e:
-            log(f"Change dispatch error: {e}", 'ERROR')
-
-        try:
-            process_email_outbox(base_dir=base_dir)
-        except Exception as e:
-            log(f"Email error: {e}", 'ERROR')
-
-        try:
-            process_connectors(base_dir=base_dir)
-        except Exception as e:
-            log(f"Connectors error: {e}", 'ERROR')
-
-        try:
-            process_analytics_retention(base_dir=base_dir)
-        except Exception as e:
-            log(f"Analytics retention error: {e}", 'ERROR')
-
-        try:
-            process_change_log_retention(base_dir=base_dir)
-        except Exception as e:
-            log(f"Change log retention error: {e}", 'ERROR')
-
-        try:
-            process_restore_point_retention(base_dir=base_dir)
-        except Exception as e:
-            log(f"Restore point retention error: {e}", 'ERROR')
-
-        try:
-            process_scheduled_backup(base_dir=base_dir)
-        except Exception as e:
-            log(f"Scheduled backup error: {e}", 'ERROR')
-
-        try:
-            process_attention(base_dir=base_dir)
-        except Exception as e:
-            log(f"Attention error: {e}", 'ERROR')
-
-        now = time.time()
-        if now - last_event_cleanup >= EVENT_CLEANUP_INTERVAL_SECONDS:
-            last_event_cleanup = now
-            try:
-                cleanup_events(base_dir=base_dir)
-            except Exception as e:
-                log(f"Event cleanup error: {e}", 'ERROR')
+        now = run_passes(base_dir, runtime, loop, follower=follower is not None)
 
         # Sleep in small increments for responsive shutdown
         deadline = now + args.interval

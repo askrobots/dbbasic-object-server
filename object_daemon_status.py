@@ -33,6 +33,10 @@ DAEMON_HEARTBEAT_NAME = ".daemon_heartbeat"
 DAEMON_HEARTBEAT_EVERY = 30
 # A heartbeat older than this means no daemon is running here now.
 DAEMON_STALE_AFTER_SECONDS = 600
+# What the boot banner and GET /daemon/status say on a follower box, whose
+# daemon runs only the heartbeat, the pull, the digest pass and the
+# rate-limit cleanup (object_daemon.run_passes).
+FOLLOWER_REACTIONS_OFF = "follower: reactions off"
 
 
 def daemon_status(
@@ -202,7 +206,22 @@ def reactions_status(
             "fix": "run `python object_daemon.py` as a service alongside the server",
         })
 
-    return {
+    follower = _follower_of()
+    if follower is not None:
+        # Nothing reacts on a follower, by design: the primary runs every
+        # handler and schedule, and their results arrive as entries. So
+        # "handlers inert" and the like are not problems here; that nothing
+        # pulls is.
+        problems = []
+        if not daemon_running:
+            seen = ("no daemon has ever run against this data dir" if last_seen is None
+                    else f"the daemon was last seen {current - last_seen}s ago")
+            problems.append({
+                "id": "daemon_not_running", "severity": "error",
+                "impact": f"this follower's pull needs the daemon, and {seen}",
+                "fix": "run `python object_daemon.py` as a service alongside the server",
+            })
+    answer: dict[str, Any] = {
         "status": "degraded" if any(p["severity"] == "error" for p in problems) else "ok",
         "handlers": {
             "objects": len(handler_ids),
@@ -221,6 +240,22 @@ def reactions_status(
         },
         "problems": problems,
     }
+    if follower is not None:
+        # Only on a follower: elsewhere the answer is what it always was.
+        answer["follower"] = {"reactions": "off", "message": FOLLOWER_REACTIONS_OFF,
+                              "primary": follower}
+    return answer
+
+
+def _follower_of() -> str | None:
+    """The primary's URL when this box is a follower (object_replication),
+    else None. Never raises: a status read must not."""
+    try:
+        import object_replication
+
+        return object_replication.primary_url() if object_replication.configured() else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _task_names(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
