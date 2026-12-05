@@ -35,7 +35,7 @@ column), requests are refused and nothing is revoked, and the startup
 check that revokes stale tokens holds back when the list is empty or it
 would revoke more than half of them. Trust rests on the DNS app's own rules
 for who may create records and set owners; docs/device-tokens.md says so.
-(3823e62, 794c750, cb41aab, 77eb68d)
+(3823e62, 794c750, cb41aab, 77eb68d, e7be709)
 
 ### Rules that save cleanly but don't do what the owner meant now say so
 
