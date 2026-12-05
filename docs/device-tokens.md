@@ -184,7 +184,12 @@ left out of portable backups. Columns: `seq`, `token_hash` (`sha256:<hex>`),
 
 - Revoked rows are kept as tombstones.
 - `seq` is a per-store number bumped on every change (issue, revoke,
-  last-used), so a later replication step can send "every row after seq N".
+  last-used). It is local to this box.
 - `last_used_at` is written at most once an hour per token.
+- With replication on and `@device_tokens` named in
+  `DBBASIC_REPLICATION_COLLECTIONS`, every issue and revoke is also written to
+  the replication journal: the hash, name, owner, `created_at` and
+  `revoked_at` of each changed row, never the raw token, `last_used_at` or
+  `seq` (see `docs/durability-and-recovery.md`).
 
 There is nothing to do on upgrade: the file is created by the first issue.

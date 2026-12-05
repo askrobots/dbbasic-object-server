@@ -4985,8 +4985,8 @@ script replays the log.
 
 ## The replication journal (off by default; being built)
 
-Replication between boxes is being built in phases; the first phase, the
-journal it reads from, is in place and **off** unless
+Replication between boxes is being built in phases; the journal it reads
+from is in place and **off** unless
 `DBBASIC_ENABLE_REPLICATION=true`. Off, nothing changes: no
 `data/replication/` directory is made and every data file is written byte for
 byte as before.
@@ -5029,10 +5029,36 @@ one entry, and `tests/test_replication_write_paths.py` pins every function
 that writes a records file. `data/replication/` is never in a backup and
 never restored; a restore that changes a journalled collection starts a new
 epoch before its first change and another at its end. A restore killed in
-between is finished at the next server start, and an epoch marker lost
-between `state.json` and the journal is written by the next write.
-`scripts/test_replication.sh` drives every write path in Docker and replays
-the journal into an empty directory to prove it holds every change.
+between is finished by the next write to a journalled collection (or the
+next server start, whichever comes first), and an epoch marker lost between
+`state.json` and the journal is written by the next write.
+
+**Device tokens.** Naming `@device_tokens` in
+`DBBASIC_REPLICATION_COLLECTIONS` journals the device-token store too: issuing
+and revoking a token append one entry per changed row, journal first, under
+the store's write lock. An entry carries the token's hash, name, owner,
+creation time and revocation time; never the raw token, and never
+`last_used_at` (recording a token's use writes no entry).
+
+**Bounds.** The journal is a series of segment files, each named by its first
+entry's number. A segment past `DBBASIC_REPLICATION_SEGMENT_BYTES` (default
+8 MiB) is closed and the next write starts a new one. On the primary, the
+daemon deletes whole oldest segments while the journal is bigger than
+`DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` (default 256 MiB), at most once per
+`DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS` (default 60). It never deletes
+the segment being written, and never one a crashed write may still need to
+be checked against: a collection whose newest change might not have
+reached its file is checked under its own lock first and given a `settled`
+marker in the journal; if that cannot be done, the old segment is kept and
+the journal grows past its bound (it never refuses a write). A follower
+whose position was pruned away is told so and must copy the data afresh.
+`journal/index.json` remembers each collection's newest entry in the closed
+segments, so a process starting cold reads the open segment and one line,
+not the whole journal; it is rebuilt if lost.
+
+`scripts/test_replication.sh` drives every write path in Docker with a small
+bound, so segments are pruned during the run, and replays the journal from
+snapshots taken along the way to prove it holds every change since each.
 
 ## How we test durability
 
