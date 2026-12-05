@@ -44,6 +44,16 @@ THIRD_URL = "https://third.test"
 # --- helpers --------------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _environment_restored():
+    """Box.active() swaps os.environ; two threads doing it at once (the
+    in-flight pull test) can leave one box's settings behind."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
 def caught_up(primary, follower, *ids):
     for record_id in ids:
         write_note(primary, record_id)
@@ -982,3 +992,30 @@ def test_promote_fence_rejoin_over_http(boxes):
     status, _h, rejoined = primary.call("POST", "/admin/replication/rejoin",
                                         {"primary": NEW_URL})
     assert status == 202 and rejoined["role"] == "follower"
+
+
+def test_a_rejoined_box_follows_only_the_primary_it_was_rejoined_to(boxes, tmp_path):
+    """A daemon still running with the old setting must not pull from the
+    old primary (with the new key, or taking its entries), nor quietly undo
+    the rejoin; a start with the old setting is refused, naming the new."""
+    primary, follower = boxes
+    third = new_follower(tmp_path, "third", primary, url=PRIMARY_URL)
+    caught_up(primary, follower, "a1")
+    assert pull(primary, third)["state"] == "ok"
+    promote(follower)
+    as_primary(follower)
+    with third.active():
+        replication.rejoin(third.data, NEW_URL)
+    write_note(primary, "old-epoch")  # the old box, still up somewhere
+    log: list = []
+    result = pull(primary, third, transport=transport_to(primary, third.key, log))
+    assert result["state"] == replication.STATE_MISCONFIGURED and log == []
+    assert journal.read_state(third.data)["primary"] == NEW_URL
+    assert "old-epoch" not in ids(third)
+    with third.active():
+        refusal = object_server._check_replication_settings()
+    assert refusal and f"{replication.FOLLOWER_OF_ENV}={NEW_URL}" in refusal
+    third.env[replication.FOLLOWER_OF_ENV] = NEW_URL
+    give_key(follower, third)
+    assert pull(follower, third)["state"] == "ok"
+    assert "rejoined_to" not in journal.read_state(third.data)
