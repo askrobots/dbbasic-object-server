@@ -220,7 +220,7 @@ long as its slowest lane instead of the sum. The runners are named in a file out
 exactly as above. One line each, `#` for comments:
 
 ```
-# runner NAME DESTINATION [SSH OPTIONS...]   (options are split on spaces; a leading ~/ is expanded)
+# runner NAME DESTINATION [SSH OPTIONS...]   (NAME: letters, digits, _; options are split on spaces; a leading ~/ is expanded)
 runner big   ci@runner-a.example -p 2222 -i ~/.ssh/ci_key -o IdentitiesOnly=yes
 runner small ci@runner-b.example -p 2222 -i ~/.ssh/ci_key -o IdentitiesOnly=yes
 # lane LANE RUNNER
@@ -257,6 +257,11 @@ What the gate guarantees about a remote lane:
 - **Same logs.** The lane's log streams into `<lane>.log` as it runs; afterwards its own log
   directories (`versions/`, `linux/`, `replication/`) are copied back into the same layout, with the
   runner's paths in the log rewritten to the local ones. The summary row says `(runner NAME)`.
+- **The runner is not trusted with this machine.** The log archive is checked whole before anything
+  is written (`scripts/gate_take_logs.py`, run with this machine's `python3`): only directories and
+  regular files within what the lane writes; a symlink, hard link, device, `..` or any other path
+  refuses the archive and fails the lane. What a runner sends is printed without control
+  characters. The destination may not start with `-` and is passed after `--`.
 - **Stopping.** preflight runs first, alone; the remote lanes start when it is done. Without
   `--keep-going`, the first failure stops the remote lanes still running (`STOPPED` in the summary)
   and starts nothing new; a lane already running here finishes. Stopping the gate (Ctrl-C) stops

@@ -304,8 +304,11 @@ EOF
     case "$kw" in
       ''|'#'*) continue;;
       runner)
-        case "$a" in ''|*[!A-Za-z0-9_-]*) CONFIG_ERR="$RUNNERS_FILE line $n: a runner name is letters, digits, - and _ (got: ${a:-nothing})"; return;; esac
+        # Only [A-Za-z0-9_]: names become variable names, and "a-b" and "a_b"
+        # would otherwise share one runner's settings.
+        case "$a" in ''|*[!A-Za-z0-9_]*) CONFIG_ERR="$RUNNERS_FILE line $n: a runner name is letters, digits and _ (got: ${a:-nothing})"; return;; esac
         [ -n "$b" ] || { CONFIG_ERR="$RUNNERS_FILE line $n: runner $a has no ssh destination"; return; }
+        case "$b" in -*) CONFIG_ERR="$RUNNERS_FILE line $n: runner $a: the destination may not start with - (got: $b)"; return;; esac
         # shellcheck disable=SC2086
         in_list "$a" $RUNNER_NAMES && { CONFIG_ERR="$RUNNERS_FILE line $n: runner $a is named twice"; return; }
         RUNNER_NAMES="$RUNNER_NAMES $a"
@@ -438,22 +441,32 @@ ssh_to() {   # ssh_to RUNNER [-n] COMMAND: run COMMAND on the runner (-n: stdin 
 $(ssh_args "$r")
 EOF
   [ "${1:-}" = -n ] && { a+=(-n); shift; }
-  ssh "${a[@]}" "$(rget "$r" dest)" "$@"
+  ssh "${a[@]}" -- "$(rget "$r" dest)" "$@"
 }
 RDIR() { printf 'gate-runs/run-%s' "$RUN_ID"; }
+# What a runner sends is printed here only without control characters (an
+# escape sequence in a log could rewrite the terminal); tab and newline stay.
+clean_text() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 
 setup_runner() {   # copy the runner script, check git and docker, push the commits
   local r="$1" out rc
   out="$(ssh_to "$r" "mkdir -p $(RDIR) && cat > $(RDIR)/gate_runner.sh && bash $(RDIR)/gate_runner.sh probe && bash $(RDIR)/gate_runner.sh prepare $RUN_ID" \
          < "$REPO/scripts/gate_runner.sh" 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1) (ssh exit $rc)"
+    echo "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1 | clean_text) (ssh exit $rc)"
     return 1
   fi
-  out="$(GIT_SSH_COMMAND="ssh $(ssh_args "$r" | tr '\n' ' ')" \
+  # git runs GIT_SSH_COMMAND through sh: each option is quoted, so the push
+  # and ssh_to pass ssh the same words. Only this run's refs are written: two
+  # gates pushing one shared ref at once could fail to lock it.
+  local cmd="ssh" w
+  while IFS= read -r w; do cmd="$cmd $(printf '%q' "$w")"; done <<EOF
+$(ssh_args "$r")
+EOF
+  out="$(GIT_SSH_COMMAND="$cmd" \
          git -C "$REPO" push -q "$(rget "$r" dest):gate-runs/repo.git" \
-           "+$SHA:refs/gate/runs/$RUN_ID/commit" "+$HEAD_SHA:refs/gate/runs/$RUN_ID/harness" "+$SHA:refs/gate/last" 2>&1)" || {
-    echo "could not push $SHORT to it: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -1)"
+           "+$SHA:refs/gate/runs/$RUN_ID/commit" "+$HEAD_SHA:refs/gate/runs/$RUN_ID/harness" 2>&1)" || {
+    echo "could not push $SHORT to it: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -1 | clean_text)"
     return 1
   }
 }
@@ -468,12 +481,25 @@ remote_lane() {   # remote_lane LANE: runs in the background, output to the lane
     [ "$lane" = replication ] && echo ${GATE_REPLICATION_SCENARIOS:-H0})" &
   echo $! > "$STATE/$lane.ssh"
   wait $!; rc=$?
-  # The lane's own log directories, into the same layout as a local run (a
-  # failed copy is noted in the log, after the runner's last line).
-  if ! ssh_to "$r" -n "bash $(RDIR)/gate_runner.sh logs $RUN_ID $lane" 2>"$STATE/$lane.fetch" \
-       | tar -C "$LOGS" -xf - 2>>"$STATE/$lane.fetch"; then
-    echo "gate: could not copy the lane's log directories back from runner $r: $(tail -1 "$STATE/$lane.fetch")"
+  # The lane's own log directories, into the same layout as a local run. The
+  # runner is not trusted with this disk: the archive lands in a file, and
+  # scripts/gate_take_logs.py refuses it whole if any entry is not a plain
+  # directory or file within what the lane writes (a symlink there would let
+  # the gate's next write to that name land anywhere). A refused archive
+  # fails the lane; an archive that could not be fetched is noted (after the
+  # runner's last line) and the lane keeps the runner's verdict.
+  local tops
+  case "$lane" in
+    3.12|3.14t) tops="versions/$lane,versions/build-$lane.log";;
+    *) tops="$lane";;
+  esac
+  if ! ssh_to "$r" -n "bash $(RDIR)/gate_runner.sh logs $RUN_ID $lane" > "$STATE/$lane.tar" 2>"$STATE/$lane.fetch"; then
+    echo "gate: could not copy the lane's log directories back from runner $r: $(tail -1 "$STATE/$lane.fetch" | clean_text)"
+  elif ! python3 "$REPO/scripts/gate_take_logs.py" "$STATE/$lane.tar" "$LOGS" "$tops" > "$STATE/$lane.badlogs" 2>&1; then
+    echo "gate: $(clean_text < "$STATE/$lane.badlogs" | tail -1)"
+    return 1
   fi
+  rm -f "$STATE/$lane.badlogs" "$STATE/$lane.tar"
   return "$rc"
 }
 
@@ -484,6 +510,9 @@ remote_verdict() {   # remote_verdict LANE RC: prints the exit status to record,
   log="$(getv "$lane" log)"
   last="$(grep '^gate-runner: [^ ]* exit [0-9]* at ' "$log" | tail -1)"
   want="gate-runner: $lane exit 0 at $SHA"
+  if [ -s "$STATE/$lane.badlogs" ]; then
+    echo "1 $(clean_text < "$STATE/$lane.badlogs" | tail -1)"; return
+  fi
   if [ "$rc" -eq 0 ] && [ "$last" = "$want" ]; then echo 0; return; fi
   if [ "$rc" -eq 0 ]; then
     echo "1 ssh exited 0, but the runner's last line was not '$want' (${last:-no such line}): not a pass"
@@ -562,17 +591,18 @@ start_lane() {
 }
 
 last_line() {   # the lane's last line, the runner's own report left out
-  grep -v '^[[:space:]]*$' "$1" | grep -v '^gate-runner: ' | grep -v '^gate: could not copy' | tail -1
+  grep -v '^[[:space:]]*$' "$1" | grep -v '^gate-runner: ' | grep -v '^gate: could not copy' | tail -1 | clean_text
 }
 
 end_lane() {   # end_lane LANE RC
-  local lane="$1" rc="$2" log why="" v
+  local lane="$1" rc="$2" log why="" v tmp
   log="$(getv "$lane" log)"
   setv "$lane" state done
   setv "$lane" secs $(($(date +%s) - $(getv "$lane" start)))
   if [ -n "$(getv "$lane" where)" ]; then
     # The runner's paths for the lane's log directories, as they are here.
-    sed "s|[^ ]*/gate-runs/run-$RUN_ID/$lane/logs|$LOGS|g" "$log" > "$log.tmp" && mv "$log.tmp" "$log"
+    tmp="$(mktemp "$STATE/$lane.log.XXXXXX")" \
+      && sed "s|[^ ]*/gate-runs/run-$RUN_ID/$lane/logs|$LOGS|g" "$log" > "$tmp" && mv "$tmp" "$log"
     v="$(remote_verdict "$lane" "$rc")"
     rc="${v%% *}"; [ "$v" = "$rc" ] || why="${v#* }"
   fi
@@ -586,7 +616,7 @@ end_lane() {   # end_lane LANE RC
   else
     setv "$lane" result FAIL
     echo "gate: $lane FAILED (exit $rc) in $(fmt_time "$(getv "$lane" secs)")$( [ -n "$(getv "$lane" where)" ] && echo " on runner $(getv "$lane" where)"); the end of $log:"
-    tail -15 "$log" | sed 's/^/    /'
+    tail -15 "$log" | clean_text | sed 's/^/    /'
     [ -n "$why" ] && echo "    gate: $why"
     if [ "$KEEP_GOING" != 1 ] && [ -z "$STOPPED" ]; then
       STOPPED="$lane"

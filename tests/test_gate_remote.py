@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("gi
 # A lane stub that can be told to fail or to take its time.
 STUB = """#!/usr/bin/env bash
 echo "stub $(basename "$0") $*"
+printf 'noise:\033[2J\007:end\n'      # control characters a log may hold
 nap="${GATE_STUB_SLEEP:-0}"
 [ -n "${GATE_STUB_SLOW:-}" ] && case " $GATE_STUB_SLOW " in *" $(basename "$0") "*) ;; *) nap=0;; esac
 sleep "$nap" & sleeper=$!
@@ -40,8 +41,10 @@ exit 0
 
 FAKE_SSH = r"""#!/usr/bin/env bash
 # A stand-in for ssh: options, then the destination, then the command.
+printf '%s\n' "--- argv" "$@" >> "$FAKE_SSH_LOG.argv"
 while [ $# -gt 0 ]; do
   case "$1" in
+    --) shift; break;;
     -n) exec < /dev/null; shift;;
     -o|-p|-i|-l|-F) shift 2;;
     -*) shift;;
@@ -65,6 +68,8 @@ remote() {
 # command is left running, re-parented, for the runner's watchdog to find.
 trap 'exit 255' TERM INT
 case "$cmd" in
+  *gate_runner.sh\ logs\ *)
+    if [ -n "${FAKE_EVIL_TAR:-}" ]; then cat "$FAKE_EVIL_TAR"; exit 0; fi;;
   *gate_runner.sh\ run\ *)
     if [ -n "${FAKE_SSH_DIE:-}" ]; then
       echo "gate-runner: starting"; echo "Connection to ${dest#*@} closed by remote host." >&2; exit 255
@@ -96,7 +101,7 @@ def world(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(GATE, repo / "scripts" / "gate.sh")
     shutil.copy(RULES, repo / "scripts" / "gate_rules.tsv")
-    for name in ("heavy_lock.sh", "gate_passed.sh", "gate_runner.sh"):
+    for name in ("heavy_lock.sh", "gate_passed.sh", "gate_runner.sh", "gate_take_logs.py"):
         shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
     for name in ("test_fast.sh", "release_gate.sh", "test_versions.sh", "test_linux_sandbox.sh",
                  "test_replication.sh", "python-stub"):
@@ -394,3 +399,119 @@ def test_stopping_the_gate_stops_every_lane_here_and_on_the_runners(world):
     assert left.strip() == "", left
     assert runner_dirs(w, "lab@runner-a.example") == [] and runner_dirs(w, "lab@runner-b.example") == []
     assert not marker(w).exists()
+
+
+# ---- what a runner sends is not trusted ---------------------------------------
+
+def _evil_tar(path, kind, victim):
+    import io
+    import tarfile
+    with tarfile.open(path, "w") as tar:
+        def add_dir(name):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            tar.addfile(info)
+        def add_file(name, data=b"x\n"):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        add_dir("./versions")
+        add_dir("./versions/3.12")
+        add_file("./versions/3.12/run.log")
+        if kind == "symlink":            # the reviewer's case: a name the gate writes next
+            info = tarfile.TarInfo("./3.12.log.tmp")
+            info.type = tarfile.SYMTYPE
+            info.linkname = str(victim)
+            tar.addfile(info)
+        elif kind == "symlink-inside":   # a link even within the lane's own directory
+            info = tarfile.TarInfo("./versions/3.12/shards")
+            info.type = tarfile.SYMTYPE
+            info.linkname = str(victim.parent)
+            tar.addfile(info)
+        elif kind == "hardlink":
+            info = tarfile.TarInfo("./versions/3.12/hard")
+            info.type = tarfile.LNKTYPE
+            info.linkname = str(victim)
+            tar.addfile(info)
+        elif kind == "outside":
+            add_file("./summary.txt", b"GATE: PASS forged\n")
+        elif kind == "dotdot":
+            add_file("./versions/3.12/../../../victim.txt", b"overwritten\n")
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("symlink", "'./3.12.log.tmp' is a symlink"),
+    ("symlink-inside", "'./versions/3.12/shards' is a symlink"),
+    ("hardlink", "is a hard link"),
+    ("outside", "'./summary.txt' is not within versions/3.12/"),
+    ("dotdot", "is outside the log directory"),
+])
+def test_a_runner_cannot_write_outside_its_logs_and_its_lane_fails(world, kind, reason):
+    w = world
+    victim = w["tmp"] / "victim.txt"
+    victim.write_text("precious\n")
+    archive = w["tmp"] / "evil.tar"
+    _evil_tar(archive, kind, victim)
+    done = gate(w, "--keep-going", FAKE_EVIL_TAR=str(archive))
+    out = done.stdout
+    assert victim.read_text() == "precious\n"
+    assert done.returncode == 1
+    assert re.search(r"RUN\s+FAIL\s+1\s", rows(out)["3.12"]), rows(out)["3.12"]
+    assert f"refused the runner's log archive: " in out and reason in out, out
+    logs = w["repo"] / "build" / "gate" / w["short"]
+    assert not (logs / "3.12.log.tmp").is_symlink() and not (logs / "versions" / "3.12" / "run.log").exists()
+    assert "GATE: PASS forged" not in (logs / "summary.txt").read_text()
+    assert out.rstrip().splitlines()[-1].startswith(f"GATE: FAIL {w['short']}")
+    assert not marker(w).exists()
+
+
+def test_a_well_formed_archive_lands_in_the_local_layout(world):
+    w = world
+    w["config"].write_text("runner a lab@runner-a.example\nlane 3.12 a\n")   # the archive is 3.12's
+    archive = w["tmp"] / "good.tar"
+    _evil_tar(archive, "none", w["tmp"] / "unused")
+    done = gate(w, FAKE_EVIL_TAR=str(archive))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (w["repo"] / "build" / "gate" / w["short"] / "versions" / "3.12" / "run.log").read_text() == "x\n"
+
+
+def test_control_characters_from_a_lane_are_not_printed(world):
+    w = world
+    done = gate(w, "--keep-going", FAKE_REMOTE_FAIL="test_versions.sh", GATE_STUB_FAIL="test_fast.sh")
+    assert "noise:[2J:end" in done.stdout                       # the line is shown, ESC and BEL gone...
+    assert "\x1b" not in done.stdout and "\x07" not in done.stdout   # ...without its escapes
+    text = (w["repo"] / "build" / "gate" / w["short"] / "3.12.log").read_text()
+    assert "\x1b[2J" in text                                    # the log itself is left as it came
+
+
+def test_runner_names_that_would_collide_and_option_like_destinations_are_refused(world):
+    w = world
+    for line, why in [
+        ("runner ci-a lab@runner-a.example", "a runner name is letters, digits and _ (got: ci-a)"),
+        ("runner a -oProxyCommand=touch$IFS/tmp/x", "the destination may not start with -"),
+    ]:
+        w["config"].write_text(line + "\nlane 3.12 a\nlane 3.12 ci_a\n" if "ci-a" in line else line + "\nlane 3.12 a\n")
+        done = gate(w, "--dry-run")
+        assert done.returncode == 0
+        assert re.search(r"FALLBACK: 3\.12 would run here, not on a runner: the runner config is broken: .*"
+                         + re.escape(why), done.stdout), done.stdout
+
+
+def test_the_push_and_ssh_get_the_same_words_and_the_destination_comes_after_dashdash(world):
+    w = world
+    w["config"].write_text("runner a lab@runner-a.example -o SetEnv=X=a;b$HOME -i ~/.ssh/k\nlane 3.12 a\n")
+    done = gate(w)
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = (w["tmp"] / "ssh.log.argv").read_text().split("--- argv\n")[1:]
+    push = [c.splitlines() for c in calls if "git-receive-pack" in c]
+    plain = [c.splitlines() for c in calls if "gate_runner.sh run" in c]
+    assert push and plain
+    home_key = os.path.join(os.environ["HOME"], ".ssh/k")
+    for argv in push + plain:
+        assert "SetEnv=X=a;b$HOME" in argv and home_key in argv, argv   # not split, not expanded
+    assert plain[0][plain[0].index("lab@runner-a.example") - 1] == "--"
+    # Only this run's refs are pushed: nothing shared that two gates could fight over.
+    refs = subprocess.run(["git", "-C", str(w["tmp"] / "runners" / "lab@runner-a.example" / "gate-runs" / "repo.git"),
+                           "for-each-ref", "--format=%(refname)"], capture_output=True, text=True).stdout
+    assert "refs/gate/last" not in refs

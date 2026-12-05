@@ -56,6 +56,7 @@ case "$cmd" in
     for t in /dev/shm /tmp; do
       find "$t" -mindepth 1 -maxdepth 1 -user "$(id -u)" -name 'gate-run-*' -mmin +"$PRUNE_MIN" -exec rm -rf {} + 2>/dev/null
     done
+    git -C "$BARE" update-ref -d refs/gate/last 2>/dev/null   # an earlier version's shared ref
     git -C "$BARE" for-each-ref --format='%(refname)' refs/gate/runs/ | while read -r ref; do
       id="${ref#refs/gate/runs/}"; id="${id%%/*}"
       [ -d "$GR/run-$id" ] || git -C "$BARE" update-ref -d "$ref"

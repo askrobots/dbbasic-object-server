@@ -221,7 +221,7 @@ def test_a_special_path_turns_on_its_lanes(path, extra):
 
 @pytest.mark.parametrize("path", [
     "scripts/gate.sh", "scripts/gate_rules.tsv", "tests/test_gate_rules.py", ".github/workflows/tests.yml",
-    "scripts/gate_runner.sh", "tests/test_gate_remote.py",
+    "scripts/gate_runner.sh", "scripts/gate_take_logs.py", "tests/test_gate_remote.py",
     "pyproject.toml", "scripts/test_fast.sh", "scripts/test_versions.sh", "scripts/ci-image/Dockerfile",
     "Dockerfile", "tests/conftest.py",
 ])
@@ -284,7 +284,7 @@ def repo(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(GATE, repo / "scripts" / "gate.sh")
     shutil.copy(RULES, repo / "scripts" / "gate_rules.tsv")
-    for name in ("heavy_lock.sh", "gate_passed.sh", "gate_runner.sh"):
+    for name in ("heavy_lock.sh", "gate_passed.sh", "gate_runner.sh", "gate_take_logs.py"):
         shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
     for name in ("test_fast.sh", "release_gate.sh", "test_versions.sh", "test_linux_sandbox.sh",
                  "test_replication.sh", "python-stub"):
