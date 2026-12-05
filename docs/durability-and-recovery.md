@@ -122,6 +122,20 @@ from is in place and **off** unless
 `data/replication/` directory is made and every data file is written byte for
 byte as before.
 
+The journal has a size floor. `DBBASIC_REPLICATION_SEGMENT_BYTES` (default
+8 MiB) is when a segment is sealed and a new one started;
+`DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` (default 256 MiB) is how much journal
+is kept before the oldest whole segments are pruned. The second must be **at
+least twice the first**. Otherwise the server and the daemon refuse to start,
+naming both settings and the smallest value that works, because pruning would
+have nothing to keep but the segment being written.
+
+Paths here are relative to the data directory (`DBBASIC_DATA_DIR`), so
+`data/replication/` means `<DBBASIC_DATA_DIR>/replication/`. In the Docker
+image the data directory is `/data/state` (`DBBASIC_DATA_DIR` in the
+`Dockerfile`; see [docker-deployment.md](docker-deployment.md)), so the journal
+is `/data/state/replication/journal/` and lives on the state volume.
+
 On, every write to a collection named in `DBBASIC_REPLICATION_COLLECTIONS`
 (comma-separated) is also appended to `data/replication/journal/`, one JSON
 line per change, numbered without gaps and hash-chained to the line before it

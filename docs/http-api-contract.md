@@ -4335,7 +4335,9 @@ Sharing is off unless `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`. While it
 is off no share is honoured on any route and `PUT` is not a share route
 (`shares` is an ordinary query key the object receives); `GET` and `DELETE`
 still answer the owner and the operator, so shares can be read and taken
-back. On a system object the key is never intercepted. The id must be the
+back. A `PUT ...?shares=true` on an object that has no `PUT` method answers
+`403` saying sharing is disabled and naming `DBBASIC_ENABLE_USER_OBJECT_SHARING`,
+not "Method PUT not supported". On a system object the key is never intercepted. The id must be the
 object's own spelling, the name of its source file as `GET /objects` lists
 it (`u_1_x`; not `u_01_x`, and not `u_1_X` where the filesystem ignores
 case): another spelling is `400` naming the right id, and is shared with

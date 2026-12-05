@@ -1234,6 +1234,11 @@ POST {"title": "x", "amount_cents": 500, "is_public": true}
   converts: `parseInt` for `integer` (money is integer cents; do not use
   floats), `value === "true"` for `boolean`, `new Date` for dates. The shipped
   list and form pages read the same endpoint for their cell formatting.
+- **Reading a number in a client:** `Number(record.deposit_cents)` or
+  `parseInt(record.deposit_cents, 10)`, after checking for the empty string
+  (`""` is "no value", and `Number("")` is `0`):
+  `const n = record.deposit_cents === "" ? null : Number(record.deposit_cents)`.
+  Never trust that a stored `"2500"` will arrive as `2500`.
 - Responses carry a few real numbers beside the records (`total`, `count`,
   `limit`, `offset`); those are JSON numbers.
 

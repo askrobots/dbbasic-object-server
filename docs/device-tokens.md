@@ -7,6 +7,14 @@ update, and the object that handles the update (for example the app-dns
 package's `PUT /v1/devices/{name}`, `POST /v1/devices/{name}/heartbeat` and
 dyndns2 `/nic/update` routes) learns which name the token was issued for.
 
+Those routes (`/v1/devices/...` and `/nic/update`) come from the DNS app
+package, not from the core server; a box without that package installed has
+no such routes. What the core server provides is the token itself: issuing and
+revoking `ddt_...` tokens, recognising one on any request, and handing the
+object that handles it the bound name (`_identity.device`, described below).
+What the routes do with the name, such as updating a DNS record, is the
+package's code.
+
 A device token is deliberately weaker than a user's session or API key. A
 router's configuration leaks more easily than a laptop, and a leaked device
 token must not be its owner.

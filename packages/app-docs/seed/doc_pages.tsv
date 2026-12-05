@@ -595,6 +595,15 @@ of the client only when the operator trusts proxy headers (see
 [traffic-limits.md](/docs/traffic-limits)); otherwise it is the proxy's own
 address.
 
+This is by design: the owner of a shared object must not be able to learn
+the addresses of the people it is shared with. It has a consequence for
+limits keyed on the address. In a shared object every grantee arrives with
+`_client_ip` `None`, so a per-IP limit (one vote per address, a per-address
+rate limit) puts all of them in one bucket: the first grantee uses it up and
+the rest are refused. In a shared object, key such limits on
+`_identity[""user_id""]` instead; the address is only useful for the owner's
+own requests and for objects reached by anonymous visitors on a site route.
+
 A caller that presents a device token (`ddt_...`, see
 `device-tokens.md`) arrives as anonymous (`user_id`
 `None`, no roles) with `auth_method` `device_token`, and `_identity` gains
@@ -2173,6 +2182,11 @@ POST {""title"": ""x"", ""amount_cents"": 500, ""is_public"": true}
   converts: `parseInt` for `integer` (money is integer cents; do not use
   floats), `value === ""true""` for `boolean`, `new Date` for dates. The shipped
   list and form pages read the same endpoint for their cell formatting.
+- **Reading a number in a client:** `Number(record.deposit_cents)` or
+  `parseInt(record.deposit_cents, 10)`, after checking for the empty string
+  (`""""` is ""no value"", and `Number("""")` is `0`):
+  `const n = record.deposit_cents === """" ? null : Number(record.deposit_cents)`.
+  Never trust that a stored `""2500""` will arrive as `2500`.
 - Responses carry a few real numbers beside the records (`total`, `count`,
   `limit`, `offset`); those are JSON numbers.
 
@@ -5060,6 +5074,20 @@ from is in place and **off** unless
 `data/replication/` directory is made and every data file is written byte for
 byte as before.
 
+The journal has a size floor. `DBBASIC_REPLICATION_SEGMENT_BYTES` (default
+8 MiB) is when a segment is sealed and a new one started;
+`DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` (default 256 MiB) is how much journal
+is kept before the oldest whole segments are pruned. The second must be **at
+least twice the first**. Otherwise the server and the daemon refuse to start,
+naming both settings and the smallest value that works, because pruning would
+have nothing to keep but the segment being written.
+
+Paths here are relative to the data directory (`DBBASIC_DATA_DIR`), so
+`data/replication/` means `<DBBASIC_DATA_DIR>/replication/`. In the Docker
+image the data directory is `/data/state` (`DBBASIC_DATA_DIR` in the
+`Dockerfile`; see [docker-deployment.md](/docs/docker-deployment)), so the journal
+is `/data/state/replication/journal/` and lives on the state volume.
+
 On, every write to a collection named in `DBBASIC_REPLICATION_COLLECTIONS`
 (comma-separated) is also appended to `data/replication/journal/`, one JSON
 line per change, numbered without gaps and hash-chained to the line before it
@@ -7154,6 +7182,14 @@ PermissionDecision(
     row_filter={...},
 )
 ```
+
+Anonymous callers can see two different codes, on purpose. A decision the
+policy makes (anonymous `POST` to a collection with no create rule for
+anonymous) is `403`: the server knows who you are (nobody) and the rules say
+no. A route that is the operator's, such as `GET /schemas`, is gated on a
+credential, so a request without one is `401`: present the admin token. Both
+deny; the code tells you whether to look at the policy or at the credential.
+Neither was loosened to produce this.
 
 When a list/query request has a row filter but no specific record, the decision
 can return `allowed=True` with the row filter attached. The caller then applies
@@ -10167,6 +10203,18 @@ CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A port is dropped
 (`198.51.100.7:5678`, `[2001:db8::1]:443`); a value that is not an IP
 address is ignored and the next source is used (`X-Real-IP`, then the
 connection's peer). Objects see the same address as `_client_ip`.
+
+If `X-Forwarded-For` has fewer entries than `DBBASIC_TRUSTED_PROXY_HOPS`
+(more hops configured than proxies really in front), every entry present may
+have been written by the client, so none is believed: the connection's peer
+address is used, and `X-Real-IP` is not consulted.
+
+With trust on, **your proxy must set `X-Forwarded-For`** (Caddy and nginx do
+by default). A request that arrives without it falls through to `X-Real-IP`,
+and a client can write that header itself, so a client-set `X-Real-IP` is
+believed and can pick the address it is counted under. Either make the proxy
+set both headers, overwriting what the client sent, or leave trust off and
+bind the server where only the proxy can reach it.
 
 When the limit is full, the server returns:
 
@@ -16628,7 +16676,9 @@ Sharing is off unless `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`. While it
 is off no share is honoured on any route and `PUT` is not a share route
 (`shares` is an ordinary query key the object receives); `GET` and `DELETE`
 still answer the owner and the operator, so shares can be read and taken
-back. On a system object the key is never intercepted. The id must be the
+back. A `PUT ...?shares=true` on an object that has no `PUT` method answers
+`403` saying sharing is disabled and naming `DBBASIC_ENABLE_USER_OBJECT_SHARING`,
+not ""Method PUT not supported"". On a system object the key is never intercepted. The id must be the
 object's own spelling, the name of its source file as `GET /objects` lists
 it (`u_1_x`; not `u_01_x`, and not `u_1_X` where the filesystem ignores
 case): another spelling is `400` naming the right id, and is shared with

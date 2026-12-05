@@ -79,6 +79,15 @@ of the client only when the operator trusts proxy headers (see
 [traffic-limits.md](traffic-limits.md)); otherwise it is the proxy's own
 address.
 
+This is by design: the owner of a shared object must not be able to learn
+the addresses of the people it is shared with. It has a consequence for
+limits keyed on the address. In a shared object every grantee arrives with
+`_client_ip` `None`, so a per-IP limit (one vote per address, a per-address
+rate limit) puts all of them in one bucket: the first grantee uses it up and
+the rest are refused. In a shared object, key such limits on
+`_identity["user_id"]` instead; the address is only useful for the owner's
+own requests and for objects reached by anonymous visitors on a site route.
+
 A caller that presents a device token (`ddt_...`, see
 [device-tokens.md](device-tokens.md)) arrives as anonymous (`user_id`
 `None`, no roles) with `auth_method` `device_token`, and `_identity` gains

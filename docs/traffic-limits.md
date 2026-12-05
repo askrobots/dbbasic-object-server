@@ -123,6 +123,18 @@ CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A port is dropped
 address is ignored and the next source is used (`X-Real-IP`, then the
 connection's peer). Objects see the same address as `_client_ip`.
 
+If `X-Forwarded-For` has fewer entries than `DBBASIC_TRUSTED_PROXY_HOPS`
+(more hops configured than proxies really in front), every entry present may
+have been written by the client, so none is believed: the connection's peer
+address is used, and `X-Real-IP` is not consulted.
+
+With trust on, **your proxy must set `X-Forwarded-For`** (Caddy and nginx do
+by default). A request that arrives without it falls through to `X-Real-IP`,
+and a client can write that header itself, so a client-set `X-Real-IP` is
+believed and can pick the address it is counted under. Either make the proxy
+set both headers, overwriting what the client sent, or leave trust off and
+bind the server where only the proxy can reach it.
+
 When the limit is full, the server returns:
 
 ```http

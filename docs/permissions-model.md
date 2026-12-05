@@ -55,6 +55,14 @@ PermissionDecision(
 )
 ```
 
+Anonymous callers can see two different codes, on purpose. A decision the
+policy makes (anonymous `POST` to a collection with no create rule for
+anonymous) is `403`: the server knows who you are (nobody) and the rules say
+no. A route that is the operator's, such as `GET /schemas`, is gated on a
+credential, so a request without one is `401`: present the admin token. Both
+deny; the code tells you whether to look at the policy or at the credential.
+Neither was loosened to produce this.
+
 When a list/query request has a row filter but no specific record, the decision
 can return `allowed=True` with the row filter attached. The caller then applies
 that filter before returning rows.
