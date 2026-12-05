@@ -15305,9 +15305,10 @@ GET /admin/replication/keys
 DELETE /admin/replication/keys/{key_id}
 ```
 
-What is built so far is the primary's side: the routes a follower reads, and
-the keys. The server does not yet act as a follower itself, and promotion is
-not built.
+What is built so far: the primary's side (the routes a follower reads, and the
+keys) and the follower's pull, applied by stepping it
+([Running a follower](#running-a-follower)). The daemon does not yet pull on a
+timer, and promotion is not built.
 
 ### Replication keys
 
@@ -15650,11 +15651,90 @@ On a primary:
 replicates. Entries `oldest_seq` to `head_seq` can still be pulled. The admin
 token also gets `journal_bytes`, the size of the whole journal on disk. On a
 box whose role is `follower` or `fenced` the answer is `status`, `role`,
-`epoch` and `primary` (a URL or `null`); more fields will be added with the
-follower.
+`epoch` and `primary` (a URL or `null`); the follower's own progress is in its
+`follower.json` ([Running a follower](#running-a-follower)) until the daemon
+runs the pull.
 
 A key that can read nothing on this box (none of its collections is
 replicated here) gets `status`, `role` and `epoch` only, whatever the role.
+
+### Running a follower
+
+A box becomes a follower of another when replication is on and these are set:
+
+| Setting | Meaning |
+|---|---|
+| `DBBASIC_FOLLOWER_OF` | the primary's base URL. It must be `https://` (the key goes with every request) unless `DBBASIC_REPLICATION_ALLOW_HTTP=true`, for a network you trust. No user name, query or fragment. |
+| `DBBASIC_FOLLOWER_KEY_FILE` | an absolute path to a file holding the replication key the primary issued, and nothing else. It must be a regular file readable by its owner only (`chmod 600`); otherwise the follower does not use it and says so. |
+| `DBBASIC_REPLICATION_COLLECTIONS` | what it follows: the same names as on the primary (they must be in the key's scope). |
+
+With `DBBASIC_FOLLOWER_OF` unset nothing below happens.
+
+**Read-only.** On a follower every collection it follows (and the device-token
+store, when `@device_tokens` is named) takes no write but the primary's. Every
+write route answers:
+
+```http
+409 Conflict
+```
+
+```json
+{""status"": ""error"", ""error"": ""This box is a follower for orders; write to the primary at https://primary.example"",
+ ""code"": ""follower_read_only"", ""collection"": ""orders"", ""primary"": ""https://primary.example""}
+```
+
+That covers record create, update and delete, compaction, retention, a
+bulk import, issuing and revoking device tokens, and an object that tries to
+write such a collection (a `GET` object runs; its write is the 409). On a
+follower, `POST`, `PUT` and `DELETE` to any object, and package restore, are
+409 too, whatever they would write. A device token still authenticates, but
+its last use is not recorded. Collections it does not follow take writes as
+usual. Installing a package works (schemas are not replicated, so a follower
+needs the primary's packages); a seed for a followed collection is skipped
+(`""status"": ""skipped""`), since its rows come from the primary.
+
+**The pull.** One pull seeds every followed collection from a snapshot when it
+has no position, then asks for changes until there are no more, storing each
+entry as the contract above says and writing its position after every entry. A
+pull is `object_replication.pull_once(<data dir>)`; for now it is stepped by
+hand or by a script (the daemon will run it on a timer); one runs at a time on a
+box, and a second started meanwhile does nothing. Its state is in
+`<data dir>/replication/follower.json` (owner-only; never the key):
+
+| `state` | Meaning | What happens next |
+|---|---|---|
+| `ok` | caught up at the last pull | the next pull carries on |
+| `reseeding` | taking snapshots (also: a followed collection does not exist on the primary yet) | the next pull takes them again, from the start |
+| `diverged` | a row here matched neither side of an entry, or the primary answered `chain_mismatch` / `follower_ahead`. Nothing was written; `divergence` says where, and a `replication` ops-log row too | stopped until a person asks for a reseed (`object_replication.request_reseed`) |
+| `schema_mismatch` | this box's schema for a collection is not the primary's | stopped: install the same packages, then ask for a reseed |
+| `unauthorized` | the primary refused the key (401 or 403) | data kept; tried again once a minute |
+| `unreachable` | the primary could not be reached, or answered 502 to 504 | tried again after 1, 2, 4 ... seconds, at most 60, less up to a quarter at random |
+| `not_primary` | the configured box says it is not the primary | backoff as above |
+| `rejected` | the primary's answer did not check out (shape, size, sequence) | nothing written; backoff as above |
+| `misconfigured` | the key file cannot be used, or this box's `state.json` says it is a primary that has written entries | fixed by the operator |
+| `local_error` | this box's own disk failed a write | backoff; the entry is tried again |
+
+A `429` is waited out for its `Retry-After` and is not counted as a failure. A
+`410` starts one reseed; a second `410` straight after it is `rejected`.
+
+**What a follower checks before it writes anything.** Each answer is JSON of
+the documented shape and no bigger than the primary may send (64 MiB). Each entry's `seq` follows the last
+and its `prev` is the hash of the last (a skip stub moves the chain); its
+`epoch` is the page's; the page's `last_seq` and `chain` match its entries. An
+entry for a stream it follows must carry rows of strings under field names a
+records file can hold, an `id` that is a record id and is the entry's, and an
+`after_rev` (and `before_rev`) that is the rev of the row it carries, recomputed
+here. A kind it does not know stops the pull. A request never follows a
+redirect, so the key only ever goes to `DBBASIC_FOLLOWER_OF`.
+
+**What it does not do.** Storing an entry runs no validation, no default, no
+computed field, no transition, no `unique` or `locked_when` check, no locked
+check, no hook, no rollup, no event and no handler: the primary already did
+all of that, and a rollup's update arrives as its own entry. A device token
+revoked on the follower is never made active again by an entry (except one
+undoing the primary's own unfinished revoke) or by a reseed. A reseed replaces
+the followed collections' rows; it does not copy the change log, which carries
+on from the entries applied after it.
 
 ## Collections
 
