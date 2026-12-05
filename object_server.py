@@ -80,6 +80,7 @@ import object_record_changes
 import object_finance
 import object_records
 import object_data_dir_fs
+import object_replication
 import object_replication_journal
 import object_replication_keys
 import object_schema_versions
@@ -575,6 +576,13 @@ async def app(scope: dict[str, Any], receive, send) -> None:
             if response_started:
                 raise
             await _send_replication_key_refused(send_with_metrics, exc)
+        except object_replication_journal.NotPrimaryError as exc:
+            # A write to a collection this box follows (or a write on a box
+            # that is not the primary), from any route that let it through:
+            # 409 naming the primary, never a 500.
+            if response_started:
+                raise
+            await _send_json(send_with_metrics, _not_primary_refusal(exc)[1], status=409)
     finally:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
@@ -7067,6 +7075,12 @@ async def _handle_package_restore(
         )
         return
 
+    if object_replication.configured():
+        # A restore writes records files as raw bytes; a follower's copies are
+        # the primary's to change. Refused before anything is read.
+        await _send_json(send, _follower_refusal("restore on the primary"), status=409)
+        return
+
     from_change: dict[str, Any] | None = None
     restore_point: dict[str, Any] | None = None
     preview = False
@@ -9121,6 +9135,13 @@ async def _execute_object_method(
     ):
         return
 
+    if method in ("POST", "PUT", "DELETE") and object_replication.configured():
+        # A follower runs objects for reading only. A GET still runs; a write
+        # it attempts to a followed collection is refused where it happens.
+        await _send_json(send, _follower_refusal(
+            f"it runs objects for reading only; send {method} to the primary"), status=409)
+        return
+
     # Fairness: a user object counts against its OWNER's cap before it takes
     # a slot from the shared pool, so one customer's flood is refused with a
     # 429 aimed at that customer and never fills the pool for everyone else.
@@ -9237,6 +9258,13 @@ async def _execute_object_method(
             return
 
     _append_ops_execution_error(object_id, method, result, headers)
+    if _follower_write_refused(result.error) and object_replication.configured():
+        # The object (in any worker or process) tried to write a collection
+        # this box follows: the same 409 the record API gives.
+        await _send_json(send, _follower_refusal(
+            "the object tried to write a collection it holds read-only; write to the primary"),
+            status=409)
+        return
     if (
         shares_query
         and method == "PUT"
@@ -12784,6 +12812,45 @@ def _locked_refusal(exc):
     return 409, {"status": "error", "error": str(exc), "code": "record_locked", "fields": exc.fields}
 
 
+def _not_primary_refusal(exc: Exception) -> tuple[int, dict[str, Any]]:
+    """409 for a write this box does not take: a collection it follows
+    (object_replication.FollowerReadOnlyError) names the collection and the
+    primary to write to; any other NotPrimaryError (a box whose
+    replication/state.json is not the primary's) names what state.json says."""
+    if isinstance(exc, object_replication.FollowerReadOnlyError):
+        return 409, {"status": "error", "error": str(exc), "code": "follower_read_only",
+                     "collection": exc.stream, "primary": exc.primary}
+    primary = None
+    try:
+        state = object_replication_journal.read_state(_data_dir()) or {}
+        primary = state.get("primary") if isinstance(state.get("primary"), str) else None
+    except Exception:  # noqa: BLE001 - the refusal stands without the URL
+        pass
+    return 409, {"status": "error", "error": str(exc), "code": "not_primary",
+                 "primary": primary}
+
+
+def _follower_refusal(what: str) -> dict[str, Any]:
+    primary = object_replication.primary_url()
+    return {"status": "error",
+            "error": f"This box is a follower; {what}" + (f" at {primary}" if primary else ""),
+            "code": "follower_read_only", "primary": primary}
+
+
+_FOLLOWER_REFUSED_RE = re.compile(
+    r"^\S+ failed for object [^:\s]+: " + object_replication.FollowerReadOnlyError.__name__ + ": ")
+
+
+def _follower_write_refused(error) -> bool:
+    """The object's run ended in FollowerReadOnlyError: raised directly, or
+    wrapped by the runtime (in process, pool or sandbox) as
+    "<METHOD> failed for object <id>: FollowerReadOnlyError: ..."."""
+    if error is None:
+        return False
+    name = object_replication.FollowerReadOnlyError.__name__
+    return error.type == name or bool(_FOLLOWER_REFUSED_RE.match(error.message or ""))
+
+
 def _storage_failure(verb: str):
     return lambda exc: (500, {"status": "error", "error": f"Could not {verb} collection record: {exc}"})
 
@@ -12791,6 +12858,7 @@ def _storage_failure(verb: str):
 # What the record API answers for each exception a write raises (S61), in
 # the order they are tried. An exception no entry names is not caught.
 _CREATE_STORAGE_ANSWERS: tuple = (
+    (object_replication_journal.NotPrimaryError, _not_primary_refusal),
     (object_collections.InvalidCollectionNameError, _plain_refusal(400)),
     (object_collections.CollectionNotFoundError, _plain_refusal(404)),
     (object_records.DuplicateRecordIdError, _plain_refusal(409)),
@@ -12801,6 +12869,7 @@ _CREATE_STORAGE_ANSWERS: tuple = (
     (OSError, _storage_failure("save")),
 )
 _UPDATE_STORAGE_ANSWERS: tuple = (
+    (object_replication_journal.NotPrimaryError, _not_primary_refusal),
     (object_records.RecordNotFoundError, _plain_refusal(404)),
     (object_records.VersionConflictError, _conflict_refusal),
     (object_records.UniqueConstraintError, _unique_refusal),
@@ -12813,6 +12882,7 @@ _UPDATE_STORAGE_ANSWERS: tuple = (
     (OSError, _storage_failure("save")),
 )
 _DELETE_STORAGE_ANSWERS: tuple = (
+    (object_replication_journal.NotPrimaryError, _not_primary_refusal),
     (object_records.RecordNotFoundError, _plain_refusal(404)),
     (object_records.VersionConflictError, _conflict_refusal),
     (object_records.RecordLockedError, _locked_refusal),
@@ -13301,6 +13371,7 @@ _SHARE_REVOKE_STORAGE_ANSWERS: tuple = (
 # error 500 with a JSON body; a file delete answered both 404 and let a disk
 # error propagate. Neither is about who may delete what.
 _FILE_DELETE_STORAGE_ANSWERS: tuple = (
+    (object_replication_journal.NotPrimaryError, _not_primary_refusal),
     (object_records.VersionConflictError, _conflict_refusal),
     (object_records.RecordLockedError, _locked_refusal),
     (object_records.CheckRefusedError, _check_refusal),
@@ -13315,6 +13386,7 @@ _FILE_DELETE_STORAGE_ANSWERS: tuple = (
 # may not change it), and a disk error left to propagate where the record
 # API answers 500 with a JSON body.
 _FILE_CREATE_STORAGE_ANSWERS: tuple = (
+    (object_replication_journal.NotPrimaryError, _not_primary_refusal),
     (object_collections.CollectionNotFoundError,
      lambda exc: (404, {"status": "error",
                         "error": "The files collection is not installed (app-files package)."})),
@@ -20233,6 +20305,7 @@ def _check_replication_settings() -> str | None:
     here at every start, and on GET /admin/ops while it holds."""
     try:
         object_replication_journal.settings()
+        follower = object_replication.follower_settings()
     except object_replication_journal.ReplicationConfigError as exc:
         refusal = f"Refusing to start: {exc}"
         _LOG.error(refusal)
@@ -20241,6 +20314,23 @@ def _check_replication_settings() -> str | None:
     for warning in _replication_settings_warnings():
         _LOG.warning(warning)
         print(f"[dbbasic] replication WARNING: {warning}", file=sys.stderr)
+    if follower is not None:
+        # The environment seeds the role once; state.json is the authority
+        # after (object_replication_journal.adopt_follower_role).
+        try:
+            role = object_replication_journal.adopt_follower_role(_data_dir(), follower.primary)
+        except object_replication_journal.ReplicationError as exc:
+            print(f"[dbbasic] replication: could not record the follower role ({exc})",
+                  file=sys.stderr)
+        else:
+            if role.get("role") != object_replication_journal.ROLE_FOLLOWER:
+                print(f"[dbbasic] replication WARNING: {object_replication.FOLLOWER_OF_ENV} is "
+                      f"set but replication/state.json says this box is {role.get('role')}; "
+                      "it keeps that role and does not pull", file=sys.stderr)
+            else:
+                print(f"[dbbasic] replication: follower of {follower.primary}; "
+                      f"{', '.join(sorted(follower.streams))} are read-only here",
+                      file=sys.stderr)
     return None
 
 
