@@ -48,6 +48,26 @@ it is never passed to an outside identity provider. Wrong keys are refused
 with one identical answer, counted per address and slowed down after 20
 failures, and logged without the key. (6764796, 769ce44, 7097cad, ba555ac)
 
+An independent review of this before release found six weaknesses, none of
+them a way in, and all are closed:
+
+- A key pasted with quotes or brackets round it, or glued to other text,
+  was mistaken for some other sign-in token and passed to the outside
+  identity provider, key and all. The same was true of device tokens, from
+  before this work. Neither leaves the server now. (3548ba5)
+- Anyone holding a key, even one that could read nothing, could make every
+  write to the replicated collections wait by asking for old changes over
+  and over. Reading the journal no longer makes writers wait, and a key
+  gets one large request at a time. (927896c)
+- A copy of a collection too big to send was read in full, with writers
+  waiting, before being refused. It is refused first. (3451b1d, 6a387c6)
+- A key file damaged so that a revoked key's row lost its last column read
+  that key as live. A damaged file now answers nobody. A key file left
+  readable by other users on the machine is closed again and the fact is
+  logged. (b7539eb)
+- A key was told how big and how busy the journal is, including a key with
+  nothing to read. It is told less. (6a387c6)
+
 The exception: a request carrying a `drk_` key is now refused (401) on every
 server, replication on or off. That is deliberate, so a second box pointed
 at the wrong server does not have its key tried as something else there. A
@@ -55,7 +75,7 @@ box that has never used such a key sees no difference.
 
 `docs/http-api-contract.md` has a new "Replication" section with the routes,
 every answer and status code, the journal's entry format and what a follower
-does with each kind of entry. (6be454c)
+does with each kind of entry. (6be454c, 6259829)
 
 ### The push check now enforces the changelog, and docs-only pushes are quicker
 
