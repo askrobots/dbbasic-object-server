@@ -30,7 +30,16 @@ address is now taken from the right of `X-Forwarded-For`
 is written by the client whenever the proxy appends to the header, so a
 client could pick the address its rate limit and signup limits were counted
 against. Caddy's default (replace the header) behaves as before; values that
-are not IP addresses are ignored. (d4675ea)
+are not IP addresses are ignored, and a port the proxy adds is dropped. An
+object calling another passes on the original address, never one it
+chooses, and a user object answering anyone but its owner gets `None`.
+(d4675ea, c59b7ab)
+
+**A scheduled job or queue message can't claim to come from a signed-in
+user.** A payload stored in a schedule or queue reached its target with any
+`_identity` the writer put in it, so a target that trusted `_identity` could
+be told an admin asked. Stored payloads now run with no `_identity` and no
+address: the object acts as itself, as named schedules already did. (c59b7ab)
 
 ### Owners can share their own objects with named users
 
