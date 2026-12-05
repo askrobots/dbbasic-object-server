@@ -95,3 +95,71 @@ def test_a_bad_hop_count_falls_back_to_one(monkeypatch):
     assert object_server._trusted_proxy_hops() == 1
     monkeypatch.setenv(object_server.TRUSTED_PROXY_HOPS_ENV, "0")
     assert object_server._trusted_proxy_hops() == 1
+
+
+# --- from the security review of the first version -------------------------
+
+def test_proxy_values_with_a_port_still_name_the_client():
+    # Refusing them would put every client in the proxy's one bucket.
+    assert object_server._valid_ip("198.51.100.7:5678") == "198.51.100.7"
+    assert object_server._valid_ip("[2001:db8::1]:443") == "2001:db8::1"
+    assert object_server._valid_ip("[2001:db8::1]") == "2001:db8::1"
+    assert object_server._valid_ip("2001:db8::1") == "2001:db8::1"
+    assert object_server._valid_ip("unknown") is None
+    assert object_server._valid_ip("") is None
+
+
+def test_user_code_cannot_hand_a_callee_an_address_of_its_choosing(tmp_path):
+    import time
+    import object_sandbox
+
+    session = object_sandbox._Session(
+        "u_5_x", None, tmp_path, {"user_id": "5"}, time.monotonic() + 5, 1 << 20,
+        client_ip="198.51.100.20")
+    sent = session._payload({"_client_ip": "203.0.113.9", "_identity": {"user_id": "admin"}})
+    assert sent["_client_ip"] == "198.51.100.20"
+    assert sent["_identity"] == {"user_id": "5"}
+
+    outside_a_request = object_sandbox._Session(
+        "u_5_x", None, tmp_path, None, time.monotonic() + 5, 1 << 20)
+    assert outside_a_request._payload({"_client_ip": "203.0.113.9"})["_client_ip"] is None
+
+
+def test_a_stored_schedule_or_queue_payload_carries_no_caller(monkeypatch):
+    import object_daemon
+
+    seen = {}
+
+    class Ok:
+        ok = True
+        result = {"ran": True}
+        error = None
+
+    def fake_execute(runtime, request):
+        seen["payload"] = request.payload
+        return Ok()
+
+    monkeypatch.setattr(object_daemon, "execute_object", fake_execute)
+    object_daemon._execute_target(None, "basics_counter", "POST", {
+        "_client_ip": "203.0.113.9",
+        "_identity": {"user_id": "admin", "roles": ["admin"]},
+        "amount": 3,
+    })
+    assert seen["payload"]["_client_ip"] is None
+    assert "_identity" not in seen["payload"]
+    assert seen["payload"]["amount"] == 3
+
+
+def test_a_shared_object_is_not_told_the_grantees_address(tmp_path, monkeypatch):
+    from test_user_object_sharing import USER_1, USER_2, call, make_box
+
+    make_box(tmp_path, monkeypatch, enforce=False)
+    (tmp_path / "objects" / "users" / "1" / "ip.py").write_text(
+        "def GET(request):\n    return {'ip': request['_client_ip']}\n")
+    granted = call("PUT", "/objects/u_1_ip?shares=true", USER_1, {"user_id": 2})
+    assert granted["status"] == 200, granted
+
+    owner = call("GET", "/objects/u_1_ip", USER_1)
+    grantee = call("GET", "/objects/u_1_ip", USER_2)
+    assert owner["status"] == 200 and owner["json"]["ip"] == "127.0.0.1", owner
+    assert grantee["status"] == 200 and grantee["json"]["ip"] is None, grantee

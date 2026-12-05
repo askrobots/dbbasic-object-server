@@ -8577,10 +8577,14 @@ async def _execute_object_method(
     if parsed_owner is not None:
         payload = _user_object_payload(payload, server_keys, serves_other=serves_other)
 
+    request_payload = _payload_with_identity(payload, headers)
+    if serves_other:
+        # One customer's code is not told another person's address.
+        request_payload["_client_ip"] = None
     execution_request = object_execution.ObjectExecutionRequest(
         object_id=object_id,
         method=method,
-        payload=_payload_with_identity(payload, headers),
+        payload=request_payload,
         correlation_id=object_correlation.current_correlation_id(),
     )
     timeout_seconds = _object_timeout_seconds()
@@ -14041,8 +14045,16 @@ def _trusted_proxy_hops() -> int:
 
 
 def _valid_ip(text: str) -> str | None:
+    """The address in a proxy header value, or None. Some proxies write a
+    port (`1.2.3.4:5678`, `[2001:db8::1]:443`); refusing those would put
+    every client in the proxy's one rate-limit bucket."""
+    text = text.strip()
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    elif text.count(":") == 1:
+        text = text.split(":", 1)[0]
     try:
-        return str(ipaddress.ip_address(text.strip()))
+        return str(ipaddress.ip_address(text))
     except ValueError:
         return None
 

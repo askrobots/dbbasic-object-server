@@ -69,8 +69,12 @@ list for everyone but the owner: see
 
 `_client_ip` is the address the request came from, as a string (IPv6 in its
 short form), or `None` when the object runs outside an HTTP request (a
-trigger, a schedule). Like `_identity` it is always set by the server, so a
-caller cannot supply its own. Behind a reverse proxy it is the proxy's view
+trigger, a schedule, a queue message). Like `_identity` it is always set by
+the server, so a caller cannot supply its own, and an object calling another
+passes on the address of the request that started the chain, never one it
+chooses. A user object answering anyone but its owner (a user it is shared
+with, a site visitor, the operator) gets `None`: one customer's code is not
+told another person's address. Behind a reverse proxy it is the proxy's view
 of the client only when the operator trusts proxy headers (see
 [traffic-limits.md](traffic-limits.md)); otherwise it is the proxy's own
 address.

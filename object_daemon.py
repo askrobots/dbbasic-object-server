@@ -1391,8 +1391,16 @@ def _now_iso_utc() -> str:
 # --- Object Execution ---
 
 def _execute_target(runtime: ObjectRuntime, object_id: str, method: str, payload: dict):
-    """Load and execute a target object."""
-    request = ObjectExecutionRequest(object_id=object_id, method=method, payload=payload)
+    """Load and execute a target object.
+
+    A stored schedule or queue payload never carries a caller: whoever
+    wrote the row cannot make the target believe a signed-in user or an
+    address asked. The object runs as itself (no _identity, _client_ip
+    None), as for named schedules (docs/runtime-contract.md)."""
+    clean = dict(payload) if isinstance(payload, dict) else {}
+    clean.pop("_identity", None)
+    clean["_client_ip"] = None
+    request = ObjectExecutionRequest(object_id=object_id, method=method, payload=clean)
     result = execute_object(runtime, request)
     if not result.ok:
         if result.error and result.error.type == "ObjectNotFoundError":

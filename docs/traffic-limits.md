@@ -118,7 +118,8 @@ Each trusted proxy appends the address it saw to `X-Forwarded-For`, so the
 client's address is counted from the right: by default the rightmost entry
 (one proxy, such as Caddy). Entries further left were written by the client
 and are ignored. With two proxies in front (a CDN, then Caddy keeping the
-CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A value that is not an IP
+CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A port is dropped
+(`198.51.100.7:5678`, `[2001:db8::1]:443`); a value that is not an IP
 address is ignored and the next source is used (`X-Real-IP`, then the
 connection's peer). Objects see the same address as `_client_ip`.
 

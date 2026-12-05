@@ -585,8 +585,12 @@ list for everyone but the owner: see
 
 `_client_ip` is the address the request came from, as a string (IPv6 in its
 short form), or `None` when the object runs outside an HTTP request (a
-trigger, a schedule). Like `_identity` it is always set by the server, so a
-caller cannot supply its own. Behind a reverse proxy it is the proxy's view
+trigger, a schedule, a queue message). Like `_identity` it is always set by
+the server, so a caller cannot supply its own, and an object calling another
+passes on the address of the request that started the chain, never one it
+chooses. A user object answering anyone but its owner (a user it is shared
+with, a site visitor, the operator) gets `None`: one customer's code is not
+told another person's address. Behind a reverse proxy it is the proxy's view
 of the client only when the operator trusts proxy headers (see
 [traffic-limits.md](/docs/traffic-limits)); otherwise it is the proxy's own
 address.
@@ -9914,7 +9918,8 @@ Each trusted proxy appends the address it saw to `X-Forwarded-For`, so the
 client's address is counted from the right: by default the rightmost entry
 (one proxy, such as Caddy). Entries further left were written by the client
 and are ignored. With two proxies in front (a CDN, then Caddy keeping the
-CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A value that is not an IP
+CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A port is dropped
+(`198.51.100.7:5678`, `[2001:db8::1]:443`); a value that is not an IP
 address is ignored and the next source is used (`X-Real-IP`, then the
 connection's peer). Objects see the same address as `_client_ip`.
 

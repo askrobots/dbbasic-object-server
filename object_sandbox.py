@@ -2526,9 +2526,11 @@ class _Target:
 class _Session:
     """Everything the parent knows about one sandboxed execution."""
 
-    def __init__(self, object_id: str, path: Any, base_dir: Any, identity: Any, deadline: float, max_bytes: int):
+    def __init__(self, object_id: str, path: Any, base_dir: Any, identity: Any, deadline: float, max_bytes: int,
+                 *, client_ip: str | None = None):
         self.base_dir = base_dir
         self.identity = identity
+        self.client_ip = client_ip if isinstance(client_ip, str) else None
         self.deadline = deadline
         self.max_bytes = max_bytes
         self.calls = 0
@@ -2536,14 +2538,16 @@ class _Session:
         self.targets = [_Target(object_id, path, True, base_dir)]
 
     def _payload(self, payload: Any) -> dict[str, Any]:
-        """User code never chooses the identity a callee sees: it is the
-        identity of the request that started the chain (or none)."""
+        """User code never chooses the identity or the caller address a
+        callee sees: they are those of the request that started the chain
+        (or none)."""
         if not isinstance(payload, dict):
             raise TypeError("execute payload must be a dict")
         clean = dict(payload)
         clean.pop("_identity", None)
         if self.identity is not None:
             clean["_identity"] = self.identity
+        clean["_client_ip"] = self.client_ip
         return clean
 
     def handle(self, message: dict[str, Any]) -> dict[str, Any]:
@@ -2644,6 +2648,7 @@ class _Session:
                     target.object_id, target.path, method, payload,
                     base_dir=self.base_dir, timeout_seconds=remaining,
                     correlation_id=None, identity=self.identity,
+                    client_ip=self.client_ip,
                 )
             return _unwrap(result)
         from python_object_runtime import PythonObject
@@ -2702,6 +2707,7 @@ def run_user_object(
     correlation_id: str | None = None,
     identity: Any = None,
     named_method: bool = False,
+    client_ip: str | None = None,
 ):
     """Run one user object method in a fresh sandboxed worker.
 
@@ -2735,7 +2741,8 @@ def run_user_object(
     timeout = timeout_seconds if timeout_seconds and timeout_seconds > 0 else default_timeout_seconds()
     max_bytes = int(_env_number(MAX_MESSAGE_BYTES_ENV, DEFAULT_MAX_MESSAGE_BYTES, minimum=1024))
     deadline = time.monotonic() + timeout
-    session = _Session(object_id, path, base_dir, identity, deadline, max_bytes)
+    session = _Session(object_id, path, base_dir, identity, deadline, max_bytes,
+                       client_ip=client_ip)
 
     run = {
         "t": "run",
@@ -2842,6 +2849,7 @@ def execute_request(request, path, *, base_dir, timeout_seconds: float | None = 
         base_dir=base_dir, timeout_seconds=timeout_seconds,
         correlation_id=request.correlation_id, identity=payload.get("_identity"),
         named_method=bool(getattr(request, "named_method", False)),
+        client_ip=payload.get("_client_ip"),
     )
 
 
@@ -2869,7 +2877,8 @@ class SandboxedObject:
         with object_runtime_helpers.execution_frame(self.object_id):
             result = run_user_object(self.object_id, self.path, method, dict(payload or {}),
                                      base_dir=self.base_dir,
-                                     identity=(payload or {}).get("_identity"))
+                                     identity=(payload or {}).get("_identity"),
+                                     client_ip=(payload or {}).get("_client_ip"))
         return _unwrap(result)
 
 
