@@ -106,6 +106,10 @@ READERS = frozenset({
     "get_collection_record",
     "list_append_collection_stats",
     "collection_has_records",
+    # Replication readers (phase 3): whole-collection rows and hashes, for
+    # the /replication/ routes only. A package object calling them must ask.
+    "replication_snapshot",
+    "replication_digest",
 })
 WRITERS = frozenset({
     "create_collection_record",
