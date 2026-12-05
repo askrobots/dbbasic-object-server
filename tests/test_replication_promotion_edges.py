@@ -399,6 +399,25 @@ def test_noting_a_large_batch_reads_the_note_once_and_fsyncs_per_page(tmp_path, 
     assert not replication._open_batch_path(tmp_path).exists()  # closed at its last entry
 
 
+
+def test_a_torn_note_line_is_cut_off_before_the_next_note(tmp_path):
+    """A process killed while appending leaves half a line. The next
+    process (nothing in memory) cuts it off, so the entry noted again
+    starts a line of its own and the note still holds every entry."""
+    def entry(index):
+        return {"seq": 10 + index, "kind": "record", "stream": "notes", "epoch": 1, "prev": "x",
+                "body": {"action": "create", "id": f"r{index}", "after": {"id": f"r{index}"},
+                         "part": [index, 5]}}
+
+    for index in range(3):
+        replication._note_batch_entry(tmp_path, entry(index), 9 + index, "c", {})
+    with replication._open_batch_path(tmp_path).open("ab") as handle:
+        handle.write(b'{"entry": {"seq": 13, "ki')
+    replication._OPEN_BATCHES.clear()  # a new process
+    replication._note_batch_entry(tmp_path, entry(3), 12, "c", {})
+    _header, records = replication._read_open_batch(tmp_path)
+    assert [record["entry"]["seq"] for record in records] == [10, 11, 12, 13]
+
 def test_a_crash_in_the_middle_of_undoing_is_finished_by_promote_again(boxes, tmp_path,
                                                                      monkeypatch):
     """A prune in four chunks is one batch; the follower stored three, then
