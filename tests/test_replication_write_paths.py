@@ -54,6 +54,7 @@ PINNED_MENTIONS = {
     "object_backup.py:<module>": "constants",
     "object_backup.py:_ReplicationRestoreGuard.collection": "row 11: restore bumps the epoch",
     "object_backup.py:_missing_file_bytes": "read",
+    "object_backup.py:_replicated_changes": "read: a restore's refusal before it changes a file",
     "object_backup.py:main": "read (restore --preview)",
     "object_backup.py:read_backup_member": "read",
     "object_backup.py:verify_runtime_backup": "read",

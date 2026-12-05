@@ -667,3 +667,28 @@ def test_the_held_reactions_item_is_cleared_when_a_fence_drops_the_hold(boxes, m
     items[replication.HELD_ATTENTION_ID] = {}  # left by a crash: the fenced daemon clears it
     object_daemon._fenced_upkeep(follower.data)
     assert replication.HELD_ATTENTION_ID not in items
+
+
+def test_a_refused_restore_changes_nothing_first(boxes, tmp_path):
+    """A pruning restore on a fenced box is refused before it touches a
+    file. It used to delete what it met before the first replicated records
+    file (the objects directory first, then whatever the directory listing
+    put earlier: on Linux, a records lock file) and only then refuse."""
+    import object_backup
+
+    primary, follower = boxes
+    objects = tmp_path / "restore-objects"
+    objects.mkdir()
+    (objects / "kept.py").write_text("# in the backup\n")
+    write_event(primary, "e1")
+    archive = tmp_path / "before.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=objects, data_dir=primary.data)
+    (objects / "added_since.py").write_text("# not in the backup\n")
+    failover(primary, follower)
+    fence_from(primary, follower)
+    before = files_of(primary)
+    with primary.active(), pytest.raises(object_backup.BackupRestoreError):
+        object_backup.restore_runtime_backup(archive, objects_dir=objects, data_dir=primary.data,
+                                             overwrite=True, prune_extra=True)
+    assert (objects / "added_since.py").exists()
+    assert files_of(primary) == before
