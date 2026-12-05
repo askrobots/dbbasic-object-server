@@ -41,7 +41,7 @@ list), not one per check, and clears it once the copy is good again.
 `GET /admin/replication` (admin only) and, on a follower, `GET /admin/ops`
 show the box's role, the primary, how far behind it is in changes and in
 seconds, how long since its last good pull, its state, and any divergence or
-schema mismatch. (1be0211, 47d157f, a6fe52d, 13282ef, f7216c7, ef18308)
+schema mismatch. (1be0211, 47d157f, a6fe52d, 13282ef, f7216c7, ef18308, 4fca180)
 
 The replication test harness now runs the follower's real daemon, and adds
 three scenarios: the primary killed in the middle of writes and restarted, a
