@@ -237,14 +237,16 @@ def test_a_one_byte_difference_is_reported_within_one_digest_pass(boxes):
         "state"] == "diverged" and log == []
 
 
-def test_a_copy_behind_the_primarys_digest_is_not_compared(boxes):
+def test_a_copy_behind_the_primarys_digest_is_pulled_forward_then_compared(boxes):
+    """Not compared as it stands (a step behind is not a divergence): the
+    pass first pulls to the digest's seq, under its lock, then compares."""
     primary, follower = boxes
     write_note(primary, "n1", "hello")
     pull(primary, follower)
     write_note(primary, "n2", "not pulled yet")
     result = digest(primary, follower)
-    assert result["diverged"] is None
-    assert "notes" in result["skipped"] and "the primary is at" in result["skipped"]["notes"]
+    assert result["diverged"] is None and result["pulled"] == 1
+    assert "notes" in result["compared"]
     assert follower_state(follower)["state"] == "ok"
 
 
