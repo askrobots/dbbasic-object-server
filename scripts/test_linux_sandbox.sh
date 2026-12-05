@@ -152,6 +152,10 @@ run_full() {
   in_container "$LOGS/full.log" sh -c \
     "TEST_FAST_LOGS=/logs/test-fast PYTHON=python bash scripts/test_fast.sh $SHARDS"
   rc=$?
+  # The shard logs belong to the container's user: on a Linux host whoever
+  # runs this could not remove them afterwards. Hand them over (as root, in
+  # the same image, bypassing its launcher entrypoint).
+  "$DOCKER" run --rm --user 0 --entrypoint chmod -v "$LOGS":/logs "$TEST_IMAGE" -R a+rwX /logs >/dev/null 2>&1
   line="$(grep -E '^(OK|FAIL): [0-9]+ passed' "$LOGS/full.log" | tail -1)"
   if [ -z "$line" ]; then
     echo "FAIL: whole suite at $SHORT: no summary line (exit $rc); see $LOGS/full.log"
