@@ -2507,13 +2507,18 @@ def process_peer_probe(*, base_dir: Path | str = "data", loop: DaemonLoop | None
     except Exception as e:  # noqa: BLE001
         log(f"Replication peer probe: {e}", 'ERROR')
         return False
-    if settings is None:
-        return False
     moment = time.time() if now is None else now
     if loop is not None:
-        if moment - loop.last_probe < settings.interval:
+        interval = (settings.interval if settings is not None
+                    else object_replication.PROBE_INTERVAL_DEFAULT)
+        if moment - loop.last_probe < interval:
             return False
         loop.last_probe = moment
+    # Without peers nothing can fence this box: keep the attention item
+    # saying so (and clear it once peers are set or the keys are gone).
+    object_replication.sync_no_peers_attention(base_dir)
+    if settings is None:
+        return False
     try:
         result = object_replication.probe_peers(base_dir)
     except Exception as e:  # noqa: BLE001 - a failed probe is the partition case

@@ -1964,6 +1964,7 @@ def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str,
             answer["promotion"] = role_state["promotion"]
         if role == journal.ROLE_PRIMARY:
             answer["split_primary"] = read_split(base_dir)
+            answer["no_peers_warning"] = no_peers_warning(base_dir)
             answer["row_reactions"] = (journal.ROW_REACTIONS_HELD
                                        if journal.row_reactions_held(role_state)
                                        else journal.ROW_REACTIONS_RUNNING)
@@ -3270,6 +3271,82 @@ def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | No
                   all_answered=all(not str(text).startswith(("unreachable", "answered"))
                                    for text in result["peers"].values()))
     return result
+
+
+# --- a primary nothing can fence ------------------------------------------------------------
+#
+# A primary learns it was replaced only by asking its peers. One with
+# followers (active replication keys) and no DBBASIC_REPLICATION_PEERS asks
+# nobody: brought back after a promotion with its old environment, it takes
+# writes as a second primary of the old epoch. It cannot tell that case from
+# a healthy restart (a follower that is down looks the same as one that was
+# promoted), so writes are not refused: every restart of a healthy primary
+# would be an outage. Instead it says so wherever an operator looks: the
+# startup log, GET /admin/replication, an attention item and the ops log.
+
+NO_PEERS_OK_ENV = "DBBASIC_REPLICATION_NO_PEERS_OK"
+NO_PEERS_ATTENTION_ID = "replication_no_peers"
+_NO_PEERS_REPORTED: set[str] = set()
+
+
+def no_peers_warning(base_dir: Path | str, env: Mapping[str, str] | None = None) -> str | None:
+    """The warning for a primary with active replication keys and no peers
+    configured; None otherwise (replication off, a follower or fenced box,
+    peers set, no active key, or DBBASIC_REPLICATION_NO_PEERS_OK=true).
+    Reads only: it creates no file. Never raises."""
+    source = os.environ if env is None else env
+    try:
+        if not journal.settings(source).enabled or peer_settings(source) is not None:
+            return None
+    except journal.ReplicationConfigError:
+        return None  # the start refuses a bad setting by itself
+    if str(source.get(NO_PEERS_OK_ENV, "")).strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    if str(source.get(FOLLOWER_OF_ENV, "")).strip():
+        return None
+    if stored_role(base_dir) not in (None, journal.ROLE_PRIMARY):
+        return None
+    try:
+        import object_replication_keys
+
+        active = [key for key in object_replication_keys.list_keys(base_dir=base_dir)
+                  if not key.get("revoked_at")]
+    except Exception:  # noqa: BLE001 - a damaged key store is reported where it is used
+        return None
+    if not active:
+        return None
+    last = max((str(key["last_used_at"]) for key in active if key.get("last_used_at")),
+               default=None)
+    return (f"this primary has {len(active)} active replication key(s) (a follower last pulled "
+            f"{last or 'never'}) but {PEERS_ENV} is not set, so nothing can fence it: if a "
+            "follower was promoted while it was down, it is now a second primary taking writes "
+            "beside the new one. If one was, stop this box and fence it (python -m "
+            f"object_replication fence). Otherwise set {PEERS_ENV} and {PEER_KEY_FILE_ENV}, "
+            f"or {NO_PEERS_OK_ENV}=true if you fence by hand")
+
+
+def sync_no_peers_attention(base_dir: Path | str, *, log: bool = False) -> str | None:
+    """One attention item while no_peers_warning holds, none otherwise;
+    with ``log``, one ops event per process. Returns the warning. Never
+    raises."""
+    warning = no_peers_warning(base_dir)
+    try:
+        import object_attention
+
+        if warning is None:
+            object_attention.remove_system_item(NO_PEERS_ATTENTION_ID, base_dir=base_dir)
+        else:
+            object_attention.put_system_item(
+                NO_PEERS_ATTENTION_ID, base_dir=base_dir,
+                label="Replication: no peers, cannot be fenced", path="/admin/replication",
+                detail=(f"set {PEERS_ENV}: nothing fences this primary if a follower is "
+                        "promoted, so it could run as a second primary")[:200])
+    except Exception:  # noqa: BLE001
+        pass
+    if warning is not None and log and str(base_dir) not in _NO_PEERS_REPORTED:
+        _NO_PEERS_REPORTED.add(str(base_dir))
+        _ops_event(base_dir, {"event": "no_peers", "warning": warning})
+    return warning
 
 
 _PROBE_REQUESTED: dict[str, float] = {}

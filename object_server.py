@@ -20577,6 +20577,11 @@ def _check_replication_peers() -> str | None:
         print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
         return refusal
     if peers is None:
+        warning = object_replication.sync_no_peers_attention(_data_dir(), log=True)
+        if warning is not None:
+            _LOG.warning(warning)
+            print(f"[dbbasic] {'!' * 72}\n[dbbasic] replication WARNING: {warning}\n"
+                  f"[dbbasic] {'!' * 72}", file=sys.stderr)
         return None
     try:
         result = object_replication.probe_peers(_data_dir())
