@@ -85,6 +85,11 @@ BASELINE_ENV = "DBBASIC_DIFFERENTIAL_BASELINE"
 #     record), 0b75c1c;
 #   - 1: search over a broken schema file answers 503 (was an uncaught
 #     ValueError), 41d01ff.
+# On fix/gremlin-1205 the session differs from 21ae8b6 in 34 of 2,276
+# responses, all intended: 32 GET /permissions/status (cross-rule and schema
+# warnings, an empty "findings" list, 842e4ec), 1 GET /permissions/policy as a
+# signed-in non-admin (the 401 now says why, bb76e47), 1 PUT /schemas (the
+# message says what was saved, bb76e47, 6833f5b).
 DEFAULT_BASELINE = "21ae8b6"
 
 # An instant: ISO-8601 with or without fraction and zone, or the compact
@@ -328,7 +333,8 @@ def _refusal_names_what_was_checked(a: tuple, b: tuple) -> bool:
 # policy.findings (policy-warnings change, docs/permissions-model.md). The
 # session's policies hold a broad write and a rule for a collection that does
 # not exist (loose_coll, ghost_coll), so from m00b on there are some. Intended
-# at every step: the same answer once the warnings are taken out of the list.
+# at every step: the same answer once the warnings are taken out of the list
+# and the new "schemas" warnings section (842e4ec) is taken out of the answer.
 def _status_gains_warnings(a: tuple, b: tuple) -> bool:
     if not a[0].endswith("permissions-status :: GET /permissions/status") or a[1] != b[1]:
         return False
@@ -343,6 +349,16 @@ def _status_gains_warnings(a: tuple, b: tuple) -> bool:
     new["policy"]["findings"] = kept
     if "findings" not in old["policy"] and not kept:
         del new["policy"]["findings"]  # the baseline predates the key itself (see below)
+    # The schema checks (842e4ec) add a top-level "schemas" section holding
+    # only warnings and/or findings, every entry kind "warning" and not
+    # serious; anything else in it, or a baseline that had one, is a difference.
+    extra = new.pop("schemas", None) if "schemas" not in old else None
+    if extra is not None:
+        if (not isinstance(extra, dict) or not set(extra) <= {"warnings", "findings"}
+                or not all(isinstance(v, list) and all(
+                    isinstance(w, dict) and w.get("kind") == "warning" and not w.get("serious")
+                    for w in v) for v in extra.values())):
+            return False
     return new == old
 
 
@@ -360,6 +376,45 @@ def _save_answer_gains_warnings(a: tuple, b: tuple) -> bool:
             and "warnings" not in old and new == old)
 
 
+# GET /permissions/policy as a signed-in non-admin is still 401, but the text
+# says why (bb76e47): "Unauthorized" becomes "Unauthorized: The permissions
+# policy ... the operator (admin) token ...". Only that error text may change.
+def _policy_refusal_gives_reason(a: tuple, b: tuple) -> bool:
+    if not a[0].endswith(":: GET /permissions/policy") or a[1] != 401 or b[1] != 401:
+        return False
+    try:
+        old, new = json.loads(a[3]), json.loads(b[3])
+        text = new.pop("error")
+        return (old.pop("error") == "Unauthorized" and old == new
+                and text.startswith("Unauthorized: ") and "the operator (admin) token" in text)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+# PUT /schemas/<name> says what it saved (bb76e47, 6833f5b): "Schema updated
+# to version N" becomes "Schema saved as history entry N; the schema's own
+# version field is M". Only the message may change, between those two shapes,
+# and the answer may carry "warnings" (kind "warning", not serious; 842e4ec).
+_SCHEMA_MSG_OLD = re.compile(r"Schema updated to version \d+")
+_SCHEMA_MSG_NEW = re.compile(r"Schema saved as history entry \d+; the schema's own version field is \d+")
+
+
+def _schema_put_message_says_more(a: tuple, b: tuple) -> bool:
+    if ":: PUT /schemas/" not in a[0] or a[1] != b[1]:
+        return False
+    try:
+        old, new = json.loads(a[3]), json.loads(b[3])
+        before, after = old.pop("message"), new.pop("message")
+        warnings = new.pop("warnings", [])
+        if "warnings" in old or not all(
+                w.get("kind") == "warning" and not w.get("serious") for w in warnings):
+            return False
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return (_SCHEMA_MSG_OLD.fullmatch(before) is not None
+            and _SCHEMA_MSG_NEW.fullmatch(after) is not None and old == new)
+
+
 def _intended(a: tuple, b: tuple) -> bool:
     """Whether the difference between comparable entries a (baseline) and b
     is exactly one stated above."""
@@ -367,7 +422,8 @@ def _intended(a: tuple, b: tuple) -> bool:
     if a[2] != b[2]:
         return False
     if _refusal_names_what_was_checked(a, b) or _status_gains_warnings(a, b) \
-            or _save_answer_gains_warnings(a, b):
+            or _save_answer_gains_warnings(a, b) or _policy_refusal_gives_reason(a, b) \
+            or _schema_put_message_says_more(a, b):
         return True
     if label in INTENDED:
         return (a[1], b[1], a[3], b[3]) == INTENDED[label]

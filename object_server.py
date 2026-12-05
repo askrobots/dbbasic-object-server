@@ -5920,7 +5920,7 @@ async def _handle_permissions_policy(
     headers: dict[str, str],
 ) -> None:
     gate_error = _admin_token_gate_error_with_reason(
-        headers, f"Permissions API requires {ADMIN_TOKEN_ENV}.", "The permissions policy"
+        headers, f"Permissions API requires {ADMIN_TOKEN_ENV}.", "Requests for the permissions policy"
     )
     if gate_error is not None:
         status, message = gate_error
