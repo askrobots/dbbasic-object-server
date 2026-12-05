@@ -480,3 +480,25 @@ def test_replay_skips_checkpoints(tmp_path, replicated, monkeypatch):
     target = tmp_path / "replay"
     journal.replay_into(data, target)
     assert journal.collection_digest(target, "notes") == journal.collection_digest(data, "notes")
+
+
+def test_a_restore_that_died_is_finished_by_the_next_write(tmp_path, replicated):
+    """Phase 1 finished it only at server start: a CLI restore that died
+    left restore_in_progress set until then. Now any write's settle does."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    state_file = journal.replication_dir(data) / journal.STATE_FILE
+    journal.bump_epoch(data, "restore", restore_in_progress=True)  # a restore's first epoch
+    assert journal.read_state(data)["restore_in_progress"] is True
+    journal.forget()  # the restore process died; this is another one
+    object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
+    state = json.loads(state_file.read_text())
+    assert state["epoch"] == 3 and "restore_in_progress" not in state
+    markers = [(e["epoch"], e["body"]["reason"]) for e in _entries(data) if e["kind"] == "epoch"]
+    assert markers == [(2, "restore"), (3, "restore")]
+    # While a restore holds its lock, a write leaves the flag alone.
+    journal.bump_epoch(data, "restore", restore_in_progress=True)
+    journal.forget()
+    with journal.restore_lock(data):
+        object_records.create_collection_record("notes", {"id": "n3"}, base_dir=data)
+        assert journal.read_state(data)["restore_in_progress"] is True

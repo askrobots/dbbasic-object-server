@@ -4601,6 +4601,10 @@ def _journal_settle(collection: str, path: Path, *, base_dir: Path | str,
     if not object_replication_journal.is_replicated(collection):
         return "off"
     entry = object_replication_journal.newest_unsettled(base_dir, collection)
+    # A restore that died part way is finished here too, not only at the
+    # next server start (newest_unsettled has just read state.json).
+    if object_replication_journal.finish_restore_if_flagged(base_dir):
+        entry = object_replication_journal.newest_unsettled(base_dir, collection)
     if entry is None:
         return "none"
     outcome = _settle_journal_batch(collection, path, entry, base_dir=base_dir)
