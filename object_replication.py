@@ -2100,6 +2100,9 @@ def daemon_mode(base_dir: Path | str, *,
     if not journal.enabled():
         if role in (None, journal.ROLE_PRIMARY):
             return MODE_PRIMARY, None
+        if role == journal.ROLE_FENCED:
+            return MODE_HELD, (f"replication is off ({journal.ENABLE_ENV}), but "
+                               + _fenced_hint(base_dir, state))
         return MODE_HELD, (f"replication/state.json says this box is {role} but replication "
                            f"is off ({journal.ENABLE_ENV}); {LEAVE_HINT}")
     env = configured() if follower_env is None else follower_env
@@ -2168,6 +2171,9 @@ def role_conflict(base_dir: Path | str) -> str | None:
     if not journal.enabled():
         if role in (None, journal.ROLE_PRIMARY):
             return None
+        if role == journal.ROLE_FENCED:
+            return (f"replication is off ({journal.ENABLE_ENV}), but " + _fenced_hint(base_dir, state)
+                    + f"; turn replication back on ({journal.ENABLE_ENV}=true) first")
         return (f"{_state_file(base_dir)} says this box is {role}, but replication is off "
                 f"({journal.ENABLE_ENV}): as a primary it would write its followed collections "
                 "unjournalled and rerun every reaction. Turn replication back on with the "
@@ -2240,6 +2246,12 @@ def leave_replication(base_dir: Path | str, *, now: float | None = None) -> dict
     before = stored_role(base_dir)
     if before is None or before == journal.ROLE_PRIMARY:
         raise LeaveRefused(f"this box is {before or 'not replicating'}; there is nothing to leave")
+    if before == journal.ROLE_FENCED:
+        # Leaving would make it a primary again in an epoch of its own,
+        # beside the box that replaced it: two primaries.
+        state = _state_or_empty(base_dir)
+        raise LeaveRefused("this box is fenced: another box is the primary now. It does not "
+                           "leave replication; " + _fenced_hint(base_dir, state))
     heartbeat = Path(base_dir) / object_daemon_status.DAEMON_HEARTBEAT_NAME
     try:
         age = moment - heartbeat.stat().st_mtime
