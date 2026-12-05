@@ -90,6 +90,19 @@ matching mount point wins):
 - **replication off**: they start, with a loud warning at startup and on
   `/admin/ops` (the `data_dir_filesystem` key, present only then).
 
+The command-line tools that write the data directory run the same check
+and refuse or warn the same way: `object_backup restore`,
+`object_backup_schedule restore`, `object_import run` (not `--dry-run`)
+and the identity CLI (not its `list-` commands).
+
+**A container and the host writing the same bind mount.** A server in a
+container and a CLI run on the host against the same bind-mounted data
+directory may not share locks: Docker Desktop and OrbStack carry the mount
+over `virtiofs` or `grpcfuse`, and a lock taken on one side need not be seen
+on the other. The check cannot catch this (each side looks local). Run
+the CLIs inside the container (`docker exec <container> python
+object_backup.py restore ...`), never from the host, while the server runs.
+
 Flagged types: `nfs*`, `smbfs`, `cifs`, `smb2`, `smb3`, `afpfs`, `webdav`,
 `davfs`, `ncpfs`, `ceph`, `glusterfs`, `lustre`, `gpfs`, `beegfs`, `ocfs2`,
 `gfs2`, `afs`, and FUSE network mounts (`fuse.sshfs`, `fuse.rclone`,

@@ -117,6 +117,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 import object_backup
+import object_data_dir_fs
 
 DESTINATION_ENV = "DBBASIC_BACKUP_DESTINATION"
 INTERVAL_ENV = "DBBASIC_BACKUP_INTERVAL_SECONDS"
@@ -1383,6 +1384,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         if args.command == "restore":
+            refused = object_data_dir_fs.cli_guard(object_backup._data_dir(args.data_dir))
+            if refused is not None:
+                return refused
             output: Any = restore_snapshot(args.snapshot, objects_dir=args.objects_dir,
                                            data_dir=args.data_dir, overwrite=args.overwrite)
             code = 0

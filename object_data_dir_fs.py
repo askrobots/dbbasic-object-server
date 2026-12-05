@@ -213,3 +213,25 @@ def last_warning() -> Decision | None:
         if decision.action != ACTION_OK:
             return decision
     return None
+
+
+def cli_guard(data_dir: Path | str) -> int | None:
+    """The same check for a command-line tool about to write ``data_dir``
+    (restore, import, the identity CLI): prints the refusal or the warning
+    on stderr. Returns the exit status to stop with (2), or None to go on.
+    Note: a server in a container and a CLI on the host writing the same
+    bind mount (virtiofs, grpcfuse) may not see each other's locks; run the
+    CLI inside the container."""
+    import object_replication_journal
+
+    try:
+        decision = check(data_dir, replication=object_replication_journal.enabled())
+    except Exception as exc:  # noqa: BLE001 - advisory unless it finds a network fs
+        print(f"data directory filesystem check failed ({exc})", file=sys.stderr)
+        return None
+    if decision.action == ACTION_REFUSE:
+        print(f"error: {decision.message}", file=sys.stderr)
+        return 2
+    if decision.action == ACTION_WARN:
+        print(decision.message, file=sys.stderr)
+    return None

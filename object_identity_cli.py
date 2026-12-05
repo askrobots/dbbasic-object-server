@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import object_credentials
+import object_data_dir_fs
 import object_identity
 
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -122,6 +123,10 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     base_dir = _base_dir(args.data_dir)
+    if not args.command.startswith("list-"):
+        refused = object_data_dir_fs.cli_guard(base_dir)
+        if refused is not None:
+            return refused
 
     try:
         if args.command == "create-account":

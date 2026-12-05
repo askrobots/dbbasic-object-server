@@ -47,6 +47,7 @@ object_records.py	replication,3.14t	records storage
 object_record_changes.py	replication,3.14t	the change log the journal follows
 object_device_tokens.py	replication,3.14t	device tokens replicate
 object_daemon.py	replication	the daemon is half of a box
+object_data_dir_fs.py	replication	refuses replication on a network data dir
 object_packages.py	replication,3.14t	package install writes records
 object_backup.py	replication	restore starts a new epoch
 tests/replication_harness/*	replication	the harness

@@ -161,3 +161,44 @@ def test_admin_ops_shows_the_warning_only_when_there_is_one(monkeypatch, tmp_pat
     assert object_server._check_data_dir_filesystem() is None  # off: warn, start
     shown = ops()["data_dir_filesystem"]
     assert shown["type"] == "smbfs" and "WARNING" in shown["warning"]
+
+
+@pytest.mark.parametrize("argv", [
+    lambda d: ["object_backup", "restore", str(d / "b.tar.gz"), "--data-dir", str(d),
+               "--objects-dir", str(d / "o")],
+    lambda d: ["object_backup_schedule", "restore", str(d / "snap"), "--data-dir", str(d),
+               "--objects-dir", str(d / "o")],
+    lambda d: ["object_identity_cli", "--data-dir", str(d), "create-account",
+               "--account-id", "a1", "--name", "A"],
+    lambda d: ["object_import", "--data-dir", str(d), "run", str(d / "plan.json")],
+])
+def test_writing_clis_refuse_a_network_data_dir_with_replication_on(monkeypatch, tmp_path,
+                                                                   capsys, argv):
+    """Review L5: the CLIs that write the data directory run the same check
+    as the server (refuse with replication on; warn with it off)."""
+    import importlib
+
+    import object_replication_journal as journal
+
+    args = argv(tmp_path)
+    module = importlib.import_module(args[0])
+    monkeypatch.setattr(fs, "_CACHE", {})
+    monkeypatch.setattr(fs, "probe", lambda path: "nfs4")
+    monkeypatch.setenv(journal.ENABLE_ENV, "true")
+    monkeypatch.delenv(fs.ALLOW_ENV, raising=False)
+    assert module.main(args[1:]) == 2
+    err = capsys.readouterr().err
+    assert "nfs4" in err and "refus" in err.lower()
+    assert not (tmp_path / "accounts").exists()
+
+
+def test_cli_guard_warns_and_goes_on_with_replication_off(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fs, "_CACHE", {})
+    monkeypatch.setattr(fs, "probe", lambda path: "smbfs")
+    monkeypatch.delenv("DBBASIC_ENABLE_REPLICATION", raising=False)
+    assert fs.cli_guard(tmp_path) is None
+    assert "smbfs" in capsys.readouterr().err
+    monkeypatch.setattr(fs, "_CACHE", {})
+    monkeypatch.setattr(fs, "probe", lambda path: "apfs")
+    assert fs.cli_guard(tmp_path) is None
+    assert capsys.readouterr().err == ""

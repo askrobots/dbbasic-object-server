@@ -125,6 +125,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import object_collections
+import object_data_dir_fs
 import object_record_changes
 import object_records
 import object_schemas
@@ -723,6 +724,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "run":
+            if not args.dry_run:
+                refused = object_data_dir_fs.cli_guard(base_dir)
+                if refused is not None:
+                    return refused
             plan = load_plan(args.config)
             reports = run_import(
                 plan,

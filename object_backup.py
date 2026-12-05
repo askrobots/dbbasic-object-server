@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Sequence
 
+import object_data_dir_fs
 import object_replication_journal
 from object_namespace import DEFAULT_OBJECTS_DIR, OBJECTS_DIR_ENV
 from object_versions import DEFAULT_DATA_DIR
@@ -972,6 +973,9 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 _print_result(result, json_output=args.json)
                 return 0
+            refused = object_data_dir_fs.cli_guard(_data_dir(args.data_dir))
+            if refused is not None:
+                return refused
             policy_diff: dict[str, Any] | None = None
             if args.overwrite:
                 # Only an overwrite can replace a live policy: show what it
