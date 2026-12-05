@@ -5064,6 +5064,14 @@ between is finished by the next write to a journalled collection (or the
 next server start, whichever comes first), and an epoch marker lost between
 `state.json` and the journal is written by the next write.
 
+**Known gap (older than replication): a change-log line lost in a crash.**
+A record write lands its data first and its change-log line after. A
+process killed between the two leaves the row changed with no audit line
+for it; nothing notices or repairs that. The journal does not make it
+worse: its entry carries the change (`body.change`), so the change is in
+the journal even when the log line is missing, but nothing yet writes the
+missing line back.
+
 **Device tokens.** Naming `@device_tokens` in
 `DBBASIC_REPLICATION_COLLECTIONS` journals the device-token store too: issuing
 and revoking a token append one entry per changed row, journal first, under
