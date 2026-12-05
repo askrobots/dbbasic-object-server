@@ -160,3 +160,22 @@ def test_read_error_does_not_masquerade_as_empty_bucket(tmp_path):
     )
     assert result.degraded is True
     assert result.allowed is False
+
+
+def test_record_false_only_looks(tmp_path):
+    def check(now, record):
+        return object_rate_limit.check_rate_limit(
+            directory=tmp_path, identity="failures:203.0.113.10", limit=2,
+            window_seconds=60, now=now, record=record,
+        )
+
+    # Looking any number of times uses none of the budget.
+    for second in range(5):
+        assert check(100.0 + second, record=False).allowed is True
+    assert check(110.0, record=True).allowed is True
+    assert check(111.0, record=False).allowed is True
+    assert check(112.0, record=True).allowed is True
+    looked = check(113.0, record=False)
+    assert looked.allowed is False and looked.retry_after > 0
+    # Past the window it is open again.
+    assert check(175.0, record=False).allowed is True

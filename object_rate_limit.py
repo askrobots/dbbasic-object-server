@@ -41,6 +41,7 @@ def check_rate_limit(
     window_seconds: int,
     now: float | None = None,
     fail_closed: bool = False,
+    record: bool = True,
 ) -> RateLimitResult:
     """Check and record a request for one identity.
 
@@ -57,6 +58,10 @@ def check_rate_limit(
     denying the write is safer than admitting an unbounded flood. Either way
     the failure is never silent -- it is surfaced via `degraded`, not
     swallowed into a plain allow.
+
+    `record=False` only looks: it answers whether the identity is over the
+    limit now and records nothing. A limiter that counts failures (not
+    requests) peeks before the attempt and records after a failure.
     """
 
     window_seconds = max(int(window_seconds), 1)
@@ -98,9 +103,10 @@ def check_rate_limit(
                         remaining=0,
                     )
 
-                timestamps.append(now)
-                timestamps = timestamps[-limit:]
-                _write_timestamps(bucket_path, timestamps)
+                if record:
+                    timestamps.append(now)
+                    timestamps = timestamps[-limit:]
+                    _write_timestamps(bucket_path, timestamps)
                 return RateLimitResult(
                     allowed=True,
                     retry_after=0,
