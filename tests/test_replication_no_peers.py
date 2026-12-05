@@ -112,3 +112,87 @@ def test_the_daemon_keeps_the_item(boxes, items):
     with primary.active():
         object_daemon.process_peer_probe(base_dir=primary.data, loop=object_daemon.DaemonLoop())
     assert replication.NO_PEERS_ATTENTION_ID in items
+
+
+# --- peers configured, but the probe cannot run ------------------------------------------------
+
+
+def _with_peers(monkeypatch, key_file):
+    monkeypatch.setenv(replication.PEERS_ENV, NEW_URL)
+    monkeypatch.setenv(replication.PEER_KEY_FILE_ENV, str(key_file))
+
+
+@pytest.mark.parametrize("case, answer, named", [
+    ("unreachable", replication.Unreachable("connection refused"), "unreachable"),
+    ("auth refused", replication.Answer(401, {}, b'{"status": "error"}'), "401"),
+    ("not json", replication.Answer(200, {}, b"<html>"), "refused"),
+])
+def test_a_probe_that_cannot_ask_its_peer_warns_but_does_not_fence(boxes, items, capsys,
+                                                                   monkeypatch, case, answer,
+                                                                   named):
+    """The isolation limit: a peer that cannot be asked never fences the
+    box. But it is no longer silent: the same warning as no peers, naming
+    what went wrong."""
+    primary, follower = boxes
+    _with_peers(monkeypatch, follower.key_file)
+
+    def transport(peer):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    with primary.active():
+        result = replication.probe_peers(primary.data, transport=transport)
+        warning = replication.no_peers_warning(primary.data)
+        replication.sync_no_peers_attention(primary.data, log=True)
+    assert not result["fenced"]
+    assert replication.stored_role(primary.data) in (None, journal.ROLE_PRIMARY)
+    assert warning and NEW_URL in warning and named in warning, (case, warning)
+    assert NEW_URL in items[replication.NO_PEERS_ATTENTION_ID]["detail"]
+    events = object_ops_log.read_events(kind=object_ops_log.REPLICATION, base_dir=primary.data)
+    assert [e for e in events if "no_peers" in str(e)]
+    # The acknowledgement for "no peers" does not silence a broken probe.
+    monkeypatch.setenv(replication.NO_PEERS_OK_ENV, "true")
+    with primary.active():
+        assert replication.no_peers_warning(primary.data)
+
+
+def test_a_peer_key_file_that_cannot_be_read_warns(boxes, items, monkeypatch, tmp_path):
+    primary, _follower = boxes
+    _with_peers(monkeypatch, tmp_path / "missing.key")
+    with primary.active():
+        result = replication.probe_peers(primary.data, transport=lambda peer: 1 / 0)
+        warning = replication.no_peers_warning(primary.data)
+    assert result.get("error") and not result["fenced"]
+    assert warning and "key file" in warning and "missing.key" in warning
+
+
+def test_the_startup_probe_that_cannot_reach_its_peer_prints_the_banner(boxes, items, capsys,
+                                                                        monkeypatch):
+    primary, follower = boxes
+    _with_peers(monkeypatch, follower.key_file)
+
+    def unreachable(peer, key):
+        def call():
+            raise replication.Unreachable("no route to host")
+        return call
+
+    monkeypatch.setattr(replication, "_peer_transport", unreachable)
+    with primary.active():
+        assert object_server._check_replication_peers() is None  # it starts
+    banner = capsys.readouterr().err
+    assert "WARNING" in banner and "unreachable" in banner and NEW_URL in banner
+
+
+def test_a_probe_that_works_again_clears_the_warning(boxes, items, monkeypatch):
+    primary, follower = boxes
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: (_ for _ in ()).throw(
+            replication.Unreachable("down")))
+        assert replication.no_peers_warning(primary.data)
+        replication.probe_peers(primary.data, transport=lambda peer: replication.Answer(
+            200, {}, b'{"status": "ok", "role": "follower", "epoch": 1}'))
+        assert replication.no_peers_warning(primary.data) is None
+        replication.sync_no_peers_attention(primary.data)
+    assert replication.NO_PEERS_ATTENTION_ID not in items
