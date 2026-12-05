@@ -2075,6 +2075,18 @@ ROLE_UNREADABLE = "unreadable"
 _ROLE_CACHE: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
 
 
+def held_for_newer_primary(base_dir: Path | str) -> bool:
+    """A primary whose writes are held by a newer primary's answer
+    (journal.hold_for_newer_primary). Callers that treat "not the primary"
+    as "no write" treat this the same. Reads only; never raises."""
+    if stored_role(base_dir) != journal.ROLE_PRIMARY:
+        return False
+    try:
+        return journal.held_for_newer_primary(journal.read_state(base_dir))
+    except Exception:  # noqa: BLE001 - fail closed: not known to be free
+        return True
+
+
 def stored_role(base_dir: Path | str) -> str | None:
     """The role replication/state.json names, None when there is no state
     file (a primary that has written nothing), or ROLE_UNREADABLE. One stat
@@ -3607,8 +3619,7 @@ def may_react(base_dir: Path | str, *, row_state: bool = False) -> bool:
         mode, _why = daemon_mode(base_dir)
         if mode != MODE_PRIMARY:
             return False
-        if stored_role(base_dir) is not None \
-                and _state_or_empty(base_dir).get("newer_primary_seen") is not None:
+        if held_for_newer_primary(base_dir):
             return False  # another primary answered: nothing reacts twice
         if row_state and stored_role(base_dir) is not None:
             return not journal.row_reactions_held(_state_or_empty(base_dir))
@@ -3722,6 +3733,10 @@ def main(argv: list[str] | None = None) -> int:
         _ops_event(args.base_dir, {"event": "primary_confirmed", "seen": seen})
         sync_no_peers_attention(args.base_dir)
         print("writes resume" if seen is not None else "nothing was held")
+        if seen is not None:
+            print(f"the next probe holds again while {seen.get('peer')} still answers as a "
+                  f"newer primary: the lasting fix is to remove or correct it in {PEERS_ENV} "
+                  "(or fence this box, if that peer is right)")
         return 0
     if args.command == "status":
         role = stored_role(args.base_dir)

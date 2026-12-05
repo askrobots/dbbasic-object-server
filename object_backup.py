@@ -460,6 +460,11 @@ class _ReplicationRestoreGuard:
         if role not in (None, object_replication_journal.ROLE_PRIMARY):
             raise BackupRestoreError(
                 f"restore refused by replication: this box is {role}; it does not start epochs")
+        if object_replication.held_for_newer_primary(self.data_dir):
+            state = object_replication_journal.read_state(self.data_dir) or {}
+            raise BackupRestoreError(
+                "restore refused by replication: "
+                f"{object_replication_journal.NewerPrimarySeenError(state.get('newer_primary_seen') or {})}")
 
     @contextmanager
     def changing(self, name: str, destination: Path, after: bytes | None) -> Iterator[None]:

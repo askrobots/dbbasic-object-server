@@ -1202,9 +1202,7 @@ def _append_locked(base_dir: Path | str, view: _View,
             f"this box is {state['role']} (epoch {state['epoch']}); it takes no writes to "
             "replicated collections"
         )
-    seen = state.get("newer_primary_seen")
-    if items and isinstance(seen, dict):
-        raise NewerPrimarySeenError(seen)
+    _refuse_if_held(state)  # entries and markers alike
     if items and promotion_incomplete(state):
         # A promotion that stopped before its reaction cursors were set: no
         # write until `promote`, run again, finishes it (the marker alone,
@@ -1335,6 +1333,7 @@ def bump_epoch(base_dir: Path | str, reason: str, *,
         assert state is not None
         if state["role"] != ROLE_PRIMARY:
             raise NotPrimaryError(f"this box is {state['role']}; it does not start epochs")
+        _refuse_if_held(state)
         # A marker an earlier bump lost goes in first.
         _append_locked(base_dir, view, [])
         new_state = dict(state)
@@ -1364,6 +1363,7 @@ def leave_to_primary(base_dir: Path | str) -> dict[str, Any]:
         state = _load_state(base_dir, view, create=False)
         if state is None:
             raise ReplicationError("there is no replication state to leave")
+        _refuse_if_held(state)
         new_state = {key: value for key, value in state.items()
                      if key not in ("primary", "fenced_by")}
         new_state.update(role=ROLE_PRIMARY, primary=None)
@@ -1582,6 +1582,22 @@ def fence_state(base_dir: Path | str, fenced_by: Mapping[str, Any]) -> tuple[dic
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         return dict(new_state), True
+
+
+def _refuse_if_held(state: Mapping[str, Any]) -> None:
+    """While a newer primary's answer holds this box (newer_primary_seen),
+    nothing may move its epoch or its replicated data: an entry, a marker,
+    an epoch bump (a restore's, any caller's), leaving replication. Otherwise
+    its epoch could pass the new primary's, whose probe would then fence
+    itself. Every journal writer that can do either calls this under the
+    journal lock."""
+    seen = state.get("newer_primary_seen")
+    if isinstance(seen, dict):
+        raise NewerPrimarySeenError(seen)
+
+
+def held_for_newer_primary(state: Mapping[str, Any] | None) -> bool:
+    return bool(state) and isinstance(state.get("newer_primary_seen"), dict)
 
 
 def hold_for_newer_primary(base_dir: Path | str, seen: Mapping[str, Any]) -> bool:

@@ -7090,7 +7090,7 @@ async def _handle_package_restore(
         return
     if _replication_not_primary_here():
         # A fenced box (state.json is not the primary's): the same, before anything is read.
-        await _send_json(send, _not_primary_refusal(object_replication_journal.NotPrimaryError(
+        await _send_json(send, _not_primary_refusal(_held_or_not_primary(
             "This box is not the primary; restore on the primary"))[1], status=409)
         return
 
@@ -12858,12 +12858,25 @@ def _not_primary_refusal(exc: Exception) -> tuple[int, dict[str, Any]]:
                  "role": role, "primary": primary}
 
 
+def _held_or_not_primary(message: str) -> Exception:
+    """The refusal for a box that is not the primary here: the newer
+    primary's hold when that is why (409 newer_primary_seen)."""
+    try:
+        state = object_replication_journal.read_state(_data_dir()) or {}
+        if object_replication_journal.held_for_newer_primary(state):
+            return object_replication_journal.NewerPrimarySeenError(state["newer_primary_seen"])
+    except Exception:  # noqa: BLE001 - the plain refusal stands
+        pass
+    return object_replication_journal.NotPrimaryError(message)
+
+
 def _replication_not_primary_here() -> bool:
     """Replication is on and state.json says this box is not the primary
     (fenced, or a follower whose environment does not say so)."""
     if not object_replication_journal.enabled():
         return False
-    return object_replication.stored_role(_data_dir()) not in (None, "primary")
+    return (object_replication.stored_role(_data_dir()) not in (None, "primary")
+            or object_replication.held_for_newer_primary(_data_dir()))
 
 
 def _follower_refusal(what: str) -> dict[str, Any]:
