@@ -22,6 +22,28 @@ that is missing from the Unreleased section below.
 
 - A login session or account file that was rewritten from outside the server, keeping its size and its modified-time, could still be answered from the server's remembered copy for a moment (a revoked session could look valid). A file changed within the last 50 ms is now never remembered, judged by the later of its modified and changed times, which a writer cannot set back (be9630f, f299af3). Test-only: the 63-test café simulation file was split into four files so the parallel test run finishes sooner (62ff321). The refused-write test no longer fails when the server's once-per-interval metrics sample happens to land on the refused request (6bbc233).
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
+### The second box now has an operator's guide, so the night the main box dies is a runbook and not a reading of the code
+
+`docs/replication.md` is new: what warm-standby replication is and is not (one
+primary, read-only followers, a person promotes, nothing fails over by itself),
+how to set up a primary and a follower, every `DBBASIC_*` replication setting
+with its default, how to watch lag and divergence, the promotion runbook with the
+output of each command, fencing the old primary (by its probe and by hand, with
+what confirmed and unconfirmed floors mean), what to do with the set-aside and
+the held file, releasing the held mail, rejoin and what `--force` costs, leaving
+replication, why each refusal happens, and the limits (clock skew between the
+boxes, a message already handed to the mail server when a fence lands, reactions
+at most once). The commands in it were run against two real boxes. The HTTP
+contract now points there instead of repeating the steps, and says `epoch_chain`
+is an empty string, not `null`, on a box that was never promoted, which is what
+the server has always answered. The durability guide no longer says the follower
+and promotion are unbuilt, and warns that the set-aside is not in a backup. The
+device-token guide says what happens to tokens and revocations across a
+promotion. The Docker guide has a two-box compose example, run for real.
+CONTRIBUTING says how to run the replication harness and when the gate runs it,
+and lists `object_data_dir_fs.py` among the files that turn that lane on. The
+guide is also a page of the docs app. (7b0a8cc, d939228, cb5b6eb, a5963ad)
+
 ### When the main box is lost, a person can make the second box the main one, and nothing written is silently lost
 
 A replication follower can now be promoted to primary, by a person and never
