@@ -96,6 +96,18 @@ from the set-aside keeps a copy of the collections it is about to replace.
 Installing a package on a fenced box is refused before anything is written.
 (5f671c2, 5b975bb, 38984e8, 3b0f778, 92b42f1, 4ebaeaa)
 
+### An old primary that cannot be fenced says so
+
+A primary with followers (active replication keys) but no
+`DBBASIC_REPLICATION_PEERS` has nothing that can fence it: brought back
+after a promotion with its old settings, it would take writes as a second
+primary. It now warns at every start with a banner naming the risk and the
+settings to add, shows `no_peers_warning` on `GET /admin/replication`, raises
+an attention item and logs an ops event. It still takes writes, because a
+healthy restart looks the same. Set `DBBASIC_REPLICATION_NO_PEERS_OK=true` on
+a box you fence by hand; revoked keys do not count. (95687b1, fbe3db2,
+41d08f2)
+
 ### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
 
 A follower copying one large write (a 50,000-row seed is one write) slowed
