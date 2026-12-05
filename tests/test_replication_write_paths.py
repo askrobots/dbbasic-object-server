@@ -10,7 +10,10 @@ package object) and pins:
   * every function that names a records file or the device-token file
     ("records.tsv", RECORDS_FILE, "device_tokens.tsv", DEVICE_TOKENS_FILE);
   * every function outside the owning modules that asks for a records file's
-    path (collection_records_file, device_tokens_path).
+    path (collection_records_file, device_tokens_path);
+  * inside object_records.py, which owns those paths and so is not held to
+    the item above, every function that makes a raw write call (open for
+    writing, os.write, replace, truncate, unlink, write_bytes, ...).
 
 A new entry fails this test until it is looked at and added below with what
 it does: journalled, physical only, a read, or a raw write that is handled.
@@ -38,7 +41,6 @@ PINNED_WRITERS = {
     ("object_records.py:_persist_write", "_write_collection_records"): "rows 1-3, 9: inside the entry",
     ("object_records.py:compact_collection", "_write_collection_records"): "row 9: physical_only",
     ("object_records.py:prune_collection_records", "_write_collection_records"): "row 8: prune entries",
-    ("object_records.py:_apply_journal_prune", "_write_collection_records"): "redo: applying",
     ("object_replication_journal.py:replay_into", "_write_collection_records"): "replay: applying",
 }
 
@@ -86,6 +88,28 @@ PINNED_MENTIONS = {
     "object_server.py:_webdav_folder_modified": "read (stat)",
 }
 
+# object_records.py: function -> its raw write calls, and what they write.
+RAW_WRITE_CALLS = {"write_bytes", "write_text", "replace", "rename", "write", "writelines",
+                   "ftruncate", "truncate", "move", "copyfile", "copy", "copy2", "unlink",
+                   "remove", "link", "symlink_to", "rmtree", "mkstemp", "NamedTemporaryFile",
+                   "fdopen"}
+PINNED_RAW_WRITES = {
+    "_acquire_check_lock": ({"open:a"}, "a check lock file"),
+    "_append_oidx_lines": ({"open:a", "writelines"}, "the offset index sidecar"),
+    "_append_records_rows": ({"open:a"}, "one of the two writers"),
+    "_apply_auto_created_at": ({"replace"}, "str.replace, no file"),
+    "_parse_datetime": ({"replace"}, "str.replace, no file"),
+    "_discard_oidx": ({"unlink"}, "the offset index sidecar"),
+    "_record_rev_key": ({"open:os", "write", "link", "unlink"}, "the rev key file"),
+    "_records_file_lock": ({"open:a"}, "the lock file"),
+    "_repair_torn_tail": ({"open:rb+", "truncate"}, "row 12: drops an uncommitted row"),
+    "_repair_torn_tail_lines": ({"open:rb+", "truncate"}, "a sidecar's torn tail"),
+    "_write_collection_records": ({"open:w", "replace", "unlink"}, "one of the two writers"),
+    "_write_oidx_file": ({"open:w", "replace", "unlink", "write", "writelines"},
+                         "the offset index sidecar"),
+    "write_seed_file_journalled": ({"write_bytes", "unlink"}, "a staging copy (parsed, removed)"),
+}
+
 PINNED_PATH_CALLERS = {
     "object_replication_journal.py:replay_into": "replay into another directory",
     "object_replication_journal.py:collection_digest": "read",
@@ -106,6 +130,7 @@ class _Scan(ast.NodeVisitor):
         self.writers: set[tuple[str, str]] = set()
         self.mentions: set[str] = set()
         self.path_callers: set[str] = set()
+        self.raw: set[tuple[str, str]] = set()
 
     def _where(self) -> str:
         return f"{self.module}:{'.'.join(self.stack) or '<module>'}"
@@ -126,6 +151,12 @@ class _Scan(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
         name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        if name in RAW_WRITE_CALLS:
+            self.raw.add((".".join(self.stack) or "<module>", name))
+        if name == "open":
+            mode = _open_mode(node)
+            if mode is not None:
+                self.raw.add((".".join(self.stack) or "<module>", f"open:{mode}"))
         if name in WRITERS:
             self.writers.add((self._where(), name))
         if name in PATH_HELPERS and self.module not in PATH_HELPER_OWNERS:
@@ -144,6 +175,25 @@ class _Scan(ast.NodeVisitor):
         if node.attr in NAMES:
             self.mentions.add(self._where())
         self.generic_visit(node)
+
+
+def _open_mode(node: ast.Call) -> str | None:
+    """The mode of an open() call when it may write ("?" when not a
+    literal; "os" for os.open), else None."""
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "open" and getattr(func.value, "id", None) == "os":
+        return "os"
+    mode: object = "r"
+    position = 0 if isinstance(func, ast.Attribute) and getattr(func.value, "id", None) != "builtins" else 1
+    if len(node.args) > position:
+        argument = node.args[position]
+        mode = argument.value if isinstance(argument, ast.Constant) else "?"
+    for keyword in node.keywords:
+        if keyword.arg == "mode":
+            mode = keyword.value.value if isinstance(keyword.value, ast.Constant) else "?"
+    if not isinstance(mode, str):
+        return "?"
+    return mode if any(flag in mode for flag in "wax+?") else None
 
 
 def _scan() -> _Scan:
@@ -167,6 +217,29 @@ def test_records_and_token_files_are_named_only_where_pinned():
 
 def test_records_file_paths_are_asked_for_only_where_pinned():
     assert _scan().path_callers == set(PINNED_PATH_CALLERS)
+
+
+def test_raw_writes_inside_object_records_are_pinned_by_function():
+    """object_records.py may ask for records paths anywhere; what it may not
+    do is write a file outside the functions named here."""
+    path = ROOT / "object_records.py"
+    scan = _Scan("object_records.py")
+    scan.visit(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+    found: dict[str, set[str]] = {}
+    for function, call in scan.raw:
+        found.setdefault(function, set()).add(call)
+    assert found == {name: calls for name, (calls, _what) in PINNED_RAW_WRITES.items()}
+
+
+def test_the_raw_write_scan_sees_a_new_raw_write():
+    scan = _Scan("object_records.py")
+    scan.visit(ast.parse(
+        "def sneaky(path):\n"
+        "    with open(path, 'a') as handle:\n"
+        "        handle.write('x')\n"
+        "def fine(path):\n"
+        "    return path.open().read()\n"))
+    assert scan.raw == {("sneaky", "open:a"), ("sneaky", "write")}
 
 
 def test_the_scan_sees_what_it_should():

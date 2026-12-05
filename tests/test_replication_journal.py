@@ -280,13 +280,35 @@ def test_torn_tail_is_dropped_by_the_next_appender(tmp_path, replicated):
     object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
     assert segment.read_bytes().startswith(good)
     assert [e["seq"] for e in _entries(data)] == [1, 2]
-    # A whole last line that is not an entry is torn too; this process's
-    # cached view sees it as new bytes.
+    # Cached view, new bytes with no newline: cut too.
     with open(segment, "ab") as handle:
-        handle.write(b"not json\n")
+        handle.write(b'{"seq":3')
     object_records.create_collection_record("notes", {"id": "n3"}, base_dir=data)
     assert [e["seq"] for e in _entries(data)] == [1, 2, 3]
     _assert_replays(data, tmp_path, "notes")
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_a_whole_line_that_is_not_an_entry_is_never_cut(tmp_path, replicated, fresh):
+    """Only a last line with no newline may be torn. One that ends in its
+    newline was written whole: it is damage, and replicated writes stop."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    segment = journal._segments(data)[0]
+    with open(segment, "ab") as handle:
+        handle.write(b"not json\n")
+    damaged = segment.read_bytes()
+    if fresh:
+        journal.forget()  # a fresh process reads it from the end
+    with pytest.raises(journal.JournalCorruptError):
+        object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
+    assert segment.read_bytes() == damaged
+    with pytest.raises(object_records.RecordNotFoundError):
+        object_records.get_collection_record("notes", "n2", base_dir=data)
+    events = [json.loads(line) for line in
+              (data / "ops" / "events.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events if e["kind"] == "replication"] == [
+        "journal_corrupt"]
 
 
 def test_garbage_inside_the_journal_fails_closed(tmp_path, replicated):
@@ -295,7 +317,10 @@ def test_garbage_inside_the_journal_fails_closed(tmp_path, replicated):
     segment = journal._segments(data)[0]
     with open(segment, "ab") as handle:
         handle.write(b"not json\n")
-    journal.head(data)  # this process truncates it as a torn last line ...
+    with pytest.raises(journal.JournalCorruptError):
+        journal.head(data)
+    segment.write_bytes(segment.read_bytes()[:-len(b"not json\n")])
+    journal.forget()
     object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
     lines = segment.read_bytes().split(b"\n")
     segment.write_bytes(b"\n".join([lines[0], b"garbage", lines[1], b""]))
@@ -319,35 +344,89 @@ def _crash_child(data: Path, call: str) -> None:
     assert result.returncode == 9, result.stderr
 
 
-def test_journal_first_crash_is_redone_on_startup(tmp_path, replicated):
+def test_journal_first_crash_is_undone_never_applied(tmp_path, replicated):
+    """The writer died after its entry and before its data: nobody was told
+    the write succeeded, so settling compensates it. It never comes back."""
     data = _data(tmp_path)
     object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
     _crash_child(data, 'object_records.update_collection_record("notes", "n1", {"title": "b"}, '
                        'base_dir=data)')
     assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "a"
     journal.forget()  # a restarted process
-    assert journal.redo_tail(data, "notes") == "applied"
-    assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "b"
-    assert journal.redo_tail(data, "notes") == "none"  # settled
+    assert journal.settle_tail(data, "notes") == "compensated"
+    assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "a"
+    assert [e["body"].get("compensates") for e in _entries(data)] == [None, None, 2]
+    assert journal.settle_tail(data, "notes") == "none"  # settled
     journal.forget()
-    assert journal.redo_tail(data, "notes") == "current"
+    assert journal.settle_tail(data, "notes") == "current"
+    assert len(_entries(data)) == 3
     _assert_replays(data, tmp_path, "notes")
 
 
-def test_another_process_crash_is_redone_by_the_next_writer(tmp_path, replicated):
+def test_another_process_crash_is_undone_by_the_next_writer(tmp_path, replicated):
     """This process has settled the collection already; a second process dies
-    between its append and its data. The next write here must apply that
-    entry first, or the journal would hold two updates from the same row."""
+    between its append and its data. The next write here compensates that
+    entry first, and its own entry starts from the row as it is."""
     data = _data(tmp_path)
     object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
     _crash_child(data, 'object_records.update_collection_record("notes", "n1", {"title": "b"}, '
                        'base_dir=data)')
     updated = object_records.update_collection_record("notes", "n1", {"body": "c"}, base_dir=data)
-    assert updated["title"] == "b" and updated["body"] == "c"
+    assert updated["title"] == "a" and updated["body"] == "c"
+    assert [e["body"].get("compensates") for e in _entries(data)] == [None, None, 2, None]
     _assert_replays(data, tmp_path, "notes")
 
 
-def test_crashed_prune_and_create_are_redone(tmp_path, replicated):
+def test_a_failed_compensation_is_retried_and_nothing_is_resurrected(tmp_path, replicated,
+                                                                     monkeypatch):
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
+    _crash_child(data, 'object_records.update_collection_record("notes", "n1", {"title": "b"}, '
+                       'base_dir=data)')
+    journal.forget()
+    real_append = journal.append
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(journal, "append", full)
+    with pytest.raises(OSError):
+        journal.settle_tail(data, "notes")
+    with pytest.raises(OSError):  # fail closed: the write is refused
+        object_records.update_collection_record("notes", "n1", {"body": "c"}, base_dir=data)
+    monkeypatch.setattr(journal, "append", real_append)
+    assert journal.settle_tail(data, "notes") == "compensated"
+    assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "a"
+    _assert_replays(data, tmp_path, "notes")
+
+
+def test_torn_compensation_is_finished(tmp_path, replicated):
+    """A compensating batch cut short: the next settle walks back to the
+    batch it compensates and compensates the rows still missing."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    bodies = [journal.record_body(action="create", record_id=f"s{i}", before=None,
+                                  after={"id": f"s{i}", "title": "", "body": ""},
+                                  fields=["id", "title", "body"], change=None)
+              for i in range(3)]
+    for index, body in enumerate(bodies):
+        body["part"] = [index, 3]
+    batch = journal.append(data, [("notes", "record", body) for body in bodies])  # seqs 2-4
+    undo = [journal.compensating_body(entry["body"], entry["seq"]) for entry in batch]
+    for index, body in enumerate(undo):
+        body["part"] = [index, 3]
+    journal.append(data, [("notes", "record", undo[0])])  # only the first undo landed
+    journal.forget()
+    assert journal.settle_tail(data, "notes") == "compensated"
+    compensates = [e["body"].get("compensates") for e in _entries(data)]
+    assert compensates == [None, None, None, None, 2, 3, 4]
+    assert [e["body"]["part"] for e in _entries(data)[-2:]] == [[0, 2], [1, 2]]
+    journal.forget()
+    assert journal.settle_tail(data, "notes") == "current"
+    _assert_replays(data, tmp_path, "notes")
+
+
+def test_crashed_prune_and_create_are_undone(tmp_path, replicated):
     data = _data(tmp_path)
     for i in range(3):
         object_records.create_collection_record(
@@ -357,9 +436,11 @@ def test_crashed_prune_and_create_are_redone(tmp_path, replicated):
     _crash_child(data, 'object_records.create_collection_record("notes", {"id": "n9"}, '
                        'base_dir=data)')
     journal.forget()
-    assert journal.redo_all(data) == {"events": "applied", "notes": "applied"}
-    assert [r["id"] for r in object_records.read_collection_records("events", base_dir=data)] == ["e2"]
-    assert object_records.get_collection_record("notes", "n9", base_dir=data)["id"] == "n9"
+    assert journal.settle_all(data) == {"events": "compensated", "notes": "compensated"}
+    assert [r["id"] for r in object_records.read_collection_records("events", base_dir=data)] == [
+        "e0", "e1", "e2"]
+    with pytest.raises(object_records.RecordNotFoundError):
+        object_records.get_collection_record("notes", "n9", base_dir=data)
     _assert_replays(data, tmp_path, "events", "notes")
 
 
@@ -384,7 +465,7 @@ def test_failed_data_write_appends_a_compensating_entry(tmp_path, replicated, mo
     assert entries[2]["body"]["after_rev"] == entries[1]["body"]["before_rev"]
     assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "a"
     journal.forget()
-    assert journal.redo_tail(data, "notes") == "current"
+    assert journal.settle_tail(data, "notes") == "current"
     _assert_replays(data, tmp_path, "notes")
 
 
@@ -422,7 +503,7 @@ def test_torn_batch_is_undone_not_applied(tmp_path, replicated, monkeypatch):
         body["part"] = [index, 3]
     journal.append(data, [("notes", "record", body) for body in bodies[:2]])  # part 2 never landed
     journal.forget()
-    assert journal.redo_tail(data, "notes") == "compensated"
+    assert journal.settle_tail(data, "notes") == "compensated"
     assert [r["id"] for r in object_records.read_collection_records("notes", base_dir=data)] == ["n1"]
     assert [e["body"].get("compensates") for e in _entries(data)][-2:] == [2, 3]
     _assert_replays(data, tmp_path, "notes")
@@ -434,7 +515,7 @@ def test_divergence_is_reported_and_nothing_written(tmp_path, replicated):
     path = object_records.collection_records_file("notes", base_dir=data)
     path.write_text(path.read_text().replace("\ta\n", "\thand-edited\n"))
     journal.forget()
-    assert journal.redo_tail(data, "notes") == "diverged"
+    assert journal.settle_tail(data, "notes") == "diverged"
     assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "hand-edited"
     events = (data / "ops" / "events.jsonl").read_text().splitlines()
     assert json.loads(events[-1])["kind"] == "replication"
@@ -456,6 +537,32 @@ def test_tripwire_refuses_an_unjournalled_write(tmp_path, replicated):
         object_records._write_collection_records("notes", path, ["id"], [{"id": "n1"}])
     with journal.physical_only("notes"), pytest.raises(journal.UnjournalledWriteError):
         object_records._append_records_rows(events, ["_op", "id"], [{"_op": "", "id": "x"}])
+
+
+def test_tripwire_refuses_a_second_raw_write_under_one_entry(tmp_path, replicated):
+    """recording() covers ONE data write: a nested raw write to the same
+    stream inside it has no entry of its own."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    path = object_records.collection_records_file("notes", base_dir=data)
+    real = object_records._write_collection_records
+
+    def write_twice(collection, *args, **kwargs):
+        real(collection, *args, **kwargs)
+        real(collection, *args, **kwargs)
+
+    object_records._write_collection_records = write_twice
+    try:
+        with pytest.raises(journal.UnjournalledWriteError):
+            object_records.update_collection_record("notes", "n1", {"title": "b"}, base_dir=data)
+    finally:
+        object_records._write_collection_records = real
+    with journal.recording("notes"):
+        real("notes", path, ["id"], [{"id": "n1"}])
+        with pytest.raises(journal.UnjournalledWriteError):
+            real("notes", path, ["id"], [{"id": "n1"}])
+    with journal.recording("events"), pytest.raises(journal.UnjournalledWriteError):
+        real("notes", path, ["id"], [{"id": "n1"}])
 
 
 def test_tripwire_is_inert_with_the_flag_off(tmp_path, monkeypatch):
@@ -500,7 +607,7 @@ def test_bump_epoch_writes_state_then_marker(tmp_path, replicated):
     journal.verify_chain(data)
     # redo looks only inside the current epoch.
     journal.forget()
-    assert journal.redo_tail(data, "notes") == "current"
+    assert journal.settle_tail(data, "notes") == "current"
 
 
 def _backup(data: Path, tmp_path: Path, name: str) -> Path:
@@ -546,7 +653,7 @@ def test_restore_of_a_replicated_collection_starts_new_epochs(tmp_path, replicat
     assert journal.read_state(data)["epoch"] == 3
     assert [r["id"] for r in object_records.read_collection_records("notes", base_dir=data)] == ["n1"]
     journal.forget()
-    assert journal.redo_tail(data, "notes") == "none"
+    assert journal.settle_tail(data, "notes") == "none"
     # A restore that changes no replicated file starts no epoch.
     object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
                                          overwrite=True, prune_extra=True)
@@ -563,6 +670,79 @@ def test_restore_that_prunes_a_replicated_collection_starts_an_epoch(tmp_path, r
                                          overwrite=True, prune_extra=True)
     assert not object_records.collection_records_file("notes", base_dir=data).exists()
     assert journal.read_state(data)["epoch"] == 3
+
+
+def test_a_marker_lost_after_the_state_write_is_written_by_the_next_append(tmp_path, replicated):
+    """bump_epoch writes state.json, then the marker. Dying between leaves
+    the state's epoch ahead of the journal: the next settle writes the
+    missing marker before anything else."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    state_file = journal.replication_dir(data) / journal.STATE_FILE
+    state = json.loads(state_file.read_text())
+    state.update(epoch=2, epoch_started_after_seq=1, epoch_reason="restore")
+    state_file.write_text(json.dumps(state))  # as if killed before the marker
+    journal.forget()
+    object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
+    entries = _entries(data)
+    assert [(e["seq"], e["kind"], e["epoch"]) for e in entries] == [
+        (1, "record", 1), (2, "epoch", 2), (3, "record", 2)]
+    assert entries[1]["body"] == {"epoch": 2, "started_after_seq": 1, "reason": "restore"}
+    # The settle at startup writes it too, with no write needed.
+    state.update(epoch=3, epoch_started_after_seq=3)
+    state_file.write_text(json.dumps(state))
+    journal.forget()
+    journal.settle_all(data)
+    assert [(e["kind"], e["epoch"]) for e in _entries(data)][-1] == ("epoch", 3)
+    assert journal.verify_chain(data)["head_seq"] == 4
+
+
+def test_a_restore_killed_part_way_is_finished_at_startup(tmp_path, replicated):
+    (tmp_path / "objects").mkdir()
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    archive = _backup(data, tmp_path, "b1")
+    object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
+    script = f"""
+        import os, sys, object_backup
+        real = object_backup._write_restored_file
+        def write_then_die(destination, payload, member):
+            real(destination, payload, member)
+            if destination.name == "records.tsv":
+                os._exit(9)  # kill -9 after the first replicated file
+        object_backup._write_restored_file = write_then_die
+        object_backup.restore_runtime_backup({str(archive)!r}, objects_dir={str(tmp_path / "objects")!r},
+                                             data_dir=sys.argv[1], overwrite=True, prune_extra=True)
+    """
+    result = _child(data, script)
+    assert result.returncode == 9, result.stderr
+    state = journal.read_state(data)
+    assert state["epoch"] == 2 and state["restore_in_progress"] is True
+    journal.forget()
+    assert journal.settle_all(data)["@restore"].startswith("finished")
+    state = journal.read_state(data)
+    assert state["epoch"] == 3 and "restore_in_progress" not in state
+    markers = [e for e in _entries(data) if e["kind"] == "epoch"]
+    assert [(m["epoch"], m["body"]["reason"]) for m in markers] == [(2, "restore"), (3, "restore")]
+    assert "@restore" not in journal.settle_all(data)  # done once
+    # A restore that is still running (its lock held) is left alone.
+    state_file = journal.replication_dir(data) / journal.STATE_FILE
+    state_file.write_text(json.dumps({**state, "restore_in_progress": True}))
+    journal.forget()
+    with journal.restore_lock(data):
+        assert journal.finish_interrupted_restore(data) is False
+    assert journal.read_state(data)["epoch"] == 3
+
+
+def test_a_finished_restore_clears_its_flag(tmp_path, replicated):
+    (tmp_path / "objects").mkdir()
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    archive = _backup(data, tmp_path, "b1")
+    object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
+    object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
+                                         overwrite=True, prune_extra=True)
+    assert "restore_in_progress" not in journal.read_state(data)
 
 
 # --- flags and options --------------------------------------------------------------------------

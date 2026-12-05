@@ -15,9 +15,15 @@ data is written (journal first). Then the data is written. Then:
     ``"compensates": seq``) is appended, so the journal again says what the
     file holds;
   * the process dies between the two: the next writer to that collection, in
-    any process, finds the entry it has not seen settle (``newest_unsettled``)
-    and re-applies it when the row still has the entry's ``before_rev``
-    (``redo_tail``). A crash therefore converges instead of diverging.
+    any process (or the server's startup), finds the entry it has not seen
+    settle (``newest_unsettled``) and, when the row still has the entry's
+    ``before_rev``, appends the compensating entry (``settle_tail``).
+
+Settling only ever UNDOES. A caller is told a write succeeded after its data
+is written, so an entry whose data is missing was never acknowledged to
+anyone: it is compensated, never applied. If the compensating append fails
+too, the next settle tries again. An entry whose row holds its
+``after_rev`` stands as it is.
 
 Layout, under the data directory::
 
@@ -46,8 +52,15 @@ its own journal lock after the child's is released.
 The tripwire: object_records' two writers call ``assert_covered(collection)``.
 For a replicated collection it raises UnjournalledWriteError unless the
 thread is inside ``recording`` (an entry was appended), ``physical_only``
-(compaction: the rows do not change) or ``applying`` (a redo, or a replay).
-A new write path that forgets the journal fails on its first write.
+(compaction: the rows do not change) or ``applying`` (a replay into another
+directory). Inside ``recording`` only ONE call to the writers is allowed: a
+second raw write to the stream under the same entry is refused too. A new
+write path that forgets the journal fails on its first write.
+
+Durability: appends are flushed, not fsynced (DBBASIC_REPLICATION_FSYNC=true
+fsyncs each one). Without fsync "journal first" holds against a killed
+process, not against a power loss: the kernel may put the data on disk and
+lose the entry. See docs/durability-and-recovery.md.
 
 Standard library only.
 """
@@ -75,6 +88,7 @@ FSYNC_ENV = "DBBASIC_REPLICATION_FSYNC"
 REPLICATION_DIR = "replication"
 STATE_FILE = "state.json"
 LOCK_FILE = "journal.lock"
+RESTORE_LOCK_FILE = "restore.lock"
 JOURNAL_DIR = "journal"
 SEGMENT_SUFFIX = ".jsonl"
 STATE_FORMAT = 1
@@ -206,9 +220,18 @@ def _cover(token: Any) -> Iterator[None]:
         stack.pop()
 
 
+class _Budget:
+    """How many writer calls a recording() may still make (one)."""
+
+    def __init__(self, stream: str) -> None:
+        self.stream = stream
+        self.left = 1
+
+
 def recording(stream: str):
-    """The writes inside are the data half of an entry just appended."""
-    return _cover(("record", stream))
+    """The write inside is the data half of an entry just appended. One
+    writer call only: a second one is a write with no entry of its own."""
+    return _cover(("record", _Budget(stream)))
 
 
 def physical_only(stream: str | None = None):
@@ -218,8 +241,8 @@ def physical_only(stream: str | None = None):
 
 
 def applying(stream: str | None = None):
-    """The writes inside apply entries already in a journal (a redo here,
-    a replay into another directory)."""
+    """The writes inside apply entries already in a journal (a replay into
+    another directory)."""
     return _cover(("applying", _ANY if stream is None else stream))
 
 
@@ -227,7 +250,17 @@ def assert_covered(stream: str) -> None:
     """The tripwire. See the module docstring."""
     if not is_replicated(stream):
         return
-    for _kind, covered in getattr(_TLS, "cover", None) or ():
+    for _kind, covered in reversed(getattr(_TLS, "cover", None) or ()):
+        if isinstance(covered, _Budget):
+            if covered.stream != stream:
+                continue
+            if covered.left <= 0:
+                raise UnjournalledWriteError(
+                    f"A second write to replicated collection {stream!r} under one journal "
+                    "entry: every write needs its own entry."
+                )
+            covered.left -= 1
+            return
         if covered is _ANY or covered == stream:
             return
     raise UnjournalledWriteError(
@@ -358,9 +391,15 @@ def _truncate(path: Path, size: int) -> None:
 def _sync(base_dir: Path | str, view: _View) -> None:
     """Bring ``view`` up to the journal's committed end. Journal lock held.
 
-    A torn last line (no newline, or not JSON) is cut off: it was never
-    committed (the data write comes after the append returns). Anything
-    else that does not continue the chain is JournalCorruptError."""
+    Only a torn last line, one with no newline, is cut off: it was never
+    committed (the append had not returned, so no data followed it). A line
+    with its newline that is not an entry, or anything that does not
+    continue the chain, is JournalCorruptError: replicated writes are
+    refused until a person looks, and an ops event says so.
+
+    TODO(replication phase 2): a cold view of a long journal is found by
+    reading back from the end, and _scan_for_stream reads back further, all
+    under the global journal lock. Segments and a head index bound this."""
     segments = _segments(base_dir)
     if not segments:
         if view.seq:
@@ -389,13 +428,10 @@ def _consume(path: Path, view: _View, data: bytes, start: int) -> None:
     cut = data.rfind(b"\n") + 1
     lines = data[:cut].split(b"\n")[:-1] if cut else []
     offset = start
-    for index, line in enumerate(lines):
+    for line in lines:
         entry = _parse_line(line)
         if entry is None:
-            if index == len(lines) - 1:
-                _truncate(path, offset)
-                view.end = offset
-                return
+            # It has its newline, so it was written whole: never cut it.
             raise JournalCorruptError(f"journal line at byte {offset} of {path.name} is not an entry")
         if entry["seq"] != view.seq + 1 or entry.get("prev") != view.hash:
             raise JournalCorruptError(
@@ -449,9 +485,9 @@ def _cold(path: Path, view: _View, st: os.stat_result) -> None:
             break
         entry = _parse_line(line)
         if entry is None:
-            # A last line that is not an entry was never committed.
-            _truncate(path, line_start)
-            continue
+            raise JournalCorruptError(
+                f"the last line of {path.name} (byte {line_start}) has its newline but is "
+                "not an entry")
         view.seq = entry["seq"]
         view.hash = line_hash(line)
         view.epoch = int(entry.get("epoch") or 0)
@@ -539,10 +575,38 @@ def _load_state(base_dir: Path | str, view: _View, *, create: bool) -> dict[str,
     return state
 
 
+_REPORTED: set[tuple[str, str]] = set()
+
+
+@contextmanager
+def _reporting(base_dir: Path | str) -> Iterator[None]:
+    """Around a journal-lock block: a JournalCorruptError is said once per
+    process, on stderr and as an ops event, after the lock is released."""
+    try:
+        yield
+    except JournalCorruptError as exc:
+        key = (str(base_dir), str(exc))
+        if key not in _REPORTED:
+            _REPORTED.add(key)
+            import sys
+
+            print(f"[dbbasic] replication: the journal is damaged, writes to replicated "
+                  f"collections are refused: {exc}", file=sys.stderr, flush=True)
+            try:
+                import object_ops_log
+
+                object_ops_log.append_event(object_ops_log.REPLICATION,
+                                            {"event": "journal_corrupt", "error": str(exc)},
+                                            base_dir=base_dir)
+            except Exception:  # noqa: BLE001 - the refusal is the point; the report is extra
+                pass
+        raise
+
+
 def read_state(base_dir: Path | str) -> dict[str, Any] | None:
     """The state file as it is now, or None before the first entry."""
     view = _view(base_dir)
-    with _journal_lock(base_dir):
+    with _reporting(base_dir), _journal_lock(base_dir):
         state = _load_state(base_dir, view, create=False)
         return dict(state) if state is not None else None
 
@@ -586,6 +650,22 @@ def _append_locked(base_dir: Path | str, view: _View,
         raise JournalCorruptError(
             f"replication/state.json says epoch {epoch} but the journal is at epoch {view.epoch}"
         )
+    started = int(state["epoch_started_after_seq"])
+    if epoch > max(view.epoch, 1):
+        # state.json starts an epoch the journal has no marker for: bump_epoch
+        # writes the state first and the marker second, and died between.
+        # Write the marker now, ahead of anything else.
+        if view.seq != started:
+            raise JournalCorruptError(
+                f"replication/state.json starts epoch {epoch} after seq {started}, but the "
+                f"journal's head is seq {view.seq} at epoch {view.epoch}"
+            )
+        items = [(EPOCH_STREAM, KIND_EPOCH, {
+            "epoch": epoch, "started_after_seq": started,
+            "reason": str(state.get("epoch_reason") or ""),
+        })] + list(items)
+    if not items:
+        return []
     segment = view.segment
     if segment is None:
         _ensure_dir(journal_dir(base_dir))
@@ -631,40 +711,96 @@ def append(base_dir: Path | str, items: Iterable[tuple[str, str, dict[str, Any]]
     if not items:
         return []
     view = _view(base_dir)
-    with _journal_lock(base_dir):
-        return _append_locked(base_dir, view, items)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        written = _append_locked(base_dir, view, items)
+    return written[len(written) - len(items):]
 
 
 def head(base_dir: Path | str) -> dict[str, Any]:
     """{"seq","hash","epoch"} of the newest entry (0/""/0 when empty)."""
     view = _view(base_dir)
-    with _journal_lock(base_dir):
+    with _reporting(base_dir), _journal_lock(base_dir):
         _sync(base_dir, view)
         return {"seq": view.seq, "hash": view.hash, "epoch": view.epoch}
 
 
-def bump_epoch(base_dir: Path | str, reason: str) -> dict[str, Any]:
+def bump_epoch(base_dir: Path | str, reason: str, *,
+               restore_in_progress: bool | None = None) -> dict[str, Any]:
     """Start a new epoch (a restore replaced data behind the journal's back,
     or a promotion). state.json is written first, then the marker entry, so
-    an entry's epoch never goes down. Returns the marker."""
+    an entry's epoch never goes down; a marker lost between the two is
+    written by the next append (_append_locked). ``restore_in_progress``
+    sets or clears that flag in state.json (see finish_interrupted_restore).
+    Returns the marker."""
     view = _view(base_dir)
-    with _journal_lock(base_dir):
+    with _reporting(base_dir), _journal_lock(base_dir):
         _sync(base_dir, view)
         state = _load_state(base_dir, view, create=True)
         assert state is not None
         if state["role"] != ROLE_PRIMARY:
             raise NotPrimaryError(f"this box is {state['role']}; it does not start epochs")
+        # A marker an earlier bump lost goes in first.
+        _append_locked(base_dir, view, [])
         new_state = dict(state)
         new_state["epoch"] = int(state["epoch"]) + 1
         new_state["epoch_started_after_seq"] = view.seq
         new_state["epoch_reason"] = reason
+        if restore_in_progress is not None:
+            if restore_in_progress:
+                new_state["restore_in_progress"] = True
+            else:
+                new_state.pop("restore_in_progress", None)
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         view.settled.clear()
-        marker = _append_locked(base_dir, view, [(EPOCH_STREAM, KIND_EPOCH, {
-            "epoch": new_state["epoch"], "started_after_seq": view.seq, "reason": reason,
-        })])
+        marker = _append_locked(base_dir, view, [])
         return marker[0]
+
+
+def restore_flagged(base_dir: Path | str) -> bool:
+    """state.json (as this process last read it) says a restore is under
+    way or died part way. Cheap: no lock, no stat."""
+    state = _view(base_dir).state
+    return bool(state and state.get("restore_in_progress"))
+
+
+@contextmanager
+def restore_lock(base_dir: Path | str, *, blocking: bool = True) -> Iterator[bool]:
+    """Held by a restore for its whole run, before any records lock (order:
+    restore lock, records lock, journal lock). Yields False when not
+    blocking and another process holds it."""
+    if fcntl is None:  # pragma: no cover
+        raise ReplicationError("replication needs fcntl.flock (POSIX)")
+    directory = replication_dir(base_dir)
+    _ensure_dir(directory)
+    fd = os.open(directory / RESTORE_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def finish_interrupted_restore(base_dir: Path | str) -> bool:
+    """A restore sets restore_in_progress (with its first epoch) and clears
+    it (with its second). Found set while nobody holds the restore lock, the
+    restore died part way: start the second epoch now, so a follower that
+    read anything in between reseeds. True when it did."""
+    with restore_lock(base_dir, blocking=False) as held:
+        if not held:
+            return False
+        state = read_state(base_dir)
+        if not state or not state.get("restore_in_progress"):
+            return False
+        bump_epoch(base_dir, "restore", restore_in_progress=False)
+        return True
 
 
 # --- settling: what a writer must check before it appends ----------------------------
@@ -673,12 +809,17 @@ def bump_epoch(base_dir: Path | str, reason: str) -> dict[str, Any]:
 def newest_unsettled(base_dir: Path | str, stream: str) -> dict[str, Any] | None:
     """The newest entry of ``stream`` in the current epoch, unless this
     process has already seen it settle. The caller holds the stream's
-    records file lock, so no entry for it can appear meanwhile."""
+    records file lock, so no entry for it can appear meanwhile. A lost
+    epoch marker is written first."""
     view = _view(base_dir)
-    with _journal_lock(base_dir):
+    with _reporting(base_dir), _journal_lock(base_dir):
         _sync(base_dir, view)
         state = _load_state(base_dir, view, create=False)
-        if state is None or not view.seq:
+        if state is None:
+            return None
+        if int(state["epoch"]) > max(view.epoch, 1) and state["role"] == ROLE_PRIMARY:
+            _append_locked(base_dir, view, [])
+        if not view.seq:
             return None
         floor = int(state["epoch_started_after_seq"])
         if stream not in view.newest:
@@ -703,25 +844,24 @@ def _scan_for_stream(view: _View, stream: str, floor: int) -> dict[str, Any] | N
     return None
 
 
-def entries_before(base_dir: Path | str, seq: int, count: int) -> list[dict[str, Any]]:
-    """The ``count`` entries just before ``seq``, oldest first."""
-    if count <= 0:
+def entries_between(base_dir: Path | str, first: int, last: int) -> list[dict[str, Any]]:
+    """Entries ``first``..``last`` (every stream), oldest first; the ones the
+    journal does not hold are simply absent."""
+    if last < first:
         return []
     view = _view(base_dir)
     found: list[dict[str, Any]] = []
-    with _journal_lock(base_dir):
+    with _reporting(base_dir), _journal_lock(base_dir):
         _sync(base_dir, view)
         if view.segment is None:
             return []
         for _line, entry in _iter_backward(view.segment, view.end):
-            if entry["seq"] >= seq:
+            if entry["seq"] > last:
                 continue
-            if entry["seq"] < seq - count:
+            if entry["seq"] < first:
                 break
             found.append(entry)
     found.reverse()
-    if len(found) != count:
-        raise JournalCorruptError(f"entries {seq - count}..{seq - 1} are not in the journal")
     return found
 
 
@@ -739,27 +879,37 @@ def forget(base_dir: Path | str | None = None) -> None:
         _VIEWS.pop(str(replication_dir(base_dir).resolve(strict=False)), None)
 
 
-def redo_tail(base_dir: Path | str, collection: str, *, roots: Iterable[Path] | None = None) -> str:
-    """Settle ``collection``'s newest entry (see object_records). Returns
-    "none", "current", "applied" or "diverged"."""
+def settle_tail(base_dir: Path | str, collection: str, *,
+                roots: Iterable[Path] | None = None) -> str:
+    """Settle ``collection``'s newest batch (see object_records): undo what
+    never landed. Returns "off", "none", "current", "compensated" or
+    "diverged"."""
     import object_records  # a cycle at import time otherwise
 
-    return object_records.journal_redo_tail(collection, base_dir=base_dir, roots=roots)
+    return object_records.journal_settle_tail(collection, base_dir=base_dir, roots=roots)
 
 
-def redo_all(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[str, str]:
-    """redo_tail for every replicated collection that has a records file.
-    Run at startup; never raises for one collection's sake."""
+def settle_all(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[str, str]:
+    """settle_tail for every replicated collection that has a records
+    directory, after finishing a restore that died part way. Run at
+    startup; never raises for one collection's sake."""
     results: dict[str, str] = {}
     if not enabled():
         return results
+    if (replication_dir(base_dir) / STATE_FILE).exists():
+        try:
+            read_state(base_dir)
+            if restore_flagged(base_dir) and finish_interrupted_restore(base_dir):
+                results["@restore"] = "finished an interrupted restore's epoch"
+        except Exception as exc:  # noqa: BLE001
+            results["@restore"] = f"error: {exc}"
     for stream in sorted(replicated_streams()):
         if stream.startswith("@"):
             continue
         if not (Path(base_dir) / "collections" / stream).is_dir():
             continue
         try:
-            results[stream] = redo_tail(base_dir, stream, roots=roots)
+            results[stream] = settle_tail(base_dir, stream, roots=roots)
         except Exception as exc:  # noqa: BLE001 - reported, the server still starts
             results[stream] = f"error: {exc}"
     return results

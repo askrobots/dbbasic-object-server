@@ -19102,18 +19102,19 @@ def _note_analytics_posture_once() -> None:
           file=sys.stderr)
 
 
-def _replication_redo_at_startup() -> None:
+def _replication_settle_at_startup() -> None:
     """With replication on, settle each replicated collection's newest
-    journal entry before the first request (object_replication_journal:
-    a write whose process died between its journal entry and its data is
-    re-applied). Every worker runs it; each collection is settled under its
-    records lock. Never raises; says what it did when it did anything."""
+    journal batch before the first request (object_replication_journal: a
+    write whose process died between its journal entry and its data is
+    undone by a compensating entry, never applied), after finishing a
+    restore that died part way. Every worker runs it; each collection is
+    settled under its records lock. Never raises; says what it did."""
     if not object_replication_journal.enabled():
         return
     try:
-        results = object_replication_journal.redo_all(_data_dir(), roots=get_object_roots())
+        results = object_replication_journal.settle_all(_data_dir(), roots=get_object_roots())
     except Exception as exc:  # noqa: BLE001
-        print(f"[dbbasic] replication: startup redo failed ({exc})", file=sys.stderr)
+        print(f"[dbbasic] replication: startup settle failed ({exc})", file=sys.stderr)
         return
     for collection, outcome in sorted(results.items()):
         if outcome not in ("none", "current", "off"):
@@ -19228,7 +19229,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
-            _replication_redo_at_startup()
+            _replication_settle_at_startup()
             refusal = _note_blocked_permission_enforcement()
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})

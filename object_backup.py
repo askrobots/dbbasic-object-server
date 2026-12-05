@@ -418,11 +418,19 @@ class _ReplicationRestoreGuard:
     or pruned holding its records file lock, and the first one that changes
     starts a new epoch ("restore") before it is touched, and the restore's
     end starts another, so a follower that read anything in between reseeds
-    too. Inert when replication is off."""
+    too. Inert when replication is off.
+
+    The first epoch sets restore_in_progress in replication/state.json and
+    the second clears it; the restore lock is held from before the first
+    records lock to the end. A restore killed in between (kill -9, power)
+    leaves the flag set and the lock free: the next server start finishes
+    it (object_replication_journal.finish_interrupted_restore)."""
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.bumped = False
+        self._held = contextlib.ExitStack()
+        self._locked = False
 
     @staticmethod
     def collection(name: str) -> str | None:
@@ -439,21 +447,27 @@ class _ReplicationRestoreGuard:
             return
         import object_records
 
+        if not self._locked:
+            # Lock order: the restore lock, then records locks, then the journal's.
+            self._held.enter_context(object_replication_journal.restore_lock(self.data_dir))
+            self._locked = True
         with object_records._records_file_lock(destination):
             if _current_bytes(destination) != after and not self.bumped:
-                self._bump()
+                self._bump(in_progress=True)
             yield
 
-    def _bump(self) -> None:
+    def _bump(self, *, in_progress: bool) -> None:
         try:
-            object_replication_journal.bump_epoch(self.data_dir, "restore")
+            object_replication_journal.bump_epoch(self.data_dir, "restore",
+                                                  restore_in_progress=in_progress)
         except object_replication_journal.ReplicationError as exc:
             raise BackupRestoreError(f"restore refused by replication: {exc}") from exc
         self.bumped = True
 
     def finish(self) -> None:
-        if self.bumped:
-            self._bump()
+        with self._held:
+            if self.bumped:
+                self._bump(in_progress=False)
 
 
 def restore_runtime_backup(

@@ -1891,7 +1891,7 @@ def prune_collection_records(
             }
             journal_items = _journal_prune_items(removed_rows, logical_fields)
         with _journalled_write(collection, path, base_dir=base_dir, roots=roots,
-                               items=journal_items, removed_rows=removed_rows):
+                               items=journal_items):
             _write_collection_records(
                 collection, path, physical_header, kept, cache_fields=logical_fields
             )
@@ -4581,45 +4581,36 @@ def _persist_write(
 # --- the replication journal (object_replication_journal) ---------------------------
 #
 # A write to a replicated collection, inside its records file lock:
-#   1. _journal_settle: the collection's newest journal entry that this process
-#      has not seen settle is checked against the file, and re-applied when the
-#      row still holds its before_rev (a writer died between its append and its
-#      data write). Before anything is read for the write itself.
+#   1. _journal_settle: the collection's newest batch that this process has not
+#      seen settle is checked against the file. Rows still at an entry's
+#      before_rev get a compensating entry (the writer died, or its data write
+#      raised, between its append and its data); the entry is NEVER applied: no
+#      caller was told it succeeded. Before anything is read for the write.
 #   2. the gates run as always; a refused write appends nothing.
 #   3. _journalled_write appends the entry (journal first), then the data is
-#      written inside it. If the data write raises, the row is read back: still
-#      the old row -> a compensating entry; the new row -> nothing to undo.
+#      written inside it. If the data write raises, the same settle runs at once.
 # With the feature off every helper here returns at its first line.
 
 
 def _journal_settle(collection: str, path: Path, *, base_dir: Path | str,
                     roots: Iterable[Path] | None) -> str:
-    """Settle the collection's newest unsettled entry. Records lock held."""
+    """Settle the collection's newest unsettled batch. Records lock held.
+
+    If appending a compensation fails, this raises and nothing is marked
+    settled: the write is refused and the next settle tries again."""
     if not object_replication_journal.is_replicated(collection):
         return "off"
     entry = object_replication_journal.newest_unsettled(base_dir, collection)
     if entry is None:
         return "none"
-    group = [entry]
-    part = (entry.get("body") or {}).get("part")
-    if isinstance(part, list) and len(part) == 2 and part[0] > 0:
-        group = object_replication_journal.entries_before(
-            base_dir, entry["seq"], part[0]) + [entry]
-    if isinstance(part, list) and len(part) == 2 and part[0] != part[1] - 1:
-        # The append of a batch was cut short (the process died while
-        # writing it), so its data write never started: undo, never apply.
-        outcome = _settle_journal_entries(collection, path, group, base_dir=base_dir,
-                                          roots=roots, apply=False)
-    else:
-        outcome = _settle_journal_entries(collection, path, group, base_dir=base_dir,
-                                          roots=roots, apply=True)
+    outcome = _settle_journal_batch(collection, path, entry, base_dir=base_dir)
     object_replication_journal.mark_settled(base_dir, collection, entry["seq"])
     return outcome
 
 
-def journal_redo_tail(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
-                      roots: Iterable[Path] | None = None) -> str:
-    """object_replication_journal.redo_tail: settle under the records lock."""
+def journal_settle_tail(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                        roots: Iterable[Path] | None = None) -> str:
+    """object_replication_journal.settle_tail: settle under the records lock."""
     if not object_replication_journal.is_replicated(collection):
         return "off"
     path = collection_records_file(collection, base_dir=base_dir)
@@ -4637,61 +4628,88 @@ def _journal_local_rev(collection: str, path: Path, record_id: str) -> str:
     return object_replication_journal.row_rev(_project_record(row, fields))
 
 
-def _settle_journal_entries(collection: str, path: Path, entries: list[dict[str, Any]], *,
-                            base_dir: Path | str, roots: Iterable[Path] | None,
-                            apply: bool) -> str:
-    """Make the file agree with ``entries`` (oldest first), or report that it
-    cannot. ``apply=False``: entries whose data was never written get a
-    compensating entry instead. Returns "current", "applied", "compensated"
-    or "diverged"."""
+def _journal_batch_span(entry: Mapping[str, Any]) -> tuple[int, int]:
+    """(first, last) seq of the batch ``entry`` was appended in. A batch is
+    one write, so its seqs are contiguous; a torn one simply ends early."""
+    part = (entry.get("body") or {}).get("part")
+    seq = int(entry["seq"])
+    if (isinstance(part, list) and len(part) == 2 and all(isinstance(x, int) for x in part)
+            and 0 <= part[0] < part[1]):
+        return seq - part[0], seq - part[0] + part[1] - 1
+    return seq, seq
+
+
+def _settle_journal_batch(collection: str, path: Path, entry: Mapping[str, Any], *,
+                          base_dir: Path | str) -> str:
+    """Undo what never landed of the batch ``entry`` belongs to, or (when
+    ``entry`` is a compensation) of the batch it compensates: every row of
+    that original batch is checked, so a compensation that was itself cut
+    short is finished. Returns "current", "compensated" or "diverged"."""
     journal = object_replication_journal
+    target = (entry.get("body") or {}).get("compensates")
+    if isinstance(target, int):
+        found = journal.entries_between(base_dir, target, target)
+        anchor = found[0] if found else None
+        if anchor is None or anchor.get("stream") != collection:
+            raise journal.JournalCorruptError(
+                f"journal entry {entry['seq']} compensates entry {target}, which is not "
+                f"an entry of {collection} in this journal")
+    else:
+        anchor = entry
+    first, last = _journal_batch_span(anchor)
+    if anchor is entry and first == last:
+        between = [dict(entry)]  # the common case: one entry, nothing to read
+    else:
+        between = journal.entries_between(base_dir, first, int(entry["seq"]))
+    original = [item for item in between
+                if item.get("stream") == collection and first <= item["seq"] <= last]
+    done: set[tuple[int, str]] = set()
+    for item in between:
+        body = item.get("body") or {}
+        if item.get("stream") == collection and isinstance(body.get("compensates"), int):
+            done.add((body["compensates"], str(body.get("id"))))
+    compensations: list[dict[str, Any]] = []
     outcome = "current"
-    compensations: list[tuple[str, str, dict[str, Any]]] = []
-    for entry in entries:
-        kind, body = entry.get("kind"), entry.get("body") or {}
+    for item in original:
+        kind, body = item.get("kind"), item.get("body") or {}
         if kind == journal.KIND_RECORD:
+            if (item["seq"], str(body.get("id"))) in done:
+                continue
             have = _journal_local_rev(collection, path, body["id"])
             if have == body.get("after_rev", ""):
                 continue
             if have == body.get("before_rev", ""):
-                if apply:
-                    _apply_journal_record(collection, path, body, base_dir=base_dir, roots=roots)
-                    outcome = "applied"
-                else:
-                    compensations.append((collection, journal.KIND_RECORD,
-                                          journal.compensating_body(body, entry["seq"])))
-                    outcome = "compensated"
+                compensations.append(journal.compensating_body(body, item["seq"]))
                 continue
-            _report_journal_divergence(collection, entry, body["id"], have, base_dir=base_dir)
+            _report_journal_divergence(collection, item, body["id"], have, base_dir=base_dir)
             outcome = "diverged"
         elif kind == journal.KIND_PRUNE:
-            remove: set[str] = set()
             for record_id, before_rev in body.get("removed") or []:
+                if (item["seq"], str(record_id)) in done:
+                    continue
                 have = _journal_local_rev(collection, path, record_id)
                 if have == "":
                     continue
-                if have == before_rev:
-                    remove.add(record_id)
-                else:
-                    _report_journal_divergence(collection, entry, record_id, have,
+                if have != before_rev:
+                    _report_journal_divergence(collection, item, record_id, have,
                                                base_dir=base_dir)
                     outcome = "diverged"
-            if remove:
-                if apply:
-                    _apply_journal_prune(collection, path, remove)
-                    outcome = "applied" if outcome != "diverged" else outcome
-                else:
-                    # Re-adding the rows takes the rows, which a prune entry
-                    # does not carry: the file still holds them, so read them.
-                    for record_id in sorted(remove):
-                        fields, _exists, row, _r, _i = _fast_record_lookup(
-                            collection, path, record_id, need_row=True)
-                        compensations.append((collection, journal.KIND_RECORD, _prune_undo_body(
-                            record_id, _project_record(row or {}, fields), fields, entry["seq"])))
-                    outcome = "compensated"
+                    continue
+                # Undoing a prune re-adds the row, which a prune entry does
+                # not carry: the file still holds it, so read it.
+                fields, _exists, row, _r, _i = _fast_record_lookup(
+                    collection, path, record_id, need_row=True)
+                compensations.append(_prune_undo_body(
+                    record_id, _project_record(row or {}, fields), fields, item["seq"]))
     if compensations:
-        last = journal.append(base_dir, compensations)[-1]
-        journal.mark_settled(base_dir, collection, last["seq"])
+        if len(compensations) > 1:
+            for index, body in enumerate(compensations):
+                body["part"] = [index, len(compensations)]
+        written = journal.append(base_dir, [(collection, journal.KIND_RECORD, body)
+                                            for body in compensations])
+        journal.mark_settled(base_dir, collection, written[-1]["seq"])
+        if outcome == "current":
+            outcome = "compensated"
     return outcome
 
 
@@ -4703,60 +4721,6 @@ def _prune_undo_body(record_id: str, row: dict[str, str], fields: list[str],
         "fields": list(fields),
         "change": None, "compensates": seq,
     }
-
-
-def _apply_journal_record(collection: str, path: Path, body: Mapping[str, Any], *,
-                          base_dir: Path | str, roots: Iterable[Path] | None) -> None:
-    """Write one record entry's ``after`` (or remove the row): storage only,
-    no gate, no hook, no rollup, no change log (that was the writer's)."""
-    prior_fields, records, id_index = _cache_entry(collection, path)
-    merged = list(body.get("fields") or ["id"])
-    for name in prior_fields:
-        if name not in merged:
-            merged.append(name)
-    record_id = str(body["id"])
-    after = body.get("after")
-
-    def folded() -> list[dict[str, str]]:
-        rows = [dict(row) for row in records]
-        position = id_index.get(record_id)
-        if after is None:
-            if position is not None:
-                rows.pop(position)
-        elif position is None:
-            rows.append(dict(after))
-        else:
-            rows[position] = dict(after)
-        return rows
-
-    with object_replication_journal.applying(collection):
-        _persist_write(
-            collection, path, base_dir=base_dir, roots=roots,
-            prior_fields=list(prior_fields), merged_fields=merged, folded_records_fn=folded,
-            delta_row=dict(after) if after is not None else None,
-            delta_op=OP_DELETE if after is None else OP_UPSERT, delta_id=record_id,
-        )
-
-
-def _apply_journal_prune(collection: str, path: Path, remove: set[str]) -> None:
-    physical_header = _physical_header(path)
-    if not physical_header:
-        return
-    with path.open(newline="") as handle:
-        text = handle.read()
-    if physical_header[0] == OP_FIELD:
-        rows, _count = _parse_append_body(collection, text, physical_header)
-        cache_fields: list[str] | None = physical_header[1:]
-    else:
-        _fields, rows, _index = _cache_entry(collection, path)
-        rows = [dict(row) for row in rows]
-        cache_fields = None
-    kept = [row for row in rows if row.get("id") not in remove]
-    with object_replication_journal.applying(collection):
-        _write_collection_records(collection, path, physical_header, kept,
-                                  cache_fields=cache_fields)
-    _PENDING_COMPACTION.discard(str(path.resolve(strict=False)))
-    _discard_oidx(path)
 
 
 def _report_journal_divergence(collection: str, entry: Mapping[str, Any], record_id: str,
@@ -4888,8 +4852,7 @@ def write_seed_file_journalled(
 @contextmanager
 def _journalled_write(collection: str, path: Path, *, base_dir: Path | str,
                       roots: Iterable[Path] | None,
-                      items: list[tuple[str, dict[str, Any]]] | None,
-                      removed_rows: Mapping[str, dict[str, str]] | None = None):
+                      items: list[tuple[str, dict[str, Any]]] | None):
     """Append ``items`` (journal first), then run the data write inside.
     ``items`` None: not replicated, nothing happens. Records lock held."""
     if items is None:
@@ -4906,51 +4869,20 @@ def _journalled_write(collection: str, path: Path, *, base_dir: Path | str,
             body["part"] = [index, len(items)]
     entries = journal.append(base_dir, [(collection, kind, body) for kind, body in items])
     try:
+        # One data write per append: a batch's rows go down in one write.
         with journal.recording(collection):
             yield entries
     except BaseException:
         try:
-            _compensate_failed_write(collection, path, entries, base_dir=base_dir,
-                                     roots=roots, removed_rows=removed_rows or {})
+            # The data write raised: undo whatever of it did not land.
+            _settle_journal_batch(collection, path, entries[-1], base_dir=base_dir)
+            journal.mark_settled(base_dir, collection, entries[-1]["seq"])
         except Exception as exc:  # noqa: BLE001 - the data write's error is the one to raise
             print(f"[dbbasic] replication: could not settle entry {entries[-1]['seq']} after "
                   f"a failed write to {collection} ({exc}); the next write settles it",
                   file=sys.stderr, flush=True)
         raise
     journal.mark_settled(base_dir, collection, entries[-1]["seq"])
-
-
-def _compensate_failed_write(collection: str, path: Path, entries: list[dict[str, Any]], *,
-                             base_dir: Path | str, roots: Iterable[Path] | None,
-                             removed_rows: Mapping[str, dict[str, str]]) -> None:
-    """The data write raised after its entries were appended. Read the rows
-    back: entries whose data did not land are undone by compensating
-    entries; entries whose data landed stand."""
-    journal = object_replication_journal
-    compensations: list[tuple[str, str, dict[str, Any]]] = []
-    for entry in entries:
-        body = entry["body"]
-        if entry["kind"] == journal.KIND_RECORD:
-            have = _journal_local_rev(collection, path, body["id"])
-            if have == body.get("after_rev", ""):
-                continue
-            if have == body.get("before_rev", ""):
-                compensations.append((collection, journal.KIND_RECORD,
-                                      journal.compensating_body(body, entry["seq"])))
-            else:
-                _report_journal_divergence(collection, entry, body["id"], have,
-                                           base_dir=base_dir)
-        elif entry["kind"] == journal.KIND_PRUNE:
-            for record_id, before_rev in body.get("removed") or []:
-                if _journal_local_rev(collection, path, record_id) == before_rev:
-                    compensations.append((collection, journal.KIND_RECORD, _prune_undo_body(
-                        record_id, dict(removed_rows[record_id]), body.get("fields") or [],
-                        entry["seq"])))
-    if compensations:
-        last = journal.append(base_dir, compensations)[-1]
-        journal.mark_settled(base_dir, collection, last["seq"])
-    else:
-        journal.mark_settled(base_dir, collection, entries[-1]["seq"])
 
 
 @contextmanager
