@@ -502,7 +502,7 @@ stop_remote() {   # stop a remote lane: ssh goes, the runner's watchdog stops th
   [ -n "$pid" ] && kill_tree "$pid"
 }
 
-kill_tree() {   # TERM a process and everything under it, children first
+kill_tree() {   # TERM a process and everything under it, children first (without pgrep: only the process)
   local c
   for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
   kill -TERM "$1" 2>/dev/null

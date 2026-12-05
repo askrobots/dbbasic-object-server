@@ -507,9 +507,17 @@ def test_paths_from_and_a_dirty_allowed_run_write_no_marker(repo):
 
 # ---- the heavy-job lock -----------------------------------------------------
 
+def default_sigint():
+    """As a terminal starts a command: INT not ignored. Under the gate this
+    test runs in a background job, which inherits INT ignored, and bash cannot
+    trap a signal that was ignored when it started."""
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def heavy(repo, *cmd, timeout=60, **env):
     return subprocess.Popen(["bash", str(repo / "scripts" / "heavy_lock.sh"), *cmd],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=default_sigint,
                             env={**os.environ, "HEAVY_LOCK_POLL": "0.1", "HEAVY_LOCK_REPORT": "1", **env})
 
 

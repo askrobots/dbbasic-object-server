@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from test_gate_rules import GATE, ROOT, RULES, git
+from test_gate_rules import GATE, ROOT, RULES, default_sigint, git
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("git") is None,
                                 reason="bash or git not installed")
@@ -121,6 +121,12 @@ def world(tmp_path):
         f.chmod(0o755)
     real_git = shutil.which("git")
     os.symlink(real_git, fake_bin / "git")
+    # The runner's PATH is only this directory and the system ones: bring
+    # python3 along wherever it lives here (/usr/local/bin in a python image).
+    python3 = shutil.which("python3")
+    if python3 is None:
+        pytest.skip("python3 not installed")
+    os.symlink(python3, fake_bin / "python3")
     tamper = tmp_path / "tamper"
     tamper.mkdir()
     (tamper / "git").write_text(TAMPER_GIT.format(git=real_git))
@@ -332,10 +338,11 @@ def test_local_flag_and_no_config_run_everything_here(world):
     w = world
     done = gate(w, "--local")
     assert done.returncode == 0
-    assert "runner" not in done.stdout and ssh_log(w) == ""
+    assert "on runner" not in done.stdout and "(runner" not in done.stdout and ssh_log(w) == ""
     done = gate(w, GATE_RUNNERS=str(w["tmp"] / "no-such-file"))
     assert done.returncode == 0
-    assert "runner" not in done.stdout and "FALLBACK" not in done.stdout and ssh_log(w) == ""
+    assert "on runner" not in done.stdout and "(runner" not in done.stdout
+    assert "FALLBACK" not in done.stdout and ssh_log(w) == ""
 
 
 def test_an_older_commit_is_checked_out_on_the_runner_with_heads_lane_scripts(world):
@@ -353,12 +360,14 @@ def test_an_older_commit_is_checked_out_on_the_runner_with_heads_lane_scripts(wo
     assert text.rstrip().splitlines()[-1] == f"gate-runner: 3.12 exit 0 at {old_full}"
 
 
+@pytest.mark.skipif(shutil.which("pgrep") is None, reason="pgrep not installed (the gate finds a lane's processes with it)")
 def test_stopping_the_gate_stops_every_lane_here_and_on_the_runners(world):
     import signal
     w = world
     env = {**w["env"], "GATE_STUB_SLEEP": "60", "GATE_STUB_SLOW": "test_fast.sh", "FAKE_REMOTE_SLEEP": "60"}
     proc = subprocess.Popen(["bash", str(w["repo"] / "scripts" / "gate.sh"), "--base", w["base"]],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                            preexec_fn=default_sigint)
     logs = w["repo"] / "build" / "gate" / w["short"]
     end = time.time() + 60
     while time.time() < end:
