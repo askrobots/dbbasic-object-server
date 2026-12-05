@@ -113,10 +113,20 @@ changes; and writes the floors leave out are kept in a file beside the
 set-aside (`held_file`), never dropped. A new primary whose status shows
 malformed floors still fences the old box, without floors. (5065e41, 339a7b0)
 
+Floors typed by hand now count toward an exact set-aside only when the new
+primary's status confirms them (the fence asks it when it is a configured
+peer); otherwise the held file is still written, the set-aside is not exact,
+and `rejoin` waits for a person. The automatic probe reads them from the
+status itself, so its set-asides are unaffected. A floor for a collection
+with no write in the tail leaves nothing out and no longer makes a
+legitimate set-aside not exact (which forced a full copy on rejoin).
+(4ed2947, 073f53d)
+
 A promoted box now raises an attention item while its mail, connectors and
 timed transitions wait for `release-reactions`. Installing a package is
 refused when `replication/state.json` cannot be read, since whether the box
-is fenced cannot be told. (a1be1bc, 3e25cd4, 9458368)
+is fenced cannot be told. (a1be1bc, 3e25cd4, 9458368) The attention
+item now goes away when a fence or rejoin ends the hold, too. (e3a684b)
 
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
