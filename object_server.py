@@ -18501,6 +18501,11 @@ def _replication_role(base_dir: str) -> tuple[str, dict[str, Any]]:
 
 def _replication_not_primary(role: str, state: dict[str, Any], epoch: int) -> dict[str, Any]:
     primary = state.get("primary")
+    fenced_by = state.get("fenced_by")
+    if role == object_replication_journal.ROLE_FENCED and isinstance(fenced_by, dict):
+        # A fenced box names the box that replaced it, so its followers can
+        # tell (and a person promoting one of them is warned).
+        primary = fenced_by.get("primary")
     return _replication_error("not_primary", role=role,
                               primary=primary if isinstance(primary, str) else None, epoch=epoch)
 

@@ -2287,8 +2287,10 @@ def leave_replication(base_dir: Path | str, *, now: float | None = None) -> dict
 STATE_PROMOTED = "promoted"
 # A follower is promoted from these states without ``force``: its position
 # is a complete copy of the primary's history up to that point.
-PROMOTABLE_STATES = frozenset({STATE_OK, STATE_UNREACHABLE, STATE_NOT_PRIMARY,
-                               STATE_UNAUTHORIZED})
+# not_primary is not here: the box this follower followed says it is no
+# longer the primary, which means another box was promoted already. A second
+# promotion would make two primaries of one epoch, which nothing fences.
+PROMOTABLE_STATES = frozenset({STATE_OK, STATE_UNREACHABLE, STATE_UNAUTHORIZED})
 PROMOTE_WAIT_SECONDS = 30.0
 PEERS_ENV = "DBBASIC_REPLICATION_PEERS"
 PEER_KEY_FILE_ENV = "DBBASIC_REPLICATION_PEER_KEY_FILE"
@@ -2441,9 +2443,10 @@ def promote(base_dir: Path | str, *, expected_epoch: Any, primary_is_stopped: An
        ``wait_seconds`` for a pull that is running to finish), so no entry
        is stored after the position is read.
     3. follower.json must hold a complete position at ``expected_epoch``, in
-       a state that keeps it whole (ok, unreachable, not_primary,
-       unauthorized); diverged or anything else needs ``force``; a reseed
-       under way is refused even with it (the rows are half replaced).
+       a state that keeps it whole (ok, unreachable, unauthorized);
+       not_primary (another box was promoted), diverged or anything else
+       needs ``force``; a reseed under way is refused even with it (the
+       rows are half replaced).
     4. state.json becomes the primary of epoch+1 and the journal's first
        entry, the epoch marker, continues the old primary's numbering after
        the position (journal.start_promoted_epoch).
@@ -2490,6 +2493,13 @@ def promote(base_dir: Path | str, *, expected_epoch: Any, primary_is_stopped: An
                 "epoch_differs", f"this follower is at epoch {fstate['epoch']}, not "
                 f"{expected_epoch}: look at GET /admin/replication before promoting")
         name = fstate.get("state")
+        if name == STATE_NOT_PRIMARY and not force:
+            raise PromotionRefused(
+                "primary_elsewhere", f"this follower's primary says it is not the primary any "
+                f"more ({fstate.get('last_error')}): another box was most likely promoted "
+                "already. Promoting this one too would make two primaries of the same epoch. "
+                "Rejoin it to the new primary instead; promote with force only if you know no "
+                "other box was promoted")
         if name not in PROMOTABLE_STATES and not force:
             raise PromotionRefused(
                 "not_promotable", f"this follower is {name} ({fstate.get('last_error')}); its "
