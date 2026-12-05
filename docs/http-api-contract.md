@@ -3144,6 +3144,7 @@ On a primary:
   "epoch": 3,
   "epoch_started_after_seq": 0,
   "epoch_chain": "<hash>",
+  "epoch_floors": {},
   "head_seq": 5120,
   "oldest_seq": 4000,
   "collections": ["customers", "orders"]
@@ -3154,7 +3155,9 @@ On a primary:
 replicates. Entries `oldest_seq` to `head_seq` can still be pulled.
 `epoch_chain` is the hash the epoch's first entry chains to (`null` on a box
 that was never promoted): an old primary fenced by this box compares it with
-its own journal to show its set-aside is exact. The admin token also gets
+its own journal to show its set-aside is exact; `epoch_floors` names the
+collections a reseed before the promotion left it holding past that point
+([Promotion and fencing](#promotion-and-fencing)). The admin token also gets
 `journal_bytes`, the size of the whole journal on disk. On a box whose role is
 `follower` the answer is `status`, `role`, `epoch` and `primary` (a URL or
 `null`); the follower's own progress is on `GET /admin/replication`
@@ -3419,13 +3422,24 @@ writes. The rules the server keeps:
 - **A higher epoch seen in a request never fences by itself.** It only asks
   for a peer probe; the probe fences only on a peer that answers, with a key
   this box holds, that it is the primary of a higher epoch. Two primaries of
-  the same epoch are reported (`split_primary` ops event), never fenced.
+  the same epoch are reported, never fenced: an ops event, an attention item
+  ("Replication: two primaries") and `split_primary` on `GET
+  /admin/replication`, until a probe no longer finds it. Stop one of them,
+  then fence it by hand and rejoin it.
 - **Nothing is merged or dropped.** The writes the old primary took that the
   new one never received (its *unreplicated tail*: exactly those entries,
   nothing else) are copied byte for byte to
   `replication/set-aside/epoch-<E>-<first>-<last>.jsonl` on the old box. A
   person decides what to re-enter. A device-token revocation in the tail is
   named: that token still works on the new primary until it is revoked there.
+- **A write is promoted whole or not at all.** One write can be several
+  entries (a token rotation, a multi-row seed or import, a prune in chunks).
+  A follower that lost its primary part way through one undoes the part it
+  stored when it is promoted (it keeps what it needs for that, including the
+  rows a prune removed, in `replication/open-batch.jsonl` while the write is
+  open), so the new epoch starts before that write and the old primary sets
+  the whole of it aside. A promotion that could not undo it (forced) is never
+  reported as exact.
 
 **Promoting a follower: the operator's steps.**
 
@@ -3440,32 +3454,60 @@ writes. The rules the server keeps:
    `{"expected_epoch": <its epoch>, "primary_is_stopped": true}`. It waits up
    to 30 s for a pull under way to finish, and refuses (`409`, with a `code`)
    a follower that is not caught up to a whole copy: one mid-reseed (always),
-   or `diverged` / `schema_mismatch` (unless `"force": true`).
+   or `diverged` / `schema_mismatch` (unless `"force": true`). It also refuses
+   (`primary_elsewhere`) a follower in state `not_primary`: its primary says
+   it was replaced, so another box was most likely promoted already;
+   promoting this one too would make two primaries of one epoch. Rejoin it to
+   the new primary instead.
 3. Unset `DBBASIC_FOLLOWER_OF` (and `DBBASIC_FOLLOWER_KEY_FILE`) for the box's
    server and daemon.
 4. Restart its server and daemon. Until then it takes no write; from then on
-   it takes writes and runs reactions.
+   it takes writes and runs reactions, except the held ones (step 6).
 5. Point clients (the public name) at it.
+6. Release mail, connectors and timed transitions. These act on a row's
+   state (`queued` mail is sent), and a `sent` mark the old primary wrote may
+   be in its unreplicated tail: sent once there, it would be sent again here.
+   So they stay held on a promoted box (`row_reactions: "held"` on
+   `GET /admin/replication`). Compare the queued mail with the old primary's
+   set-aside or its mail log when you can, mark what was already sent, then:
+   ```
+   python -m object_replication release-reactions --base-dir <data dir> \
+       --set-aside-checked
+   ```
 
 Promotion sets the reaction cursors (change dispatch, notify) past every
 change the box copied, and moves scheduled tasks on from now (an overdue
 one-time task is paused, not run), so no reaction the old primary ran runs
-again. A change the old primary wrote but never dispatched before it died is
-not dispatched on the new one either. A crash part way through promotion
-leaves a box that takes no writes and runs nothing; run `promote` again to
-finish it.
+again: change-log reactions are at most once across a promotion. A change
+the old primary wrote but never dispatched before it died is not dispatched
+on the new one either. The cursors are timestamps: if the old primary's
+clock ran ahead of the new one's, the new box's own changes in that gap are
+not dispatched; the promotion says so (`reaction_cursor_ahead_seconds`, an
+ops event, its first next step). A crash part way through promotion leaves a
+box that takes no writes and runs nothing; run `promote` again to finish it.
+
+After a reseed, a collection's snapshot can hold entries past the
+follower's position. The promoted box records those as `epoch_floors`
+(`{collection: seq}`, in its `GET /replication/status`), and the old
+primary leaves the entries the new one already holds out of its set-aside
+(`held_by_new_primary` counts them).
+
+The daemon asks before each reaction pass, each message and each
+dispatched change whether the box may still react, so a box fenced while a
+pass runs stops at the next item; a message already handed to the mail
+server when the fence lands is sent, and its `sent` mark is refused.
 
 **Fencing by hand**, when the old primary cannot reach the new one:
 
 ```
 python -m object_replication fence --base-dir <data dir> --epoch <new epoch> \
     --primary <new primary URL> --started-after-seq <its epoch_started_after_seq> \
-    --chain <its epoch_chain>
+    --chain <its epoch_chain> --floors '<its epoch_floors, as JSON>'
 ```
 
 or `POST /admin/replication/fence` with the same fields (`epoch`, `primary`,
-`started_after_seq`, `chain`), all from the new primary's
-`GET /replication/status`. The answer's `set_aside` says how many entries
+`started_after_seq`, `chain`, `floors`), all from the new primary's
+`GET /replication/status`. Without `floors` the set-aside is not exact. The answer's `set_aside` says how many entries
 were set aside, their seqs, and whether the copy is `exact`: the old journal
 reaches back to the fork and its entry there carries the new epoch's
 `epoch_chain`. A copy that is not exact lists its `problems`.
@@ -3476,7 +3518,12 @@ reaches back to the fork and its entry there carries the new epoch's
 2. `python -m object_replication rejoin --base-dir <data dir> --primary <new
    primary URL>` (or `POST /admin/replication/rejoin` with `{"primary": ...}`;
    `202`). It refuses a set-aside that is not exact unless `--force`. Its old
-   journal is moved to `replication/retired/`, never deleted.
+   journal is moved to `replication/retired/`, never deleted. With a
+   set-aside that is not exact (some writes may be in no set-aside, such as
+   pruned entries), it first copies every replicated collection's files and
+   the device-token store to `replication/retired/data-epoch-<E>-<time>/`,
+   because the reseed replaces those rows. `leave` refuses a fenced box: it
+   would make it a primary again beside the one that replaced it.
 3. Set `DBBASIC_FOLLOWER_OF` to the new primary and `DBBASIC_FOLLOWER_KEY_FILE`
    to a key the new primary issued; restart its server and daemon. Its first
    pull reseeds every followed collection.
@@ -3518,8 +3565,9 @@ Answers (admin token, `POST`, same-origin only; any other method is `405`):
 Refusal codes (`409`): `confirmation_required`, `not_follower`,
 `no_position`, `epoch_differs`, `not_promotable`, `pending_entry` (the entry
 the follower was storing when it stopped cannot be checked; `force` promotes
-anyway), `busy`, `set_aside_not_exact`, `not_fenced`, `replication_state`; a
-malformed body is `400`.
+anyway), `primary_elsewhere`, `split_batch` (a write the follower stored
+only part of could not be undone), `busy`, `set_aside_not_exact`,
+`not_fenced`, `replication_state`; a malformed body is `400`.
 
 ## Collections
 
