@@ -27,6 +27,7 @@ import object_permissions
 import object_reconciles
 import object_record_changes
 import object_records
+import object_replication_journal
 import object_schemas
 import object_source
 import object_state
@@ -687,8 +688,24 @@ def install_package(
                 }
             )
             continue
-        _write_file_atomic_bytes(destination, content)
-        _attribute_seed_records(entry["collection"], package_id=package_id, base_dir=base)
+        if object_replication_journal.is_replicated(entry["collection"]):
+            # Replicated: journal first, under the records file lock
+            # (object_records.write_seed_file_journalled, replication row 10).
+            try:
+                landed = object_records.write_seed_file_journalled(
+                    entry["collection"], content, base_dir=base, roots=None,
+                    actor=f"package-install:{package_id}", write_bytes=_write_file_atomic_bytes,
+                )
+            except ValueError as exc:
+                raise PackageInstallError(f"Package seed is invalid: {entry['path']}: {exc}") from exc
+            if not landed:
+                raise PackageInstallError(
+                    f"Collection {entry['collection']} gained records while the package was "
+                    "installing; install it again to merge its seed"
+                )
+        else:
+            _write_file_atomic_bytes(destination, content)
+            _attribute_seed_records(entry["collection"], package_id=package_id, base_dir=base)
         written = {
             **planned,
             "status": "written",

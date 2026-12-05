@@ -7,6 +7,7 @@ systemd units, provider metadata, virtualenvs, caches, or git history.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -15,8 +16,10 @@ import tarfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Sequence
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Sequence
 
+import object_replication_journal
 from object_namespace import DEFAULT_OBJECTS_DIR, OBJECTS_DIR_ENV
 from object_versions import DEFAULT_DATA_DIR
 
@@ -71,6 +74,12 @@ HISTORY_DATA_DIRS = (
     "file_changes",
     "logs",
 )
+# The replication journal and its state (object_replication_journal) are
+# never backed up and never restored or pruned: a restored journal would lie
+# about history. It is not in RUNTIME_DATA_DIRS, so _validate_member refuses
+# an archive that carries it and restore's prune never walks it;
+# tests/test_replication_journal.py pins both.
+REPLICATION_DATA_DIR = object_replication_journal.REPLICATION_DIR
 USER_FILES_RECORDS_MEMBER = "data/collections/files/records.tsv"
 USER_FILES_PREFIX = "data/user_files/"
 SKIP_PARTS = {"__pycache__", ".git", ".venv", "node_modules"}
@@ -387,13 +396,64 @@ def is_history_member(name: str) -> bool:
     return len(parts) >= 3 and parts[0] == "data" and parts[1] in HISTORY_DATA_DIRS
 
 
+def is_replication_member(name: str) -> bool:
+    """True for anything under data/replication/: never restored."""
+    parts = PurePosixPath(name).parts
+    return len(parts) >= 2 and parts[0] == "data" and parts[1] == REPLICATION_DATA_DIR
+
+
 def is_package_restore_preserved(name: str) -> bool:
     """What POST /packages/{id}/restore leaves as it is on disk."""
     return (
         is_permission_audit_member(name)
         or is_identity_registry_member(name)
         or is_history_member(name)
+        or is_replication_member(name)
     )
+
+
+class _ReplicationRestoreGuard:
+    """A restore writes replicated records files as raw bytes, behind the
+    journal's back (replication plan, row 11). So: each such file is written
+    or pruned holding its records file lock, and the first one that changes
+    starts a new epoch ("restore") before it is touched, and the restore's
+    end starts another, so a follower that read anything in between reseeds
+    too. Inert when replication is off."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.bumped = False
+
+    @staticmethod
+    def collection(name: str) -> str | None:
+        parts = PurePosixPath(name).parts
+        if (len(parts) == 4 and parts[:2] == ("data", "collections") and parts[3] == "records.tsv"
+                and object_replication_journal.is_replicated(parts[2])):
+            return parts[2]
+        return None
+
+    @contextmanager
+    def changing(self, name: str, destination: Path, after: bytes | None) -> Iterator[None]:
+        if self.collection(name) is None:
+            yield
+            return
+        import object_records
+
+        with object_records._records_file_lock(destination):
+            if _current_bytes(destination) != after and not self.bumped:
+                self._bump()
+            yield
+
+    def _bump(self) -> None:
+        try:
+            object_replication_journal.bump_epoch(self.data_dir, "restore")
+        except object_replication_journal.ReplicationError as exc:
+            raise BackupRestoreError(f"restore refused by replication: {exc}") from exc
+        self.bumped = True
+
+    def finish(self) -> None:
+        if self.bumped:
+            self._bump()
 
 
 def restore_runtime_backup(
@@ -465,38 +525,44 @@ def restore_runtime_backup(
                 f"no files in the backup match the selection: {', '.join(selectors)}"
             )
 
-        pruned_files = 0
-        pruned_dirs = 0
-        if prune_extra:
-            keep_paths = {destination.resolve(strict=False) for _, destination in planned}
-            pruned_files, pruned_dirs = _prune_extra_runtime_paths(
-                objects_path,
-                data_path,
-                keep_paths,
-                preserve=preserve,
-                on_change=on_change,
-            )
+        guard = _ReplicationRestoreGuard(data_path)
+        try:
+            pruned_files = 0
+            pruned_dirs = 0
+            if prune_extra:
+                keep_paths = {destination.resolve(strict=False) for _, destination in planned}
+                pruned_files, pruned_dirs = _prune_extra_runtime_paths(
+                    objects_path,
+                    data_path,
+                    keep_paths,
+                    preserve=preserve,
+                    on_change=on_change,
+                    guard=guard,
+                )
 
-        restored_files = 0
-        restored_bytes = 0
-        for member, destination in planned:
-            if member.isdir():
-                destination.mkdir(parents=True, exist_ok=True)
-                _chmod_from_member(destination, member)
-                continue
+            restored_files = 0
+            restored_bytes = 0
+            for member, destination in planned:
+                if member.isdir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                    _chmod_from_member(destination, member)
+                    continue
 
-            extracted = archive.extractfile(member)
-            if extracted is None:
-                raise BackupRestoreError(f"cannot read archive member: {member.name}")
-            payload = extracted.read()
-            if on_change is not None:
-                before = _current_bytes(destination)
-                if before != payload:
-                    on_change(member.name, before, payload)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            _write_restored_file(destination, payload, member)
-            restored_files += 1
-            restored_bytes += member.size
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise BackupRestoreError(f"cannot read archive member: {member.name}")
+                payload = extracted.read()
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with guard.changing(member.name, destination, payload):
+                    if on_change is not None:
+                        before = _current_bytes(destination)
+                        if before != payload:
+                            on_change(member.name, before, payload)
+                    _write_restored_file(destination, payload, member)
+                restored_files += 1
+                restored_bytes += member.size
+        finally:
+            guard.finish()
 
     return RestoreSummary(
         backup_path=str(backup),
@@ -569,6 +635,7 @@ def _prune_extra_runtime_paths(
     *,
     preserve: Callable[[str], bool] | None = None,
     on_change: Callable[[str, bytes | None, bytes | None], None] | None = None,
+    guard: _ReplicationRestoreGuard | None = None,
 ) -> tuple[int, int]:
     pruned_files = 0
     pruned_dirs = 0
@@ -591,13 +658,13 @@ def _prune_extra_runtime_paths(
             ):
                 continue
             if path.is_symlink() or path.is_file():
-                if on_change is not None and not path.is_symlink():
-                    on_change(
-                        (archive_root / path.relative_to(root).as_posix()).as_posix(),
-                        _current_bytes(path),
-                        None,
-                    )
-                path.unlink()
+                name = (archive_root / path.relative_to(root).as_posix()).as_posix()
+                changing = (guard.changing(name, path, None) if guard is not None
+                            and not path.is_symlink() else contextlib.nullcontext())
+                with changing:
+                    if on_change is not None and not path.is_symlink():
+                        on_change(name, _current_bytes(path), None)
+                    path.unlink()
                 pruned_files += 1
                 continue
             if path.is_dir():

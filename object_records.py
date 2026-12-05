@@ -4829,6 +4829,62 @@ def _journal_prune_items(removed_rows: Mapping[str, dict[str, str]],
     ]
 
 
+def write_seed_file_journalled(
+    collection: str,
+    content: bytes,
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+    actor: str,
+    write_bytes: Callable[[Path, bytes], None],
+) -> bool:
+    """A package seed's byte-for-byte copy into a REPLICATED collection that
+    has no records file (replication plan, row 10). Under the records file
+    lock: the seed is parsed, one journal create per row is appended, then
+    ``write_bytes`` lands the file, then one change-log create per row is
+    written (what object_packages._attribute_seed_records does for an
+    unreplicated seed). Returns False, writing nothing, when the collection
+    has a records file by now; ValueError for a seed with a repeated id."""
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+        if path.exists():
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_name(f".{path.name}.seed.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            staging.write_bytes(content)
+            fields, rows = _parse_records_file(collection, staging)
+        finally:
+            staging.unlink(missing_ok=True)
+        seen: set[str] = set()
+        for row in rows:
+            if row.get("id") in seen:
+                raise ValueError(f"seed for replicated collection {collection} repeats id "
+                                 f"{row.get('id')!r}")
+            seen.add(str(row.get("id")))
+        extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
+        items: list[tuple[str, dict[str, Any]]] = []
+        changes: list[dict[str, Any]] = []
+        for row in rows:
+            stored = _project_record(row, fields)
+            change = object_record_changes.build_record_change(
+                collection=collection, record_id=stored["id"], action="create", before=None,
+                after=_surface_extra(dict(stored), extra_names=extra_names), actor=actor,
+            )
+            changes.append(change)
+            items.append((object_replication_journal.KIND_RECORD,
+                          object_replication_journal.record_body(
+                              action="create", record_id=stored["id"], before=None,
+                              after=stored, fields=fields, change=change)))
+        with _journalled_write(collection, path, base_dir=base_dir, roots=roots,
+                               items=items):
+            write_bytes(path, content)
+        for change in changes:
+            object_record_changes.write_record_change(change, base_dir=base_dir)
+    return True
+
+
 @contextmanager
 def _journalled_write(collection: str, path: Path, *, base_dir: Path | str,
                       roots: Iterable[Path] | None,

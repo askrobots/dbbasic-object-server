@@ -12,11 +12,13 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import textwrap
 from pathlib import Path
 
 import pytest
 
+import object_backup
 import object_record_changes
 import object_records
 import object_replication_journal as journal
@@ -501,6 +503,68 @@ def test_bump_epoch_writes_state_then_marker(tmp_path, replicated):
     assert journal.redo_tail(data, "notes") == "current"
 
 
+def _backup(data: Path, tmp_path: Path, name: str) -> Path:
+    out = tmp_path / f"{name}.tar.gz"
+    object_backup.create_runtime_backup(out, objects_dir=tmp_path / "objects", data_dir=data)
+    return out
+
+
+def test_backup_skips_and_restore_preserves_the_replication_dir(tmp_path, replicated):
+    (tmp_path / "objects").mkdir()
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    archive = _backup(data, tmp_path, "b1")
+    with tarfile.open(archive) as handle:
+        assert not [n for n in handle.getnames() if n.startswith("data/replication")]
+    assert "replication" not in object_backup.RUNTIME_DATA_DIRS
+    assert object_backup.is_package_restore_preserved("data/replication/state.json")
+    journal_bytes = journal._segments(data)[0].read_bytes()
+    object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
+                                         overwrite=True, prune_extra=True)
+    assert journal._segments(data)[0].read_bytes() == journal_bytes  # unchanged: nothing restored
+    # An archive that carries the directory is refused outright.
+    bad = tmp_path / "bad.tar.gz"
+    with tarfile.open(bad, "w:gz") as handle:
+        info = tarfile.TarInfo("data/replication/state.json")
+        payload = b"{}"
+        info.size = len(payload)
+        import io
+        handle.addfile(info, io.BytesIO(payload))
+    assert not object_backup.verify_runtime_backup(bad).ok
+
+
+def test_restore_of_a_replicated_collection_starts_new_epochs(tmp_path, replicated):
+    (tmp_path / "objects").mkdir()
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    archive = _backup(data, tmp_path, "b1")
+    object_records.create_collection_record("notes", {"id": "n2"}, base_dir=data)
+    object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
+                                         overwrite=True, prune_extra=True)
+    markers = [e for e in _entries(data) if e["kind"] == "epoch"]
+    assert [(m["epoch"], m["body"]["reason"]) for m in markers] == [(2, "restore"), (3, "restore")]
+    assert journal.read_state(data)["epoch"] == 3
+    assert [r["id"] for r in object_records.read_collection_records("notes", base_dir=data)] == ["n1"]
+    journal.forget()
+    assert journal.redo_tail(data, "notes") == "none"
+    # A restore that changes no replicated file starts no epoch.
+    object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
+                                         overwrite=True, prune_extra=True)
+    assert journal.read_state(data)["epoch"] == 3
+
+
+def test_restore_that_prunes_a_replicated_collection_starts_an_epoch(tmp_path, replicated):
+    (tmp_path / "objects").mkdir()
+    data = _data(tmp_path)
+    object_records.create_collection_record("tags", {"id": "t1", "slug": "s"}, base_dir=data)
+    archive = _backup(data, tmp_path, "b1")
+    object_records.create_collection_record("notes", {"id": "n1"}, base_dir=data)
+    object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
+                                         overwrite=True, prune_extra=True)
+    assert not object_records.collection_records_file("notes", base_dir=data).exists()
+    assert journal.read_state(data)["epoch"] == 3
+
+
 # --- flags and options --------------------------------------------------------------------------
 
 
@@ -518,6 +582,79 @@ def test_fsync_is_off_by_default_and_on_by_option(tmp_path, replicated, monkeypa
     assert len(calls) == first + 1
 
 
+def _write_script(data: Path, tmp_path: Path) -> None:
+    """A fixed write script touching every record write path but the seed."""
+    object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
+    object_records.update_collection_record("notes", "n1", {"title": "b", "body": "x\ty"},
+                                            base_dir=data)
+    object_records.create_collection_record("notes", {"id": "n2", "title": "c"}, base_dir=data)
+    object_records.delete_collection_record("notes", "n2", base_dir=data)
+    object_records.create_collection_record("invs", {"id": "i1"}, base_dir=data)
+    object_records.create_collection_record("inv_lines", {"id": "l1", "invoice_id": "i1",
+                                                          "amount_cents": "3"}, base_dir=data)
+    for i in range(4):
+        object_records.create_collection_record(
+            "events", {"id": f"e{i}", "created_at": f"2026-01-0{i + 1}"}, base_dir=data)
+    object_records.update_collection_record("events", "e3", {"what": "w"}, base_dir=data,
+                                            record_changes=False)
+    object_records.compact_collection("events", base_dir=data)
+    object_records.prune_collection_records("events", keep_newer_than="2026-01-03", base_dir=data)
+    (tmp_path / "objects").mkdir(exist_ok=True)
+    archive = tmp_path / "script.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data)
+    object_records.create_collection_record("notes", {"id": "n3"}, base_dir=data)
+    object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects", data_dir=data,
+                                         overwrite=True, prune_extra=True)
+
+
+def _tree(data: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(data).as_posix(): path.read_bytes()
+        for path in sorted(data.rglob("*"))
+        if path.is_file() and not path.name.endswith(".lock")
+    }
+
+
+def test_flag_off_is_byte_identical_and_makes_no_directory(tmp_path, monkeypatch):
+    """The same script with the feature off and on: off makes no
+    data/replication/, and every data file but the journal's is the same
+    bytes either way (time and ids pinned), so the journal changes nothing
+    it does not own. Off, no journal function past the flag check runs."""
+    stamps = iter(range(10_000))
+    monkeypatch.setattr(object_record_changes, "_utc_timestamp", lambda: "2026-12-04T00:00:00+00:00")
+    monkeypatch.setattr(object_record_changes, "_change_id",
+                        lambda *a: f"c{next(stamps):05d}")
+
+    def run(flag: bool, where: Path) -> dict[str, bytes]:
+        nonlocal stamps
+        stamps = iter(range(10_000))
+        if flag:
+            monkeypatch.setenv(journal.ENABLE_ENV, "true")
+        else:
+            monkeypatch.delenv(journal.ENABLE_ENV, raising=False)
+        monkeypatch.setenv(journal.COLLECTIONS_ENV, ALL)
+        journal.forget()
+        where.mkdir()
+        data = _data(where)
+        _write_script(data, where)
+        return _tree(data)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("journal code ran with the feature off")
+
+    with monkeypatch.context() as patch:
+        for name in ("append", "newest_unsettled", "bump_epoch", "_journal_lock"):
+            patch.setattr(journal, name, refuse)
+        off = run(False, tmp_path / "off")
+    on = run(True, tmp_path / "on")
+    assert not [name for name in off if name.startswith("replication/")]
+    assert [name for name in on if name.startswith("replication/")]
+    on = {name: data for name, data in on.items() if not name.startswith("replication/")}
+    assert sorted(off) == sorted(on)
+    for name in off:
+        assert off[name] == on[name], name
+
+
 def test_replay_and_digest_detect_a_difference(tmp_path, replicated):
     data = _data(tmp_path)
     object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
@@ -527,3 +664,55 @@ def test_replay_and_digest_detect_a_difference(tmp_path, replicated):
     path = object_records.collection_records_file("notes", base_dir=target)
     path.write_text(path.read_text().replace("\ta\n", "\tb\n"))
     assert journal.collection_digest(target, "notes") != journal.collection_digest(data, "notes")
+
+
+# --- package seed (replication plan, row 10) -----------------------------------------------
+
+
+def _seed_package(tmp_path: Path, seed: str) -> Path:
+    root = tmp_path / "packages"
+    package = root / "seeder"
+    (package / "schemas").mkdir(parents=True)
+    (package / "seed").mkdir()
+    (package / "dbbasic-package.json").write_text(json.dumps({
+        "id": "seeder", "name": "Seeder", "version": "0.1.0", "objects": [],
+        "schemas": [{"collection": "contacts", "path": "schemas/contacts.json"}],
+        "permissions": [], "migrations": [],
+        "seed": [{"collection": "contacts", "path": "seed/contacts.tsv"}],
+    }))
+    (package / "schemas" / "contacts.json").write_text(
+        '{"name":"contacts","fields":[{"name":"id","type":"text"}]}\n')
+    (package / "seed" / "contacts.tsv").write_text(seed)
+    return root
+
+
+def test_package_seed_is_journalled_one_create_per_row(tmp_path, monkeypatch):
+    import object_packages
+
+    monkeypatch.setenv(journal.ENABLE_ENV, "true")
+    monkeypatch.setenv(journal.COLLECTIONS_ENV, "contacts")
+    journal.forget()
+    data = tmp_path / "data"
+    root = _seed_package(tmp_path, "id\tname\nc1\tAlice\nc2\tBob\n")
+    object_packages.install_package("seeder", root=root, base_dir=data,
+                                    object_roots=[tmp_path / "objects"])
+    entries = _entries(data)
+    assert [(e["body"]["action"], e["body"]["id"], e["body"]["part"]) for e in entries] == [
+        ("create", "c1", [0, 2]), ("create", "c2", [1, 2])]
+    changes = object_record_changes.list_record_changes("contacts", base_dir=data)["changes"]
+    assert {c["change_id"] for c in changes} == {e["body"]["change"]["change_id"] for e in entries}
+    assert all(c["actor"] == "package-install:seeder" for c in changes)
+    _assert_replays(data, tmp_path, "contacts")
+
+
+def test_package_seed_with_a_repeated_id_is_refused_when_replicated(tmp_path, monkeypatch):
+    import object_packages
+
+    monkeypatch.setenv(journal.ENABLE_ENV, "true")
+    monkeypatch.setenv(journal.COLLECTIONS_ENV, "contacts")
+    data = tmp_path / "data"
+    root = _seed_package(tmp_path, "id\tname\nc1\tAlice\nc1\tBob\n")
+    with pytest.raises(object_packages.PackageInstallError):
+        object_packages.install_package("seeder", root=root, base_dir=data,
+                                        object_roots=[tmp_path / "objects"])
+    assert not object_records.collection_records_file("contacts", base_dir=data).exists()
