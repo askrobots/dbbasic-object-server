@@ -60,6 +60,7 @@ def test_configuring_peers_clears_the_warning(boxes, items, monkeypatch):
     monkeypatch.setenv(replication.PEERS_ENV, NEW_URL)
     monkeypatch.setenv(replication.PEER_KEY_FILE_ENV, str(follower.key_file))
     with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: _status("follower", 1))
         assert replication.no_peers_warning(primary.data) is None
         replication.sync_no_peers_attention(primary.data)
         assert replication.admin_status(primary.data)["no_peers_warning"] is None
@@ -285,3 +286,164 @@ def test_the_daemon_prints_the_banner_once_per_change(boxes, items, capsys, monk
         second = capsys.readouterr().err
     assert "WARNING" in first and replication.PEERS_ENV in first
     assert "WARNING" not in second
+
+
+
+# --- the review of the guard: evidence of a newer primary, a probe that stopped -------------
+
+
+def _status(role, epoch, **more):
+    import json
+
+    return replication.Answer(200, {}, json.dumps({"status": "ok", "role": role, "epoch": epoch,
+                                                   **more}).encode())
+
+
+def test_a_newer_primary_that_cannot_fence_this_box_holds_its_writes(boxes, items,
+                                                                     monkeypatch):
+    """Review w1: the bare status a key that can read nothing gets, primary
+    at a higher epoch with no starting seq. Certain evidence of another
+    primary: writes are refused (409 newer_primary_seen, naming it) until a
+    person fences this box or confirms it is the primary."""
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        result = replication.probe_peers(primary.data,
+                                         transport=lambda peer: _status("primary", 3))
+        probe = replication.admin_status(primary.data)["probe"]
+        warning = replication.no_peers_warning(primary.data)
+        replication.sync_no_peers_attention(primary.data)
+    assert not result["fenced"] and probe["last_result"] == "newer_primary"
+    assert warning and NEW_URL in warning and "epoch 3" in warning
+    seen = journal.read_state(primary.data)["newer_primary_seen"]
+    assert seen["peer"] == NEW_URL and seen["epoch"] == 3
+    status, _h, payload = primary.call("POST", "/admin/collections/notes/records", {"id": "x"})
+    assert status == 409 and payload["code"] == "newer_primary_seen"
+    assert payload["primary"] == NEW_URL and payload["epoch"] == 3
+    with primary.active():
+        assert not replication.may_react(primary.data)
+    # Not replicated: still taken, as on a fenced box.
+    assert primary.call("POST", "/admin/collections/plain/records", {"id": "p"})[0] == 201
+    # The person who knows better says so; writes resume.
+    with primary.active():
+        assert replication.main(["confirm-primary", "--base-dir", str(primary.data)]) == 1
+        assert replication.main(["confirm-primary", "--base-dir", str(primary.data),
+                                 "--yes"]) == 0
+    assert "newer_primary_seen" not in journal.read_state(primary.data)
+    assert primary.call("POST", "/admin/collections/notes/records", {"id": "x"})[0] == 201
+
+
+def test_fencing_by_hand_ends_the_hold(boxes, items, monkeypatch):
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: _status("primary", 3))
+        replication.fence(primary.data, epoch=3, primary=NEW_URL,
+                          started_after_seq=journal.head_seq(primary.data), floors={})
+    state = journal.read_state(primary.data)
+    assert state["role"] == "fenced" and "newer_primary_seen" not in state
+
+
+def test_a_newer_primary_whose_fence_is_refused_holds_writes_too(boxes, items, monkeypatch):
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+
+    def refused(*args, **kwargs):
+        raise replication.PromotionRefused("not_fenced", "refused for the test")
+
+    monkeypatch.setattr(replication, "fence", refused)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: _status(
+            "primary", 3, epoch_started_after_seq=1, epoch_chain=None))
+    assert journal.read_state(primary.data)["newer_primary_seen"]["epoch"] == 3
+
+
+@pytest.mark.parametrize("answer", [
+    _status("primary", 1),                     # the same epoch: a split, reported, not held
+    _status("primary", 0),                     # lower
+    _status("follower", 9),                    # not a primary
+    _status("primary", True),                  # not an epoch
+    _status("primary", "3"),
+    replication.Answer(401, {}, b"{}"),        # not authenticated
+    replication.Answer(200, {}, b"<html>"),
+])
+def test_nothing_short_of_a_newer_primary_holds_writes(boxes, items, monkeypatch, answer):
+    """A healthy restart, a peer that is down or refuses the key, or an
+    answer that is not a status never stops writes."""
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: answer)
+    assert "newer_primary_seen" not in (journal.read_state(primary.data) or {})
+    assert primary.call("POST", "/admin/collections/notes/records", {"id": "ok"})[0] == 201
+
+
+def test_unreachable_does_not_hold_writes(boxes, items, monkeypatch):
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: (_ for _ in ()).throw(
+            replication.Unreachable("down")))
+    assert primary.call("POST", "/admin/collections/notes/records", {"id": "ok"})[0] == 201
+
+
+def test_a_probe_that_stopped_running_is_a_failing_probe(boxes, items, monkeypatch):
+    """Review w1: a 30-day-old `answered`, or no record at all once this
+    process has been up longer than three probe intervals, is not proof of
+    anything: the daemon may be down."""
+    import time
+
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, now=time.time() - 30 * 86400,
+                                transport=lambda peer: _status("follower", 1))
+        stale = replication.no_peers_warning(primary.data)
+        (journal.replication_dir(primary.data) / replication.PROBE_FILE).unlink()
+        monkeypatch.setattr(replication, "_PROCESS_STARTED", time.time())
+        young = replication.no_peers_warning(primary.data)  # just started: not yet
+        monkeypatch.setattr(replication, "_PROCESS_STARTED", time.time() - 3600)
+        missing = replication.no_peers_warning(primary.data)
+        (journal.replication_dir(primary.data) / replication.PROBE_FILE).write_text("{garb")
+        garbage = replication.no_peers_warning(primary.data)
+        replication.probe_peers(primary.data, transport=lambda peer: _status("follower", 1))
+        fresh = replication.no_peers_warning(primary.data)
+    assert stale and "not run since" in stale and "daemon" in stale
+    assert young is None
+    assert missing and "daemon" in missing
+    assert garbage and "probe.json" in garbage
+    assert fresh is None
+
+
+def test_what_a_peer_says_is_checked_and_capped_before_it_is_shown(boxes, items, monkeypatch):
+    primary, follower = boxes
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: _status("x" * 5000, 10 ** 40))
+        shown = replication.admin_status(primary.data)["probe"]
+    import json
+
+    text = json.dumps(shown)
+    assert "x" * 100 not in text and str(10 ** 40) not in text
+    assert shown["last_peers"][NEW_URL]["role"] is None
+
+
+def test_the_probe_record_is_written_whole_and_synced(boxes, items, monkeypatch):
+    import os
+
+    primary, follower = boxes
+    _with_peers(monkeypatch, follower.key_file)
+    synced, real = [], os.fsync
+    monkeypatch.setattr(replication.os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: _status("follower", 1))
+    assert synced
+    assert not [p for p in journal.replication_dir(primary.data).iterdir()
+                if p.name.endswith(".tmp")]
