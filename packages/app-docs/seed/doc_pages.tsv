@@ -16082,7 +16082,27 @@ primary (a probe cannot fence what it cannot ask). It is not silent: a
 primary with active replication keys whose probe cannot run (key file
 unreadable or not owner-only, a peer unreachable, `401`, an answer that is
 not a status) gives the same warning as one with no peers (below), naming
-the peer and what failed, until a probe works again. Every outcome is an ops event under `replication`; a fenced box
+the peer and what failed, until a probe works again.
+
+The probe runs in the daemon; each run is recorded in
+`replication/probe.json`, so the server shows it too. `GET
+/admin/replication` on a primary or fenced box, and `python -m
+object_replication status --base-dir <data dir>`, include:
+
+```json
+""probe"": {""configured"": true, ""peers"": [""https://new.example""],
+          ""interval_seconds"": 15, ""last_run_at"": ""2026-12-05T22:06:05Z"",
+          ""last_result"": ""unreachable"",
+          ""last_peers"": {""https://new.example"": ""unreachable: ...""},
+          ""problem"": ""https://new.example unreachable: ...""}
+```
+
+`last_result` is `answered` (every peer gave its status), `fenced`,
+`unreachable`, `key_unreadable`, `auth_refused` (`401`/`403`) or `refused`
+(an answer that is not a status); `null` when no probe has run.
+`configured: false` means no `DBBASIC_REPLICATION_PEERS`. `status` also
+prints `unfenceable_warning`. The daemon prints the warning as a banner on
+stderr each time it changes. Every outcome is an ops event under `replication`; a fenced box
 holds an urgent attention item until it rejoins. A fenced box also refuses package
 installs, and so does a box whose `replication/state.json` cannot be read
 (whether it is fenced cannot be told).
