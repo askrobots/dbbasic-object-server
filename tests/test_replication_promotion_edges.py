@@ -512,6 +512,27 @@ def test_malformed_floors_from_a_peer_still_fence_but_not_exact(boxes, monkeypat
 # --- the held reactions are visible; an unreadable state fails closed ---------------------------
 
 
+def test_held_row_reactions_raise_an_attention_item_until_released(boxes, monkeypatch):
+    import object_attention
+
+    primary, follower = boxes
+    items: dict[str, dict] = {}
+    monkeypatch.setattr(object_attention, "put_system_item", lambda item_id, *, base_dir, **row: (
+        items.__setitem__(item_id, row) or object_attention.SYSTEM_ITEM_WRITTEN))
+    monkeypatch.setattr(object_attention, "remove_system_item", lambda item_id, *, base_dir: (
+        items.pop(item_id, None) is not None))
+    caught_up(primary, follower, "a1")
+    promote(follower)  # raises it
+    assert "release-reactions" in items[replication.HELD_ATTENTION_ID]["detail"]
+    as_primary(follower)
+    items.clear()
+    with follower.active():
+        object_daemon._primary_passes(follower.data, None, object_daemon.DaemonLoop())
+        assert replication.HELD_ATTENTION_ID in items  # the daemon keeps it
+        replication.release_row_reactions(follower.data)  # clears it
+    assert replication.HELD_ATTENTION_ID not in items
+    assert replication._held_attention_item(journal.read_state(follower.data)) is None
+
 def test_a_package_install_refuses_when_state_json_cannot_be_read(boxes, tmp_path):
     primary, follower = boxes
     write_note(primary, "n1")

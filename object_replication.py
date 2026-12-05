@@ -2643,6 +2643,7 @@ def _complete_promotion(base_dir: Path | str, state: Mapping[str, Any], moment: 
     _ROLE_CACHE.clear()
     _ops_event(base_dir, {"event": "promotion_complete", "epoch": final.get("epoch"),
                           "resumed": resumed, "reaction_cursors": cursors})
+    sync_held_attention(base_dir)
     answer = {**_promotion_answer(base_dir, final), "reaction_cursors": cursors,
               "resumed": resumed,
               "reaction_cursor_ahead_seconds": cursors.get("cursor_ahead_seconds", 0)}
@@ -3308,12 +3309,43 @@ def may_react(base_dir: Path | str, *, row_state: bool = False) -> bool:
         return False
 
 
+HELD_ATTENTION_ID = "replication_row_reactions_held"
+
+
+def _held_attention_item(state: Mapping[str, Any] | None) -> dict[str, str] | None:
+    if not state or state.get("role") != journal.ROLE_PRIMARY \
+            or not journal.row_reactions_held(state):
+        return None
+    return {"label": "Replication: mail and connectors held",
+            "path": "/admin/replication",
+            "detail": (f"promoted to epoch {state.get('epoch')}: queued mail, connector work "
+                       "and timed transitions wait. Compare them with what the old primary "
+                       "did, then run release-reactions")[:200]}
+
+
+def sync_held_attention(base_dir: Path | str) -> str | None:
+    """One attention item while a promotion's row-state reactions are held,
+    none otherwise. Never raises (state.json already says it)."""
+    try:
+        import object_attention
+
+        item = _held_attention_item(journal.read_state(base_dir))
+        if item is None:
+            changed = object_attention.remove_system_item(HELD_ATTENTION_ID, base_dir=base_dir)
+            return "cleared" if changed else None
+        written = object_attention.put_system_item(HELD_ATTENTION_ID, base_dir=base_dir, **item)
+        return "raised" if written == object_attention.SYSTEM_ITEM_WRITTEN else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def release_row_reactions(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
     """A person has compared the promoted box's queued mail (and connector
     work) with what the old primary did: start those passes."""
     moment = time.time() if now is None else now
     state = journal.release_row_reactions(base_dir, _utc(moment))
     _ops_event(base_dir, {"event": "row_reactions_released", "epoch": state.get("epoch")})
+    sync_held_attention(base_dir)
     return {"role": state.get("role"), "epoch": state.get("epoch"),
             "row_reactions": journal.ROW_REACTIONS_HELD if journal.row_reactions_held(state)
             else journal.ROW_REACTIONS_RUNNING}

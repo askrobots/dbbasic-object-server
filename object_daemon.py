@@ -2287,6 +2287,11 @@ def _primary_passes(base_dir, runtime, loop: "DaemonLoop") -> float:
             process_stale_transitions(base_dir=base_dir)
         except Exception as e:
             log(f"Auto-transition error: {e}", 'ERROR')
+    elif _may_react(base_dir):
+        # Held by a promotion: keep its attention item (no-op once there).
+        import object_replication
+
+        object_replication.sync_held_attention(base_dir)
 
     try:
         process_rollups(base_dir=base_dir)
