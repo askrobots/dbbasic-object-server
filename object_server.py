@@ -165,6 +165,9 @@ DEVICE_TOKEN_FAILURE_LIMIT_ENV = "DBBASIC_DEVICE_TOKEN_FAILURE_LIMIT"
 DEVICE_TOKEN_FAILURE_WINDOW_SECONDS_ENV = "DBBASIC_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS"
 DEFAULT_DEVICE_TOKEN_FAILURE_LIMIT = 20
 DEFAULT_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS = 900
+# Active device-token names one user may hold (the admin gate is exempt).
+DEVICE_TOKENS_PER_USER_ENV = "DBBASIC_DEVICE_TOKENS_PER_USER"
+DEFAULT_DEVICE_TOKENS_PER_USER = 100
 LANDING_PATH_ENV = "DBBASIC_AUTH_LANDING_PATH"
 SIGNUP_ATTEMPTS_PER_HOUR_PER_IP = 5
 RESET_ATTEMPTS_PER_HOUR_PER_IP = 10
@@ -5018,6 +5021,16 @@ def _may_manage_device_name(user_id: str, owner_user_id: str | None) -> bool:
     return owner_user_id is None or owner_user_id == user_id
 
 
+def _device_tokens_per_user() -> int:
+    """DBBASIC_DEVICE_TOKENS_PER_USER; a value that is not a positive number
+    is the default."""
+    try:
+        value = int(os.environ.get(DEVICE_TOKENS_PER_USER_ENV, "").strip())
+    except ValueError:
+        return DEFAULT_DEVICE_TOKENS_PER_USER
+    return value if value > 0 else DEFAULT_DEVICE_TOKENS_PER_USER
+
+
 def _device_token_manager(headers: dict[str, str]) -> tuple[tuple[int, str] | None, str | None, str]:
     """Who is managing device tokens: (error, user_id, actor).
 
@@ -5082,8 +5095,24 @@ async def _handle_admin_device_tokens(
             return
         try:
             row, raw_token, revoked = object_device_tokens.issue_token(
-                payload.get("name"), user_id, base_dir=base_dir, may_manage=may_manage
+                payload.get("name"), user_id, base_dir=base_dir, may_manage=may_manage,
+                max_active_names=None if user_id is None else _device_tokens_per_user(),
             )
+        except object_device_tokens.DeviceNameLimitReached:
+            limit = _device_tokens_per_user()
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": (
+                        f"You already have {limit} active device names, the most allowed. "
+                        "Revoke one you no longer use first."
+                    ),
+                    "limit": limit,
+                },
+                status=409,
+            )
+            return
         except object_device_tokens.DeviceNameRefused:
             await _send_json(
                 send,

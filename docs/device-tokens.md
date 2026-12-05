@@ -161,6 +161,15 @@ Who may call them:
   is one function, `_may_manage_device_name` in `object_server.py`.
 - **A device token: never**, valid or not (403).
 
+**First-issuer ownership is temporary.** It stands in until app-dns decides
+who owns a name (its `dns_names` collection); then the first issuer will no
+longer own a name just by issuing first.
+
+A user may hold at most `DBBASIC_DEVICE_TOKENS_PER_USER` active names
+(default 100; a value that is not a positive number is the default).
+Rotating a name they already hold does not count again; a new name past the
+cap is 409 until they revoke one. The admin gate is exempt.
+
 Every issue and revoke is an `auth` ops row: `device_token_issued` or
 `device_token_revoked`, with `identifier` the name, `user_id` who did it
 (`admin_token` for the token), the time, and `label` `hash=<8 hex>` (and

@@ -82,6 +82,10 @@ class InvalidDeviceTokenError(ValueError):
     """Raised when a device-token request is not usable (a bad name)."""
 
 
+class DeviceNameLimitReached(Exception):
+    """Raised when issuing would give a user more active names than allowed."""
+
+
 class DeviceNameRefused(PermissionError):
     """Raised when the caller may not manage the name (see issue_token's `may_manage`)."""
 
@@ -246,6 +250,7 @@ def issue_token(
     base_dir: Path | str = DEFAULT_DATA_DIR,
     now: datetime | None = None,
     may_manage: Callable[[str | None], bool] | None = None,
+    max_active_names: int | None = None,
 ) -> tuple[DeviceTokenRow, str, DeviceTokenRow | None]:
     """Issue a token for `name`. Returns (new row, RAW TOKEN, revoked row or None).
 
@@ -254,6 +259,9 @@ def issue_token(
     the name has no owner yet: the first issuer owns the name. `may_manage`,
     given the current owner (None for a name never issued), decides under the
     store's lock whether this caller may issue; DeviceNameRefused when not.
+    With `max_active_names`, DeviceNameLimitReached when the name's owner
+    already has that many active names and this is not one of them (a
+    rotation never counts twice).
     """
     normalized = normalize_name(name)
     raw_token = new_token()
@@ -264,6 +272,11 @@ def issue_token(
         owner = name_owner(rows, normalized)
         if may_manage is not None and not may_manage(owner):
             raise DeviceNameRefused(normalized)
+        new_owner = owner if owner is not None else (owner_user_id or "")
+        if max_active_names is not None:
+            active = {row.name for row in rows if row.active and row.owner_user_id == new_owner}
+            if normalized not in active and len(active) >= max_active_names:
+                raise DeviceNameLimitReached(normalized)
         seq = _max_seq(rows)
         revoked = None
         updated: list[DeviceTokenRow] = []
@@ -278,7 +291,7 @@ def issue_token(
             seq=seq,
             token_hash=object_identity.hash_token(raw_token),
             name=normalized,
-            owner_user_id=owner if owner is not None else (owner_user_id or ""),
+            owner_user_id=new_owner,
             created_at=stamp,
             last_used_at="",
             revoked_at="",

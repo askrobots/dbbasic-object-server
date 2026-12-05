@@ -667,3 +667,19 @@ def test_the_entry_check_is_reused_for_the_rest_of_the_request(box, tmp_path, mo
     assert payload["identity"]["device"] == {"name": "den.example.net"}
     assert len(calls) == 1  # one store read for the whole request
     assert object_ops_log.read_events(base_dir=box, limit=10, event="device_token_refused") == []
+
+
+def test_a_user_may_hold_only_so_many_active_names(box, tmp_path, monkeypatch):
+    monkeypatch.setenv(object_server.DEVICE_TOKENS_PER_USER_ENV, "2")
+    object_identity.create_user({"user_id": "alice"}, base_dir=box)
+    alice = bearer(create_identity_session({"user_id": "alice"})[0])
+    assert issue("one.example.net", alice)[0] == 201
+    assert issue("two.example.net", alice)[0] == 201
+    status, payload = issue("three.example.net", alice)
+    assert status == 409 and payload["limit"] == 2 and "Revoke" in payload["error"]
+    assert issue("two.example.net", alice)[0] == 201  # rotation is not a new name
+    assert request("/admin/device-tokens/one.example.net", method="DELETE", headers=alice)[0] == 200
+    assert issue("three.example.net", alice)[0] == 201
+    # the admin gate is exempt
+    for n in range(3):
+        assert issue(f"admin{n}.example.net")[0] == 201
