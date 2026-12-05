@@ -168,7 +168,10 @@ _HASH_RE = re.compile(r"[0-9a-f]{64}")
 _COLLECTION_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
 _RECORD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TOKEN_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+# C0, DEL, C1 (\x85 is a line break to some readers) and the Unicode line
+# and paragraph separators: none may reach a log line or a row from the
+# primary's text.
+_CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _TOKEN_ROW_FIELDS = frozenset({*journal.TOKEN_FIELDS, "dns_row_id"})
 _KNOWN_KINDS = frozenset({journal.KIND_RECORD, journal.KIND_PRUNE, journal.KIND_DEVICE_TOKEN,
                           journal.KIND_EPOCH, journal.KIND_SETTLED})
@@ -1781,14 +1784,29 @@ def daemon_mode(base_dir: Path | str, *,
     other than follower that the pull cannot take over (an empty primary's
     state is adopted by the first pull; anything else ends the pull
     ``misconfigured``, which is no reaction either). Unset: primary only
-    while state.json says primary (or does not exist)."""
+    while state.json says primary (or does not exist).
+
+    With replication off the stored role is read too (one stat; there is
+    no file on a box that never replicated): a follower, fenced or
+    unreadable state with the flag off is held, since running as a primary
+    there would write the followed collections unjournalled and rerun
+    every reaction. ``leave`` is the way out."""
     if not journal.enabled():
-        return MODE_PRIMARY, None
+        role = stored_role(base_dir)
+        if role in (None, journal.ROLE_PRIMARY):
+            return MODE_PRIMARY, None
+        return MODE_HELD, (f"replication/state.json says this box is {role} but replication "
+                           f"is off ({journal.ENABLE_ENV}); {LEAVE_HINT}")
     env = configured() if follower_env is None else follower_env
     role = stored_role(base_dir)
     if env:
-        if role in (None, journal.ROLE_PRIMARY, journal.ROLE_FOLLOWER):
+        if role in (None, journal.ROLE_FOLLOWER):
             return MODE_FOLLOWER, None
+        if role == journal.ROLE_PRIMARY and journal.bounds(base_dir)["head_seq"] == 0:
+            return MODE_FOLLOWER, None  # the first pull adopts an empty primary
+        if role == journal.ROLE_PRIMARY:
+            return MODE_HELD, (f"{FOLLOWER_OF_ENV} is set but replication/state.json says "
+                               "this box is a primary with entries of its own")
         return MODE_HELD, (f"{FOLLOWER_OF_ENV} is set but replication/state.json says this "
                            f"box is {role}")
     if role in (None, journal.ROLE_PRIMARY):
@@ -1810,10 +1828,19 @@ def role_conflict(base_dir: Path | str) -> str | None:
       writes, nor pull from its old primary. Unset the variable after a
       promotion (phase 6 says so in its runbook).
 
+    * replication is off and state.json says follower, fenced or cannot be
+      read: the flag does not make a follower a primary; ``leave`` does.
+
     May write state.json (adopt_role, as the server always has at start).
     Raises ReplicationConfigError for settings that do not parse."""
     if not journal.enabled():
-        return None
+        role = stored_role(base_dir)
+        if role in (None, journal.ROLE_PRIMARY):
+            return None
+        return (f"{journal.replication_dir(base_dir) / journal.STATE_FILE} says this box is "
+                f"{role}, but replication is off ({journal.ENABLE_ENV}): as a primary it would "
+                "write its followed collections unjournalled and rerun every reaction. Turn "
+                f"replication back on with the follower settings, or {LEAVE_HINT}")
     settings = follower_settings()
     if settings is not None:
         role = stored_role(base_dir)
@@ -1835,3 +1862,90 @@ def role_conflict(base_dir: Path | str) -> str | None:
                 f"primary already ran. Set {FOLLOWER_OF_ENV} and {FOLLOWER_KEY_FILE_ENV} to "
                 "the primary it follows")
     return None
+
+
+
+# --- leaving replication ------------------------------------------------------------------
+#
+# The only way a follower (or fenced) box becomes a standalone primary, and
+# never implicit: a person runs it, with the server and daemon stopped. It is
+# not promotion (phase 6): nothing is fenced and no other box is told.
+
+LEAVE_HINT = ("to make this box a standalone primary, stop its server and daemon and run "
+              "`python -m object_replication leave --base-dir <data dir> --yes`")
+# A daemon beats at most every DAEMON_HEARTBEAT_EVERY (30 s): a heartbeat
+# younger than this means one may be running.
+LEAVE_QUIET_SECONDS = 60
+
+
+class LeaveRefused(Exception):
+    """leave_replication would not run; the text says why."""
+
+
+def leave_replication(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
+    """Make this box a standalone primary: state.json's role becomes
+    primary with no primary named, in a new epoch (journal.bump_epoch, so a
+    follower of this box can never mistake its entries for the old
+    primary's), and one ``left_replication`` ops-log row.
+
+    Refused (LeaveRefused) when there is no state to leave or it is already
+    a primary, and while a process seems to hold the data: the pull lock is
+    held (a pull or digest pass runs), or the daemon's heartbeat is younger
+    than LEAVE_QUIET_SECONDS. A server is not detected (it holds no lock
+    between requests): stop it first, as the command says."""
+    import object_daemon_status
+
+    moment = time.time() if now is None else now
+    before = stored_role(base_dir)
+    if before is None or before == journal.ROLE_PRIMARY:
+        raise LeaveRefused(f"this box is {before or 'not replicating'}; there is nothing to leave")
+    heartbeat = Path(base_dir) / object_daemon_status.DAEMON_HEARTBEAT_NAME
+    try:
+        age = moment - heartbeat.stat().st_mtime
+    except OSError:
+        age = None
+    if age is not None and age < LEAVE_QUIET_SECONDS:
+        raise LeaveRefused(f"a daemon beat {int(age)}s ago; stop it (and the server) and try "
+                           f"again once {LEAVE_QUIET_SECONDS}s have passed")
+    with _pull_lock(base_dir) as mine:
+        if not mine:
+            raise LeaveRefused("a pull or digest pass is running on this box; stop the daemon")
+        state = journal.leave_to_primary(base_dir)
+        marker = journal.bump_epoch(base_dir, "left replication")
+    _ops_event(base_dir, {"event": "left_replication", "role_before": before,
+                          "epoch": marker.get("epoch")})
+    _ROLE_CACHE.clear()
+    return {"role": state["role"], "role_before": before, "epoch": marker.get("epoch")}
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="python -m object_replication")
+    commands = parser.add_subparsers(dest="command", required=True)
+    leave = commands.add_parser(
+        "leave", help="leave replication: make this box a standalone primary (not promotion)")
+    leave.add_argument("--base-dir", required=True, help="the box's data directory")
+    leave.add_argument("--yes", action="store_true",
+                       help="do it (without it, only say what would happen)")
+    args = parser.parse_args(argv)
+    role = stored_role(args.base_dir)
+    if not args.yes:
+        print(f"{args.base_dir} is {role or 'not replicating'}. With --yes it leaves "
+              "replication: it becomes a standalone primary in a new epoch, its followed "
+              "collections take writes again, and it follows no one. Stop its server and "
+              "daemon first.")
+        return 1
+    try:
+        result = leave_replication(args.base_dir)
+    except (LeaveRefused, journal.ReplicationError) as exc:
+        print(f"leave refused: {exc}", file=sys.stderr)
+        return 2
+    print(f"left replication: was {result['role_before']}, now a primary in epoch "
+          f"{result['epoch']}. Unset {FOLLOWER_OF_ENV} before starting it.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

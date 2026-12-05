@@ -1275,6 +1275,25 @@ def bump_epoch(base_dir: Path | str, reason: str, *,
         return marker[0]
 
 
+def leave_to_primary(base_dir: Path | str) -> dict[str, Any]:
+    """object_replication.leave_replication's write: state.json says
+    primary, naming no primary and no fencing. The caller then starts a
+    new epoch (bump_epoch). Only for a person leaving replication on
+    purpose, never implicit."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None:
+            raise ReplicationError("there is no replication state to leave")
+        new_state = {key: value for key, value in state.items()
+                     if key not in ("primary", "fenced_by")}
+        new_state.update(role=ROLE_PRIMARY, primary=None)
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
+
+
 def adopt_follower_role(base_dir: Path | str, primary: str) -> dict[str, Any]:
     """Make state.json say this box follows ``primary`` (object_replication,
     a box configured with DBBASIC_FOLLOWER_OF), and return it.
