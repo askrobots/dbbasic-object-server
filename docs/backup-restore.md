@@ -49,6 +49,10 @@ Runtime backups deliberately exclude:
 - lock files
 - temp files
 - ephemeral rate-limit files
+- the replication journal and its state (`data/replication/`): a restored
+  journal would lie about history, so a restore never writes or prunes it;
+  restoring a journalled collection starts a new journal epoch instead (see
+  [durability-and-recovery.md](durability-and-recovery.md#the-replication-journal-off-by-default-being-built))
 
 The environment file and service unit still need operator-managed backups, but
 they should be stored through a secret-aware server backup process, not inside

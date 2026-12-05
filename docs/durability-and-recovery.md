@@ -70,6 +70,36 @@ collection file and the change log — either of which can reconstruct the
 other. Your recovery, like your data, needs no special software: a short
 script replays the log.
 
+## The replication journal (off by default; being built)
+
+Replication between boxes is being built in phases; the first phase, the
+journal it reads from, is in place and **off** unless
+`DBBASIC_ENABLE_REPLICATION=true`. Off, nothing changes: no
+`data/replication/` directory is made and every data file is written byte for
+byte as before.
+
+On, every write to a collection named in `DBBASIC_REPLICATION_COLLECTIONS`
+(comma-separated) is also appended to `data/replication/journal/`, one JSON
+line per change, numbered without gaps and hash-chained to the line before it
+(`object_replication_journal.py` describes the format). The entry is written
+*before* the data, inside the collection's write lock:
+
+- if the process dies between the two, the next write to that collection (or
+  the server's startup) finds the entry, sees the row still holds its old
+  value, and applies it, so a crash converges instead of diverging;
+- if the data write fails (a full disk), the row is read back and, when it
+  did not change, a compensating entry undoing the first is appended.
+
+Appends are flushed, not fsynced, like the data files; set
+`DBBASIC_REPLICATION_FSYNC=true` to fsync each one. A write path that reaches
+a journalled collection's file without appending an entry is refused
+(`UnjournalledWriteError`), and `tests/test_replication_write_paths.py` pins
+every function that writes a records file. `data/replication/` is never in a
+backup and never restored; a restore that changes a journalled collection
+starts a new epoch in the journal instead. `scripts/test_replication.sh`
+drives every write path in Docker and replays the journal into an empty
+directory to prove it holds every change.
+
 ## How we test durability
 
 Durability is verified by a dedicated conformance suite, run deliberately
