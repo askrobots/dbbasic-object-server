@@ -226,43 +226,60 @@ CONVERGE_SECONDS = 45
 ATTENTION_SCHEMA = "packages/app-nav/schemas/attention_counts.json"
 
 
-def _pair(cluster: Cluster, primary_env: dict | None = None, *, attention: bool = False):
+def _pair(cluster: Cluster, primary_env: dict | None = None, *, attention: bool = False,
+          followed: list[str] | None = None, follower_env: dict | None = None,
+          packages: tuple[tuple[str, str], ...] = ()):
     """A primary (server and daemon) and a follower (server and daemon), the
     fixture package on both, the follower holding a key the primary issued.
     The follower's daemon starts once the key is in place. Returns
     (primary, follower)."""
-    env = {**BASE_ENV, "DBBASIC_REPLICATION_COLLECTIONS": ",".join(FOLLOWED)}
+    followed = followed or FOLLOWED
+    env = {**BASE_ENV, "DBBASIC_REPLICATION_COLLECTIONS": ",".join(followed)}
     primary = cluster.box("primary", {**env, **(primary_env or {})})
     primary.up()
     follower = cluster.box("follower", {
-        **env, **FOLLOWER_DAEMON_ENV,
-        "DBBASIC_FOLLOWER_OF": f"http://{primary.server}:8001",
+        **env, **FOLLOWER_DAEMON_ENV, **(follower_env or {}),
+        "DBBASIC_FOLLOWER_OF": url(primary),
         "DBBASIC_REPLICATION_ALLOW_HTTP": "true",
-        "DBBASIC_FOLLOWER_KEY_FILE": "/data/state/replication/follower.key",
+        "DBBASIC_FOLLOWER_KEY_FILE": KEY_FILE,
     })
     follower.up(daemon=False)
     for box in (primary, follower):
-        result = box.inbox("install", {"package": "repl_fixture", "root": "/harness/packages"})
-        if not result.get("ok"):
-            raise AssertionError(f"install on {box.name}: {result}")
+        for package, root in (("repl_fixture", "/harness/packages"), *packages):
+            result = box.inbox("install", {"package": package, "root": root})
+            if not result.get("ok"):
+                raise AssertionError(f"install {package} on {box.name}: {result}")
     if attention:
         added = follower.inbox("add_schema", {"path": ATTENTION_SCHEMA,
                                               "collection": "attention_counts"})
         if not added.get("ok"):
             raise AssertionError(f"attention_counts on the follower: {added}")
-    _give_key(primary, follower, FOLLOWED)
+    _give_key(primary, follower, followed)
     follower.start_daemon(DAEMON_ARGS)
     return primary, follower
 
 
-def _give_key(primary, follower, collections: list[str]) -> None:
+KEY_FILE = "/data/state/replication/follower.key"
+
+
+def url(box) -> str:
+    return f"http://{box.server}:8001"
+
+
+def _give_key(primary, follower, collections: list[str], *, path: str | None = None) -> str:
+    """A key ``primary`` issues, stored on ``follower`` (at ``path``, or its
+    follower key file). Returns the key id."""
     issued = primary.inbox("issue_key", {"collections": collections})
     if not issued.get("ok"):
         raise AssertionError(f"issue key: {issued.get('status')} {issued.get('body')}")
+    if path is not None:
+        follower.put_secret(path, issued["key"].encode("ascii"))
+        return issued["key_id"]
     incoming = "/data/state/replication/.key-incoming"
     follower.put_secret(incoming, issued["key"].encode("ascii"))
     if not follower.inbox("write_key", {"path": incoming}).get("ok"):
         raise AssertionError("could not store the key on the follower")
+    return issued["key_id"]
 
 
 def _writes(box, prefix: str, count: int, *, body: str = "") -> None:
@@ -284,28 +301,30 @@ def _writes(box, prefix: str, count: int, *, body: str = "") -> None:
             raise AssertionError(f"writes on {box.name}: {result.get('failures')}")
 
 
-def _converged(primary, follower) -> str | None:
+def _converged(primary, follower, streams: list[str] | None = None) -> str | None:
     """None when every followed stream's digest is equal, the follower is
     at the primary's head and ok; otherwise what differs."""
-    ours = follower.inbox("digests", {"streams": FOLLOWED})
-    theirs = primary.inbox("digests", {"streams": FOLLOWED})
+    streams = streams or FOLLOWED
+    ours = follower.inbox("digests", {"streams": streams})
+    theirs = primary.inbox("digests", {"streams": streams})
     status = follower.inbox("status", {})
     if status.get("state") != "ok":
         return f"follower state {status.get('state')}: {status.get('last_error')}"
     if status.get("seq") != theirs.get("head"):
         return f"follower at {status.get('seq')}, primary head {theirs.get('head')}"
-    differ = [name for name in FOLLOWED
+    differ = [name for name in streams
               if ours["digests"][name] != theirs["digests"][name]]
     return f"digests differ: {differ}" if differ else None
 
 
-def _wait_converged(primary, follower, seconds: float = CONVERGE_SECONDS) -> tuple[str | None, float]:
+def _wait_converged(primary, follower, seconds: float = CONVERGE_SECONDS,
+                    streams: list[str] | None = None) -> tuple[str | None, float]:
     """Wait for the follower's daemon to converge: (problem or None, seconds taken)."""
     start = time.time()
-    problem = _converged(primary, follower)
+    problem = _converged(primary, follower, streams)
     while problem and time.time() - start < seconds:
         time.sleep(0.5)
-        problem = _converged(primary, follower)
+        problem = _converged(primary, follower, streams)
     return problem, time.time() - start
 
 
@@ -600,5 +619,282 @@ def s12(cluster: Cluster) -> tuple[bool, str]:
                   f"applied; out-of-scope key: {status.get('last_error')}; data kept")
 
 
+# --- phase 6: promotion, fencing, rejoin ------------------------------------------------------
+#
+# S6-S9 are one story on three boxes, told once: the primary P (probing its
+# peer F), the follower F that is promoted, and a third box T that follows P
+# and has pulled more of it than F has. S6, S7, S8 and S9 each report their
+# own row of it; whichever runs first tells the story, and the others report
+# from it (their time is then near zero).
+
+PEER_KEY_FILE = "/data/state/replication/peer.key"
+TAIL = 10
+_STORY: dict = {}
+
+
+def _kill(box) -> None:
+    for container in (box.server, box.daemon):
+        box.cluster.sh("kill", "-s", "KILL", container, check=False)
+
+
+def _role(box) -> dict:
+    result = box.inbox("role", {})
+    if not result.get("ok"):
+        raise AssertionError(f"role on {box.name}: {result}")
+    return result
+
+
+def _http(box, requests: list, what: str) -> dict:
+    result = box.inbox("http", {"requests": requests})
+    if not result.get("ok"):
+        raise AssertionError(f"{what} on {box.name}: {result.get('failures')}")
+    return result
+
+
+def _notes(prefix: str, count: int, ok: int = 201) -> list:
+    return [["POST", RECORDS % "repl_notes", {"id": f"{prefix}{n}", "title": "t"}, [ok]]
+            for n in range(count)]
+
+
+def _missing(box, ids: list[str]) -> list[str]:
+    return box.inbox("present", {"collection": "repl_notes", "ids": ids}).get("missing", [])
+
+
+def _story(cluster: Cluster) -> dict:
+    rows: dict = {}
+    env = {**BASE_ENV, "DBBASIC_REPLICATION_COLLECTIONS": ",".join(FOLLOWED),
+           "DBBASIC_REPLICATION_ALLOW_HTTP": "true"}
+    primary = cluster.box("primary", {
+        **env, "DBBASIC_REPLICATION_PEER_KEY_FILE": PEER_KEY_FILE,
+        "DBBASIC_REPLICATION_PROBE_SECONDS": "1"})
+    follower_env = {**env, **FOLLOWER_DAEMON_ENV, "DBBASIC_FOLLOWER_KEY_FILE": KEY_FILE}
+    primary.env["DBBASIC_REPLICATION_PEERS"] = f"http://repl-{cluster.run}-follower-server:8001"
+    primary.up()
+    follower = cluster.box("follower", {**follower_env, "DBBASIC_FOLLOWER_OF": url(primary)})
+    third = cluster.box("third", {**follower_env, "DBBASIC_FOLLOWER_OF": url(primary)})
+    for box in (follower, third):
+        box.up(daemon=False)
+    for box in (primary, follower, third):
+        result = box.inbox("install", {"package": "repl_fixture", "root": "/harness/packages"})
+        if not result.get("ok"):
+            raise AssertionError(f"install on {box.name}: {result}")
+    follower_key = _give_key(primary, follower, FOLLOWED)
+    _give_key(primary, third, FOLLOWED)
+    # P's probe asks F (a follower now: no fence) with a key F issued.
+    _give_key(follower, primary, ["repl_notes"], path=PEER_KEY_FILE)
+    for box in (follower, third):
+        box.start_daemon(DAEMON_ARGS)
+
+    # S9's setup: a token issued, rotated, another issued and revoked.
+    tokens = "/admin/device-tokens"
+    issued = _http(primary, [
+        ["POST", tokens, {"name": "home.example.org"}, [201]],
+        ["POST", tokens, {"name": "home.example.org"}, [201]],
+        ["POST", tokens, {"name": "office.example.org"}, [201]],
+        ["DELETE", tokens + "/office.example.org", None, [200]],
+    ], "tokens")["issued"]
+    rotated_out, active, revoked = issued
+    _writes(primary, "before-", 20)
+    for box in (follower, third):
+        problem, _took = _wait_converged(primary, box)
+        if problem:
+            raise AssertionError(f"{box.name} before the failover: {problem}")
+    if _role(primary)["role"] != "primary":
+        raise AssertionError("the probe of a follower fenced the primary")
+
+    # F's key is revoked on P: 401, F says unauthorized and keeps its data.
+    revoke = primary.inbox("revoke_key", {"key_id": follower_key})
+    if not revoke.get("ok"):
+        raise AssertionError(f"revoke F's key: {revoke}")
+    answer = follower.inbox("key_call", {"path": "/replication/changes?after=0"})
+    status, _took = _wait_state(follower, {"unauthorized"})
+    kept = _missing(follower, [f"before-{n}" for n in range(20)])
+    rows["S9a"] = (answer.get("status") == 401 and status.get("state") == "unauthorized"
+                   and not kept, f"revoked drk_ key {answer.get('status')}, follower "
+                   f"{status.get('state')}, missing {kept}")
+
+    # The tail: TAIL writes only P (and T) hold. Then P dies.
+    head_before = _role(primary)["head"]
+    tail_ids = [f"tail-{n}" for n in range(TAIL)]
+    _http(primary, _notes("tail-", TAIL), "tail writes")
+    head_after = _role(primary)["head"]
+    tail_seqs = list(range(head_before + 1, head_after + 1))
+    tail_lines = primary.inbox("journal_lines", {"seqs": tail_seqs})["lines"]
+    problem, _took = _wait_converged(primary, third)
+    if problem:
+        raise AssertionError(f"third before the failover: {problem}")
+    third_before = third.inbox("status", {})
+    old_epoch = _role(primary)["epoch"]
+    _kill(primary)
+
+    # S6: promote F; the operator unsets the follower settings and restarts it.
+    promoted = follower.inbox("promote", {})
+    if not promoted.get("ok"):
+        raise AssertionError(f"promote: {promoted}")
+    follower.recreate({"DBBASIC_FOLLOWER_OF": None, "DBBASIC_FOLLOWER_KEY_FILE": None},
+                      daemon_args=DAEMON_ARGS)
+    new_role = _role(follower)
+    after = _http(follower, _notes("new-", 5), "writes on the new primary")
+    not_there = _missing(follower, tail_ids)
+    rows["S6"] = (new_role["role"] == "primary" and new_role["epoch"] == old_epoch + 1
+                  and len(not_there) == TAIL and len(after["answers"]) == 5,
+                  f"epoch {old_epoch} -> {new_role['epoch']}, promoted after seq "
+                  f"{promoted.get('started_after_seq')}; 5 writes 201 on the new primary; "
+                  f"{len(not_there)}/{TAIL} tail writes absent from it")
+
+    # S9: tokens on the new primary.
+    probes = follower.inbox("token_probe", {"tokens": [rotated_out, revoked, active]})
+    statuses = probes.get("statuses")
+    rows["S9"] = (statuses == [401, 401, 200] and rows["S9a"][0],
+                  f"rotated-out, revoked, active tokens on the new primary: {statuses}; "
+                  + rows["S9a"][1])
+
+    # S7: P comes back (same settings, as after a power cut).
+    start = time.time()
+    primary.cluster.sh("start", primary.server)
+    primary.start_daemon()
+    state = {}
+    while time.time() - start < 30:
+        state = primary.inbox("role", {})
+        if state.get("role") == "fenced":
+            break
+        time.sleep(0.2)
+    fenced_after = time.time() - start
+    refused = primary.inbox("http", {"requests": _notes("late-", 2, ok=409) + [
+        ["POST", "/admin/device-tokens", {"name": "late.example.org"}, [409]]]})
+    aside = primary.inbox("set_aside", {})
+    summary = aside.get("summary") or {}
+    exact = (summary.get("seqs") == tail_seqs and summary.get("exact") is True
+             and aside.get("lines") == tail_lines)
+    rejoined = primary.inbox("rejoin", {"primary": url(follower)})
+    _give_key(follower, primary, FOLLOWED, path=KEY_FILE)
+    primary.recreate({**FOLLOWER_DAEMON_ENV, "DBBASIC_FOLLOWER_OF": url(follower),
+                      "DBBASIC_FOLLOWER_KEY_FILE": KEY_FILE,
+                      "DBBASIC_REPLICATION_PEERS": None,
+                      "DBBASIC_REPLICATION_PEER_KEY_FILE": None}, daemon_args=DAEMON_ARGS)
+    problem, took = _wait_converged(follower, primary)
+    gone = _missing(primary, tail_ids)
+    rows["S7"] = (state.get("role") == "fenced" and fenced_after <= 5 and refused.get("ok")
+                  and exact and rejoined.get("ok") and not problem and len(gone) == TAIL,
+                  f"fenced {fenced_after:.1f}s after its start; writes 409; set-aside "
+                  f"{summary.get('count')} entries = seqs {tail_seqs[0]}-{tail_seqs[-1]} "
+                  f"byte for byte: {exact}; rejoined and converged in {took:.1f}s "
+                  f"({problem or 'ok'}); tail absent after: {len(gone)}/{TAIL}")
+
+    # S8: T, which pulled the tail, is repointed at the new primary.
+    had_tail = not _missing(third, tail_ids)
+    repointed = third.inbox("rejoin", {"primary": url(follower)})
+    _give_key(follower, third, FOLLOWED, path=KEY_FILE)
+    third.recreate({"DBBASIC_FOLLOWER_OF": url(follower)}, daemon_args=DAEMON_ARGS)
+    problem, took = _wait_converged(follower, third)
+    status = third.inbox("status", {})
+    gone = _missing(third, tail_ids)
+    # The repoint keeps T's old position, so the only way to a reseed is
+    # the new primary's 410 for it.
+    rows["S8"] = (had_tail and repointed.get("ok") and not problem
+                  and status.get("reseeds", 0) > third_before.get("reseeds", 0)
+                  and status.get("epoch") == new_role["epoch"] and len(gone) == TAIL,
+                  f"held the tail before: {had_tail}; after the repoint (410, then a reseed): "
+                  f"reseeds {third_before.get('reseeds')} -> {status.get('reseeds')}, epoch "
+                  f"{status.get('epoch')}, converged in {took:.1f}s ({problem or 'ok'}); tail "
+                  f"absent: {len(gone)}/{TAIL}")
+    return rows
+
+
+def _story_row(name: str) -> Callable[[Cluster], tuple[bool, str]]:
+    def run(cluster: Cluster) -> tuple[bool, str]:
+        if not _STORY:
+            try:
+                _STORY.update(_story(cluster))
+            except Exception as exc:  # noqa: BLE001 - every row of the story fails with it
+                _STORY.update({row: (False, f"{type(exc).__name__}: {exc}")
+                               for row in ("S6", "S7", "S8", "S9")})
+                raise
+            ok, detail = _STORY[name]
+            return ok, detail
+        ok, detail = _STORY[name]
+        return ok, detail + " (told in the first story row's cluster)"
+    run.__doc__ = f"{name}: one row of the S6-S9 failover story."
+    return run
+
+
+S11_FOLLOWED = ["repl_notes", "repl_reactions", "email_outbox"]
+S11_ENV = {"DBBASIC_ENABLE_CHANGE_DISPATCH": "true", "DBBASIC_SMTP_MODE": "log",
+           "DBBASIC_SMTP_LOG_PATH": "/data/state/logs/mail.tsv",
+           # Room to send all 200 at once: a message the old primary had not
+           # sent yet is the new primary's to send, which is right but not
+           # what this row measures.
+           "DBBASIC_SMTP_RATE_LIMIT_PER_MINUTE": "100000", "DBBASIC_SMTP_BATCH_SIZE": "200"}
+APP_PACKAGES = "/opt/dbbasic-object-server/packages"
+
+
+def _reactions(box) -> dict:
+    result = box.inbox("reactions", {})
+    if not result.get("ok"):
+        raise AssertionError(f"reactions on {box.name}: {result}")
+    return result
+
+
+def _wait_reactions(box, rows: int, mails: int, seconds: float = 60) -> dict:
+    """Until ``rows`` reactions, ``mails`` log lines and every outbox row
+    marked sent (the mark is what a follower copies)."""
+    start = time.time()
+    seen = _reactions(box)
+    while ((seen["rows"] < rows or len(seen["mail_lines"]) < mails
+            or seen["outbox"].get("sent", 0) < mails)
+           and time.time() - start < seconds):
+        time.sleep(0.5)
+        seen = _reactions(box)
+    return seen
+
+
+def s11(cluster: Cluster) -> tuple[bool, str]:
+    """200 writes to a collection with a record handler that writes a row
+    and queues an email; promote. Each write's handler ran once in total."""
+    primary, follower = _pair(cluster, S11_ENV, followed=S11_FOLLOWED, follower_env=S11_ENV,
+                              packages=(("app-email", APP_PACKAGES),))
+    problem, _took = _wait_converged(primary, follower, streams=S11_FOLLOWED)
+    if problem:
+        return False, f"first seed: {problem}"
+    for start in range(0, 200, 100):
+        _http(primary, [["POST", RECORDS % "repl_notes", {"id": f"pre-{n}", "title": "t"}, [201]]
+                        for n in range(start, start + 100)], "writes")
+    seen = _wait_reactions(primary, 200, 200)
+    if seen["rows"] != 200 or seen["twice"]:
+        return False, f"on the primary: {seen['rows']} reactions, twice {seen['twice']}"
+    problem, _took = _wait_converged(primary, follower, 60, streams=S11_FOLLOWED)
+    if problem:
+        return False, f"before the promotion: {problem}"
+    copy = _reactions(follower)
+    ran_on_follower = {box: n for box, n in copy["by_box"].items() if box != primary.daemon}
+    if copy["mail_lines"] or ran_on_follower:
+        return False, (f"the follower reacted before promotion: mail {len(copy['mail_lines'])}, "
+                       f"rows by {ran_on_follower}")
+    primary.cluster.sh("stop", "-t", "5", primary.daemon)
+    primary.stop()
+    promoted = follower.inbox("promote", {})
+    if not promoted.get("ok"):
+        return False, f"promote: {promoted}"
+    follower.recreate({"DBBASIC_FOLLOWER_OF": None, "DBBASIC_FOLLOWER_KEY_FILE": None},
+                      daemon_args=DAEMON_ARGS)
+    time.sleep(3)  # six polls at 0.5 s: more than the first three passes
+    quiet = _reactions(follower)
+    if quiet["rows"] != 200 or quiet["mail_lines"]:
+        return False, (f"the new primary's first passes reacted to old changes: rows "
+                       f"{quiet['rows']}, mail {len(quiet['mail_lines'])}")
+    _http(follower, [["POST", RECORDS % "repl_notes", {"id": f"post-{n}", "title": "t"}, [201]]
+                     for n in range(5)], "writes on the new primary")
+    after = _wait_reactions(follower, 205, 5)
+    old_mail = [line for line in after["mail_lines"] if "pre-" in line]
+    ok = (after["rows"] == 205 and after["sources"] == 205 and not after["twice"]
+          and len(after["mail_lines"]) == 5 and not old_mail)
+    return ok, (f"200 before (all on the old primary, mail 200 there, none on the follower); "
+                f"after promotion: no reaction for 3 s, then the 5 new writes: rows "
+                f"{after['rows']} over {after['sources']} sources, twice {after['twice']}, "
+                f"mail {len(after['mail_lines'])} (old {len(old_mail)})")
+
+
 SCENARIOS: dict[str, Callable[[Cluster], tuple[bool, str]]] = {
-    "H0": h0, "S1": s1, "S2": s2, "S3": s3, "S4": s4, "S5": s5, "S10": s10, "S12": s12}
+    "H0": h0, "S1": s1, "S2": s2, "S3": s3, "S4": s4, "S5": s5,
+    "S6": _story_row("S6"), "S7": _story_row("S7"), "S8": _story_row("S8"),
+    "S9": _story_row("S9"), "S10": s10, "S11": s11, "S12": s12}

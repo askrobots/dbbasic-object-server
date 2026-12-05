@@ -140,6 +140,29 @@ class Box:
         if not health.get("ok"):
             raise DockerError(f"{self.server} did not come back: {health}")
 
+    def recreate(self, env: dict[str, str | None], *, daemon_args: tuple[str, ...] | None = None
+                 ) -> None:
+        """A box's environment is fixed at `docker run`: changing it (as an
+        operator edits a compose file) means new containers on the same
+        volumes. ``env`` values of None unset a variable. The daemon starts
+        again with ``daemon_args`` (not at all when None)."""
+        self.generation = getattr(self, "generation", 0) + 1
+        for container in (self.server, self.daemon):
+            if self.cluster.sh("ps", "-aq", "--filter", f"name=^{container}$",
+                               check=False).stdout.strip():
+                try:  # keep what the old containers said
+                    (self.cluster.logs / f"{container}.{self.generation}.log").write_text(
+                        self.logs_text(container))
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            self.cluster.sh("rm", "-f", container, check=False)
+        for key, value in env.items():
+            if value is None:
+                self.env.pop(key, None)
+            else:
+                self.env[key] = value
+        self.up(daemon=daemon_args is not None, daemon_args=daemon_args or ())
+
     def disconnect(self, *, daemon: bool = False) -> None:
         for container in (self.server, self.daemon) if daemon else (self.server,):
             self.cluster.sh("network", "disconnect", self.cluster.network, container)

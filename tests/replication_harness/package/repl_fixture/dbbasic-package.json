@@ -2,20 +2,65 @@
   "id": "repl_fixture",
   "name": "Replication harness fixture",
   "version": "0.1.0",
-  "description": "Collections for the replication harness (tests/replication_harness): classic, append, a unique field, a rollup parent and child, a seeded collection and an import target, plus one system object that writes a record.",
-  "compatibility": {"object_server": ">=0.0.1"},
+  "description": "Collections for the replication harness (tests/replication_harness): classic, append, a unique field, a rollup parent and child, a seeded collection and an import target, plus one system object that writes a record. A read-only object probes device tokens (S9); a record handler that writes a row and queues an email runs only where change dispatch is on (S11).",
+  "compatibility": {
+    "object_server": ">=0.0.1"
+  },
   "dependencies": [],
-  "objects": [{"id": "repl_writer", "path": "objects/repl/writer.py"}],
+  "objects": [
+    {
+      "id": "repl_writer",
+      "path": "objects/repl/writer.py"
+    },
+    {
+      "id": "repl_reader",
+      "path": "objects/repl/reader.py"
+    },
+    {
+      "id": "repl_reactor",
+      "path": "objects/repl/reactor.py"
+    }
+  ],
   "schemas": [
-    {"collection": "repl_notes", "path": "schemas/repl_notes.json"},
-    {"collection": "repl_events", "path": "schemas/repl_events.json"},
-    {"collection": "repl_tags", "path": "schemas/repl_tags.json"},
-    {"collection": "repl_invoices", "path": "schemas/repl_invoices.json"},
-    {"collection": "repl_lines", "path": "schemas/repl_lines.json"},
-    {"collection": "repl_seeded", "path": "schemas/repl_seeded.json"},
-    {"collection": "repl_imported", "path": "schemas/repl_imported.json"}
+    {
+      "collection": "repl_notes",
+      "path": "schemas/repl_notes.json"
+    },
+    {
+      "collection": "repl_events",
+      "path": "schemas/repl_events.json"
+    },
+    {
+      "collection": "repl_tags",
+      "path": "schemas/repl_tags.json"
+    },
+    {
+      "collection": "repl_invoices",
+      "path": "schemas/repl_invoices.json"
+    },
+    {
+      "collection": "repl_lines",
+      "path": "schemas/repl_lines.json"
+    },
+    {
+      "collection": "repl_seeded",
+      "path": "schemas/repl_seeded.json"
+    },
+    {
+      "collection": "repl_imported",
+      "path": "schemas/repl_imported.json"
+    },
+    {
+      "collection": "repl_reactions",
+      "path": "schemas/repl_reactions.json"
+    }
   ],
   "permissions": [],
-  "seed": [{"collection": "repl_seeded", "path": "seed/repl_seeded.tsv"}],
+  "seed": [
+    {
+      "collection": "repl_seeded",
+      "path": "seed/repl_seeded.tsv"
+    }
+  ],
   "migrations": []
 }
