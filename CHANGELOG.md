@@ -21,6 +21,51 @@ that is missing from the Unreleased section below.
 ## Unreleased
 
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
+### When the main box is lost, a person can make the second box the main one, and nothing written is silently lost
+
+A replication follower can now be promoted to primary, by a person and never
+by itself: `python -m object_replication promote --base-dir <data dir>
+--expected-epoch <its epoch> --primary-is-stopped` (or
+`POST /admin/replication/promote`), then unset `DBBASIC_FOLLOWER_OF` and
+`DBBASIC_FOLLOWER_KEY_FILE` and restart its server and daemon. Until that
+restart it takes no writes. It continues the old primary's numbering in a new
+epoch, waits for a pull under way, refuses a box that is mid-reseed, diverged
+or mismatched (unless forced), and counts correctly a change it had stored
+just before it stopped. A crash part way leaves a box that takes no writes and
+runs nothing until `promote` is run again. Handlers, notifications, mail and
+scheduled tasks pick up after the copied changes: nothing the old primary
+already ran runs again, and an overdue one-time task is paused, not run.
+(d0c7edb, e476442, 1b5299e)
+
+When the old primary comes back it is fenced: it asks the boxes named in
+`DBBASIC_REPLICATION_PEERS` (with the key in
+`DBBASIC_REPLICATION_PEER_KEY_FILE`) at start and every
+`DBBASIC_REPLICATION_PROBE_SECONDS`, and a peer that is primary of a newer
+epoch fences it; `python -m object_replication fence` does it by hand. A
+fenced box answers every write with 409 naming the new primary, accepts no
+device token and runs no reaction, but still starts so clients are told where
+to go. The writes it took that never reached the new primary are copied, byte
+for byte and only those, to `replication/set-aside/`, with whether the copy
+is provably exact and any device-token revocation named, for a person to
+re-enter. A request that merely mentions a newer epoch never fences a box by
+itself. (e476442, 1b5299e, 996e16f)
+
+`python -m object_replication rejoin --base-dir <data dir> --primary <new
+primary URL>` makes the old primary (or another follower) follow the new one:
+its old journal is kept under `replication/retired/`, and its first pull
+reseeds. A rejoined box does not pull, and refuses to start, until its
+settings name the primary it was rejoined to: a daemon still running with the
+old setting had quietly undone a rejoin. When `replication/state.json` cannot
+be read, the refusal now names the file and how to repair it by hand instead
+of pointing to `leave`, which cannot read it either. The runbook is in
+docs/http-api-contract.md, "Promotion and fencing". (631f119, 3b40012,
+b63b931, 4dce08a)
+
+The replication test harness adds the failover story (promote, the old
+primary fenced on its return with an exact set-aside, rejoin, a third box
+repointed, device tokens and keys across it) and a handler that writes a row
+and sends mail running exactly once per write across a promotion. (a060685)
+
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
 On a replication follower the daemon now does the pulling: run
