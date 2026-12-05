@@ -743,6 +743,45 @@ def journal_checkpoint(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> dict | Non
         return object_replication_journal.write_checkpoint(base_dir, STREAM)
 
 
+REPLICATED_FIELDS = (*object_replication_journal.TOKEN_FIELDS, "dns_row_id")
+
+
+def replication_snapshot(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> dict:
+    """Every row of the token store, tombstones included, exactly as of one
+    journal entry: {"epoch", "seq", "chain", "fields", "records"}
+    (GET /replication/snapshot?collection=@device_tokens).
+
+    Taken under the store's write lock, after settling the newest batch, for
+    the reasons object_records.replication_snapshot gives. Rows are
+    replicated_row: the hash and the tombstone, never a raw token (the
+    store holds none), never last_used_at or the store's own seq. Sorted by
+    token_hash. JournalDivergedError when the store matches neither side of
+    its newest batch."""
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        if _settle_locked(path, base_dir) == "diverged":
+            raise object_replication_journal.JournalDivergedError(
+                "@device_tokens: the newest journal batch matches neither side of the store; "
+                "no snapshot (see the replication ops events)")
+        head = object_replication_journal.bounds(base_dir)
+        rows = sorted(_read_rows(path), key=lambda row: row.token_hash)
+    return {"epoch": head["epoch"], "seq": head["head_seq"], "chain": head["head_hash"],
+            "fields": list(REPLICATED_FIELDS), "records": [replicated_row(row) for row in rows]}
+
+
+def replication_digest(*, base_dir: Path | str = DEFAULT_DATA_DIR, settle: bool = True) -> dict:
+    """{"seq", "count", "hash"}: object_replication_journal.token_digest with
+    the journal head at that moment, both under the store's write lock
+    (GET /replication/digest). ``settle`` as object_records.replication_digest."""
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        if settle:
+            _settle_locked(path, base_dir)
+        head = object_replication_journal.bounds(base_dir)
+        digest = object_replication_journal.token_digest(base_dir)
+    return {"seq": head["head_seq"], "count": digest["count"], "hash": digest["hash"]}
+
+
 def write_replayed_rows(rows: Iterable[dict[str, str]], *,
                         base_dir: Path | str = DEFAULT_DATA_DIR) -> None:
     """A replay's token store (object_replication_journal.replay_into, inside

@@ -4656,6 +4656,65 @@ def journal_settle_tail(collection: str, *, base_dir: Path | str = DEFAULT_DATA_
         return _journal_settle(collection, path, base_dir=base_dir, roots=roots)
 
 
+def replication_snapshot(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                         roots: Iterable[Path] | None = None) -> dict[str, Any]:
+    """Every row of a replicated collection, exactly as of one journal entry:
+    {"epoch", "seq", "chain", "fields", "records"} (GET /replication/snapshot).
+
+    Taken under the records file lock, which every writer of the collection
+    holds from before its journal entry until after its data is written. So
+    while this holds it no write is half done: the journal head read here
+    (``seq``, and ``chain``, the hash of entry ``seq``) and the rows read
+    next describe the same moment. Entries above ``seq`` for OTHER streams
+    may be appended meanwhile; none for this one can.
+
+    The newest batch is settled first, as a writer would: a write that died
+    between its entry and its data (never acknowledged) is compensated
+    before the head is read, so a reader that seeds from this and then pulls
+    from ``seq`` never meets a compensation for a row it was not given.
+    JournalDivergedError when the file matches neither side of that batch:
+    nobody is seeded from a state the journal cannot explain.
+
+    Rows are projected to the header (every field present, "" for empty),
+    sorted by id. A read: no gate, no permission filter, no reaction; the
+    caller has already decided who may ask (a replication key's scope).
+    Lock order: the records lock, then the journal lock, as for a write."""
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        if _journal_settle(collection, path, base_dir=base_dir, roots=roots) == "diverged":
+            raise object_replication_journal.JournalDivergedError(
+                f"{collection}: the newest journal batch matches neither side of the file; "
+                "no snapshot (see the replication ops events)")
+        head = object_replication_journal.bounds(base_dir)
+        fields: list[str] = []
+        rows: list[dict[str, str]] = []
+        if path.exists():
+            cached_fields, records, _index = _cache_entry(collection, path)
+            fields = list(cached_fields)
+            rows = [_project_record(row, fields) for row in records]
+    rows.sort(key=lambda row: str(row.get("id", "")))
+    return {"epoch": head["epoch"], "seq": head["head_seq"], "chain": head["head_hash"],
+            "fields": fields, "records": rows}
+
+
+def replication_digest(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                       roots: Iterable[Path] | None = None,
+                       settle: bool = True) -> dict[str, Any]:
+    """{"seq", "count", "hash"}: object_replication_journal.collection_digest
+    of the collection with the journal head at that moment, both under the
+    records file lock (GET /replication/digest). ``settle`` (the primary):
+    the newest batch is settled first, as replication_snapshot does. A
+    divergence there does not stop a digest: it describes the file as it
+    is, and a reader comparing it is how the divergence gets noticed."""
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        if settle:
+            _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+        head = object_replication_journal.bounds(base_dir)
+        digest = object_replication_journal.collection_digest(base_dir, collection)
+    return {"seq": head["head_seq"], "count": digest["count"], "hash": digest["hash"]}
+
+
 def _journal_local_rev(collection: str, path: Path, record_id: str) -> str:
     """compute_record_rev of the stored row (projected to the header), or
     "" when there is no such row. Records lock held."""

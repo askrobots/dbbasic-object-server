@@ -2102,6 +2102,29 @@ def token_digest(base_dir: Path | str) -> dict[str, Any]:
     return {"count": len(rows), "hash": digest.hexdigest()}
 
 
+def schema_sha256(base_dir: Path | str, stream: str, *,
+                  roots: Iterable[Path] | None = None) -> str:
+    """A fingerprint of the rules a stream's rows were written under: sha256
+    of the collection's schema as the server reads it (object_schemas.get_schema),
+    in the journal's canonical JSON. "" when the collection has no schema and
+    no rows yet. A follower holding a different schema would hold the same
+    rows under different rules, so it compares this and stops rather than
+    apply. For ``@device_tokens`` it covers the replicated field names.
+    Raises what get_schema raises for a schema file that cannot be read."""
+    if stream == DEVICE_TOKENS_STREAM:
+        payload: Any = {"name": stream, "fields": [*TOKEN_FIELDS, "dns_row_id"]}
+    else:
+        import object_schemas
+
+        try:
+            payload = object_schemas.get_schema(stream, base_dir=base_dir, roots=roots)
+        except object_schemas.SchemaNotFoundError:
+            return ""
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                      default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def stream_digest(base_dir: Path | str, stream: str) -> dict[str, Any]:
     """collection_digest, or token_digest for ``@device_tokens``."""
     if stream == DEVICE_TOKENS_STREAM:
