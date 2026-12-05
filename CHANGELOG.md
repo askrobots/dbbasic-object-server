@@ -21,6 +21,33 @@ that is missing from the Unreleased section below.
 ## Unreleased
 
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
+### The second box keeps itself up to date, notices a copy that drifted, and says so
+
+On a replication follower the daemon now does the pulling: run
+`python object_daemon.py` beside the server as on any box. It runs nothing
+else there: no scheduled task, handler, email, rollup, retention or backup,
+because those already ran on the primary and their results arrive with the
+copy; doing them again would send a second email or post a second time. Its
+start-up banner and `GET /daemon/status` say "follower: reactions off".
+
+Every five minutes, and whenever it has caught up and gone quiet, it compares
+its copy with the primary's fingerprint of each collection. A row changed on
+the follower behind the server's back (edited by hand, damaged on disk) is now
+found even if the primary never touches that row again: the follower stops,
+records what differs, overwrites nothing, and waits for a person. Each such
+stop raises one attention item for admins (the `app-nav` package's attention
+list), not one per check, and clears it once the copy is good again.
+
+`GET /admin/replication` (admin only) and, on a follower, `GET /admin/ops`
+show the box's role, the primary, how far behind it is in changes and in
+seconds, how long since its last good pull, its state, and any divergence or
+schema mismatch. (1be0211, 47d157f, a6fe52d, 13282ef, ef18308)
+
+The replication test harness now runs the follower's real daemon, and adds
+three scenarios: the primary killed in the middle of writes and restarted, a
+row edited by hand on the follower, and a wrong key or a differing schema.
+(0f1ce4c, 6424a8d)
+
 ### The second box can now keep its copy up to date, and refuses to be written to
 
 The follower side of warm-standby replication, still off unless
