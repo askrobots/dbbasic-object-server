@@ -16078,7 +16078,11 @@ then every interval), whether one is the primary of a higher epoch:
 | `DBBASIC_REPLICATION_PROBE_SECONDS` | seconds between the daemon's probes (default 15) |
 
 A peer that cannot be reached is the partition case: the box goes on as
-primary. Every outcome is an ops event under `replication`; a fenced box
+primary (a probe cannot fence what it cannot ask). It is not silent: a
+primary with active replication keys whose probe cannot run (key file
+unreadable or not owner-only, a peer unreachable, `401`, an answer that is
+not a status) gives the same warning as one with no peers (below), naming
+the peer and what failed, until a probe works again. Every outcome is an ops event under `replication`; a fenced box
 holds an urgent attention item until it rejoins. A fenced box also refuses package
 installs, and so does a box whose `replication/state.json` cannot be read
 (whether it is fenced cannot be told).
@@ -16093,7 +16097,8 @@ cannot tell a restart after a promotion from a healthy restart with a
 follower that is down, and refusing every such start would be an outage.
 Revoked keys do not count, so a box that once tried replication is quiet. A
 box that is fenced by hand on purpose sets
-`DBBASIC_REPLICATION_NO_PEERS_OK=true`.
+`DBBASIC_REPLICATION_NO_PEERS_OK=true`. That setting does not silence a probe that
+is configured but cannot run.
 
 Answers (admin token, `POST`, same-origin only; any other method is `405`):
 
