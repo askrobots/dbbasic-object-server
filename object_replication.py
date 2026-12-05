@@ -339,7 +339,9 @@ def _fresh_state(primary: str | None) -> dict[str, Any]:
             "divergence": None, "last_error": None,
             # Phase 5: what the ops page and the digest pass read.
             "primary_head_seq": None, "caught_up_at": None, "applied_seqs": {},
-            "last_digest_at": None, "last_digest": None}
+            "last_digest_at": None, "last_digest": None,
+            # Phase 6: the entry being stored, named before it is (promote).
+            "pending": None}
 
 
 def read_follower_state(base_dir: Path | str) -> dict[str, Any] | None:
@@ -471,6 +473,13 @@ def device_tokens_stale(base_dir: Path | str, *, now: float | None = None) -> st
     Out of date: stopped (diverged, schema_mismatch), or no good pull for
     over DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS (default 900), or none yet."""
     if not follows(journal.DEVICE_TOKENS_STREAM):
+        if journal.is_replicated(journal.DEVICE_TOKENS_STREAM):
+            # Not a follower by the environment: the store is live only
+            # while state.json says primary. A fenced box's copy no longer
+            # learns of revocations made on the new primary.
+            role = stored_role(base_dir)
+            if role not in (None, journal.ROLE_PRIMARY):
+                return f"this box is {role}; device tokens authenticate on the primary"
         return None
     state = _cached_follower_state(base_dir)
     if state is None:
@@ -676,10 +685,11 @@ def http_transport(settings: FollowerSettings, key: str) -> Transport:
 
 
 def _request(opener: urllib.request.OpenerDirector, req: urllib.request.Request,
-             max_bytes: int, connections: _Connections) -> Answer:
+             max_bytes: int, connections: _Connections, *,
+             timeout: float = REQUEST_TIMEOUT_SECONDS) -> Answer:
     late = f"the answer took longer than {REQUEST_DEADLINE_SECONDS:g}s"
     try:
-        response = opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS)
+        response = opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         response = exc
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
@@ -1302,7 +1312,8 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
         state["primary_head_seq"] = page["head_seq"]
     applied_seqs = state.setdefault("applied_seqs", {})
     floors = {name: int(value) for name, value in state["floors"].items()}
-    for item in page["entries"]:
+    items = page["entries"]
+    for index, item in enumerate(items):
         if isinstance(item, dict) and "skip" in item:
             span, digest = item.get("skip"), item.get("hash")
             if (set(item) != {"skip", "hash"} or not isinstance(span, list) or len(span) != 2
@@ -1320,6 +1331,11 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
                     "seq": seq + 1, "stream": None, "id": None, "kind": "chain",
                     "expected_rev": None, "local_rev": None, "at": _utc(time.time())})
                 raise _Stop(STATE_DIVERGED, str(exc)) from None
+            if _pending_seq(state) != entry["seq"]:
+                # The entry about to be stored is named on disk first, so a
+                # promotion after a crash here can tell whether it was.
+                state["pending"] = _pending_of(item)
+                _save(base_dir, state)
             outcome, divergence = apply_entry(base_dir, entry, floors=floors,
                                               streams=settings.streams, roots=roots)
             if outcome == "diverged":
@@ -1335,13 +1351,35 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
                 _make_durable(base_dir, entry["stream"])
                 summary["applied"] += 1
                 state["last_applied_at"] = _utc(time.time())
-        # The position after EVERY entry (module docstring).
+        # The position after EVERY entry (module docstring), and the entry
+        # that comes next when this page holds it (``pending``: one save per
+        # entry still names both).
         state["seq"], state["chain"] = seq, chain
+        following = items[index + 1] if index + 1 < len(items) else None
+        state["pending"] = (_pending_of(following) if isinstance(following, dict)
+                            and "skip" not in following else None)
         summary["seq"] = seq
         _save(base_dir, state)
     if page["last_seq"] != seq or (page["entries"] and page["chain"] != chain):
         raise _Rejected("the page's last_seq and chain do not match its entries")
     return bool(page["has_more"])
+
+
+# The entry being stored is kept in follower.json whole (a promotion checks
+# it against the rows), unless it is larger than this: then only its seq, and
+# a promotion that finds it cannot decide without ``force``.
+PENDING_MAX_BYTES = 256 * 1024
+
+
+def _pending_seq(state: Mapping[str, Any]) -> int | None:
+    pending = state.get("pending")
+    return pending.get("seq") if isinstance(pending, dict) else None
+
+
+def _pending_of(item: dict[str, Any]) -> dict[str, Any]:
+    if len(json.dumps(item, ensure_ascii=False)) > PENDING_MAX_BYTES:
+        return {"seq": item.get("seq"), "oversize": True}
+    return item
 
 
 def _check_schemas(base_dir: Path | str, state: dict[str, Any], settings: FollowerSettings,
@@ -1428,7 +1466,8 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
     lowest = min(taken.values(), key=lambda value: value[1])
     state.update(epoch=lowest[0], seq=lowest[1], chain=lowest[2],
                  floors={stream: value[1] for stream, value in taken.items()},
-                 state=STATE_OK, reseed_started=False, divergence=None, applied_seqs={})
+                 state=STATE_OK, reseed_started=False, divergence=None, applied_seqs={},
+                 pending=None)
     _save(base_dir, state)
 
 
@@ -1640,9 +1679,16 @@ def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str,
     streams = sorted(journal.settings().collections)
     if not os.environ.get(FOLLOWER_OF_ENV, "").strip():
         bounds = journal.bounds(base_dir)
-        return {"role": role, "epoch": bounds["epoch"], "primary": None, "follower": False,
-                "collections": streams, "head_seq": bounds["head_seq"],
-                "oldest_seq": bounds["oldest_seq"], "journal_bytes": bounds["bytes"]}
+        answer = {"role": role, "epoch": bounds["epoch"], "primary": None, "follower": False,
+                  "collections": streams, "head_seq": bounds["head_seq"],
+                  "oldest_seq": bounds["oldest_seq"], "journal_bytes": bounds["bytes"],
+                  "epoch_started_after_seq": role_state.get("epoch_started_after_seq")}
+        if role == journal.ROLE_FENCED:
+            answer.update(fenced_by=role_state.get("fenced_by"),
+                          set_aside=role_state.get("set_aside"))
+        if isinstance(role_state.get("promotion"), dict):
+            answer["promotion"] = role_state["promotion"]
+        return answer
     state = read_follower_state(base_dir) or _fresh_state(primary_url())
     seq, head = state.get("seq"), state.get("primary_head_seq")
     lag_entries = (max(0, int(head) - int(seq))
@@ -1774,78 +1820,162 @@ def stored_role(base_dir: Path | str) -> str | None:
     return role
 
 
+def _state_file(base_dir: Path | str) -> Path:
+    return journal.replication_dir(base_dir) / journal.STATE_FILE
+
+
+def unreadable_hint(base_dir: Path | str) -> str:
+    """What to do when state.json cannot be read (ledger repl-5): `leave`
+    cannot read it either, so the step is a person's, by hand."""
+    return (f"{_state_file(base_dir)} cannot be read, so nothing can tell this box's role or "
+            "epoch (and `leave` cannot read it either). Stop the server and daemon and repair "
+            'the file by hand: it is JSON {"format": 1, "role": "primary" | "follower" | '
+            '"fenced", "epoch": N, "epoch_started_after_seq": S}, a follower adding "primary": '
+            f'"<its primary\'s URL>". N is the epoch of the newest entry in '
+            f"{journal.journal_dir(base_dir)} and S the started_after_seq of the newest entry of "
+            "kind \"epoch\" (0 when there is none; a follower with no journal: N 1, S 0). Never "
+            "lower an epoch. Then start the box again")
+
+
+def _state_or_empty(base_dir: Path | str) -> dict[str, Any]:
+    try:
+        return journal.read_state(base_dir) or {}
+    except Exception:  # noqa: BLE001 - the caller already knows the role
+        return {}
+
+
+def _promotion_hint(base_dir: Path | str, state: Mapping[str, Any]) -> str:
+    epoch = int(state.get("epoch") or 2)
+    return (f"the promotion of this box to primary of epoch {epoch} did not finish (its reaction "
+            "cursors are not set yet), so it takes no write and runs no reaction. Run `python -m "
+            f"object_replication promote --base-dir {_data_hint(base_dir)} --expected-epoch "
+            f"{epoch - 1} --primary-is-stopped` again: it finishes")
+
+
+def _fenced_hint(base_dir: Path | str, state: Mapping[str, Any]) -> str:
+    fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+    aside = state.get("set_aside") if isinstance(state.get("set_aside"), dict) else {}
+    url = fenced_by.get("primary") or "<the new primary>"
+    where = aside.get("file") or "nothing (no unreplicated write)"
+    return (f"this box is fenced: {url} is the primary since epoch {fenced_by.get('epoch')}, and "
+            f"this box's unreplicated writes are set aside in {where}. It takes no write and "
+            "runs no reaction. To make it a follower of the new primary: run `python -m "
+            f"object_replication rejoin --base-dir {_data_hint(base_dir)} --primary {url}`, set "
+            f"{FOLLOWER_OF_ENV}={url} and {FOLLOWER_KEY_FILE_ENV} (a key {url} issued), then "
+            "start it")
+
+
+def _rejoin_unfinished_hint(base_dir: Path | str, state: Mapping[str, Any]) -> str:
+    return (f"the rejoin of this box did not finish (its old journal is not yet retired). Run "
+            f"`python -m object_replication rejoin --base-dir {_data_hint(base_dir)} --primary "
+            f"{state.get('primary')}` again: it finishes")
+
+
+def _promoted_with_follower_env_hint(state: Mapping[str, Any]) -> str:
+    return (f"this box was promoted to primary of epoch {state.get('epoch')}, but "
+            f"{FOLLOWER_OF_ENV} is still set: it would neither take writes nor pull. Unset "
+            f"{FOLLOWER_OF_ENV} and {FOLLOWER_KEY_FILE_ENV} for its server and daemon, then "
+            "start them again")
+
+
 def daemon_mode(base_dir: Path | str, *,
                 follower_env: bool | None = None) -> tuple[str, str | None]:
     """(MODE_PRIMARY | MODE_FOLLOWER | MODE_HELD, why). Held means: run no
-    reaction and no pull, because the environment and state.json disagree.
-    With replication off nothing is read: primary, as always.
+    reaction and no pull, because the environment and state.json disagree
+    (or a promotion or rejoin is part way). With replication off and no
+    state file nothing is read beyond one stat: primary, as always.
 
     DBBASIC_FOLLOWER_OF set: follower, unless state.json names a role
     other than follower that the pull cannot take over (an empty primary's
     state is adopted by the first pull; anything else ends the pull
     ``misconfigured``, which is no reaction either). Unset: primary only
-    while state.json says primary (or does not exist).
+    while state.json says primary (or does not exist) and no promotion is
+    part way.
 
     With replication off the stored role is read too (one stat; there is
     no file on a box that never replicated): a follower, fenced or
     unreadable state with the flag off is held, since running as a primary
     there would write the followed collections unjournalled and rerun
     every reaction. ``leave`` is the way out."""
+    role = stored_role(base_dir)
+    if role == ROLE_UNREADABLE:
+        return MODE_HELD, unreadable_hint(base_dir)
+    state = _state_or_empty(base_dir) if role is not None else {}
+    if role == journal.ROLE_PRIMARY and journal.promotion_incomplete(state):
+        return MODE_HELD, _promotion_hint(base_dir, state)
+    if role == journal.ROLE_FOLLOWER and state.get("retire_journal"):
+        return MODE_HELD, _rejoin_unfinished_hint(base_dir, state)
     if not journal.enabled():
-        role = stored_role(base_dir)
         if role in (None, journal.ROLE_PRIMARY):
             return MODE_PRIMARY, None
         return MODE_HELD, (f"replication/state.json says this box is {role} but replication "
                            f"is off ({journal.ENABLE_ENV}); {LEAVE_HINT}")
     env = configured() if follower_env is None else follower_env
-    role = stored_role(base_dir)
     if env:
         if role in (None, journal.ROLE_FOLLOWER):
             return MODE_FOLLOWER, None
         if role == journal.ROLE_PRIMARY and journal.bounds(base_dir)["head_seq"] == 0:
             return MODE_FOLLOWER, None  # the first pull adopts an empty primary
+        if role == journal.ROLE_PRIMARY and state.get("epoch_reason") == journal.PROMOTE_REASON:
+            return MODE_HELD, _promoted_with_follower_env_hint(state)
         if role == journal.ROLE_PRIMARY:
             return MODE_HELD, (f"{FOLLOWER_OF_ENV} is set but replication/state.json says "
                                "this box is a primary with entries of its own")
+        if role == journal.ROLE_FENCED:
+            return MODE_HELD, _fenced_hint(base_dir, state)
         return MODE_HELD, (f"{FOLLOWER_OF_ENV} is set but replication/state.json says this "
                            f"box is {role}")
     if role in (None, journal.ROLE_PRIMARY):
         return MODE_PRIMARY, None
+    if role == journal.ROLE_FENCED:
+        return MODE_HELD, _fenced_hint(base_dir, state)
     return MODE_HELD, (f"replication/state.json says this box is {role} but "
                        f"{FOLLOWER_OF_ENV} is not set")
 
 
 def role_conflict(base_dir: Path | str) -> str | None:
     """At start (the server and the daemon): why this process must not run,
-    or None. Fail closed both ways:
+    or None. state.json decides the role; an environment that disagrees
+    refuses the start rather than overriding it. Fail closed both ways:
 
-    * state.json says follower (or fenced, or cannot be read) and
-      DBBASIC_FOLLOWER_OF is not set: run as a primary, this box would take
-      writes and run every reaction its primary already ran;
+    * state.json says follower (or fenced) and DBBASIC_FOLLOWER_OF is not
+      set: run as a primary, this box would take writes and run every
+      reaction its primary already ran;
     * DBBASIC_FOLLOWER_OF is set and state.json names a role it cannot take
-      (a primary that has written entries, a fenced box): a promoted box
-      whose environment still says follower must not quietly stop taking
-      writes, nor pull from its old primary. Unset the variable after a
-      promotion (phase 6 says so in its runbook).
+      (a primary that has written entries, a promoted box, a fenced box): a
+      promoted box whose environment still says follower must not quietly
+      stop taking writes, nor pull from its old primary;
+    * a promotion or a rejoin that stopped part way: run it again first;
+    * state.json cannot be read: it is repaired by hand (unreadable_hint);
+    * replication is off and state.json says follower or fenced: the flag
+      does not make a follower a primary; ``leave`` does.
 
-    * replication is off and state.json says follower, fenced or cannot be
-      read: the flag does not make a follower a primary; ``leave`` does.
-
-    May write state.json (adopt_role, as the server always has at start).
-    Raises ReplicationConfigError for settings that do not parse."""
+    Each refusal says exactly what to change. May write state.json
+    (adopt_role, as the server always has at start). Raises
+    ReplicationConfigError for settings that do not parse."""
+    role = stored_role(base_dir)
+    if role == ROLE_UNREADABLE:
+        return unreadable_hint(base_dir)
+    state = _state_or_empty(base_dir) if role is not None else {}
+    if role == journal.ROLE_PRIMARY and journal.promotion_incomplete(state):
+        return _promotion_hint(base_dir, state)
+    if role == journal.ROLE_FOLLOWER and state.get("retire_journal"):
+        return _rejoin_unfinished_hint(base_dir, state)
     if not journal.enabled():
-        role = stored_role(base_dir)
         if role in (None, journal.ROLE_PRIMARY):
             return None
-        return (f"{journal.replication_dir(base_dir) / journal.STATE_FILE} says this box is "
-                f"{role}, but replication is off ({journal.ENABLE_ENV}): as a primary it would "
-                "write its followed collections unjournalled and rerun every reaction. Turn "
-                f"replication back on with the follower settings, or {LEAVE_HINT}")
+        return (f"{_state_file(base_dir)} says this box is {role}, but replication is off "
+                f"({journal.ENABLE_ENV}): as a primary it would write its followed collections "
+                "unjournalled and rerun every reaction. Turn replication back on with the "
+                f"follower settings, or {LEAVE_HINT}")
     settings = follower_settings()
     if settings is not None:
-        role = stored_role(base_dir)
         # A primary that has written nothing may become a follower (the
         # first pull adopts it); one that has, or any other role, may not.
+        if role == journal.ROLE_PRIMARY and state.get("epoch_reason") == journal.PROMOTE_REASON:
+            return _promoted_with_follower_env_hint(state)
+        if role == journal.ROLE_FENCED:
+            return _fenced_hint(base_dir, state)
         if role not in (None, journal.ROLE_FOLLOWER) and (
                 role != journal.ROLE_PRIMARY or journal.bounds(base_dir)["head_seq"] > 0):
             return (f"{FOLLOWER_OF_ENV} is set, but replication/state.json says this box is "
@@ -1855,12 +1985,15 @@ def role_conflict(base_dir: Path | str) -> str | None:
                     "or move this box's data away to make it a new follower")
         adopt_role(base_dir, settings)
         return None
-    role = stored_role(base_dir)
+    if role == journal.ROLE_FENCED:
+        return _fenced_hint(base_dir, state)
     if role not in (None, journal.ROLE_PRIMARY):
-        return (f"replication/state.json says this box is {role}, but {FOLLOWER_OF_ENV} is "
-                f"not set: as a primary it would take writes and run every reaction its "
-                f"primary already ran. Set {FOLLOWER_OF_ENV} and {FOLLOWER_KEY_FILE_ENV} to "
-                "the primary it follows")
+        named = state.get("primary") if isinstance(state.get("primary"), str) else None
+        return (f"replication/state.json says this box is {role}"
+                + (f" of {named}" if named else "")
+                + f", but {FOLLOWER_OF_ENV} is not set: as a primary it would take writes and run "
+                f"every reaction its primary already ran. Set {FOLLOWER_OF_ENV} and "
+                f"{FOLLOWER_KEY_FILE_ENV} to the primary it follows")
     return None
 
 
@@ -1918,7 +2051,695 @@ def leave_replication(base_dir: Path | str, *, now: float | None = None) -> dict
     return {"role": state["role"], "role_before": before, "epoch": marker.get("epoch")}
 
 
+# --- promotion, fencing, rejoining (replication plan, phase 6) ----------------------------
+#
+# Promotion is a person's act, never automatic: nothing here promotes a box
+# because its primary went quiet. The order of every step is chosen so a
+# crash part way leaves a state the same command finishes when run again,
+# or one that refuses writes and reactions until it is; nothing is ever
+# half applied, and no entry is deleted.
+#
+# What the operator changes, in order (the refusals below say the same):
+#
+#   promote   the follower: ``python -m object_replication promote`` (or POST
+#             /admin/replication/promote) with the old primary stopped or cut
+#             off; then unset DBBASIC_FOLLOWER_OF (and the follower key
+#             settings) and restart its server and daemon. Until that restart
+#             the box still refuses writes (the environment says follower) and
+#             its daemon is held (state.json says primary).
+#   fence     the old primary, if it comes back: its peer probe does it, or
+#             ``fence`` by hand. From then on it takes no write to a
+#             replicated collection and runs no reaction; its unreplicated
+#             tail is copied to replication/set-aside/.
+#   rejoin    the old primary (or a third follower still on it): ``rejoin
+#             --primary <new>``, then set DBBASIC_FOLLOWER_OF to the new
+#             primary with a key the new primary issued, and restart. Its first
+#             pull reseeds.
+
+STATE_PROMOTED = "promoted"
+# A follower is promoted from these states without ``force``: its position
+# is a complete copy of the primary's history up to that point.
+PROMOTABLE_STATES = frozenset({STATE_OK, STATE_UNREACHABLE, STATE_NOT_PRIMARY,
+                               STATE_UNAUTHORIZED})
+PROMOTE_WAIT_SECONDS = 30.0
+PEERS_ENV = "DBBASIC_REPLICATION_PEERS"
+PEER_KEY_FILE_ENV = "DBBASIC_REPLICATION_PEER_KEY_FILE"
+PROBE_INTERVAL_ENV = "DBBASIC_REPLICATION_PROBE_SECONDS"
+PROBE_INTERVAL_DEFAULT = 15
+PROBE_TIMEOUT_SECONDS = 5.0
+PROBE_MAX_BYTES = 64 * 1024
+SET_ASIDE_DIR = "set-aside"
+FENCED_ATTENTION_ID = "replication_fenced"
+
+
+class PromotionRefused(Exception):
+    """promote, fence or rejoin would not run; ``code`` names why (the
+    admin routes answer 409 with it) and the text says what to do."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _data_hint(base_dir: Path | str) -> str:
+    return str(Path(base_dir))
+
+
+def promote_next_steps(base_dir: Path | str) -> list[str]:
+    return [f"unset {FOLLOWER_OF_ENV} (and {FOLLOWER_KEY_FILE_ENV}) for this box's server "
+            "and daemon",
+            "restart its server and daemon: they take writes and run reactions from then on",
+            "point the public name at this box",
+            "if the old primary comes back, it is fenced by its peer probe (or run `python -m "
+            "object_replication fence` there); then rejoin it as a follower of this box"]
+
+
+def rejoin_next_steps(base_dir: Path | str, primary: str) -> list[str]:
+    return [f"set {FOLLOWER_OF_ENV}={primary} and {FOLLOWER_KEY_FILE_ENV} (a key that "
+            f"{primary} issued) for this box's server and daemon",
+            "restart its server and daemon: the first pull reseeds every followed collection",
+            "the set-aside file under replication/set-aside/ stays: re-submit what it holds "
+            "through the new primary's write API, by hand, if it is still wanted"]
+
+
+def _pull_lock_wait(base_dir: Path | str, seconds: float) -> contextlib.AbstractContextManager[bool]:
+    """The pull lock, waiting up to ``seconds`` for a pull to finish."""
+
+    @contextlib.contextmanager
+    def held() -> Iterator[bool]:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            with _pull_lock(base_dir) as mine:
+                if mine:
+                    yield True
+                    return
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.05)
+
+    return held()
+
+
+def _check_url(value: Any, what: str) -> str:
+    """A primary's (or peer's) base URL: https, or http with
+    DBBASIC_REPLICATION_ALLOW_HTTP; a host, nothing else."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{what} must be a base URL")
+    raw = value.strip()
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError(f"{what} is not a URL") from exc
+    allow_http = os.environ.get(ALLOW_HTTP_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    if parts.scheme not in ({"https", "http"} if allow_http else {"https"}):
+        raise ValueError(f"{what} must be an https:// URL (http:// only with {ALLOW_HTTP_ENV}=true)")
+    if (not parts.hostname or parts.username or parts.password or parts.query
+            or parts.fragment or _CONTROL_RE.search(raw)):
+        raise ValueError(f"{what} must be a base URL: a host, no user, query or fragment")
+    return raw.rstrip("/")
+
+
+def _pending_stored(base_dir: Path | str, fstate: Mapping[str, Any],
+                    streams: frozenset[str]) -> tuple[int, str, str | None]:
+    """Where a promoted journal starts: (seq, chain, problem).
+
+    follower.json names the entry it was storing (``pending``). If the
+    follower stopped after storing it and before writing its position, the
+    rows hold one entry more than the position says; the old primary's
+    set-aside would then name a write this box already holds. So that entry
+    is checked against the rows (writing nothing): stored, the position
+    moves past it; not stored, it stays; anything else is a problem the
+    person must look at (``force``)."""
+    import object_device_tokens
+    import object_records
+
+    seq, chain = int(fstate["seq"]), str(fstate.get("chain") or "")
+    pending = fstate.get("pending")
+    if not isinstance(pending, dict) or pending.get("seq") != seq + 1:
+        return seq, chain, None
+    if pending.get("oversize"):
+        return seq, chain, (f"entry {seq + 1} was being stored when the pull stopped and is too "
+                            "large to have been kept for this check")
+    try:
+        entry = validate_entry(pending, seq=seq, chain=chain, epoch=int(fstate["epoch"]),
+                               streams=streams)
+    except (_Rejected, _ChainBroken) as exc:
+        return seq, chain, f"entry {seq + 1}, being stored when the pull stopped, is unusable: {exc}"
+    kind, stream, body = entry["kind"], entry["stream"], entry["body"]
+    floors = fstate.get("floors") if isinstance(fstate.get("floors"), dict) else {}
+    if (kind in (journal.KIND_EPOCH, journal.KIND_SETTLED) or stream not in streams
+            or entry["seq"] <= int(floors.get(stream, 0))):
+        outcome = "present"  # nothing of it is stored here, by design
+    elif kind == journal.KIND_RECORD:
+        outcome, _rev = object_records.apply_replicated_record(
+            stream, body["id"], after=body["after"], fields=body["fields"],
+            before_rev=body["before_rev"], after_rev=body["after_rev"], base_dir=base_dir,
+            check_only=True)
+    elif kind == journal.KIND_PRUNE:
+        outcome, _problem = object_records.apply_replicated_prune(
+            stream, [(pair[0], pair[1]) for pair in body["removed"]], base_dir=base_dir,
+            check_only=True)
+    else:
+        outcome, _rev = object_device_tokens.apply_replicated_token(
+            body["token_hash"], body["row"], before_rev=body["before_rev"],
+            after_rev=body["after_rev"], compensation="compensates" in body,
+            base_dir=base_dir, check_only=True)
+    if outcome == "present":
+        return entry["seq"], journal.line_hash(journal.encode_entry(entry)), None
+    if outcome == "absent":
+        return seq, chain, None
+    return seq, chain, (f"entry {seq + 1} ({stream}) was being stored when the pull stopped, "
+                        "and the row holds neither its old nor its new version")
+
+
+def _followed_streams(fstate: Mapping[str, Any]) -> frozenset[str]:
+    floors = fstate.get("floors") if isinstance(fstate.get("floors"), dict) else {}
+    try:
+        configured_streams = journal.settings().collections
+    except journal.ReplicationConfigError:
+        configured_streams = frozenset()
+    return frozenset(floors) | frozenset(configured_streams)
+
+
+def promote(base_dir: Path | str, *, expected_epoch: Any, primary_is_stopped: Any,
+            force: bool = False, wait_seconds: float = PROMOTE_WAIT_SECONDS,
+            now: float | None = None) -> dict[str, Any]:
+    """Make this follower the primary of the next epoch (a person's act).
+
+    1. ``primary_is_stopped`` must be True: the person says the old primary
+       is stopped or cut off. Nothing here can know it.
+    2. The pull is stopped: the pull lock is taken (waiting up to
+       ``wait_seconds`` for a pull that is running to finish), so no entry
+       is stored after the position is read.
+    3. follower.json must hold a complete position at ``expected_epoch``, in
+       a state that keeps it whole (ok, unreachable, not_primary,
+       unauthorized); diverged or anything else needs ``force``; a reseed
+       under way is refused even with it (the rows are half replaced).
+    4. state.json becomes the primary of epoch+1 and the journal's first
+       entry, the epoch marker, continues the old primary's numbering after
+       the position (journal.start_promoted_epoch).
+    5. The reaction cursors are set so nothing before the promotion is
+       dispatched, notified or scheduled again (set_reaction_cursors); only
+       then does state.json say the promotion is done, and only then do the
+       daemon's passes run (after the restart without DBBASIC_FOLLOWER_OF).
+
+    Run again after a crash at any step, it finishes. Raises
+    PromotionRefused (nothing changed) or ValueError for bad arguments."""
+    moment = time.time() if now is None else now
+    if primary_is_stopped is not True:
+        raise PromotionRefused(
+            "confirmation_required",
+            "say primary_is_stopped: the old primary must be stopped or cut off from every "
+            "client first (a promotion never happens by itself, and two primaries taking "
+            "writes is exactly what it must not cause)")
+    if isinstance(expected_epoch, bool) or not isinstance(expected_epoch, int) or expected_epoch < 1:
+        raise ValueError("expected_epoch must be the follower's epoch (a whole number, 1 or more)")
+    current = journal.read_state(base_dir)
+    role = (current or {}).get("role")
+    if role == journal.ROLE_PRIMARY and journal.promotion_incomplete(current):
+        return _complete_promotion(base_dir, current or {}, moment, resumed=True)
+    if role == journal.ROLE_PRIMARY and (current or {}).get("epoch_reason") == journal.PROMOTE_REASON \
+            and int((current or {}).get("epoch") or 0) == expected_epoch + 1:
+        return {**_promotion_answer(base_dir, current or {}), "already": True}
+    if role != journal.ROLE_FOLLOWER:
+        raise PromotionRefused("not_follower", f"this box is {role or 'not replicating'}; only a "
+                               "follower is promoted")
+    with _pull_lock_wait(base_dir, wait_seconds) as mine:
+        if not mine:
+            raise PromotionRefused(
+                "busy", f"a pull is running on this box and did not finish within "
+                f"{wait_seconds:g}s; stop the daemon or try again")
+        fstate = read_follower_state(base_dir)
+        if (fstate is None or not _is_int(fstate.get("seq")) or fstate.get("reseed_started")
+                or fstate.get("state") == STATE_RESEEDING or not _is_int(fstate.get("epoch"))
+                or fstate["epoch"] < 1):
+            raise PromotionRefused(
+                "no_position", "this follower does not hold a complete copy (no position, or a "
+                "reseed is under way): it cannot be promoted")
+        if fstate["epoch"] != expected_epoch:
+            raise PromotionRefused(
+                "epoch_differs", f"this follower is at epoch {fstate['epoch']}, not "
+                f"{expected_epoch}: look at GET /admin/replication before promoting")
+        name = fstate.get("state")
+        if name not in PROMOTABLE_STATES and not force:
+            raise PromotionRefused(
+                "not_promotable", f"this follower is {name} ({fstate.get('last_error')}); its "
+                "copy may not be the primary's. Look first; promote with force to do it anyway")
+        seq, chain, problem = _pending_stored(base_dir, fstate, _followed_streams(fstate))
+        if problem is not None and not force:
+            raise PromotionRefused("pending_entry", problem + "; look first, then promote with "
+                                   "force")
+        epoch = max(int(fstate["epoch"]), int((current or {}).get("epoch") or 1)) + 1
+        state = journal.start_promoted_epoch(base_dir, epoch=epoch, after_seq=seq, chain=chain,
+                                             old_primary=fstate.get("primary"), at=_utc(moment))
+        fstate.update(state=STATE_PROMOTED, pending=None, last_error=None,
+                      next_attempt_at=None, promoted_at=_utc(moment))
+        _save(base_dir, fstate)
+    _ROLE_CACHE.clear()
+    _ops_event(base_dir, {"event": "promoted", "epoch": epoch, "started_after_seq": seq,
+                          "old_primary": fstate.get("primary"), "forced": bool(force),
+                          "follower_state": name, "problem": problem})
+    return _complete_promotion(base_dir, state, moment, resumed=False)
+
+
+def _complete_promotion(base_dir: Path | str, state: Mapping[str, Any], moment: float, *,
+                        resumed: bool) -> dict[str, Any]:
+    cursors = set_reaction_cursors(base_dir, now=moment)
+    final = journal.finish_promotion(base_dir)
+    _ROLE_CACHE.clear()
+    _ops_event(base_dir, {"event": "promotion_complete", "epoch": final.get("epoch"),
+                          "resumed": resumed, "reaction_cursors": cursors})
+    return {**_promotion_answer(base_dir, final), "reaction_cursors": cursors,
+            "resumed": resumed}
+
+
+def _promotion_answer(base_dir: Path | str, state: Mapping[str, Any]) -> dict[str, Any]:
+    promoted = state.get("promotion") if isinstance(state.get("promotion"), dict) else {}
+    return {"role": state.get("role"), "epoch": state.get("epoch"),
+            "started_after_seq": state.get("epoch_started_after_seq"),
+            "chain": state.get("epoch_chain"), "old_primary": promoted.get("old_primary"),
+            "next_steps": promote_next_steps(base_dir)}
+
+
+def set_reaction_cursors(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
+    """Step 5 of a promotion: nothing that happened before it reacts here.
+
+    Every stored change line came from the old primary, which already
+    dispatched its handlers, notified, mailed and ran its schedules. The
+    change-dispatch and notify cursors (change-log timestamps) are set to
+    the later of now and the newest change line any collection holds (the
+    old primary's clock may be ahead of this one), the dispatch marker is
+    cleared, and the scheduler's tasks are given a next run counted from now
+    (object_schedule.restart_after_promotion). Idempotent: the box takes no
+    write until the promotion is done, so a cursor set again later skips
+    nothing of its own."""
+    import object_change_dispatch
+    import object_schedule
+
+    moment = time.time() if now is None else now
+    cursor = object_change_dispatch.promotion_cursor(base_dir, now=moment)
+    object_change_dispatch.set_cursors_after_promotion(base_dir, cursor)
+    scheduled = object_schedule.restart_after_promotion(base_dir, now=int(moment))
+    return {"change_cursor": cursor, "scheduled_tasks": scheduled}
+
+
+# --- fencing and the set-aside ---------------------------------------------------------------
+
+
+def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: Any,
+          chain: Any = None, how: str = "operator", now: float | None = None) -> dict[str, Any]:
+    """Fence this (old) primary: ``primary`` holds ``epoch`` and started it
+    after entry ``started_after_seq`` (whose hash is ``chain``, when given).
+
+    In order: state.json says fenced (from that moment every journalled
+    write is refused, 409 naming the new primary; the daemon is held and
+    runs no reaction), then the entries after ``started_after_seq`` are
+    copied byte for byte to replication/set-aside/ (complete_set_aside),
+    then one ops event and one attention item say how many. Nothing is
+    applied, merged or deleted. Run again, it finishes what a crash left.
+    PromotionRefused when ``epoch`` is not above this box's, or it is a
+    follower."""
+    moment = time.time() if now is None else now
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 2:
+        raise ValueError("epoch must be the new primary's epoch (2 or more)")
+    if (isinstance(started_after_seq, bool) or not isinstance(started_after_seq, int)
+            or started_after_seq < 0):
+        raise ValueError("started_after_seq must be the seq the new primary started after")
+    if chain is not None and (not isinstance(chain, str) or not (
+            _HASH_RE.fullmatch(chain) or (chain == "" and started_after_seq == 0))):
+        raise ValueError("chain must be the hash of entry started_after_seq")
+    url = _check_url(primary, "primary")
+    fenced_by = {"epoch": epoch, "primary": url, "started_after_seq": started_after_seq,
+                 "chain": chain, "at": _utc(moment), "how": how}
+    try:
+        state, changed = journal.fence_state(base_dir, fenced_by)
+    except journal.NotPrimaryError as exc:  # pragma: no cover - fence_state raises ReplicationError
+        raise PromotionRefused("not_primary", str(exc)) from exc
+    except journal.JournalCorruptError:
+        raise
+    except journal.ReplicationError as exc:
+        raise PromotionRefused("not_fenced", str(exc)) from exc
+    _ROLE_CACHE.clear()
+    if changed:
+        _ops_event(base_dir, {"event": "fenced", "epoch": state.get("epoch"),
+                              "fenced_by": fenced_by})
+    summary = complete_set_aside(base_dir, now=moment)
+    sync_fenced_attention(base_dir)
+    return {"role": journal.ROLE_FENCED, "fenced_by": state.get("fenced_by"),
+            "set_aside": summary, "changed": changed}
+
+
+def set_aside_dir(base_dir: Path | str) -> Path:
+    return journal.replication_dir(base_dir) / SET_ASIDE_DIR
+
+
+def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any] | None:
+    """Copy a fenced box's unreplicated tail aside, once: exactly the
+    entries with seq above the one the new primary started after, byte for
+    byte, to ``set-aside/epoch-<old epoch>-<first>-<last>.jsonl`` (temp file,
+    fsync, rename), and record what was copied in state.json. None when the
+    box is not fenced; the stored summary when it was done before.
+
+    ``exact`` is False (with ``problems``) when the copy cannot be shown to
+    be exactly that tail: the new primary's starting entry is not in this
+    journal (pruned, or this journal ends before it), or its hash is not
+    the one the new primary continued from (the histories forked earlier),
+    or no hash was given to check. The copy is still made of everything
+    after that seq; rejoin then refuses without ``force``."""
+    moment = time.time() if now is None else now
+    state = journal.read_state(base_dir)
+    if not state or state.get("role") != journal.ROLE_FENCED:
+        return None
+    current = state.get("set_aside") if isinstance(state.get("set_aside"), dict) else {}
+    if current and not current.get("pending"):
+        return current
+    fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+    after = int(fenced_by.get("started_after_seq") or 0)
+    tail = journal.fenced_tail(base_dir, after)
+    lines: list[bytes] = tail["lines"]
+    problems: list[str] = []
+    head, oldest = tail["head_seq"], tail["oldest_seq"]
+    chain = fenced_by.get("chain")
+    if head < after:
+        problems.append(f"the new primary started after entry {after}, but this box's journal "
+                        f"ends at {head}: their histories differ")
+    elif tail["fork_hash"] is None:
+        problems.append(f"entry {after} is no longer in this box's journal, so the point the new "
+                        "primary continued from could not be checked")
+    elif chain is None:
+        problems.append("no chain was given, so the point the new primary continued from was "
+                        "not checked")
+    elif tail["fork_hash"] != chain:
+        problems.append(f"entry {after} here is not the entry the new primary continued from: "
+                        "the two histories differ before it")
+    if head > after and oldest > after + 1:
+        problems.append(f"entries {after + 1}..{oldest - 1} were pruned before the fence and "
+                        "are not in the set-aside")
+    entries = [json.loads(line) for line in lines]
+    streams: dict[str, int] = {}
+    revoked: list[str] = []
+    for entry in entries:
+        streams[entry["stream"]] = streams.get(entry["stream"], 0) + 1
+        body = entry.get("body") or {}
+        if entry.get("kind") == journal.KIND_DEVICE_TOKEN and isinstance(body.get("row"), dict) \
+                and body["row"].get("revoked_at") and not (body.get("before") or {}).get("revoked_at"):
+            revoked.append(str(body["row"].get("name") or ""))
+    epoch = int(state.get("epoch") or 0)
+    name = None
+    if entries:
+        first, last = entries[0]["seq"], entries[-1]["seq"]
+        name = f"epoch-{epoch}-{first}-{last}.jsonl"
+        directory = set_aside_dir(base_dir)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = directory / name
+        temp = directory / f".{name}.{os.getpid()}.tmp"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            payload = b"".join(line + b"\n" for line in lines)
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, target)
+        _fsync_directory(directory)
+    summary = {"pending": False, "count": len(entries),
+               "first_seq": entries[0]["seq"] if entries else None,
+               "last_seq": entries[-1]["seq"] if entries else None,
+               "seqs": [entry["seq"] for entry in entries][:10000],
+               "file": f"{SET_ASIDE_DIR}/{name}" if name else None, "epoch": epoch,
+               "after_seq": after, "streams": streams, "device_token_revocations": revoked,
+               "exact": not problems, "problems": problems, "at": _utc(moment)}
+    journal.record_set_aside(base_dir, summary)
+    _ops_event(base_dir, {"event": "set_aside", **{key: summary[key] for key in (
+        "count", "first_seq", "last_seq", "file", "exact", "problems",
+        "device_token_revocations")}})
+    return summary
+
+
+def _fenced_attention_item(state: Mapping[str, Any] | None) -> dict[str, str] | None:
+    if not state or state.get("role") != journal.ROLE_FENCED:
+        return None
+    fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+    aside = state.get("set_aside") if isinstance(state.get("set_aside"), dict) else {}
+    detail = (f"{fenced_by.get('primary')} is the primary since epoch {fenced_by.get('epoch')}; "
+              f"{aside.get('count', '?')} unreplicated write(s) set aside")
+    if aside.get("device_token_revocations"):
+        detail += (f", {len(aside['device_token_revocations'])} of them device-token revocations "
+                   "to repeat on the new primary")
+    if aside.get("problems"):
+        detail += "; NOT EXACT: " + "; ".join(aside["problems"])
+    return {"label": "Replication: this box is fenced", "detail": detail[:200],
+            "path": "/admin/replication"}
+
+
+def sync_fenced_attention(base_dir: Path | str) -> str | None:
+    """One attention item while this box is fenced, none otherwise. Never
+    raises (state.json and the ops log already say it)."""
+    try:
+        import object_attention
+
+        item = _fenced_attention_item(journal.read_state(base_dir))
+        if item is None:
+            changed = object_attention.remove_system_item(FENCED_ATTENTION_ID, base_dir=base_dir)
+            return "cleared" if changed else None
+        written = object_attention.put_system_item(FENCED_ATTENTION_ID, base_dir=base_dir, **item)
+        return "raised" if written == object_attention.SYSTEM_ITEM_WRITTEN else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# --- rejoin --------------------------------------------------------------------------------
+
+
+def rejoin(base_dir: Path | str, primary: Any, *, force: bool = False,
+           now: float | None = None) -> dict[str, Any]:
+    """Make this box a follower of ``primary`` (the new primary).
+
+    A fenced box: its set-aside is finished first (and must be exact, or
+    ``force``); state.json says follower of ``primary`` and the old journal
+    is moved to replication/retired/ (journal.retire_to_follower); a fresh
+    follower.json makes the first pull reseed every followed collection.
+
+    A follower still pointed at the old primary: only the URL changes; its
+    position (old epoch) is kept, so its first pull from the new primary is
+    answered 410 and it reseeds, applying nothing of the old epoch.
+
+    The environment must then follow (DBBASIC_FOLLOWER_OF=primary, a key
+    from it) and the box be restarted; the answer's next_steps say so."""
+    moment = time.time() if now is None else now
+    url = _check_url(primary, "primary")
+    state = journal.read_state(base_dir)
+    role = (state or {}).get("role")
+    if role == journal.ROLE_FENCED or (role == journal.ROLE_FOLLOWER
+                                       and (state or {}).get("retire_journal")):
+        if role == journal.ROLE_FENCED:
+            summary = complete_set_aside(base_dir, now=moment) or {}
+            if not summary.get("exact") and not force:
+                raise PromotionRefused(
+                    "set_aside_not_exact", "the set-aside could not be shown to be exactly the "
+                    "unreplicated tail (" + "; ".join(summary.get("problems") or ["unknown"])
+                    + "). Look at it first; rejoin with force to go on (the old journal is kept "
+                    "under replication/retired/ either way)")
+        with _pull_lock(base_dir) as mine:
+            if not mine:
+                raise PromotionRefused("busy", "a pull runs on this box; stop the daemon first")
+            import secrets
+
+            journal.retire_to_follower(base_dir, url, secrets.token_hex(16), _utc(moment))
+            _save(base_dir, _fresh_state(url))
+        how = "fenced"
+    elif role == journal.ROLE_FOLLOWER:
+        with _pull_lock(base_dir) as mine:
+            if not mine:
+                raise PromotionRefused("busy", "a pull runs on this box; stop the daemon first")
+            journal.repoint_follower(base_dir, url)
+            fstate = read_follower_state(base_dir)
+            if fstate is not None:
+                fstate.update(primary=url, failures=0, next_attempt_at=None, last_error=None)
+                _save(base_dir, fstate)
+        how = "follower"
+    else:
+        raise PromotionRefused(
+            "not_fenced", f"this box is {role or 'not replicating'}: a primary is fenced first "
+            "(by the new primary's epoch), then rejoins")
+    _ROLE_CACHE.clear()
+    _ops_event(base_dir, {"event": "rejoined", "from_role": how, "primary": url})
+    sync_fenced_attention(base_dir)
+    return {"role": journal.ROLE_FOLLOWER, "primary": url, "from_role": how,
+            "next_steps": rejoin_next_steps(base_dir, url)}
+
+
+# --- the peer probe ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PeerSettings:
+    peers: tuple[str, ...]
+    key_file: str
+    interval: int
+
+
+def peer_settings(env: Mapping[str, str] | None = None) -> PeerSettings | None:
+    """DBBASIC_REPLICATION_PEERS (comma-separated base URLs) and the key
+    file holding a replication key each peer accepts. None when unset or
+    replication is off; ReplicationConfigError for a bad value."""
+    source = os.environ if env is None else env
+    raw = str(source.get(PEERS_ENV, "")).strip()
+    if not raw or not journal.settings(source).enabled:
+        return None
+    peers = []
+    for part in raw.split(","):
+        if not part.strip():
+            continue
+        try:
+            peers.append(_check_url(part, PEERS_ENV))
+        except ValueError as exc:
+            raise journal.ReplicationConfigError(str(exc)) from exc
+    key_file = str(source.get(PEER_KEY_FILE_ENV, "")).strip()
+    if not key_file or not os.path.isabs(key_file):
+        raise journal.ReplicationConfigError(
+            f"{PEERS_ENV} is set, so {PEER_KEY_FILE_ENV} must name the file (absolute, "
+            "owner-only) holding a replication key the peers issued")
+    try:
+        interval = int(str(source.get(PROBE_INTERVAL_ENV, "")).strip() or PROBE_INTERVAL_DEFAULT)
+    except ValueError:
+        interval = PROBE_INTERVAL_DEFAULT
+    return PeerSettings(tuple(dict.fromkeys(peers)), key_file, max(1, interval))
+
+
+def _peer_transport(peer: str, key: str) -> Callable[[], Answer]:
+    def call() -> Answer:
+        req = urllib.request.Request(f"{peer}/replication/status", method="GET")
+        req.add_unredirected_header("Authorization", f"Bearer {key}")
+        req.add_unredirected_header("Accept", "application/json")
+        connections = _Connections()
+        timer = threading.Timer(PROBE_TIMEOUT_SECONDS * 2, connections.expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            return _request(_opener(connections), req, PROBE_MAX_BYTES, connections,
+                            timeout=PROBE_TIMEOUT_SECONDS)
+        finally:
+            timer.cancel()
+
+    return call
+
+
+_SPLIT_REPORTED: set[tuple[str, str, int]] = set()
+
+
+def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | None = None,
+                now: float | None = None) -> dict[str, Any]:
+    """Ask each configured peer's GET /replication/status whether it is the
+    primary of a higher epoch; if one is, fence this box (fence, how
+    ``peer_probe``). Only on a primary. The trust is the TLS identity of a
+    URL the operator configured, never anything a caller sent: a pull that
+    arrives with a higher epoch only asks for a probe.
+
+    A peer that cannot be reached changes nothing (the partition case: this
+    box stays primary, which is why promotion is a person's act). A peer
+    that is primary of the SAME epoch is a split no probe can decide: one
+    ops event per pair, no fence. Returns {"probed","fenced","peers"}."""
+    settings = peer_settings()
+    result: dict[str, Any] = {"probed": 0, "fenced": False, "peers": {}}
+    if settings is None:
+        return result
+    role = stored_role(base_dir)
+    if role not in (None, journal.ROLE_PRIMARY):
+        result["skipped"] = role
+        return result
+    state = journal.read_state(base_dir) or {}
+    ours = int(state.get("epoch") or 1)
+    try:
+        key = read_key(settings.key_file)
+    except KeyFileError as exc:
+        result["error"] = str(exc)
+        return result
+    for peer in settings.peers:
+        result["probed"] += 1
+        try:
+            answer = transport(peer) if transport is not None else _peer_transport(peer, key)()
+        except Unreachable as exc:
+            result["peers"][peer] = f"unreachable: {exc}"
+            continue
+        if answer.status != 200:
+            result["peers"][peer] = f"answered {answer.status}"
+            continue
+        try:
+            payload = _json_answer(answer, PROBE_MAX_BYTES, 10_000)
+        except _Rejected:
+            result["peers"][peer] = "answer refused"
+            continue
+        if not isinstance(payload, dict):
+            result["peers"][peer] = "answer refused"
+            continue
+        their_role, their_epoch = payload.get("role"), payload.get("epoch")
+        result["peers"][peer] = f"{their_role} at epoch {their_epoch}"
+        if their_role != journal.ROLE_PRIMARY or not _is_int(their_epoch):
+            continue
+        if their_epoch > ours:
+            started, chain = payload.get("epoch_started_after_seq"), payload.get("epoch_chain")
+            if not _is_int(started) or started < 0:
+                result["peers"][peer] += " (no starting seq: not fenced by it)"
+                continue
+            if not (isinstance(chain, str) and (_HASH_RE.fullmatch(chain) or chain == "")):
+                chain = None
+            try:
+                fenced = fence(base_dir, epoch=their_epoch, primary=peer, started_after_seq=started,
+                               chain=chain if chain != "" or started == 0 else None,
+                               how="peer_probe", now=now)
+            except (PromotionRefused, ValueError) as exc:
+                result["peers"][peer] += f" (fence refused: {exc})"
+                continue
+            result.update(fenced=True, fenced_by=fenced["fenced_by"])
+            return result
+        if their_epoch == ours:
+            mark = (str(base_dir), peer, ours)
+            if mark not in _SPLIT_REPORTED:
+                _SPLIT_REPORTED.add(mark)
+                _ops_event(base_dir, {"event": "split_primary", "peer": peer, "epoch": ours})
+    return result
+
+
+_PROBE_REQUESTED: dict[str, float] = {}
+PROBE_REQUEST_MIN_SECONDS = 5.0
+
+
+def request_probe(base_dir: Path | str, *, reason: str) -> bool:
+    """Something suggested a higher epoch exists (a pull asked for one):
+    one ops event and a peer probe in the background, at most once every
+    PROBE_REQUEST_MIN_SECONDS per box. Never fences by itself."""
+    key = str(base_dir)
+    moment = time.monotonic()
+    if moment - _PROBE_REQUESTED.get(key, float("-inf")) < PROBE_REQUEST_MIN_SECONDS:
+        return False
+    _PROBE_REQUESTED[key] = moment
+    _ops_event(base_dir, {"event": "higher_epoch_seen", "reason": reason})
+    try:
+        if peer_settings() is None:
+            return False
+    except journal.ReplicationConfigError:
+        return False
+
+    def run() -> None:
+        with contextlib.suppress(Exception):
+            probe_peers(base_dir)
+
+    threading.Thread(target=run, name="replication-probe", daemon=True).start()
+    return True
+
+
+def _print_steps(steps: list[str]) -> None:
+    for number, step in enumerate(steps, start=1):
+        print(f"  {number}. {step}")
+
+
 def main(argv: list[str] | None = None) -> int:
+    """python -m object_replication <leave|promote|fence|rejoin|status>: the
+    same acts as the admin routes, for a box whose server is down."""
     import argparse
     import sys
 
@@ -1929,7 +2750,69 @@ def main(argv: list[str] | None = None) -> int:
     leave.add_argument("--base-dir", required=True, help="the box's data directory")
     leave.add_argument("--yes", action="store_true",
                        help="do it (without it, only say what would happen)")
+    promote_cmd = commands.add_parser(
+        "promote", help="make this follower the primary of the next epoch (a person's act)")
+    promote_cmd.add_argument("--base-dir", required=True)
+    promote_cmd.add_argument("--expected-epoch", type=int, required=True,
+                             help="the follower's epoch now (status shows it)")
+    promote_cmd.add_argument("--primary-is-stopped", action="store_true",
+                             help="you have stopped or cut off the old primary")
+    promote_cmd.add_argument("--force", action="store_true",
+                             help="promote a follower that is diverged (after looking)")
+    fence_cmd = commands.add_parser("fence", help="fence this old primary by hand")
+    fence_cmd.add_argument("--base-dir", required=True)
+    fence_cmd.add_argument("--epoch", type=int, required=True, help="the new primary's epoch")
+    fence_cmd.add_argument("--primary", required=True, help="the new primary's base URL")
+    fence_cmd.add_argument("--started-after-seq", type=int, required=True,
+                           help="the seq the new primary's epoch started after")
+    fence_cmd.add_argument("--chain", default=None,
+                           help="the new primary's epoch_chain (its status shows it)")
+    rejoin_cmd = commands.add_parser(
+        "rejoin", help="make this fenced box (or a follower) follow the new primary")
+    rejoin_cmd.add_argument("--base-dir", required=True)
+    rejoin_cmd.add_argument("--primary", required=True)
+    rejoin_cmd.add_argument("--force", action="store_true",
+                            help="rejoin although the set-aside is not exact (after looking)")
+    status_cmd = commands.add_parser("status", help="say what replication/state.json says")
+    status_cmd.add_argument("--base-dir", required=True)
     args = parser.parse_args(argv)
+    if args.command == "status":
+        role = stored_role(args.base_dir)
+        if role == ROLE_UNREADABLE:
+            print(unreadable_hint(args.base_dir), file=sys.stderr)
+            return 2
+        state = _state_or_empty(args.base_dir)
+        follower = read_follower_state(args.base_dir) or {}
+        print(json.dumps({"state": state, "follower": {
+            key: follower.get(key) for key in ("state", "primary", "epoch", "seq", "chain",
+                                               "last_ok_at", "last_error")}},
+            indent=2, sort_keys=True))
+        return 0
+    if args.command in ("promote", "fence", "rejoin"):
+        try:
+            if args.command == "promote":
+                result = promote(args.base_dir, expected_epoch=args.expected_epoch,
+                                 primary_is_stopped=bool(args.primary_is_stopped),
+                                 force=bool(args.force))
+                print(f"promoted: primary of epoch {result['epoch']}, continuing after entry "
+                      f"{result['started_after_seq']} (chain {result['chain']}). Next:")
+                _print_steps(result["next_steps"])
+            elif args.command == "fence":
+                result = fence(args.base_dir, epoch=args.epoch, primary=args.primary,
+                               started_after_seq=args.started_after_seq, chain=args.chain)
+                aside = result.get("set_aside") or {}
+                print(f"fenced by {args.primary} (epoch {args.epoch}); set aside "
+                      f"{aside.get('count')} entr(y/ies) in {aside.get('file')}"
+                      + ("" if aside.get("exact") else
+                         f"; NOT EXACT: {'; '.join(aside.get('problems') or [])}"))
+            else:
+                result = rejoin(args.base_dir, args.primary, force=bool(args.force))
+                print(f"rejoined: a follower of {result['primary']}. Next:")
+                _print_steps(result["next_steps"])
+        except (PromotionRefused, ValueError, journal.ReplicationError) as exc:
+            print(f"{args.command} refused: {exc}", file=sys.stderr)
+            return 2
+        return 0
     role = stored_role(args.base_dir)
     if not args.yes:
         print(f"{args.base_dir} is {role or 'not replicating'}. With --yes it leaves "
