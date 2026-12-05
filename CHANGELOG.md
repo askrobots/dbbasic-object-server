@@ -43,7 +43,7 @@ field. It also refuses the setting on the field that says who owns a
 record, and on a status that locks the record once set: a customer could
 otherwise have created an order already "approved" that staff could no
 longer correct (found in a security review before release). Found by a
-simulated bakery. (7c88750, 4c919ea, 8748784, c27b86a)
+simulated bakery. (cb10843, ce6df11, 88e8444, 92539ab)
 
 ### A pickup date can be kept out of the past without code
 
@@ -57,8 +57,8 @@ orders is not refused for their dates, though a fixed day still applies
 to it. After about 7pm US Eastern the UTC date is already tomorrow, so a
 shop that takes same-day evening orders should write `"today-1"`. A
 limit the server cannot read is refused when the schema is saved, naming
-the field. Found by a simulated bakery. (7c88750, 4c919ea, 8748784,
-c27b86a)
+the field. Found by a simulated bakery. (cb10843, ce6df11, 88e8444,
+92539ab)
 
 ### The guide shows how to cap a number and a text length
 
@@ -66,7 +66,7 @@ A 26-digit deposit and a 40,000-character name were accepted because the
 schema set no upper limit. The limits already existed (`max` and
 `max_length`); the first guide a new author reads never showed them. It
 now does, in one example with the date limit and the deposit rule.
-(4c919ea)
+(ce6df11)
 
 ### The docs say which permission a routed page needs
 
