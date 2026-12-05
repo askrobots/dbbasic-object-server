@@ -139,6 +139,8 @@ PINNED_TOKEN_RAW_WRITES = {
 PINNED_PATH_CALLERS = {
     "object_replication_journal.py:replay_into": "replay into another directory",
     "object_replication_journal.py:collection_digest": "read",
+    "object_replication.py:_make_durable": "fsync only: a follower's rows before its position",
+    "object_replication.py:local_data_streams": "read: does the box hold rows before following",
     "object_server.py:_require_healthy_dns_names": "read: checks dns_names is intact before trusting it",
 }
 
