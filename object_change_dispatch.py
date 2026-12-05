@@ -209,7 +209,13 @@ def dispatch_pending(
     dispatched_pairs = _load_markers(marker_path)
 
     max_ts = cursor
+    import object_replication
+
     for change in fresh:
+        # A box fenced (or demoted) while this pass runs dispatches nothing
+        # more; the cursor stays before the change not dispatched.
+        if not object_replication.may_react(base_dir):
+            break
         # Per-entry isolation: a malformed change or a handler exception
         # must never stop the rest of the batch or prevent the cursor from
         # advancing past everything that DID work.

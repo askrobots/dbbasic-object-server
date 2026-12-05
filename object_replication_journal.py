@@ -1469,7 +1469,7 @@ def start_promoted_epoch(base_dir: Path | str, *, epoch: int, after_seq: int, ch
             epoch_chain=chain, epoch_reason=PROMOTE_REASON,
             epoch_floors={str(k): int(v) for k, v in (floors or {}).items()},
             promotion={"step": PROMOTION_STEP_REACTIONS, "at": at, "old_primary": old_primary,
-                       "after_seq": after_seq})
+                       "after_seq": after_seq, "row_reactions": ROW_REACTIONS_HELD})
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         view.settled.clear()
@@ -1491,6 +1491,35 @@ def finish_promotion(base_dir: Path | str) -> dict[str, Any]:
         if not isinstance(promoted, dict) or promoted.get("step") == "done":
             return dict(state)
         new_state = {**state, "promotion": {**promoted, "step": "done"}}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
+
+
+ROW_REACTIONS_HELD = "held"
+ROW_REACTIONS_RUNNING = "running"
+
+
+def row_reactions_held(state: Mapping[str, Any] | None) -> bool:
+    """A promoted box's mail, connector and timed-transition passes wait
+    for a person (release_row_reactions): they act on a row's state, which
+    may be behind the old primary's."""
+    promoted = (state or {}).get("promotion")
+    return isinstance(promoted, dict) and promoted.get("row_reactions") == ROW_REACTIONS_HELD
+
+
+def release_row_reactions(base_dir: Path | str, at: str) -> dict[str, Any]:
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or state["role"] != ROLE_PRIMARY:
+            raise ReplicationError("only a promoted primary holds its row reactions")
+        promoted = state.get("promotion")
+        if not row_reactions_held(state):
+            return dict(state)
+        new_state = {**state, "promotion": {**promoted, "row_reactions": ROW_REACTIONS_RUNNING,
+                                            "row_reactions_released_at": at}}
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         return dict(new_state)

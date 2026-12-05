@@ -1649,7 +1649,13 @@ def process_email_outbox(*, base_dir: Path | str = "data") -> dict | None:
     sender = object_email.sender_for(config)
     attempted = sent = dead = rate_limited = 0
 
+    import object_replication
+
     for record in due[:config.batch_size]:
+        # Asked before every message: a box fenced while this pass runs
+        # sends nothing more (the rows are the new primary's to send).
+        if not object_replication.may_react(base_dir, row_state=True):
+            break
         if window["sent_count"] >= config.rate_limit:
             rate_limited += 1
             continue  # left `queued`; a scheduling skip is not a delivery attempt
@@ -2228,26 +2234,38 @@ def process_connectors(*, base_dir: Path | str = "data") -> dict | None:
 
 # --- Main ---
 
+def _may_react(base_dir, *, row_state: bool = False) -> bool:
+    """Before each reaction pass: is this box still the primary (a person
+    may have fenced it while the last pass ran), and, for mail, connectors
+    and timed transitions, has a promotion's hold been released?"""
+    import object_replication
+
+    return object_replication.may_react(base_dir, row_state=row_state)
+
+
 def _primary_passes(base_dir, runtime, loop: "DaemonLoop") -> float:
     """Every pass, in order: a primary, or a box with replication off. This
     is the loop body main() ran before followers existed, moved here
     unchanged so a test can pin it (tests/test_replication_daemon.py).
     Returns the moment main() sleeps from, as before."""
     if runtime is not None:
-        try:
-            process_scheduler(runtime)
-        except Exception as e:
-            log(f"Scheduler error: {e}", 'ERROR')
+        if _may_react(base_dir):
+            try:
+                process_scheduler(runtime)
+            except Exception as e:
+                log(f"Scheduler error: {e}", 'ERROR')
 
-        try:
-            process_queue(runtime)
-        except Exception as e:
-            log(f"Queue error: {e}", 'ERROR')
+        if _may_react(base_dir):
+            try:
+                process_queue(runtime)
+            except Exception as e:
+                log(f"Queue error: {e}", 'ERROR')
 
-        try:
-            process_events(runtime)
-        except Exception as e:
-            log(f"Events error: {e}", 'ERROR')
+        if _may_react(base_dir):
+            try:
+                process_events(runtime)
+            except Exception as e:
+                log(f"Events error: {e}", 'ERROR')
 
     try:
         cleanup_ratelimit(base_dir=base_dir)
@@ -2264,10 +2282,11 @@ def _primary_passes(base_dir, runtime, loop: "DaemonLoop") -> float:
     except Exception as e:
         log(f"Replication prune error: {e}", 'ERROR')
 
-    try:
-        process_stale_transitions(base_dir=base_dir)
-    except Exception as e:
-        log(f"Auto-transition error: {e}", 'ERROR')
+    if _may_react(base_dir, row_state=True):
+        try:
+            process_stale_transitions(base_dir=base_dir)
+        except Exception as e:
+            log(f"Auto-transition error: {e}", 'ERROR')
 
     try:
         process_rollups(base_dir=base_dir)
@@ -2279,25 +2298,29 @@ def _primary_passes(base_dir, runtime, loop: "DaemonLoop") -> float:
     except Exception as e:
         log(f"Materialize error: {e}", 'ERROR')
 
-    try:
-        process_notifications(base_dir=base_dir)
-    except Exception as e:
-        log(f"Notify error: {e}", 'ERROR')
+    if _may_react(base_dir):
+        try:
+            process_notifications(base_dir=base_dir)
+        except Exception as e:
+            log(f"Notify error: {e}", 'ERROR')
 
-    try:
-        object_change_dispatch.dispatch_pending(base_dir=base_dir)
-    except Exception as e:
-        log(f"Change dispatch error: {e}", 'ERROR')
+    if _may_react(base_dir):
+        try:
+            object_change_dispatch.dispatch_pending(base_dir=base_dir)
+        except Exception as e:
+            log(f"Change dispatch error: {e}", 'ERROR')
 
-    try:
-        process_email_outbox(base_dir=base_dir)
-    except Exception as e:
-        log(f"Email error: {e}", 'ERROR')
+    if _may_react(base_dir, row_state=True):
+        try:
+            process_email_outbox(base_dir=base_dir)
+        except Exception as e:
+            log(f"Email error: {e}", 'ERROR')
 
-    try:
-        process_connectors(base_dir=base_dir)
-    except Exception as e:
-        log(f"Connectors error: {e}", 'ERROR')
+    if _may_react(base_dir, row_state=True):
+        try:
+            process_connectors(base_dir=base_dir)
+        except Exception as e:
+            log(f"Connectors error: {e}", 'ERROR')
 
     try:
         process_analytics_retention(base_dir=base_dir)

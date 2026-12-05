@@ -1880,6 +1880,10 @@ def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str,
                           set_aside=role_state.get("set_aside"))
         if isinstance(role_state.get("promotion"), dict):
             answer["promotion"] = role_state["promotion"]
+        if role == journal.ROLE_PRIMARY:
+            answer["row_reactions"] = (journal.ROW_REACTIONS_HELD
+                                       if journal.row_reactions_held(role_state)
+                                       else journal.ROW_REACTIONS_RUNNING)
         return answer
     state = read_follower_state(base_dir) or _fresh_state(primary_url())
     seq, head = state.get("seq"), state.get("primary_head_seq")
@@ -2332,6 +2336,11 @@ def promote_next_steps(base_dir: Path | str) -> list[str]:
             "and daemon",
             "restart its server and daemon: they take writes and run reactions from then on",
             "point the public name at this box",
+            "mail, connectors and timed transitions stay held: they act on a row's state, and a "
+            "'sent' mark the old primary wrote may not have arrived. Compare the queued mail "
+            "with the old primary's set-aside (or its mail log) when you can, mark what was "
+            "already sent, then run `python -m object_replication release-reactions "
+            "--base-dir <data dir> --set-aside-checked`",
             "if the old primary comes back, it is fenced by its peer probe (or run `python -m "
             "object_replication fence` there); then rejoin it as a follower of this box"]
 
@@ -2561,6 +2570,7 @@ def _promotion_answer(base_dir: Path | str, state: Mapping[str, Any]) -> dict[st
             "started_after_seq": state.get("epoch_started_after_seq"),
             "chain": state.get("epoch_chain"), "old_primary": promoted.get("old_primary"),
             "floors": dict(state.get("epoch_floors") or {}),
+            "row_reactions": promoted.get("row_reactions") or journal.ROW_REACTIONS_RUNNING,
             "next_steps": promote_next_steps(base_dir)}
 
 
@@ -3062,6 +3072,34 @@ def _print_steps(steps: list[str]) -> None:
         print(f"  {number}. {step}")
 
 
+def may_react(base_dir: Path | str, *, row_state: bool = False) -> bool:
+    """Whether the daemon may run a reaction now. Asked before each pass and
+    before each message or handler, so a box fenced (or promoted, or rejoined)
+    while a pass runs stops at the next item. ``row_state``: mail, connectors
+    and timed transitions, which a promoted box holds until a person
+    releases them (release_row_reactions)."""
+    try:
+        mode, _why = daemon_mode(base_dir)
+        if mode != MODE_PRIMARY:
+            return False
+        if row_state and stored_role(base_dir) is not None:
+            return not journal.row_reactions_held(_state_or_empty(base_dir))
+        return True
+    except Exception:  # noqa: BLE001 - when in doubt, no reaction
+        return False
+
+
+def release_row_reactions(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
+    """A person has compared the promoted box's queued mail (and connector
+    work) with what the old primary did: start those passes."""
+    moment = time.time() if now is None else now
+    state = journal.release_row_reactions(base_dir, _utc(moment))
+    _ops_event(base_dir, {"event": "row_reactions_released", "epoch": state.get("epoch")})
+    return {"role": state.get("role"), "epoch": state.get("epoch"),
+            "row_reactions": journal.ROW_REACTIONS_HELD if journal.row_reactions_held(state)
+            else journal.ROW_REACTIONS_RUNNING}
+
+
 def main(argv: list[str] | None = None) -> int:
     """python -m object_replication <leave|promote|fence|rejoin|status>: the
     same acts as the admin routes, for a box whose server is down."""
@@ -3101,6 +3139,11 @@ def main(argv: list[str] | None = None) -> int:
     rejoin_cmd.add_argument("--primary", required=True)
     rejoin_cmd.add_argument("--force", action="store_true",
                             help="rejoin although the set-aside is not exact (after looking)")
+    release_cmd = commands.add_parser(
+        "release-reactions", help="start mail, connectors and timed transitions on a promoted box")
+    release_cmd.add_argument("--base-dir", required=True)
+    release_cmd.add_argument("--set-aside-checked", action="store_true",
+                             help="you compared the queued mail with what the old primary sent")
     status_cmd = commands.add_parser("status", help="say what replication/state.json says")
     status_cmd.add_argument("--base-dir", required=True)
     args = parser.parse_args(argv)
@@ -3115,6 +3158,19 @@ def main(argv: list[str] | None = None) -> int:
             key: follower.get(key) for key in ("state", "primary", "epoch", "seq", "chain",
                                                "last_ok_at", "last_error")}},
             indent=2, sort_keys=True))
+        return 0
+    if args.command == "release-reactions":
+        if not args.set_aside_checked:
+            print("say --set-aside-checked: mail queued on this box may already have been sent "
+                  "by the old primary (its 'sent' mark may be in the set-aside); look first",
+                  file=sys.stderr)
+            return 1
+        try:
+            result = release_row_reactions(args.base_dir)
+        except journal.ReplicationError as exc:
+            print(f"release-reactions refused: {exc}", file=sys.stderr)
+            return 2
+        print(f"row reactions {result['row_reactions']} on epoch {result['epoch']}")
         return 0
     if args.command in ("promote", "fence", "rejoin"):
         try:

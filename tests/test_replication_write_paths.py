@@ -141,6 +141,10 @@ PINNED_PATH_CALLERS = {
     "object_replication_journal.py:collection_digest": "read",
     "object_replication.py:_make_durable": "fsync only: a follower's rows before its position",
     "object_replication.py:local_data_streams": "read: does the box hold rows before following",
+    "object_replication.py:_rows_removed_by": "read: the rows a prune entry of an open batch "
+                                             "removes, kept to undo it at promotion",
+    "object_replication.py:_keep_replicated_files": "read: copied aside before a forced rejoin's "
+                                                    "reseed",
     "object_server.py:_require_healthy_dns_names": "read: checks dns_names is intact before trusting it",
 }
 
