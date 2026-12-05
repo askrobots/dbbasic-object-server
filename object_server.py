@@ -17827,10 +17827,34 @@ def _device_token_credential(headers: dict[str, str]) -> str | None:
     return token
 
 
-# "ddt_" at the start of the header or of a credential inside it (after
-# space, ':', '=' or ','), in any case. Not anywhere: a session token or
-# API key that happens to contain "ddt_" in its middle is not a device token.
-_DEVICE_TOKEN_MENTION_RE = re.compile(r"(?:^|[\s:=,])ddt_", re.IGNORECASE)
+def _own_secret_mention_re(prefix: str) -> re.Pattern[str]:
+    """Where a header or a bearer token carries one of this box's own
+    prefixed secrets (ddt_, drk_), in any case:
+
+      * the prefix at the start, or after any character a token cannot
+        hold: a space, ':', '=', ',', but also a quote, a bracket, ';'.
+        (It used to be only the first four, so `Bearer "ddt_..."` was read
+        as some other bearer token and sent to the identity source.)
+      * a WHOLE secret (the prefix and its 32 characters) anywhere at all,
+        so `xddt_...` does not carry one out either.
+
+    Not the bare prefix anywhere: sessions and API keys are random
+    URL-safe text, where "ddt_" turns up in the middle of about one in
+    50,000. Those must keep working, so inside a token only a whole secret
+    counts."""
+    return re.compile(rf"(?<![A-Za-z0-9_-]){prefix}|{prefix}[a-z2-7]{{32}}", re.IGNORECASE)
+
+
+_DEVICE_TOKEN_MENTION_RE = _own_secret_mention_re("ddt_")
+
+
+def _carries_own_secret(headers: dict[str, str]) -> bool:
+    """True when the Authorization header is, wraps or contains a device
+    token or a replication key (see _own_secret_mention_re), as written or
+    inside Basic. Such a header never leaves the box, whatever else it
+    looks like."""
+    return (_authorization_mentions(headers, _DEVICE_TOKEN_MENTION_RE)
+            or _authorization_mentions(headers, _REPLICATION_KEY_MENTION_RE))
 
 
 def _authorization_mentions_device_token(headers: dict[str, str]) -> bool:
@@ -18028,9 +18052,7 @@ _REPLICATION_ADMIN_ROUTES = frozenset({"digest", "status"})
 _REPLICATION_NUMBER_RE = re.compile(r"[0-9]{1,18}")
 _REPLICATION_CHAIN_RE = re.compile(r"[0-9a-f]{64}")
 _REPLICATION_STREAM_RE = re.compile(r"@device_tokens|[A-Za-z0-9_]{1,64}")
-# "drk_" at the start of the header or of a credential inside it, in any
-# case (as _DEVICE_TOKEN_MENTION_RE reads "ddt_").
-_REPLICATION_KEY_MENTION_RE = re.compile(r"(?:^|[\s:=,])drk_", re.IGNORECASE)
+_REPLICATION_KEY_MENTION_RE = _own_secret_mention_re("drk_")
 
 
 class ReplicationKeyRefused(Exception):
@@ -18547,7 +18569,8 @@ def _identity_source_principal(
     token = _authorization_token(headers) or ""
     if (token.startswith(object_api_keys.TOKEN_PREFIX)
             or object_device_tokens.looks_like_device_token(token)
-            or object_replication_keys.looks_like_replication_key(token)):
+            or object_replication_keys.looks_like_replication_key(token)
+            or _carries_own_secret(headers)):
         # This box's own credential shape, valid or not (an unknown or
         # revoked key, device token or replication key): it never leaves
         # the box.
@@ -18830,7 +18853,8 @@ async def _prewarm_identity_sources(headers: dict[str, str]) -> bool:
         return True
     if (token.startswith(object_api_keys.TOKEN_PREFIX)
             or object_device_tokens.looks_like_device_token(token)
-            or object_replication_keys.looks_like_replication_key(token)):
+            or object_replication_keys.looks_like_replication_key(token)
+            or _carries_own_secret(headers)):
         return True
 
     def _warm() -> bool:

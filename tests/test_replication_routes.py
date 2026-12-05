@@ -17,6 +17,7 @@ In process, over ASGI. Nothing uses the network.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -748,6 +749,55 @@ def test_a_drk_key_is_never_forwarded_or_looked_up_as_a_session(box, monkeypatch
     assert source.calls == []
     assert not any(object_replication_keys.looks_like_replication_key(t) for t in session_lookups)
     assert object_server._identity_source_principal(dict(bearer(key))) is None
+
+
+WRAPPERS = ['"{}"', "'{}'", "<{}>", ";{}", "({})", "[{}]", "{{{}}}", "x{}", "session{}tail",
+            "`{}`", "\\{}", "/{}", "|{}", "+{}", ".{}", "%22{}%22", "Bearer {}", "a b {}"]
+
+
+@pytest.mark.parametrize("prefix", ["drk_", "ddt_"])
+def test_a_wrapped_key_or_device_token_is_never_forwarded(box, monkeypatch, prefix):
+    """`Bearer "drk_..."` (quotes from a config file, a templating slip)
+    used to pass as some other bearer token and reach the identity source
+    with the whole secret in it. Every wrapper, both prefixes, upper case
+    too, as Bearer and inside Basic."""
+    if prefix == "drk_":
+        secret = key_for("notes")
+    else:
+        secret = object_device_tokens.issue_token("den.example.net", "", base_dir=box)[1]
+    source = RecordingSource()
+    monkeypatch.setattr(object_identity_sources, "configured_sources", lambda: (source,))
+    assert request("/identity", headers=bearer("upstream-token"))[2]["subject"]["user_id"] == "41"
+    source.calls.clear()
+    for wrapper in WRAPPERS:
+        for value in (secret, secret.upper()):
+            wrapped = wrapper.format(value)
+            for headers in (bearer(wrapped), [("authorization", f"Token {wrapped}")],
+                            [("authorization", f"Basic {b64('u:' + wrapped)}")]):
+                for path in ("/identity", "/replication/status", "/objects/probe_dyn"):
+                    status = raw_request(path, headers=headers)[0]
+                    assert source.calls == [], (wrapper, path, status)
+                    if value == secret:  # the real secret, in any wrapper, is refused outright
+                        assert status in (401, 429), (wrapper, path, status)
+                # and the lookups refuse it by themselves, without the entry check
+                plain = dict(headers)
+                assert object_server._identity_source_principal(plain) is None, wrapper
+                assert asyncio.run(object_server._prewarm_identity_sources(plain)) is True
+                assert source.calls == [], wrapper
+
+
+def test_a_session_that_happens_to_contain_a_prefix_still_works(box, monkeypatch):
+    """Sessions and API keys are random URL-safe text; "drk_" or "ddt_"
+    turns up inside some of them. Only a whole secret inside a token counts,
+    so these are ordinary tokens: looked up, and forwarded like any other."""
+    source = RecordingSource()
+    monkeypatch.setattr(object_identity_sources, "configured_sources", lambda: (source,))
+    for token in ("abcdrk_" + "Q" * 30 + "-x", "Zddt_9" + "k" * 20, "xx-DRK_yy_ddT_zz",
+                  "a_drk_" + "a" * 31, "9ddt_" + "b" * 31 + "!"):
+        source.calls.clear()
+        status, _, payload = request("/identity", headers=bearer(token))
+        assert status == 200 and payload["subject"]["user_id"] == "41", token
+        assert source.calls, token
 
 
 def test_the_websocket_refuses_a_drk_key(box):
