@@ -1439,7 +1439,11 @@ def write_checkpoint(base_dir: Path | str, stream: str) -> dict[str, Any] | None
 
 def checkpoint_stream(base_dir: Path | str, stream: str, *,
                       roots: Iterable[Path] | None = None) -> dict[str, Any] | None:
-    """Settle ``stream`` under its own lock, then write a checkpoint there."""
+    """Settle ``stream`` under its own lock, then write a checkpoint there.
+    Works whether or not this process journals the stream (prune pins from
+    the journal, not from the environment)."""
+    if stream.startswith("@") and stream != DEVICE_TOKENS_STREAM:
+        raise ReplicationError(f"{stream} is not a stream that can be settled")
     if stream == DEVICE_TOKENS_STREAM:
         import object_device_tokens
 
@@ -1596,7 +1600,10 @@ def _prune_plan(base_dir: Path | str, view: _View) -> dict[str, Any]:
     floor = int(state["epoch_started_after_seq"])
     pins: dict[str, int] = {}
     if want:
-        for stream in sorted(replicated_streams()):
+        # Every stream the journal holds, whatever this process's
+        # DBBASIC_REPLICATION_COLLECTIONS says (the daemon's may differ from
+        # the server's that wrote them).
+        for stream in sorted(_journal_streams(base_dir, view, segments)):
             entry = _newest_for(base_dir, view, stream, floor)
             if entry is None or entry.get("kind") == KIND_SETTLED:
                 continue
@@ -1621,6 +1628,24 @@ def _prune_plan(base_dir: Path | str, view: _View) -> dict[str, Any]:
         blocked_by = sorted(stream for stream, pin in pins.items() if pin <= last_wanted)
     return {"status": "ok", "delete": delete, "blocked_by": blocked_by, "bytes": total,
             "pins": pins}
+
+
+def _journal_streams(base_dir: Path | str, view: _View, segments: list[Path]) -> set[str]:
+    """The streams with an entry in the journal: the index's (sealed
+    segments) and the active segment's. Epoch markers are not a stream
+    anything settles. Journal lock held."""
+    streams = set(_load_index(base_dir, view, segments)["streams"])
+    if view.segment is not None:
+        for line in _iter_lines_backward(view.segment, view.end):
+            at = line.rfind(b'"stream":')
+            if at < 0:
+                raise JournalCorruptError(f"journal line in {view.segment.name} is not an entry")
+            try:
+                streams.add(json.loads(line[at + 9:-1].decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                streams.add(str(_parse_or_fail(line, view.segment).get("stream")))
+    streams.discard(EPOCH_STREAM)
+    return streams
 
 
 def prune(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[str, Any]:

@@ -4593,12 +4593,14 @@ def _persist_write(
 
 
 def _journal_settle(collection: str, path: Path, *, base_dir: Path | str,
-                    roots: Iterable[Path] | None) -> str:
+                    roots: Iterable[Path] | None, force: bool = False) -> str:
     """Settle the collection's newest unsettled batch. Records lock held.
+    ``force``: even when this process does not journal the collection (a
+    prune checkpointing what the journal holds).
 
     If appending a compensation fails, this raises and nothing is marked
     settled: the write is refused and the next settle tries again."""
-    if not object_replication_journal.is_replicated(collection):
+    if not force and not object_replication_journal.is_replicated(collection):
         return "off"
     entry = object_replication_journal.newest_unsettled(base_dir, collection)
     # A restore that died part way is finished here too, not only at the
@@ -4619,12 +4621,12 @@ def journal_checkpoint(collection: str, *, base_dir: Path | str = DEFAULT_DATA_D
                        roots: Iterable[Path] | None = None) -> dict[str, Any] | None:
     """object_replication_journal.checkpoint_stream: settle, then write a
     checkpoint, both under the records lock (so nothing for the collection
-    is appended between)."""
-    if not object_replication_journal.is_replicated(collection):
+    is appended between). Whether or not this process journals it."""
+    if not object_replication_journal.enabled():
         return None
     path = collection_records_file(collection, base_dir=base_dir)
     with _records_file_lock(path):
-        outcome = _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+        outcome = _journal_settle(collection, path, base_dir=base_dir, roots=roots, force=True)
         if outcome == "diverged":
             # Never checkpoint over a divergence: it would hide it from every
             # later settle. It stays reported, and its segment stays.

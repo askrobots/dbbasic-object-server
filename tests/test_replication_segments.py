@@ -738,3 +738,32 @@ def test_prune_never_checkpoints_over_a_divergence(tmp_path, replicated, monkeyp
     _hand_edit(data, "n1", "hand", "a")
     result = journal.prune(data)
     assert result["checkpointed"] == ["notes"] and not oldest.exists()
+
+
+def test_prune_pins_what_the_journal_holds_not_what_the_env_names(tmp_path, replicated,
+                                                                  monkeypatch):
+    """Review L3: the daemon's DBBASIC_REPLICATION_COLLECTIONS may differ
+    from the server's that wrote the journal. A stream the daemon does not
+    name still pins its unsettled batch, and is settled and checkpointed."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
+    _crash_child(data, 'object_records.update_collection_record("notes", "n1", '
+                       '{"title": "lost"}, base_dir=data)')
+    oldest = journal._segments(data)[0]
+    _fill(data, "tags", 40)
+    monkeypatch.setenv(journal.COLLECTIONS_ENV, "tags")  # the daemon does not name notes
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
+    journal.forget()
+    real = journal.checkpoint_stream
+    monkeypatch.setattr(journal, "checkpoint_stream",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("busy")))
+    result = journal.prune(data)
+    assert result["pinned_by"] == ["notes"] and oldest.exists()
+    monkeypatch.setattr(journal, "checkpoint_stream", real)
+    result = journal.prune(data)
+    assert result["checkpointed"] == ["notes"] and not oldest.exists()
+    notes = [e for e in _entries(data) if e["stream"] == "notes"]
+    assert notes[-2]["body"]["compensates"] == 2 and notes[-1]["kind"] == "settled"
+    monkeypatch.setenv(journal.COLLECTIONS_ENV, ALL)
+    journal.forget()
+    assert journal.settle_tail(data, "notes") == "none"

@@ -621,9 +621,9 @@ def _settle_batch(path: Path, entry: dict, base_dir: Path | str) -> str:
     return outcome
 
 
-def _settle_locked(path: Path, base_dir: Path | str) -> str:
+def _settle_locked(path: Path, base_dir: Path | str, *, force: bool = False) -> str:
     journal = object_replication_journal
-    if not journal.is_replicated(STREAM):
+    if not force and not journal.is_replicated(STREAM):
         return "off"
     entry = journal.newest_unsettled(base_dir, STREAM)
     if journal.finish_restore_if_flagged(base_dir):
@@ -646,12 +646,13 @@ def journal_settle(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> str:
 
 
 def journal_checkpoint(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> dict | None:
-    """object_replication_journal.checkpoint_stream for the token store."""
-    if not object_replication_journal.is_replicated(STREAM):
+    """object_replication_journal.checkpoint_stream for the token store
+    (whether or not this process journals it)."""
+    if not object_replication_journal.enabled():
         return None
     path = device_tokens_path(base_dir)
     with _write_lock(path):
-        if _settle_locked(path, base_dir) == "diverged":
+        if _settle_locked(path, base_dir, force=True) == "diverged":
             raise object_replication_journal.JournalDivergedError(
                 "@device_tokens: the newest journal batch matches neither side of the store; "
                 "not checkpointed (see the replication ops events)")
