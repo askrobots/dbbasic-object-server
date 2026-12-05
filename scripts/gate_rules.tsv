@@ -1,0 +1,83 @@
+# The push gate's rules: which changed paths turn on which optional lanes.
+# Read by scripts/gate.sh; checked by tests/test_gate_rules.py.
+#
+#   glob <TAB> lanes (comma-separated) <TAB> why
+#
+# Lanes that ALWAYS run and so are not listed here: fast (the whole suite,
+# never a selection), replay, release, and Python 3.10.
+# Optional lanes: 3.14t  linux  replication  (3.13 runs only with --all or
+# --with 3.13; CI covers it). The word "all" turns every lane on.
+#
+# A glob is a shell `case` pattern matched against the whole path from the
+# repository root: `*` also matches `/`. Every glob must match at least one
+# tracked file (the test fails otherwise), so a rename cannot silently turn a
+# lane off: it fails the suite until this table is fixed.
+
+# --- everything: the gate itself, CI, packaging, the shared runners, the image
+scripts/gate.sh	all	the gate itself
+scripts/gate_rules.tsv	all	the gate's rules
+tests/test_gate_rules.py	all	the test of the gate's rules
+.github/workflows/tests.yml	all	the CI workflow
+pyproject.toml	all	packaging, pytest settings
+scripts/test_fast.sh	all	the runner every suite lane uses
+scripts/test_versions.sh	all	the Python-versions runner
+scripts/ci-image/*	all	the image the versions lane runs in
+Dockerfile	all	the image the linux, replication and release lanes build
+tests/conftest.py	all	fixtures every test uses
+
+# --- linux: the sandbox, the launcher, execution and the worker pool
+object_sandbox*	linux,3.14t	sandbox and launcher
+object_execution.py	linux,3.14t	execution
+object_worker_pool.py	linux,3.14t	worker pool
+python_object_runtime.py	linux,3.14t	the runtime user code runs in
+object_runtime_helpers.py	linux,3.14t	helpers inside the worker (threading)
+scripts/docker-entrypoint.sh	linux	starts the root launcher in the image
+scripts/test_linux_sandbox.sh	linux	the linux lane's runner
+tests/linux_sandbox/*	linux	the linux lane's test layer
+tests/sandbox_signals.py	linux	how tests signal a sandbox-user worker
+tests/runtime_modes.py	linux	how tests choose the runtime mode
+tests/test_*sandbox*	linux,3.14t	sandbox tests
+tests/test_*worker_pool*	linux,3.14t	worker-pool tests (in the lane's sandbox files)
+tests/test_object_execution.py	linux	execution tests
+tests/test_python_object_runtime.py	linux	runtime tests
+
+# --- replication (PLAN.md section 6, plus what the journal hooks into)
+object_replication*	replication,3.14t	replication
+object_records.py	replication,3.14t	records storage
+object_record_changes.py	replication,3.14t	the change log the journal follows
+object_device_tokens.py	replication,3.14t	device tokens replicate
+object_daemon.py	replication	the daemon is half of a box
+object_packages.py	replication,3.14t	package install writes records
+object_backup.py	replication	restore starts a new epoch
+tests/replication_harness/*	replication	the harness
+scripts/test_replication.sh	replication	the replication lane's runner
+
+# --- 3.14t (free-threaded): logs and rotation, rate limit, and every module
+# that uses threading, fcntl or flock. tests/test_gate_rules.py fails when a
+# top-level module starts using one of those and is not listed here.
+object_logs.py	3.14t	logs and rotation
+object_ops_log.py	3.14t	ops log (lock, rotation)
+object_rate_limit.py	3.14t	rate limit (lock)
+object_server.py	3.14t	uses threads or file locks
+object_api_keys.py	3.14t	uses threads or file locks
+object_backup_schedule.py	3.14t	uses threads or file locks
+object_credentials.py	3.14t	uses threads or file locks
+object_file_changes.py	3.14t	uses threads or file locks
+object_handlers.py	3.14t	uses threads or file locks
+object_identity.py	3.14t	uses threads or file locks
+object_identity_sources.py	3.14t	uses threads or file locks
+object_metrics_history.py	3.14t	uses threads or file locks
+object_namespace.py	3.14t	uses threads or file locks
+object_package_changes.py	3.14t	uses threads or file locks
+object_permission_audit.py	3.14t	uses threads or file locks
+object_permission_store.py	3.14t	uses threads or file locks
+object_schemas.py	3.14t	uses threads or file locks
+object_service_keys.py	3.14t	uses threads or file locks
+object_signup.py	3.14t	uses threads or file locks
+object_source_changes.py	3.14t	uses threads or file locks
+object_state.py	3.14t	uses threads or file locks
+object_user_shares.py	3.14t	uses threads or file locks
+tests/test_object_logs*	3.14t	log tests
+tests/test_*rotation*	3.14t	rotation tests
+tests/test_replication*	3.14t	journal tests
+tests/test_object_records*	3.14t	records storage tests

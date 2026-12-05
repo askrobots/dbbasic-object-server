@@ -151,6 +151,66 @@ amount of data, not the migrations a large old data directory might need. Tests 
 skip with "node not installed" instead of passing silently, so a skipped count that changes between
 machines is that, not a failure.
 
+## Push gate
+
+Before a push, one command runs the lanes above that the change needs and says which it skipped:
+
+```bash
+scripts/gate.sh                  # gate HEAD against github/main (else origin/main)
+scripts/gate.sh --dry-run        # print the plan and stop
+scripts/gate.sh --all            # every lane: before a release tag
+```
+
+It prints the plan first, every lane with `RUN` or `SKIP` and the reason (a skip is never silent),
+runs the lanes one after another, and ends with a table (result, exit status, time and log for each
+lane) and one line: `GATE: PASS <sha>` or `GATE: FAIL <sha> (lanes: ...)`. It exits 0 only if every
+lane it set out to run passed.
+
+| Lane | Runs | When |
+|---|---|---|
+| `fast` | `scripts/test_fast.sh`: the whole suite, never a selection of tests | always |
+| `replay` | `pytest -m conformance tests/test_platform_differential.py` | always |
+| `3.10` | `scripts/test_versions.sh 3.10`, the oldest supported Python (it catches newer syntax) | always |
+| `release` | `scripts/release_gate.sh all` | always |
+| `3.14t` | `scripts/test_versions.sh 3.14t`, free-threaded | the change touches threads, locks, logs, rotation, the worker pool, the sandbox, records storage or the journal |
+| `3.13` | `scripts/test_versions.sh 3.13` | only with `--all` or `--with 3.13` |
+| `linux` | `scripts/test_linux_sandbox.sh all` | the change touches the sandbox, the launcher, execution, the worker pool, the runtime or the image's entrypoint |
+| `replication` | `scripts/test_replication.sh` | the change touches `object_replication*`, `object_records.py`, `object_record_changes.py`, `object_device_tokens.py`, `object_daemon.py`, `object_packages.py`, `object_backup.py`, `tests/replication_harness/` or `scripts/test_replication.sh` |
+
+The whole suite always runs because failures turn up in files nobody touched (a test that compares a
+whole payload breaks when a key is added somewhere else). The exact paths are in one table,
+`scripts/gate_rules.tsv`: a glob, the lanes it turns on, and why. A change to the gate or its rules,
+`.github/workflows/tests.yml`, `pyproject.toml`, `scripts/test_fast.sh`, `scripts/test_versions.sh`,
+`scripts/ci-image/`, the `Dockerfile` or `tests/conftest.py` runs every lane.
+`tests/test_gate_rules.py` checks the table: every glob must match a file that exists (so a rename
+fails the suite instead of silently turning a lane off), every top-level module that uses
+`threading`, `fcntl` or `flock` must be in the `3.14t` rules, and a path with no rule gets only the
+lanes that always run.
+
+**CI is the backstop.** GitHub runs Python 3.10 to 3.14 and 3.14t on every push
+(`.github/workflows/tests.yml`). The gate runs 3.10 here and leaves 3.11 to 3.14 (and 3.14t, when no
+rule asks for it) to CI, so a green gate is not a green matrix: read the CI result after the push.
+CI does not run the `linux`, `replication` or `release` lanes; only the gate does.
+
+| Flag | Meaning |
+|---|---|
+| `--commit REF` | the commit to gate (default `HEAD`) |
+| `--base REF` | what to compare with. Default: the merge-base of the commit and `github/main`, else `origin/main`. With neither ref, or when nothing differs (the commit is already on that main), it stops and asks for `--base` or `--all` instead of choosing lanes from an empty diff |
+| `--all` | run every lane |
+| `--with LANES` | also run these, comma-separated: `3.13`, `3.14t`, `linux`, `replication` |
+| `--keep-going` | run the remaining lanes after a failure (default: stop at the first; the lanes not reached are listed as `NOT-RUN` and the gate fails) |
+| `--logs DIR` | where the logs go (default `build/gate/<sha>/`: one `<lane>.log` each, the lanes' own log directories, and `summary.txt`) |
+| `--allow-dirty` | run with uncommitted changes in the working tree; without it the gate refuses. The summary says so |
+| `--dry-run` | print the plan and stop |
+| `--paths-from FILE` | plan for the paths listed in a file (`-` for stdin) instead of a git diff, and stop |
+
+`fast`, `replay` and `release` test a working tree: this one when the commit is `HEAD`, otherwise a
+clean clone of the commit. The container lanes always make their own clean checkout of the commit.
+Set `PYTHON=` to choose the interpreter for `fast` and `replay`. Lanes run one after another: the
+suite lanes each use every CPU and the Docker lanes share a build cache, so running them side by
+side would make the timings and the flaky-test picture worse for little gain. It works with the
+bash 3.2 that macOS ships.
+
 ## Pull Requests
 
 A useful pull request should include:
