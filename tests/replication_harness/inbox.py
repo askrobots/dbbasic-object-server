@@ -14,7 +14,13 @@ Commands (the JSON argument is the command's parameters):
   import        {"collection", "rows"}   object_import.run_import from a JSON source
   prune         {"collection", "keep_newer_than"}
   sandbox       {"ids": [...]}           a user object writes through a system object
-  check         {"collections": [...]}   journal chain, replay into an empty dir, digests
+  snapshot      {"name", "streams"}      the streams and the journal head, taken exactly
+                                         (every stream's lock, then the journal's)
+  tally         {}                       count journal entries by kind/stream since the
+                                         last tally (entries pruned before it are "missed")
+  check         {"streams": [...]}       journal chain over the kept range; replay from
+                                         every snapshot still in it; read_after says
+                                         "gone" for every snapshot pruned past
 """
 
 from __future__ import annotations
@@ -180,31 +186,119 @@ def cmd_sandbox(args):
     return {"ok": ok, "answers": answers[:5]}
 
 
-def cmd_check(args):
+SNAPSHOTS = Path("/tmp/repl-snapshots")
+TALLY = Path("/tmp/repl-tally.json")
+
+
+def _hold_streams(streams, stack):
+    """Every stream's own lock, in a fixed order (records locks, then the
+    token store's); the journal lock may be taken after these."""
+    import object_device_tokens
+    import object_records
+
+    for name in sorted(s for s in streams if not s.startswith("@")):
+        path = object_records.collection_records_file(name, base_dir=DATA)
+        stack.enter_context(object_records._records_file_lock(path))
+    if "@device_tokens" in streams:
+        stack.enter_context(object_device_tokens._write_lock(
+            object_device_tokens.device_tokens_path(DATA)))
+
+
+def cmd_snapshot(args):
+    import contextlib
+    import shutil
+
     import object_replication_journal as journal
 
-    chain = journal.verify_chain(DATA)
-    target = Path(tempfile.mkdtemp(prefix="repl-replay-")) / "data"
-    replay = journal.replay_into(DATA, target)
-    digests = {}
-    mismatched = []
-    for name in args["collections"]:
-        live = journal.collection_digest(DATA, name)
-        replayed = journal.collection_digest(target, name)
-        digests[name] = {"live": live, "replayed": replayed}
-        if live != replayed:
-            mismatched.append(name)
-    seqs = [entry["seq"] for _line, entry in journal.read_entries(DATA)]
-    gapless = seqs == list(range(1, len(seqs) + 1))
-    kinds = {}
+    where = SNAPSHOTS / args["name"]
+    shutil.rmtree(where, ignore_errors=True)
+    where.mkdir(parents=True)
+    with contextlib.ExitStack() as stack:
+        _hold_streams(args["streams"], stack)
+        head = journal.head(DATA)
+        state = journal.read_state(DATA) or {"epoch": 1}
+        if (DATA / "collections").is_dir():
+            for name in args["streams"]:
+                source = DATA / "collections" / name
+                if source.is_dir():
+                    shutil.copytree(source, where / "collections" / name)
+        tokens = DATA / "identity" / "device_tokens.tsv"
+        if tokens.exists():
+            (where / "identity").mkdir()
+            shutil.copy2(tokens, where / "identity" / "device_tokens.tsv")
+    meta = {"seq": head["seq"], "hash": head["hash"], "epoch": state["epoch"]}
+    (where / "meta.json").write_text(json.dumps(meta))
+    return {"ok": True, **meta}
+
+
+def cmd_tally(args):
+    import object_replication_journal as journal
+
+    tally = json.loads(TALLY.read_text()) if TALLY.exists() else {"seq": 0, "kinds": {},
+                                                                    "missed": 0}
+    last = tally["seq"]
     for _line, entry in journal.read_entries(DATA):
+        if entry["seq"] <= last:
+            continue
+        if entry["seq"] != last + 1:
+            tally["missed"] += entry["seq"] - last - 1
         key = "%s/%s" % (entry["kind"], entry["stream"])
-        kinds[key] = kinds.get(key, 0) + 1
-    empty = [name for name in args["collections"] if digests[name]["live"]["count"] == 0]
-    return {"ok": not mismatched and gapless and not empty, "chain": chain, "gapless": gapless,
-            "mismatched": mismatched, "empty": empty, "replayed": replay["collections"],
-            "entries_by_kind": kinds,
-            "counts": {name: d["live"]["count"] for name, d in digests.items()}}
+        tally["kinds"][key] = tally["kinds"].get(key, 0) + 1
+        last = entry["seq"]
+    tally["seq"] = last
+    TALLY.write_text(json.dumps(tally))
+    return {"ok": True, **tally}
+
+
+def cmd_check(args):
+    import contextlib
+    import shutil
+
+    import object_replication_journal as journal
+
+    streams = args["streams"]
+    copy = Path(tempfile.mkdtemp(prefix="repl-journal-")) / "data"
+    live = {}
+    with contextlib.ExitStack() as stack:
+        _hold_streams(streams, stack)
+        with journal._journal_lock(DATA):
+            shutil.copytree(DATA / "replication", copy / "replication",
+                            ignore=shutil.ignore_patterns("*.lock"))
+        for name in streams:
+            live[name] = journal.stream_digest(DATA, name)
+    chain = journal.verify_chain(copy)
+    bounds = journal.bounds(copy)
+    seqs = [entry["seq"] for _line, entry in journal.read_entries(copy)]
+    gapless = seqs == list(range(bounds["oldest_seq"], bounds["head_seq"] + 1))
+    kept, gone, mismatched, errors = [], [], [], []
+    snapshots = sorted(SNAPSHOTS.iterdir()) if SNAPSHOTS.exists() else []
+    if bounds["oldest_seq"] == 1:
+        snapshots.append(None)  # nothing pruned: from empty too
+    for snap in snapshots:
+        if snap is None:
+            name, meta, start = "empty", {"seq": 0, "hash": "", "epoch": 1}, None
+        else:
+            name, meta, start = snap.name, json.loads((snap / "meta.json").read_text()), snap
+        if meta["seq"] >= bounds["oldest_seq"] - 1:
+            target = Path(tempfile.mkdtemp(prefix="repl-replay-")) / "data"
+            try:
+                journal.replay_into(copy, target, after_seq=meta["seq"], start_dir=start)
+            except Exception as exc:  # noqa: BLE001 - reported
+                errors.append([name, "%s: %s" % (type(exc).__name__, exc)])
+                continue
+            bad = [s for s in streams if journal.stream_digest(target, s) != live[s]]
+            (mismatched.extend("%s:%s" % (name, s) for s in bad))
+            kept.append([name, meta["seq"]])
+        else:
+            answer = journal.read_after(DATA, meta["seq"], meta["epoch"], meta["hash"])
+            if answer["status"] != "gone":
+                errors.append([name, "read_after said %s for a pruned cursor" % answer["status"]])
+            gone.append([name, meta["seq"]])
+    empty = [s for s in streams if live[s]["count"] == 0]
+    ok = (not mismatched and not errors and gapless and not empty and kept)
+    return {"ok": bool(ok), "chain": chain, "bounds": bounds, "gapless": gapless,
+            "kept": kept, "gone": gone, "mismatched": mismatched, "errors": errors[:5],
+            "empty": empty, "counts": {s: d["count"] for s, d in live.items()}}
 
 
 COMMANDS = {name[4:]: fn for name, fn in globals().items() if name.startswith("cmd_")}
