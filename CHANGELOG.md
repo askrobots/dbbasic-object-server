@@ -20,6 +20,44 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Rules that save cleanly but don't do what the owner meant now say so
+
+Found by simulated users (a bakery owner setting up cake pre-orders, an
+operator switching replication on). The worst case: an owner limited reading
+and editing orders to the customer named on them, but not creating them, so
+any customer could put an order into another customer's list. The server
+could already refuse that (a create rule with the same row filter), but
+nothing told the owner they had done half the job. Saving rules or a schema
+now returns warnings for rules that don't fit together, naming both rules
+and the filter to add: a create rule that doesn't constrain a field the read
+rules filter on, a row filter on a field the collection doesn't have (with a
+did-you-mean), and an unknown role in a field permission. The same warnings
+are listed on `/permissions/status`. A schema can say
+`"additional_fields": "refuse"` to reject fields it doesn't declare; by
+default they are still stored, and listed as a warning.
+
+Replication settings are read in one place, by the server, the daemon and
+the command-line tools, and a wrong value stops startup with the setting,
+the value and what is allowed: replication on with no collections, a
+misspelt on/off value, a size or interval out of range. A collection named
+in the settings that doesn't exist is a warning in the logs and on
+`/admin/ops`. Pruning the journal is now an ops event.
+
+Until the DNS app decides who owns a device name, only the operator issues
+device tokens (`DBBASIC_DEVICE_TOKENS_USER_ISSUE=true` restores the old
+first-issuer rule). A signed-in user could claim any free name and tell
+taken names from free ones.
+
+Messages and docs: turning sharing on while it is off says so and names the
+setting; an owner saving rules without the operator token is told that
+token is needed; a schema save no longer reports two different version
+numbers; a refused device name says which label and why. With proxy trust
+on, an X-Forwarded-For shorter than the configured hops now falls back to
+the connection's address, not a client-written one. The docs now cover the
+replication journal floor and paths, the DNS app's device routes, why
+shared objects get no caller address, and numbers arriving as strings.
+(af659dd, cec5ee2, 842e4ec, 738bf91, 77a7afd, bb76e47, 0b8322c, 343f431)
+
 ### For contributors: one push gate that runs the checks a change needs
 
 `scripts/gate.sh` replaces running every test lane before every push. The
