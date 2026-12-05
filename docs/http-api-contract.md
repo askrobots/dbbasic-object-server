@@ -2144,7 +2144,7 @@ collection that does not exist (no schema, no records, no object), the answer
 also carries `"replication": {"warnings": [...]}`, one sentence per name with
 a did-you-mean. It is worked out on each request and is absent once the
 collection exists. See
-[durability-and-recovery.md](durability-and-recovery.md#the-replication-journal-off-by-default-being-built).
+[durability-and-recovery.md](durability-and-recovery.md#the-replication-journal-off-by-default).
 
 ## MCP Endpoint
 
@@ -2785,7 +2785,7 @@ Off unless `DBBASIC_ENABLE_REPLICATION=true`. With it off none of the routes in
 this section exists (404) and nothing is written for it. With it on, the box
 keeps a journal of every change to the collections named in
 `DBBASIC_REPLICATION_COLLECTIONS`
-([durability-and-recovery.md](durability-and-recovery.md#the-replication-journal-off-by-default-being-built)),
+([durability-and-recovery.md](durability-and-recovery.md#the-replication-journal-off-by-default)),
 and a second box (a *follower*) can copy those collections by pulling the
 journal over HTTPS. This section is everything a follower needs: it can be
 written from this page alone.
@@ -2808,6 +2808,12 @@ follower's pull ([Running a follower](#running-a-follower)), and promoting a
 follower, fencing the old primary and rejoining it
 ([Promotion and fencing](#promotion-and-fencing)). Promotion is always a
 person's act; nothing promotes a box by itself.
+
+This section is the reference. **The operator's guide**, with the setup steps,
+the promotion runbook, what each command prints and what to do with a
+set-aside, is [replication.md](replication.md); it is not repeated here. Also
+routed with replication on (admin only): `GET /admin/replication` (see
+[Running a follower](#running-a-follower)).
 
 ### Replication keys
 
@@ -3153,7 +3159,7 @@ On a primary:
 
 `collections` lists what the caller may read here, not everything the box
 replicates. Entries `oldest_seq` to `head_seq` can still be pulled.
-`epoch_chain` is the hash the epoch's first entry chains to (`null` on a box
+`epoch_chain` is the hash the epoch's first entry chains to (`""` on a box
 that was never promoted): an old primary fenced by this box compares it with
 its own journal to show its set-aside is exact; `epoch_floors` names the
 collections a reseed before the promotion left it holding past that point
@@ -3170,7 +3176,8 @@ replicated here) gets `status`, `role` and `epoch` only, whatever the role.
 
 ### Running a follower
 
-A box becomes a follower of another when replication is on and these are set:
+A box becomes a follower of another when replication is on and these are set
+(setting one up, step by step: [replication.md](replication.md#setting-up-a-follower)):
 
 | Setting | Meaning |
 |---|---|
@@ -3445,42 +3452,33 @@ writes. The rules the server keeps:
   note short and refuses (`split_batch`) instead of undoing less than it
   stored.
 
-**Promoting a follower: the operator's steps.**
+**Promoting a follower: the operator's steps.** Stop the old primary or cut it
+off from clients; read the follower's `epoch` (`GET /admin/replication`);
+`python -m object_replication promote --base-dir <data dir> --expected-epoch
+<its epoch> --primary-is-stopped` (or `POST /admin/replication/promote` with
+`{"expected_epoch": <its epoch>, "primary_is_stopped": true}`); unset
+`DBBASIC_FOLLOWER_OF` and `DBBASIC_FOLLOWER_KEY_FILE`; restart the server and
+daemon; point clients at it; then `release-reactions --set-aside-checked`
+once the queued mail has been compared with the old primary's. The numbered
+runbook, with the output of each step, is in
+[replication.md](replication.md#promoting-a-follower-the-runbook). What the
+server keeps to as it does this:
 
-1. Make sure the old primary is stopped, or cannot be reached by clients.
-2. On the follower, read its epoch (`GET /admin/replication`, `epoch`), then
-   promote it:
-   ```
-   python -m object_replication promote --base-dir <data dir> \
-       --expected-epoch <its epoch> --primary-is-stopped
-   ```
-   or `POST /admin/replication/promote` with
-   `{"expected_epoch": <its epoch>, "primary_is_stopped": true}`. It waits up
-   to 30 s for a pull under way to finish, and refuses (`409`, with a `code`)
-   a follower that is not caught up to a whole copy: one mid-reseed (always),
-   or `diverged` / `schema_mismatch` (unless `"force": true`). It also refuses
-   (`primary_elsewhere`) a follower in state `not_primary`: its primary says
-   it was replaced, so another box was most likely promoted already;
-   promoting this one too would make two primaries of one epoch. Rejoin it to
-   the new primary instead.
-3. Unset `DBBASIC_FOLLOWER_OF` (and `DBBASIC_FOLLOWER_KEY_FILE`) for the box's
-   server and daemon.
-4. Restart its server and daemon. Until then it takes no write; from then on
-   it takes writes and runs reactions, except the held ones (step 6).
-5. Point clients (the public name) at it.
-6. Release mail, connectors and timed transitions. These act on a row's
-   state (`queued` mail is sent), and a `sent` mark the old primary wrote may
-   be in its unreplicated tail: sent once there, it would be sent again here.
-   So they stay held on a promoted box (`row_reactions: "held"` on
-   `GET /admin/replication`). Compare the queued mail with the old primary's
-   set-aside or its mail log when you can, mark what was already sent, then:
-   ```
-   python -m object_replication release-reactions --base-dir <data dir> \
-       --set-aside-checked
-   ```
-   Until then the box holds an urgent attention item
-   (`replication_row_reactions_held`) saying so. It goes when the hold does:
-   on release, or when the box is fenced or rejoins.
+- It waits up to 30 s for a pull under way to finish, and refuses (`409`, with a
+  `code`) a follower that is not a whole copy: one mid-reseed (always), or in a
+  state other than `ok`, `unreachable` or `unauthorized` (unless `"force":
+  true`). A follower in state `not_primary` is refused as `primary_elsewhere`:
+  its primary says it was replaced, so another box was most likely promoted
+  already; promoting this one too would make two primaries of one epoch.
+- Until the restart without `DBBASIC_FOLLOWER_OF` it takes no write.
+- Mail, connectors and timed transitions act on a row's state (`queued` mail
+  is sent), and a `sent` mark the old primary wrote may be in its unreplicated
+  tail: sent once there, it would be sent again here. So they stay held on a
+  promoted box (`row_reactions: "held"` on `GET /admin/replication`, and an
+  urgent attention item `replication_row_reactions_held`) until
+  `release-reactions --set-aside-checked` (CLI only; there is no route). The
+  item goes when the hold does: on release, or when the box is fenced or
+  rejoins.
 
 Promotion sets the reaction cursors (change dispatch, notify) past every
 change the box copied, and moves scheduled tasks on from now (an overdue
@@ -3515,7 +3513,9 @@ dispatched change whether the box may still react, so a box fenced while a
 pass runs stops at the next item; a message already handed to the mail
 server when the fence lands is sent, and its `sent` mark is refused.
 
-**Fencing by hand**, when the old primary cannot reach the new one:
+**Fencing by hand**, when the old primary cannot reach the new one (see
+[replication.md](replication.md#fencing) for the values to copy, and for
+confirmed and unconfirmed floors):
 
 ```
 python -m object_replication fence --base-dir <data dir> --epoch <new epoch> \
@@ -3534,27 +3534,22 @@ were set aside, their seqs, and whether the copy is `exact`: the old journal
 reaches back to the fork and its entry there carries the new epoch's
 `epoch_chain`. A copy that is not exact lists its `problems`.
 
-**Rejoining the old primary as a follower:**
-
-1. Read its set-aside (`GET /admin/replication`, or the file).
-2. `python -m object_replication rejoin --base-dir <data dir> --primary <new
-   primary URL>` (or `POST /admin/replication/rejoin` with `{"primary": ...}`;
-   `202`). It refuses a set-aside that is not exact unless `--force`. Its old
-   journal is moved to `replication/retired/`, never deleted. With a
-   set-aside that is not exact (some writes may be in no set-aside, such as
-   pruned entries), it first copies every replicated collection's files and
-   the device-token store to `replication/retired/data-epoch-<E>-<time>/`,
-   because the reseed replaces those rows. `leave` refuses a fenced box: it
-   would make it a primary again beside the one that replaced it.
-3. Set `DBBASIC_FOLLOWER_OF` to the new primary and `DBBASIC_FOLLOWER_KEY_FILE`
-   to a key the new primary issued; restart its server and daemon. Its first
-   pull reseeds every followed collection.
-
-Another follower of the old primary is moved the same way: `rejoin` with the
-new URL, then its settings, then a restart. Its next pull is answered `410`
-and it reseeds, so nothing it took from the old primary after the fork
-survives. A box that was rejoined does not pull until its settings name the
-primary it was rejoined to.
+**Rejoining the old primary as a follower** (steps in
+[replication.md](replication.md#rejoin)): `python -m object_replication rejoin
+--base-dir <data dir> --primary <new primary URL>` (or `POST
+/admin/replication/rejoin` with `{"primary": ...}`; `202`), then set
+`DBBASIC_FOLLOWER_OF` and `DBBASIC_FOLLOWER_KEY_FILE` (a key the new primary
+issued) and restart. It refuses a set-aside that is not exact unless `--force`.
+The old journal is moved to `replication/retired/`, never deleted. With a
+set-aside that is not exact (some writes may be in no set-aside, such as pruned
+entries), it first copies every replicated collection's files and the
+device-token store to `replication/retired/data-epoch-<E>-<time>/`, because the
+reseed replaces those rows. `leave` refuses a fenced box: it would make it a
+primary again beside the one that replaced it. The first pull reseeds every
+followed collection; another follower of the old primary is moved the same way
+(its next pull is answered `410`), so nothing it took from the old primary
+after the fork survives. A box that was rejoined does not pull until its
+settings name the primary it was rejoined to.
 
 **The peer probe.** A primary with these settings asks its peers, at start
 (before the first request) and from its daemon (before the first reaction,

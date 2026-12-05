@@ -134,6 +134,9 @@ flowchart TB
   compaction, and the disposable id→offset sidecar.
 - [durability-and-recovery.md](durability-and-recovery.md) — write durability
   and recovery-by-replay.
+- [replication.md](replication.md) — a second box that can take over: setting
+  up a primary and a read-only follower, monitoring, the promotion runbook,
+  fencing the old primary, the set-aside, rejoin, and what refuses and why.
 - [backup-restore.md](backup-restore.md) — archive format, verification, and
   safe read-only restore preview.
 - [scheduled-backups.md](scheduled-backups.md) — scheduled backups that leave

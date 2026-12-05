@@ -114,18 +114,40 @@ list does not name is treated as local. On macOS, macFUSE reports every
 mount as `macfuse`, so an sshfs mount there cannot be told apart and is not
 flagged.
 
-## The replication journal (off by default; being built)
+## The replication journal (off by default)
 
-Replication between boxes is being built in phases; the journal it reads
-from is in place and **off** unless
-`DBBASIC_ENABLE_REPLICATION=true`. Off, nothing changes: no
+Replication between boxes is built on a journal of every change, and it is
+**off** unless `DBBASIC_ENABLE_REPLICATION=true`. Off, nothing changes: no
 `data/replication/` directory is made and every data file is written byte for
-byte as before.
+byte as before. The operator's guide (setting up a primary and a follower,
+promoting a follower when the primary is lost, fencing and rejoining the old
+primary) is [replication.md](replication.md); this section is what the journal
+does to your data directory and how it is bounded.
 
-Also in place: the routes a second box pulls the journal through, and the
-read-only replication keys (`drk_`) it presents. They are in
-[http-api-contract.md](http-api-contract.md#replication). The server does not
-yet act as a follower itself, and promotion is not built.
+The routes a second box pulls the journal through, and the read-only
+replication keys (`drk_`) it presents, are in
+[http-api-contract.md](http-api-contract.md#replication). A follower stores
+each entry as the primary made it and takes no write of its own to what it
+follows; promotion is always a person's act.
+
+What `data/replication/` holds, and what replication does to a restore:
+
+| Path | What it is |
+|---|---|
+| `journal/` | the segments below, and `index.json` |
+| `state.json` | this box's role (`primary`, `follower` or `fenced`), its epoch, and what promotion, fencing and rejoin recorded. It decides the role; the environment only has to agree |
+| `follower.json` | a follower's position and state (never the key) |
+| `set-aside/` | an old primary's unreplicated writes, copied byte for byte when it is fenced |
+| `retired/` | the journal of a box that rejoined, and (when its set-aside was not exact) a copy of its replicated collections as they were |
+| `open-batch.jsonl` | what a follower keeps while a write of several entries is open, so promotion can undo the part it stored |
+
+Because `data/replication/` is never in a backup, **the set-aside is not
+either**: it is the only copy of the writes an old primary took that the new
+primary never received. Copy `set-aside/` (and `retired/`) somewhere safe
+before you rebuild or delete the box, and keep them until you have re-entered
+what is wanted ([replication.md](replication.md#what-was-set-aside-and-what-to-do-with-it)).
+A restore on a box that replicates starts a new epoch, so every follower of it
+reseeds.
 
 The journal has a size floor. `DBBASIC_REPLICATION_SEGMENT_BYTES` (default
 8 MiB) is when a segment is sealed and a new one started;
@@ -216,7 +238,9 @@ not the whole journal; it is rebuilt if lost.
 
 `scripts/test_replication.sh` drives every write path in Docker with a small
 bound, so segments are pruned during the run, and replays the journal from
-snapshots taken along the way to prove it holds every change since each.
+snapshots taken along the way to prove it holds every change since each. It
+also runs the failover story (promote, fence, rejoin) and the follower's
+daemon; see CONTRIBUTING.md, "Running the replication harness".
 
 **Settings, and what a wrong one does.** The server, the daemon and the
 command-line tools that write the data directory (restore, import, the
