@@ -366,3 +366,67 @@ def test_two_primaries_of_one_epoch_raise_an_attention_item(boxes, monkeypatch):
     assert shown["split_primary"]["peer"] == NEW_URL
     item = replication._split_attention_item(shown["split_primary"])
     assert item and "two primaries" in item["detail"]
+
+
+# --- the open-batch note is linear (review repl-16) --------------------------------------------
+
+
+def test_noting_a_large_batch_reads_the_note_once_and_fsyncs_per_page(tmp_path, monkeypatch):
+    """A 50k-row seed is one batch of 50k entries. Each entry's note must cost
+    O(1): the file is read at most once (a fresh process) and fsynced once
+    per page, not once per entry."""
+    import time as _time
+
+    reads, syncs = [], []
+    real_read, real_fsync = replication._read_open_batch, os.fsync
+    monkeypatch.setattr(replication, "_read_open_batch",
+                        lambda base_dir: reads.append(1) or real_read(base_dir))
+    monkeypatch.setattr(replication.os, "fsync", lambda fd: syncs.append(fd) or real_fsync(fd))
+    count = 5000
+    started = _time.monotonic()
+    for index in range(count):
+        entry = {"seq": 10 + index, "kind": "record", "stream": "notes", "epoch": 1,
+                 "prev": "x", "body": {"action": "create", "id": f"r{index}",
+                                       "after": {"id": f"r{index}", "title": "x" * 200},
+                                       "part": [index, count]}}
+        replication._note_batch_entry(tmp_path, entry, 9 + index, "c", {})
+        replication._close_batch_at(tmp_path, 10 + index)
+        if index % 1000 == 999:
+            replication._flush_open_batch(tmp_path)  # a page's end
+    took = _time.monotonic() - started
+    assert len(reads) <= 1 and len(syncs) <= 2 * (count // 1000) + 2
+    assert took < 10, took
+    assert not replication._open_batch_path(tmp_path).exists()  # closed at its last entry
+
+
+def test_a_crash_in_the_middle_of_undoing_is_finished_by_promote_again(boxes, tmp_path,
+                                                                     monkeypatch):
+    """A prune in four chunks is one batch; the follower stored three, then
+    promotion died after undoing one. Run again, it undoes the rest."""
+    primary, follower = boxes
+    monkeypatch.setattr(journal, "PRUNE_CHUNK", 1)
+    for n in range(4):
+        write_event(primary, f"p{n}", created_at="2020-01-01")
+    caught_up(primary, follower)
+    head = journal.head_seq(primary.data)
+    with primary.active():
+        object_records.prune_collection_records("events", keep_newer_than="2021-01-01",
+                                                base_dir=primary.data)
+    pull(primary, follower, transport=_dies_after(primary, follower, 3, limit=1))
+    assert follower_state(follower)["seq"] == head + 3
+    real, calls = replication.apply_entry, []
+
+    def dies_on_the_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("killed while undoing")
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(replication, "apply_entry", dies_on_the_second)
+        with pytest.raises(OSError):
+            promote(follower)
+    result = promote(follower)
+    assert result["started_after_seq"] == head and result["undone_entries"] == 3
+    assert {"p0", "p1", "p2", "p3"} <= set(ids(follower, "events"))
+
