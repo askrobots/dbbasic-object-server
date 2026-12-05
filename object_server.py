@@ -1362,6 +1362,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                 await _handle_admin_replication_keys(send, method, None, body, headers)
                 return
 
+            if path in _REPLICATION_ACTS:
+                await _handle_admin_replication_act(send, method, path, body, headers)
+                return
+
             admin_replication_keys_prefix = f"{http_api_contract.ADMIN_REPLICATION_KEYS_PATH}/"
             if path.startswith(admin_replication_keys_prefix):
                 await _handle_admin_replication_keys(
@@ -7084,6 +7088,11 @@ async def _handle_package_restore(
         # the primary's to change. Refused before anything is read.
         await _send_json(send, _follower_refusal("restore on the primary"), status=409)
         return
+    if _replication_not_primary_here():
+        # A fenced box (state.json is not the primary's): the same, before anything is read.
+        await _send_json(send, _not_primary_refusal(object_replication_journal.NotPrimaryError(
+            "This box is not the primary; restore on the primary"))[1], status=409)
+        return
 
     from_change: dict[str, Any] | None = None
     restore_point: dict[str, Any] | None = None
@@ -9262,12 +9271,20 @@ async def _execute_object_method(
             return
 
     _append_ops_execution_error(object_id, method, result, headers)
-    if _follower_write_refused(result.error) and object_replication.configured():
+    if _follower_write_refused(result.error) and (
+            object_replication.configured() or _replication_not_primary_here()):
         # The object (in any worker or process) tried to write a collection
-        # this box follows: the same 409 the record API gives.
-        await _send_json(send, _follower_refusal(
-            "the object tried to write a collection it holds read-only; write to the primary"),
-            status=409)
+        # this box follows, or any replicated one on a fenced box: the same
+        # 409 the record API gives.
+        if object_replication.configured():
+            await _send_json(send, _follower_refusal(
+                "the object tried to write a collection it holds read-only; write to the "
+                "primary"), status=409)
+        else:
+            await _send_json(send, _not_primary_refusal(
+                object_replication_journal.NotPrimaryError(
+                    "the object tried to write a replicated collection, and this box is not "
+                    "the primary"))[1], status=409)
         return
     if (
         shares_query
@@ -12825,13 +12842,25 @@ def _not_primary_refusal(exc: Exception) -> tuple[int, dict[str, Any]]:
         return 409, {"status": "error", "error": str(exc), "code": "follower_read_only",
                      "collection": exc.stream, "primary": exc.primary}
     primary = None
+    role = None
     try:
         state = object_replication_journal.read_state(_data_dir()) or {}
-        primary = state.get("primary") if isinstance(state.get("primary"), str) else None
+        role = state.get("role")
+        fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+        named = fenced_by.get("primary") if role == "fenced" else state.get("primary")
+        primary = named if isinstance(named, str) else None
     except Exception:  # noqa: BLE001 - the refusal stands without the URL
         pass
     return 409, {"status": "error", "error": str(exc), "code": "not_primary",
-                 "primary": primary}
+                 "role": role, "primary": primary}
+
+
+def _replication_not_primary_here() -> bool:
+    """Replication is on and state.json says this box is not the primary
+    (fenced, or a follower whose environment does not say so)."""
+    if not object_replication_journal.enabled():
+        return False
+    return object_replication.stored_role(_data_dir()) not in (None, "primary")
 
 
 def _follower_refusal(what: str) -> dict[str, Any]:
@@ -12842,7 +12871,8 @@ def _follower_refusal(what: str) -> dict[str, Any]:
 
 
 _FOLLOWER_REFUSED_RE = re.compile(
-    r"^\S+ failed for object [^:\s]+: " + object_replication.FollowerReadOnlyError.__name__ + ": ")
+    r"^\S+ failed for object [^:\s]+: (?:" + object_replication.FollowerReadOnlyError.__name__
+    + "|" + object_replication_journal.NotPrimaryError.__name__ + "): ")
 
 
 def _follower_write_refused(error) -> bool:
@@ -12851,8 +12881,9 @@ def _follower_write_refused(error) -> bool:
     "<METHOD> failed for object <id>: FollowerReadOnlyError: ..."."""
     if error is None:
         return False
-    name = object_replication.FollowerReadOnlyError.__name__
-    return error.type == name or bool(_FOLLOWER_REFUSED_RE.match(error.message or ""))
+    names = (object_replication.FollowerReadOnlyError.__name__,
+             object_replication_journal.NotPrimaryError.__name__)
+    return error.type in names or bool(_FOLLOWER_REFUSED_RE.match(error.message or ""))
 
 
 def _storage_failure(verb: str):
@@ -14925,6 +14956,82 @@ async def _handle_admin_replication(send, method: str, headers: dict[str, str]) 
         return
     answer = await asyncio.to_thread(_replication_admin_status)
     await _send_json(send, {"status": "ok", "replication": answer})
+
+
+# POST /admin/replication/{promote,fence,rejoin}: a person's acts on this box
+# (object_replication.promote, fence, rejoin; the same as `python -m
+# object_replication <act>` for a box whose server is down).
+_REPLICATION_ACTS = {
+    http_api_contract.ADMIN_REPLICATION_PROMOTE_PATH: "promote",
+    http_api_contract.ADMIN_REPLICATION_FENCE_PATH: "fence",
+    http_api_contract.ADMIN_REPLICATION_REJOIN_PATH: "rejoin",
+}
+
+
+def _replication_act(act: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    base_dir = _data_dir()
+    allowed = {"promote": {"expected_epoch", "primary_is_stopped", "force"},
+               "fence": {"epoch", "primary", "started_after_seq", "chain"},
+               "rejoin": {"primary", "force"}}[act]
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        return 400, {"status": "error", "error": f"Unknown field(s): {', '.join(unknown)}"}
+    force = payload.get("force", False)
+    if not isinstance(force, bool):
+        return 400, {"status": "error", "error": "Field 'force' must be true or false"}
+    try:
+        if act == "promote":
+            result = object_replication.promote(
+                base_dir, expected_epoch=payload.get("expected_epoch"),
+                primary_is_stopped=payload.get("primary_is_stopped"), force=force)
+            return 200, {"status": "ok", **result}
+        if act == "fence":
+            result = object_replication.fence(
+                base_dir, epoch=payload.get("epoch"), primary=payload.get("primary"),
+                started_after_seq=payload.get("started_after_seq"), chain=payload.get("chain"))
+            return 200, {"status": "ok", **result}
+        result = object_replication.rejoin(base_dir, payload.get("primary"), force=force)
+        return 202, {"status": "ok", **result}
+    except object_replication.PromotionRefused as exc:
+        return 409, {"status": "error", "error": str(exc), "code": exc.code}
+    except ValueError as exc:
+        return 400, {"status": "error", "error": str(exc)}
+    except object_replication_journal.ReplicationError as exc:
+        return 409, {"status": "error", "error": str(exc), "code": "replication_state"}
+
+
+async def _handle_admin_replication_act(send, method: str, path: str, body: bytes,
+                                        headers: dict[str, str]) -> None:
+    """Promote this follower, fence this old primary, or rejoin it as a
+    follower of the new primary. POST only; the admin gate; a request that
+    names another origin (Origin or Referer) is refused whatever credential
+    it carries, as these change who takes writes. Routed only with
+    replication on."""
+    if method != "POST":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405,
+                         headers=[("allow", "POST")])
+        return
+    if not _cookie_request_origin_allowed(headers):
+        await _send_json(send, {"status": "error", "error": "Cross-origin request rejected"},
+                         status=403)
+        return
+    act = _REPLICATION_ACTS[path]
+    gate_error = _admin_token_gate_error(headers, f"Replication {act} requires {ADMIN_TOKEN_ENV}.")
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+    try:
+        payload = _parse_json_body(body)
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    if not isinstance(payload, dict):
+        await _send_json(send, {"status": "error", "error": "Request body must be a JSON object"},
+                         status=400)
+        return
+    status, answer = await asyncio.to_thread(_replication_act, act, payload)
+    await _send_json(send, answer, status=status, headers=[("cache-control", "no-store")])
 
 
 BACKUP_SCHEDULE_ENV = "DBBASIC_BACKUP_SCHEDULE"
@@ -18450,6 +18557,11 @@ def _replication_changes(query: dict[str, str], granted: frozenset[str],
         _role, state = _replication_role(base_dir)
         return 409, _replication_not_primary(str(result["role"]), state, result["epoch"])
     if status == "gone":
+        if epoch > int(result["epoch"]):
+            # A reader says a higher epoch exists. It must not fence this box
+            # by itself (a leaked read-only key must not stop writes): it is
+            # logged and the peers are asked (object_replication.request_probe).
+            object_replication.request_probe(base_dir, reason=f"a pull asked for epoch {epoch}")
         return 410, _replication_error("cursor_gone", oldest_seq=result["oldest_seq"],
                                        head_seq=result["head_seq"], epoch=result["epoch"])
     if status in {"chain_mismatch", "follower_ahead"}:
@@ -18560,10 +18672,16 @@ def _replication_status(query: dict[str, str], granted: frozenset[str],
         payload["primary"] = primary if isinstance(primary, str) else None
         if role == journal.ROLE_FENCED and isinstance(state.get("fenced_by"), dict):
             payload["fenced_by"] = state["fenced_by"]
+            aside = state.get("set_aside") if isinstance(state.get("set_aside"), dict) else {}
+            payload["set_aside"] = {key: aside.get(key) for key in (
+                "count", "first_seq", "last_seq", "exact")}
         return 200, payload
     answer = {
         "status": "ok", "role": role, "epoch": bounds["epoch"],
         "epoch_started_after_seq": int(state.get("epoch_started_after_seq") or 0),
+        # The hash of the entry the epoch started after (a promoted box's
+        # old-primary position): what fencing checks the set-aside against.
+        "epoch_chain": str(state.get("epoch_chain") or ""),
         "head_seq": bounds["head_seq"], "oldest_seq": bounds["oldest_seq"],
         # Only what this caller may read: a key is not told what else replicates.
         "collections": sorted(granted & replicated),
@@ -20437,6 +20555,34 @@ def _check_data_dir_filesystem() -> str | None:
     return None
 
 
+def _check_replication_peers() -> str | None:
+    """At boot, before the first request and before the startup settle can
+    append anything: a primary with DBBASIC_REPLICATION_PEERS asks them
+    whether a higher epoch exists, and is fenced if one does
+    (object_replication.probe_peers). A peer that cannot be reached is the
+    partition case: the box starts as primary. A bad setting refuses."""
+    try:
+        peers = object_replication.peer_settings()
+    except object_replication_journal.ReplicationConfigError as exc:
+        refusal = f"Refusing to start: {exc}"
+        print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
+        return refusal
+    if peers is None:
+        return None
+    try:
+        result = object_replication.probe_peers(_data_dir())
+    except Exception as exc:  # noqa: BLE001 - a probe that fails is the partition case
+        print(f"[dbbasic] replication: the startup peer probe failed ({exc})", file=sys.stderr)
+        return None
+    if result.get("fenced"):
+        print(f"[dbbasic] replication: FENCED at startup by {result['fenced_by'].get('primary')} "
+              f"(epoch {result['fenced_by'].get('epoch')}); this box takes no writes",
+              file=sys.stderr)
+    elif result.get("probed"):
+        print(f"[dbbasic] replication: peer probe: {result.get('peers')}", file=sys.stderr)
+    return None
+
+
 def _replication_settle_at_startup() -> None:
     """With replication on, settle each replicated collection's newest
     journal batch before the first request (object_replication_journal: a
@@ -20569,7 +20715,8 @@ async def _handle_lifespan(receive, send) -> None:
             _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
-            refusal = _check_data_dir_filesystem() or _check_replication_settings()
+            refusal = (_check_data_dir_filesystem() or _check_replication_settings()
+                       or _check_replication_peers())
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})
                 return

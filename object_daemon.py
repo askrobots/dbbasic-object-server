@@ -2372,6 +2372,8 @@ class DaemonLoop:
         self.last_pull_state: str | None = None
         # Why the daemon is held (object_replication.daemon_mode), once logged.
         self.held: str | None = None
+        # The peer probe (a primary with DBBASIC_REPLICATION_PEERS): due at once.
+        self.last_probe = float("-inf")
 
 
 def follower_banner(primary: str) -> str:
@@ -2423,6 +2425,9 @@ def run_passes(base_dir, runtime, loop: DaemonLoop, *, follower: bool | None = N
 
     mode, why = object_replication.daemon_mode(base_dir, follower_env=follower)
     _beat(base_dir)
+    if mode == object_replication.MODE_PRIMARY and process_peer_probe(base_dir=base_dir, loop=loop):
+        # Fenced by a peer's higher epoch just now: not one reaction more.
+        mode, why = object_replication.daemon_mode(base_dir, follower_env=follower)
     if mode == object_replication.MODE_PRIMARY:
         loop.held = None
         return _primary_passes(base_dir, runtime, loop)
@@ -2430,6 +2435,10 @@ def run_passes(base_dir, runtime, loop: DaemonLoop, *, follower: bool | None = N
         if loop.held != why:
             log(f"Replication: no reaction and no pull runs here: {why}", 'ERROR')
             loop.held = why
+        try:
+            _fenced_upkeep(base_dir)
+        except Exception as e:
+            log(f"Replication fenced upkeep error: {e}", 'ERROR')
         try:
             cleanup_ratelimit(base_dir=base_dir)
         except Exception as e:
@@ -2454,6 +2463,51 @@ def run_passes(base_dir, runtime, loop: DaemonLoop, *, follower: bool | None = N
     except Exception as e:
         log(f"Replication attention error: {e}", 'ERROR')
     return time.time()
+
+
+def process_peer_probe(*, base_dir: Path | str = "data", loop: DaemonLoop | None = None,
+                       now: float | None = None) -> bool:
+    """On a primary with DBBASIC_REPLICATION_PEERS: every
+    DBBASIC_REPLICATION_PROBE_SECONDS (default 15; at once on the first
+    poll, before any reaction runs) ask each peer whether it is the primary
+    of a higher epoch (object_replication.probe_peers), which fences this
+    box if so. True when this probe fenced it. Never raises."""
+    import object_replication
+
+    try:
+        settings = object_replication.peer_settings()
+    except Exception as e:  # noqa: BLE001
+        log(f"Replication peer probe: {e}", 'ERROR')
+        return False
+    if settings is None:
+        return False
+    moment = time.time() if now is None else now
+    if loop is not None:
+        if moment - loop.last_probe < settings.interval:
+            return False
+        loop.last_probe = moment
+    try:
+        result = object_replication.probe_peers(base_dir)
+    except Exception as e:  # noqa: BLE001 - a failed probe is the partition case
+        log(f"Replication peer probe failed: {e}", 'WARN')
+        return False
+    if result.get("fenced"):
+        fenced_by = result.get("fenced_by") or {}
+        log(f"Replication: FENCED by {fenced_by.get('primary')} (epoch {fenced_by.get('epoch')}); "
+            "this box takes no writes and runs no reaction from now on", 'ERROR')
+        return True
+    return False
+
+
+def _fenced_upkeep(base_dir) -> None:
+    """While held on a fenced box: finish a set-aside a crash left part way,
+    and keep its attention item. Both are no-ops once done."""
+    import object_replication
+
+    if object_replication.stored_role(base_dir) != object_replication_journal.ROLE_FENCED:
+        return
+    object_replication.complete_set_aside(base_dir)
+    object_replication.sync_fenced_attention(base_dir)
 
 
 def process_follower_pull(*, base_dir: Path | str = "data", loop: DaemonLoop | None = None,

@@ -46,6 +46,10 @@ REPLICATION_STATUS_PATH = "/replication/status"
 ADMIN_REPLICATION_PATH = "/admin/replication"
 ADMIN_REPLICATION_KEYS_PATH = "/admin/replication/keys"
 ADMIN_REPLICATION_KEY_PATH = "/admin/replication/keys/{key_id}"
+# Promotion and fencing (replication plan, phase 6): a person's acts, admin only.
+ADMIN_REPLICATION_PROMOTE_PATH = "/admin/replication/promote"
+ADMIN_REPLICATION_FENCE_PATH = "/admin/replication/fence"
+ADMIN_REPLICATION_REJOIN_PATH = "/admin/replication/rejoin"
 COLLECTIONS_PATH = "/collections"
 COLLECTION_PATH = "/collections/{collection}"
 COLLECTION_RECORDS_PATH = "/collections/{collection}/records"
@@ -204,17 +208,27 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "replication_digest": frozenset({"status", "role", "epoch", "collections"}),
     "replication_digest_collection": frozenset({"seq", "count", "hash", "schema_sha256"}),
     "replication_status_primary": frozenset(
-        {"status", "role", "epoch", "epoch_started_after_seq", "head_seq", "oldest_seq",
-         "collections"}
+        {"status", "role", "epoch", "epoch_started_after_seq", "epoch_chain", "head_seq",
+         "oldest_seq", "collections"}
     ),
     # The admin token also gets journal_bytes; a key that can read nothing
     # here gets replication_status_bare whatever the box's role.
     "replication_status_primary_admin": frozenset(
-        {"status", "role", "epoch", "epoch_started_after_seq", "head_seq", "oldest_seq",
-         "journal_bytes", "collections"}
+        {"status", "role", "epoch", "epoch_started_after_seq", "epoch_chain", "head_seq",
+         "oldest_seq", "journal_bytes", "collections"}
     ),
     "replication_status_bare": frozenset({"status", "role", "epoch"}),
     "replication_status_other": frozenset({"status", "role", "epoch", "primary"}),
+    # A fenced box also names who fenced it and what it set aside.
+    "replication_status_fenced": frozenset(
+        {"status", "role", "epoch", "primary", "fenced_by", "set_aside"}),
+    # POST /admin/replication/promote, /fence and /rejoin (phase 6).
+    "replication_promoted": frozenset(
+        {"status", "role", "epoch", "started_after_seq", "chain", "old_primary", "next_steps",
+         "reaction_cursors", "resumed"}),
+    "replication_fenced": frozenset({"status", "role", "fenced_by", "set_aside", "changed"}),
+    "replication_rejoined": frozenset({"status", "role", "primary", "from_role", "next_steps"}),
+    "replication_act_refused": frozenset({"status", "error", "code"}),
     "replication_key_issued": frozenset(
         {"status", "key_id", "name", "collections", "created_at", "last_used_at", "revoked_at",
          "key"}
