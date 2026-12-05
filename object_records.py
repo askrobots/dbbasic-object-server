@@ -4608,6 +4608,19 @@ def _journal_settle(collection: str, path: Path, *, base_dir: Path | str,
     return outcome
 
 
+def journal_checkpoint(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                       roots: Iterable[Path] | None = None) -> dict[str, Any] | None:
+    """object_replication_journal.checkpoint_stream: settle, then write a
+    checkpoint, both under the records lock (so nothing for the collection
+    is appended between)."""
+    if not object_replication_journal.is_replicated(collection):
+        return None
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+        return object_replication_journal.write_checkpoint(base_dir, collection)
+
+
 def journal_settle_tail(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
                         roots: Iterable[Path] | None = None) -> str:
     """object_replication_journal.settle_tail: settle under the records lock."""
@@ -4628,46 +4641,15 @@ def _journal_local_rev(collection: str, path: Path, record_id: str) -> str:
     return object_replication_journal.row_rev(_project_record(row, fields))
 
 
-def _journal_batch_span(entry: Mapping[str, Any]) -> tuple[int, int]:
-    """(first, last) seq of the batch ``entry`` was appended in. A batch is
-    one write, so its seqs are contiguous; a torn one simply ends early."""
-    part = (entry.get("body") or {}).get("part")
-    seq = int(entry["seq"])
-    if (isinstance(part, list) and len(part) == 2 and all(isinstance(x, int) for x in part)
-            and 0 <= part[0] < part[1]):
-        return seq - part[0], seq - part[0] + part[1] - 1
-    return seq, seq
-
-
 def _settle_journal_batch(collection: str, path: Path, entry: Mapping[str, Any], *,
                           base_dir: Path | str) -> str:
     """Undo what never landed of the batch ``entry`` belongs to, or (when
     ``entry`` is a compensation) of the batch it compensates: every row of
     that original batch is checked, so a compensation that was itself cut
-    short is finished. Returns "current", "compensated" or "diverged"."""
+    short is finished. Reads across segments. Returns "current",
+    "compensated" or "diverged"."""
     journal = object_replication_journal
-    target = (entry.get("body") or {}).get("compensates")
-    if isinstance(target, int):
-        found = journal.entries_between(base_dir, target, target)
-        anchor = found[0] if found else None
-        if anchor is None or anchor.get("stream") != collection:
-            raise journal.JournalCorruptError(
-                f"journal entry {entry['seq']} compensates entry {target}, which is not "
-                f"an entry of {collection} in this journal")
-    else:
-        anchor = entry
-    first, last = _journal_batch_span(anchor)
-    if anchor is entry and first == last:
-        between = [dict(entry)]  # the common case: one entry, nothing to read
-    else:
-        between = journal.entries_between(base_dir, first, int(entry["seq"]))
-    original = [item for item in between
-                if item.get("stream") == collection and first <= item["seq"] <= last]
-    done: set[tuple[int, str]] = set()
-    for item in between:
-        body = item.get("body") or {}
-        if item.get("stream") == collection and isinstance(body.get("compensates"), int):
-            done.add((body["compensates"], str(body.get("id"))))
+    original, done = journal.batch_to_settle(base_dir, collection, dict(entry))
     compensations: list[dict[str, Any]] = []
     outcome = "current"
     for item in original:
@@ -4727,21 +4709,8 @@ def _report_journal_divergence(collection: str, entry: Mapping[str, Any], record
                                local_rev: str, *, base_dir: Path | str) -> None:
     """The file holds neither side of a journalled change: nothing is
     written; an ops event and a line on stderr say so."""
-    body = entry.get("body") or {}
-    details = {
-        "event": "journal_divergence", "seq": entry.get("seq"), "stream": collection,
-        "id": record_id, "entry_kind": entry.get("kind"),
-        "expected_rev": body.get("before_rev") if entry.get("kind") == "record" else None,
-        "after_rev": body.get("after_rev"), "local_rev": local_rev,
-    }
-    print(f"[dbbasic] replication: {collection}/{record_id} matches neither side of journal "
-          f"entry {entry.get('seq')}; left as it is", file=sys.stderr, flush=True)
-    try:
-        import object_ops_log
-
-        object_ops_log.append_event(object_ops_log.REPLICATION, details, base_dir=base_dir)
-    except Exception:  # noqa: BLE001 - the report must not turn into a refused write
-        pass
+    object_replication_journal.report_divergence(base_dir, collection, dict(entry), record_id,
+                                                 local_rev)
 
 
 def _journal_record_items(

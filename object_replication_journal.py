@@ -31,7 +31,19 @@ Layout, under the data directory::
       state.json        {"role","epoch","epoch_started_after_seq","format"}
       journal.lock      the cross-process lock (flock)
       journal/
-        00000000000000000001.jsonl   the segment, named by its first seq
+        00000000000000000001.jsonl   a sealed segment, named by its first seq
+        00000000000000004812.jsonl   the active segment (the newest)
+        index.json                   a cache: each stream's newest entry in the
+                                     sealed segments (rebuilt when missing)
+
+Bounds: an append past DBBASIC_REPLICATION_SEGMENT_BYTES starts a new
+segment (a batch never spans two). ``prune()`` deletes whole oldest segments
+while the journal is over DBBASIC_REPLICATION_JOURNAL_MAX_BYTES, never the
+active one, and never one a settle may still read: a replicated stream's
+newest batch, and the batch a newest compensation undoes, stay (the pin).
+A stream that pins is first settled under its own lock and given a
+``settled`` checkpoint entry, so settling never looks behind it again.
+``read_after`` serves a follower's cursor, or says the entries are "gone".
 
 An entry is one canonical JSON line (sorted keys, ``(",", ":")``,
 ``ensure_ascii=False``)::
@@ -84,14 +96,22 @@ except ImportError:  # pragma: no cover
 ENABLE_ENV = "DBBASIC_ENABLE_REPLICATION"
 COLLECTIONS_ENV = "DBBASIC_REPLICATION_COLLECTIONS"
 FSYNC_ENV = "DBBASIC_REPLICATION_FSYNC"
+SEGMENT_BYTES_ENV = "DBBASIC_REPLICATION_SEGMENT_BYTES"
+MAX_BYTES_ENV = "DBBASIC_REPLICATION_JOURNAL_MAX_BYTES"
+DEFAULT_SEGMENT_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+MIN_BOUND_BYTES = 1024
 
 REPLICATION_DIR = "replication"
 STATE_FILE = "state.json"
 LOCK_FILE = "journal.lock"
 RESTORE_LOCK_FILE = "restore.lock"
 JOURNAL_DIR = "journal"
+INDEX_FILE = "index.json"
 SEGMENT_SUFFIX = ".jsonl"
 STATE_FORMAT = 1
+INDEX_FORMAT = 1
+MAX_READ_LIMIT = 1000
 
 ROLE_PRIMARY = "primary"
 ROLE_FOLLOWER = "follower"
@@ -102,6 +122,11 @@ KIND_RECORD = "record"
 KIND_PRUNE = "prune"
 KIND_DEVICE_TOKEN = "device_token"
 KIND_EPOCH = "epoch"
+# A checkpoint: every entry of ``stream`` up to body.through is settled (its
+# data landed or was compensated). Written by prune() for a stream whose
+# newest batch would otherwise pin an old segment; settling stops at it, so
+# nothing older is ever read again. A follower applies nothing for it.
+KIND_SETTLED = "settled"
 
 DEVICE_TOKENS_STREAM = "@device_tokens"
 EPOCH_STREAM = "@epoch"
@@ -174,6 +199,29 @@ def is_replicated(stream: str) -> bool:
 
 def fsync_enabled() -> bool:
     return str(os.environ.get(FSYNC_ENV, "")).strip().lower() in _TRUE_VALUES
+
+
+def _env_bytes(name: str, default: int) -> int:
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(MIN_BOUND_BYTES, value)
+
+
+def segment_bytes() -> int:
+    """DBBASIC_REPLICATION_SEGMENT_BYTES: a segment past this size is sealed
+    and the next append starts a new one (default 8 MiB, at least 1 KiB)."""
+    return _env_bytes(SEGMENT_BYTES_ENV, DEFAULT_SEGMENT_BYTES)
+
+
+def max_bytes() -> int:
+    """DBBASIC_REPLICATION_JOURNAL_MAX_BYTES: prune() deletes whole oldest
+    segments while the journal is bigger than this (default 256 MiB)."""
+    return _env_bytes(MAX_BYTES_ENV, DEFAULT_MAX_BYTES)
 
 
 def replication_dir(base_dir: Path | str) -> Path:
@@ -324,14 +372,32 @@ def _segment_name(first_seq: int) -> str:
     return f"{first_seq:020d}{SEGMENT_SUFFIX}"
 
 
+def _segment_first(path: Path) -> int:
+    return int(path.name[: -len(SEGMENT_SUFFIX)])
+
+
 def _segments(base_dir: Path | str) -> list[Path]:
+    """The segments, oldest first. A segment is named by its first seq."""
     directory = journal_dir(base_dir)
     try:
         names = sorted(name for name in os.listdir(directory) if name.endswith(SEGMENT_SUFFIX)
-                       and not name.startswith("."))
+                       and name[: -len(SEGMENT_SUFFIX)].isdigit())
     except FileNotFoundError:
         return []
     return [directory / name for name in names]
+
+
+def _line_seq(line: bytes) -> int | None:
+    """The seq of an entry line without parsing it. Keys are sorted and
+    "seq" is the second last one at the top level; a string value cannot
+    hold an unescaped quote, so the last '"seq":' is the top-level key."""
+    at = line.rfind(b'"seq":')
+    if at < 0:
+        return None
+    start = end = at + 6
+    while end < len(line) and 48 <= line[end] <= 57:
+        end += 1
+    return int(line[start:end]) if end > start else None
 
 
 # --- the per-process view of the journal ----------------------------------------------
@@ -349,15 +415,17 @@ class _View:
         self.state: dict[str, Any] | None = None
 
     def reset(self) -> None:
-        self.segment: Path | None = None
+        self.segment: Path | None = None   # the active segment
         self.ino = -1
         self.end = 0                 # committed bytes of the active segment
         self.seq = 0
         self.hash = ""
         self.epoch = 0
-        self.tracked_from = 0        # offset from which every entry was seen
+        self.seen_after = 0          # every entry above this seq was folded into newest
         self.newest: dict[str, dict[str, Any] | None] = {}
         self.settled: dict[str, int] = {}
+        self.index: dict[str, Any] | None = None
+        self.index_key: tuple[Any, ...] | None = None
 
 
 _VIEWS: dict[str, _View] = {}
@@ -383,6 +451,13 @@ def _parse_line(line: bytes) -> dict[str, Any] | None:
     return entry
 
 
+def _parse_or_fail(line: bytes, path: Path) -> dict[str, Any]:
+    entry = _parse_line(line)
+    if entry is None:
+        raise JournalCorruptError(f"journal line in {path.name} is not an entry")
+    return entry
+
+
 def _truncate(path: Path, size: int) -> None:
     with open(path, "rb+") as handle:
         handle.truncate(size)
@@ -397,13 +472,15 @@ def _sync(base_dir: Path | str, view: _View) -> None:
     continue the chain, is JournalCorruptError: replicated writes are
     refused until a person looks, and an ops event says so.
 
-    TODO(replication phase 2): a cold view of a long journal is found by
-    reading back from the end, and _scan_for_stream reads back further, all
-    under the global journal lock. Segments and a head index bound this."""
+    The cost is bounded by the segment size: new bytes are read from where
+    this process left off (through at most two rotations), and a cold view
+    reads only the ends of the last two segments. Per-stream knowledge a
+    cold view lacks comes from the active segment and the index of sealed
+    segments (_scan_for_stream), never from the whole journal."""
     segments = _segments(base_dir)
     if not segments:
         if view.seq:
-            raise JournalCorruptError("the journal's segment is gone but this process saw entries")
+            raise JournalCorruptError("the journal's segments are gone but this process saw entries")
         view.reset()
         return
     active = segments[-1]
@@ -412,15 +489,40 @@ def _sync(base_dir: Path | str, view: _View) -> None:
     except FileNotFoundError:
         view.reset()
         return
-    if view.segment == active and view.ino == st.st_ino and view.end == st.st_size:
-        return
-    if view.segment == active and view.ino == st.st_ino and st.st_size > view.end:
-        with open(active, "rb") as handle:
-            handle.seek(view.end)
-            data = handle.read(st.st_size - view.end)
-        _consume(active, view, data, view.end)
-        return
-    _cold(active, view, st)
+    if view.segment == active and view.ino == st.st_ino:
+        if view.end == st.st_size:
+            return
+        if st.st_size > view.end:
+            _consume_from(active, view, view.end, st.st_size)
+            return
+    elif view.segment is not None and view.seq and view.segment in segments:
+        at = segments.index(view.segment)
+        try:
+            same = os.stat(view.segment).st_ino == view.ino
+        except FileNotFoundError:
+            same = False
+        if same and len(segments) - at <= 3:
+            # Another process rotated: read on through the new segment(s).
+            for number, segment in enumerate(segments[at:]):
+                if number:
+                    if _segment_first(segment) != view.seq + 1:
+                        raise JournalCorruptError(
+                            f"segment {segment.name} does not start after entry {view.seq}")
+                    view.segment = segment
+                    view.ino = os.stat(segment).st_ino
+                    view.end = 0
+                size = os.stat(segment).st_size
+                if size > view.end:
+                    _consume_from(segment, view, view.end, size)
+            return
+    _cold(segments, view)
+
+
+def _consume_from(path: Path, view: _View, start: int, size: int) -> None:
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        data = handle.read(size - start)
+    _consume(path, view, data, start)
 
 
 def _consume(path: Path, view: _View, data: bytes, start: int) -> None:
@@ -437,6 +539,8 @@ def _consume(path: Path, view: _View, data: bytes, start: int) -> None:
             raise JournalCorruptError(
                 f"journal entry {entry['seq']} does not follow entry {view.seq} (gap or broken chain)"
             )
+        if offset == 0 and entry["seq"] != _segment_first(path):
+            raise JournalCorruptError(f"segment {path.name} starts with entry {entry['seq']}")
         view.seq = entry["seq"]
         view.hash = line_hash(line)
         view.epoch = int(entry.get("epoch") or 0)
@@ -470,34 +574,67 @@ def _last_line(path: Path, size: int) -> tuple[bytes | None, int, int]:
             return data[prev + 1:cut], line_start, start + cut + 1
 
 
-def _cold(path: Path, view: _View, st: os.stat_result) -> None:
-    """Find the head from the end of the segment (no per-stream knowledge
-    yet: entries before this point are found by _scan_for_stream)."""
+def _first_line(path: Path) -> bytes | None:
+    with open(path, "rb") as handle:
+        raw = handle.readline()
+    return raw[:-1] if raw.endswith(b"\n") else None
+
+
+def _cold(segments: list[Path], view: _View) -> None:
+    """Find the head from the end of the active segment (or, when a torn
+    first line left it empty, of the one before, and the empty file goes).
+    Per-stream knowledge comes later, from _scan_for_stream."""
+    old_seq, settled = view.seq, view.settled
     view.reset()
-    view.segment = path
-    view.ino = st.st_ino
-    while True:
-        size = os.stat(path).st_size
-        line, line_start, committed = _last_line(path, size)
+    active = segments[-1]
+    size = os.stat(active).st_size
+    line, line_start, committed = _last_line(active, size)
+    if committed < size:
+        _truncate(active, committed)
+    if line is None and len(segments) > 1:
+        # An append that created this segment died before its line was
+        # whole: nothing in it was committed.
+        active.unlink()
+        segments = segments[:-1]
+        active = segments[-1]
+        size = os.stat(active).st_size
+        line, line_start, committed = _last_line(active, size)
         if committed < size:
-            _truncate(path, committed)
-        if line is None:
-            break
+            _truncate(active, committed)
+    view.segment = active
+    view.ino = os.stat(active).st_ino
+    if line is None:
+        if _segment_first(active) != 1:
+            raise JournalCorruptError(f"segment {active.name} is empty and nothing precedes it")
+        view.end = 0
+    else:
         entry = _parse_line(line)
         if entry is None:
             raise JournalCorruptError(
-                f"the last line of {path.name} (byte {line_start}) has its newline but is "
+                f"the last line of {active.name} (byte {line_start}) has its newline but is "
                 "not an entry")
         view.seq = entry["seq"]
         view.hash = line_hash(line)
         view.epoch = int(entry.get("epoch") or 0)
-        break
-    view.end = committed if line is not None else 0
-    view.tracked_from = view.end
+        view.end = committed
+        first = _first_line(active)
+        first_entry = _parse_line(first) if first is not None else None
+        if first_entry is None or first_entry["seq"] != _segment_first(active):
+            raise JournalCorruptError(f"segment {active.name} does not start with its own seq")
+        if len(segments) > 1:
+            before = segments[-2]
+            tail, _start, _end = _last_line(before, os.stat(before).st_size)
+            if tail is None or _line_seq(tail) != first_entry["seq"] - 1 \
+                    or line_hash(tail) != first_entry.get("prev"):
+                raise JournalCorruptError(
+                    f"segment {active.name} does not continue the chain of {before.name}")
+    view.seen_after = view.seq
+    if view.seq >= old_seq:
+        view.settled = settled  # still the same journal, further on
 
 
-def _iter_backward(path: Path, end: int) -> Iterator[tuple[bytes, dict[str, Any]]]:
-    """Committed entries before byte ``end`` (a line end), newest first."""
+def _iter_lines_backward(path: Path, end: int) -> Iterator[bytes]:
+    """Committed lines before byte ``end`` (a line end), newest first."""
     with open(path, "rb") as handle:
         pos = end
         carry = b""
@@ -512,12 +649,124 @@ def _iter_backward(path: Path, end: int) -> Iterator[tuple[bytes, dict[str, Any]
             else:
                 carry, whole = b"", parts
             for line in reversed(whole):
-                if not line:
-                    continue
-                entry = _parse_line(line)
-                if entry is None:
-                    raise JournalCorruptError(f"journal line in {path.name} is not an entry")
-                yield line, entry
+                if line:
+                    yield line
+
+
+def _iter_backward(path: Path, end: int) -> Iterator[tuple[bytes, dict[str, Any]]]:
+    """Committed entries before byte ``end`` (a line end), newest first."""
+    for line in _iter_lines_backward(path, end):
+        yield line, _parse_or_fail(line, path)
+
+
+def _segment_end(view: _View, segment: Path) -> int:
+    return view.end if segment == view.segment else os.stat(segment).st_size
+
+
+# --- the index of sealed segments --------------------------------------------------------
+#
+# journal/index.json is a cache, rebuilt from the segments whenever it is
+# missing, damaged or behind: {"format", "segments": {name: {"first","last",
+# "last_hash","bytes"}}, "streams": {stream: {"seq","segment","offset"}}}.
+# It covers the sealed segments (every one but the active), and "streams"
+# holds each stream's newest entry among them, so a cold process finds any
+# stream's newest entry by reading the active segment and one line.
+
+
+def _empty_index() -> dict[str, Any]:
+    return {"format": INDEX_FORMAT, "segments": {}, "streams": {}}
+
+
+def _index_segment(index: dict[str, Any], path: Path) -> None:
+    first = last = 0
+    last_hash = ""
+    offset = 0
+    size = 0
+    with open(path, "rb") as handle:
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                raise JournalCorruptError(f"sealed segment {path.name} ends in a torn line")
+            line = raw[:-1]
+            entry = _parse_or_fail(line, path)
+            seq = entry["seq"]
+            first = first or seq
+            last, last_hash = seq, line_hash(line)
+            stream = str(entry.get("stream"))
+            known = index["streams"].get(stream)
+            if known is None or int(known.get("seq", 0)) < seq:
+                index["streams"][stream] = {"seq": seq, "segment": path.name, "offset": offset}
+            offset += len(raw)
+            size = offset
+    index["segments"][path.name] = {"first": first, "last": last, "last_hash": last_hash,
+                                    "bytes": size}
+
+
+def _load_index(base_dir: Path | str, view: _View, segments: list[Path]) -> dict[str, Any]:
+    """The index, brought up to the sealed segments there are now. Journal
+    lock held. Segments it has not seen are read once and added; pruned
+    ones are dropped; one it describes wrongly makes it start again."""
+    path = journal_dir(base_dir) / INDEX_FILE
+    sealed = segments[:-1]
+    key = (_stat_sig(path), tuple(p.name for p in sealed))
+    if view.index is not None and view.index_key == key:
+        return view.index
+    index: dict[str, Any] | None = None
+    if key[0] is not None:
+        try:
+            index = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            index = None
+    if (not isinstance(index, dict) or index.get("format") != INDEX_FORMAT
+            or not isinstance(index.get("segments"), dict)
+            or not isinstance(index.get("streams"), dict)):
+        index = _empty_index()
+    names = {p.name for p in sealed}
+    active_name = segments[-1].name if segments else ""
+    changed = False
+    for name, info in list(index["segments"].items()):
+        if name in names:
+            try:
+                size = os.stat(journal_dir(base_dir) / name).st_size
+            except FileNotFoundError:
+                size = -1
+            if not isinstance(info, dict) or info.get("bytes") != size:
+                index = _empty_index()
+                changed = True
+                break
+        elif name >= active_name:
+            index = _empty_index()  # it describes the active segment: start again
+            changed = True
+            break
+        else:
+            del index["segments"][name]  # pruned
+            changed = True
+    for segment in sealed:
+        if segment.name not in index["segments"]:
+            _index_segment(index, segment)
+            changed = True
+    if changed:
+        try:
+            _write_json_atomic(path, index)
+        except OSError:
+            pass  # a cache: the next load builds it again
+    view.index = index
+    view.index_key = (_stat_sig(path), key[1])
+    return index
+
+
+def _read_entry_at(path: Path, offset: int, seq: int) -> dict[str, Any] | None:
+    """The entry at ``offset`` of ``path``, or None when the segment is gone
+    (pruned). A line there that is not entry ``seq`` is damage."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            raw = handle.readline()
+    except FileNotFoundError:
+        return None
+    entry = _parse_line(raw[:-1]) if raw.endswith(b"\n") else None
+    if entry is None or entry["seq"] != seq:
+        raise JournalCorruptError(f"the journal index points at no entry {seq} in {path.name}")
+    return entry
 
 
 # --- state.json ---------------------------------------------------------------------
@@ -614,7 +863,7 @@ def read_state(base_dir: Path | str) -> dict[str, Any] | None:
 # --- appending -----------------------------------------------------------------------
 
 
-def _write_lines(path: Path, payload: bytes, old_end: int) -> None:
+def _write_lines(path: Path, payload: bytes, old_end: int, *, new: bool = False) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         try:
@@ -625,9 +874,13 @@ def _write_lines(path: Path, payload: bytes, old_end: int) -> None:
             if fsync_enabled():
                 os.fsync(fd)
         except BaseException:
-            # Leave no torn tail of our own behind when we can help it.
+            # Leave no torn tail of our own behind when we can help it, and
+            # no empty segment.
             try:
-                os.ftruncate(fd, old_end)
+                if new:
+                    os.unlink(path)
+                else:
+                    os.ftruncate(fd, old_end)
             except OSError:
                 pass
             raise
@@ -667,9 +920,16 @@ def _append_locked(base_dir: Path | str, view: _View,
     if not items:
         return []
     segment = view.segment
+    sealed: Path | None = None
     if segment is None:
         _ensure_dir(journal_dir(base_dir))
         segment = journal_dir(base_dir) / _segment_name(view.seq + 1)
+    elif view.seq and view.end >= segment_bytes():
+        # Rotate: a batch never spans two segments, so a segment may run
+        # past the bound by one batch.
+        sealed = segment
+        segment = journal_dir(base_dir) / _segment_name(view.seq + 1)
+    new = segment != view.segment
     seq, prev = view.seq, view.hash
     at = _utc_now()
     entries: list[dict[str, Any]] = []
@@ -685,12 +945,12 @@ def _append_locked(base_dir: Path | str, view: _View,
         lines.append(line)
         prev = line_hash(line)
     payload = b"".join(line + b"\n" for line in lines)
-    _write_lines(segment, payload, view.end)
+    _write_lines(segment, payload, 0 if new else view.end, new=new)
     st = os.stat(segment)
-    if view.segment != segment:
+    if new:
         view.segment = segment
         view.ino = st.st_ino
-        view.tracked_from = 0
+        view.end = 0
     view.end += len(payload)
     if view.end != st.st_size:  # pragma: no cover - only we write under the lock
         view.reset()
@@ -698,6 +958,11 @@ def _append_locked(base_dir: Path | str, view: _View,
         view.seq, view.hash, view.epoch = seq, prev, epoch
         for entry in entries:
             view.newest[entry["stream"]] = entry
+    if sealed is not None:
+        try:
+            _load_index(base_dir, view, _segments(base_dir))
+        except (OSError, ReplicationError):
+            pass  # a cache: the next reader builds it
     return entries
 
 
@@ -808,9 +1073,10 @@ def finish_interrupted_restore(base_dir: Path | str) -> bool:
 
 def newest_unsettled(base_dir: Path | str, stream: str) -> dict[str, Any] | None:
     """The newest entry of ``stream`` in the current epoch, unless this
-    process has already seen it settle. The caller holds the stream's
-    records file lock, so no entry for it can appear meanwhile. A lost
-    epoch marker is written first."""
+    process has already seen it settle or it is a checkpoint. The caller
+    holds the stream's own lock (records file lock, or the token store's
+    write lock), so no entry for it can appear meanwhile. A lost epoch
+    marker is written first."""
     view = _view(base_dir)
     with _reporting(base_dir), _journal_lock(base_dir):
         _sync(base_dir, view)
@@ -821,48 +1087,158 @@ def newest_unsettled(base_dir: Path | str, stream: str) -> dict[str, Any] | None
             _append_locked(base_dir, view, [])
         if not view.seq:
             return None
-        floor = int(state["epoch_started_after_seq"])
-        if stream not in view.newest:
-            view.newest[stream] = _scan_for_stream(view, stream, floor)
-        entry = view.newest[stream]
-        if entry is None or entry["seq"] <= floor:
+        entry = _newest_for(base_dir, view, stream, int(state["epoch_started_after_seq"]))
+        if entry is None or entry.get("kind") == KIND_SETTLED:
             return None
         if entry["seq"] <= view.settled.get(stream, 0):
             return None
         return entry
 
 
-def _scan_for_stream(view: _View, stream: str, floor: int) -> dict[str, Any] | None:
-    if view.segment is None or view.tracked_from <= 0:
+def _newest_for(base_dir: Path | str, view: _View, stream: str,
+                floor: int) -> dict[str, Any] | None:
+    """``stream``'s newest entry above ``floor``, or None. Journal lock
+    held, view synced."""
+    if stream not in view.newest:
+        view.newest[stream] = _scan_for_stream(base_dir, view, stream)
+    entry = view.newest[stream]
+    if entry is None or entry["seq"] <= floor:
+        return None
+    return entry
+
+
+def _scan_for_stream(base_dir: Path | str, view: _View, stream: str) -> dict[str, Any] | None:
+    """The newest entry of ``stream`` this view has not folded in: the
+    active segment is read back from its end (bounded by the segment size),
+    then the index of sealed segments gives it in one line. None when there
+    is none, or when it was in a segment that has been pruned."""
+    if view.segment is None or view.seen_after <= 0:
         return None
     needle = b'"stream":' + json.dumps(stream, ensure_ascii=False).encode("utf-8")
-    for line, entry in _iter_backward(view.segment, view.tracked_from):
-        if entry["seq"] <= floor:
-            return None
-        if needle in line and entry.get("stream") == stream:
-            return entry
-    return None
+    if _segment_first(view.segment) <= view.seen_after:
+        for line in _iter_lines_backward(view.segment, view.end):
+            seq = _line_seq(line)
+            if seq is None:
+                raise JournalCorruptError(f"journal line in {view.segment.name} is not an entry")
+            if seq > view.seen_after or needle not in line:
+                continue
+            entry = _parse_or_fail(line, view.segment)
+            if entry.get("stream") == stream:
+                return entry
+    index = _load_index(base_dir, view, _segments(base_dir))
+    info = index["streams"].get(stream)
+    if not isinstance(info, dict):
+        return None
+    try:
+        seq, name, offset = int(info["seq"]), str(info["segment"]), int(info["offset"])
+    except (KeyError, TypeError, ValueError):
+        raise JournalCorruptError(f"the journal index entry for {stream} is damaged") from None
+    return _read_entry_at(journal_dir(base_dir) / name, offset, seq)
+
+
+def _lines_between(view: _View, segments: list[Path], first: int,
+                   last: int) -> list[bytes]:
+    """The lines of entries ``first``..``last``, oldest first (the ones the
+    journal no longer holds are absent). Journal lock held, view synced."""
+    found: list[bytes] = []
+    if last < first:
+        return found
+    for segment in reversed(segments):
+        start = _segment_first(segment)
+        if start > last:
+            continue
+        for line in _iter_lines_backward(segment, _segment_end(view, segment)):
+            seq = _line_seq(line)
+            if seq is None:
+                raise JournalCorruptError(f"journal line in {segment.name} is not an entry")
+            if seq > last:
+                continue
+            if seq < first:
+                break
+            found.append(line)
+        if start <= first:
+            break
+    found.reverse()
+    return found
 
 
 def entries_between(base_dir: Path | str, first: int, last: int) -> list[dict[str, Any]]:
-    """Entries ``first``..``last`` (every stream), oldest first; the ones the
-    journal does not hold are simply absent."""
+    """Entries ``first``..``last`` (every stream, every segment), oldest
+    first; the ones the journal does not hold are simply absent."""
     if last < first:
         return []
     view = _view(base_dir)
-    found: list[dict[str, Any]] = []
     with _reporting(base_dir), _journal_lock(base_dir):
         _sync(base_dir, view)
-        if view.segment is None:
-            return []
-        for _line, entry in _iter_backward(view.segment, view.end):
-            if entry["seq"] > last:
-                continue
-            if entry["seq"] < first:
-                break
-            found.append(entry)
-    found.reverse()
-    return found
+        segments = _segments(base_dir)
+        return [_parse_or_fail(line, Path("journal")) for line in
+                _lines_between(view, segments, first, last)]
+
+
+def batch_span(entry: dict[str, Any]) -> tuple[int, int]:
+    """(first, last) seq of the batch ``entry`` was appended in. A batch is
+    one write, so its seqs are contiguous; a torn one simply ends early."""
+    part = (entry.get("body") or {}).get("part")
+    seq = int(entry["seq"])
+    if (isinstance(part, list) and len(part) == 2 and all(isinstance(x, int) for x in part)
+            and 0 <= part[0] < part[1]):
+        return seq - part[0], seq - part[0] + part[1] - 1
+    return seq, seq
+
+
+def batch_to_settle(base_dir: Path | str, stream: str, entry: dict[str, Any], *,
+                    key: str = "id") -> tuple[list[dict[str, Any]], set[tuple[int, str]]]:
+    """The entries settling ``entry`` must check: the batch it belongs to,
+    or, when it is a compensation, the batch it compensates (so one cut
+    short is finished). Also the (seq, row key) pairs already compensated
+    since. Reads across segments; a compensated batch that the journal no
+    longer holds is damage (prune never deletes one that may be unsettled)."""
+    target = (entry.get("body") or {}).get("compensates")
+    if isinstance(target, int):
+        found = entries_between(base_dir, target, target)
+        anchor = found[0] if found else None
+        if anchor is None or anchor.get("stream") != stream:
+            raise JournalCorruptError(
+                f"journal entry {entry['seq']} compensates entry {target}, which is not "
+                f"an entry of {stream} in this journal")
+    else:
+        anchor = entry
+    first, last = batch_span(anchor)
+    if anchor is entry and first == last:
+        between = [dict(entry)]  # the common case: one entry, nothing to read
+    else:
+        between = entries_between(base_dir, first, int(entry["seq"]))
+    original = [item for item in between
+                if item.get("stream") == stream and first <= item["seq"] <= last]
+    done: set[tuple[int, str]] = set()
+    for item in between:
+        body = item.get("body") or {}
+        if item.get("stream") == stream and isinstance(body.get("compensates"), int):
+            done.add((body["compensates"], str(body.get(key))))
+    return original, done
+
+
+def report_divergence(base_dir: Path | str, stream: str, entry: dict[str, Any],
+                      row_key: str, local_rev: str) -> None:
+    """The stored row matches neither side of a journalled change: nothing
+    is written; an ops event and a line on stderr say so."""
+    import sys
+
+    body = entry.get("body") or {}
+    details = {
+        "event": "journal_divergence", "seq": entry.get("seq"), "stream": stream,
+        "id": row_key, "entry_kind": entry.get("kind"),
+        "expected_rev": body.get("before_rev") if entry.get("kind") != KIND_PRUNE else None,
+        "after_rev": body.get("after_rev"), "local_rev": local_rev,
+    }
+    print(f"[dbbasic] replication: {stream}/{row_key} matches neither side of journal "
+          f"entry {entry.get('seq')}; left as it is", file=sys.stderr, flush=True)
+    try:
+        import object_ops_log
+
+        object_ops_log.append_event(object_ops_log.REPLICATION, details, base_dir=base_dir)
+    except Exception:  # noqa: BLE001 - the report must not turn into a refused write
+        pass
 
 
 def mark_settled(base_dir: Path | str, stream: str, seq: int) -> None:
@@ -879,11 +1255,24 @@ def forget(base_dir: Path | str | None = None) -> None:
         _VIEWS.pop(str(replication_dir(base_dir).resolve(strict=False)), None)
 
 
+def finish_restore_if_flagged(base_dir: Path | str) -> bool:
+    """Called by every settle: a restore that died part way left
+    restore_in_progress set; finish its epoch now rather than at the next
+    server start. Cheap when the flag is not set (no lock, no stat)."""
+    if not restore_flagged(base_dir):
+        return False
+    return finish_interrupted_restore(base_dir)
+
+
 def settle_tail(base_dir: Path | str, collection: str, *,
                 roots: Iterable[Path] | None = None) -> str:
     """Settle ``collection``'s newest batch (see object_records): undo what
     never landed. Returns "off", "none", "current", "compensated" or
-    "diverged"."""
+    "diverged". ``@device_tokens`` settles the token store."""
+    if collection == DEVICE_TOKENS_STREAM:
+        import object_device_tokens
+
+        return object_device_tokens.journal_settle(base_dir=base_dir)
     import object_records  # a cycle at import time otherwise
 
     return object_records.journal_settle_tail(collection, base_dir=base_dir, roots=roots)
@@ -891,8 +1280,9 @@ def settle_tail(base_dir: Path | str, collection: str, *,
 
 def settle_all(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[str, str]:
     """settle_tail for every replicated collection that has a records
-    directory, after finishing a restore that died part way. Run at
-    startup; never raises for one collection's sake."""
+    directory (and the token store when it is named), after finishing a
+    restore that died part way. Run at startup; never raises for one
+    collection's sake."""
     results: dict[str, str] = {}
     if not enabled():
         return results
@@ -904,15 +1294,266 @@ def settle_all(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> 
         except Exception as exc:  # noqa: BLE001
             results["@restore"] = f"error: {exc}"
     for stream in sorted(replicated_streams()):
-        if stream.startswith("@"):
+        if stream.startswith("@") and stream != DEVICE_TOKENS_STREAM:
             continue
-        if not (Path(base_dir) / "collections" / stream).is_dir():
+        if stream != DEVICE_TOKENS_STREAM and not (Path(base_dir) / "collections" / stream).is_dir():
             continue
         try:
             results[stream] = settle_tail(base_dir, stream, roots=roots)
         except Exception as exc:  # noqa: BLE001 - reported, the server still starts
             results[stream] = f"error: {exc}"
     return results
+
+
+def write_checkpoint(base_dir: Path | str, stream: str) -> dict[str, Any] | None:
+    """Append a ``settled`` checkpoint for ``stream``. The caller holds the
+    stream's own lock and has just settled it, so every entry of it so far
+    is settled. Returns the checkpoint, or None when the newest entry is one
+    already (or there is nothing above the epoch's start)."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or not view.seq:
+            return None
+        entry = _newest_for(base_dir, view, stream, int(state["epoch_started_after_seq"]))
+        if entry is None or entry.get("kind") == KIND_SETTLED:
+            return None
+        written = _append_locked(base_dir, view, [(stream, KIND_SETTLED,
+                                                   {"through": int(entry["seq"])})])
+        mark_settled(base_dir, stream, written[-1]["seq"])
+        return written[-1]
+
+
+def checkpoint_stream(base_dir: Path | str, stream: str, *,
+                      roots: Iterable[Path] | None = None) -> dict[str, Any] | None:
+    """Settle ``stream`` under its own lock, then write a checkpoint there."""
+    if stream == DEVICE_TOKENS_STREAM:
+        import object_device_tokens
+
+        return object_device_tokens.journal_checkpoint(base_dir=base_dir)
+    import object_records
+
+    return object_records.journal_checkpoint(stream, base_dir=base_dir, roots=roots)
+
+
+# --- bounds, reading after a cursor, pruning -------------------------------------------
+
+
+def bounds(base_dir: Path | str) -> dict[str, Any]:
+    """{"oldest_seq","head_seq","head_hash","epoch","bytes","segments"}.
+    ``oldest_seq`` is the first seq of the oldest segment (head_seq + 1
+    when there is no entry). Entries oldest_seq..head_seq are readable."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        segments = _segments(base_dir)
+        state = _load_state(base_dir, view, create=False)
+        sizes = sum(os.stat(segment).st_size for segment in segments)
+        return {
+            "oldest_seq": _segment_first(segments[0]) if segments else view.seq + 1,
+            "head_seq": view.seq, "head_hash": view.hash,
+            "epoch": int(state["epoch"]) if state else max(view.epoch, 1),
+            "bytes": sizes, "segments": len(segments),
+        }
+
+
+def oldest_seq(base_dir: Path | str) -> int:
+    return int(bounds(base_dir)["oldest_seq"])
+
+
+def head_seq(base_dir: Path | str) -> int:
+    return int(bounds(base_dir)["head_seq"])
+
+
+def _hash_of(view: _View, segments: list[Path], seq: int) -> str | None:
+    """The hash of entry ``seq``: "" for 0; for the entry just before the
+    oldest kept one, that one's prev. None when the journal cannot say."""
+    if seq == 0:
+        return ""
+    if seq == view.seq:
+        return view.hash
+    if not segments:
+        return None
+    oldest = _segment_first(segments[0])
+    if seq == oldest - 1:
+        first = _first_line(segments[0])
+        entry = _parse_line(first) if first is not None else None
+        return None if entry is None else str(entry.get("prev", ""))
+    lines = _lines_between(view, segments, seq, seq)
+    return line_hash(lines[0]) if lines else None
+
+
+def read_after(base_dir: Path | str, after: int, epoch: int, chain: str, *,
+               limit: int = 500, scope: Iterable[str] | None = None) -> dict[str, Any]:
+    """The entries after a follower's cursor ``(epoch, after, chain)``.
+
+    {"status": "ok", "epoch", "oldest_seq", "head_seq", "entries", "last_seq",
+    "has_more"}: entries oldest first, at most ``limit`` seqs. With ``scope``
+    (the streams a key may read), an entry outside it is replaced by a stub,
+    and a run of them by one stub ``{"skip": [first, last], "hash": <hash of
+    entry last>}``, so the chain stays checkable and nothing out of scope
+    leaks but a count. Epoch markers are always in scope.
+
+    Otherwise "status" is "gone" (another epoch, or ``after`` below
+    oldest_seq - 1: the entries were pruned; reseed), "follower_ahead"
+    (``after`` is past the head), "chain_mismatch" (entry ``after`` does not
+    hash to ``chain``) or "not_primary". Each carries epoch, oldest_seq and
+    head_seq. ValueError for a bad argument."""
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        raise ValueError("after must be a seq (0 or more)")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError("epoch must be 1 or more")
+    if not isinstance(chain, str):
+        raise ValueError("chain must be a hash")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_READ_LIMIT:
+        raise ValueError(f"limit must be 1..{MAX_READ_LIMIT}")
+    wanted = None if scope is None else frozenset(scope)
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        current = int(state["epoch"]) if state else 1
+        segments = _segments(base_dir)
+        oldest = _segment_first(segments[0]) if segments else view.seq + 1
+        base = {"epoch": current, "oldest_seq": oldest, "head_seq": view.seq}
+        role = state["role"] if state else ROLE_PRIMARY
+        if role != ROLE_PRIMARY:
+            return {"status": "not_primary", "role": role, **base}
+        if epoch != current or after < oldest - 1:
+            return {"status": "gone", **base}
+        if after > view.seq:
+            return {"status": "follower_ahead", **base}
+        if _hash_of(view, segments, after) != chain:
+            return {"status": "chain_mismatch", **base}
+        stop = min(view.seq, after + limit)
+        lines = _lines_between(view, segments, after + 1, stop)
+        if [_line_seq(line) for line in lines] != list(range(after + 1, stop + 1)):
+            raise JournalCorruptError(f"the journal does not hold entries {after + 1}..{stop}")
+    items: list[dict[str, Any]] = []
+    run: list[Any] | None = None
+    for line in lines:
+        entry = _parse_or_fail(line, Path("journal"))
+        stream = entry.get("stream")
+        if wanted is None or stream in wanted or stream == EPOCH_STREAM:
+            if run is not None:
+                items.append({"skip": [run[0], run[1]], "hash": run[2]})
+                run = None
+            items.append(entry)
+        elif run is None:
+            run = [entry["seq"], entry["seq"], line_hash(line)]
+        else:
+            run[1], run[2] = entry["seq"], line_hash(line)
+    if run is not None:
+        items.append({"skip": [run[0], run[1]], "hash": run[2]})
+    return {"status": "ok", **base, "entries": items, "last_seq": stop,
+            "has_more": stop < base["head_seq"]}
+
+
+def _prune_plan(base_dir: Path | str, view: _View) -> dict[str, Any]:
+    """What prune may delete now. Journal lock held.
+
+    The bound asks for the oldest segments while the total is over
+    max_bytes() (never the active one). A replicated stream whose newest
+    entry (above the epoch's start) is not a checkpoint may still be
+    settled by a writer, which reads its batch and, for a compensation, the
+    batch it compensates: everything from the first seq of those must stay.
+    That is the pin; only segments wholly below every pin go."""
+    _sync(base_dir, view)
+    state = _load_state(base_dir, view, create=False)
+    if state is None:
+        return {"status": "empty", "delete": [], "blocked_by": []}
+    if state["role"] != ROLE_PRIMARY:
+        return {"status": "not_primary", "delete": [], "blocked_by": []}
+    segments = _segments(base_dir)
+    sizes = [os.stat(segment).st_size for segment in segments]
+    total = sum(sizes)
+    want: list[int] = []
+    left = total
+    for number in range(len(segments) - 1):
+        if left <= max_bytes():
+            break
+        want.append(number)
+        left -= sizes[number]
+    floor = int(state["epoch_started_after_seq"])
+    pins: dict[str, int] = {}
+    if want:
+        for stream in sorted(replicated_streams()):
+            entry = _newest_for(base_dir, view, stream, floor)
+            if entry is None or entry.get("kind") == KIND_SETTLED:
+                continue
+            pin = batch_span(entry)[0]
+            target = (entry.get("body") or {}).get("compensates")
+            if isinstance(target, int):
+                pin = min(pin, target)
+                lines = _lines_between(view, segments, target, target)
+                if lines:
+                    pin = min(pin, batch_span(_parse_or_fail(lines[0], Path("journal")))[0])
+            pins[stream] = pin
+    lowest = min(pins.values(), default=None)
+    delete: list[Path] = []
+    for number in want:
+        last = _segment_first(segments[number + 1]) - 1
+        if lowest is not None and last >= lowest:
+            break
+        delete.append(segments[number])
+    blocked_by: list[str] = []
+    if want and len(delete) < len(want):
+        last_wanted = _segment_first(segments[want[-1] + 1]) - 1
+        blocked_by = sorted(stream for stream, pin in pins.items() if pin <= last_wanted)
+    return {"status": "ok", "delete": delete, "blocked_by": blocked_by, "bytes": total,
+            "pins": pins}
+
+
+def prune(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[str, Any]:
+    """Delete whole oldest segments while the journal is bigger than
+    DBBASIC_REPLICATION_JOURNAL_MAX_BYTES; never the active segment, never
+    one a writer's settle may still read (see _prune_plan). A stream that
+    pins a segment the bound wants gone is first settled under its own lock
+    and given a checkpoint, so a stream nobody writes any more does not
+    hold the journal open for ever. Primary only. Returns {"status",
+    "deleted", "checkpointed", "pinned_by", "bytes_before", "bytes_after",
+    "oldest_seq"}."""
+    if not enabled():
+        return {"status": "off"}
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        plan = _prune_plan(base_dir, view)
+    if plan["status"] != "ok":
+        return {"status": plan["status"]}
+    checkpointed: list[str] = []
+    errors: dict[str, str] = {}
+    for stream in plan["blocked_by"]:
+        try:
+            if checkpoint_stream(base_dir, stream, roots=roots) is not None:
+                checkpointed.append(stream)
+        except Exception as exc:  # noqa: BLE001 - that stream keeps its pin; reported
+            errors[stream] = f"{type(exc).__name__}: {exc}"
+    with _reporting(base_dir), _journal_lock(base_dir):
+        plan = _prune_plan(base_dir, view)
+        if plan["status"] != "ok":
+            return {"status": plan["status"]}
+        deleted = []
+        for segment in plan["delete"]:
+            segment.unlink()
+            deleted.append(segment.name)
+        segments = _segments(base_dir)
+        if deleted:
+            try:
+                _load_index(base_dir, view, segments)
+            except (OSError, ReplicationError):
+                pass
+        after = sum(os.stat(segment).st_size for segment in segments)
+        result = {
+            "status": "ok", "deleted": deleted, "checkpointed": checkpointed,
+            "pinned_by": plan["blocked_by"], "bytes_before": plan["bytes"],
+            "bytes_after": after,
+            "oldest_seq": _segment_first(segments[0]) if segments else view.seq + 1,
+            "head_seq": view.seq,
+        }
+    if errors:
+        result["errors"] = errors
+    return result
 
 
 # --- record bodies ---------------------------------------------------------------------
@@ -966,11 +1607,13 @@ def compensating_body(body: dict[str, Any], seq: int) -> dict[str, Any]:
 # --- reading, replay and digests -----------------------------------------------------------
 
 
-def read_entries(base_dir: Path | str) -> Iterator[tuple[bytes, dict[str, Any]]]:
-    """Every committed entry, oldest first, with its line. Takes no lock: a
-    line without its newline (a write in progress) is not yielded."""
+def _read_entries(base_dir: Path | str) -> Iterator[tuple[Path, bytes, dict[str, Any]]]:
     for segment in _segments(base_dir):
-        with open(segment, "rb") as handle:
+        try:
+            handle = open(segment, "rb")
+        except FileNotFoundError:
+            continue  # pruned while we read: the chain check says if it matters
+        with handle:
             for raw in handle:
                 if not raw.endswith(b"\n"):
                     return
@@ -978,18 +1621,35 @@ def read_entries(base_dir: Path | str) -> Iterator[tuple[bytes, dict[str, Any]]]
                 entry = _parse_line(line)
                 if entry is None:
                     raise JournalCorruptError(f"journal line in {segment.name} is not an entry")
-                yield line, entry
+                yield segment, line, entry
+
+
+def read_entries(base_dir: Path | str) -> Iterator[tuple[bytes, dict[str, Any]]]:
+    """Every committed entry, oldest first, with its line. Takes no lock: a
+    line without its newline (a write in progress) is not yielded."""
+    for _segment, line, entry in _read_entries(base_dir):
+        yield line, entry
 
 
 def verify_chain(base_dir: Path | str) -> dict[str, Any]:
-    """Check seq has no gap, every prev is the previous line's hash and the
-    epoch never goes down. Returns {"count","head_seq","head_hash","epoch"};
-    raises ReplayError on the first fault."""
+    """Check seq has no gap, every prev is the previous line's hash, every
+    segment starts with the seq it is named by and the epoch never goes
+    down. After pruning, the chain is checked from the first kept entry,
+    whose prev is taken as given (``first_prev``). Returns {"count",
+    "first_seq","first_prev","head_seq","head_hash","epoch"}; raises
+    ReplayError on the first fault."""
     seq, prev, epoch, count = 0, "", 0, 0
-    for line, entry in read_entries(base_dir):
+    first_seq, first_prev = 0, ""
+    current: Path | None = None
+    for segment, line, entry in _read_entries(base_dir):
+        if segment != current:
+            current = segment
+            if entry["seq"] != _segment_first(segment):
+                raise ReplayError(f"segment {segment.name} starts with entry {entry['seq']}")
         if count == 0:
             if entry["seq"] == 1 and entry.get("prev") != "":
                 raise ReplayError("the first entry's prev is not empty")
+            first_seq, first_prev = entry["seq"], str(entry.get("prev", ""))
         else:
             if entry["seq"] != seq + 1:
                 raise ReplayError(f"seq gap: {seq} then {entry['seq']}")
@@ -999,29 +1659,54 @@ def verify_chain(base_dir: Path | str) -> dict[str, Any]:
                 raise ReplayError(f"entry {entry['seq']}: epoch went down")
         seq, prev, epoch = entry["seq"], line_hash(line), int(entry.get("epoch") or 0)
         count += 1
-    return {"count": count, "head_seq": seq, "head_hash": prev, "epoch": epoch}
+    return {"count": count, "first_seq": first_seq, "first_prev": first_prev,
+            "head_seq": seq, "head_hash": prev, "epoch": epoch}
+
+
+TOKEN_FIELDS = ("token_hash", "name", "owner_user_id", "created_at", "revoked_at")
 
 
 def replay_into(base_dir: Path | str, target_dir: Path | str, *,
-                streams: Iterable[str] | None = None) -> dict[str, Any]:
-    """Rebuild every journalled collection from the journal alone, into
-    ``target_dir`` (an empty data directory), checking each entry's
-    before_rev against the row the replay holds. The journal must begin
-    with its collections empty. Raises ReplayError on any mismatch; a
-    restore epoch marker cannot be replayed through and is an error.
+                streams: Iterable[str] | None = None, after_seq: int = 0,
+                start_dir: Path | str | None = None) -> dict[str, Any]:
+    """Rebuild every journalled stream from the journal, into ``target_dir``
+    (an empty data directory), checking each entry's before_rev against the
+    row the replay holds. Raises ReplayError on any mismatch; a restore
+    epoch marker cannot be replayed through and is an error.
+
+    From an empty start (``after_seq`` 0) the journal must still begin at
+    seq 1. After pruning, give ``after_seq`` and ``start_dir``: a data
+    directory holding the replicated streams exactly as of entry
+    ``after_seq``; the journal must still hold entry ``after_seq + 1``.
 
     Returns {"entries", "collections": {name: rows}, "head_seq"}."""
     import object_records
 
     wanted = set(streams) if streams is not None else None
     tables: dict[str, tuple[list[str], dict[str, dict[str, str]]]] = {}
+    tokens: dict[str, dict[str, str]] | None = None
     chain = verify_chain(base_dir)
-
-    def rev(row: dict[str, str] | None, fields: list[str]) -> str:
-        return row_rev(row)
+    if chain["count"] and chain["first_seq"] > after_seq + 1:
+        raise ReplayError(f"the journal starts at entry {chain['first_seq']} (pruned); a replay "
+                          f"after entry {after_seq} needs entry {after_seq + 1}")
+    if after_seq and start_dir is None:
+        raise ReplayError("a replay after an entry needs the data as of that entry")
+    if start_dir is not None:
+        for stream in sorted(wanted if wanted is not None else replicated_streams()):
+            if stream == DEVICE_TOKENS_STREAM:
+                tokens = _start_tokens(start_dir)
+                continue
+            if stream.startswith("@"):
+                continue
+            path = object_records.collection_records_file(stream, base_dir=start_dir)
+            if path.exists():
+                fields, records, _index = object_records._cache_entry(stream, path)
+                tables[stream] = (list(fields), {str(row["id"]): dict(row) for row in records})
 
     count = 0
     for _line, entry in read_entries(base_dir):
+        if entry["seq"] <= after_seq:
+            continue
         count += 1
         stream, kind, body = entry.get("stream"), entry.get("kind"), entry.get("body") or {}
         if kind == KIND_EPOCH:
@@ -1029,14 +1714,14 @@ def replay_into(base_dir: Path | str, target_dir: Path | str, *,
                 raise ReplayError(f"entry {entry['seq']}: a restore replaced data; replay "
                                   "cannot cross it")
             continue
+        if kind == KIND_SETTLED:
+            continue
         if wanted is not None and stream not in wanted:
             continue
         if kind == KIND_RECORD:
             fields, rows = tables.setdefault(stream, (["id"], {}))
             current = rows.get(body["id"])
-            # The row as the live file held it: projected to its header then.
-            have = rev(current, fields)
-            if have != body.get("before_rev", ""):
+            if row_rev(current) != body.get("before_rev", ""):
                 raise ReplayError(
                     f"entry {entry['seq']} ({stream}/{body['id']}): the replayed row's rev "
                     f"does not match before_rev"
@@ -1054,12 +1739,24 @@ def replay_into(base_dir: Path | str, target_dir: Path | str, *,
             fields, rows = tables.setdefault(stream, (["id"], {}))
             for record_id, before_rev in body.get("removed") or []:
                 current = rows.get(record_id)
-                if current is None or rev(current, list(body.get("fields") or fields)) != before_rev:
+                if current is None or row_rev(current) != before_rev:
                     raise ReplayError(f"entry {entry['seq']}: pruned row {stream}/{record_id} "
                                       "does not match")
                 rows.pop(record_id)
+        elif kind == KIND_DEVICE_TOKEN:
+            if tokens is None:
+                tokens = {}
+            key = str(body.get("token_hash") or "")
+            current = tokens.get(key)
+            if not key or row_rev(current) != body.get("before_rev", ""):
+                raise ReplayError(f"entry {entry['seq']}: the replayed device token does not "
+                                  "match before_rev")
+            if body.get("row") is None:
+                tokens.pop(key, None)
+            else:
+                tokens[key] = {name: str(body["row"].get(name) or "") for name in TOKEN_FIELDS}
         else:
-            raise ReplayError(f"entry {entry['seq']}: kind {kind!r} is not replayed yet")
+            raise ReplayError(f"entry {entry['seq']}: kind {kind!r} is not replayed")
 
     target = Path(target_dir)
     for stream, (fields, rows) in sorted(tables.items()):
@@ -1067,8 +1764,43 @@ def replay_into(base_dir: Path | str, target_dir: Path | str, *,
         with applying(stream):
             object_records._write_collection_records(
                 stream, path, fields, [rows[key] for key in sorted(rows)])
-    return {"entries": count, "head_seq": chain["head_seq"],
-            "collections": {stream: len(rows) for stream, (_f, rows) in tables.items()}}
+    if tokens is not None:
+        import object_device_tokens
+
+        with applying(DEVICE_TOKENS_STREAM):
+            object_device_tokens.write_replayed_rows(tokens.values(), base_dir=target)
+    collections = {stream: len(rows) for stream, (_f, rows) in tables.items()}
+    if tokens is not None:
+        collections[DEVICE_TOKENS_STREAM] = len(tokens)
+    return {"entries": count, "head_seq": chain["head_seq"], "collections": collections}
+
+
+def _start_tokens(start_dir: Path | str) -> dict[str, dict[str, str]]:
+    import object_device_tokens
+
+    return {row.token_hash: object_device_tokens.replicated_row(row)
+            for row in object_device_tokens.read_rows(base_dir=start_dir)}
+
+
+def token_digest(base_dir: Path | str) -> dict[str, Any]:
+    """{"count","hash"} of the token store's replicated fields: sha256 over
+    ``token_hash \\t name \\t owner \\t created_at \\t revoked_at \\n`` sorted
+    by token_hash. last_used_at and the store's own seq are local."""
+    import object_device_tokens
+
+    rows = sorted(object_device_tokens.read_rows(base_dir=base_dir), key=lambda r: r.token_hash)
+    digest = hashlib.sha256()
+    for row in rows:
+        rep = object_device_tokens.replicated_row(row)
+        digest.update(("\t".join(rep[name] for name in TOKEN_FIELDS) + "\n").encode("utf-8"))
+    return {"count": len(rows), "hash": digest.hexdigest()}
+
+
+def stream_digest(base_dir: Path | str, stream: str) -> dict[str, Any]:
+    """collection_digest, or token_digest for ``@device_tokens``."""
+    if stream == DEVICE_TOKENS_STREAM:
+        return token_digest(base_dir)
+    return collection_digest(base_dir, stream)
 
 
 def collection_digest(base_dir: Path | str, collection: str) -> dict[str, Any]:
