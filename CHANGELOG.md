@@ -21,6 +21,38 @@ that is missing from the Unreleased section below.
 ## Unreleased
 
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
+### The second box can now keep its copy up to date, and refuses to be written to
+
+The follower side of warm-standby replication, still off unless
+`DBBASIC_ENABLE_REPLICATION` is on and `DBBASIC_FOLLOWER_OF` names the primary.
+With `DBBASIC_FOLLOWER_OF` unset nothing changes.
+
+A follower takes a full copy of each replicated collection once, then fetches
+only what changed, storing each change exactly as the primary made it: no rule,
+default, check or reaction runs a second time, so a handler or an email never
+fires twice and nothing is recalculated differently. A row on the follower that
+someone edited by hand is never overwritten: the follower stops, says which row
+and both versions, and waits for a person. If it was killed in the middle it
+picks up where it left off; if it fell too far behind it takes one fresh copy
+and carries on. A primary that refuses its key, or cannot be reached, leaves
+the follower's copy as it was, and it retries, at most once a minute. Everything
+the primary sends is checked before a byte is written, and the key is read from
+an owner-only file and never written anywhere else. (e2643ac, ef15b67, df4fb0f)
+
+On a follower every write to a followed collection is refused with a 409 that
+names the primary to send it to: records, imports, compaction, device tokens,
+object writes and package restore. A device token revoked on the follower is
+never re-enabled by the primary's word. Installing a package still works (the
+follower needs the same schemas); its seed rows for followed collections come
+from the primary instead. (e7c4eef)
+
+Proved by tests that fail without each fix, an in-process two-box test, and
+four Docker scenarios on an internal network (steady writes, a follower down for
+300 writes, one fallen past the journal's bound, a 10 s network cut). The
+daemon does not pull on a timer yet; `docs/http-api-contract.md` "Running a
+follower" says how to run it and what each state means. (7ea6f76, b760384,
+3e956df)
+
 ### A second box can now pull a copy of your data, with a key that can do nothing else
 
 The next piece of warm-standby replication. It is off unless
