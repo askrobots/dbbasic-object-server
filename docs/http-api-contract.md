@@ -3303,6 +3303,28 @@ written nothing becomes a follower at its first pull. If the two come to
 disagree while the daemon runs, it is held: heartbeat and rate-limit cleanup
 only, no reaction and no pull, and one log line says why.
 
+The stored role is read whether or not replication is on (a box that never
+replicated has no `state.json` and is unaffected). A box whose `state.json`
+says `follower` or `fenced`, or cannot be read, does not become a primary
+because `DBBASIC_ENABLE_REPLICATION` was switched off: the server and daemon
+refuse to start, naming the file, since it would take writes to collections it
+only copies, unjournalled, and rerun every reaction.
+
+**Leaving replication.** The one way out, run by a person (not promotion:
+nothing is fenced and no other box is told):
+
+```
+python -m object_replication leave --base-dir <data dir> --yes
+```
+
+Stop the box's server and daemon first. Without `--yes` it only says what it
+would do. It is refused while a pull or digest pass holds the box's pull lock,
+or while the daemon's heartbeat is less than 60 seconds old (a server is not
+detected: it holds no lock between requests). It rewrites `state.json` to a
+primary that names no primary, starts a new epoch, and writes one
+`left_replication` row to the `replication` ops log. Unset
+`DBBASIC_FOLLOWER_OF` before starting the box again.
+
 **The digest pass.** Every `DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS`
 (default 300), and when the follower is idle after catching up (a pull stored
 entries and a later one found nothing new; at most every 30 seconds), the
