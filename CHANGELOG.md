@@ -20,6 +20,43 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A second box can now pull a copy of your data, with a key that can do nothing else
+
+The next piece of warm-standby replication. It is off unless
+`DBBASIC_ENABLE_REPLICATION` is on; with it off nothing below exists, with
+one exception noted at the end.
+
+A box that keeps the replication journal now serves it: a second box can
+fetch the changes since its last visit, a whole copy of one collection to
+start from, a fingerprint of each collection to compare against, and the
+journal's status. The copy of a collection is exact even while people are
+writing to it, and a write that was cut off half way is undone before the
+copy is taken. Not built yet: the server acting as that second box, and
+promoting it; until then this is the side a follower reads from.
+(7dc598b, 769ce44, 7319a59)
+
+The second box signs in with a new kind of key, made for this and nothing
+else (`drk_`). An administrator issues it and can revoke it; it is shown
+once and only its hash is kept. It can only read, only the collections it
+was issued for, and it sees the device-token hashes only when it names
+them. A key for one collection learns nothing about another, not even
+whether it exists. If the file on the second box leaks, whoever has it can
+read those collections and do nothing more: presented anywhere else on the
+server (records, objects, admin pages, the login check) the key is refused
+whether or not it is real, it is never treated as a person's session, and
+it is never passed to an outside identity provider. Wrong keys are refused
+with one identical answer, counted per address and slowed down after 20
+failures, and logged without the key. (6764796, 769ce44, 7097cad)
+
+The exception: a request carrying a `drk_` key is now refused (401) on every
+server, replication on or off. That is deliberate, so a second box pointed
+at the wrong server does not have its key tried as something else there. A
+box that has never used such a key sees no difference.
+
+`docs/http-api-contract.md` has a new "Replication" section with the routes,
+every answer and status code, the journal's entry format and what a follower
+does with each kind of entry. (6be454c)
+
 ### The push check now enforces the changelog, and docs-only pushes are quicker
 
 The project's own pre-push check was documented as refusing a commit the
