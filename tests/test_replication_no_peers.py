@@ -440,10 +440,24 @@ def test_the_probe_record_is_written_whole_and_synced(boxes, items, monkeypatch)
 
     primary, follower = boxes
     _with_peers(monkeypatch, follower.key_file)
+    import stat
+
     synced, real = [], os.fsync
-    monkeypatch.setattr(replication.os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    monkeypatch.setattr(replication.os, "fsync", lambda fd: synced.append(
+        stat.S_ISREG(os.fstat(fd).st_mode)) or real(fd))
     with primary.active():
         replication.probe_peers(primary.data, transport=lambda peer: _status("follower", 1))
-    assert synced
+    assert True in synced  # the file itself, not only its directory
     assert not [p for p in journal.replication_dir(primary.data).iterdir()
                 if p.name.endswith(".tmp")]
+
+
+
+def test_the_journal_holds_only_for_a_higher_epoch(boxes):
+    primary, _follower = boxes
+    write_note(primary, "n1")
+    epoch = journal.read_state(primary.data)["epoch"]
+    for lower in (epoch, epoch - 1):
+        assert not journal.hold_for_newer_primary(primary.data, {"peer": NEW_URL, "epoch": lower})
+    assert "newer_primary_seen" not in journal.read_state(primary.data)
+    assert journal.hold_for_newer_primary(primary.data, {"peer": NEW_URL, "epoch": epoch + 1})
