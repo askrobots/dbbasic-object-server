@@ -16292,7 +16292,7 @@ Response:
 ```json
 {
   ""status"": ""ok"",
-  ""message"": ""Schema updated to version 1"",
+  ""message"": ""Schema saved as history entry 1; the schema's own version field is 1"",
   ""version_id"": 1,
   ""collection"": ""invoices"",
   ""schema"": {

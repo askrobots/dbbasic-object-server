@@ -13879,9 +13879,8 @@ async def _handle_schema_put(
         {
             "status": "ok",
             "message": (
-                f"Schema updated: saved as history entry {version_id} "
-                f"(version_id); the schema's own version field is "
-                f"{saved_schema.get('version')}"
+                f"Schema saved as history entry {version_id}; "
+                f"the schema's own version field is {saved_schema.get('version')}"
             ),
             "version_id": version_id,
             "collection": schema,

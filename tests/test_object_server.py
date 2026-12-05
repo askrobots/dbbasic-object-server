@@ -5988,7 +5988,7 @@ def test_schema_put_writes_manual_schema(tmp_path, monkeypatch):
     assert warning["field"] == "margin" and "the role 'sales'" in warning["message"]
     assert payload == {
         "status": "ok",
-        "message": "Schema updated to version 1",
+        "message": "Schema saved as history entry 1; the schema's own version field is 1",
         "version_id": 1,
         "collection": "invoices",
         "schema": {
