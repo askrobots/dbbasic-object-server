@@ -20,6 +20,7 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+- The pre-push gate can run its container lanes (Python 3.12, free-threaded 3.14t, the Linux sandbox, the replication harness) on Linux machines over ssh, side by side with each other and with the lanes on the developer's machine, so a gate takes about as long as its slowest lane. The runners are named in a file outside the repository; without it nothing changes. The exact commit is pushed to the runner and checked there before anything runs, a lane passes only on the runner's own exit status for that commit, and a runner that cannot be reached runs its lanes locally with the reason printed, never skipped. Ctrl-C on a gate now stops it instead of waiting for it to finish, and the Linux sandbox lane works on a Linux host (74dfd44, 524759d, e2215b8, 750c6ac, dc5be01, a92f481).
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
