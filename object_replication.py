@@ -3225,12 +3225,18 @@ def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | No
                 continue
             if not (isinstance(chain, str) and (_HASH_RE.fullmatch(chain) or chain == "")):
                 chain = None
+            floors = payload.get("epoch_floors")
+            if floors is not None and not valid_floors(floors):
+                # Fenced all the same (a higher epoch is the fact that
+                # matters), without floors: the set-aside is then not exact.
+                _ops_event(base_dir, {"event": "peer_floors_malformed", "peer": peer,
+                                      "epoch": their_epoch})
+                result["peers"][peer] += " (its epoch_floors are malformed: not used)"
+                floors = None
             try:
-                floors = payload.get("epoch_floors")
                 fenced = fence(base_dir, epoch=their_epoch, primary=peer, started_after_seq=started,
                                chain=chain if chain != "" or started == 0 else None,
-                               floors=floors if isinstance(floors, dict) else None,
-                               how="peer_probe", now=now)
+                               floors=floors, how="peer_probe", now=now)
             except (PromotionRefused, ValueError) as exc:
                 result["peers"][peer] += f" (fence refused: {exc})"
                 continue

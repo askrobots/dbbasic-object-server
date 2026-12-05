@@ -492,3 +492,19 @@ def test_floors_that_differ_from_the_new_primarys_status_are_refused(boxes, monk
     assert refused.value.code == "floors_differ"
     assert journal.read_state(primary.data)["role"] == "primary"
 
+
+def test_malformed_floors_from_a_peer_still_fence_but_not_exact(boxes, monkeypatch):
+    primary, follower = boxes
+    failover(primary, follower)
+    status = {**follower.call("GET", "/replication/status")[2], "epoch_floors": {"notes": "x"}}
+    monkeypatch.setenv(replication.PEERS_ENV, NEW_URL)
+    monkeypatch.setenv(replication.PEER_KEY_FILE_ENV, str(follower.key_file))
+    with primary.active():
+        result = replication.probe_peers(primary.data, transport=lambda peer: replication.Answer(
+            200, {}, json.dumps(status).encode()))
+    assert result["fenced"]
+    aside = journal.read_state(primary.data)["set_aside"]
+    assert not aside["exact"] and "floors" in " ".join(aside["problems"])
+    events = object_ops_log.read_events(kind=object_ops_log.REPLICATION, base_dir=primary.data)
+    assert [e for e in events if "peer_floors_malformed" in str(e)]
+
