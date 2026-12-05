@@ -339,6 +339,24 @@ def dry_run_package(
     }
 
 
+def _refuse_on_fenced_box(base: Path | str) -> None:
+    """A fenced box (replication: another box is the primary now) takes no
+    install at all. Its replicated seeds would be refused one by one while
+    the objects, schemas, unreplicated seeds and the package record went
+    in: a half install on a box whose writes belong on the new primary."""
+    import object_replication_journal
+
+    try:
+        state = object_replication_journal.read_state(base)
+    except Exception:  # noqa: BLE001 - unreadable: the server refuses to start anyway
+        return
+    if state and state.get("role") == object_replication_journal.ROLE_FENCED:
+        fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+        raise PackageInstallError(
+            f"this box is fenced: {fenced_by.get('primary') or 'another box'} is the primary "
+            "now; install packages there")
+
+
 def install_package(
     package_id: str,
     *,
@@ -370,6 +388,7 @@ def install_package(
     package_dir = _package_dir(package_id, root)
     package = _load_package(package_id, package_dir)
     base = resolve_base_dir(base_dir)
+    _refuse_on_fenced_box(base)
     plan = dry_run_package(package_id, root=root, base_dir=base, object_roots=roots)
 
     blockers = _install_blockers(plan, package=package, allow_replace=allow_replace)

@@ -673,6 +673,8 @@ def _import_rows(box, tmp_path):
 
 
 def _install_seed(box, tmp_path):
+    """The real install path, a seed into a replicated collection: refused
+    before anything is written (the caller checks the files)."""
     root = tmp_path / "pkgs"
     package = root / "seeder"
     (package / "seed").mkdir(parents=True, exist_ok=True)
@@ -681,11 +683,13 @@ def _install_seed(box, tmp_path):
         "id": "seeder", "name": "Seeder", "version": "0.1.0", "objects": [], "schemas": [],
         "permissions": [], "migrations": [], "dependencies": [],
         "seed": [{"collection": "notes", "path": "seed/notes.tsv"}]}))
-    object_packages.install_package("seeder", root=root, base_dir=box.data,
-                                    object_roots=[Path(os.environ["DBBASIC_OBJECTS_DIR"])])
-    if "seeded" in ids(box):
-        raise AssertionError("the seed was written on a fenced box")
-    raise journal.NotPrimaryError("refused")
+    try:
+        object_packages.install_package("seeder", root=root, base_dir=box.data,
+                                        object_roots=[Path(os.environ["DBBASIC_OBJECTS_DIR"])])
+    except object_packages.PackageInstallError as exc:
+        assert "fenced" in str(exc)
+        raise journal.NotPrimaryError(str(exc)) from exc
+    raise AssertionError("the install was not refused on a fenced box")
 
 
 def test_a_fenced_box_refuses_device_tokens(boxes):
