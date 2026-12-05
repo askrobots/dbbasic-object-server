@@ -240,6 +240,27 @@ With the mode on:
   the `device_token_revoked` row above. It is idempotent and runs at every
   start; if `dns_names` cannot be read it revokes nothing.
 
+**What this trusts.** The mode is only as strong as the DNS app's rules for
+`dns_names`. Anyone who may create a row or write `owner_id` there can take
+over any name: the server believes the collection. The app must keep `fqdn`
+unique and normalised, and must forbid renaming it (a rename is a new name:
+delete and create). A token is tied to the row it was issued under (its row
+`id`, stored in the token store's `dns_row_id` column), so deleting a row and
+creating another for the same name ends the token. A token issued before the
+mode was on has no row id and is judged by the fqdn and owner alone.
+
+**"Row gone" needs a healthy read.** Revoking is permanent and replicates, so
+a token is revoked only when `dns_names` was read positively: the records file
+exists, its header has `fqdn` and `owner_id`, quotes balance, and the line
+count matches the row count. Anything else is the fail-closed refusal above,
+never a revoke. The startup sweep also holds (nothing revoked, a
+`device_token_sweep_held` ops row) when `dns_names` has no rows while tokens
+are active, or when it would revoke more than half of the active tokens;
+`DBBASIC_DEVICE_NAME_SWEEP_FORCE=true` lets it proceed. A user's revoke asks
+`dns_names` before it looks at the token store, so a name with token history
+answers like one without, even during an outage. A user's list leaves out
+tokens another user issued before the name changed hands.
+
 ## Storage
 
 `identity/device_tokens.tsv` under the data directory, owner-only (`0600`),

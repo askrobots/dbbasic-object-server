@@ -109,6 +109,7 @@ def test_a_user_lists_only_names_whose_row_they_own(box):
 
 
 def test_the_admin_needs_the_row_to_issue_but_not_to_list_or_revoke(box):
+    add_row(box, "bystander.example.net", owner="bob")  # a healthy, non-empty collection
     status, _, payload = object_server_issue_admin("nowhere.example.net")
     assert status == 404 and "dns_names" in payload["error"] and "Create it" in payload["error"]
     row = add_row(box, owner="")
@@ -130,6 +131,7 @@ def object_server_issue_admin(name):
 
 def test_a_user_cannot_issue_without_the_row_even_with_the_old_setting_on(box, monkeypatch):
     monkeypatch.setenv(object_server.DEVICE_TOKENS_USER_ISSUE_ENV, "true")
+    add_row(box, "bystander.example.net", owner="bob")
     assert raw("/admin/device-tokens", "POST", "free.example.net", user("alice")) == REFUSAL
 
 
@@ -258,15 +260,19 @@ def test_the_sweep_revokes_orphans_and_changed_owners_and_is_idempotent(box, mon
     monkeypatch.delenv(MODE)  # tokens issued the old way, before the mode
     for name, owner in (("kept.example.net", "alice"), ("moved.example.net", "alice"),
                         ("orphan.example.net", "alice"), ("admins.example.net", None),
-                        ("adminorphan.example.net", None)):
+                        ("adminorphan.example.net", None), ("k1.example.net", None),
+                        ("k2.example.net", None), ("k3.example.net", None)):
         object_device_tokens.issue_token(name, owner, base_dir=box)
     monkeypatch.setenv(MODE, "dns_names")
     add_row(box, "kept.example.net", owner="alice")
     add_row(box, "moved.example.net", owner="bob")
     add_row(box, "admins.example.net", owner="bob")
+    for kept in ("k1", "k2", "k3"):
+        add_row(box, f"{kept}.example.net", owner="")
     assert object_server._sweep_device_tokens_for_dns_names() == 3
     active = {r.name for r in object_device_tokens.read_rows(base_dir=box) if r.active}
-    assert active == {"kept.example.net", "admins.example.net"}
+    assert active == {"kept.example.net", "admins.example.net", "k1.example.net", "k2.example.net",
+                      "k3.example.net"}
     labels = sorted(e["label"].split()[0] for e in events(box, "device_token_revoked"))
     assert labels == ["reason=dns_names_owner_changed", "reason=dns_names_row_gone", "reason=dns_names_row_gone"]
     assert object_server._sweep_device_tokens_for_dns_names() == 0
@@ -278,6 +284,8 @@ def test_the_sweep_runs_at_startup_and_revokes_nothing_when_dns_names_is_unreada
     monkeypatch.delenv(MODE)
     object_device_tokens.issue_token("orphan.example.net", "alice", base_dir=box)
     monkeypatch.setenv(MODE, "dns_names")
+    monkeypatch.setenv(object_server.DEVICE_NAME_SWEEP_FORCE_ENV, "true")  # the breaker has its own tests
+    add_row(box, "bystander.example.net", owner="bob")
     with monkeypatch.context() as broken_read:
         broken_read.setattr(object_records, "read_collection_records_where",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("x")))
@@ -330,3 +338,134 @@ def test_no_raw_token_reaches_any_log_or_ops_event(box, capsys):
     for path in box.rglob("*"):
         if path.is_file():
             assert token.encode() not in path.read_bytes(), path
+
+
+# ---- review findings: a damaged dns_names is "unreadable", never "row gone" --
+
+def records_file(box):
+    return object_records.collection_records_file("dns_names", base_dir=box)
+
+
+def active_names(box):
+    return [r.name for r in object_device_tokens.read_rows(base_dir=box) if r.active]
+
+
+def damage_missing_file(box):
+    path = records_file(box)
+    path.rename(str(path) + ".moved")
+
+
+def damage_unbalanced_quote(box):
+    path = records_file(box)
+    lines = path.read_text().splitlines()
+    path.write_text(lines[0] + '\n"broken\tline\n' + "\n".join(lines[1:]) + "\n")
+
+
+def damage_header_without_fqdn(box):
+    path = records_file(box)
+    path.write_text(path.read_text().replace("fqdn", "hostname", 1))
+
+
+def damage_header_without_owner_id(box):
+    path = records_file(box)
+    path.write_text(path.read_text().replace("owner_id", "owner", 1))
+
+
+def damage_row_swallowed(box):
+    # a line the parser folds away without a quote: row count != line count
+    path = records_file(box)
+    path.write_text(path.read_text() + "\n   \nstray line without tabs\n")
+
+
+DAMAGE = [damage_missing_file, damage_unbalanced_quote, damage_header_without_fqdn,
+          damage_header_without_owner_id]
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+def test_a_damaged_dns_names_never_revokes_in_the_sweep_or_on_a_request(box, damage):
+    add_row(box, owner="")
+    add_row(box, "other.example.net", owner="bob")
+    token = issued_token(NAME)
+    damage(box)
+    assert object_server._sweep_device_tokens_for_dns_names() == 0
+    assert probe(bearer(token))[0] == 503
+    assert NAME in active_names(box)
+    assert events(box, "device_token_revoked") == []
+
+
+def test_a_stray_line_in_dns_names_is_unreadable_not_row_gone(box):
+    add_row(box, owner="")
+    add_row(box, "other.example.net", owner="bob")
+    token = issued_token(NAME)
+    damage_row_swallowed(box)
+    # the named row still reads fine; losing a different one must not look healthy
+    row = object_records.read_collection_records_where("dns_names", "fqdn", NAME, base_dir=box)[0]
+    object_records.delete_collection_record("dns_names", row["id"], base_dir=box)
+    damage_row_swallowed(box)
+    assert probe(bearer(token))[0] == 503
+    assert NAME in active_names(box)
+
+
+def test_the_sweep_holds_when_dns_names_is_empty_or_it_would_revoke_most_tokens(box, monkeypatch):
+    monkeypatch.delenv(MODE)
+    for name in ("a.example.net", "b.example.net", "c.example.net"):
+        object_device_tokens.issue_token(name, "alice", base_dir=box)
+    monkeypatch.setenv(MODE, "dns_names")
+    add_row(box, "a.example.net", owner="alice")
+    object_records.delete_collection_record(
+        "dns_names", object_records.read_collection_records("dns_names", base_dir=box)[0]["id"], base_dir=box)
+    # empty collection, healthy file: held
+    assert object_server._sweep_device_tokens_for_dns_names() == 0
+    assert len(active_names(box)) == 3
+    add_row(box, "a.example.net", owner="alice")  # b and c would go: 2 of 3, more than half
+    assert object_server._sweep_device_tokens_for_dns_names() == 0
+    assert len(active_names(box)) == 3
+    held = events(box, "device_token_sweep_held")
+    assert len(held) == 2 and "would_revoke=2 active=3" in held[0]["label"] + held[1]["label"]
+    monkeypatch.setenv(object_server.DEVICE_NAME_SWEEP_FORCE_ENV, "true")
+    assert object_server._sweep_device_tokens_for_dns_names() == 2
+    assert active_names(box) == ["a.example.net"]
+
+
+def test_a_user_revoke_does_the_same_lookup_for_a_name_with_and_without_token_history(box, monkeypatch):
+    add_row(box, "has.example.net", owner="bob")
+    issued_token("has.example.net")
+    alice = user("alice")
+    seen = []
+    real = object_records.read_collection_records_where
+    monkeypatch.setattr(object_records, "read_collection_records_where",
+                        lambda *a, **k: seen.append(a[2]) or real(*a, **k))
+    for name in ("has.example.net", "never.example.net"):
+        assert raw(f"/admin/device-tokens/{name}", "DELETE", headers=alice) == REFUSAL
+    assert seen[0] == "has.example.net" and "never.example.net" in seen
+
+
+def test_a_user_revoke_during_an_outage_answers_alike_for_every_name(box):
+    add_row(box, "has.example.net", owner="bob")
+    issued_token("has.example.net")
+    alice = user("alice")
+    path = records_file(box)
+    path.rename(str(path) + ".x")
+    answers = {raw(f"/admin/device-tokens/{n}", "DELETE", headers=alice)
+               for n in ("has.example.net", "never.example.net")}
+    assert len(answers) == 1 and answers.pop()[0] == 503
+
+
+def test_a_user_never_sees_a_token_another_user_issued_before_the_name_moved(box):
+    row = add_row(box, owner="bob")
+    assert issue(NAME, user("bob"))[0] == 201
+    set_owner(box, row, "alice")
+    status, payload = raw("/admin/device-tokens", headers=user("alice"))
+    assert status == 200 and b"bob" not in payload and json.loads(payload)["device_tokens"] == []
+
+
+def test_a_token_is_tied_to_the_row_not_the_fqdn(box):
+    row = add_row(box, owner="")
+    token = issue(NAME)[1]["token"]
+    assert object_device_tokens.read_rows(base_dir=box)[0].dns_row_id == row["id"]
+    object_records.delete_collection_record("dns_names", row["id"], base_dir=box)
+    add_row(box, "other.example.net", owner="bob")  # keep the collection non-empty and healthy
+    add_row(box, owner="mallory")  # same fqdn, new row, new owner
+    assert probe(bearer(token))[0] == 401
+    assert [e["label"].split()[0] for e in events(box, "device_token_revoked")] == ["reason=dns_names_row_gone"]
+    assert not object_device_tokens.read_rows(base_dir=box)[0].active

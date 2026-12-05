@@ -67,6 +67,7 @@ IDENTITY_DIR = "identity"
 DEVICE_TOKENS_FILE = "device_tokens.tsv"
 DEVICE_TOKEN_FIELDS = (
     "seq", "token_hash", "name", "owner_user_id", "created_at", "last_used_at", "revoked_at",
+    "dns_row_id",
 )
 
 TOKEN_PREFIX = "ddt_"
@@ -110,6 +111,11 @@ class DeviceTokenRow:
     created_at: str
     last_used_at: str
     revoked_at: str
+    # With DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names: the id of the dns_names
+    # row the token was issued under ("" otherwise). A token is tied to that
+    # row, not just the fqdn: delete and recreate the row and it is not the
+    # same name any more.
+    dns_row_id: str = ""
 
     @property
     def active(self) -> bool:
@@ -144,6 +150,7 @@ class DeviceTokenCheck:
     # this row. The hash never reaches a log or a response.
     owner_user_id: str | None = None
     token_hash: str = ""
+    dns_row_id: str = ""
 
 
 def hash_prefix_of(token_hash: str) -> str:
@@ -287,6 +294,7 @@ def issue_token(
     may_manage: Callable[[str | None], bool] | None = None,
     max_active_names: int | None = None,
     owner_is_issuer: bool = False,
+    dns_row_id: str = "",
 ) -> tuple[DeviceTokenRow, str, DeviceTokenRow | None]:
     """Issue a token for `name`. Returns (new row, RAW TOKEN, revoked row or None).
 
@@ -340,6 +348,7 @@ def issue_token(
             created_at=stamp,
             last_used_at="",
             revoked_at="",
+            dns_row_id=dns_row_id,
         )
         updated.append(new_row)
         changes.append((None, new_row))
@@ -364,7 +373,13 @@ def revoke_token(
         _settle_locked(path, base_dir)
         rows = _read_rows(path)
         owner = name_owner(rows, normalized)
-        if owner is None or (may_manage is not None and not may_manage(owner)):
+        # may_manage is asked FIRST, even for a name that never had a token:
+        # every caller does the same lookup and gets the same answer, so
+        # neither a dns_names outage nor the timing says which names have
+        # token history.
+        if may_manage is not None and not may_manage(owner):
+            return None
+        if owner is None:
             return None
         seq = _max_seq(rows)
         revoked = None
@@ -467,7 +482,8 @@ def check_token(
     last = _parse_timestamp(found.last_used_at) if found.last_used_at else None
     if last is None or moment - last >= LAST_USED_INTERVAL:
         _touch(path, presented, moment)
-    return DeviceTokenCheck(found.name, REASON_OK, prefix, found.owner_user_id, found.token_hash)
+    return DeviceTokenCheck(found.name, REASON_OK, prefix, found.owner_user_id, found.token_hash,
+                            found.dns_row_id)
 
 
 def _touch(path: Path, token_hash: str, moment: datetime) -> None:
@@ -555,6 +571,7 @@ def _read_rows(path: Path) -> list[DeviceTokenRow]:
             created_at=(raw.get("created_at") or "").strip(),
             last_used_at=(raw.get("last_used_at") or "").strip(),
             revoked_at=(raw.get("revoked_at") or "").strip(),
+            dns_row_id=(raw.get("dns_row_id") or "").strip(),
         ))
     return rows
 
@@ -577,6 +594,7 @@ def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
                     "seq": str(row.seq), "token_hash": row.token_hash, "name": row.name,
                     "owner_user_id": row.owner_user_id, "created_at": row.created_at,
                     "last_used_at": row.last_used_at, "revoked_at": row.revoked_at,
+                    "dns_row_id": row.dns_row_id,
                 })
             handle.flush()
             os.fsync(handle.fileno())
@@ -592,8 +610,11 @@ def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
 
 def replicated_row(row: DeviceTokenRow) -> dict[str, str]:
     """The fields of a row that replicate: never last_used_at or seq."""
-    return {"token_hash": row.token_hash, "name": row.name, "owner_user_id": row.owner_user_id,
-            "created_at": row.created_at, "revoked_at": row.revoked_at}
+    rep = {"token_hash": row.token_hash, "name": row.name, "owner_user_id": row.owner_user_id,
+           "created_at": row.created_at, "revoked_at": row.revoked_at}
+    if row.dns_row_id:  # only when set: a box without the mode replicates exactly as before
+        rep["dns_row_id"] = row.dns_row_id
+    return rep
 
 
 def _token_body(before: DeviceTokenRow | None, after: DeviceTokenRow | None) -> dict:
@@ -731,6 +752,6 @@ def write_replayed_rows(rows: Iterable[dict[str, str]], *,
         DeviceTokenRow(seq=number, token_hash=rep["token_hash"], name=rep["name"],
                        owner_user_id=rep.get("owner_user_id", ""),
                        created_at=rep.get("created_at", ""), last_used_at="",
-                       revoked_at=rep.get("revoked_at", ""))
+                       revoked_at=rep.get("revoked_at", ""), dns_row_id=rep.get("dns_row_id", ""))
         for number, rep in enumerate(ordered, start=1)
     ])

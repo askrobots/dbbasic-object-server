@@ -180,6 +180,11 @@ DEVICE_TOKENS_USER_ISSUE_ENV = "DBBASIC_DEVICE_TOKENS_USER_ISSUE"
 DEVICE_NAME_OWNERSHIP_ENV = "DBBASIC_DEVICE_NAME_OWNERSHIP"
 DEVICE_NAME_OWNERSHIP_DNS_NAMES = "dns_names"
 _DEVICE_NAME_OWNERSHIP_OFF = {"", "off", "none", "false", "0", "no"}
+# Without this, a startup sweep that would revoke more than half of the active
+# tokens, or any while dns_names has no rows at all, revokes nothing and logs
+# `device_token_sweep_held`: that shape is a damaged or restored collection far
+# more often than a real clean-up, and a revoke cannot be undone.
+DEVICE_NAME_SWEEP_FORCE_ENV = "DBBASIC_DEVICE_NAME_SWEEP_FORCE"
 DNS_NAMES_COLLECTION = "dns_names"
 DNS_NAMES_UNREADABLE_EVENT = "dns_names_unreadable"
 DNS_NAMES_UNREADABLE_LOG_SECONDS = 60.0
@@ -5064,7 +5069,44 @@ def _dns_names_row(name: str) -> dict[str, str] | None:
         raise DnsNamesUnreadable(type(exc).__name__) from exc
     if len(rows) > 1:
         raise DnsNamesUnreadable("duplicate fqdn")
-    return rows[0] if rows else None
+    if rows:
+        if "owner_id" not in rows[0] or not rows[0].get("id"):
+            raise DnsNamesUnreadable("row lacks owner_id or id")
+        return rows[0]
+    # "No such row" is the answer that revokes tokens and cannot be undone,
+    # so it is given only from a positive, healthy read.
+    return _require_healthy_dns_names()
+
+
+def _require_healthy_dns_names() -> None:
+    """Return None when the dns_names file is positively healthy; raise
+    DnsNamesUnreadable otherwise. object_records reads a missing file as an
+    empty collection, an unbalanced quote swallows every later row, and a
+    file without the fqdn or owner_id column simply matches nothing: each
+    looks exactly like "the row is gone". Checked: the records file exists,
+    its header has fqdn and owner_id, the quote count is even, and (classic
+    files without quoted fields) the line count matches the row count."""
+    try:
+        base = _data_dir()
+        path = object_records.collection_records_file(DNS_NAMES_COLLECTION, base_dir=base)
+        if not path.is_file():
+            raise DnsNamesUnreadable("records file missing")
+        fields = object_records.stored_field_names(DNS_NAMES_COLLECTION, base_dir=base)
+        if "fqdn" not in fields or "owner_id" not in fields:
+            raise DnsNamesUnreadable("fqdn or owner_id column missing")
+        text = path.read_text(encoding="utf-8")
+        if text.count('"') % 2:
+            raise DnsNamesUnreadable("unbalanced quote")
+        if '"' not in text and not text.startswith("_op\t"):
+            lines = [line for line in text.split("\n") if line.strip()]
+            records = object_records.read_collection_records(DNS_NAMES_COLLECTION, base_dir=base)
+            if len(lines) - 1 != len(records):
+                raise DnsNamesUnreadable("row count does not match the file")
+    except DnsNamesUnreadable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise DnsNamesUnreadable(type(exc).__name__) from exc
+    return None
 
 
 def _note_dns_names_unreadable(exc: BaseException, where: str) -> None:
@@ -5129,6 +5171,8 @@ def _device_token_may_authenticate(check: object_device_tokens.DeviceTokenCheck)
     row = _dns_names_row(check.name or "")
     if row is None:
         return "dns_names_row_gone"
+    if check.dns_row_id and row.get("id") != check.dns_row_id:
+        return "dns_names_row_gone"  # deleted and recreated: not the same name
     if check.owner_user_id and (row.get("owner_id") or "") != check.owner_user_id:
         return "dns_names_owner_changed"
     return None
@@ -5138,33 +5182,52 @@ def _sweep_device_tokens_for_dns_names() -> int:
     """At startup with the mode on: revoke every active token that
     _device_token_may_authenticate would refuse, each with a
     `device_token_revoked` ops event naming the reason. Idempotent (a second
-    run finds nothing). If dns_names cannot be read nothing is revoked (the
-    per-request check still refuses). Returns the number revoked."""
+    run finds nothing). If dns_names cannot be read, or is not positively
+    healthy, nothing is revoked (the per-request check still refuses).
+
+    Circuit breaker: a revoke cannot be undone (and replicates), so the sweep
+    revokes NOTHING, and logs `device_token_sweep_held`, when dns_names has no
+    rows at all while tokens are active, or when it would revoke more than
+    half of the active tokens, unless DBBASIC_DEVICE_NAME_SWEEP_FORCE is true.
+    Returns the number revoked."""
     if not _device_name_ownership_dns():
         return 0
-    reasons: dict[str, str] = {}
-
-    def select(row: object_device_tokens.DeviceTokenRow) -> bool:
-        reason = _device_token_may_authenticate(
-            object_device_tokens.DeviceTokenCheck(
-                row.name, object_device_tokens.REASON_OK, row.hash_prefix, row.owner_user_id, row.token_hash
-            )
-        )
-        if reason is not None:
-            reasons[row.token_hash] = reason
-        return reason is not None
-
     try:
-        revoked = object_device_tokens.revoke_where(select, base_dir=_data_dir())
+        active = [r for r in object_device_tokens.read_rows(base_dir=_data_dir()) if r.active]
+        if not active:
+            return 0
+        _require_healthy_dns_names()
+        doomed: dict[str, str] = {}
+        for row in active:
+            reason = _device_token_may_authenticate(
+                object_device_tokens.DeviceTokenCheck(
+                    row.name, object_device_tokens.REASON_OK, row.hash_prefix,
+                    row.owner_user_id, row.token_hash, row.dns_row_id,
+                )
+            )
+            if reason is not None:
+                doomed[row.token_hash] = reason
+        if not doomed:
+            return 0
+        empty = not object_records.read_collection_records(DNS_NAMES_COLLECTION, base_dir=_data_dir())
+        if (empty or len(doomed) * 2 > len(active)) and not _env_enabled(DEVICE_NAME_SWEEP_FORCE_ENV):
+            _append_ops_auth_event(
+                "device_token_sweep_held", identifier=DNS_NAMES_COLLECTION, method="device_token",
+                label=f"would_revoke={len(doomed)} active={len(active)} dns_names_empty={str(empty).lower()}",
+            )
+            return 0
+        revoked = object_device_tokens.revoke_where(
+            lambda row: row.token_hash in doomed, base_dir=_data_dir()
+        )
     except DnsNamesUnreadable as exc:
         _note_dns_names_unreadable(exc, "sweep")
         return 0
-    except (OSError, ValueError):
+    except Exception:  # noqa: BLE001 - never stops the server starting
         return 0
     for row in revoked:
         _append_ops_auth_event(
             "device_token_revoked", identifier=row.name, user_id="dns_names_sweep", method="device_token",
-            label=f"reason={reasons.get(row.token_hash, 'dns_names')} hash={row.hash_prefix}",
+            label=f"reason={doomed.get(row.token_hash, 'dns_names')} hash={row.hash_prefix}",
         )
     return len(revoked)
 
@@ -5257,9 +5320,13 @@ async def _handle_admin_device_tokens(
     if method == "GET":
         try:
             if dns_mode and user_id is not None:
+                # Only names whose row they own, and only tokens they or the
+                # admin issued: a token another user issued before the name
+                # moved is not shown, nor is its owner's id.
                 tokens = [
                     token for token in object_device_tokens.list_tokens(base_dir=base_dir)
-                    if _may_manage_device_name(user_id, None, token["name"], action="list")
+                    if token["owner_user_id"] in (None, user_id)
+                    and _may_manage_device_name(user_id, None, token["name"], action="list")
                 ]
             else:
                 tokens = object_device_tokens.list_tokens(base_dir=base_dir, owner_user_id=user_id)
@@ -5305,10 +5372,22 @@ async def _handle_admin_device_tokens(
                 await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
                 return
         try:
+            decide = make_may_manage(issue_name, "issue")
+            row_id = ""
+            if dns_mode:
+                # The token is tied to this row; the decision (made under the
+                # store's lock) must be about the same row.
+                found = _dns_names_row(issue_name)
+                row_id = (found or {}).get("id") or ""
+                inner = decide
+
+                def decide(owner, _inner=inner, _row_id=row_id):  # noqa: F811
+                    again = _dns_names_row(issue_name)
+                    return _inner(owner) and (again is None or again.get("id") == _row_id)
             row, raw_token, revoked = object_device_tokens.issue_token(
-                issue_name, user_id, base_dir=base_dir, may_manage=make_may_manage(issue_name, "issue"),
+                issue_name, user_id, base_dir=base_dir, may_manage=decide,
                 max_active_names=None if user_id is None else _device_tokens_per_user(),
-                owner_is_issuer=dns_mode,
+                owner_is_issuer=dns_mode, dns_row_id=row_id,
             )
         except DnsNamesUnreadable as exc:
             await _send_dns_names_unavailable(send, exc, "issue")
