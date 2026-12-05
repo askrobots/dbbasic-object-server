@@ -45,6 +45,7 @@ import os
 import re
 import secrets
 import threading
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -151,21 +152,26 @@ def new_token() -> str:
 
 def normalize_name(name: object) -> str:
     """The canonical form of a DNS name: stripped, lowercase, no trailing dot,
-    IDNA (punycode) labels, each label 1-63 of [a-z0-9-] with no leading or
-    trailing hyphen, at least two labels, at most 253 characters."""
+    each label 1-63 of [a-z0-9-] with no leading or trailing hyphen, at least
+    two labels, at most 253 characters.
+
+    ASCII only. An internationalised name must be given in its A-label
+    (xn--) form: Python's idna codec is IDNA 2003, which maps straße.de to
+    strasse.de and drops some characters, so converting here would claim a
+    different real domain than IDNA 2008 registries mean. Every xn-- label
+    must decode as punycode and encode back to itself."""
     if not isinstance(name, str) or not name.strip():
         raise InvalidDeviceTokenError("name is required")
-    text = name.strip().lower()
-    if text.endswith("."):
-        text = text[:-1]
-    if not text:
+    text = name.strip()
+    if not text.isascii():
+        raise InvalidDeviceTokenError(
+            "name must be ASCII: give an internationalised name in its xn-- (A-label) form"
+        )
+    ascii_name = text.lower()
+    if ascii_name.endswith("."):
+        ascii_name = ascii_name[:-1]
+    if not ascii_name:
         raise InvalidDeviceTokenError("name is required")
-    try:
-        # str.encode("idna") is the stdlib encodings.idna codec: ToASCII per
-        # label (nameprep, then punycode for a label that is not ASCII).
-        ascii_name = text.encode("idna").decode("ascii").lower()
-    except (UnicodeError, ValueError) as exc:
-        raise InvalidDeviceTokenError("name is not a valid domain name") from exc
     if len(ascii_name) > MAX_NAME_LENGTH:
         raise InvalidDeviceTokenError(f"name must be at most {MAX_NAME_LENGTH} characters")
     labels = ascii_name.split(".")
@@ -174,7 +180,23 @@ def normalize_name(name: object) -> str:
     for label in labels:
         if not _LABEL_RE.fullmatch(label):
             raise InvalidDeviceTokenError("name is not a valid domain name")
+        if label.startswith("xn--") and not _valid_a_label(label):
+            raise InvalidDeviceTokenError(f"name has a label that is not valid punycode: {label}")
     return ascii_name
+
+
+def _valid_a_label(label: str) -> bool:
+    """An xn-- label that decodes to a lowercase, printable, non-ASCII
+    U-label and encodes back to exactly itself."""
+    body = label[4:]
+    try:
+        decoded = body.encode("ascii").decode("punycode")
+        again = decoded.encode("punycode").decode("ascii")
+    except (UnicodeError, ValueError):
+        return False
+    if again != body or decoded.isascii() or decoded != decoded.lower():
+        return False
+    return not any(unicodedata.category(ch)[0] in {"C", "Z"} for ch in decoded) and "." not in decoded
 
 
 def device_tokens_path(base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:

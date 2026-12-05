@@ -128,8 +128,9 @@ def test_rotation_revokes_at_once_and_keeps_a_tombstone_with_seq(tmp_path):
 @pytest.mark.parametrize("given, expected", [
     ("Den.Example.NET.", "den.example.net"),
     ("  den.example.net  ", "den.example.net"),
-    ("bücher.example", "xn--bcher-kva.example"),
-    ("BÜCHER.Example.", "xn--bcher-kva.example"),
+    ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+    ("XN--Bcher-KVA.Example.", "xn--bcher-kva.example"),
+    ("xn--strae-oqa.de", "xn--strae-oqa.de"),
     ("a-1.b2.example", "a-1.b2.example"),
 ])
 def test_names_are_normalised(given, expected):
@@ -140,6 +141,10 @@ def test_names_are_normalised(given, expected):
     "", "   ", None, 5, "localhost", "-den.example.net", "den-.example.net", "den..example.net",
     "den_x.example.net", "a" * 64 + ".example", ".".join(["a" * 60] * 5), "den example.net",
     "den.example.net..",
+    # not ASCII: the A-label is required (IDNA 2003 would turn this into strasse.de)
+    "stra\u00dfe.de", "b\u00fccher.example", "den\u200d.example.net", "den\u00ad.example.net",
+    # xn-- labels that are not valid punycode, do not round-trip, or decode to ASCII
+    "xn--abc-.example", "xn--zz-.example", "xn--abc.example", "xn--a.example",
 ])
 def test_bad_names_are_refused(bad):
     with pytest.raises(object_device_tokens.InvalidDeviceTokenError):
@@ -194,7 +199,7 @@ def test_a_valid_bearer_token_reaches_the_object_with_the_device_name(box, tmp_p
 
 
 def test_a_valid_basic_password_works_the_same_and_the_user_name_is_ignored(box, tmp_path):
-    token = issued_token("bücher.example")
+    token = issued_token("xn--bcher-kva.example")
     for user in ("den", "", "someone else"):
         status, _, payload = probe(basic(token, user=user))
         assert status == 200, payload
@@ -246,6 +251,11 @@ def test_rotation_kills_the_old_token(box, tmp_path):
     assert probe(bearer(old))[0] == 401
     assert probe(bearer(new))[0] == 200
     assert runs(tmp_path) == 1
+
+
+def test_a_unicode_name_is_400_asking_for_the_a_label(box, tmp_path):
+    status, payload = issue("stra\u00dfe.de")
+    assert status == 400 and "xn--" in payload["error"]
 
 
 def test_names_issued_and_checked_the_same_way(box, tmp_path):

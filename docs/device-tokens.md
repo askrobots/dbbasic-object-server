@@ -17,12 +17,17 @@ token must not be its owner.
   `2-7`), no padding: 160 random bits.
 - **Bound to one name.** The name is a fully qualified domain name. On issue
   and on every check it is normalised the same way: surrounding space
-  removed, lowercased, a trailing dot dropped, then converted to IDNA
-  (punycode) with Python's `encodings.idna`. Each label must be 1-63
+  removed, lowercased, a trailing dot dropped. Each label must be 1-63
   characters of `a-z`, `0-9` and `-`, with no hyphen at either end; a name
   needs at least two labels and at most 253 characters. So `Den.Example.NET.`
-  and `den.example.net` are the same name, and `bücher.example` is
-  `xn--bcher-kva.example`.
+  and `den.example.net` are the same name.
+- **ASCII only.** An internationalised name must be given in its A-label
+  (`xn--`) form, for example `xn--bcher-kva.example`, not `bücher.example`
+  (400 otherwise). The server does not convert: Python's IDNA codec follows
+  IDNA 2003, which turns `straße.de` into `strasse.de` and drops some
+  characters, so a converted name could be a different real domain than the
+  one a registry means. Every `xn--` label must be valid punycode that
+  encodes back to exactly itself.
 - **One active token per name.** Issuing a token for a name that already has
   one revokes the old token at once. There is no grace period: update the
   device, then rotate.
