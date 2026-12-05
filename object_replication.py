@@ -2714,11 +2714,13 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
     follower.
 
     ``floors`` is the new primary's ``epoch_floors`` ({} when it has none):
-    entries it already holds by a snapshot are left out of the set-aside.
-    Not given (None), the set-aside cannot be shown exact."""
+    entries it already holds by a snapshot are kept apart from the set-aside
+    (complete_set_aside). Not given (None), the set-aside cannot be shown
+    exact. Given by an operator while ``primary`` is a configured peer that
+    answers, they must be the floors its status shows: PromotionRefused
+    (``floors_differ``) before anything changes."""
     moment = time.time() if now is None else now
-    if floors is not None and (not isinstance(floors, dict) or not all(
-            isinstance(k, str) and _is_int(v) and v >= 0 for k, v in floors.items())):
+    if floors is not None and not valid_floors(floors):
         raise ValueError("floors must be the new primary's epoch_floors: {collection: seq}")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 2:
         raise ValueError("epoch must be the new primary's epoch (2 or more)")
@@ -2729,6 +2731,13 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
             _HASH_RE.fullmatch(chain) or (chain == "" and started_after_seq == 0))):
         raise ValueError("chain must be the hash of entry started_after_seq")
     url = _check_url(primary, "primary")
+    if floors is not None and how == "operator":
+        theirs = _peer_floors(url, epoch)
+        if theirs is not None and theirs != {k: int(v) for k, v in floors.items()}:
+            raise PromotionRefused("floors_differ", (
+                f"the floors given ({json.dumps(floors, sort_keys=True)}) are not the ones "
+                f"{url} shows in its status ({json.dumps(theirs, sort_keys=True)}): copy them "
+                "from there"))
     fenced_by = {"epoch": epoch, "primary": url, "started_after_seq": started_after_seq,
                  "chain": chain, "floors": floors, "at": _utc(moment), "how": how}
     try:
@@ -2749,6 +2758,49 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
             "set_aside": summary, "changed": changed}
 
 
+def valid_floors(value: Any) -> bool:
+    """``epoch_floors`` as a status shows them: {collection: seq >= 0}."""
+    return isinstance(value, dict) and all(
+        isinstance(k, str) and _is_int(v) and v >= 0 for k, v in value.items())
+
+
+def _peer_floors(url: str, epoch: int) -> dict[str, int] | None:
+    """The epoch_floors that ``url``'s status shows when it is a configured
+    peer that answers as primary of ``epoch``; None when that cannot be
+    asked (not a peer, no key, unreachable, another answer)."""
+    try:
+        settings = peer_settings()
+        if settings is None or url not in settings.peers:
+            return None
+        answer = _peer_transport(url, read_key(settings.key_file))()
+        if answer.status != 200:
+            return None
+        payload = _json_answer(answer, PROBE_MAX_BYTES, 10_000)
+    except Exception:  # noqa: BLE001 - nothing to compare with
+        return None
+    if (not isinstance(payload, dict) or payload.get("role") != journal.ROLE_PRIMARY
+            or payload.get("epoch") != epoch or not valid_floors(payload.get("epoch_floors"))):
+        return None
+    return {k: int(v) for k, v in payload["epoch_floors"].items()}
+
+
+def _write_aside_file(directory: Path, name: str, lines: list[bytes]) -> None:
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = directory / name
+    temp = directory / f".{name}.{os.getpid()}.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        payload = b"".join(line + b"\n" for line in lines)
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temp, target)
+    _fsync_directory(directory)
+
+
 def set_aside_dir(base_dir: Path | str) -> Path:
     return journal.replication_dir(base_dir) / SET_ASIDE_DIR
 
@@ -2765,7 +2817,13 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
     journal (pruned, or this journal ends before it), or its hash is not
     the one the new primary continued from (the histories forked earlier),
     or no hash was given to check. The copy is still made of everything
-    after that seq; rejoin then refuses without ``force``."""
+    after that seq; rejoin then refuses without ``force``.
+
+    The entries the new primary's floors say it holds by a snapshot are
+    copied to a file of their own beside it (``held_file``), never dropped.
+    A floor is used only when it fits this history: one above this box's
+    head, or for a collection with no entry in the tail, is not used and
+    makes the set-aside not exact."""
     moment = time.time() if now is None else now
     state = journal.read_state(base_dir)
     if not state or state.get("role") != journal.ROLE_FENCED:
@@ -2793,7 +2851,7 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
         problems.append(f"entry {after} here is not the entry the new primary continued from: "
                         "the two histories differ before it")
     floors = fenced_by.get("floors")
-    if not isinstance(floors, dict):
+    if not valid_floors(floors):
         problems.append("the new primary's epoch_floors were not given, so entries it may "
                         "already hold from a snapshot could not be left out")
         floors = {}
@@ -2808,10 +2866,26 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
                             f"{last_of_batch} (one write): entries {first_of_batch}..{after} of "
                             "it are there, the rest are set aside here")
     # What the new primary holds by a snapshot taken past its start is not
-    # unreplicated: left out (and counted).
-    kept = [(line, entry) for line, entry in zip(lines, entries)
-            if entry["seq"] > int(floors.get(entry["stream"], 0))]
-    held = len(entries) - len(kept)
+    # unreplicated: kept apart (and counted). Only floors that fit this
+    # history are used.
+    in_tail = {entry["stream"] for entry in entries}
+    usable: dict[str, int] = {}
+    for stream, floor in sorted(floors.items()):
+        floor = int(floor)
+        if floor <= after:
+            continue  # leaves out nothing
+        if floor > head:
+            problems.append(f"the floor given for {stream} ({floor}) is above this box's head "
+                            f"({head}): it does not come from this history, so it was not used")
+        elif stream not in in_tail:
+            problems.append(f"a floor was given for {stream}, which has no entry in this box's "
+                            "tail: it was not used")
+        else:
+            usable[stream] = floor
+    kept, apart = [], []
+    for line, entry in zip(lines, entries):
+        (apart if entry["seq"] <= usable.get(entry["stream"], 0) else kept).append((line, entry))
+    held = len(apart)
     lines = [line for line, _entry in kept]
     entries = [entry for _line, entry in kept]
     streams: dict[str, int] = {}
@@ -2823,25 +2897,14 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
                 and body["row"].get("revoked_at") and not (body.get("before") or {}).get("revoked_at"):
             revoked.append(str(body["row"].get("name") or ""))
     epoch = int(state.get("epoch") or 0)
-    name = None
+    name = held_name = None
+    if apart:
+        held_name = f"epoch-{epoch}-{apart[0][1]['seq']}-{apart[-1][1]['seq']}.held.jsonl"
+        _write_aside_file(set_aside_dir(base_dir), held_name, [line for line, _e in apart])
     if entries:
         first, last = entries[0]["seq"], entries[-1]["seq"]
         name = f"epoch-{epoch}-{first}-{last}.jsonl"
-        directory = set_aside_dir(base_dir)
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = directory / name
-        temp = directory / f".{name}.{os.getpid()}.tmp"
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            payload = b"".join(line + b"\n" for line in lines)
-            view = memoryview(payload)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temp, target)
-        _fsync_directory(directory)
+        _write_aside_file(set_aside_dir(base_dir), name, lines)
     summary = {"pending": False, "count": len(entries),
                "first_seq": entries[0]["seq"] if entries else None,
                "last_seq": entries[-1]["seq"] if entries else None,
@@ -2849,6 +2912,7 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
                "file": f"{SET_ASIDE_DIR}/{name}" if name else None, "epoch": epoch,
                "after_seq": after, "streams": streams, "device_token_revocations": revoked,
                "held_by_new_primary": held,
+               "held_file": f"{SET_ASIDE_DIR}/{held_name}" if held_name else None,
                "exact": not problems, "problems": problems, "at": _utc(moment)}
     journal.record_set_aside(base_dir, summary)
     _ops_event(base_dir, {"event": "set_aside", **{key: summary[key] for key in (

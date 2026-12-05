@@ -430,3 +430,65 @@ def test_a_crash_in_the_middle_of_undoing_is_finished_by_promote_again(boxes, tm
     assert result["started_after_seq"] == head and result["undone_entries"] == 3
     assert {"p0", "p1", "p2", "p3"} <= set(ids(follower, "events"))
 
+
+# --- floors that do not fit (review repl-17) ---------------------------------------------------
+
+
+def test_floors_above_this_boxs_head_are_never_exact(boxes):
+    primary, follower = boxes
+    tail = failover(primary, follower)
+    status = follower.call("GET", "/replication/status")[2]
+    with primary.active():
+        aside = replication.fence(primary.data, epoch=status["epoch"], primary=NEW_URL,
+                                  started_after_seq=status["epoch_started_after_seq"],
+                                  chain=status["epoch_chain"],
+                                  floors={"notes": 10 ** 9})["set_aside"]
+    assert not aside["exact"] and "above" in " ".join(aside["problems"])
+    assert aside["count"] + aside["held_by_new_primary"] == len(tail)
+    with primary.active(), pytest.raises(replication.PromotionRefused):
+        replication.rejoin(primary.data, NEW_URL)
+
+
+def test_entries_left_out_by_floors_are_still_kept_aside(boxes):
+    """Floors never drop an entry: what they leave out of the set-aside goes
+    to a file of its own beside it."""
+    primary, follower = boxes
+    tail = failover(primary, follower)
+    status = follower.call("GET", "/replication/status")[2]
+    with primary.active():
+        aside = replication.fence(primary.data, epoch=status["epoch"], primary=NEW_URL,
+                                  started_after_seq=status["epoch_started_after_seq"],
+                                  chain=status["epoch_chain"],
+                                  floors={"notes": tail[1]})["set_aside"]
+    assert aside["held_by_new_primary"] == 2 and aside["count"] == 1
+    held = (journal.replication_dir(primary.data) / aside["held_file"]).read_text().splitlines()
+    assert [json.loads(line)["seq"] for line in held] == tail[:2]
+
+
+def test_floors_for_a_stream_this_box_does_not_replicate_are_not_exact(boxes):
+    primary, follower = boxes
+    tail = failover(primary, follower)
+    status = follower.call("GET", "/replication/status")[2]
+    with primary.active():
+        aside = replication.fence(primary.data, epoch=status["epoch"], primary=NEW_URL,
+                                  started_after_seq=status["epoch_started_after_seq"],
+                                  chain=status["epoch_chain"],
+                                  floors={"nowhere": tail[-1]})["set_aside"]
+    assert not aside["exact"] and "nowhere" in " ".join(aside["problems"])
+
+
+def test_floors_that_differ_from_the_new_primarys_status_are_refused(boxes, monkeypatch):
+    primary, follower = boxes
+    failover(primary, follower)
+    status = follower.call("GET", "/replication/status")[2]
+    monkeypatch.setenv(replication.PEERS_ENV, NEW_URL)
+    monkeypatch.setenv(replication.PEER_KEY_FILE_ENV, str(follower.key_file))
+    monkeypatch.setattr(replication, "_peer_transport", lambda peer, key: lambda: (
+        replication.Answer(200, {}, json.dumps(status).encode())))
+    with primary.active(), pytest.raises(replication.PromotionRefused) as refused:
+        replication.fence(primary.data, epoch=status["epoch"], primary=NEW_URL,
+                          started_after_seq=status["epoch_started_after_seq"],
+                          chain=status["epoch_chain"], floors={"notes": 4})
+    assert refused.value.code == "floors_differ"
+    assert journal.read_state(primary.data)["role"] == "primary"
+
