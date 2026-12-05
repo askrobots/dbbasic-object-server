@@ -20,16 +20,17 @@
 # Lanes, in the order they run (one after another: the suite lanes each use
 # every CPU, and the Docker lanes share one build cache):
 #
+#   preflight    scripts/changelog_check.py and scripts/sync_app_docs.py --check:
+#                the bookkeeping, in seconds, before the long lanes
 #   fast         scripts/test_fast.sh: the whole suite, never a selection
 #   replay       pytest -m conformance tests/test_platform_differential.py
 #   3.12         scripts/test_versions.sh 3.12 (the oldest supported Python)
-#   release      scripts/release_gate.sh all, then scripts/changelog_check.py
-#                and scripts/sync_app_docs.py --check
+#   release      scripts/release_gate.sh all
 #   3.14t        scripts/test_versions.sh 3.14t (free-threaded)
 #   linux        scripts/test_linux_sandbox.sh all
 #   replication  scripts/test_replication.sh
 #
-# fast, replay, 3.12 and release always run, except that 3.12 is skipped when
+# preflight, fast, replay, 3.12 and release always run, except that 3.12 is skipped when
 # every changed path is documentation (docs/, any *.md, the app-docs seed);
 # --all or --with 3.12 runs it anyway. 3.14t, linux and replication run
 # when a changed path matches a rule in scripts/gate_rules.tsv, the one place
@@ -41,9 +42,17 @@
 # one line: `GATE: PASS <sha>` or `GATE: FAIL <sha> (lanes: ...)`. The exit
 # status is 0 only if every lane that was to run passed.
 #
-# fast, replay and release test a working tree. When the commit is HEAD they
+# preflight, fast, replay and release test a working tree. When the commit is HEAD they
 # run here; otherwise in a clean clone of the commit. The container lanes
 # always make their own clean checkout of the commit.
+#
+# The whole run holds the heavy-job lock (scripts/heavy_lock.sh), so a gate and
+# an agent's test suite never run at once; a dry run does not take it.
+#
+# When the gate passes for a real commit (not --paths-from, not --allow-dirty
+# with a dirty tree) it writes a marker named by the full sha, holding the
+# summary, in <git common dir>/gate-pass/. scripts/gate_passed.sh <sha> checks
+# for it; worktrees share the common dir, so any hook can ask.
 #
 # Runs under bash 3.2 (macOS) and on Linux. Needs git; the lanes need docker.
 #
@@ -57,13 +66,14 @@ PY="${PYTHON:-python3}"
 TAB="$(printf '\t')"
 
 # Order matters: cheap and most likely to fail first.
-LANES="fast replay 3.12 release 3.14t linux replication"
-ALWAYS="fast replay 3.12 release"
+LANES="preflight fast replay 3.12 release 3.14t linux replication"
+ALWAYS="preflight fast replay 3.12 release"
 OPTIONAL="3.14t linux replication"
 
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 die() { echo "gate: $*" >&2; exit 2; }
 
+ORIG_ARGS=("$@")
 COMMIT=HEAD BASE="" ALL=0 WITH="" KEEP_GOING=0 LOGS="" ALLOW_DIRTY=0 DRY=0 PATHS_FROM=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -86,6 +96,12 @@ in_list() {   # in_list WORD LIST...
   for x in "$@"; do [ "$x" = "$w" ] && return 0; done
   return 1
 }
+
+# Take the heavy-job lock for the whole run (re-running this script inside it),
+# unless we already hold it. A plan-only run does not wait for anyone.
+if [ "$DRY" != 1 ] && [ -z "${HEAVY_LOCK_HELD:-}" ]; then
+  exec "$REPO/scripts/heavy_lock.sh" "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+fi
 
 WITH_LANES=""
 for w in $(printf '%s' "$WITH" | tr ',' ' '); do
@@ -225,7 +241,7 @@ done
 dirty_note() {
   [ "$DIRTY" = 1 ] || return 0
   if [ "$SHA" = "$HEAD_SHA" ]; then
-    echo "NOTE: the working tree has uncommitted changes (--allow-dirty): fast, replay and release tested the tree WITH them; the container lanes tested commit $SHORT without them"
+    echo "NOTE: the working tree has uncommitted changes (--allow-dirty): preflight, fast, replay and release tested the tree WITH them; the container lanes tested commit $SHORT without them"
   else
     echo "NOTE: the working tree has uncommitted changes (--allow-dirty); they were not tested: every lane used a clean checkout of $SHORT"
   fi
@@ -258,16 +274,16 @@ if [ "$SHA" != "$HEAD_SHA" ]; then
     && git -C "$WORK/src" -c advice.detachedHead=false checkout -q --detach "$SHA" \
     || die "could not check out $SHORT"
   SRC="$WORK/src"
-  echo "gate: $SHORT is not HEAD: fast, replay and release run in a clean clone of it"
+  echo "gate: $SHORT is not HEAD: preflight, fast, replay and release run in a clean clone of it"
 fi
 
 run_lane() {   # the lane's command; output goes to its log
   case "$1" in
+    preflight) cd "$SRC" && "$PY" scripts/changelog_check.py --repo "$SRC" \
+      && "$PY" scripts/sync_app_docs.py --check;;
     fast) cd "$SRC" && PYTHON="$PY" TEST_FAST_LOGS="$LOGS/fast" scripts/test_fast.sh;;
     replay) cd "$SRC" && TZ=UTC "$PY" -m pytest -q -p no:cacheprovider -m conformance tests/test_platform_differential.py;;
-    release) cd "$SRC" && scripts/release_gate.sh all \
-      && "$PY" scripts/changelog_check.py --repo "$SRC" \
-      && "$PY" scripts/sync_app_docs.py --check;;
+    release) cd "$SRC" && scripts/release_gate.sh all;;
     3.12|3.14t) TEST_VERSIONS_LOGS="$LOGS/versions" "$REPO/scripts/test_versions.sh" -c "$SHA" "$1";;
     linux) LINUX_SANDBOX_COMMIT="$SHA" LINUX_SANDBOX_LOGS="$LOGS/linux" "$REPO/scripts/test_linux_sandbox.sh" all;;
     replication)
@@ -329,4 +345,14 @@ summary() {
   fi
 }
 summary | tee "$LOGS/summary.txt"
-[ -z "$FAILED" ]
+if [ -z "$FAILED" ]; then
+  # The pass marker: only for a real commit, tested as it is.
+  if [ -z "$PATHS_FROM" ] && ! { [ "$DIRTY" = 1 ] && [ "$ALLOW_DIRTY" = 1 ]; }; then
+    MARK="$(git -C "$REPO" rev-parse --git-common-dir)"
+    case "$MARK" in /*) ;; *) MARK="$REPO/$MARK";; esac
+    mkdir -p "$MARK/gate-pass" && cp "$LOGS/summary.txt" "$MARK/gate-pass/$SHA" \
+      || echo "gate: could not write the pass marker in $MARK/gate-pass" >&2
+  fi
+  exit 0
+fi
+exit 1
