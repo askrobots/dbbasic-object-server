@@ -326,6 +326,11 @@ def s1(cluster: Cluster) -> tuple[bool, str]:
     """Steady writes while the follower's daemon pulls: converged, and the
     follower's change log equals the primary's line for line."""
     primary, follower = _pair(cluster)
+    # The first seed copies rows, not the change log (a reseed never does),
+    # so the writes whose lines are compared come after it.
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"first seed: {problem}"
     for round_no in range(5):
         _writes(primary, f"r{round_no}-", 30)
         tokens = primary.inbox("http", {"requests": [
