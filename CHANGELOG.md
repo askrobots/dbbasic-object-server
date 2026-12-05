@@ -104,6 +104,9 @@ After review, a follower is harder to hurt:
   a follower that has lost touch. A token the name-ownership check would revoke
   on a follower is now refused 401 instead of 409. (46156d1, eabcdcb)
 - The test harness no longer passes the key on a command line. (d8d4f62)
+- A hostile answer can no longer tie up a follower's CPU: the check made on
+  every answer before it is read now takes time in proportion to its size,
+  and a text value that never ends is refused at once. (df68852)
 
 ### A second box can now pull a copy of your data, with a key that can do nothing else
 

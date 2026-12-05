@@ -710,19 +710,33 @@ class _TooBig(_Rejected):
     """An answer over its byte or token bound (refused before parsing)."""
 
 
-_STRING_RE = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
+# Strings are blanked in two passes, each one left-to-right match per
+# position with no backtracking, so linear in C: first every escape pair
+# (a backslash and the byte after it) becomes one plain byte, then every
+# "..." left, which now cannot hold a quote, becomes a 0. A quote that is
+# still there opened a string that never closes. (One pattern for an
+# escaped string, ``"[^"\\]*(?:\\.[^"\\]*)*"``, was quadratic on an
+# unclosed quote followed by many escaped quotes: .sub retried it from
+# every escaped quote.) A backslash outside a string is not JSON, and
+# json.loads stops there, so treating it as an escape cannot hide cost
+# from the counts below.
+_ESCAPE_RE = re.compile(rb"\\.", re.S)
+_PLAIN_STRING_RE = re.compile(rb'"[^"]*"')
 _NOT_NESTING = bytes(byte for byte in range(256) if byte not in b"[]{}")
 _INNERMOST_RE = re.compile(rb"\[\]|\{\}")
 
 
 def _prescan(body: bytes, max_bytes: int, max_tokens: int) -> None:
     """Refuse an answer json.loads must not be given: over ``max_bytes``,
-    over ``max_tokens`` (what parsing costs in memory), or nested deeper
-    than MAX_JSON_DEPTH (what parsing costs in stack). Linear, in C: the
-    strings are blanked, then the nesting is peeled one level per pass."""
+    a string that never closes, over ``max_tokens`` (what parsing costs in
+    memory), or nested deeper than MAX_JSON_DEPTH (what parsing costs in
+    stack). Linear in the body's size, in C: the strings are blanked, then
+    the nesting is peeled one level per pass (at most MAX_JSON_DEPTH)."""
     if len(body) > max_bytes:
         raise _TooBig(f"the answer is over {max_bytes} bytes")
-    bare = _STRING_RE.sub(b'""', body)
+    bare = _PLAIN_STRING_RE.sub(b"0", _ESCAPE_RE.sub(b"_", body))
+    if b'"' in bare:
+        raise _Rejected("the answer has a string that never closes")
     tokens = bare.count(b",") + bare.count(b":") + bare.count(b"[") + bare.count(b"{")
     if tokens > max_tokens:
         raise _TooBig(f"the answer has over {max_tokens} JSON tokens")

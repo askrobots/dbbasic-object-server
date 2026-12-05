@@ -560,3 +560,51 @@ def test_a_token_a_follower_cannot_revoke_is_refused_401(boxes, monkeypatch):
     assert object_ops_log.read_events(base_dir=follower.data,
                                       event=object_server.DEVICE_TOKEN_REFUSED_EVENT)
     assert all(row.active for row in object_device_tokens.read_rows(base_dir=follower.data))
+
+
+# --- the pre-scan is linear --------------------------------------------------------------------
+
+
+def _unclosed(size):
+    """An opening quote that never closes, then escaped quotes: the shape
+    that made a one-pattern string match quadratic."""
+    return b'{"status":"ok","entries":["' + b'\\"' * (size // 2)
+
+
+def _timed_refusal(body, max_bytes, max_tokens):
+    started = time.perf_counter()
+    with pytest.raises(replication._Rejected) as caught:
+        replication._prescan(body, max_bytes, max_tokens)
+    return time.perf_counter() - started, str(caught.value)
+
+
+def test_an_unclosed_string_is_refused_in_linear_time():
+    small, _ = _timed_refusal(_unclosed(256 * 1024), 1 << 30, 1 << 30)
+    large, why = _timed_refusal(_unclosed(1024 * 1024), 1 << 30, 1 << 30)
+    assert small < 2.0 and large < 2.0, (small, large)
+    assert large < 8 * small + 0.05, (small, large)
+    assert "never closes" in why
+    whole, why = _timed_refusal(_unclosed(replication.CHANGES_MAX_BYTES - 64),
+                                replication.CHANGES_MAX_BYTES, replication.PAGE_MAX_TOKENS)
+    assert whole < 2.0 and "never closes" in why, whole
+
+
+def test_an_unclosed_string_in_a_page_or_an_error_body_ends_the_pull_quickly(boxes):
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "n1")
+    for status, body in ((200, _unclosed(replication.CHANGES_MAX_BYTES - 64)),
+                         (500, _unclosed(replication.ERROR_BODY_MAX_BYTES))):
+        started = time.perf_counter()
+        result = pull(primary, follower,
+                      transport=_answering(primary, follower, body, status=status))
+        assert time.perf_counter() - started < 2.0
+        assert result["state"] == "rejected", follower_state(follower)
+
+
+def test_strings_with_escapes_still_parse():
+    page = {"title": 'say "hi" \\ back\\slash \\"', "list": ["]", "{", "\\", ',"x":['],
+            "nested": {"a": ["\\\\", "\""]}}
+    body = json.dumps(page).encode()
+    replication._prescan(body, 1 << 20, 100)
+    assert replication._json_answer(replication.Answer(200, {}, body), 1 << 20) == page
