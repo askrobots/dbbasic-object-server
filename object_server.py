@@ -18330,7 +18330,14 @@ def _replication_snapshot(query: dict[str, str], granted: frozenset[str],
         if name not in object_collections.existing_collection_names(base_dir=base_dir,
                                                                     roots=roots):
             return 404, _replication_error("unknown_collection", collection=name)
-        snapshot = object_records.replication_snapshot(name, base_dir=base_dir, roots=roots)
+        try:
+            snapshot = object_records.replication_snapshot(
+                name, base_dir=base_dir, roots=roots,
+                max_file_bytes=REPLICATION_SNAPSHOT_MAX_BYTES)
+        except object_records.ReplicationSnapshotTooLargeError:
+            # Refused before a row is read or the write lock is taken.
+            return 413, _replication_error("snapshot_too_large", collection=name,
+                                           limit_bytes=REPLICATION_SNAPSHOT_MAX_BYTES)
     return 200, {
         "status": "ok", "collection": name, "epoch": snapshot["epoch"], "seq": snapshot["seq"],
         "chain": snapshot["chain"], "fields": snapshot["fields"],
@@ -18379,6 +18386,12 @@ def _replication_status(query: dict[str, str], granted: frozenset[str],
     base_dir = _data_dir()
     role, state = _replication_role(base_dir)
     bounds = journal.bounds(base_dir)
+    by_key = _REQUEST_REPLICATION_KEY.get() is not None
+    if by_key and not granted & replicated:
+        # A key that can read nothing here (its collections are not
+        # replicated on this box) is told which box it reached and no more:
+        # not how busy the journal is, nor where the primary lives.
+        return 200, {"status": "ok", "role": role, "epoch": bounds["epoch"]}
     if role != journal.ROLE_PRIMARY:
         # What state.json says. The follower's lag and health fields arrive
         # with the follower itself.
@@ -18388,14 +18401,17 @@ def _replication_status(query: dict[str, str], granted: frozenset[str],
         if role == journal.ROLE_FENCED and isinstance(state.get("fenced_by"), dict):
             payload["fenced_by"] = state["fenced_by"]
         return 200, payload
-    return 200, {
+    answer = {
         "status": "ok", "role": role, "epoch": bounds["epoch"],
         "epoch_started_after_seq": int(state.get("epoch_started_after_seq") or 0),
         "head_seq": bounds["head_seq"], "oldest_seq": bounds["oldest_seq"],
-        "journal_bytes": bounds["bytes"],
         # Only what this caller may read: a key is not told what else replicates.
         "collections": sorted(granted & replicated),
     }
+    if not by_key:
+        # The size of the whole journal covers streams a key may not read.
+        answer["journal_bytes"] = bounds["bytes"]
+    return 200, answer
 
 
 _REPLICATION_ANSWERS = {

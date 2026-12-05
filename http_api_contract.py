@@ -204,8 +204,15 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "replication_digest_collection": frozenset({"seq", "count", "hash", "schema_sha256"}),
     "replication_status_primary": frozenset(
         {"status", "role", "epoch", "epoch_started_after_seq", "head_seq", "oldest_seq",
+         "collections"}
+    ),
+    # The admin token also gets journal_bytes; a key that can read nothing
+    # here gets replication_status_bare whatever the box's role.
+    "replication_status_primary_admin": frozenset(
+        {"status", "role", "epoch", "epoch_started_after_seq", "head_seq", "oldest_seq",
          "journal_bytes", "collections"}
     ),
+    "replication_status_bare": frozenset({"status", "role", "epoch"}),
     "replication_status_other": frozenset({"status", "role", "epoch", "primary"}),
     "replication_key_issued": frozenset(
         {"status", "key_id", "name", "collections", "created_at", "last_used_at", "revoked_at",

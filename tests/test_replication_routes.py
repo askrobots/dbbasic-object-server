@@ -951,15 +951,59 @@ def test_snapshot_413_above_the_limit(box, monkeypatch):
     key = key_for("notes")
     for index in range(30):
         write_note(box, f"n{index}", body="x" * 100)
-    monkeypatch.setattr(object_server, "REPLICATION_SNAPSHOT_MAX_BYTES", 2000)
+    # the file fits, the answer (longer, as JSON) does not: refused after it is built
+    limit = object_records.collection_records_file("notes", base_dir=box).stat().st_size + 50
+    monkeypatch.setattr(object_server, "REPLICATION_SNAPSHOT_MAX_BYTES", limit)
     status, _, raw = raw_request("/replication/snapshot", query_string="collection=notes",
                                  headers=bearer(key))
     payload = json.loads(raw)
     assert status == 413 and payload["error"] == "snapshot_too_large"
-    assert payload["limit_bytes"] == 2000 and payload["count"] == 30
+    assert payload["limit_bytes"] == limit and payload["count"] == 30
     assert b"xxxx" not in raw and "records" not in payload
     monkeypatch.setattr(object_server, "REPLICATION_SNAPSHOT_MAX_BYTES", 64 * 1024 * 1024)
     assert get("snapshot", key, "collection=notes")[0] == 200
+
+
+def test_a_snapshot_of_a_file_over_the_limit_is_refused_before_anything_is_read(box, monkeypatch):
+    """Anyone holding a key can ask for a snapshot. One that could never be
+    answered must not parse the file or make the writers wait first."""
+    key = key_for("notes")
+    for index in range(30):
+        write_note(box, f"n{index}", body="x" * 100)
+    monkeypatch.setattr(object_server, "REPLICATION_SNAPSHOT_MAX_BYTES", 2000)
+    touched = []
+    real_lock, real_cache = object_records._records_file_lock, object_records._cache_entry
+    monkeypatch.setattr(object_records, "_records_file_lock",
+                        lambda path: touched.append("lock") or real_lock(path))
+    monkeypatch.setattr(object_records, "_cache_entry",
+                        lambda *a, **k: touched.append("read") or real_cache(*a, **k))
+    status, _, payload = get("snapshot", key, "collection=notes")
+    assert status == 413 and payload == {"status": "error", "error": "snapshot_too_large",
+                                         "collection": "notes", "limit_bytes": 2000}
+    assert touched == []
+
+
+def test_a_snapshot_parses_the_file_before_it_takes_the_write_lock(box, monkeypatch):
+    key = key_for("notes")
+    write_note(box, "n1")
+    object_records._RECORDS_CACHE.clear()  # a cold process
+    order = []
+    real_lock, real_parse = object_records._records_file_lock, object_records._parse_records_file
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def lock(path):
+        order.append("lock")
+        with real_lock(path):
+            yield
+        order.append("unlock")
+
+    monkeypatch.setattr(object_records, "_records_file_lock", lock)
+    monkeypatch.setattr(object_records, "_parse_records_file",
+                        lambda *a, **k: order.append("parse") or real_parse(*a, **k))
+    assert get("snapshot", key, "collection=notes")[0] == 200
+    assert order[0] == "parse" and "parse" not in order[order.index("lock"):]
 
 
 def test_the_token_snapshot_carries_hashes_and_tombstones_and_no_secret(box):
@@ -1217,12 +1261,33 @@ def test_status_on_a_primary(box):
     status, _, payload = get("status", key)
     assert status == 200 and not missing("replication_status_primary", payload)
     assert set(payload) == set(http_api_contract.RESPONSE_FIELDS["replication_status_primary"])
+    admin = get("status", headers=auth_headers())[2]
+    assert set(admin) == set(http_api_contract.RESPONSE_FIELDS["replication_status_primary_admin"])
+    assert admin["journal_bytes"] == sum(p.stat().st_size for p in journal._segments(box))
+    assert "journal_bytes" not in payload  # the whole journal's size is not a key's to know
     assert (payload["role"], payload["epoch"], payload["epoch_started_after_seq"]) == ("primary", 1, 0)
     assert (payload["head_seq"], payload["oldest_seq"]) == (2, 1)
-    assert payload["journal_bytes"] == sum(p.stat().st_size for p in journal._segments(box))
     journal.bump_epoch(box, "restore")
     payload = get("status", key)[2]
     assert (payload["epoch"], payload["epoch_started_after_seq"], payload["head_seq"]) == (2, 2, 3)
+
+
+def test_a_key_that_can_read_nothing_here_learns_only_role_and_epoch(box):
+    """A key whose collections this box does not replicate used to be told
+    the journal's head, its oldest entry and its size."""
+    key = key_for("plain", "not_here")
+    for index in range(5):
+        write_task(box, f"t{index}")
+    status, _, payload = get("status", key)
+    assert status == 200 and payload == {"status": "ok", "role": "primary", "epoch": 1}
+    assert set(payload) == set(http_api_contract.RESPONSE_FIELDS["replication_status_bare"])
+    state_path = journal.replication_dir(box) / journal.STATE_FILE
+    state = json.loads(state_path.read_text())
+    state.update(role="follower", primary="https://primary.example")
+    state_path.write_text(json.dumps(state))
+    journal.forget()
+    assert get("status", key)[2] == {"status": "ok", "role": "follower", "epoch": 1}
+    assert get("status", key_for("notes"))[2]["primary"] == "https://primary.example"
 
 
 # --- a follower written from the contract -----------------------------------------------------------
