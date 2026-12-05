@@ -20,7 +20,7 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
-- A login session or account file that was rewritten from outside the server, keeping its size and its modified-time, could still be answered from the server's remembered copy for a moment (a revoked session could look valid). A file changed within the last 50 ms is now never remembered, judged by the later of its modified and changed times, which a writer cannot set back (be9630f). Test-only: the 63-test café simulation file was split into four files so the parallel test run finishes sooner (62ff321).
+- A login session or account file that was rewritten from outside the server, keeping its size and its modified-time, could still be answered from the server's remembered copy for a moment (a revoked session could look valid). A file changed within the last 50 ms is now never remembered, judged by the later of its modified and changed times, which a writer cannot set back (be9630f, f299af3). Test-only: the 63-test café simulation file was split into four files so the parallel test run finishes sooner (62ff321).
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
