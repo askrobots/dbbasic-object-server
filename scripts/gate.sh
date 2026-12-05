@@ -60,6 +60,8 @@
 #   runner NAME DESTINATION [SSH OPTIONS...]   e.g. runner big lab@ci-a.example -p 2222 -i ~/.ssh/ci_key
 #   lane   LANE NAME                           e.g. lane 3.12 big
 #   tmpdir NAME DIR                            per-lane temp dirs on that runner (default /dev/shm)
+#   shards NAME N                              pytest processes per Python-version lane there
+#                                              (default: scripts/test_versions.sh's own)
 #
 # A runner needs ssh with a key (BatchMode: nothing prompts), git, python3 and
 # docker for that user. Before the lanes start, the gate copies
@@ -318,7 +320,11 @@ EOF
         case "$b" in /*) ;; *) CONFIG_ERR="$RUNNERS_FILE line $n: tmpdir must be an absolute path"; return;; esac
         case "$b" in *[!A-Za-z0-9/._-]*) CONFIG_ERR="$RUNNERS_FILE line $n: tmpdir may hold only letters, digits and / . _ -"; return;; esac
         rset "$a" tmpdir "$b";;
-      *) CONFIG_ERR="$RUNNERS_FILE line $n: unknown keyword '$kw' (expected runner, lane or tmpdir)"; return;;
+      shards)
+        case "$b" in ''|*[!0-9]*|0) CONFIG_ERR="$RUNNERS_FILE line $n: expected: shards RUNNER N (a positive integer)"; return;; esac
+        [ -n "$a" ] && [ -z "$rest" ] || { CONFIG_ERR="$RUNNERS_FILE line $n: expected: shards RUNNER N"; return; }
+        rset "$a" shards "$b";;
+      *) CONFIG_ERR="$RUNNERS_FILE line $n: unknown keyword '$kw' (expected runner, lane, tmpdir or shards)"; return;;
     esac
   done < "$RUNNERS_FILE"
 }
@@ -453,11 +459,12 @@ setup_runner() {   # copy the runner script, check git and docker, push the comm
 }
 
 remote_lane() {   # remote_lane LANE: runs in the background, output to the lane's log
-  local lane="$1" r tmp rc
+  local lane="$1" r tmp rc shards
   r="$(getv "$lane" where)"
   tmp="$(rget "$r" tmpdir)"; [ -n "$tmp" ] || tmp=/dev/shm
+  shards="$(rget "$r" shards)"; [ -n "$shards" ] || shards=-
   # shellcheck disable=SC2086
-  ssh_to "$r" -n "exec bash $(RDIR)/gate_runner.sh run $RUN_ID $lane $SHA $HEAD_SHA $tmp $(
+  ssh_to "$r" -n "exec bash $(RDIR)/gate_runner.sh run $RUN_ID $lane $SHA $HEAD_SHA $tmp $shards $(
     [ "$lane" = replication ] && echo ${GATE_REPLICATION_SCENARIOS:-H0})" &
   echo $! > "$STATE/$lane.ssh"
   wait $!; rc=$?

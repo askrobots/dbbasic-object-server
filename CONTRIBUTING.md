@@ -230,6 +230,8 @@ lane linux       small
 lane replication small
 # tmpdir RUNNER DIR: per-lane temp files on that runner (default /dev/shm, a RAM disk)
 tmpdir small /dev/shm
+# shards RUNNER N: pytest processes per Python-version lane there (default: test_versions.sh's own, at most 12)
+shards big 24
 ```
 
 A runner needs a key that logs in without a prompt (ssh runs with `BatchMode=yes`), and git,

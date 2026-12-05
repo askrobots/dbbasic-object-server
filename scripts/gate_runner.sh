@@ -4,7 +4,7 @@
 #
 #   gate_runner.sh probe
 #   gate_runner.sh prepare RUN_ID
-#   gate_runner.sh run RUN_ID LANE SHA HARNESS_SHA TMPBASE [SCENARIOS...]
+#   gate_runner.sh run RUN_ID LANE SHA HARNESS_SHA TMPBASE SHARDS [SCENARIOS...]
 #   gate_runner.sh clean RUN_ID
 #
 # Everything lives under ~/gate-runs/ on the runner: repo.git (a bare mirror
@@ -65,8 +65,9 @@ case "$cmd" in
     ;;
 
   run)
-    [ $# -ge 5 ] || die "usage: run RUN_ID LANE SHA HARNESS_SHA TMPBASE [SCENARIOS...]"
-    ID=$1 LANE=$2 SHA=$3 HSHA=$4 TMPBASE=$5; shift 5
+    [ $# -ge 6 ] || die "usage: run RUN_ID LANE SHA HARNESS_SHA TMPBASE SHARDS [SCENARIOS...]"
+    ID=$1 LANE=$2 SHA=$3 HSHA=$4 TMPBASE=$5 SHARDS=$6; shift 6
+    JOBS=(); case "$SHARDS" in -) ;; *[!0-9]*|0) die "bad shard count: $SHARDS";; *) JOBS=(-j "$SHARDS");; esac
     valid_id "$ID"
     case "$LANE" in 3.12|3.14t|linux|replication) ;; *) die "not a remote lane: $LANE";; esac
     R="$GR/run-$ID"
@@ -114,7 +115,7 @@ case "$cmd" in
     case "$LANE" in
       3.12|3.14t)
         $SETSID env TMPDIR="$T" TEST_VERSIONS_TMPFS="$RAM" TEST_VERSIONS_LOGS="$L/logs/versions" \
-          scripts/test_versions.sh -c "$SHA" "$LANE" & ;;
+          scripts/test_versions.sh ${JOBS[@]+"${JOBS[@]}"} -c "$SHA" "$LANE" & ;;
       linux)
         $SETSID env TMPDIR="$T" LINUX_SANDBOX_TMPFS="$RAM" LINUX_SANDBOX_COMMIT="$SHA" LINUX_SANDBOX_LOGS="$L/logs/linux" \
           scripts/test_linux_sandbox.sh all & ;;

@@ -133,6 +133,7 @@ runner b lab@runner-b.example -p 2222
 lane 3.12 a
 lane 3.14t a
 lane replication b
+shards a 24
 """)
     env = {**os.environ,
            "PATH": f"{fake_bin}:{os.environ['PATH']}",
@@ -189,7 +190,7 @@ def test_remote_lanes_pass_with_the_runners_exit_status_and_logs(world):
     logs = w["repo"] / "build" / "gate" / w["short"]
     text = (logs / "3.12.log").read_text()
     # The lane ran the commit under test, verified, and said so last.
-    assert f"stub test_versions.sh -c {w['sha']} 3.12" in text
+    assert f"stub test_versions.sh -j 24 -c {w['sha']} 3.12" in text
     assert text.rstrip().splitlines()[-1] == f"gate-runner: 3.12 exit 0 at {w['sha']}"
     assert "stub test_replication.sh H0" in (logs / "replication.log").read_text()
     # The commit reached the runners through git, and the run directories are gone.
@@ -348,7 +349,7 @@ def test_an_older_commit_is_checked_out_on_the_runner_with_heads_lane_scripts(wo
     assert done.returncode == 0, out + done.stderr
     text = (w["repo"] / "build" / "gate" / w["short"] / "3.12.log").read_text()
     assert f"lane scripts from {head}, testing {old_full}" in text
-    assert f"newer-stub test_versions.sh -c {old_full} 3.12" in text
+    assert f"newer-stub test_versions.sh -j 24 -c {old_full} 3.12" in text
     assert text.rstrip().splitlines()[-1] == f"gate-runner: 3.12 exit 0 at {old_full}"
 
 
