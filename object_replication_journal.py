@@ -149,6 +149,11 @@ class JournalCorruptError(ReplicationError):
     replicated collection are refused until a person looks (fail closed)."""
 
 
+class JournalDivergedError(ReplicationError):
+    """A stream's newest batch matches neither side of its file: it is not
+    checkpointed (so prune keeps its segment) until a person mends it."""
+
+
 class ReplayError(ReplicationError):
     """A replay found a gap, a broken chain or a row that does not match."""
 

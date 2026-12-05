@@ -614,7 +614,8 @@ def _settle_batch(path: Path, entry: dict, base_dir: Path | str) -> str:
                 body["part"] = [index, len(compensations)]
         written = journal.append(base_dir, [(STREAM, journal.KIND_DEVICE_TOKEN, body)
                                             for body in compensations])
-        journal.mark_settled(base_dir, STREAM, written[-1]["seq"])
+        if outcome != "diverged":
+            journal.mark_settled(base_dir, STREAM, written[-1]["seq"])
         if outcome == "current":
             outcome = "compensated"
     return outcome
@@ -630,7 +631,8 @@ def _settle_locked(path: Path, base_dir: Path | str) -> str:
     if entry is None:
         return "none"
     outcome = _settle_batch(path, entry, base_dir)
-    journal.mark_settled(base_dir, STREAM, entry["seq"])
+    if outcome != "diverged":  # a divergence is reported again by every settle
+        journal.mark_settled(base_dir, STREAM, entry["seq"])
     return outcome
 
 
@@ -649,7 +651,10 @@ def journal_checkpoint(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> dict | Non
         return None
     path = device_tokens_path(base_dir)
     with _write_lock(path):
-        _settle_locked(path, base_dir)
+        if _settle_locked(path, base_dir) == "diverged":
+            raise object_replication_journal.JournalDivergedError(
+                "@device_tokens: the newest journal batch matches neither side of the store; "
+                "not checkpointed (see the replication ops events)")
         return object_replication_journal.write_checkpoint(base_dir, STREAM)
 
 

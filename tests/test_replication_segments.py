@@ -700,3 +700,41 @@ def test_a_damaged_index_is_rebuilt_not_a_refusal(tmp_path, replicated, damage):
     assert json.loads(index_file.read_text())["streams"]["notes"]["seq"] == 2
     events = [json.loads(line) for line in (data / "ops" / "events.jsonl").read_text().splitlines()]
     assert [e["event"] for e in events if e["kind"] == "replication"] == ["journal_index_rebuilt"]
+
+
+def _hand_edit(data: Path, record_id: str, old: str, new: str) -> None:
+    path = object_records.collection_records_file("notes", base_dir=data)
+    lines = path.read_text().split("\n")
+    for number, line in enumerate(lines):
+        cells = line.split("\t")
+        if cells and cells[0] == record_id:
+            lines[number] = "\t".join(new if cell == old else cell for cell in cells)
+    path.write_text("\n".join(lines))
+
+
+def test_prune_never_checkpoints_over_a_divergence(tmp_path, replicated, monkeypatch):
+    """Review L2: a checkpoint after a settle that found a divergence hid it
+    from every later settle. Now it is reported by each settle, not
+    checkpointed, and its segment is kept until the row is mended."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
+    _crash_child(data, 'object_records.update_collection_record("notes", "n1", '
+                       '{"title": "lost"}, base_dir=data)')
+    _hand_edit(data, "n1", "a", "hand")  # neither side of the entry
+    oldest = journal._segments(data)[0]
+    _fill(data, "tags", 40)
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
+    journal.forget()
+    result = journal.prune(data)
+    assert "neither side" in result["errors"]["notes"]
+    assert result["pinned_by"] == ["notes"] and oldest.exists()
+    assert not [e for e in _entries(data) if e["kind"] == "settled" and e["stream"] == "notes"]
+    # Each settle says it again.
+    assert journal.settle_tail(data, "notes") == "diverged"
+    assert journal.settle_tail(data, "notes") == "diverged"
+    events = [json.loads(line) for line in (data / "ops" / "events.jsonl").read_text().splitlines()]
+    assert len([e for e in events if e.get("event") == "journal_divergence"]) >= 3
+    # Mended (the row back at the entry's before side): compensated, checkpointed, pruned.
+    _hand_edit(data, "n1", "hand", "a")
+    result = journal.prune(data)
+    assert result["checkpointed"] == ["notes"] and not oldest.exists()

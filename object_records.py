@@ -4608,7 +4608,10 @@ def _journal_settle(collection: str, path: Path, *, base_dir: Path | str,
     if entry is None:
         return "none"
     outcome = _settle_journal_batch(collection, path, entry, base_dir=base_dir)
-    object_replication_journal.mark_settled(base_dir, collection, entry["seq"])
+    if outcome != "diverged":
+        # A divergence stays unsettled: every settle reports it again until
+        # a person mends the row (or a newer write supersedes the batch).
+        object_replication_journal.mark_settled(base_dir, collection, entry["seq"])
     return outcome
 
 
@@ -4621,7 +4624,13 @@ def journal_checkpoint(collection: str, *, base_dir: Path | str = DEFAULT_DATA_D
         return None
     path = collection_records_file(collection, base_dir=base_dir)
     with _records_file_lock(path):
-        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+        outcome = _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+        if outcome == "diverged":
+            # Never checkpoint over a divergence: it would hide it from every
+            # later settle. It stays reported, and its segment stays.
+            raise object_replication_journal.JournalDivergedError(
+                f"{collection}: the newest journal batch matches neither side of the file; "
+                "not checkpointed (see the replication ops events)")
         return object_replication_journal.write_checkpoint(base_dir, collection)
 
 
@@ -4693,7 +4702,8 @@ def _settle_journal_batch(collection: str, path: Path, entry: Mapping[str, Any],
                 body["part"] = [index, len(compensations)]
         written = journal.append(base_dir, [(collection, journal.KIND_RECORD, body)
                                             for body in compensations])
-        journal.mark_settled(base_dir, collection, written[-1]["seq"])
+        if outcome != "diverged":
+            journal.mark_settled(base_dir, collection, written[-1]["seq"])
         if outcome == "current":
             outcome = "compensated"
     return outcome
