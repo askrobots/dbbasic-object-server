@@ -29,7 +29,11 @@ def test_the_follower_key_never_goes_on_a_command_line(tmp_path, monkeypatch):
             return subprocess.CompletedProcess(list(args), 0, json.dumps(answer).encode(), b"")
 
     recording = Recording("t", "img", tmp_path, tmp_path)
-    scenarios._pair(recording)
+    try:
+        scenarios._pair(recording)
+    finally:
+        for name in ("cluster", "scenarios"):
+            sys.modules.pop(name, None)
     assert any(stdin and KEY.encode() in stdin for _args, stdin in calls), "key not delivered"
     for args, _stdin in calls:
         assert KEY not in " ".join(args), args

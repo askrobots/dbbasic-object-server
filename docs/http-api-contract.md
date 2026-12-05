@@ -3012,7 +3012,8 @@ is 64 lowercase hex characters; leave it out (or empty) only with `after=0`.
   "chain": "<hash of entry 4821>",
   "head_seq": 5120,
   "oldest_seq": 4000,
-  "has_more": true
+  "has_more": true,
+  "schemas": {"orders": "<hash>"}
 }
 ```
 
@@ -3023,7 +3024,9 @@ run and `hash` is the hash of the last one. So the chain can still be checked
 entries is told but how many there were. `last_seq` is the last `seq` this
 page covers and `chain` is its hash: send them as `after` and `chain` next
 time. `has_more` true means ask again at once. A follower that is caught up
-gets `"entries": []`.
+gets `"entries": []`. `schemas` is the `schema_sha256` (see Snapshot) of each
+stream the key may read, as this box holds it now (`null` for one whose schema
+cannot be read just now), so a follower checks its own on every pull.
 
 | Status | Body | Meaning, and what the follower does |
 |---|---|---|
@@ -3160,10 +3163,21 @@ A box becomes a follower of another when replication is on and these are set:
 | Setting | Meaning |
 |---|---|
 | `DBBASIC_FOLLOWER_OF` | the primary's base URL. It must be `https://` (the key goes with every request) unless `DBBASIC_REPLICATION_ALLOW_HTTP=true`, for a network you trust. No user name, query or fragment. |
-| `DBBASIC_FOLLOWER_KEY_FILE` | an absolute path to a file holding the replication key the primary issued, and nothing else. It must be a regular file readable by its owner only (`chmod 600`); otherwise the follower does not use it and says so. |
+| `DBBASIC_FOLLOWER_KEY_FILE` | an absolute path to a file holding the replication key the primary issued, and nothing else. It must be a regular file owned by the user the server runs as and readable by that owner only (`chmod 600`); otherwise the follower does not use it and says so. |
 | `DBBASIC_REPLICATION_COLLECTIONS` | what it follows: the same names as on the primary (they must be in the key's scope). |
+| `DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA` | optional. `1` lets the first reseed replace rows this box already holds in a followed collection (see below). Unset, such a box is not made a follower. |
+| `DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS` | optional, default `900`. How long after its last good pull a follower of `@device_tokens` still lets device tokens authenticate (see below). |
 
 With `DBBASIC_FOLLOWER_OF` unset nothing below happens.
+
+**A box that already holds rows.** The first pull replaces every followed
+collection with the primary's copy. So a box is not made a follower while any
+collection it would follow (or its device-token store) already has rows, and
+its replication state does not say follower yet: the pull ends `misconfigured`
+naming those collections, writes one `follower_refused_local_data` row to the
+`replication` ops log, and replaces nothing; the server says the same at start.
+Move that data away first, or set `DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA=1` to let
+it be replaced.
 
 **Read-only.** On a follower every collection it follows (and the device-token
 store, when `@device_tokens` is named) takes no write but the primary's. Every
@@ -3182,8 +3196,8 @@ That covers record create, update and delete, compaction, retention, a
 bulk import, issuing and revoking device tokens, and an object that tries to
 write such a collection (a `GET` object runs; its write is the 409). On a
 follower, `POST`, `PUT` and `DELETE` to any object, and package restore, are
-409 too, whatever they would write. A device token still authenticates, but
-its last use is not recorded. Collections it does not follow take writes as
+409 too, whatever they would write. A device token still authenticates (but
+see below), and its last use is not recorded. Collections it does not follow take writes as
 usual. Installing a package works (schemas are not replicated, so a follower
 needs the primary's packages); a seed for a followed collection is skipped
 (`"status": "skipped"`), since its rows come from the primary.
@@ -3206,21 +3220,57 @@ box, and a second started meanwhile does nothing. Its state is in
 | `unreachable` | the primary could not be reached, or answered 502 to 504 | tried again after 1, 2, 4 ... seconds, at most 60, less up to a quarter at random |
 | `not_primary` | the configured box says it is not the primary | backoff as above |
 | `rejected` | the primary's answer did not check out (shape, size, sequence) | nothing written; backoff as above |
-| `misconfigured` | the key file cannot be used, or this box's `state.json` says it is a primary that has written entries | fixed by the operator |
-| `local_error` | this box's own disk failed a write | backoff; the entry is tried again |
+| `misconfigured` | the key file cannot be used, this box's `state.json` says it is a primary that has written entries, or the box already held rows (above) | fixed by the operator |
+| `local_error` | this box's own disk failed a write, or anything else went wrong that no other state names (`last_error` gives its type) | backoff; the entry is tried again |
 
 A `429` is waited out for its `Retry-After` and is not counted as a failure. A
-`410` starts one reseed; a second `410` straight after it is `rejected`.
+`410` starts one reseed; a second `410` straight after it is `rejected`. A pull
+never raises: whatever happens ends in one of the states above, saved, with its
+backoff.
 
-**What a follower checks before it writes anything.** Each answer is JSON of
-the documented shape and no bigger than the primary may send (64 MiB). Each entry's `seq` follows the last
+**Schemas, on every pull.** Every changes page names the primary's schema
+fingerprint for each stream (`schemas`, see Changes). The follower compares each
+followed collection's with its own on every page; a difference on either side (a
+package upgraded on one box and not the other) stops the pull as
+`schema_mismatch`, recorded like a divergence (`divergence.kind` is `schema`, and
+a `replication` ops-log row), before any entry of that page is stored.
+
+**Power loss.** The rows an entry stores reach the disk before the position
+that counts them: a rewritten records file is fsynced before its rename, the
+rows file, change log and their directory after it, and only then is
+`follower.json` written (itself fsynced, then its directory). So after a power
+loss the position is never ahead of the rows, nor more than one entry behind.
+This costs a few fsyncs per entry.
+
+**Device tokens on a follower.** A token revoked on the primary stops working
+on a follower of `@device_tokens` only once a pull has copied the revoke. So
+while the copy may be out of date, a device token is answered `503` (as when the
+identity store cannot be read: `Retry-After`, try again) rather than trusted:
+before the first good pull, while the follower is `diverged` or
+`schema_mismatch`, and once its last good pull is more than
+`DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS` ago (default 900). This is not counted as
+a failed attempt. A follower cannot revoke a token itself; a token the
+`dns_names` check would revoke is refused `401` there, and revoked by the
+primary.
+
+**What a follower checks before it writes anything.** Each answer is checked
+before it is parsed: a changes page is at most 8 MiB and one million JSON tokens
+(commas, colons, brackets and braces); a page over either is asked for again one
+entry at a time, up to 48 MiB (room for a row's before and after copies of a
+16 MiB field). A snapshot is at most 64 MiB (the primary's own limit) and eight
+million tokens; an error body is read only for its code, from its first 64 KiB.
+Nothing may nest deeper than 16 levels. Then it must be JSON of the documented
+shape. Each entry's `seq` follows the last
 and its `prev` is the hash of the last (a skip stub moves the chain); its
 `epoch` is the page's; the page's `last_seq` and `chain` match its entries. An
 entry for a stream it follows must carry rows of strings under field names a
 records file can hold, an `id` that is a record id and is the entry's, and an
 `after_rev` (and `before_rev`) that is the rev of the row it carries, recomputed
-here. A kind it does not know stops the pull. A request never follows a
-redirect, so the key only ever goes to `DBBASIC_FOLLOWER_OF`.
+here; a create's `before_rev` is `""`, so a create never replaces a row. A kind
+it does not know stops the pull. A request never follows a redirect and never
+goes through a proxy (`http_proxy`, `https_proxy` and the like are ignored), so
+the key only ever goes to `DBBASIC_FOLLOWER_OF`. Each socket read waits at most
+20 seconds and a whole request at most 120, however slowly the bytes come.
 
 **What it does not do.** Storing an entry runs no validation, no default, no
 computed field, no transition, no `unique` or `locked_when` check, no locked
