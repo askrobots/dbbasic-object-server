@@ -353,9 +353,19 @@ def _refuse_on_fenced_box(base: Path | str) -> None:
     path = object_replication_journal.replication_dir(base) / object_replication_journal.STATE_FILE
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return  # none, or unreadable: the server refuses to start on the latter anyway
-    if isinstance(state, dict) and state.get("role") == object_replication_journal.ROLE_FENCED:
+    except FileNotFoundError:
+        return  # never replicated
+    except (OSError, ValueError) as exc:
+        # Unreadable: whether this box is fenced cannot be told, so no
+        # install (as every other fenced check, it fails closed).
+        raise PackageInstallError(
+            f"{path} cannot be read ({exc}), so whether this box is fenced cannot be told; "
+            "fix that file first") from exc
+    if not isinstance(state, dict):
+        raise PackageInstallError(
+            f"{path} is not a replication state, so whether this box is fenced cannot be "
+            "told; fix that file first")
+    if state.get("role") == object_replication_journal.ROLE_FENCED:
         fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
         raise PackageInstallError(
             f"this box is fenced: {fenced_by.get('primary') or 'another box'} is the primary "

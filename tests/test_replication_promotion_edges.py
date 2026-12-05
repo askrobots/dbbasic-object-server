@@ -508,3 +508,15 @@ def test_malformed_floors_from_a_peer_still_fence_but_not_exact(boxes, monkeypat
     events = object_ops_log.read_events(kind=object_ops_log.REPLICATION, base_dir=primary.data)
     assert [e for e in events if "peer_floors_malformed" in str(e)]
 
+
+# --- the held reactions are visible; an unreadable state fails closed ---------------------------
+
+
+def test_a_package_install_refuses_when_state_json_cannot_be_read(boxes, tmp_path):
+    primary, follower = boxes
+    write_note(primary, "n1")
+    path = journal.replication_dir(primary.data) / journal.STATE_FILE
+    path.write_text("{not json")
+    with pytest.raises(object_packages.PackageInstallError) as refused:
+        object_packages._refuse_on_fenced_box(primary.data)
+    assert str(path) in str(refused.value)
