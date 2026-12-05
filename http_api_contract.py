@@ -225,7 +225,8 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     # POST /admin/replication/promote, /fence and /rejoin (phase 6).
     "replication_promoted": frozenset(
         {"status", "role", "epoch", "started_after_seq", "chain", "old_primary", "next_steps",
-         "reaction_cursors", "resumed", "floors", "undone_entries"}),
+         "reaction_cursors", "resumed", "floors", "undone_entries", "row_reactions",
+         "reaction_cursor_ahead_seconds"}),
     "replication_fenced": frozenset({"status", "role", "fenced_by", "set_aside", "changed"}),
     "replication_rejoined": frozenset({"status", "role", "primary", "from_role", "next_steps"}),
     "replication_act_refused": frozenset({"status", "error", "code"}),

@@ -2560,8 +2560,15 @@ def _complete_promotion(base_dir: Path | str, state: Mapping[str, Any], moment: 
     _ROLE_CACHE.clear()
     _ops_event(base_dir, {"event": "promotion_complete", "epoch": final.get("epoch"),
                           "resumed": resumed, "reaction_cursors": cursors})
-    return {**_promotion_answer(base_dir, final), "reaction_cursors": cursors,
-            "resumed": resumed}
+    answer = {**_promotion_answer(base_dir, final), "reaction_cursors": cursors,
+              "resumed": resumed,
+              "reaction_cursor_ahead_seconds": cursors.get("cursor_ahead_seconds", 0)}
+    if answer["reaction_cursor_ahead_seconds"] > 1:
+        answer["next_steps"] = [
+            f"the old primary's clock was {answer['reaction_cursor_ahead_seconds']}s ahead of "
+            "this box's: handlers and notifications for changes made here in that time will "
+            "not run. Correct the clocks; re-run what matters by hand", *answer["next_steps"]]
+    return answer
 
 
 def _promotion_answer(base_dir: Path | str, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -2593,7 +2600,16 @@ def set_reaction_cursors(base_dir: Path | str, *, now: float | None = None) -> d
     cursor = object_change_dispatch.promotion_cursor(base_dir, now=moment)
     object_change_dispatch.set_cursors_after_promotion(base_dir, cursor)
     scheduled = object_schedule.restart_after_promotion(base_dir, now=int(moment))
-    return {"change_cursor": cursor, "scheduled_tasks": scheduled}
+    # The cursors are timestamps. If the old primary's clock ran ahead of
+    # this box's, this box's own changes stamped before the cursor are never
+    # dispatched or notified: said loudly, never silently.
+    stamp = object_change_dispatch._parse_stamp(cursor)
+    ahead = max(0, int(stamp.timestamp() - moment)) if stamp is not None else 0
+    if ahead > 1:
+        _ops_event(base_dir, {"event": "reaction_cursor_ahead", "seconds": ahead,
+                              "cursor": cursor})
+    return {"change_cursor": cursor, "scheduled_tasks": scheduled,
+            "cursor_ahead_seconds": ahead}
 
 
 # --- fencing and the set-aside ---------------------------------------------------------------
