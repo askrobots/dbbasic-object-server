@@ -539,3 +539,17 @@ def test_the_daemon_prunes_only_on_a_primary_with_the_flag_on(tmp_path, replicat
     monkeypatch.setattr(journal, "read_state", lambda *a: pytest.fail("ran with the flag off"))
     assert object_daemon.process_replication_prune(base_dir=data, now=400) is None
     assert len(journal._segments(data)) == count
+
+
+def test_a_relative_data_dir_follows_the_working_directory(tmp_path, replicated, monkeypatch):
+    """Views are remembered by an absolute spelling only: "data" in two
+    working directories is two journals."""
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        _data(tmp_path / name)
+    monkeypatch.chdir(tmp_path / "a")
+    _fill(Path("data"), "notes", 3)
+    monkeypatch.chdir(tmp_path / "b")
+    _fill(Path("data"), "notes", 1)
+    assert journal.head("data")["seq"] == 1
+    assert journal.head(str(tmp_path / "a" / "data"))["seq"] == 3

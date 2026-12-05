@@ -432,12 +432,22 @@ _VIEWS: dict[str, _View] = {}
 _VIEWS_LOCK = threading.Lock()
 
 
+_VIEW_ALIASES: dict[str, _View] = {}
+
+
 def _view(base_dir: Path | str) -> _View:
+    """The view for a data directory: keyed by its resolved path, and
+    remembered by the absolute spelling it was asked with, so the common
+    call costs one dict lookup rather than a resolve() per write."""
+    alias = str(base_dir)
+    view = _VIEW_ALIASES.get(alias)
+    if view is not None:
+        return view
     key = str(replication_dir(base_dir).resolve(strict=False))
-    view = _VIEWS.get(key)
-    if view is None:
-        with _VIEWS_LOCK:
-            view = _VIEWS.setdefault(key, _View())
+    with _VIEWS_LOCK:
+        view = _VIEWS.setdefault(key, _View())
+        if os.path.isabs(alias):  # a relative one depends on the working directory
+            _VIEW_ALIASES[alias] = view
     return view
 
 
@@ -1249,10 +1259,12 @@ def mark_settled(base_dir: Path | str, stream: str, seq: int) -> None:
 
 def forget(base_dir: Path | str | None = None) -> None:
     """Drop this process's cached view (tests; a restore of the directory)."""
-    if base_dir is None:
-        _VIEWS.clear()
-    else:
-        _VIEWS.pop(str(replication_dir(base_dir).resolve(strict=False)), None)
+    with _VIEWS_LOCK:
+        if base_dir is None:
+            _VIEWS.clear()
+        else:
+            _VIEWS.pop(str(replication_dir(base_dir).resolve(strict=False)), None)
+        _VIEW_ALIASES.clear()
 
 
 def finish_restore_if_flagged(base_dir: Path | str) -> bool:
