@@ -16,18 +16,26 @@ phase 4). Same two in-process boxes as tests/test_replication_follower.py.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import socket
+import threading
+import time
 import tracemalloc
 from pathlib import Path
 
 import pytest
 
 import object_ops_log
+import object_device_tokens
 import object_records
 import object_replication as replication
+import object_schemas
+import object_server
 import object_replication_journal as journal
 from test_replication_follower import (  # noqa: F401 - boxes is a fixture
+    _page_with,
     boxes,
     files_of,
     follower_state,
@@ -289,3 +297,266 @@ def test_rows_are_fsynced_before_the_position_is_saved(boxes, monkeypatch):
     assert sum(1 for kind, path in events if kind == "fsync" and path == state_dir) >= 3
     assert sum(1 for kind, path in events if kind == "fsync"
                and Path(path).name.startswith(".follower.json.")) >= 3
+
+
+# --- the transport: no proxy, one deadline -----------------------------------------------------
+
+
+class _Local:
+    """A one-connection-at-a-time HTTP server on 127.0.0.1 that sends
+    ``parts`` (bytes), sleeping ``gap`` seconds between them."""
+
+    def __init__(self, parts, gap=0.0):
+        self.parts, self.gap = parts, gap
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+        self.asked = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _addr = self.listener.accept()
+            except OSError:
+                return
+            with conn:
+                with contextlib.suppress(OSError):
+                    self.asked.append(conn.recv(65536))
+                    for part in self.parts:
+                        conn.sendall(part)
+                        time.sleep(self.gap)
+
+    def close(self):
+        self.listener.close()
+
+    def settings(self, key_file):
+        return replication.FollowerSettings(primary=f"http://127.0.0.1:{self.port}",
+                                            key_file=str(key_file),
+                                            streams=frozenset({"notes"}))
+
+
+OK_BODY = b'{"status":"ok"}'
+OK_ANSWER = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+             + str(len(OK_BODY)).encode() + b"\r\nConnection: close\r\n\r\n" + OK_BODY)
+
+
+def test_the_transport_ignores_proxy_settings(monkeypatch, tmp_path):
+    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy",
+                 "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # discard: nothing listens
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    server = _Local([OK_ANSWER])
+    try:
+        call = replication.http_transport(server.settings(tmp_path / "k"), "drk_" + "a" * 32)
+        answer = call("changes", {"after": "0"}, 1024)
+    finally:
+        server.close()
+    assert answer.status == 200 and answer.body == OK_BODY
+    assert server.asked and server.asked[0].startswith(b"GET /replication/changes?after=0 ")
+
+
+@pytest.mark.parametrize("parts", [
+    # The body, one byte at a time.
+    [b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n"] + [b"x"] * 40,
+    # The headers, one line at a time.
+    [b"HTTP/1.1 200 OK\r\n"] + [b"X-Slow: 1\r\n"] * 40 + [b"Content-Length: 0\r\n\r\n"],
+])
+def test_a_request_has_one_deadline_however_slowly_bytes_come(monkeypatch, tmp_path, parts):
+    monkeypatch.setattr(replication, "REQUEST_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(replication, "REQUEST_DEADLINE_SECONDS", 0.5)
+    server = _Local(parts, gap=0.1)
+    try:
+        call = replication.http_transport(server.settings(tmp_path / "k"), "drk_" + "a" * 32)
+        started = time.monotonic()
+        with pytest.raises(replication.Unreachable) as caught:
+            call("changes", {"after": "0"}, 1024)
+        took = time.monotonic() - started
+    finally:
+        server.close()
+    assert "longer than" in str(caught.value)
+    assert took < 2.0, took
+
+
+# --- the key file ------------------------------------------------------------------------------
+
+
+def test_a_key_file_owned_by_someone_else_is_refused(tmp_path, monkeypatch):
+    path = tmp_path / "key"
+    replication.write_key_file(path, "drk_" + "a" * 32)
+    assert replication.read_key(str(path)) == "drk_" + "a" * 32
+    real = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: real + 1)
+    with pytest.raises(replication.KeyFileError) as caught:
+        replication.read_key(str(path))
+    assert "another user" in str(caught.value) and "drk_" not in str(caught.value)
+
+
+# --- a create cannot replace a row -------------------------------------------------------------
+
+
+def test_a_create_entry_cannot_overwrite_a_row(boxes):
+    primary, follower = boxes
+    write_note(primary, "victim", "kept")
+    pull(primary, follower)
+    write_note(primary, "n1")
+    victim = [row for row in _rows(follower) if row["id"] == "victim"][0]
+
+    def forge(page):
+        entry = page["entries"][-1]
+        after = {"id": "victim", "title": "evil", "body": ""}
+        entry["body"].update(id="victim", after=after, before=None, change=None,
+                             before_rev=journal.row_rev(victim),
+                             after_rev=journal.row_rev(after))
+        # A primary that lies can hash its lie: the chain holds.
+        page["chain"] = journal.line_hash(journal.encode_entry(entry))
+
+    before = files_of(follower)
+    result = pull(primary, follower, transport=_page_with(primary, follower, forge))
+    assert result["state"] == "rejected", follower_state(follower)
+    assert files_of(follower) == before
+
+
+# --- the schema, on every pull -----------------------------------------------------------------
+
+
+def _change_schema(box, extra="flag"):
+    path = box.data / "schemas" / "notes.json"
+    schema = json.loads(path.read_text())
+    schema["fields"].append({"name": extra, "type": "text"})
+    path.write_text(json.dumps(schema))
+    object_schemas._SCHEMA_CACHE.clear()
+
+
+@pytest.mark.parametrize("side", ["follower", "primary"])
+def test_a_schema_change_on_either_side_stops_the_next_pull(boxes, side):
+    primary, follower = boxes
+    pull(primary, follower)
+    _change_schema(follower if side == "follower" else primary)
+    write_note(primary, "n1")
+    before = files_of(follower)
+    result = pull(primary, follower)
+    state = follower_state(follower)
+    assert result["state"] == state["state"] == "schema_mismatch", state
+    assert state["divergence"]["stream"] == "notes" and state["divergence"]["kind"] == "schema"
+    assert files_of(follower) == before
+    events = object_ops_log.read_events(kind=object_ops_log.REPLICATION, base_dir=follower.data,
+                                        event="follower_diverged")
+    assert events and events[0]["entry_kind"] == "schema"
+    # Stopped until a person asks for a reseed.
+    assert pull(primary, follower)["state"] == "schema_mismatch"
+
+
+def test_a_page_without_schemas_is_still_read(boxes):
+    """An older primary sends none: the snapshot's check is all there is."""
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "n1")
+    result = pull(primary, follower,
+                  transport=_page_with(primary, follower, lambda page: page.pop("schemas")))
+    assert result["state"] == "ok" and result["applied"] == 1
+
+
+def test_schemas_of_the_wrong_shape_are_refused(boxes):
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "n1")
+    result = pull(primary, follower, transport=_page_with(
+        primary, follower, lambda page: page.update(schemas={"notes": "../x"})))
+    assert result["state"] == "rejected"
+
+
+# --- device tokens on a follower ---------------------------------------------------------------
+
+
+def _token(primary, follower, name="a.example.net"):
+    with primary.active():
+        _row, raw, _old = object_device_tokens.issue_token(name, "u1", base_dir=primary.data)
+    assert pull(primary, follower)["state"] == "ok"
+    return raw
+
+
+def _probe(follower, raw):
+    return follower.call("GET", "/objects/probe_reader",
+                         headers=[("authorization", f"Bearer {raw}")])
+
+
+def _last_ok(follower, seconds_ago):
+    state = follower_state(follower)
+    state["last_ok_at"] = replication._utc(time.time() - seconds_ago)
+    replication._save(follower.data, state)
+
+
+def test_a_token_works_on_a_fresh_follower(boxes):
+    primary, follower = boxes
+    raw = _token(primary, follower)
+    status, _headers, payload = _probe(follower, raw)
+    assert status == 200 and payload == {"read": True}
+
+
+def test_a_token_is_refused_once_the_follower_is_stale(boxes):
+    primary, follower = boxes
+    raw = _token(primary, follower)
+    follower.env[replication.TOKEN_STALE_ENV] = "600"
+    _last_ok(follower, 590)
+    assert _probe(follower, raw)[0] == 200
+    _last_ok(follower, 610)
+    status, headers, payload = _probe(follower, raw)
+    assert status == 503 and payload["code"] == object_server.IDENTITY_STORE_UNAVAILABLE_CODE
+    # Not counted against the device: it did nothing wrong.
+    assert not object_ops_log.read_events(base_dir=follower.data,
+                                          event=object_server.DEVICE_TOKEN_REFUSED_EVENT)
+    # A good pull and it works again.
+    assert pull(primary, follower)["state"] == "ok"
+    assert _probe(follower, raw)[0] == 200
+
+
+def test_the_default_threshold_is_fifteen_minutes(boxes):
+    primary, follower = boxes
+    raw = _token(primary, follower)
+    _last_ok(follower, 890)
+    assert _probe(follower, raw)[0] == 200
+    _last_ok(follower, 910)
+    assert _probe(follower, raw)[0] == 503
+
+
+def test_a_token_is_refused_on_a_stopped_follower(boxes):
+    primary, follower = boxes
+    raw = _token(primary, follower)
+    state = follower_state(follower)
+    state.update(state=replication.STATE_DIVERGED, divergence={"seq": 1})
+    replication._save(follower.data, state)
+    assert _probe(follower, raw)[0] == 503
+
+
+def test_a_token_is_refused_before_the_first_pull(boxes):
+    primary, follower = boxes
+    raw = _token(primary, follower)
+    replication.follower_path(follower.data).unlink()
+    assert _probe(follower, raw)[0] == 503
+
+
+def test_the_primary_is_not_affected(boxes):
+    primary, _follower = boxes
+    with primary.active():
+        _row, raw, _old = object_device_tokens.issue_token("p.example.net", "u1",
+                                                           base_dir=primary.data)
+    assert primary.call("GET", "/objects/probe_reader",
+                        headers=[("authorization", f"Bearer {raw}")])[0] == 200
+
+
+def test_a_token_a_follower_cannot_revoke_is_refused_401(boxes, monkeypatch):
+    """The dns_names check wants it revoked; a follower cannot write the
+    token store, and the request is still a counted 401, not a 409."""
+    primary, follower = boxes
+    raw = _token(primary, follower)
+    monkeypatch.setattr(object_server, "_device_token_may_authenticate",
+                        lambda check: "dns_names_row_gone")
+    status, _headers, payload = _probe(follower, raw)
+    assert status == 401 and payload["code"] == object_server.DEVICE_TOKEN_INVALID_CODE
+    assert object_ops_log.read_events(base_dir=follower.data,
+                                      event=object_server.DEVICE_TOKEN_REFUSED_EVENT)
+    assert all(row.active for row in object_device_tokens.read_rows(base_dir=follower.data))

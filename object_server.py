@@ -18023,7 +18023,13 @@ def _device_token_name(token: str) -> str:
     for a token that is malformed, unknown or revoked; the failure is logged
     (hash prefix only) and counted against the client's address.
     IdentityStoreUnavailable when the store cannot be read, enforced or not:
-    a device token never falls back to anonymous."""
+    a device token never falls back to anonymous. Also
+    IdentityStoreUnavailable (503) on a follower whose copy of the token
+    store may be out of date (object_replication.device_tokens_stale): a
+    token revoked on the primary must not keep working here."""
+    stale = object_replication.device_tokens_stale(_data_dir())
+    if stale is not None:
+        raise IdentityStoreUnavailable(stale)
     try:
         check = object_device_tokens.check_token(token, base_dir=_data_dir())
     except (OSError, ValueError) as exc:
@@ -18052,7 +18058,9 @@ def _revoke_device_token_for_dns_names(check: object_device_tokens.DeviceTokenCh
         revoked = object_device_tokens.revoke_where(
             lambda row: row.token_hash == check.token_hash, base_dir=_data_dir()
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, object_replication_journal.NotPrimaryError):
+        # A follower cannot revoke (the primary does, and the revoke arrives
+        # as an entry); the request is refused all the same.
         return
     for row in revoked:
         _append_ops_auth_event(
@@ -18353,6 +18361,20 @@ def _replication_not_primary(role: str, state: dict[str, Any], epoch: int) -> di
                               primary=primary if isinstance(primary, str) else None, epoch=epoch)
 
 
+def _replication_schemas(base_dir: str, names: frozenset[str]) -> dict[str, str | None]:
+    """schema_sha256 of each stream in scope, so a follower checks on every
+    pull that it holds the rules the rows are written under (None for one
+    whose schema cannot be read just now)."""
+    roots = get_object_roots()
+    schemas: dict[str, str | None] = {}
+    for name in sorted(names):
+        try:
+            schemas[name] = object_replication_journal.schema_sha256(base_dir, name, roots=roots)
+        except Exception:  # noqa: BLE001 - the follower skips what it is not told
+            schemas[name] = None
+    return schemas
+
+
 def _replication_changes(query: dict[str, str], granted: frozenset[str],
                          replicated: frozenset[str]) -> tuple[int, dict[str, Any]]:
     journal = object_replication_journal
@@ -18386,6 +18408,7 @@ def _replication_changes(query: dict[str, str], granted: frozenset[str],
             "last_seq": result["last_seq"], "chain": last_hash,
             "head_seq": result["head_seq"], "oldest_seq": result["oldest_seq"],
             "has_more": result["has_more"],
+            "schemas": _replication_schemas(base_dir, granted & replicated),
         }
     if status == "not_primary":
         _role, state = _replication_role(base_dir)

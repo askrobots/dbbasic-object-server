@@ -72,10 +72,12 @@ Standard library only.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import random
 import re
+import socket
 import stat
 import threading
 import time
@@ -98,6 +100,8 @@ FOLLOWER_OF_ENV = "DBBASIC_FOLLOWER_OF"
 FOLLOWER_KEY_FILE_ENV = "DBBASIC_FOLLOWER_KEY_FILE"
 ALLOW_HTTP_ENV = "DBBASIC_REPLICATION_ALLOW_HTTP"
 REPLACE_LOCAL_DATA_ENV = "DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA"
+TOKEN_STALE_ENV = "DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS"
+TOKEN_STALE_DEFAULT_SECONDS = 900
 FOLLOWER_FILE = "follower.json"
 PULL_LOCK_FILE = "follower.lock"
 FOLLOWER_FORMAT = 1
@@ -117,7 +121,11 @@ STATE_LOCAL_ERROR = "local_error"
 STOPPED_STATES = frozenset({STATE_DIVERGED, STATE_SCHEMA_MISMATCH})
 
 PAGE_LIMIT = 500
+# Each socket read waits at most REQUEST_TIMEOUT_SECONDS; a whole request
+# (connect, headers, body) is cut at REQUEST_DEADLINE_SECONDS, however the
+# primary paces its bytes.
 REQUEST_TIMEOUT_SECONDS = 20.0
+REQUEST_DEADLINE_SECONDS = 120.0
 BACKOFF_CAP_SECONDS = 60.0
 MAX_PAGES_PER_PULL = 1000
 # What an answer may cost before it is parsed. json.loads spends about 40
@@ -407,6 +415,60 @@ def _make_durable(base_dir: Path | str, stream: str) -> None:
         _fsync_directory(directory)
 
 
+def token_stale_seconds(env: Mapping[str, str] | None = None) -> int:
+    """DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS: a whole number of seconds, at
+    least 1; anything else is the default (900)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(TOKEN_STALE_ENV, "")).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return TOKEN_STALE_DEFAULT_SECONDS
+    return value if value >= 1 else TOKEN_STALE_DEFAULT_SECONDS
+
+
+_STATE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+
+
+def _cached_follower_state(base_dir: Path | str) -> dict[str, Any] | None:
+    """read_follower_state, re-read only when follower.json changed (one
+    stat per call): device-token requests ask on every request."""
+    path = follower_path(base_dir)
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    signature = (info.st_mtime_ns, info.st_size)
+    cached = _STATE_CACHE.get(str(path))
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    state = read_follower_state(base_dir)
+    _STATE_CACHE[str(path)] = (signature, state)
+    return state
+
+
+def device_tokens_stale(base_dir: Path | str, *, now: float | None = None) -> str | None:
+    """Why device tokens must not authenticate here just now, or None.
+
+    Only on a follower of ``@device_tokens``: a revoke on the primary
+    reaches this box with the next good pull, so while the copy may be
+    out of date a token is refused (503, try again) rather than trusted.
+    Out of date: stopped (diverged, schema_mismatch), or no good pull for
+    over DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS (default 900), or none yet."""
+    if not follows(journal.DEVICE_TOKENS_STREAM):
+        return None
+    state = _cached_follower_state(base_dir)
+    if state is None:
+        return "this follower has not copied the device tokens yet"
+    if state.get("state") in STOPPED_STATES:
+        return f"this follower is stopped ({state.get('state')})"
+    last_ok = _parse_utc(state.get("last_ok_at"))
+    moment = time.time() if now is None else now
+    if last_ok is None or moment - last_ok > token_stale_seconds():
+        return "this follower's copy of the device tokens may be out of date"
+    return None
+
+
 def follower_status(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
     """What follower.json says, for a person: state, position, seconds since
     the last good pull, the last error and the divergence."""
@@ -453,6 +515,10 @@ def read_key(path: str) -> str:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise KeyFileError(f"the key file {path} is not a regular file")
+        if info.st_uid != os.geteuid():
+            raise KeyFileError(
+                f"the key file {path} belongs to another user (uid {info.st_uid}); it must be "
+                "owned by the user this server runs as")
         if info.st_mode & 0o077:
             raise KeyFileError(
                 f"the key file {path} can be read by others (mode "
@@ -505,31 +571,116 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def http_transport(settings: FollowerSettings, key: str) -> Transport:
-    opener = urllib.request.build_opener(_NoRedirect)
+class _Connections:
+    """The sockets one request opened, so its deadline can cut them:
+    shutting a socket down ends a read blocked in another thread. Kept from
+    connect on (http.client lets go of a socket once the headers are read;
+    the response still reads from it)."""
 
+    def __init__(self) -> None:
+        self.sockets: list[Any] = []
+        self.expired = False
+        self._lock = threading.Lock()
+
+    def track(self, http_class: Any) -> Any:
+        connections = self
+
+        class Tracked(http_class):  # type: ignore[misc, valid-type]
+            def connect(self) -> None:
+                super().connect()
+                connections.add(self.sock)
+
+        return Tracked
+
+    def add(self, sock: Any) -> None:
+        with self._lock:
+            self.sockets.append(sock)
+            expired = self.expired
+        if expired:
+            self._cut(sock)
+
+    def expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            sockets = list(self.sockets)
+        for sock in sockets:
+            self._cut(sock)
+
+    @staticmethod
+    def _cut(sock: Any) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+
+def _tracked(handler_class: type, connections: _Connections) -> Any:
+    class Tracked(handler_class):  # type: ignore[misc, valid-type]
+        def do_open(self, http_class, req, **kwargs):  # noqa: ANN001
+            return super().do_open(connections.track(http_class), req, **kwargs)
+    return Tracked()
+
+
+def _opener(connections: _Connections) -> urllib.request.OpenerDirector:
+    """No proxy (the environment's *_proxy variables are ignored: the key
+    goes to the configured URL and nowhere else), no redirect, and every
+    connection tracked for the deadline."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect,
+        _tracked(urllib.request.HTTPHandler, connections),
+        _tracked(urllib.request.HTTPSHandler, connections))
+
+
+def http_transport(settings: FollowerSettings, key: str) -> Transport:
     def call(route: str, query: dict[str, str], max_bytes: int) -> Answer:
         url = f"{settings.primary}/replication/{route}?{urllib.parse.urlencode(query)}"
         req = urllib.request.Request(url, method="GET")
         req.add_unredirected_header("Authorization", f"Bearer {key}")
         req.add_unredirected_header("Accept", "application/json")
+        connections = _Connections()
+        timer = threading.Timer(REQUEST_DEADLINE_SECONDS, connections.expire)
+        timer.daemon = True
+        timer.start()
         try:
-            response = opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS)
-        except urllib.error.HTTPError as exc:
-            response = exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise Unreachable(f"{type(exc).__name__}: {reason}"[:ERROR_TEXT_MAX]) from None
-        try:
-            with response:
-                body = response.read(max_bytes + 1)
-                status = int(response.status if hasattr(response, "status") else response.code)
-                headers = {name.lower(): value for name, value in response.headers.items()}
-        except (OSError, ValueError) as exc:
-            raise Unreachable(f"the answer was cut off ({type(exc).__name__})") from None
-        return Answer(status, headers, body)
+            return _request(_opener(connections), req, max_bytes, connections)
+        finally:
+            timer.cancel()
 
     return call
+
+
+def _request(opener: urllib.request.OpenerDirector, req: urllib.request.Request,
+             max_bytes: int, connections: _Connections) -> Answer:
+    late = f"the answer took longer than {REQUEST_DEADLINE_SECONDS:g}s"
+    try:
+        response = opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+        if connections.expired:
+            raise Unreachable(late) from None
+        reason = getattr(exc, "reason", exc)
+        raise Unreachable(f"{type(exc).__name__}: {reason}"[:ERROR_TEXT_MAX]) from None
+    try:
+        with response:
+            chunks: list[bytes] = []
+            left = max_bytes + 1
+            while left > 0:
+                chunk = response.read1(min(left, 1 << 20)) if hasattr(response, "read1") \
+                    else response.read(left)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                left -= len(chunk)
+            body = b"".join(chunks)
+            status = int(response.status if hasattr(response, "status") else response.code)
+            headers = {name.lower(): value for name, value in response.headers.items()}
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        if connections.expired:
+            raise Unreachable(late) from None
+        raise Unreachable(f"the answer was cut off ({type(exc).__name__})") from None
+    if connections.expired:
+        # A socket shut down at the deadline reads as the end of the body.
+        raise Unreachable(late)
+    return Answer(status, headers, body)
 
 
 # --- reading the primary's answers -----------------------------------------------------------
@@ -692,7 +843,9 @@ def validate_entry(entry: Any, *, seq: int, chain: str, epoch: int,
         if _check_rev(body.get("after_rev"), where, empty=action == "delete") != \
                 journal.row_rev(after):
             raise _Rejected(f"{where}: after_rev is not the rev of the row it carries")
-        if before is not None and body["before_rev"] != journal.row_rev(before):
+        if body["before_rev"] != journal.row_rev(before):
+            # A create's is "" (no row): never a rev, or a create could
+            # replace a row this box holds.
             raise _Rejected(f"{where}: before_rev is not the rev of the row it carries")
         fields = _check_fields(body.get("fields"), where)
         for row in (before, after):
@@ -801,11 +954,14 @@ def _divergence(entry: dict[str, Any], row_key: str, expected: str,
 
 
 def _record_divergence(base_dir: Path | str, state: dict[str, Any],
-                       divergence: dict[str, Any]) -> None:
+                       divergence: dict[str, Any], *,
+                       state_name: str = STATE_DIVERGED) -> None:
     """follower.json (state diverged) and one ops-log row. Nothing else is
     written, and the pull stays stopped until request_reseed."""
-    state.update(state=STATE_DIVERGED, divergence=divergence,
-                 last_error=f"diverged at entry {divergence.get('seq')}")
+    state.update(state=state_name, divergence=divergence,
+                 last_error=(f"diverged at entry {divergence.get('seq')}"
+                             if state_name == STATE_DIVERGED else
+                             f"{divergence.get('stream')}: schema differs from the primary's"))
     _save(base_dir, state)
     _ops_event(base_dir, {"event": "follower_diverged",
                           **{("entry_kind" if name == "kind" else name): value
@@ -1019,7 +1175,8 @@ def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
                      f"{exc.strerror or exc})")
     except Exception as exc:  # noqa: BLE001 - a pull never raises; it backs off
         stop = _unexpected(exc)
-    if stop is not None and stop.state == STATE_DIVERGED:
+    if stop is not None and stop.state in STOPPED_STATES and state["state"] == stop.state \
+            and state.get("divergence"):
         summary.update(state=state["state"], seq=state["seq"])
         return summary
     return _finish(base_dir, state, summary, stop, moment)
@@ -1083,6 +1240,7 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
         raise _Rejected("the changes page is not of the documented shape")
     if page["epoch"] != epoch:
         raise _Rejected(f"the page is for epoch {page['epoch']}, the position is {epoch}")
+    _check_schemas(base_dir, state, settings, page.get("schemas"), seq, roots)
     floors = {name: int(value) for name, value in state["floors"].items()}
     for item in page["entries"]:
         if isinstance(item, dict) and "skip" in item:
@@ -1120,6 +1278,35 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
     if page["last_seq"] != seq or (page["entries"] and page["chain"] != chain):
         raise _Rejected("the page's last_seq and chain do not match its entries")
     return bool(page["has_more"])
+
+
+def _check_schemas(base_dir: Path | str, state: dict[str, Any], settings: FollowerSettings,
+                   schemas: Any, seq: int, roots: Iterable[Path] | None) -> None:
+    """Every page names the primary's schema fingerprints; each followed
+    stream's must be this box's. A difference is recorded like a divergence
+    and stops the pull (schema_mismatch) until a person installs the same
+    packages and asks for a reseed. A primary that sends none (an older
+    one), or None for a stream, is not checked for it."""
+    if schemas is None:
+        return
+    if not isinstance(schemas, dict) or not all(
+            isinstance(name, str) and (value is None or (isinstance(value, str) and (
+                value == "" or _HASH_RE.fullmatch(value))))
+            for name, value in schemas.items()):
+        raise _Rejected("the page's schemas are not of the documented shape")
+    for stream in sorted(settings.streams):
+        theirs = schemas.get(stream)
+        if theirs is None:
+            continue
+        ours = journal.schema_sha256(base_dir, stream, roots=roots)
+        if theirs != ours:
+            _record_divergence(base_dir, state, {
+                "seq": seq, "stream": stream, "id": None, "kind": "schema",
+                "expected_rev": theirs, "local_rev": ours, "at": _utc(time.time())},
+                state_name=STATE_SCHEMA_MISMATCH)
+            raise _Stop(STATE_SCHEMA_MISMATCH,
+                        f"{stream}: this box's schema is not the primary's (install the same "
+                        "packages, then ask for a reseed)")
 
 
 def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSettings,
