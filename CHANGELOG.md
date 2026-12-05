@@ -20,6 +20,23 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A device name can belong to a record in the DNS app (off by default)
+
+With `DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names`, who may issue, rotate and
+revoke a device name's token comes from the DNS app's `dns_names`
+collection, not from who issued first: the admin manages any name that has
+a record, and a signed-in user only a name whose record names them as
+owner. Every other case (someone else's name, an unknown, unassigned or
+malformed one) gets the same answer, so names can't be probed. Each device
+request checks the record again: if it was deleted, re-created, or given
+to another owner, the token stops working at once and is marked revoked.
+If the records can't be read cleanly (a missing or damaged file, a missing
+column), requests are refused and nothing is revoked, and the startup
+check that revokes stale tokens holds back when the list is empty or it
+would revoke more than half of them. Trust rests on the DNS app's own rules
+for who may create records and set owners; docs/device-tokens.md says so.
+(3823e62, 794c750, cb41aab)
+
 ### Rules that save cleanly but don't do what the owner meant now say so
 
 Found by simulated users (a bakery owner setting up cake pre-orders, an
