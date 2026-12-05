@@ -46,7 +46,7 @@ server (records, objects, admin pages, the login check) the key is refused
 whether or not it is real, it is never treated as a person's session, and
 it is never passed to an outside identity provider. Wrong keys are refused
 with one identical answer, counted per address and slowed down after 20
-failures, and logged without the key. (6764796, 769ce44, 7097cad)
+failures, and logged without the key. (6764796, 769ce44, 7097cad, ba555ac)
 
 The exception: a request carrying a `drk_` key is now refused (401) on every
 server, replication on or off. That is deliberate, so a second box pointed
