@@ -25,9 +25,16 @@ What is different from API keys:
 - One ACTIVE token per name. Issuing for a name that has one revokes the old
   one in the same write (rotation, no grace period).
 - Revoked rows are kept as tombstones, and every row carries `seq`, a
-  per-store number bumped on every change, so a later replication step can
-  ship "everything after seq N".
+  per-store number bumped on every change.
 - `last_used_at` is written, at most once an hour per token.
+
+Replication (object_replication_journal): when `@device_tokens` is named in
+DBBASIC_REPLICATION_COLLECTIONS, issue and revoke append one `device_token`
+entry per row they change, under `_write_lock` and before the file is
+written (journal first, as records are). An entry carries the row's
+token_hash, name, owner_user_id, created_at and revoked_at: never the raw
+token, never last_used_at, never the store's own seq (both are local, and
+`_touch` writes no entry). Lock order: `_write_lock`, then the journal lock.
 
 The name is a fully qualified domain name, normalised the same way on issue
 and on check (normalize_name).
@@ -53,6 +60,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 import object_identity
+import object_replication_journal
 from object_versions import DEFAULT_DATA_DIR
 
 IDENTITY_DIR = "identity"
@@ -74,6 +82,8 @@ REASON_OK = "ok"
 REASON_MALFORMED = "malformed"
 REASON_UNKNOWN = "unknown"
 REASON_REVOKED = "revoked"
+
+STREAM = object_replication_journal.DEVICE_TOKENS_STREAM
 
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
 _FILE_LOCKS_LOCK = threading.Lock()
@@ -269,6 +279,7 @@ def issue_token(
     stamp = _format_timestamp(now or _now())
     path = device_tokens_path(base_dir)
     with _write_lock(path):
+        _settle_locked(path, base_dir)
         rows = _read_rows(path)
         owner = name_owner(rows, normalized)
         if may_manage is not None and not may_manage(owner):
@@ -280,12 +291,14 @@ def issue_token(
                 raise DeviceNameLimitReached(normalized)
         seq = _max_seq(rows)
         revoked = None
+        changes: list[tuple[DeviceTokenRow | None, DeviceTokenRow | None]] = []
         updated: list[DeviceTokenRow] = []
         for row in rows:
             if row.name == normalized and row.active:
                 seq += 1
-                row = replace(row, revoked_at=stamp, seq=seq)
+                before, row = row, replace(row, revoked_at=stamp, seq=seq)
                 revoked = row
+                changes.append((before, row))
             updated.append(row)
         seq += 1
         new_row = DeviceTokenRow(
@@ -298,7 +311,8 @@ def issue_token(
             revoked_at="",
         )
         updated.append(new_row)
-        _write_rows(path, updated)
+        changes.append((None, new_row))
+        _journalled_write(path, base_dir, changes, updated)
     return new_row, raw_token, revoked
 
 
@@ -316,22 +330,25 @@ def revoke_token(
     stamp = _format_timestamp(now or _now())
     path = device_tokens_path(base_dir)
     with _write_lock(path):
+        _settle_locked(path, base_dir)
         rows = _read_rows(path)
         owner = name_owner(rows, normalized)
         if owner is None or (may_manage is not None and not may_manage(owner)):
             return None
         seq = _max_seq(rows)
         revoked = None
+        changes: list[tuple[DeviceTokenRow | None, DeviceTokenRow | None]] = []
         updated: list[DeviceTokenRow] = []
         for row in rows:
             if row.name == normalized and row.active:
                 seq += 1
-                row = replace(row, revoked_at=stamp, seq=seq)
+                before, row = row, replace(row, revoked_at=stamp, seq=seq)
                 revoked = row
+                changes.append((before, row))
             updated.append(row)
         if revoked is None:
             return None
-        _write_rows(path, updated)
+        _journalled_write(path, base_dir, changes, updated)
     return revoked
 
 
@@ -408,7 +425,9 @@ def _touch(path: Path, token_hash: str, moment: datetime) -> None:
                         changed = True
                 updated.append(row)
             if changed:
-                _write_rows(path, updated)
+                # last_used_at is local: no journal entry, ever.
+                with object_replication_journal.physical_only(STREAM):
+                    _write_rows(path, updated)
     except (OSError, ValueError):
         pass
 
@@ -434,6 +453,8 @@ def _write_lock(path: Path) -> Iterator[None]:
     """One writer at a time, across threads and across worker processes:
     rotation must never leave two active tokens for a name. Readers need no
     lock (writes are an atomic rename)."""
+    # Lock order: never after the replication journal lock.
+    object_replication_journal.refuse_while_holding_journal_lock("the device-token write lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with _thread_lock(path):
         lock_path = path.with_suffix(path.suffix + ".lock")
@@ -478,7 +499,10 @@ def _read_rows(path: Path) -> list[DeviceTokenRow]:
 def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
     """Atomic replace. The temp file is created 0600 (mkstemp), never under
     the umask first: the hashes are never readable by anyone else, even
-    for a moment."""
+    for a moment. The replication tripwire: with `@device_tokens`
+    replicated, only a write that appended its entry (or a local-only one)
+    gets past the first line."""
+    object_replication_journal.assert_covered(STREAM)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -499,3 +523,145 @@ def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temp_name)
         raise
+
+
+# --- replication (object_replication_journal) -----------------------------------
+
+def replicated_row(row: DeviceTokenRow) -> dict[str, str]:
+    """The fields of a row that replicate: never last_used_at or seq."""
+    return {"token_hash": row.token_hash, "name": row.name, "owner_user_id": row.owner_user_id,
+            "created_at": row.created_at, "revoked_at": row.revoked_at}
+
+
+def _token_body(before: DeviceTokenRow | None, after: DeviceTokenRow | None) -> dict:
+    rep_before = replicated_row(before) if before is not None else None
+    rep_after = replicated_row(after) if after is not None else None
+    token_hash = (after or before).token_hash  # type: ignore[union-attr]
+    return {
+        "token_hash": token_hash, "before": rep_before, "row": rep_after,
+        "before_rev": object_replication_journal.row_rev(rep_before),
+        "after_rev": object_replication_journal.row_rev(rep_after),
+    }
+
+
+def _compensating_body(body: dict, seq: int) -> dict:
+    return {
+        "token_hash": body["token_hash"], "before": body.get("row"), "row": body.get("before"),
+        "before_rev": body.get("after_rev", ""), "after_rev": body.get("before_rev", ""),
+        "compensates": seq,
+    }
+
+
+def _journalled_write(path: Path, base_dir: Path | str,
+                      changes: list[tuple[DeviceTokenRow | None, DeviceTokenRow | None]],
+                      rows: list[DeviceTokenRow]) -> None:
+    """Write ``rows``; with the stream replicated, append one entry per
+    changed row first, and undo what did not land if the write raises."""
+    journal = object_replication_journal
+    if not journal.is_replicated(STREAM):
+        _write_rows(path, rows)
+        return
+    bodies = [_token_body(before, after) for before, after in changes]
+    if len(bodies) > 1:
+        for index, body in enumerate(bodies):
+            body["part"] = [index, len(bodies)]
+    entries = journal.append(base_dir, [(STREAM, journal.KIND_DEVICE_TOKEN, body)
+                                        for body in bodies])
+    try:
+        with journal.recording(STREAM):
+            _write_rows(path, rows)
+    except BaseException:
+        try:
+            _settle_batch(path, entries[-1], base_dir)
+            journal.mark_settled(base_dir, STREAM, entries[-1]["seq"])
+        except Exception as exc:  # noqa: BLE001 - the write's own error is the one to raise
+            import sys
+
+            print(f"[dbbasic] replication: could not settle entry {entries[-1]['seq']} after a "
+                  f"failed device-token write ({exc}); the next write settles it",
+                  file=sys.stderr, flush=True)
+        raise
+    journal.mark_settled(base_dir, STREAM, entries[-1]["seq"])
+
+
+def _settle_batch(path: Path, entry: dict, base_dir: Path | str) -> str:
+    """Undo what never landed of the batch ``entry`` belongs to (or that it
+    compensates). Never applies an entry. Write lock held."""
+    journal = object_replication_journal
+    original, done = journal.batch_to_settle(base_dir, STREAM, entry, key="token_hash")
+    stored = {row.token_hash: row for row in _read_rows(path)}
+    compensations: list[dict] = []
+    outcome = "current"
+    for item in original:
+        body = item.get("body") or {}
+        if item.get("kind") != journal.KIND_DEVICE_TOKEN:
+            continue
+        key = str(body.get("token_hash") or "")
+        if (item["seq"], key) in done:
+            continue
+        row = stored.get(key)
+        have = journal.row_rev(replicated_row(row)) if row is not None else ""
+        if have == body.get("after_rev", ""):
+            continue
+        if have == body.get("before_rev", ""):
+            compensations.append(_compensating_body(body, item["seq"]))
+            continue
+        journal.report_divergence(base_dir, STREAM, item, hash_prefix_of(key), have)
+        outcome = "diverged"
+    if compensations:
+        if len(compensations) > 1:
+            for index, body in enumerate(compensations):
+                body["part"] = [index, len(compensations)]
+        written = journal.append(base_dir, [(STREAM, journal.KIND_DEVICE_TOKEN, body)
+                                            for body in compensations])
+        journal.mark_settled(base_dir, STREAM, written[-1]["seq"])
+        if outcome == "current":
+            outcome = "compensated"
+    return outcome
+
+
+def _settle_locked(path: Path, base_dir: Path | str) -> str:
+    journal = object_replication_journal
+    if not journal.is_replicated(STREAM):
+        return "off"
+    entry = journal.newest_unsettled(base_dir, STREAM)
+    if journal.finish_restore_if_flagged(base_dir):
+        entry = journal.newest_unsettled(base_dir, STREAM)
+    if entry is None:
+        return "none"
+    outcome = _settle_batch(path, entry, base_dir)
+    journal.mark_settled(base_dir, STREAM, entry["seq"])
+    return outcome
+
+
+def journal_settle(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> str:
+    """object_replication_journal.settle_tail for the token store."""
+    if not object_replication_journal.is_replicated(STREAM):
+        return "off"
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        return _settle_locked(path, base_dir)
+
+
+def journal_checkpoint(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> dict | None:
+    """object_replication_journal.checkpoint_stream for the token store."""
+    if not object_replication_journal.is_replicated(STREAM):
+        return None
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        _settle_locked(path, base_dir)
+        return object_replication_journal.write_checkpoint(base_dir, STREAM)
+
+
+def write_replayed_rows(rows: Iterable[dict[str, str]], *,
+                        base_dir: Path | str = DEFAULT_DATA_DIR) -> None:
+    """A replay's token store (object_replication_journal.replay_into, inside
+    ``applying``): the replicated fields, a fresh local seq, no last use."""
+    ordered = sorted(rows, key=lambda rep: (rep.get("created_at", ""), rep.get("token_hash", "")))
+    _write_rows(device_tokens_path(base_dir), [
+        DeviceTokenRow(seq=number, token_hash=rep["token_hash"], name=rep["name"],
+                       owner_user_id=rep.get("owner_user_id", ""),
+                       created_at=rep.get("created_at", ""), last_used_at="",
+                       revoked_at=rep.get("revoked_at", ""))
+        for number, rep in enumerate(ordered, start=1)
+    ])

@@ -13,7 +13,10 @@ package object) and pins:
     path (collection_records_file, device_tokens_path);
   * inside object_records.py, which owns those paths and so is not held to
     the item above, every function that makes a raw write call (open for
-    writing, os.write, replace, truncate, unlink, write_bytes, ...).
+    writing, os.write, replace, truncate, unlink, write_bytes, ...);
+  * the device-token store's one writer, object_device_tokens._write_rows
+    (rows 13-14): every function that calls it, and every raw write call
+    inside object_device_tokens.py, by function.
 
 A new entry fails this test until it is looked at and added below with what
 it does: journalled, physical only, a read, or a raw write that is handled.
@@ -64,7 +67,7 @@ PINNED_MENTIONS = {
     "object_collections.py:<module>": "constant",
     "object_collections.py:_iter_record_collections": "read",
     "object_collections.py:is_known_collection": "read",
-    "object_device_tokens.py:<module>": "constant (rows 13-14: phase 2)",
+    "object_device_tokens.py:<module>": "constant (rows 13-14)",
     "object_device_tokens.py:device_tokens_path": "path helper",
     "object_packages.py:_attribute_seed_records": "docstring",
     "object_packages.py:_seed_change": "read",
@@ -110,6 +113,24 @@ PINNED_RAW_WRITES = {
     "write_seed_file_journalled": ({"write_bytes", "unlink"}, "a staging copy (parsed, removed)"),
 }
 
+# The token store's writer (rows 13-14): (function) -> what it is.
+TOKEN_WRITER = "_write_rows"
+TOKEN_MODULE = "object_device_tokens.py"
+PINNED_TOKEN_WRITERS = {
+    "object_device_tokens.py:_journalled_write": "rows 13: issue/revoke, inside the entry",
+    "object_device_tokens.py:_touch": "row 14: last_used_at, local only (physical_only)",
+    "object_device_tokens.py:write_replayed_rows": "replay: applying",
+}
+PINNED_TOKEN_RAW_WRITES = {
+    "_format_timestamp": ({"replace"}, "str.replace, no file"),
+    "_parse_timestamp": ({"replace"}, "str.replace, no file"),
+    "_touch": ({"replace"}, "dataclasses.replace, no file"),
+    "issue_token": ({"replace"}, "dataclasses.replace, no file"),
+    "revoke_token": ({"replace"}, "dataclasses.replace, no file"),
+    "_write_lock": ({"open:os"}, "the lock file"),
+    "_write_rows": ({"mkstemp", "fdopen", "replace", "unlink"}, "the writer (tripwired)"),
+}
+
 PINNED_PATH_CALLERS = {
     "object_replication_journal.py:replay_into": "replay into another directory",
     "object_replication_journal.py:collection_digest": "read",
@@ -131,6 +152,7 @@ class _Scan(ast.NodeVisitor):
         self.mentions: set[str] = set()
         self.path_callers: set[str] = set()
         self.raw: set[tuple[str, str]] = set()
+        self.token_writers: set[str] = set()
 
     def _where(self) -> str:
         return f"{self.module}:{'.'.join(self.stack) or '<module>'}"
@@ -159,6 +181,11 @@ class _Scan(ast.NodeVisitor):
                 self.raw.add((".".join(self.stack) or "<module>", f"open:{mode}"))
         if name in WRITERS:
             self.writers.add((self._where(), name))
+        if name == TOKEN_WRITER and (
+                (self.module == TOKEN_MODULE and isinstance(func, ast.Name))
+                or (isinstance(func, ast.Attribute)
+                    and getattr(func.value, "id", None) == "object_device_tokens")):
+            self.token_writers.add(self._where())
         if name in PATH_HELPERS and self.module not in PATH_HELPER_OWNERS:
             self.path_callers.add(self._where())
         self.generic_visit(node)
@@ -204,6 +231,7 @@ def _scan() -> _Scan:
         total.writers |= scan.writers
         total.mentions |= scan.mentions
         total.path_callers |= scan.path_callers
+        total.token_writers |= scan.token_writers
     return total
 
 
@@ -248,3 +276,23 @@ def test_the_scan_sees_what_it_should():
     assert {"object_records.py", "object_packages.py", "object_backup.py",
             "object_server.py"} <= sources
     assert any(name.startswith("packages/") for name in sources)
+
+
+def test_the_token_writer_has_exactly_the_pinned_callers():
+    assert _scan().token_writers == set(PINNED_TOKEN_WRITERS)
+
+
+def test_raw_writes_inside_the_token_store_are_pinned_by_function():
+    path = ROOT / TOKEN_MODULE
+    scan = _Scan(TOKEN_MODULE)
+    scan.visit(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+    found: dict[str, set[str]] = {}
+    for function, call in scan.raw:
+        found.setdefault(function, set()).add(call)
+    assert found == {name: calls for name, (calls, _what) in PINNED_TOKEN_RAW_WRITES.items()}
+
+
+def test_the_token_writer_scan_sees_a_new_caller():
+    scan = _Scan("object_server.py")
+    scan.visit(ast.parse("def sneaky(p, rows):\n    object_device_tokens._write_rows(p, rows)\n"))
+    assert scan.token_writers == {"object_server.py:sneaky"}
