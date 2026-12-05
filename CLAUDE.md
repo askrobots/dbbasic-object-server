@@ -24,6 +24,8 @@ The doctrine stays in AGENTS.md; this is the routine.
    `--all` runs everything; use it before a release tag. Push only on
    `GATE: PASS <sha>`. Never chain a push after the tail of a log. Set `PYTHON`
    to an interpreter that has the test extras (`pip install -e ".[test]"`).
+   The gate refuses a working tree with uncommitted or untracked files; run it
+   from a clean `git worktree` at the commit rather than passing `--allow-dirty`.
 3. **CI is the backstop.** GitHub runs 3.10 to 3.14 and 3.14t after every push.
    Before the next push, check the previous one is green. A failing run names
    its failing tests as public annotations on the job.
