@@ -14566,25 +14566,18 @@ def _object_count() -> int:
 
 def _pyproject_version(path: Path | None = None) -> str | None:
     """The `version = "..."` line of the [project] table of the pyproject.toml
-    beside this file, or None. A small parse so Python 3.10 (no tomllib) works."""
+    beside this file, or None (missing, unreadable, not TOML, or no non-empty
+    string version)."""
+    import tomllib
+
     path = path or Path(__file__).resolve().parent / "pyproject.toml"
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
-    in_project = False
-    for line in lines:
-        text = line.strip()
-        if text.startswith("["):
-            in_project = text == "[project]"
-        elif in_project:
-            key, sep, value = text.partition("=")
-            if sep and key.strip() == "version":
-                value = value.split("#", 1)[0].strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                    return value[1:-1] or None
-                return None
-    return None
+    project = data.get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    return version if isinstance(version, str) and version else None
 
 
 def _package_version() -> str:

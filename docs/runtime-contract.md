@@ -1348,7 +1348,7 @@ dry_run_package(package_id, root="packages", base_dir="data", object_roots=None)
 install_package(package_id, root="packages", base_dir="data", object_roots=None, allow_replace=False)
 ```
 
-The manifest format is JSON so Python 3.10 installs do not need another parser.
+The manifest format is JSON, which every Python reads without a dependency.
 The first required manifest is:
 
 ```json

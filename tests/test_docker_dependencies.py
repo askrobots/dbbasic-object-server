@@ -4,7 +4,7 @@ scripts/install.sh (which the one-click install runs) installs the same two.
 The image runs both the server and (docker-compose.yml's object-daemon service) the daemon, and every
 schedule the shipped packages declare is cron, so the daemon needs croniter: the Dockerfile installs the
 `server` extra plus the `scheduler` extra. Its comment says to keep the two in sync; this is what makes
-that true. Plain text parsing, no network, no Docker, and no tomllib (Python 3.10 has none).
+that true. Plain text parsing, no network, no Docker, and no tomllib.
 """
 import re
 from pathlib import Path

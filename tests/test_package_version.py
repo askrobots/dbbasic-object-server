@@ -40,3 +40,15 @@ def test_pyproject_parse_reads_only_the_project_table(tmp_path):
     assert object_server._pyproject_version(path) is None
     path.write_text("[project]\nversion = 3\n")
     assert object_server._pyproject_version(path) is None
+
+
+def test_pyproject_parse_refuses_what_is_not_a_string_version(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text("[project]\nversion = ''\n")
+    assert object_server._pyproject_version(path) is None
+    path.write_text("[project]\nversion = '1.0.0'\n")
+    assert object_server._pyproject_version(path) == "1.0.0"
+    path.write_text("not = [valid toml\n")
+    assert object_server._pyproject_version(path) is None
+    path.write_text("version = '2.0'\n")
+    assert object_server._pyproject_version(path) is None

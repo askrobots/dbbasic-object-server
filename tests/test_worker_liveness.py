@@ -188,10 +188,8 @@ def test_a_real_scheduler_runs_stamp_folds(tmp_path=None):
 
 
 def test_an_odd_fractional_precision_still_parses():
-    """Python 3.10's fromisoformat takes only 3 or 6 fractional digits,
-    and writers emit whatever they emit. The droplet runs 3.12 and is
-    lenient; trusting that is how a page works in production and breaks
-    on a developer's machine."""
+    """Writers emit whatever fractional digits they emit; the stamp still
+    parses."""
     assert object_agents.relative_time("2026-07-31T13:00:00.9+00:00", NOW) \
         == "1 hour ago" or "minutes ago" in object_agents.relative_time(
             "2026-07-31T13:00:00.9+00:00", NOW)
@@ -277,3 +275,10 @@ def test_scheduled_work_is_judged_more_tightly_than_an_agent():
 ])
 def test_cron_cadence_estimates(schedule, expected):
     assert object_agents.cron_interval_seconds(schedule) == expected
+
+
+def test_z_and_offset_stamps_are_the_same_instant():
+    z = object_agents._utc_naive("2026-07-31T13:00:00.123456789Z")
+    assert z == object_agents._utc_naive("2026-07-31T13:00:00.123456+00:00")
+    assert object_agents._utc_naive("2026-07-31T15:00:00.5+02:00") == object_agents._utc_naive("2026-07-31T13:00:00.500000Z")
+    assert object_agents._utc_naive("2026-07-31T13:00:00.5x") is None

@@ -173,8 +173,7 @@ def _within_window(timestamp: object, cutoff: datetime) -> bool:
     if not isinstance(timestamp, str):
         return False
     try:
-        # A trailing "Z" parses only from Python 3.11; 3.10 needs "+00:00".
-        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(timestamp)
     except ValueError:
         return False
     if parsed.tzinfo is None:

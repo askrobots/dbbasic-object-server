@@ -470,9 +470,6 @@ def test_visitors_page_does_not_show_admin_only_analytics_to_a_registered_user(m
 
     theirs = site.call("/visitors", headers=bob, html=True)
     text = _page_text(theirs)
-    # The regex lives outside the f-string: a backslash inside an f-string
-    # expression is a SyntaxError before Python 3.12, and this suite supports
-    # 3.10 (it broke collection of every module importing this one).
     tiles = re.findall(r"<div class=.n.>(\d+)</div><div class=.k.>([^<]*)", text)
     assert "/landing-secret-campaign" not in text and "unique visitors" not in text, (
         f"bob got HTTP {theirs.status}: {tiles}")

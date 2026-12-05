@@ -40,7 +40,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -343,8 +342,8 @@ def test_a_key_the_schema_does_not_declare_is_stored_unchecked(tmp_path):
 
 
 def test_date_and_datetime_accept_what_the_host_python_parses(tmp_path):
-    """Pins S6. The compact date is the open question: the verdict depends on
-    the Python the engine runs on."""
+    """Pins S6. The compact date is the open question: the engine accepts the
+    compact form because fromisoformat does."""
     with sandbox(tmp_path) as box:
         people(box, "ann")
         accepted = [("day", "2026-01-01"), ("when_at", "2026-01-01"), ("when_at", "2026-01-01T10:00:00"),
@@ -356,7 +355,7 @@ def test_date_and_datetime_accept_what_the_host_python_parses(tmp_path):
         assert box.call("ann", "POST", SPECS, {"id": "b", "title": "t", "day": "2026-01-01T10:00:00"})[1]["error"] \
             == "Record field 'day' must be a date"
         compact = box.call("ann", "POST", SPECS, {"id": "c", "title": "t", "day": "20260101"})[0]
-        assert compact == (201 if sys.version_info >= (3, 11) else 400)
+        assert compact == 201
 
 
 # --- 2-4. the order of a create, an update and a delete ---------------------------

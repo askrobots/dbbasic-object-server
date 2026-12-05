@@ -187,3 +187,9 @@ def test_recent_activity_rejects_limit_below_one(tmp_path):
 
     with pytest.raises(ValueError):
         object_activity.recent_activity(base_dir=tmp_path / "data", limit=0)
+
+
+def test_sort_key_reads_z_and_offsets_alike_and_sorts_junk_oldest():
+    key = object_activity._sort_key
+    assert key("2026-01-01T10:00:00Z") == key("2026-01-01T10:00:00+00:00")
+    assert key("not a date") < key("2026-01-01T10:00:00Z")

@@ -408,3 +408,11 @@ def test_unattributed_record_changes_ignores_entries_outside_window(tmp_path):
     results = deployment_checks.check_unattributed_record_changes(data_dir=data_dir, window_hours=24)
 
     assert [result.status for result in results] == ["ok"]
+
+
+def test_within_window_reads_a_z_stamp_as_utc():
+    cutoff = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    assert deployment_checks._within_window("2026-01-01T10:00:00Z", cutoff)
+    assert not deployment_checks._within_window("2026-01-01T09:59:59Z", cutoff)
+    assert not deployment_checks._within_window("junk", cutoff)
+    assert not deployment_checks._within_window(None, cutoff)

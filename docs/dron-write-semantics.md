@@ -60,8 +60,8 @@ reads it.
 **S6.** A `date` value is whatever the host Python's `date.fromisoformat`
 accepts, a `datetime` value whatever `datetime.fromisoformat` accepts after a
 trailing `Z` is read as `+00:00`. A `datetime` field accepts a date alone; a
-`date` field refuses a time. The compact form `20260101` is accepted on
-Python 3.11 and later and refused on 3.10 ([open question](#open-questions)).
+`date` field refuses a time. The compact form `20260101` is accepted
+([open question](#open-questions)).
 
 ## 2. A create, in order
 
@@ -514,12 +514,12 @@ fix shows up as a test to update together with this page.
     `_age_days`); a `date` `created_at` is stamped with the UTC date
     (`object_records._apply_auto_created_at`). On a server west of UTC, a row created
     in the evening carries tomorrow's date.
-12. **What is a date depends on the Python running the engine (S6).**
+12. **What is a date is whatever `fromisoformat` accepts (S6).**
     `object_records._parse_date` (and `object_permissions._filter_datetime` for
-    filters) use `fromisoformat`, which accepts compact and week forms from
-    Python 3.11 on. The same request is accepted on one supported Python and
-    refused on another. In a filter, a stored compact date is a date on 3.11
-    and later and, on 3.10, a value a date bound cannot judge (S95).
+    filters) use `fromisoformat`, which accepts compact and week forms
+    (`20260101`, `2026-W01-1`) as well as the usual one. A client may store
+    a date its own tools do not read. In a filter, a stored compact date is a
+    date.
 13. **A lifecycle does not bind a create (S27).** The create path
     (`object_records.create_collection_record`) never calls
     `_validate_field_transitions`, in which a blank stored state may move

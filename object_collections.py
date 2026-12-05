@@ -409,10 +409,8 @@ def _iter_record_collections(base_dir: Path | str) -> list[str]:
     if not root.exists() or not root.is_dir():
         return []
 
-    # Not `root.glob(f"*/{RECORDS_FILE}")`: a glob whose last part is a plain
-    # name answers exists() on Python 3.10-3.11 (a dangling records.tsv
-    # symlink is missed) and lexists() on 3.12+ (it is listed). This is
-    # lexists() on every version, which is what is_known_collection asks.
+    # lexists(), so a dangling records.tsv symlink is listed: that is what
+    # is_known_collection asks.
     try:
         with os.scandir(root) as entries:
             found = [

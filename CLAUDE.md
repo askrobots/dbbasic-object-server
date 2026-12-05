@@ -26,6 +26,9 @@ The doctrine stays in AGENTS.md; this is the routine.
    to an interpreter that has the test extras (`pip install -e ".[test]"`).
    The gate refuses a working tree with uncommitted or untracked files; run it
    from a clean `git worktree` at the commit rather than passing `--allow-dirty`.
+   Code may use Python 3.12 features (e.g. `tomllib`, `TaskGroup`/`ExceptionGroup`,
+   PEP 695 generics, `itertools.batched`, full ISO `fromisoformat`), not newer;
+   `tests/test_python_312_compatible.py` guards it.
 3. **CI is the backstop.** GitHub runs 3.12, 3.14 and 3.14t after every push.
    Before the next push, check the previous one is green. A failing run names
    its failing tests as public annotations on the job.

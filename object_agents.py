@@ -251,21 +251,10 @@ def _utc_naive(stamp):
     datetime rather than a string that happens to sort.
     """
     from datetime import datetime, timezone
-    import re
 
     text = _text(stamp)
     if not text:
         return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    # Python 3.10's fromisoformat accepts only 3 or 6 fractional digits,
-    # and writers in the wild emit whatever they emit. Normalizing the
-    # fraction here rather than trusting it is the difference between a
-    # page that works on 3.12 and one that works.
-    match = re.match(r"^(.*?)\.(\d+)(.*)$", text)
-    if match:
-        head, fraction, tail = match.groups()
-        text = f"{head}.{fraction[:6].ljust(6, '0')}{tail}"
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:

@@ -207,11 +207,9 @@ def test_a_dangling_schema_or_records_symlink_still_counts_as_the_listing_counts
 
 
 def test_the_listing_reports_a_dangling_records_symlink_on_every_python(staged):
-    """A glob whose last part is a plain name asks exists() on Python 3.10-3.11
-    and lexists() on 3.12+, so the listing and the lookup disagreed about a
-    dangling records.tsv symlink on the older ones (red CI, invisible on a
-    newer laptop). The listing must say lexists() everywhere, and a records
-    file in a symlinked directory still counts."""
+    """The listing says lexists(), as the lookup does, so a dangling
+    records.tsv symlink is listed, and a records file in a symlinked
+    directory still counts."""
     data_dir, root = staged
     (data_dir / "collections" / "dangling_rows").mkdir()
     os.symlink(data_dir / "missing-target.tsv", data_dir / "collections" / "dangling_rows" / "records.tsv")
