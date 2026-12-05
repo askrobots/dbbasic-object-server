@@ -21,6 +21,12 @@ Commands (the JSON argument is the command's parameters):
   check         {"streams": [...]}       journal chain over the kept range; replay from
                                          every snapshot still in it; read_after says
                                          "gone" for every snapshot pruned past
+  issue_key     {"collections"}          POST /admin/replication/keys; the key (primary)
+  write_key     {"key"}                  store it owner-only at DBBASIC_FOLLOWER_KEY_FILE
+  pull          {"max": n}               object_replication.pull_once until caught up (follower)
+  digests       {"streams"}              each stream's digest as stored, and the journal head
+  status        {}                       object_replication.follower_status (follower)
+  changelog     {"collection"}           the collection's change-log lines
   contents      {"acked", "issued"}      nothing pruned: every write path's entries are
                                          in the journal with the right contents (ids,
                                          actions, values), and no raw token is
@@ -417,6 +423,57 @@ def cmd_contents(args):
     need(not leaked, "raw tokens in the journal: %s" % leaked)
     return {"ok": not problems, "problems": problems[:20], "entries": len(entries),
             "acked": len(args["acked"]), "removed": removed}
+
+
+def cmd_issue_key(args):
+    status, body = call("POST", "/admin/replication/keys",
+                        {"name": "harness-follower", "collections": args["collections"]})
+    if status != 201:
+        return {"ok": False, "status": status, "body": body}
+    return {"ok": True, "key": body["key"], "key_id": body["key_id"]}
+
+
+def cmd_write_key(args):
+    import object_replication
+
+    object_replication.write_key_file(os.environ[object_replication.FOLLOWER_KEY_FILE_ENV],
+                                      args["key"])
+    return {"ok": True}
+
+
+def cmd_pull(args):
+    """Step pull_once until it says there is nothing more (or ``max`` pulls).
+    Returns every summary and the follower status after."""
+    import object_replication
+
+    summaries = []
+    for _n in range(int(args.get("max", 20))):
+        summary = object_replication.pull_once(DATA, force=True)
+        summaries.append(summary)
+        if summary["state"] != "ok" or summary["applied"] == 0:
+            break
+    status = object_replication.follower_status(DATA)
+    return {"ok": True, "summaries": summaries, "status": status,
+            "reseeded": sum(1 for s in summaries if s.get("reseeded"))}
+
+
+def cmd_digests(args):
+    import object_replication_journal as journal
+
+    return {"ok": True, "head": journal.head_seq(DATA) if journal.journal_dir(DATA).is_dir()
+            else 0, "digests": {name: journal.stream_digest(DATA, name)
+                                 for name in args["streams"]}}
+
+
+def cmd_status(args):
+    import object_replication
+
+    return {"ok": True, **object_replication.follower_status(DATA)}
+
+
+def cmd_changelog(args):
+    path = DATA / "record_changes" / args["collection"] / "changes.jsonl"
+    return {"ok": True, "lines": path.read_text().splitlines() if path.exists() else []}
 
 
 COMMANDS = {name[4:]: fn for name, fn in globals().items() if name.startswith("cmd_")}

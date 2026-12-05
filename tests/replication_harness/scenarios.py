@@ -1,6 +1,8 @@
 """The harness scenarios: one function per row of the replication plan's
-section 6 table. Each takes a Cluster and returns (ok, detail). Phase 1 has
-H0 only; S1-S12 arrive with the phases that build what they test."""
+section 6 table. Each takes a Cluster and returns (ok, detail). H0 is
+phase 1's; S1-S4 are phase 4's, with the follower's pull stepped by hand
+(`pull`, object_replication.pull_once through docker exec) instead of by a
+daemon. The rest arrive with the phases that build what they test."""
 
 from __future__ import annotations
 
@@ -207,4 +209,192 @@ def h0(cluster: Cluster) -> tuple[bool, str]:
                   f"{', '.join(n for n, _s in check['gone'])}; tally missed {tally['missed']}")
 
 
-SCENARIOS: dict[str, Callable[[Cluster], tuple[bool, str]]] = {"H0": h0}
+# --- the follower (phase 4) ---------------------------------------------------------------
+
+# What S1-S4 replicate: every collection the fixture creates at install
+# (repl_line_totals exists only after a rollup pass), and the token store.
+FOLLOWED = ["repl_events", "repl_notes", "repl_seeded", "repl_tags", "@device_tokens"]
+RECORDS = "/admin/collections/%s/records"
+
+
+def _pair(cluster: Cluster, primary_env: dict | None = None):
+    """A primary (server and daemon) and a follower (server only: its pull
+    is stepped by the scenario), the fixture package on both, the follower
+    holding a key the primary issued. Returns (primary, follower)."""
+    env = {**BASE_ENV, "DBBASIC_REPLICATION_COLLECTIONS": ",".join(FOLLOWED)}
+    primary = cluster.box("primary", {**env, **(primary_env or {})})
+    primary.up()
+    follower = cluster.box("follower", {
+        **env,
+        "DBBASIC_FOLLOWER_OF": f"http://{primary.server}:8001",
+        "DBBASIC_REPLICATION_ALLOW_HTTP": "true",
+        "DBBASIC_FOLLOWER_KEY_FILE": "/data/state/replication/follower.key",
+    })
+    follower.up(daemon=False)
+    for box in (primary, follower):
+        result = box.inbox("install", {"package": "repl_fixture", "root": "/harness/packages"})
+        if not result.get("ok"):
+            raise AssertionError(f"install on {box.name}: {result}")
+    issued = primary.inbox("issue_key", {"collections": FOLLOWED})
+    if not issued.get("ok"):
+        raise AssertionError(f"issue key: {issued.get('status')} {issued.get('body')}")
+    if not follower.inbox("write_key", {"key": issued["key"]}).get("ok"):
+        raise AssertionError("could not store the key on the follower")
+    return primary, follower
+
+
+def _pull(follower) -> dict:
+    result = follower.inbox("pull", {"max": 50})
+    if not result.get("ok"):
+        raise AssertionError(f"pull: {result.get('error')} {result.get('traceback', '')[-600:]}")
+    return result
+
+
+def _writes(box, prefix: str, count: int, *, body: str = "") -> None:
+    requests = []
+    for n in range(count):
+        record_id = f"{prefix}{n}"
+        requests.append(["POST", RECORDS % "repl_notes",
+                         {"id": record_id, "title": f"t{n}", "body": body}, [201]])
+        if n % 3 == 0:
+            requests.append(["PUT", RECORDS % "repl_notes" + f"/{record_id}",
+                             {"title": f"edited {n}"}, [200]])
+        if n % 5 == 0:
+            requests.append(["POST", RECORDS % "repl_events",
+                             {"id": f"{prefix}e{n}", "created_at": "2026-02-01", "what": "w"},
+                             [201]])
+    for start in range(0, len(requests), 200):
+        result = box.inbox("http", {"requests": requests[start:start + 200]})
+        if not result.get("ok"):
+            raise AssertionError(f"writes on {box.name}: {result.get('failures')}")
+
+
+def _converged(primary, follower) -> str | None:
+    """None when every followed stream's digest is equal and the follower
+    is ok; otherwise what differs."""
+    ours = follower.inbox("digests", {"streams": FOLLOWED})
+    theirs = primary.inbox("digests", {"streams": FOLLOWED})
+    status = follower.inbox("status", {})
+    if status.get("state") != "ok":
+        return f"follower state {status.get('state')}: {status.get('last_error')}"
+    if status.get("seq") != theirs.get("head"):
+        return f"follower at {status.get('seq')}, primary head {theirs.get('head')}"
+    differ = [name for name in FOLLOWED
+              if ours["digests"][name] != theirs["digests"][name]]
+    return f"digests differ: {differ}" if differ else None
+
+
+def s1(cluster: Cluster) -> tuple[bool, str]:
+    """Steady writes with the follower pulling between them: converged, and
+    the follower's change log equals the primary's line for line."""
+    primary, follower = _pair(cluster)
+    first = _pull(follower)
+    for round_no in range(5):
+        _writes(primary, f"r{round_no}-", 30)
+        tokens = primary.inbox("http", {"requests": [
+            ["POST", "/admin/device-tokens", {"name": f"d{round_no}.example.org"}, [201]]]})
+        if not tokens.get("ok"):
+            return False, f"token issue: {tokens.get('failures')}"
+        _pull(follower)
+    problem = _converged(primary, follower)
+    if problem:
+        return False, problem
+    for collection in ("repl_notes", "repl_events"):
+        theirs = primary.inbox("changelog", {"collection": collection})["lines"]
+        ours = follower.inbox("changelog", {"collection": collection})["lines"]
+        if ours != theirs:
+            return False, (f"{collection} change log: follower {len(ours)} lines, "
+                           f"primary {len(theirs)}")
+    status = follower.inbox("status", {})
+    return True, (f"converged at seq {status['seq']} after 5 rounds; reseeds "
+                  f"{status['reseeds']} (the first seed: {first['reseeded']}); change logs equal")
+
+
+def s2(cluster: Cluster) -> tuple[bool, str]:
+    """The follower is down for 300 writes, then pulls: converged without a
+    reseed (state never reseeding)."""
+    primary, follower = _pair(cluster)
+    _writes(primary, "before-", 10)
+    _pull(follower)
+    reseeds = follower.inbox("status", {})["reseeds"]
+    follower.stop()
+    _writes(primary, "down-", 300)
+    follower.start()
+    result = _pull(follower)
+    states = {summary["state"] for summary in result["summaries"]}
+    if result["reseeded"] or result["status"]["reseeds"] != reseeds or "reseeding" in states:
+        return False, f"it reseeded: {result['summaries'][:3]}"
+    problem = _converged(primary, follower)
+    if problem:
+        return False, problem
+    applied = sum(summary["applied"] for summary in result["summaries"])
+    return True, (f"caught up {applied} entries in {len(result['summaries'])} pull(s) with no "
+                  f"reseed; seq {result['status']['seq']}")
+
+
+S3_BOUNDS = {
+    "DBBASIC_REPLICATION_SEGMENT_BYTES": "16384",
+    "DBBASIC_REPLICATION_JOURNAL_MAX_BYTES": "65536",
+    "DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS": "1",
+}
+
+
+def s3(cluster: Cluster) -> tuple[bool, str]:
+    """The follower is down while the primary writes past its 64 KiB journal
+    bound (its daemon prunes every second): one 410, exactly one reseed,
+    converged."""
+    primary, follower = _pair(cluster, S3_BOUNDS)
+    _writes(primary, "before-", 10)
+    _pull(follower)
+    reseeds = follower.inbox("status", {})["reseeds"]
+    follower.stop()
+    _writes(primary, "past-", 400, body="x" * 200)
+    primary.wait(4)  # the daemon's prune pass
+    follower.start()
+    result = _pull(follower)
+    if result["reseeded"] != 1 or result["status"]["reseeds"] != reseeds + 1:
+        return False, f"expected exactly one reseed: {result['summaries'][:3]}"
+    _writes(primary, "after-", 10)
+    _pull(follower)
+    problem = _converged(primary, follower)
+    if problem:
+        return False, problem
+    return True, (f"one reseed after the journal was pruned past the follower; converged at "
+                  f"seq {follower.inbox('status', {})['seq']}")
+
+
+def s4(cluster: Cluster) -> tuple[bool, str]:
+    """A 10 s partition while the primary writes: the follower's pulls are
+    `unreachable`, a write sent to the follower is 409 naming the primary,
+    seconds_since_last_ok grows; after the partition heals it converges."""
+    primary, follower = _pair(cluster)
+    _writes(primary, "before-", 10)
+    _pull(follower)
+    follower.disconnect()
+    started = follower.inbox("status", {})
+    _writes(primary, "cut-", 60)
+    cut = _pull(follower)
+    if cut["summaries"][-1]["state"] != "unreachable":
+        return False, f"while cut off: {cut['summaries'][-1]}"
+    refused = follower.inbox("http", {"requests": [
+        ["POST", RECORDS % "repl_notes", {"id": "on-the-follower"}, [409]],
+        ["POST", "/admin/device-tokens", {"name": "nope.example.org"}, [409]]]})
+    if not refused.get("ok"):
+        return False, f"a follower write was not 409: {refused.get('failures')}"
+    primary.wait(10)
+    later = follower.inbox("status", {})
+    grew = (later.get("seconds_since_last_ok") or 0) - (started.get("seconds_since_last_ok") or 0)
+    if grew < 9:
+        return False, f"seconds_since_last_ok grew by {grew}"
+    follower.connect()
+    _writes(primary, "healed-", 10)
+    _pull(follower)
+    problem = _converged(primary, follower)
+    if problem:
+        return False, problem
+    return True, (f"unreachable while cut off ({cut['status']['last_error']}); follower writes "
+                  f"409; seconds_since_last_ok grew {grew}s; converged after the heal")
+
+
+SCENARIOS: dict[str, Callable[[Cluster], tuple[bool, str]]] = {
+    "H0": h0, "S1": s1, "S2": s2, "S3": s3, "S4": s4}

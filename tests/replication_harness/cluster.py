@@ -102,7 +102,7 @@ class Box:
             args += ["-e", f"{key}={value}"]
         return args
 
-    def up(self) -> None:
+    def up(self, *, daemon: bool = True) -> None:
         for volume in self.volumes:
             self.cluster.sh("volume", "create", "--label", self.cluster.label, volume)
         self.cluster.sh(*self._run_args(self.server), self.cluster.image,
@@ -111,8 +111,24 @@ class Box:
         health = self.inbox("health", {"timeout": 90})
         if not health.get("ok"):
             raise DockerError(f"{self.server} did not become healthy: {health}")
-        self.cluster.sh(*self._run_args(self.daemon), self.cluster.image,
-                        "python", "object_daemon.py")
+        if daemon:
+            self.cluster.sh(*self._run_args(self.daemon), self.cluster.image,
+                            "python", "object_daemon.py")
+
+    def stop(self) -> None:
+        self.cluster.sh("stop", "-t", "5", self.server)
+
+    def start(self) -> None:
+        self.cluster.sh("start", self.server)
+        health = self.inbox("health", {"timeout": 90})
+        if not health.get("ok"):
+            raise DockerError(f"{self.server} did not come back: {health}")
+
+    def disconnect(self) -> None:
+        self.cluster.sh("network", "disconnect", self.cluster.network, self.server)
+
+    def connect(self) -> None:
+        self.cluster.sh("network", "connect", self.cluster.network, self.server)
 
     def inbox(self, command: str, args: dict | None = None, *, container: str | None = None,
               timeout: float = 300) -> dict:
@@ -135,6 +151,9 @@ class Box:
 
     def save_logs(self) -> None:
         for container in (self.server, self.daemon):
+            if not self.cluster.sh("ps", "-aq", "--filter", f"name=^{container}$",
+                                   check=False).stdout.strip():
+                continue
             try:
                 (self.cluster.logs / f"{container}.log").write_text(self.logs_text(container))
             except (OSError, subprocess.SubprocessError):
