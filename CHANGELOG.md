@@ -43,6 +43,20 @@ show the box's role, the primary, how far behind it is in changes and in
 seconds, how long since its last good pull, its state, and any divergence or
 schema mismatch. (1be0211, 47d157f, a6fe52d, 13282ef, f7216c7, ef18308, 4fca180)
 
+A box whose settings and whose replication record disagree about whether it
+is a follower now refuses to start, naming the disagreement, instead of acting
+as a primary: a follower whose daemon had lost `DBBASIC_FOLLOWER_OF` ran every
+scheduled task and handler and sent the same queued email on every poll. A
+promoted box whose settings still name its old primary is refused too. If the
+two come to disagree while the daemon runs, it stops reacting at the next
+poll. The comparison with the primary now also works while the primary is busy
+writing to other collections (it catches up first), a reseed asked for during
+a check is refused with "try again" rather than silently lost, the attention
+item appears once the nav package is installed later, text from the primary can
+no longer write lines of its own into the daemon's log, and the lag in seconds
+keeps growing while the primary cannot be reached. (d7a8e8a, e73d583, d797fcc,
+c9c6125, aedaaa3, 59b6733)
+
 The replication test harness now runs the follower's real daemon, and adds
 three scenarios: the primary killed in the middle of writes and restarted, a
 row edited by hand on the follower, and a wrong key or a differing schema.
