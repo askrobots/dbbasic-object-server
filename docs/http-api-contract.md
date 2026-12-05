@@ -3149,9 +3149,8 @@ On a primary:
 replicates. Entries `oldest_seq` to `head_seq` can still be pulled. The admin
 token also gets `journal_bytes`, the size of the whole journal on disk. On a
 box whose role is `follower` or `fenced` the answer is `status`, `role`,
-`epoch` and `primary` (a URL or `null`); the follower's own progress is in its
-`follower.json` ([Running a follower](#running-a-follower)) until the daemon
-runs the pull.
+`epoch` and `primary` (a URL or `null`); the follower's own progress is on
+`GET /admin/replication` ([Running a follower](#running-a-follower)).
 
 A key that can read nothing on this box (none of its collections is
 replicated here) gets `status`, `role` and `epoch` only, whatever the role.
@@ -3205,9 +3204,10 @@ needs the primary's packages); a seed for a followed collection is skipped
 **The pull.** One pull seeds every followed collection from a snapshot when it
 has no position, then asks for changes until there are no more, storing each
 entry as the contract above says and writing its position after every entry. A
-pull is `object_replication.pull_once(<data dir>)`; for now it is stepped by
-hand or by a script (the daemon will run it on a timer); one runs at a time on a
-box, and a second started meanwhile does nothing. Its state is in
+pull is `object_replication.pull_once(<data dir>)`. The daemon runs it (see
+"The daemon on a follower" below); it can also be stepped by hand or by a
+script. One runs at a time on a box, and a second started meanwhile does
+nothing. Its state is in
 `<data dir>/replication/follower.json` (owner-only; never the key):
 
 | `state` | Meaning | What happens next |
@@ -3280,6 +3280,74 @@ revoked on the follower is never made active again by an entry (except one
 undoing the primary's own unfinished revoke) or by a reseed. A reseed replaces
 the followed collections' rows; it does not copy the change log, which carries
 on from the entries applied after it.
+
+**The daemon on a follower.** `python object_daemon.py` on a follower runs
+only: its heartbeat, the pull, the digest pass and the rate-limit cleanup. It
+skips the scheduler, the queue, events, change dispatch, auto-transitions,
+rollups, materializations, notifications, mail, connectors, compaction, the
+journal prune, the retention passes, scheduled backups and the attention
+providers: those run on the primary, and their results arrive as entries (run
+here too, each would happen twice). Its boot banner and `GET /daemon/status`
+(`daemon.reactions.follower`) say `follower: reactions off`; there the only
+reaction problem reported is `daemon_not_running`. The pull honours the
+backoff above and, while the primary says `has_more`, asks again at once.
+
+**The digest pass.** Every `DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS`
+(default 300), and when the follower is idle after catching up (a pull stored
+entries and a later one found nothing new; at most every 30 seconds), the
+daemon asks the primary for its [digest](#digest) and compares each followed
+stream whose copy here is exactly the one that digest describes: the
+primary's `seq` for it is at or below this box's position, and nothing was
+stored here for that stream after it. The others are skipped (a copy a step
+behind or ahead is not a divergence). A difference is a divergence even when
+no entry will ever touch the row (a hand edit, a bad disk): the state becomes
+`diverged` with `divergence.kind` `digest` and both hashes, a `replication`
+ops-log row is written, and nothing is overwritten. Only while the state is
+`ok`.
+
+**One attention item per divergence.** While the pull is stopped (`diverged`
+or `schema_mismatch`) the follower holds one attention item,
+`replication_follower` (severity `urgent`, linking to `/admin/replication`),
+written once when the divergence is recorded and removed when the pull is `ok`
+again. It needs the `app-nav` package's `attention_counts` collection; it is
+shown to admins only.
+
+```http
+GET /admin/replication
+Authorization: Token <admin token>
+```
+
+Admin only, and routed only with replication on. On a follower:
+
+```json
+{
+  "status": "ok",
+  "replication": {
+    "role": "follower", "epoch": 3, "primary": "https://primary.example",
+    "follower": true, "collections": ["customers", "orders"],
+    "state": "diverged", "seq": 5120, "primary_head_seq": 5124,
+    "lag_entries": 4, "lag_seconds": 40, "seconds_since_last_ok": 12,
+    "last_ok_at": "2026-12-05T10:00:00Z", "last_applied_at": "2026-12-05T09:59:58Z",
+    "next_attempt_in": null, "failures": 0, "reseeds": 1, "last_error": "diverged at entry 5121",
+    "divergence": {"seq": 5121, "stream": "orders", "id": "o-17", "kind": "record",
+                   "expected_rev": "<hash>", "local_rev": "<hash>", "at": "2026-12-05T10:00:00Z"},
+    "schema_mismatch": null,
+    "last_digest_at": "2026-12-05T09:58:00Z",
+    "last_digest": {"compared": ["customers", "orders"], "skipped": {}, "diverged": null}
+  }
+}
+```
+
+Lag is as of the last good pull: `lag_entries` is the primary's head then
+minus this box's position; `lag_seconds` is `0` when that pull caught up, else
+the seconds since the last pull that did (`null` if none has).
+`seconds_since_last_ok` says how old that is. `divergence` is set while the
+state is `diverged`, `schema_mismatch` (the same shape, `kind` `schema`) while
+it is `schema_mismatch`. On a primary the answer is `role`, `epoch`,
+`primary` (`null`), `follower` (`false`), `collections`, `head_seq`,
+`oldest_seq` and `journal_bytes`. `GET /admin/ops` carries the same object
+under `replication` on a follower (beside any `warnings`); on a primary it is
+unchanged.
 
 ## Collections
 
