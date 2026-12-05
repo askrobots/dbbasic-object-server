@@ -53,6 +53,31 @@ daemon does not pull on a timer yet; `docs/http-api-contract.md` "Running a
 follower" says how to run it and what each state means. (7ea6f76, b760384,
 3e956df)
 
+After review, a follower is harder to hurt:
+
+- A box that already holds rows in a collection it would follow is not made a
+  follower, because the first copy would replace them; it says so and replaces
+  nothing. Set `DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA=1` to allow it. (6bd0124)
+- A malformed or oversized answer from the primary can no longer crash a pull
+  or eat memory: answers are measured before they are read, large changes are
+  fetched one at a time, and anything unexpected is saved as a state with a
+  retry. (e87874b)
+- After a power cut a follower's position is never ahead of its data. (b73a6cc,
+  c65eef2)
+- Proxy settings in the environment are ignored, so the key goes only to the
+  primary; each request has an overall time limit; the key file must belong to
+  the user the server runs as; a "create" from the primary can never overwrite
+  an existing row. (46156d1)
+- The follower checks on every pull that its schemas match the primary's, and
+  stops if a package was upgraded on only one box. (46156d1)
+- Device tokens on a follower stop working (503, try again) while its copy of
+  the token list may be out of date: before its first copy, when it has
+  stopped, or after `DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS` (default 900)
+  without a good pull. So a token revoked on the primary cannot keep working on
+  a follower that has lost touch. A token the name-ownership check would revoke
+  on a follower is now refused 401 instead of 409. (46156d1, eabcdcb)
+- The test harness no longer passes the key on a command line. (d8d4f62)
+
 ### A second box can now pull a copy of your data, with a key that can do nothing else
 
 The next piece of warm-standby replication. It is off unless
