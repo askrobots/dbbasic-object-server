@@ -174,8 +174,9 @@ Who may call them:
   token issued first belongs to no user. Another user's name is not listed,
   revoking it is the same 404 as a name with no token, and issuing for it is
   403. (Issuing for a free name claims it, so that 403 does say the name is
-  taken.) Ownership will move to app-dns's `dns_names` collection; the check
-  is one function, `_may_manage_device_name` in `object_server.py`.
+  taken.) With `DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names` ownership comes from the
+  `dns_names` collection instead (see below); the check is one function,
+  `_may_manage_device_name` in `object_server.py`.
 - **A device token: never**, valid or not (403).
 
 **First-issuer ownership is temporary, and off by default.** It stands in
@@ -191,6 +192,53 @@ Every issue and revoke is an `auth` ops row: `device_token_issued` or
 `device_token_revoked`, with `identifier` the name, `user_id` who did it
 (`admin_token` for the token), the time, and `label` `hash=<8 hex>` (and
 `revoked=<8 hex>` when an issue rotated an older token out).
+
+## Name ownership from dns_names
+
+`DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names` makes the DNS app's `dns_names`
+collection decide who owns a device name. It is off by default: a server
+without the DNS app behaves exactly as described above. The collection's
+contract is two fields: `fqdn` (unique, stored lowercase without a trailing
+dot) and `owner_id` (a user id as text; empty means unassigned). Names are
+normalised as for a token before they are compared. Any other non-empty value
+of the setting is refused at startup, and read as ON until then.
+
+With the mode on:
+
+- **Managing.** `_may_manage_device_name` is the one decision. A signed-in
+  user may issue, rotate and revoke a name only when a `dns_names` row exists
+  for it and its `owner_id` is non-empty and equals their user id. This
+  replaces both `DBBASIC_DEVICE_TOKENS_USER_ISSUE` and first-issuer
+  ownership. A user's `GET /admin/device-tokens` lists only names whose row
+  they own. The admin gate may list and revoke any name, but issuing needs a
+  row (otherwise 404 saying so; a malformed name is still 400).
+- **One refusal.** For a signed-in user, an unknown name, someone else's, an
+  unassigned one, a malformed one and a name with no token to revoke all get
+  the same `404` and the same body (`No such device name`) on issue and
+  revoke, so names cannot be probed. The per-user cap
+  (`DBBASIC_DEVICE_TOKENS_PER_USER`) still applies, to names the user owns.
+- **Every authentication.** `_device_token_may_authenticate` also requires the
+  row to exist, and, for a token a user issued, its `owner_id` to still equal
+  that user. A token the admin issued needs only the row, so it keeps working
+  when an owner is assigned or changed. A token that fails is refused exactly
+  as a revoked one (401 `device_token_invalid`, counted toward the per-IP
+  failure limit), marked revoked in the store, and logged as a
+  `device_token_revoked` ops row with `label` `reason=dns_names_row_gone` or
+  `reason=dns_names_owner_changed`. A token records who issued it, not the
+  name's first issuer, while the mode is on. The check is done once per
+  request, with one lookup in `dns_names` through the normal records path:
+  an indexed read validated against the file on every call, so a deleted or
+  reassigned row is seen on the next request with nothing to invalidate.
+- **Fail closed.** If `dns_names` cannot be read (missing collection, damaged
+  file, an I/O error, two rows for one fqdn) every management call and every
+  device-token request is refused with 503 (`dns_names_unavailable`, or the
+  identity-store 503 for a device request), and a `dns_names_unreadable` ops
+  row (at most one a minute per place) names the error class. A token is not
+  marked revoked on a failed read.
+- **Sweep.** At server start with the mode on, every active token whose name
+  has no row, or whose user owner no longer matches, is revoked, each with
+  the `device_token_revoked` row above. It is idempotent and runs at every
+  start; if `dns_names` cannot be read it revokes nothing.
 
 ## Storage
 
