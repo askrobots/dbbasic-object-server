@@ -980,6 +980,20 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
             await _send_request_too_large(send, exc)
             return
 
+        # Replication (off unless DBBASIC_ENABLE_REPLICATION): with it off
+        # the routes do not exist and the path is routed as it always was.
+        # First in the chain, and the ONLY place a request that was let in
+        # with a replication key can go: no route added above or below can
+        # ever be reached with one.
+        if object_replication_journal.enabled() and path.startswith(
+                http_api_contract.REPLICATION_PREFIX):
+            await _handle_replication(
+                send, method, path.removeprefix(http_api_contract.REPLICATION_PREFIX),
+                query, headers)
+            return
+        if _REQUEST_REPLICATION_KEY.get() is not None:  # not reachable; fail closed
+            raise ReplicationKeyRefused(401)
+
         if path == http_api_contract.MCP_PATH:
             await _handle_mcp(send, method, body, headers)
             return
@@ -1330,15 +1344,8 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
             )
             return
 
-        # Replication (off unless DBBASIC_ENABLE_REPLICATION): with it off
-        # none of these routes exists and the path is routed as it always was.
+        # The replication key admin routes (off unless DBBASIC_ENABLE_REPLICATION).
         if object_replication_journal.enabled():
-            if path.startswith(http_api_contract.REPLICATION_PREFIX):
-                await _handle_replication(
-                    send, method, path.removeprefix(http_api_contract.REPLICATION_PREFIX),
-                    query, headers)
-                return
-
             if path == http_api_contract.ADMIN_REPLICATION_KEYS_PATH:
                 await _handle_admin_replication_keys(send, method, None, body, headers)
                 return

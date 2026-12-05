@@ -668,6 +668,26 @@ def test_the_second_line_holds_without_the_entry_check(box, monkeypatch):
     assert lookups == [] and source.calls == []
 
 
+def test_a_request_let_in_with_a_key_can_reach_no_other_handler(box, monkeypatch):
+    """Structural, not by listing routes: once the entry check has accepted
+    a key, the request goes to the replication handler or is refused. Here
+    the entry check is made to accept the key on other paths (as a routing
+    bug might), and nothing else runs."""
+    key = key_for("notes")
+    real = object_server._replication_key_entry_check
+
+    def lenient(headers, path):
+        return real(headers, "/replication/status")
+
+    monkeypatch.setattr(object_server, "_replication_key_entry_check", lenient)
+    for method, path in OTHER_ROUTES:
+        if path == "/health":
+            continue  # answered before the limiter; reads no credential
+        status, _, raw = raw_request(path, method=method, headers=bearer(key), body=b"{}")
+        assert status == 401 and json.loads(raw)["code"] == "replication_key_invalid", path
+    assert get("status", key)[0] == 200
+
+
 def test_an_admin_token_that_looks_like_a_key_is_the_admin_and_not_a_key(box, monkeypatch):
     admin = "drk_" + "a" * 32
     monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", admin)
