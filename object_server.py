@@ -1354,6 +1354,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
 
         # The replication key admin routes (off unless DBBASIC_ENABLE_REPLICATION).
         if object_replication_journal.enabled():
+            if path == http_api_contract.ADMIN_REPLICATION_PATH:
+                await _handle_admin_replication(send, method, headers)
+                return
+
             if path == http_api_contract.ADMIN_REPLICATION_KEYS_PATH:
                 await _handle_admin_replication_keys(send, method, None, body, headers)
                 return
@@ -14888,7 +14892,39 @@ async def _handle_admin_ops(
         # A collection named in DBBASIC_REPLICATION_COLLECTIONS that does not
         # exist: derived on each request, so it goes once the collection does.
         payload["replication"] = {"warnings": replication_warnings}
+    if object_replication_journal.enabled() and object_replication.configured():
+        # A follower's panel: where it is against its primary, and why it
+        # stopped if it did. Only on a follower (and behind this route's
+        # admin gate): elsewhere the answer is what it always was.
+        payload["replication"] = {**_replication_admin_status(),
+                                  **payload.get("replication", {})}
     await _send_json(send, payload)
+
+
+def _replication_admin_status() -> dict[str, Any]:
+    """object_replication.admin_status for this box; never raises (a status
+    page that fails would hide what it exists to show)."""
+    try:
+        return object_replication.admin_status(_data_dir())
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"replication status could not be read ({type(exc).__name__})"}
+
+
+async def _handle_admin_replication(send, method: str, headers: dict[str, str]) -> None:
+    """GET /admin/replication: this box's replication role and, on a
+    follower, its lag, last good pull, state and divergence. Admin only, as
+    every /admin route: the divergence names a record and its revs. Routed
+    only with replication on."""
+    if method != "GET":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    gate_error = _admin_token_gate_error(headers, f"Replication status requires {ADMIN_TOKEN_ENV}.")
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+    answer = await asyncio.to_thread(_replication_admin_status)
+    await _send_json(send, {"status": "ok", "replication": answer})
 
 
 BACKUP_SCHEDULE_ENV = "DBBASIC_BACKUP_SCHEDULE"

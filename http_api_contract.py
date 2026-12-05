@@ -43,6 +43,7 @@ REPLICATION_CHANGES_PATH = "/replication/changes"
 REPLICATION_SNAPSHOT_PATH = "/replication/snapshot"
 REPLICATION_DIGEST_PATH = "/replication/digest"
 REPLICATION_STATUS_PATH = "/replication/status"
+ADMIN_REPLICATION_PATH = "/admin/replication"
 ADMIN_REPLICATION_KEYS_PATH = "/admin/replication/keys"
 ADMIN_REPLICATION_KEY_PATH = "/admin/replication/keys/{key_id}"
 COLLECTIONS_PATH = "/collections"
@@ -218,6 +219,7 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
         {"status", "key_id", "name", "collections", "created_at", "last_used_at", "revoked_at",
          "key"}
     ),
+    "admin_replication": frozenset({"status", "replication"}),
     "replication_key_list": frozenset({"status", "keys", "count"}),
     "replication_key": frozenset(
         {"key_id", "name", "collections", "created_at", "last_used_at", "revoked_at"}
