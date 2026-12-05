@@ -194,10 +194,28 @@ def normalize_name(name: object) -> str:
         raise InvalidDeviceTokenError("name must be a fully qualified domain name (at least two labels)")
     for label in labels:
         if not _LABEL_RE.fullmatch(label):
-            raise InvalidDeviceTokenError("name is not a valid domain name")
+            raise InvalidDeviceTokenError(_label_problem(label))
         if label.startswith("xn--") and not _valid_a_label(label):
             raise InvalidDeviceTokenError(f"name has a label that is not valid punycode: {label}")
     return ascii_name
+
+
+MAX_LABEL_LENGTH = 63
+_LABEL_RULE = (f"a label (the text between dots) is 1 to {MAX_LABEL_LENGTH} characters of a-z, 0-9 "
+               "and hyphens, and does not start or end with a hyphen")
+
+
+def _label_problem(label: str) -> str:
+    """Which label of a name is refused, and the rule it breaks. The answer
+    used to be "name is not a valid domain name" for every case, which told
+    the owner of a 70-character label neither which part nor what length."""
+    if not label:
+        return f"name has an empty label (two dots together, or a dot at the start); {_LABEL_RULE}"
+    shown = label if len(label) <= 24 else f"{label[:24]}..."
+    if len(label) > MAX_LABEL_LENGTH:
+        return (f"name has a label that is too long: {shown!r} is {len(label)} characters; "
+                f"{_LABEL_RULE}")
+    return f"name has a label that is not valid: {shown!r}; {_LABEL_RULE}"
 
 
 def _valid_a_label(label: str) -> bool:

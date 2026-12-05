@@ -253,6 +253,27 @@ def test_rotation_kills_the_old_token(box, tmp_path):
     assert runs(tmp_path) == 1
 
 
+def test_an_oversize_label_is_400_naming_the_label_its_length_and_the_rule(box, tmp_path):
+    """Found by a simulation: the 400 for a 70-character label said only
+    "name is not a valid domain name": not which label, not what length."""
+    status, payload = issue("b" * 70 + ".example.test")
+    assert status == 400
+    assert "label that is too long" in payload["error"] and "is 70 characters" in payload["error"]
+    assert "1 to 63 characters" in payload["error"] and "'bbbb" in payload["error"]
+    assert "b" * 30 not in payload["error"]  # the label is shown cut short
+
+
+@pytest.mark.parametrize("bad, said", [
+    ("den..example.net", "an empty label"),
+    ("-den.example.net", "not valid: '-den'"),
+    ("den_x.example.net", "not valid: 'den_x'"),
+])
+def test_a_refused_label_is_named_with_the_rule(bad, said):
+    with pytest.raises(object_device_tokens.InvalidDeviceTokenError) as caught:
+        object_device_tokens.normalize_name(bad)
+    assert said in str(caught.value) and "does not start or end with a hyphen" in str(caught.value)
+
+
 def test_a_unicode_name_is_400_asking_for_the_a_label(box, tmp_path):
     status, payload = issue("stra\u00dfe.de")
     assert status == 400 and "xn--" in payload["error"]
