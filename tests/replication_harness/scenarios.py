@@ -22,8 +22,8 @@ BASE_ENV = {
     "DBBASIC_ENABLE_SOURCE_WRITES": "true",
 }
 
-# H0 runs with a small journal bound, so segments rotate and the daemon's
-# prune pass deletes old ones while the writes go on.
+# H0's second stage runs with a small journal bound, so segments rotate and
+# the daemon's prune pass deletes old ones while the writes go on.
 H0_BOUNDS = {
     "DBBASIC_REPLICATION_SEGMENT_BYTES": "16384",
     "DBBASIC_REPLICATION_JOURNAL_MAX_BYTES": "65536",
@@ -48,18 +48,10 @@ def _snap(box, name: str) -> dict:
     return result
 
 
-def h0(cluster: Cluster) -> tuple[bool, str]:
-    """Every write path of section 2 on one box, device tokens included,
-    with a journal bound small enough that segments rotate and the daemon
-    prunes during the run. Snapshots are taken (exactly, under every
-    stream's lock) along the way. At the end, for every snapshot still in
-    the kept range, the journal replayed from it equals the live digest of
-    every stream; for every one pruned past, read_after says "gone". The
-    kept range is gapless with an unbroken chain, and the tripwire never
-    fired."""
-    box = cluster.box("h0", {**BASE_ENV, **H0_BOUNDS})
-    box.up()
-    steps: list = []
+def _write_paths(box, steps: list) -> dict:
+    """Every write path of section 2, device tokens included, with exact
+    snapshots along the way. Returns the concurrent writers' acked ops and
+    the raw tokens issued."""
     _snap(box, "s0-empty")
     records = "/admin/collections/%s/records"
     # Row 10: a package seed into a fresh collection (and the schemas).
@@ -124,49 +116,95 @@ def h0(cluster: Cluster) -> tuple[bool, str]:
     _snap(box, "s4-sandbox")
     # Rows 13-14: device tokens issued, rotated and revoked over HTTP.
     tokens = "/admin/device-tokens"
-    _step(box, "device tokens", "http", {"requests": [
+    issued = _step(box, "device tokens", "http", {"requests": [
         ["POST", tokens, {"name": "home.example.org"}, [201]],
         ["POST", tokens, {"name": "office.example.org"}, [201]],
         ["POST", tokens, {"name": "home.example.org"}, [201]],
         ["DELETE", tokens + "/office.example.org", None, [200]],
     ]}, steps)
     _snap(box, "s5-tokens")
-    _step(box, "writes after the last snapshot", "http", {"requests": [
+    last = _step(box, "writes after the last snapshot", "http", {"requests": [
         ["PUT", records % "repl_notes" + "/n1", {"body": "last"}, [200]],
         ["POST", tokens, {"name": "spare.example.org"}, [201]],
     ]}, steps)
-    # Give the daemon's prune pass (every second) time to catch up.
-    box.wait(3)
-    # The replay proof, over every kept range.
-    check = _step(box, "replay from each kept snapshot", "check", {"streams": STREAMS}, steps)
-    tally = box.inbox("tally", {})
+    return {"acked": writers["acked_ops"], "issued": issued["issued"] + last["issued"]}
+
+
+def _finish(box, check: dict, tally: dict) -> str | None:
+    """What both stages require; the failure, or None."""
     box.save_logs()
     logs = box.logs_text(box.server) + box.logs_text(box.daemon)
-    tripped = "UnjournalledWriteError" in logs or "JournalLockOrderError" in logs
-    if tripped:
-        return False, "the tripwire or the lock-order check fired; see the box logs"
-    if "Replication journal pruned" not in box.logs_text(box.daemon):
-        return False, "the daemon's prune pass never deleted a segment"
-    if not check["gone"]:
-        return False, f"no snapshot was pruned past: {check['bounds']}"
+    if "UnjournalledWriteError" in logs or "JournalLockOrderError" in logs:
+        return "the tripwire or the lock-order check fired; see the box logs"
     kinds = tally["kinds"]
     expected = (["record/" + name for name in REPLICATED] + ["prune/repl_events"]
                 + ["device_token/@device_tokens"])
     missing = [key for key in expected if not kinds.get(key)]
     if missing:
-        return False, f"no journal entries for {missing}: {kinds}"
+        return f"no journal entries for {missing}: {kinds}"
     if kinds.get("record/repl_seeded") != 3:
-        return False, f"the seed did not journal one create per row: {kinds}"
+        return f"the seed did not journal one create per row: {kinds}"
     if kinds.get("device_token/@device_tokens") != 6:
-        return False, f"tokens: expected 6 device_token entries (2 for each rotation): {kinds}"
+        return f"tokens: expected 6 device_token entries (2 for each rotation): {kinds}"
+    return None
+
+
+def h0(cluster: Cluster) -> tuple[bool, str]:
+    """Two stages, two boxes.
+
+    Unbounded: every write path of section 2 (device tokens included) on a
+    box whose journal is never pruned. The whole journal, gapless from entry
+    1, replays from EMPTY (and from every snapshot) to every stream's live
+    digest, and each write path's entries are checked by content: every
+    acked concurrent write, the seed rows, the import, the ids the
+    retention prune removed, the sandboxed object's writes, the tokens
+    (and no raw token anywhere in the journal).
+
+    Bounded: the same writes with segments small enough to rotate and a
+    daemon pruning every second. For every snapshot still in the kept range
+    the replay equals the live digests; for every one pruned past,
+    read_after says "gone". In both, the chain is unbroken and the tripwire
+    never fired."""
+    steps: list = []
+    # Stage 1: unbounded.
+    box = cluster.box("h0", dict(BASE_ENV))
+    box.up()
+    done = _write_paths(box, steps)
+    check = _step(box, "replay from empty and each snapshot", "check", {"streams": STREAMS},
+                  steps)
+    contents = box.inbox("contents", done)
+    tally = box.inbox("tally", {})
+    failure = _finish(box, check, tally)
+    if failure:
+        return False, "unbounded: " + failure
+    if not contents.get("ok"):
+        return False, f"unbounded: entry contents: {contents.get('problems') or contents}"
+    if check["gone"] or ["empty", 0] not in check["kept"] or tally["missed"]:
+        return False, f"unbounded: not replayed whole from empty: {check['kept']} {check['gone']}"
+    unbounded = (f"unbounded: head {check['chain']['head_seq']}, replayed equal from "
+                 f"{', '.join(n for n, _s in check['kept'])}; {contents['entries']} entries "
+                 f"checked, {contents['acked']} concurrent acks, prune removed "
+                 f"{','.join(contents['removed'])}")
+    # Stage 2: bounded.
+    box = cluster.box("h0-bounded", {**BASE_ENV, **H0_BOUNDS})
+    box.up()
+    _write_paths(box, steps)
+    box.wait(3)  # the daemon's prune pass (every second) catches up
+    check = _step(box, "replay from each kept snapshot", "check", {"streams": STREAMS}, steps)
+    tally = box.inbox("tally", {})
+    failure = _finish(box, check, tally)
+    if failure:
+        return False, "bounded: " + failure
+    if "Replication journal pruned" not in box.logs_text(box.daemon):
+        return False, "bounded: the daemon's prune pass never deleted a segment"
+    if not check["gone"]:
+        return False, f"bounded: no snapshot was pruned past: {check['bounds']}"
     chain, bounds = check["chain"], check["bounds"]
-    return True, (f"head {chain['head_seq']}, kept {bounds['oldest_seq']}..{bounds['head_seq']} "
-                  f"in {bounds['segments']} segments ({bounds['bytes']} bytes), epoch {chain['epoch']}; "
-                  f"replayed equal from {', '.join(n for n, _s in check['kept'])}; "
-                  f"gone: {', '.join(n for n, _s in check['gone'])}; "
-                  f"{writers['acked']} concurrent acks, {len(STREAMS)} streams; "
-                  f"tally missed {tally['missed']}; "
-                  f"by kind: {', '.join(f'{k}={v}' for k, v in sorted(kinds.items()))}")
+    return True, (f"{unbounded}. bounded: head {chain['head_seq']}, kept "
+                  f"{bounds['oldest_seq']}..{bounds['head_seq']} in {bounds['segments']} "
+                  f"segments ({bounds['bytes']} bytes); replayed equal from "
+                  f"{', '.join(n for n, _s in check['kept'])}; gone: "
+                  f"{', '.join(n for n, _s in check['gone'])}; tally missed {tally['missed']}")
 
 
 SCENARIOS: dict[str, Callable[[Cluster], tuple[bool, str]]] = {"H0": h0}

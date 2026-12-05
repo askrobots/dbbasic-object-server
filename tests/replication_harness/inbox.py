@@ -21,6 +21,9 @@ Commands (the JSON argument is the command's parameters):
   check         {"streams": [...]}       journal chain over the kept range; replay from
                                          every snapshot still in it; read_after says
                                          "gone" for every snapshot pruned past
+  contents      {"acked", "issued"}      nothing pruned: every write path's entries are
+                                         in the journal with the right contents (ids,
+                                         actions, values), and no raw token is
 """
 
 from __future__ import annotations
@@ -76,12 +79,16 @@ def cmd_health(args):
 def cmd_http(args):
     failures = []
     answers = []
+    issued = []  # raw device tokens, so `contents` can prove none reached the journal
     for method, path, body, ok in args["requests"]:
         status, parsed = call(method, path, body)
         answers.append([method, path, status])
         if status not in ok:
             failures.append([method, path, status, parsed])
-    return {"ok": not failures, "answers": answers, "failures": failures[:10]}
+        token = parsed.get("token") if isinstance(parsed, dict) else None
+        if isinstance(token, str) and token:
+            issued.append(token)
+    return {"ok": not failures, "answers": answers, "failures": failures[:10], "issued": issued}
 
 
 def cmd_writers(args):
@@ -113,7 +120,8 @@ def cmd_writers(args):
         worker.start()
     for worker in workers:
         worker.join()
-    return {"ok": not failures, "acked": len(acked), "failures": failures[:10]}
+    return {"ok": not failures, "acked": len(acked), "acked_ops": acked,
+            "failures": failures[:10]}
 
 
 def cmd_install(args):
@@ -299,6 +307,116 @@ def cmd_check(args):
     return {"ok": bool(ok), "chain": chain, "bounds": bounds, "gapless": gapless,
             "kept": kept, "gone": gone, "mismatched": mismatched, "errors": errors[:5],
             "empty": empty, "counts": {s: d["count"] for s, d in live.items()}}
+
+
+def _net(entries, stream):
+    """Per record id, the entries of ``stream`` that stand: batches that a
+    compensation undid are dropped with it."""
+    undone = set()
+    for entry in entries:
+        if entry["stream"] == stream and entry["body"].get("compensates"):
+            undone.add(entry["body"]["compensates"])
+    import object_replication_journal as journal
+
+    kept = []
+    for entry in entries:
+        if entry["stream"] != stream or entry["body"].get("compensates"):
+            continue
+        first, _last = journal.batch_span(entry)
+        if entry["seq"] not in undone and first not in undone:
+            kept.append(entry)
+    return kept
+
+
+def _actions(entries, stream):
+    out = {}
+    for entry in _net(entries, stream):
+        body = entry["body"]
+        if entry["kind"] == "record":
+            out.setdefault(body["id"], []).append(
+                (body["action"], body.get("after") or {}))
+        elif entry["kind"] == "prune":
+            for record_id, _rev in body.get("removed") or []:
+                out.setdefault(record_id, []).append(("prune", {}))
+    return out
+
+
+def cmd_contents(args):
+    """With nothing pruned, check what each write path journalled, entry by
+    entry, against what the driver did and what the files hold."""
+    import object_records
+    import object_replication_journal as journal
+
+    problems = []
+
+    def need(condition, what):
+        if not condition:
+            problems.append(what)
+
+    bounds = journal.bounds(DATA)
+    need(bounds["oldest_seq"] == 1, "something was pruned: %s" % bounds)
+    entries = [entry for _line, entry in journal.read_entries(DATA)]
+    need([e["seq"] for e in entries] == list(range(1, bounds["head_seq"] + 1)), "not gapless")
+    notes = _actions(entries, "repl_notes")
+    # HTTP rows 1-3.
+    need([a for a, _ in notes.get("n1", [])][:2] == ["create", "update"], "n1: %s" % notes.get("n1"))
+    need(any(after.get("body") == "edited" for _a, after in notes.get("n1", [])), "n1 edit body")
+    need([a for a, _ in notes.get("n2", [])] == ["create", "delete"], "n2: %s" % notes.get("n2"))
+    # Every acked concurrent write, once each.
+    for method, record_id in args["acked"]:
+        want = {"POST": "create", "PUT": "update"}[method]
+        got = [a for a, _ in notes.get(record_id, [])]
+        need(got.count(want) == 1, "writer %s %s journalled as %s" % (method, record_id, got))
+    # The sandboxed object's writes.
+    for record_id in ("sb1", "sb2"):
+        got = notes.get(record_id, [])
+        need(len(got) == 1 and got[0][0] == "create" and got[0][1].get("writer") == "sandbox",
+             "sandbox %s: %s" % (record_id, got))
+    tags = _actions(entries, "repl_tags")
+    need([a for a, _ in tags.get("t1", [])] == ["create"], "t1: %s" % tags.get("t1"))
+    need("t2" not in tags, "the refused duplicate t2 was journalled: %s" % tags.get("t2"))
+    lines = _actions(entries, "repl_lines")
+    need(sorted(lines) == ["l%d" % n for n in range(6)], "lines: %s" % sorted(lines))
+    need(any(after.get("amount_cents") == "999" for _a, after in lines.get("l0", [])), "l0 999")
+    need([a for a, _ in lines.get("l1", [])][-1:] == ["delete"], "l1: %s" % lines.get("l1"))
+    # Seed (row 10): one create per seed row, with its values.
+    seeded = _actions(entries, "repl_seeded")
+    need(sorted(seeded) == ["s1", "s2", "s3"], "seeded: %s" % sorted(seeded))
+    need(seeded.get("s1", [("", {})])[0][1].get("name") == "First seeded row", "s1 values")
+    # Import (row 7): creates, then an update of m0.
+    imported = _actions(entries, "repl_imported")
+    need(sorted(imported) == ["m%d" % n for n in range(5)], "imported: %s" % sorted(imported))
+    need([a for a, _ in imported.get("m0", [])] == ["create", "update"]
+         and imported["m0"][-1][1].get("name") == "imported again", "m0: %s" % imported.get("m0"))
+    # Retention prune (row 8): the ids it removed are exactly the events gone.
+    events = _actions(entries, "repl_events")
+    removed = sorted(i for i, acts in events.items() if ("prune", {}) in acts)
+    need(removed, "the retention prune journalled no removed ids")
+    for record_id in ["e%d" % n for n in range(12)]:
+        try:
+            live = object_records.get_collection_record("repl_events", record_id, base_dir=DATA)
+        except object_records.RecordNotFoundError:
+            live = None
+        need((live is None) == (record_id in removed),
+             "%s: live=%s, removed=%s" % (record_id, live is not None, record_id in removed))
+    # Rollups (row 6) and recompute (row 5): one total per invoice.
+    totals = _actions(entries, "repl_line_totals")
+    need(len(totals) == 2, "line totals: %s" % sorted(totals))
+    # Device tokens (rows 13-14): names, a rotation, a revocation; no secret.
+    rows = [e["body"] for e in _net(entries, "@device_tokens")]
+    names = sorted({(b.get("row") or b.get("before") or {}).get("name") for b in rows})
+    need(names == ["home.example.org", "office.example.org", "spare.example.org"],
+         "token names: %s" % names)
+    need(any((b.get("row") or {}).get("name") == "office.example.org"
+             and (b.get("row") or {}).get("revoked_at") for b in rows), "office not revoked")
+    need(all("last_used_at" not in (b.get("row") or {}) for b in rows), "last_used_at journalled")
+    raw = b"".join(p.read_bytes() for p in sorted(journal.journal_dir(DATA).iterdir())
+                   if p.suffix == ".jsonl")
+    need(len(args["issued"]) == 4, "expected 4 issued tokens, got %d" % len(args["issued"]))
+    leaked = [t[:6] for t in args["issued"] if t.encode("utf-8") in raw]
+    need(not leaked, "raw tokens in the journal: %s" % leaked)
+    return {"ok": not problems, "problems": problems[:20], "entries": len(entries),
+            "acked": len(args["acked"]), "removed": removed}
 
 
 COMMANDS = {name[4:]: fn for name, fn in globals().items() if name.startswith("cmd_")}
