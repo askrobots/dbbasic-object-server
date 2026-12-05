@@ -424,69 +424,112 @@ without the wall and exists for development machines (macOS).
 
 Replication needs two boxes, each a server and a daemon on its own two volumes.
 The operator's guide (what the settings mean, how to promote, fence and rejoin)
-is [replication.md](replication.md); this section is the Docker half. Save the
-file below next to `docker-compose.yml` as `docker-compose.replication.yml`.
-It puts a primary and a follower on one machine and one private network, which
-is enough to see replication work and to rehearse a promotion. **In production
-the two boxes are separate hosts**: use the `x-primary-env` block on one and
-the `x-follower-env` block on the other, and set `DBBASIC_FOLLOWER_OF` to the
-primary's public `https://` name (and drop `DBBASIC_REPLICATION_ALLOW_HTTP`).
+is [replication.md](replication.md); this section is the Docker half.
+
+**Prerequisite: Docker Compose v2** (the `docker compose` plugin, not the old
+`docker-compose` script; the file below uses features v1 does not have). Check:
+
+```bash
+docker compose version      # must print "Docker Compose version v2..." or later
+```
+
+On Debian or Ubuntu: `sudo apt-get install -y docker-compose-v2` (or Docker's
+own `docker-compose-plugin` package from Docker's apt repository).
+
+Save the file below next to `docker-compose.yml` as
+`docker-compose.replication.yml`. It puts a primary and a follower on one
+machine and one private network, which is enough to see replication work and to
+rehearse a promotion. **In production the two boxes are separate hosts**: give
+each its own copy of the blocks it needs, set `DBBASIC_FOLLOWER_OF` and
+`DBBASIC_REPLICATION_PEERS` to the other box's public `https://` name, and drop
+`DBBASIC_REPLICATION_ALLOW_HTTP`.
 
 ```yaml
 # Two boxes on one machine, to try replication. In production each box is its
-# own host: give each its own copy of the x-box blocks and point
-# DBBASIC_FOLLOWER_OF at the primary's public https:// name.
+# own host: give each its own copy of the blocks it needs and point
+# DBBASIC_FOLLOWER_OF / DBBASIC_REPLICATION_PEERS at the other box's public
+# https:// name (and drop DBBASIC_REPLICATION_ALLOW_HTTP).
 x-box: &box
   image: dbbasic-object-server
   restart: unless-stopped
   networks: [repl]
 
-x-primary-env: &primary-env
-  DBBASIC_ADMIN_TOKEN: ${PRIMARY_ADMIN_TOKEN:?set PRIMARY_ADMIN_TOKEN}
-  DBBASIC_ENABLE_REPLICATION: "true"
-  DBBASIC_REPLICATION_COLLECTIONS: ${REPLICATED:-orders,customers,@device_tokens}
+x-server-health: &server-health
+  # Same check as the single-box docker-compose.yml.
+  healthcheck:
+    test: ["CMD", "python", "-c", "import http.client,sys; c = http.client.HTTPConnection('127.0.0.1', 8001, timeout=4); c.request('GET', '/health'); sys.exit(c.getresponse().status >= 400)"]
+    interval: 30s
+    timeout: 5s
+    start_period: 10s
+    retries: 3
 
-x-follower-env: &follower-env
-  DBBASIC_ADMIN_TOKEN: ${FOLLOWER_ADMIN_TOKEN:?set FOLLOWER_ADMIN_TOKEN}
+x-daemon-health: &daemon-health
+  # The image's HEALTHCHECK asks port 8001, which a daemon does not serve:
+  # without this override the daemon shows "unhealthy". A running daemon
+  # rewrites .daemon_heartbeat every 30 s.
+  healthcheck:
+    test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime(os.path.join(os.environ.get('DBBASIC_DATA_DIR', '/data/state'), '.daemon_heartbeat')) < 120 else 1)"]
+    interval: 60s
+    timeout: 5s
+    start_period: 30s
+    retries: 3
+
+# What replicates: names of installed collections (see "Find the collection
+# names" below), plus @device_tokens. Both boxes must name the same ones.
+x-common-env: &common-env
   DBBASIC_ENABLE_REPLICATION: "true"
-  DBBASIC_REPLICATION_COLLECTIONS: ${REPLICATED:-orders,customers,@device_tokens}
-  DBBASIC_FOLLOWER_OF: http://primary-server:8001
-  DBBASIC_FOLLOWER_KEY_FILE: /data/state/follower.key
+  DBBASIC_REPLICATION_COLLECTIONS: ${REPLICATED:-orders,order_lines,@device_tokens}
+  DBBASIC_ENABLE_PACKAGE_INSTALLS: "true"
   # http:// is for this private compose network only. Use https:// between hosts.
   DBBASIC_REPLICATION_ALLOW_HTTP: "true"
 
+x-primary-env: &primary-env
+  <<: *common-env
+  DBBASIC_ADMIN_TOKEN: ${PRIMARY_ADMIN_TOKEN:?set PRIMARY_ADMIN_TOKEN}
+  # So that this box, if it ever starts again after the follower was promoted,
+  # asks the follower and fences itself. The key file is created in step 4 of
+  # "Bring it up". A box without these comes back as a LIVE primary.
+  DBBASIC_REPLICATION_PEERS: http://follower-server:8001
+  DBBASIC_REPLICATION_PEER_KEY_FILE: /data/state/peer.key
+
+x-follower-env: &follower-env
+  <<: *common-env
+  DBBASIC_ADMIN_TOKEN: ${FOLLOWER_ADMIN_TOKEN:?set FOLLOWER_ADMIN_TOKEN}
+  DBBASIC_FOLLOWER_OF: http://primary-server:8001
+  DBBASIC_FOLLOWER_KEY_FILE: /data/state/follower.key
+
 services:
   primary-server:
-    <<: *box
+    <<: [*box, *server-health]
     build: .
     environment: *primary-env
     volumes: ["primary-objects:/data/objects", "primary-data:/data/state"]
     ports: ["8001:8001"]
 
   primary-daemon:
-    <<: *box
+    <<: [*box, *daemon-health]
     environment: *primary-env
     volumes: ["primary-objects:/data/objects", "primary-data:/data/state"]
     command: ["python", "object_daemon.py"]
     depends_on:
-      primary-server: {condition: service_started}
+      primary-server: {condition: service_healthy}
 
-  # The follower starts only with --profile follower, after the key is in place.
+  # The follower's services start only with --profile follower.
   follower-server:
-    <<: *box
+    <<: [*box, *server-health]
     profiles: [follower]
     environment: *follower-env
     volumes: ["follower-objects:/data/objects", "follower-data:/data/state"]
     ports: ["8002:8001"]
 
   follower-daemon:
-    <<: *box
+    <<: [*box, *daemon-health]
     profiles: [follower]
     environment: *follower-env
     volumes: ["follower-objects:/data/objects", "follower-data:/data/state"]
     command: ["python", "object_daemon.py"]
     depends_on:
-      follower-server: {condition: service_started}
+      follower-server: {condition: service_healthy}
 
 networks:
   repl: {}
@@ -500,9 +543,23 @@ volumes:
 
 How it differs from the single-box file: each box's server and daemon share one
 environment (the daemon prunes the journal and pulls; a follower with no daemon
-copies nothing); the follower's services are in a profile so they start only
-once its key is in place; and `DBBASIC_REPLICATION_ALLOW_HTTP` lets the
-follower use `http://` on the private compose network.
+copies nothing); the daemons carry the heartbeat health check the single-box
+file uses (the image's own check asks port 8001, which a daemon does not serve,
+and would show it unhealthy); `DBBASIC_ENABLE_PACKAGE_INSTALLS` is on so you can
+install packages; the follower's services are in a profile so they start only
+once its key is in place; and `DBBASIC_REPLICATION_ALLOW_HTTP` lets the boxes
+use `http://` on the private compose network. The primary's environment names
+the follower as its peer **from the start**, so that if it ever starts again
+after the follower was promoted, it fences itself instead of taking writes
+beside the new primary (see "When the old primary comes back" below).
+
+**Find the collection names to replicate.** Replicate collections that exist: the
+ones your installed packages declare. `GET /admin/schemas` (admin token) lists
+every installed schema; the packages' own `schemas` lists in
+`packages/<id>/dbbasic-package.json` name them too. The file replicates the
+Orders app: `app-orders` declares `orders` and `order_lines` and depends on
+`app-views`. Set `REPLICATED=name1,name2,@device_tokens` to replicate others.
+A collection named but not installed is only a warning, and replicates nothing.
 
 **Bring it up.**
 
@@ -513,54 +570,96 @@ follower use `http://` on the private compose network.
    docker compose -f docker-compose.replication.yml up -d --build
    ```
 
-2. Install the same packages and schemas on **both** boxes before the follower's
-   daemon starts. Schemas do not replicate, and a follower whose schema differs
-   stops as `schema_mismatch` (if you did it in the other order, install them
-   and ask for a reseed; see replication.md, "Monitoring").
-3. Issue a key on the primary, and store it on the follower's volume, owner-only
-   and owned by the server's user, without putting it on a command line:
+2. Install the packages on the primary (route `POST /packages/{id}/install`,
+   admin token, which needs `DBBASIC_ENABLE_PACKAGE_INSTALLS=true`, set in the
+   file), dependencies first:
+
+   ```bash
+   for p in app-views app-orders; do
+     curl -s -X POST -H "Authorization: Token $PRIMARY_ADMIN_TOKEN" \
+          -H "Content-Type: application/json" \
+          http://localhost:8001/packages/$p/install -d '{"allow_replace": false}'
+   done
+   ```
+
+3. Issue a key on the primary for the follower, and store it on the follower's
+   volume, owner-only and owned by the server's user, without putting it on a
+   command line:
 
    ```bash
    KEY=$(curl -s -X POST -H "Authorization: Token $PRIMARY_ADMIN_TOKEN" \
          -H "Content-Type: application/json" http://localhost:8001/admin/replication/keys \
-         -d '{"name": "second-box", "collections": ["orders", "customers", "@device_tokens"]}' \
+         -d '{"name": "second-box", "collections": ["orders", "order_lines", "@device_tokens"]}' \
          | python3 -c 'import sys,json; print(json.load(sys.stdin)["key"])')
    printf %s "$KEY" | docker compose -f docker-compose.replication.yml --profile follower \
        run --rm --no-deps -T -u dbbasic --entrypoint sh follower-server \
        -c 'umask 077 && cat > /data/state/follower.key'
    ```
 
-4. Start the follower and check it:
+4. Start the follower's **server alone**, install the same packages on it, and
+   only then start its daemon. The follower's daemon compares schemas on its
+   first pull; started before the packages are installed it stops as
+   `schema_mismatch` (and needs a reseed once you have installed them):
 
    ```bash
-   docker compose -f docker-compose.replication.yml --profile follower up -d
+   docker compose -f docker-compose.replication.yml --profile follower up -d follower-server
+   for p in app-views app-orders; do
+     curl -s -X POST -H "Authorization: Token $FOLLOWER_ADMIN_TOKEN" \
+          -H "Content-Type: application/json" \
+          http://localhost:8002/packages/$p/install -d '{"allow_replace": false}'
+   done
+   docker compose -f docker-compose.replication.yml --profile follower up -d follower-daemon
    curl -s -H "Authorization: Token $FOLLOWER_ADMIN_TOKEN" http://localhost:8002/admin/replication
    ```
 
-   Look for `"role": "follower"` and `"state": "ok"`.
+   Look for `"role": "follower"` and `"state": "ok"`. To test a write on the
+   primary, `GET /admin/schemas/orders` lists the required fields (`number` and
+   `customer_name`).
 
-**Run the replication CLI inside the box**, as the server's user, never from the
-host against a bind mount (the locks may not be shared; see
+5. Prepare the primary's fence key now, while both boxes are healthy: issue a
+   key **on the follower** for the primary to probe with, and store it on the
+   primary's volume (the file the primary's environment names):
+
+   ```bash
+   PK=$(curl -s -X POST -H "Authorization: Token $FOLLOWER_ADMIN_TOKEN" \
+        -H "Content-Type: application/json" http://localhost:8002/admin/replication/keys \
+        -d '{"name": "old-primary-probe", "collections": ["orders", "order_lines", "@device_tokens"]}' \
+        | python3 -c 'import sys,json; print(json.load(sys.stdin)["key"])')
+   printf %s "$PK" | docker compose -f docker-compose.replication.yml \
+       run --rm --no-deps -T -u dbbasic --entrypoint sh primary-server \
+       -c 'umask 077 && cat > /data/state/peer.key'
+   ```
+
+**Run the replication CLI inside a container**, as the server's user, never from
+the host against a bind mount (the locks may not be shared; see
 [durability-and-recovery.md](durability-and-recovery.md#keep-the-data-directory-on-a-local-disk)).
-The data directory in the image is `/data/state`:
+The data directory in the image is `/data/state`. With the box's server running:
 
 ```bash
 docker compose -f docker-compose.replication.yml --profile follower exec -u dbbasic \
     follower-server python -m object_replication status --base-dir /data/state
 ```
 
-(`exec` needs the container running. When it is not, as after a refused start,
-use `run --rm --no-deps -T -u dbbasic --entrypoint python follower-server -m
-object_replication ...` instead; the command reads the same volume.)
+With it stopped (as you want for `promote`, `fence` and `rejoin`), use a
+throwaway container on the same volumes; the service's environment applies:
+
+```bash
+docker compose -f docker-compose.replication.yml --profile follower run --rm --no-deps -T \
+    -u dbbasic --entrypoint python follower-server -m object_replication status --base-dir /data/state
+```
 
 **Promoting the follower** (after stopping the primary: `docker compose -f
 docker-compose.replication.yml stop primary-server primary-daemon`):
 
-1. `status`, then `promote --base-dir /data/state --expected-epoch <follower.epoch> --primary-is-stopped`,
-   as in [replication.md](replication.md#promoting-a-follower-the-runbook). Stop
-   `follower-daemon` first if it is running.
-2. Delete the `DBBASIC_FOLLOWER_OF` and `DBBASIC_FOLLOWER_KEY_FILE` lines from
-   `x-follower-env`, then recreate the follower's two services so they pick it up:
+1. Stop the follower's server and daemon (`docker compose ... --profile follower
+   stop follower-server follower-daemon`). Promotion does not need the server
+   stopped, but you restart it next anyway.
+2. In the `run` form above: `status` (note `follower.epoch`), then `promote
+   --base-dir /data/state --expected-epoch <follower.epoch> --primary-is-stopped`,
+   as in [replication.md](replication.md#promoting-a-follower-the-runbook).
+3. Delete the `DBBASIC_FOLLOWER_OF` and `DBBASIC_FOLLOWER_KEY_FILE` lines from
+   `x-follower-env`, then **recreate** the follower's two services. A plain
+   restart keeps the environment the container was created with:
 
    ```bash
    docker compose -f docker-compose.replication.yml --profile follower up -d --force-recreate \
@@ -570,16 +669,68 @@ docker-compose.replication.yml stop primary-server primary-daemon`):
    Until you do, the server **refuses to start** (and restarts in a loop):
    `replication/state.json` says primary and the environment says follower. That
    is the guard working. Its log says what to change.
-3. Check `curl -s -H "Authorization: Token $FOLLOWER_ADMIN_TOKEN"
-   http://localhost:8002/replication/status` shows `"role": "primary"` and the
-   new `epoch`, then point clients at it and release the held reactions as the
-   guide says.
+4. `curl -s -H "Authorization: Token $FOLLOWER_ADMIN_TOKEN"
+   http://localhost:8002/replication/status` must show `"role": "primary"`, the
+   new `epoch`, `epoch_started_after_seq` and `epoch_chain`. **Save that output**:
+   you fence the old primary with it.
 
-The old primary's volume is untouched. When you bring it back, set
-`DBBASIC_REPLICATION_PEERS` and `DBBASIC_REPLICATION_PEER_KEY_FILE` on it (a key
-the new primary issued) so it fences itself at start, or fence it by hand. Copy
-`/data/state/replication/set-aside/` off the volume before you delete it: a
-backup does not include it.
+**When the old primary comes back.**
+
+> **Warning.** `restart: unless-stopped` starts the old primary's containers
+> again after a host reboot, and `docker compose up` starts them with their
+> original environment. A primary that is not fenced is a **live primary at the
+> old epoch taking writes beside the new one.** Before it can start, fence it
+> offline, and prove that it is fenced.
+
+1. With its containers stopped, fence it by hand from the saved status (the
+   values below are the ones from step 4 above):
+
+   ```bash
+   docker compose -f docker-compose.replication.yml run --rm --no-deps -T -u dbbasic \
+       --entrypoint python primary-server -m object_replication fence \
+       --base-dir /data/state --epoch 2 --primary http://follower-server:8001 \
+       --started-after-seq <epoch_started_after_seq> --chain <epoch_chain> --floors '{}'
+   ```
+
+   It prints `fenced by http://follower-server:8001 (epoch 2); set aside N
+   entr(y/ies) in set-aside/epoch-1-<first>-<last>.jsonl` (N is 0, file `None`,
+   when nothing was unreplicated). Use the `floors` the new primary's status
+   shows if it shows any.
+2. Prove it: the same `run` form with `status --base-dir /data/state` must print
+   `"role": "fenced"` and `"exact": true`.
+3. Start it (`docker compose -f docker-compose.replication.yml up -d
+   primary-server primary-daemon`). Its environment already names the follower as
+   its peer, so even a box restored from a backup fences itself at start once it
+   can read `peer.key` and reach the peer. Confirm: `curl -s -H "Authorization:
+   Token $PRIMARY_ADMIN_TOKEN" http://localhost:8001/admin/replication` shows
+   `"role": "fenced"`, and a write to it answers `409` with `"code":
+   "not_primary"`.
+4. Copy `/data/state/replication/set-aside/` off the volume and re-enter what it
+   holds through the new primary (a backup does not include it).
+
+**Rejoin it as a follower of the new primary.**
+
+1. Issue a key **on the new primary** (`follower-server`) for it, and store it
+   on the old primary's volume as `/data/state/follower.key`, as in "Bring it
+   up" step 3 with the ports and tokens swapped (`run ... primary-server`).
+2. Stop **both** `primary-server` and `primary-daemon`, then, in the `run` form
+   (the service's environment carries `DBBASIC_REPLICATION_ALLOW_HTTP`, which an
+   `http://` URL needs):
+
+   ```bash
+   docker compose -f docker-compose.replication.yml run --rm --no-deps -T -u dbbasic \
+       --entrypoint python primary-server -m object_replication rejoin \
+       --base-dir /data/state --primary http://follower-server:8001
+   ```
+
+3. In the file, replace the primary's `DBBASIC_REPLICATION_PEERS` and
+   `DBBASIC_REPLICATION_PEER_KEY_FILE` with `DBBASIC_FOLLOWER_OF:
+   http://follower-server:8001` and `DBBASIC_FOLLOWER_KEY_FILE:
+   /data/state/follower.key`, and recreate its two services with
+   `up -d --force-recreate primary-server primary-daemon`. It reseeds and
+   `GET /admin/replication` shows `"role": "follower"`, `"state": "ok"`. After a
+   promotion, give the new primary the same peer settings (pointing back at the
+   box that follows it) for the next failover.
 
 ## See Also
 

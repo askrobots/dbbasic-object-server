@@ -211,6 +211,12 @@ lost.
    follower's daemon makes the same comparison on its own every
    `DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS` and stops on a difference.
 
+To test a write, you need the collection's required fields:
+`GET /admin/schemas/<collection>` lists its fields and which are required (an
+order needs a `number` and a `customer_name`, for example). To find the
+collection names to replicate, `GET /admin/schemas` lists every installed
+schema.
+
 A follower is read-only for what it follows; collections it does not follow
 take writes as usual. A device token still authenticates on a follower of
 `@device_tokens`, but see [Device tokens](#device-tokens-and-replication).
@@ -298,8 +304,9 @@ Exit codes: `0` done; `2` refused (the reason is printed to stderr); `1` for
 
 ## Promoting a follower: the runbook
 
-Read it through once before you need it. Steps 1 to 6 are the ones you must do
-when the primary is lost; each says what you should see.
+Read it through once before you need it. Steps 1 to 9 are the ones to do when
+the primary is lost; each says what you should see. **Step 6 is the dangerous
+one.**
 
 **Before you start, know what you are doing.** Promotion is for a primary that
 is gone: crashed, burnt, unreachable and staying that way. If the primary is
@@ -308,7 +315,10 @@ is up and serving clients, **do not promote**: you would have two primaries.
 
 1. **Stop the old primary, or cut it off from every client.** Stop its server
    and daemon, or block it at the proxy or firewall. The promote command asks
-   you to confirm this and cannot check it.
+   you to confirm this and cannot check it. Keep it down: a service manager
+   that restarts it (a Docker `restart: unless-stopped` after a host reboot, a
+   systemd unit) would bring it back as a live primary. Disable that, or go
+   straight to step 6 on the old box's disk.
 
 2. **Read the follower's epoch and state.**
 
@@ -325,8 +335,14 @@ is up and serving clients, **do not promote**: you would have two primaries.
    `unauthorized` (`unreachable` is the normal one when the primary has just
    died). `GET /admin/replication` on the follower shows the same, with lag.
 
-3. **Promote.** Stop the follower's daemon first if you can; the command waits
-   up to 30 seconds for a pull under way to finish.
+3. **Promote.** Promotion needs the follower's *pull* to be still, not its
+   server: the command takes the pull lock, waiting up to 30 seconds for a pull
+   under way to finish, and does not look at the server at all. The server of a
+   promoted follower goes on refusing writes until it is restarted without
+   `DBBASIC_FOLLOWER_OF`, so the cleanest order is: **stop the follower's
+   server and daemon, promote (the command works with the server down), then
+   start them with the new environment (step 4)**. In Docker that is the `run`
+   form in [docker-deployment.md](docker-deployment.md#replication-two-boxes).
 
    ```
    python -m object_replication promote --base-dir /data/state \
@@ -359,7 +375,10 @@ is up and serving clients, **do not promote**: you would have two primaries.
    crash part way leaves it that way; run `promote` again to finish.
 
 4. **Unset `DBBASIC_FOLLOWER_OF` and `DBBASIC_FOLLOWER_KEY_FILE`** for the
-   box's server and daemon, and **restart both**. Until you do, the server
+   box's server and daemon, and **restart both**. (In Docker a restart is not
+   enough: the container keeps the environment it was created with. Edit the
+   compose file and recreate the services, `docker compose up -d
+   --force-recreate <server> <daemon>`.) Until you do, the server
    refuses to start naming the conflict (the environment still says follower,
    `state.json` says primary). After the restart:
 
@@ -374,16 +393,63 @@ is up and serving clients, **do not promote**: you would have two primaries.
 5. **Point clients at it** (the public name, the proxy). A write now succeeds
    here.
 
-6. **Release the held reactions** when you have checked them (below). Until
+6. **Fence the old primary before it can start again.**
+
+   > **WARNING: do not start the old primary again with its original
+   > environment.** A box that was the primary comes back as a **live primary
+   > at the old epoch, taking writes beside the new one**, unless something
+   > tells it otherwise. Nothing on the old box knows it was replaced: it only
+   > finds out when it is fenced. Those writes are not merged, they end up in
+   > its set-aside, and clients that still reach it will believe they were
+   > saved. Do it in this order, **while the old box is still off the network
+   > or stopped**:
+
+   a. Fence it by hand, offline (the command works with the box's server and
+      daemon stopped), with the values you saved from step 4:
+
+      ```
+      python -m object_replication fence --base-dir /data/state \
+          --epoch 2 --primary https://new-primary.example \
+          --started-after-seq 3 --chain 26273abac6f9... --floors '{}'
+      ```
+
+      Expected output: `fenced by https://new-primary.example (epoch 2); set
+      aside N entr(y/ies) in set-aside/epoch-1-<first>-<last>.jsonl`. (With
+      nothing unreplicated, `N` is 0 and the file is `None`.) If the old box
+      is gone for good, skip this step.
+   b. **Prove it**, still offline:
+
+      ```
+      python -m object_replication status --base-dir /data/state
+      ```
+
+      The `state` must say `"role": "fenced"`, with `fenced_by` naming the new
+      primary and `set_aside.exact` `true`.
+   c. Give it the peer settings too ([Fencing](#fencing)), so a box that is
+      ever started from a stale environment or restored from a backup fences
+      itself. This is a second line of defence, not the first: a probe that
+      cannot reach the peer, or cannot read its key file, changes nothing and
+      the box stays primary.
+   d. Only now start its server and daemon, and **confirm**:
+
+      ```
+      curl -s -H "Authorization: Token $ADMIN_TOKEN" https://old-primary.example/admin/replication
+      ```
+
+      shows `"role": "fenced"` and a `fenced_by` naming the new primary, and a
+      write to it is refused with `409` and `"code": "not_primary"`. If it shows
+      `"role": "primary"`, stop it again at once.
+
+7. **Release the held reactions** when you have checked them (below). Until
    then queued mail is not sent; `GET /admin/replication` shows
    `"row_reactions": "held"` and there is an urgent attention item.
 
-7. **Issue replication keys on the new primary** for every box that will follow
+8. **Issue replication keys on the new primary** for every box that will follow
    it. Keys do not replicate: the old primary's keys are on the old primary.
 
-8. **When the old primary returns:** it is fenced, rejoin it, and re-enter what
-   it set aside ([Fencing](#fencing), [Rejoin](#rejoin)). Any *other* follower
-   is repointed with `rejoin` too.
+9. **Rejoin the old primary**, and re-enter what it set aside
+   ([What was set aside](#what-was-set-aside-and-what-to-do-with-it),
+   [Rejoin](#rejoin)). Any *other* follower is repointed with `rejoin` too.
 
 ### What promotion does for you
 
@@ -431,8 +497,16 @@ and a key the new one issued:
 
 ```
 DBBASIC_REPLICATION_PEERS=https://new-primary.example
-DBBASIC_REPLICATION_PEER_KEY_FILE=/path/to/peer.key
+DBBASIC_REPLICATION_PEER_KEY_FILE=/data/state/peer.key
 DBBASIC_REPLICATION_PROBE_SECONDS=15
+DBBASIC_REPLICATION_ALLOW_HTTP=true      # only if a peer URL is http://
+```
+
+The key file is owner-only and owned by the user the server runs as, like the
+follower's:
+
+```
+( umask 077; cat > /data/state/peer.key )     # paste the peer's key, Ctrl-D
 ```
 
 A primary with these asks each peer's `GET /replication/status`, once at start
@@ -553,6 +627,14 @@ may be in its unreplicated tail: sent once there, it would go out twice here.
    not a promoted primary (`only a promoted primary holds its row reactions`).
    Releasing twice is harmless. The attention item goes.
 
+The daemon's start-up banner line `Reactions: NOT ALL RUNNING` is not about
+this hold and is not changed by releasing it. It is printed once at start and
+lists, on the lines under it, what cannot run on the box (typically
+`handlers_inert`: packages declare event handlers and neither
+`DBBASIC_ENABLE_EVENT_HANDLERS` nor `DBBASIC_ENABLE_CHANGE_DISPATCH` is set).
+The banner does not know about held row reactions; `GET /admin/replication`
+(`row_reactions`) and the attention item are what show the hold.
+
 If the old primary is gone for good and you cannot compare, you may release
 anyway; the risk is a message sent twice, and only for mail the old primary had
 handed over just before it died.
@@ -574,10 +656,18 @@ primary.
    steps. The box's old journal is moved to `replication/retired/`, never
    deleted. The set-aside file stays. Over HTTP: `POST
    /admin/replication/rejoin` with `{"primary": "..."}` (`202`).
+   Both the server **and** the daemon of this box must be stopped (the command
+   refuses with `busy` while a pull runs). `DBBASIC_REPLICATION_ALLOW_HTTP=true`
+   must be in the environment of the command too when the new primary's URL is
+   `http://`. In Docker, run it in a throwaway container on the box's volumes:
+   `docker compose run --rm --no-deps -T -u dbbasic --entrypoint python
+   <service> -m object_replication rejoin --base-dir /data/state --primary
+   <url>` (the service's environment, ALLOW_HTTP included, applies). Store the
+   key from step 2 in the box's key file the same way as for a first follower,
+   for example `/data/state/follower.key`.
 4. Set `DBBASIC_FOLLOWER_OF` to the new primary and `DBBASIC_FOLLOWER_KEY_FILE`
    to the new key; remove `DBBASIC_REPLICATION_PEERS` and
-   `DBBASIC_REPLICATION_PEER_KEY_FILE` (or point them at the box you now
-   follow, if it should probe); start the server and daemon. **A rejoined box
+   `DBBASIC_REPLICATION_PEER_KEY_FILE` (only a primary probes); start the server and daemon. **A rejoined box
    does not pull, and refuses to start, until its settings name the primary it
    was rejoined to.** Its first pull is answered `410` and **reseeds every
    followed collection**: it replaces its rows with the new primary's. This is
