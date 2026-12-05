@@ -20,6 +20,17 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### For contributors: one push gate that runs the checks a change needs
+
+`scripts/gate.sh` replaces running every test lane before every push. The
+whole fast suite, the conformance replay, the release checks and Python 3.10
+always run; the free-threaded 3.14t lane, the Linux sandbox lanes and the
+replication harness run when the change touches their files (the rules are
+one table, `scripts/gate_rules.tsv`, and a test fails if a rule stops
+matching any file). It prints every lane it runs or skips and why, and CI's
+full Python matrix stays the backstop. A typical push goes from about 18
+minutes to about 8. See CONTRIBUTING.md, "Push gate". (0e4fc8d, e8004af)
+
 ### Replication, step one: a journal of every write (off by default)
 
 The first piece of warm-standby replication, which the dynamic DNS directory
