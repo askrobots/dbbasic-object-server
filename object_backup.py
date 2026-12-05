@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import object_data_dir_fs
 import object_replication_journal
@@ -441,6 +441,26 @@ class _ReplicationRestoreGuard:
             return parts[2]
         return None
 
+    def preflight(self, changes: Iterable[tuple[str, Path, bytes | None]]) -> None:
+        """Refuse now, before the restore changes any file, what changing()
+        would refuse part way: a follower's collection, or a box that is not
+        the primary (fenced: its writes belong on the new primary). Checked
+        again under the locks by changing()."""
+        changed = [collection for name, destination, after in changes
+                   if (collection := self.collection(name)) is not None
+                   and _current_bytes(destination) != after]
+        if not changed:
+            return
+        import object_replication
+
+        for collection in changed:
+            if object_replication.follows(collection):
+                object_replication.refuse_follower_write(collection)
+        role = object_replication.stored_role(self.data_dir)
+        if role not in (None, object_replication_journal.ROLE_PRIMARY):
+            raise BackupRestoreError(
+                f"restore refused by replication: this box is {role}; it does not start epochs")
+
     @contextmanager
     def changing(self, name: str, destination: Path, after: bytes | None) -> Iterator[None]:
         collection = self.collection(name)
@@ -548,11 +568,16 @@ def restore_runtime_backup(
             )
 
         guard = _ReplicationRestoreGuard(data_path)
+        keep_paths = {destination.resolve(strict=False) for _, destination in planned}
+        # What replication would refuse is refused before any file changes:
+        # pruning goes deepest first in directory-listing order, so a refusal
+        # met part way would come after other files were already deleted.
+        guard.preflight(_replicated_changes(archive, planned, data_path, keep_paths,
+                                            prune_extra=prune_extra, preserve=preserve))
         try:
             pruned_files = 0
             pruned_dirs = 0
             if prune_extra:
-                keep_paths = {destination.resolve(strict=False) for _, destination in planned}
                 pruned_files, pruned_dirs = _prune_extra_runtime_paths(
                     objects_path,
                     data_path,
@@ -696,6 +721,28 @@ def _prune_extra_runtime_paths(
                     continue
                 pruned_dirs += 1
     return pruned_files, pruned_dirs
+
+
+def _replicated_changes(archive: tarfile.TarFile, planned: list[tuple[tarfile.TarInfo, Path]],
+                        data_path: Path, keep_paths: set[Path], *, prune_extra: bool,
+                        preserve: Callable[[str], bool] | None,
+                        ) -> list[tuple[str, Path, bytes | None]]:
+    """The replicated records files a restore would write or prune, as
+    (archive name, destination, bytes after; None when pruned)."""
+    changes: list[tuple[str, Path, bytes | None]] = []
+    for member, destination in planned:
+        if member.isfile() and _ReplicationRestoreGuard.collection(member.name) is not None:
+            extracted = archive.extractfile(member)
+            changes.append((member.name, destination,
+                            extracted.read() if extracted is not None else None))
+    if prune_extra:
+        for path in sorted((data_path / "collections").glob("*/records.tsv")):
+            name = f"data/collections/{path.parent.name}/records.tsv"
+            if path.resolve(strict=False) in keep_paths or (preserve is not None
+                                                            and preserve(name)):
+                continue
+            changes.append((name, path, None))
+    return changes
 
 
 def _current_bytes(path: Path) -> bytes | None:
