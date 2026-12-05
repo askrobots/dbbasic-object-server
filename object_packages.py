@@ -344,13 +344,18 @@ def _refuse_on_fenced_box(base: Path | str) -> None:
     install at all. Its replicated seeds would be refused one by one while
     the objects, schemas, unreplicated seeds and the package record went
     in: a half install on a box whose writes belong on the new primary."""
+    import json
+
     import object_replication_journal
 
+    # Read the file only, with no lock: a box that never replicated must not
+    # gain a replication directory (or lock file) from an install.
+    path = object_replication_journal.replication_dir(base) / object_replication_journal.STATE_FILE
     try:
-        state = object_replication_journal.read_state(base)
-    except Exception:  # noqa: BLE001 - unreadable: the server refuses to start anyway
-        return
-    if state and state.get("role") == object_replication_journal.ROLE_FENCED:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return  # none, or unreadable: the server refuses to start on the latter anyway
+    if isinstance(state, dict) and state.get("role") == object_replication_journal.ROLE_FENCED:
         fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
         raise PackageInstallError(
             f"this box is fenced: {fenced_by.get('primary') or 'another box'} is the primary "
