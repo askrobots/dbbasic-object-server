@@ -20,6 +20,12 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### The docs say which permission a routed page needs
+
+A page served through a site route checks `execute` for GET and POST,
+`update` for PUT and `delete` for DELETE, and a routed PUT never replaces
+the object's code. The package and routing guides now say so. (fd91f94)
+
 ### A read-only field now starts with its default value
 
 A schema field marked `read_only` with a `default` was left empty on a new
