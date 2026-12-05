@@ -4656,8 +4656,13 @@ def journal_settle_tail(collection: str, *, base_dir: Path | str = DEFAULT_DATA_
         return _journal_settle(collection, path, base_dir=base_dir, roots=roots)
 
 
+class ReplicationSnapshotTooLargeError(Exception):
+    """The records file is already bigger than the largest snapshot allowed."""
+
+
 def replication_snapshot(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
-                         roots: Iterable[Path] | None = None) -> dict[str, Any]:
+                         roots: Iterable[Path] | None = None,
+                         max_file_bytes: int | None = None) -> dict[str, Any]:
     """Every row of a replicated collection, exactly as of one journal entry:
     {"epoch", "seq", "chain", "fields", "records"} (GET /replication/snapshot).
 
@@ -4678,8 +4683,26 @@ def replication_snapshot(collection: str, *, base_dir: Path | str = DEFAULT_DATA
     Rows are projected to the header (every field present, "" for empty),
     sorted by id. A read: no gate, no permission filter, no reaction; the
     caller has already decided who may ask (a replication key's scope).
-    Lock order: the records lock, then the journal lock, as for a write."""
+    Lock order: the records lock, then the journal lock, as for a write.
+
+    What it costs the writers, since anyone holding a key can ask:
+    ``max_file_bytes`` refuses (ReplicationSnapshotTooLargeError) before the
+    lock is taken or a row is read when the records file is already bigger
+    than the answer may be. A row is longer as JSON than as a TSV line, so
+    such a file cannot give an answer under the limit; an append-mode file
+    also holds superseded rows, and compacting it may bring it under. And
+    the file is parsed BEFORE the lock (as any reader does), so under the
+    lock the rows usually come from the cache, or from the few bytes
+    written since, rather than from a cold parse with every writer waiting."""
     path = collection_records_file(collection, base_dir=base_dir)
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        size = 0
+    if max_file_bytes is not None and size > max_file_bytes:
+        raise ReplicationSnapshotTooLargeError(collection)
+    if size:
+        _cache_entry(collection, path)  # warm, outside the lock
     with _records_file_lock(path):
         if _journal_settle(collection, path, base_dir=base_dir, roots=roots) == "diverged":
             raise object_replication_journal.JournalDivergedError(
