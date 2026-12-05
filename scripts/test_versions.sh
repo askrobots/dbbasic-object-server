@@ -3,8 +3,8 @@
 #
 #   scripts/test_versions.sh [-c COMMIT] [-j SHARDS] [VERSION...]
 #
-#   VERSION   a Python version from the CI matrix: 3.10 ... 3.14, or 3.14t
-#             (free-threaded). Default: 3.10 3.13
+#   VERSION   a Python version from the CI matrix: 3.12, 3.14 or 3.14t
+#             (free-threaded); any 3.N works. Default: 3.12 3.14
 #   -c        the commit to test (default: HEAD). Only committed work is
 #             tested: the script makes its own clean clone of that commit, so
 #             nothing uncommitted in the working tree can leak in.
@@ -45,11 +45,11 @@ while getopts "c:j:h" opt; do
   esac
 done
 shift $((OPTIND - 1))
-[ $# -eq 0 ] && set -- 3.10 3.13
+[ $# -eq 0 ] && set -- 3.12 3.14
 for v in "$@"; do
   case "$v" in
     3.[0-9]|3.[0-9][0-9]|3.[0-9]t|3.[0-9][0-9]t) ;;
-    *) echo "not a Python version: $v (expected like 3.10 or 3.14t)" >&2; exit 2;;
+    *) echo "not a Python version: $v (expected like 3.12 or 3.14t)" >&2; exit 2;;
   esac
 done
 

@@ -9,7 +9,7 @@
 #                    --base is required)
 #   --all            run every lane (before a release tag)
 #   --with LANES     also run these optional lanes, comma-separated:
-#                    3.13 3.14t linux replication
+#                    3.14t linux replication
 #   --keep-going     run the remaining lanes after one fails
 #   --logs DIR       where the logs go (default: build/gate/<sha>/)
 #   --allow-dirty    run although the working tree has uncommitted changes
@@ -22,17 +22,16 @@
 #
 #   fast         scripts/test_fast.sh: the whole suite, never a selection
 #   replay       pytest -m conformance tests/test_platform_differential.py
-#   3.10         scripts/test_versions.sh 3.10 (the oldest supported Python)
+#   3.12         scripts/test_versions.sh 3.12 (the oldest supported Python)
 #   release      scripts/release_gate.sh all
 #   3.14t        scripts/test_versions.sh 3.14t (free-threaded)
-#   3.13         scripts/test_versions.sh 3.13
 #   linux        scripts/test_linux_sandbox.sh all
 #   replication  scripts/test_replication.sh
 #
-# fast, replay, 3.10 and release always run. 3.14t, linux and replication run
+# fast, replay, 3.12 and release always run. 3.14t, linux and replication run
 # when a changed path matches a rule in scripts/gate_rules.tsv, the one place
-# the rules are kept. 3.13 runs only with --all or --with 3.13. CI runs Python
-# 3.10 to 3.14t on every push and is the backstop for what is skipped here.
+# the rules are kept. CI runs Python 3.12, 3.14 and 3.14t on every push and is
+# the backstop for what is skipped here.
 #
 # The plan is printed first: every lane with RUN or SKIP and the reason. The
 # summary lists every lane with its result, exit status, time and log, then
@@ -55,9 +54,9 @@ PY="${PYTHON:-python3}"
 TAB="$(printf '\t')"
 
 # Order matters: cheap and most likely to fail first.
-LANES="fast replay 3.10 release 3.14t 3.13 linux replication"
-ALWAYS="fast replay 3.10 release"
-OPTIONAL="3.14t 3.13 linux replication"
+LANES="fast replay 3.12 release 3.14t linux replication"
+ALWAYS="fast replay 3.12 release"
+OPTIONAL="3.14t linux replication"
 
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 die() { echo "gate: $*" >&2; exit 2; }
@@ -175,7 +174,6 @@ match_rules
 why_skipped() {
   case "$1" in
     3.14t) echo "no threading, lock, log, rotation, worker-pool, sandbox, records or journal path changed";;
-    3.13) echo "not run locally by default; CI covers it (--with 3.13 or --all to run it)";;
     linux) echo "no sandbox, launcher, execution or worker path changed";;
     replication) echo "no replication, records, device-token, daemon, package, backup or harness path changed";;
   esac
@@ -196,7 +194,7 @@ for lane in $LANES; do
     setv "$lane" plan RUN; setv "$lane" reason "--with $lane"
   elif [ -n "$(getv all hit)" ]; then
     setv "$lane" plan RUN; setv "$lane" reason "everything runs: $(getv all hit)$(more all)"
-  elif [ "$lane" != 3.13 ] && [ -n "$(getv "$lane" hit)" ]; then
+  elif [ -n "$(getv "$lane" hit)" ]; then
     setv "$lane" plan RUN; setv "$lane" reason "$(getv "$lane" hit)$(more "$lane")"
   else
     setv "$lane" plan SKIP; setv "$lane" reason "$(why_skipped "$lane")"
@@ -247,7 +245,7 @@ run_lane() {   # the lane's command; output goes to its log
     fast) cd "$SRC" && PYTHON="$PY" TEST_FAST_LOGS="$LOGS/fast" scripts/test_fast.sh;;
     replay) cd "$SRC" && TZ=UTC "$PY" -m pytest -q -p no:cacheprovider -m conformance tests/test_platform_differential.py;;
     release) cd "$SRC" && scripts/release_gate.sh all;;
-    3.10|3.13|3.14t) TEST_VERSIONS_LOGS="$LOGS/versions" "$REPO/scripts/test_versions.sh" -c "$SHA" "$1";;
+    3.12|3.14t) TEST_VERSIONS_LOGS="$LOGS/versions" "$REPO/scripts/test_versions.sh" -c "$SHA" "$1";;
     linux) LINUX_SANDBOX_COMMIT="$SHA" LINUX_SANDBOX_LOGS="$LOGS/linux" "$REPO/scripts/test_linux_sandbox.sh" all;;
     replication)
       # shellcheck disable=SC2086

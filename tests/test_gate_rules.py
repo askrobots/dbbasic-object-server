@@ -19,8 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "gate.sh"
 RULES = ROOT / "scripts" / "gate_rules.tsv"
 
-ALWAYS = {"fast", "replay", "3.10", "release"}
-OPTIONAL = {"3.14t", "3.13", "linux", "replication"}
+ALWAYS = {"fast", "replay", "3.12", "release"}
+OPTIONAL = {"3.14t", "linux", "replication"}
 EVERYTHING = ALWAYS | OPTIONAL
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -87,7 +87,7 @@ def lanes_by_table(path):
 
 def test_every_rule_names_known_lanes():
     for glob, rule_lanes, _ in rules():
-        assert rule_lanes <= (OPTIONAL - {"3.13"}) | {"all"}, glob
+        assert rule_lanes <= OPTIONAL | {"all"}, glob
 
 
 def test_every_glob_matches_an_existing_file():
@@ -204,13 +204,13 @@ def test_a_change_to_the_gate_ci_packaging_or_runners_runs_everything(path):
     assert (ROOT / path).exists()
     found = plan([path])
     assert all(what == "RUN" for what, _ in found.values())
-    assert path in found["3.13"][1]
+    assert path in found["3.14t"][1]
 
 
-def test_python_3_13_needs_asking_for():
-    assert "3.13" not in lanes(["object_records.py", "object_sandbox.py"])
-    assert lanes(["README.md"], "--with", "3.13") == ALWAYS | {"3.13"}
-    assert lanes(["README.md"], "--with", "3.13,linux") == ALWAYS | {"3.13", "linux"}
+def test_optional_lanes_need_asking_for():
+    assert "linux" not in lanes(["README.md"])
+    assert lanes(["README.md"], "--with", "3.14t") == ALWAYS | {"3.14t"}
+    assert lanes(["README.md"], "--with", "3.14t,linux") == ALWAYS | {"3.14t", "linux"}
     assert lanes(["README.md"], "--all") == EVERYTHING
 
 
@@ -338,15 +338,15 @@ def test_a_run_lists_every_lane_and_passes(repo):
     assert out.rstrip().endswith(f"GATE: PASS {sha}")
     summary = out[out.index("gate summary"):]
     rows = {line.split()[0]: line.split() for line in summary.splitlines()[2:] if line.split()}
-    for lane in ("fast", "replay", "3.10", "release", "3.14t", "replication"):
+    for lane in ("fast", "replay", "3.12", "release", "3.14t", "replication"):
         assert rows[lane][1:4] == ["RUN", "PASS", "0"], rows[lane]
         assert Path(rows[lane][5]).is_file()
-    for lane in ("3.13", "linux"):
+    for lane in ("linux",):
         assert rows[lane][1] == "SKIP"
     logs = repo / "build" / "gate" / sha
     assert (logs / "summary.txt").read_text().rstrip().endswith(f"GATE: PASS {sha}")
     full = git(repo, "rev-parse", "HEAD")
-    assert f"stub test_versions.sh -c {full} 3.10" in (logs / "3.10.log").read_text()
+    assert f"stub test_versions.sh -c {full} 3.12" in (logs / "3.12.log").read_text()
     assert f"stub test_versions.sh -c {full} 3.14t" in (logs / "3.14t.log").read_text()
     assert "stub test_replication.sh H0" in (logs / "replication.log").read_text()
     assert "-m conformance tests/test_platform_differential.py" in (logs / "replay.log").read_text()
@@ -357,10 +357,10 @@ def test_a_failure_stops_the_run_and_fails_the_gate(repo, tmp_path):
     sha = change(repo, "object_records.py")
     done = gate(repo, "--base", first, "--logs", str(tmp_path / "logs"), fail="python-stub")
     assert done.returncode == 1
-    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: replay 3.10 release 3.14t replication)")
+    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: replay 3.12 release 3.14t replication)")
     assert "NOT-RUN" in done.stdout
     assert (tmp_path / "logs" / "fast.log").is_file()
-    assert not (tmp_path / "logs" / "3.10.log").exists()
+    assert not (tmp_path / "logs" / "3.12.log").exists()
 
 
 def test_keep_going_runs_the_rest(repo):
@@ -383,5 +383,5 @@ def test_an_older_commit_is_gated_from_a_clean_clone(repo):
     assert "clean clone" in done.stdout
     assert done.stdout.rstrip().endswith(f"GATE: PASS {old}")
     assert re.search(r"^linux\s+RUN\s+PASS", done.stdout, re.M)
-    assert re.search(r"^3\.13\s+SKIP", done.stdout, re.M)       # the later runner change is not in this commit
+    assert re.search(r"^replication\s+SKIP", done.stdout, re.M)       # the later runner change is not in this commit
     assert "newer" not in (repo / "build" / "gate" / old / "fast.log").read_text()

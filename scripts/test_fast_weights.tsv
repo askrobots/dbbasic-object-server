@@ -56,7 +56,7 @@ tests/test_available_to_promise.py	2.77
 tests/test_starter_policy_scope.py	2.68
 tests/test_worker_pool_real_pages.py	2.54
 tests/test_money_gates_stock_moves.py	2.48
-tests/test_python_310_compatible.py	2.41
+tests/test_python_312_compatible.py	2.41
 tests/test_unique_constraints.py	2.41
 tests/test_commerce_action_fixes.py	2.17
 tests/test_subscription_advance_billing.py	2.14

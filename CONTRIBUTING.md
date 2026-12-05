@@ -56,15 +56,15 @@ with `pytest --junitxml=...` and the per-file sums, or leave them: stale weights
 
 ### Other Python versions
 
-CI runs the suite on Python 3.10 to 3.14 and on the free-threaded 3.14t
+CI runs the suite on Python 3.12 (the oldest supported), 3.14 and the free-threaded 3.14t
 (`.github/workflows/tests.yml`). A test that passes on your Python can still fail on another one, so
 before a push you can run the same thing locally in containers:
 
 ```bash
-scripts/test_versions.sh                  # Python 3.10 and 3.13, at HEAD
-scripts/test_versions.sh 3.12 3.14t       # or name the versions
-scripts/test_versions.sh -c main 3.10     # or another commit
-scripts/test_versions.sh -j 4 3.10        # or choose the number of shards
+scripts/test_versions.sh                  # Python 3.12 and 3.14, at HEAD
+scripts/test_versions.sh 3.14 3.14t       # or name the versions
+scripts/test_versions.sh -c main 3.12     # or another commit
+scripts/test_versions.sh -j 4 3.12        # or choose the number of shards
 ```
 
 It tests a commit, not your working tree: it makes its own clean clone of that commit, so an
@@ -81,7 +81,7 @@ added, and exits non-zero if any version failed. Logs are in `build/test-version
 It needs Docker, git and the network (pip runs in the container). The images are named
 `ci-py:<version>` and are built from `scripts/ci-image/Dockerfile` the first time a version is used;
 a free-threaded version is installed into its image with `uv`. Rebuild one with
-`docker rmi ci-py:3.13` and another run. Skip counts differ between versions and from your laptop
+`docker rmi ci-py:3.12` and another run. Skip counts differ between versions and from your laptop
 (what is installed differs); the pass count for one version at one commit does not.
 
 ### The Linux sandbox lane
@@ -170,10 +170,9 @@ lane it set out to run passed.
 |---|---|---|
 | `fast` | `scripts/test_fast.sh`: the whole suite, never a selection of tests | always |
 | `replay` | `pytest -m conformance tests/test_platform_differential.py` | always |
-| `3.10` | `scripts/test_versions.sh 3.10`, the oldest supported Python (it catches newer syntax) | always |
+| `3.12` | `scripts/test_versions.sh 3.12`, the oldest supported Python (it catches newer syntax) | always |
 | `release` | `scripts/release_gate.sh all` | always |
 | `3.14t` | `scripts/test_versions.sh 3.14t`, free-threaded | the change touches threads, locks, logs, rotation, the worker pool, the sandbox, records storage or the journal |
-| `3.13` | `scripts/test_versions.sh 3.13` | only with `--all` or `--with 3.13` |
 | `linux` | `scripts/test_linux_sandbox.sh all` | the change touches the sandbox, the launcher, execution, the worker pool, the runtime or the image's entrypoint |
 | `replication` | `scripts/test_replication.sh` | the change touches `object_replication*`, `object_records.py`, `object_record_changes.py`, `object_device_tokens.py`, `object_daemon.py`, `object_packages.py`, `object_backup.py`, `tests/replication_harness/` or `scripts/test_replication.sh` |
 
@@ -188,8 +187,8 @@ fails the suite instead of silently turning a lane off), every top-level module 
 which changes in almost every commit: its free-threaded run is left to CI, listed in `LEFT_TO_CI`),
 and a path with no rule gets only the lanes that always run.
 
-**CI is the backstop.** GitHub runs Python 3.10 to 3.14 and 3.14t on every push
-(`.github/workflows/tests.yml`). The gate runs 3.10 here and leaves 3.11 to 3.14 (and 3.14t, when no
+**CI is the backstop.** GitHub runs Python 3.12, 3.14 and 3.14t on every push
+(`.github/workflows/tests.yml`). The gate runs 3.12 here and leaves 3.14 (and 3.14t, when no
 rule asks for it) to CI, so a green gate is not a green matrix: read the CI result after the push.
 CI does not run the `linux`, `replication` or `release` lanes; only the gate does.
 
@@ -198,7 +197,7 @@ CI does not run the `linux`, `replication` or `release` lanes; only the gate doe
 | `--commit REF` | the commit to gate (default `HEAD`) |
 | `--base REF` | what to compare with. Default: the merge-base of the commit and `github/main`, else `origin/main`. With neither ref, or when nothing differs (the commit is already on that main), it stops and asks for `--base` or `--all` instead of choosing lanes from an empty diff |
 | `--all` | run every lane |
-| `--with LANES` | also run these, comma-separated: `3.13`, `3.14t`, `linux`, `replication` |
+| `--with LANES` | also run these, comma-separated: `3.14t`, `linux`, `replication` |
 | `--keep-going` | run the remaining lanes after a failure (default: stop at the first; the lanes not reached are listed as `NOT-RUN` and the gate fails) |
 | `--logs DIR` | where the logs go (default `build/gate/<sha>/`: one `<lane>.log` each, the lanes' own log directories, and `summary.txt`) |
 | `--allow-dirty` | run with uncommitted changes in the working tree; without it the gate refuses. The summary says so |

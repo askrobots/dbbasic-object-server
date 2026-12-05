@@ -1,15 +1,15 @@
 # Image for scripts/test_versions.sh: one Python version, plus what the CI
 # runner has that the tests use (git, node). Built on demand by that script:
 #
-#   docker build -t ci-py:3.10  --build-arg PY=3.10  --build-arg BASE=3.10 scripts/ci-image
+#   docker build -t ci-py:3.12  --build-arg PY=3.12  --build-arg BASE=3.12 scripts/ci-image
 #   docker build -t ci-py:3.14t --build-arg PY=3.14t --build-arg BASE=3.14 scripts/ci-image
 #
 # BASE is the official image's Python; PY is the interpreter the tests run on.
 # They differ only for a free-threaded build ("3.14t"), which has no official
 # image: it is installed with uv and put first on PATH as `python`.
-ARG BASE=3.13
+ARG BASE=3.12
 FROM python:${BASE}-slim-trixie
-ARG PY=3.13
+ARG PY=3.12
 ARG UV_VERSION=0.13.12
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git nodejs ca-certificates \

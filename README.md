@@ -236,7 +236,7 @@ between *detectable by us* and *provable to you*.
 
 ## Requirements and Quick Start
 
-- **Python 3.10 or newer.** CI runs 3.10 through 3.14 and the free-threaded
+- **Python 3.12 or newer.** CI runs 3.12, 3.14 and the free-threaded
   3.14t build (more than 9,000 tests), plus a Docker Compose build-and-health-check, on every push.
 - The core has **no dependencies**. Optional extras (`pyproject.toml`):
   `server` (uvicorn, websockets), `scheduler` (croniter, needed for any cron

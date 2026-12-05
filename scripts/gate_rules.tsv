@@ -4,9 +4,8 @@
 #   glob <TAB> lanes (comma-separated) <TAB> why
 #
 # Lanes that ALWAYS run and so are not listed here: fast (the whole suite,
-# never a selection), replay, release, and Python 3.10.
-# Optional lanes: 3.14t  linux  replication  (3.13 runs only with --all or
-# --with 3.13; CI covers it). The word "all" turns every lane on.
+# never a selection), replay, release, and Python 3.12.
+# Optional lanes: 3.14t  linux  replication. The word "all" turns every lane on.
 #
 # A glob is a shell `case` pattern matched against the whole path from the
 # repository root: `*` also matches `/`. Every glob must match at least one
