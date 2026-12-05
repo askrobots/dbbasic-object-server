@@ -266,6 +266,49 @@ are active, or when it would revoke more than half of the active tokens;
 answers like one without, even during an outage. A user's list leaves out
 tokens another user issued before the name changed hands.
 
+## Tokens across promotion
+
+Only with `@device_tokens` named in `DBBASIC_REPLICATION_COLLECTIONS` does the
+token store replicate ([replication.md](replication.md)). If it is not named,
+a follower has no tokens and a promoted box starts with none of the old
+primary's: every device must be issued a new one.
+
+With it named:
+
+- **What copies.** Each issue and revoke is one journal entry carrying the
+  token's hash, name, owner, `created_at` and `revoked_at`: never the raw
+  token, and never `last_used_at` (so a follower's `last_used_at` is its own,
+  and on a follower a token's use is not recorded at all). A device's
+  rotation (issuing a second token for a name, which revokes the first) is one
+  write of several entries and is promoted whole or not at all.
+- **On a follower** a device token authenticates only while the copy is
+  fresh. Before the first good pull, while the pull is `diverged` or
+  `schema_mismatch`, and once the last good pull is older than
+  `DBBASIC_FOLLOWER_TOKEN_STALE_SECONDS` (default 900), a device token is
+  answered `503` with `Retry-After`, never trusted: a token revoked on the
+  primary stops working on a follower only once a pull has copied the revoke.
+  A follower cannot issue or revoke a token (`409`), and a token the
+  `dns_names` check would revoke is refused `401` there and revoked by the
+  primary.
+- **After promotion** the new primary holds every token the old one had
+  replicated. A token that was active stays active; one revoked (or rotated
+  out) stays revoked; the devices keep working with the tokens they hold.
+  Nothing re-issues. A revoked token is never made active again by a copy.
+- **Revocations the new primary never received.** If the old primary revoked a
+  token after the last entry the new primary copied, that token is **still
+  active on the new primary**. The old primary's set-aside names such
+  revocations (`device_token_revocations` in `GET /admin/replication` on the
+  fenced box). Revoke those names on the new primary
+  (`DELETE /admin/device-tokens/<name>`) yourself, as soon as the old box is
+  readable; until then a token you meant to be dead works. The same goes for a
+  token issued on the old primary only in its tail: it is in the set-aside,
+  and the device holding it must be issued a new token on the new primary.
+- **On the fenced old primary** no device token authenticates at all, whatever
+  its state.
+- **Replication keys are not device tokens.** A `drk_` key is per box, never
+  replicates, and is not on the new primary: issue the new primary's own keys
+  for the boxes that will follow it ([replication.md](replication.md#promoting-a-follower-the-runbook)).
+
 ## Storage
 
 `identity/device_tokens.tsv` under the data directory, owner-only (`0600`),
