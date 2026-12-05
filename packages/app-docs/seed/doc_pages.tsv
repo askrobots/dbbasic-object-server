@@ -12979,6 +12979,167 @@ If a host cannot meet this, do not enable user code on it. Never set
 `DBBASIC_USER_CODE_ISOLATION=unsafe-dev` on a server: it runs user code
 without the wall and exists for development machines (macOS).
 
+## Replication: two boxes
+
+Replication needs two boxes, each a server and a daemon on its own two volumes.
+The operator's guide (what the settings mean, how to promote, fence and rejoin)
+is [replication.md](/docs/replication); this section is the Docker half. Save the
+file below next to `docker-compose.yml` as `docker-compose.replication.yml`.
+It puts a primary and a follower on one machine and one private network, which
+is enough to see replication work and to rehearse a promotion. **In production
+the two boxes are separate hosts**: use the `x-primary-env` block on one and
+the `x-follower-env` block on the other, and set `DBBASIC_FOLLOWER_OF` to the
+primary's public `https://` name (and drop `DBBASIC_REPLICATION_ALLOW_HTTP`).
+
+```yaml
+# Two boxes on one machine, to try replication. In production each box is its
+# own host: give each its own copy of the x-box blocks and point
+# DBBASIC_FOLLOWER_OF at the primary's public https:// name.
+x-box: &box
+  image: dbbasic-object-server
+  restart: unless-stopped
+  networks: [repl]
+
+x-primary-env: &primary-env
+  DBBASIC_ADMIN_TOKEN: ${PRIMARY_ADMIN_TOKEN:?set PRIMARY_ADMIN_TOKEN}
+  DBBASIC_ENABLE_REPLICATION: ""true""
+  DBBASIC_REPLICATION_COLLECTIONS: ${REPLICATED:-orders,customers,@device_tokens}
+
+x-follower-env: &follower-env
+  DBBASIC_ADMIN_TOKEN: ${FOLLOWER_ADMIN_TOKEN:?set FOLLOWER_ADMIN_TOKEN}
+  DBBASIC_ENABLE_REPLICATION: ""true""
+  DBBASIC_REPLICATION_COLLECTIONS: ${REPLICATED:-orders,customers,@device_tokens}
+  DBBASIC_FOLLOWER_OF: http://primary-server:8001
+  DBBASIC_FOLLOWER_KEY_FILE: /data/state/follower.key
+  # http:// is for this private compose network only. Use https:// between hosts.
+  DBBASIC_REPLICATION_ALLOW_HTTP: ""true""
+
+services:
+  primary-server:
+    <<: *box
+    build: .
+    environment: *primary-env
+    volumes: [""primary-objects:/data/objects"", ""primary-data:/data/state""]
+    ports: [""8001:8001""]
+
+  primary-daemon:
+    <<: *box
+    environment: *primary-env
+    volumes: [""primary-objects:/data/objects"", ""primary-data:/data/state""]
+    command: [""python"", ""object_daemon.py""]
+    depends_on:
+      primary-server: {condition: service_started}
+
+  # The follower starts only with --profile follower, after the key is in place.
+  follower-server:
+    <<: *box
+    profiles: [follower]
+    environment: *follower-env
+    volumes: [""follower-objects:/data/objects"", ""follower-data:/data/state""]
+    ports: [""8002:8001""]
+
+  follower-daemon:
+    <<: *box
+    profiles: [follower]
+    environment: *follower-env
+    volumes: [""follower-objects:/data/objects"", ""follower-data:/data/state""]
+    command: [""python"", ""object_daemon.py""]
+    depends_on:
+      follower-server: {condition: service_started}
+
+networks:
+  repl: {}
+
+volumes:
+  primary-objects:
+  primary-data:
+  follower-objects:
+  follower-data:
+```
+
+How it differs from the single-box file: each box's server and daemon share one
+environment (the daemon prunes the journal and pulls; a follower with no daemon
+copies nothing); the follower's services are in a profile so they start only
+once its key is in place; and `DBBASIC_REPLICATION_ALLOW_HTTP` lets the
+follower use `http://` on the private compose network.
+
+**Bring it up.**
+
+1. Start the primary:
+
+   ```bash
+   export PRIMARY_ADMIN_TOKEN=<a secret>  FOLLOWER_ADMIN_TOKEN=<another>
+   docker compose -f docker-compose.replication.yml up -d --build
+   ```
+
+2. Install the same packages and schemas on **both** boxes before the follower's
+   daemon starts. Schemas do not replicate, and a follower whose schema differs
+   stops as `schema_mismatch` (if you did it in the other order, install them
+   and ask for a reseed; see replication.md, ""Monitoring"").
+3. Issue a key on the primary, and store it on the follower's volume, owner-only
+   and owned by the server's user, without putting it on a command line:
+
+   ```bash
+   KEY=$(curl -s -X POST -H ""Authorization: Token $PRIMARY_ADMIN_TOKEN"" \
+         -H ""Content-Type: application/json"" http://localhost:8001/admin/replication/keys \
+         -d '{""name"": ""second-box"", ""collections"": [""orders"", ""customers"", ""@device_tokens""]}' \
+         | python3 -c 'import sys,json; print(json.load(sys.stdin)[""key""])')
+   printf %s ""$KEY"" | docker compose -f docker-compose.replication.yml --profile follower \
+       run --rm --no-deps -T -u dbbasic --entrypoint sh follower-server \
+       -c 'umask 077 && cat > /data/state/follower.key'
+   ```
+
+4. Start the follower and check it:
+
+   ```bash
+   docker compose -f docker-compose.replication.yml --profile follower up -d
+   curl -s -H ""Authorization: Token $FOLLOWER_ADMIN_TOKEN"" http://localhost:8002/admin/replication
+   ```
+
+   Look for `""role"": ""follower""` and `""state"": ""ok""`.
+
+**Run the replication CLI inside the box**, as the server's user, never from the
+host against a bind mount (the locks may not be shared; see
+[durability-and-recovery.md](/docs/durability-and-recovery#keep-the-data-directory-on-a-local-disk)).
+The data directory in the image is `/data/state`:
+
+```bash
+docker compose -f docker-compose.replication.yml --profile follower exec -u dbbasic \
+    follower-server python -m object_replication status --base-dir /data/state
+```
+
+(`exec` needs the container running. When it is not, as after a refused start,
+use `run --rm --no-deps -T -u dbbasic --entrypoint python follower-server -m
+object_replication ...` instead; the command reads the same volume.)
+
+**Promoting the follower** (after stopping the primary: `docker compose -f
+docker-compose.replication.yml stop primary-server primary-daemon`):
+
+1. `status`, then `promote --base-dir /data/state --expected-epoch <follower.epoch> --primary-is-stopped`,
+   as in [replication.md](/docs/replication#promoting-a-follower-the-runbook). Stop
+   `follower-daemon` first if it is running.
+2. Delete the `DBBASIC_FOLLOWER_OF` and `DBBASIC_FOLLOWER_KEY_FILE` lines from
+   `x-follower-env`, then recreate the follower's two services so they pick it up:
+
+   ```bash
+   docker compose -f docker-compose.replication.yml --profile follower up -d --force-recreate \
+       follower-server follower-daemon
+   ```
+
+   Until you do, the server **refuses to start** (and restarts in a loop):
+   `replication/state.json` says primary and the environment says follower. That
+   is the guard working. Its log says what to change.
+3. Check `curl -s -H ""Authorization: Token $FOLLOWER_ADMIN_TOKEN""
+   http://localhost:8002/replication/status` shows `""role"": ""primary""` and the
+   new `epoch`, then point clients at it and release the held reactions as the
+   guide says.
+
+The old primary's volume is untouched. When you bring it back, set
+`DBBASIC_REPLICATION_PEERS` and `DBBASIC_REPLICATION_PEER_KEY_FILE` on it (a key
+the new primary issued) so it fences itself at start, or fence it by hand. Copy
+`/data/state/replication/set-aside/` off the volume before you delete it: a
+backup does not include it.
+
 ## See Also
 
 For everything not specific to Docker -- write gates, package installs,
@@ -12988,6 +13149,7 @@ first admin user and password login -- see:
 - [`docs/single-vm-deployment.md`](/docs/single-vm-deployment)
 - the root `README.md`, especially ""First Auth Setup"" and
   ""Public Repository Safety""
+- [`docs/replication.md`](/docs/replication) for running a second box that can take over
 
 ## Security Notes
 
