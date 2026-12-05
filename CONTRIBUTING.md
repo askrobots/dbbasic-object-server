@@ -175,7 +175,7 @@ lane it set out to run passed.
 | `release` | `scripts/release_gate.sh all` | always |
 | `3.14t` | `scripts/test_versions.sh 3.14t`, free-threaded | the change touches threads, locks, logs, rotation, the worker pool, the sandbox, records storage or the journal |
 | `linux` | `scripts/test_linux_sandbox.sh all` | the change touches the sandbox, the launcher, execution, the worker pool, the runtime or the image's entrypoint |
-| `replication` | `scripts/test_replication.sh` | the change touches `object_replication*`, `object_records.py`, `object_record_changes.py`, `object_device_tokens.py`, `object_daemon.py`, `object_packages.py`, `object_backup.py`, `tests/replication_harness/` or `scripts/test_replication.sh` |
+| `replication` | `scripts/test_replication.sh` | the change touches `object_replication*`, `object_records.py`, `object_record_changes.py`, `object_device_tokens.py`, `object_daemon.py`, `object_data_dir_fs.py`, `object_packages.py`, `object_backup.py`, `tests/replication_harness/` or `scripts/test_replication.sh` |
 
 The whole suite always runs because failures turn up in files nobody touched (a test that compares a
 whole payload breaks when a key is added somewhere else). The exact paths are in one table,
@@ -235,6 +235,57 @@ lock whose pid is gone, and releases on any exit, signals included. `scripts/gat
 lock for its whole run (a `--dry-run` does not), unless `HEAVY_LOCK_HELD` names this checkout's lock
 (a lock held for another checkout does not count). Agents run `scripts/heavy_lock.sh scripts/test_fast.sh` before handing back, never the bare
 script, so their suite never overlaps a gate.
+
+## Running the replication harness
+
+Replication (the journal, followers, promotion, fencing and rejoin; operator's
+guide in `docs/replication.md`) is tested against real boxes, because the
+failures that matter (a primary killed mid-write, a partition, a box coming
+back after its replacement) cannot be shown in one process.
+
+```
+scripts/test_replication.sh                # every scenario
+scripts/test_replication.sh S6 S7 S8 S9    # the failover story only (name any scenarios)
+REPL_HARNESS_WORKTREE=1 scripts/test_replication.sh S1   # build the working tree, uncommitted changes included
+```
+
+It needs `docker`, `git` and `python3` on the host and installs nothing. It
+builds the project's own image from a clean checkout of one commit
+(`REPL_HARNESS_COMMIT`, default `HEAD`), then starts each scenario's boxes: a
+server container (two uvicorn workers) and a daemon container on one pair of
+named volumes, as `docker-compose.yml` runs a box. Boxes sit on a network made
+with `docker network create --internal`, so nothing reaches the internet and no
+port is published; the driver talks to a box only through `docker exec`. Every
+resource is named `repl-<run>-...` and removed on exit, the image too unless
+`REPL_HARNESS_KEEP=1`. One `OK` or `FAIL` line is printed per scenario and the
+exit status is non-zero if any failed. Logs go to `build/test-replication/`
+(`REPL_HARNESS_LOGS`).
+
+| Scenario | What it proves |
+|---|---|
+| `H0` | every write path is journalled, then again with a small journal bound so segments are pruned during the run |
+| `S1` | steady writes while the follower's daemon pulls: both converge, change logs equal line for line |
+| `S2` | a follower down for 300 writes converges without a reseed |
+| `S3` | a follower behind the pruned journal gets one `410`, one reseed, and converges |
+| `S4` | a partition: pulls are `unreachable`, a write to the follower is `409`, and it converges when healed |
+| `S5` | the primary killed in the middle of concurrent writes loses nothing it acknowledged |
+| `S6` to `S9` | the failover story: promote, the old primary fenced on its return with an exact set-aside, rejoin, a third box repointed, device tokens and keys across it |
+| `S10` | a row edited by hand on the follower is found and nothing is overwritten |
+| `S11` | a handler that writes a row and sends mail runs exactly once per write across a promotion |
+| `S12` | a wrong key, a key of the wrong scope, and a schema that differs |
+
+`REPL_HARNESS_BUDGET` (default 360 seconds) is the whole run's limit; a run
+over it fails. `REPL_HARNESS_OFFLINE=1` builds only from what Docker already
+has. The `scripts/test_replication.sh` header lists every variable.
+
+**The gate runs it for you** when the change touches replication: the
+`replication` lane (table above) is turned on by `object_replication*`,
+`object_records.py`, `object_record_changes.py`, `object_device_tokens.py`,
+`object_daemon.py`, `object_packages.py`, `object_backup.py`,
+`object_data_dir_fs.py`, `tests/replication_harness/` and the script itself;
+`scripts/gate.sh --with replication` forces it. CI does not run it. Check what
+the gate will do with `scripts/gate.sh --dry-run`. With replication off, files
+must stay byte-identical and writes about as fast.
 
 ## Pull Requests
 
