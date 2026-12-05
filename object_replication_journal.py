@@ -589,6 +589,10 @@ class _View:
         self.reset()
         self.state_sig: tuple[int, int, int] | None = None
         self.state: dict[str, Any] | None = None
+        # state.json's "journal_id" as this process last read it: a rejoin
+        # retires the journal and names a new id, so a process that saw the
+        # old journal's entries knows they were moved on purpose (_sync).
+        self.journal_id: str | None = None
 
     def reset(self) -> None:
         self.segment: Path | None = None   # the active segment
@@ -665,8 +669,9 @@ def _sync(base_dir: Path | str, view: _View) -> None:
     segments (_scan_for_stream), never from the whole journal."""
     segments = _segments(base_dir)
     if not segments:
-        if view.seq:
+        if view.seq and _peek_journal_id(base_dir) == view.journal_id:
             raise JournalCorruptError("the journal's segments are gone but this process saw entries")
+        # Empty, or retired by a rejoin (state.json names a new journal).
         view.reset()
         return
     active = segments[-1]
@@ -1031,6 +1036,17 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
+def _peek_journal_id(base_dir: Path | str) -> str | None:
+    """state.json's "journal_id" read directly (no view, no checks), for
+    _sync's one question: was the journal retired on purpose?"""
+    try:
+        state = json.loads((replication_dir(base_dir) / STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = state.get("journal_id") if isinstance(state, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     data = json.dumps(payload, sort_keys=True, indent=2).encode("utf-8") + b"\n"
@@ -1072,6 +1088,7 @@ def _load_state(base_dir: Path | str, view: _View, *, create: bool) -> dict[str,
         raise JournalCorruptError("replication/state.json does not hold a role and an epoch")
     view.state_sig = sig
     view.state = state
+    view.journal_id = state.get("journal_id") if isinstance(state.get("journal_id"), str) else None
     return state
 
 
@@ -1141,27 +1158,64 @@ def _write_lines(path: Path, payload: bytes, old_end: int, *, new: bool = False)
         os.close(fd)
 
 
+def _write_segment_whole(path: Path, payload: bytes) -> None:
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(temp, path)  # never over an existing segment
+    finally:
+        os.unlink(temp)
+
+
 def _append_locked(base_dir: Path | str, view: _View,
                    items: list[tuple[str, str, dict[str, Any]]]) -> list[dict[str, Any]]:
     _sync(base_dir, view)
     state = _load_state(base_dir, view, create=True)
     assert state is not None
     if state["role"] != ROLE_PRIMARY:
+        fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+        if state["role"] == ROLE_FENCED and fenced_by.get("primary"):
+            raise NotPrimaryError(
+                f"this box is fenced: {fenced_by['primary']} is the primary since epoch "
+                f"{fenced_by.get('epoch')}; write there")
         raise NotPrimaryError(
             f"this box is {state['role']} (epoch {state['epoch']}); it takes no writes to "
             "replicated collections"
         )
+    if items and promotion_incomplete(state):
+        # A promotion that stopped before its reaction cursors were set: no
+        # write until `promote`, run again, finishes it (the marker alone,
+        # with no items, may still be written).
+        raise NotPrimaryError(
+            "this box's promotion to primary did not finish; run promote again before it "
+            "takes writes")
     epoch = int(state["epoch"])
     if epoch < view.epoch:
         raise JournalCorruptError(
             f"replication/state.json says epoch {epoch} but the journal is at epoch {view.epoch}"
         )
     started = int(state["epoch_started_after_seq"])
+    base_seq, base_hash = view.seq, view.hash
+    if view.segment is None and not view.seq and started > 0:
+        # An empty journal on a promoted box: it continues the old primary's
+        # numbering, after the last entry this box held, chained to that
+        # entry's hash (start_promoted_epoch). Nothing else starts there.
+        chain = state.get("epoch_chain")
+        if not isinstance(chain, str) or not chain:
+            raise JournalCorruptError(
+                f"replication/state.json starts epoch {epoch} after seq {started} but names no "
+                "chain, and the journal is empty")
+        base_seq, base_hash = started, chain
     if epoch > max(view.epoch, 1):
         # state.json starts an epoch the journal has no marker for: bump_epoch
-        # writes the state first and the marker second, and died between.
-        # Write the marker now, ahead of anything else.
-        if view.seq != started:
+        # (or a promotion) writes the state first and the marker second, and
+        # died between. Write the marker now, ahead of anything else.
+        if base_seq != started:
             raise JournalCorruptError(
                 f"replication/state.json starts epoch {epoch} after seq {started}, but the "
                 f"journal's head is seq {view.seq} at epoch {view.epoch}"
@@ -1176,14 +1230,14 @@ def _append_locked(base_dir: Path | str, view: _View,
     sealed: Path | None = None
     if segment is None:
         _ensure_dir(journal_dir(base_dir))
-        segment = journal_dir(base_dir) / _segment_name(view.seq + 1)
+        segment = journal_dir(base_dir) / _segment_name(base_seq + 1)
     elif view.seq and view.end >= segment_bytes():
         # Rotate: a batch never spans two segments, so a segment may run
         # past the bound by one batch.
         sealed = segment
         segment = journal_dir(base_dir) / _segment_name(view.seq + 1)
     new = segment != view.segment
-    seq, prev = view.seq, view.hash
+    seq, prev = base_seq, base_hash
     at = _utc_now()
     entries: list[dict[str, Any]] = []
     lines: list[bytes] = []
@@ -1198,7 +1252,13 @@ def _append_locked(base_dir: Path | str, view: _View,
         lines.append(line)
         prev = line_hash(line)
     payload = b"".join(line + b"\n" for line in lines)
-    _write_lines(segment, payload, 0 if new else view.end, new=new)
+    if new and base_seq != view.seq:
+        # The first segment of a promoted box's journal, named after a seq
+        # above 1: written whole or not at all (a torn one could not be told
+        # from a journal whose older segments are missing).
+        _write_segment_whole(segment, payload)
+    else:
+        _write_lines(segment, payload, 0 if new else view.end, new=new)
     st = os.stat(segment)
     if new:
         view.segment = segment
@@ -1311,15 +1371,296 @@ def adopt_follower_role(base_dir: Path | str, primary: str) -> dict[str, Any]:
         _sync(base_dir, view)
         state = _load_state(base_dir, view, create=False)
         if state is not None and state["role"] == ROLE_FOLLOWER:
-            if state.get("primary") == primary:
+            pinned = state.get("rejoined_to")
+            if pinned:
+                # rejoin named the primary: until the environment names the
+                # same one, this box neither re-points nor pulls (the caller
+                # sees primary != its setting and refuses).
+                if pinned != primary:
+                    return dict(state)
+                new_state = {key: value for key, value in state.items()
+                             if key != "rejoined_to"}
+                new_state["primary"] = primary
+            elif state.get("primary") == primary:
                 return dict(state)
-            new_state = {**state, "primary": primary}
+            else:
+                new_state = {**state, "primary": primary}
         elif state is not None and (state["role"] != ROLE_PRIMARY or view.seq):
             return dict(state)
         else:
             new_state = {"format": STATE_FORMAT, "role": ROLE_FOLLOWER,
                          "epoch": int(state["epoch"]) if state else 1,
                          "epoch_started_after_seq": 0, "primary": primary}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
+
+
+# --- promotion, fencing, rejoining (phase 6) ----------------------------------------
+#
+# state.json decides the role; these are the only writes that change it after
+# a box has entries (object_replication runs them for a person: promote,
+# fence, rejoin). Each is written state first, so a crash part way leaves a
+# state that the same call, run again, finishes (or that refuses writes
+# until it is). None of them deletes an entry.
+
+PROMOTE_REASON = "promote"
+PROMOTION_STEP_REACTIONS = "reactions"
+
+
+def promotion_incomplete(state: Mapping[str, Any] | None) -> bool:
+    """state.json is a primary whose promotion stopped before its reaction
+    cursors were set: no reaction may run and no write may be taken until
+    ``promote`` is run again (it resumes)."""
+    promoted = state.get("promotion") if state else None
+    return isinstance(promoted, dict) and promoted.get("step") != "done"
+
+
+def start_promoted_epoch(base_dir: Path | str, *, epoch: int, after_seq: int, chain: str,
+                         old_primary: str | None, at: str,
+                         floors: Mapping[str, int] | None = None) -> dict[str, Any]:
+    """A follower becomes the primary of ``epoch``. Its journal continues the
+    old primary's numbering: the epoch marker is entry ``after_seq + 1`` and
+    its ``prev`` is ``chain``, the hash of the last old-primary entry this
+    box holds (its follower position). state.json is written first, then the
+    marker; a crash between leaves a state the next append (or this call,
+    run again with the same arguments) completes. The state carries
+    ``promotion: {"step": "reactions"}`` until finish_promotion.
+
+    ``floors`` are the followed collections whose snapshot (a reseed) holds
+    entries past ``after_seq``: {collection: the seq it holds through}. They
+    are kept as ``epoch_floors`` and shown in the status, so the old
+    primary's set-aside leaves out what this box already holds.
+
+    Refused (ReplicationError) unless state.json says follower and the
+    journal is empty (a follower writes no entries of its own; a rejoined box
+    had its old journal retired), or the epoch would not go up."""
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 2:
+        raise ValueError("a promoted epoch is 2 or more")
+    if isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0:
+        raise ValueError("after_seq must be a seq")
+    if not isinstance(chain, str) or (after_seq > 0 and not re.fullmatch(r"[0-9a-f]{64}", chain)):
+        raise ValueError("chain must be the hash of entry after_seq")
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None:
+            raise ReplicationError("this box has no replication state; only a follower is promoted")
+        promoted = state.get("promotion")
+        if (state["role"] == ROLE_PRIMARY and isinstance(promoted, dict)
+                and int(state["epoch"]) == epoch
+                and int(state["epoch_started_after_seq"]) == after_seq
+                and state.get("epoch_chain", "") == chain):
+            _append_locked(base_dir, view, [])  # the marker, if a crash lost it
+            return dict(state)
+        if state["role"] != ROLE_FOLLOWER:
+            raise ReplicationError(f"this box is {state['role']}; only a follower is promoted")
+        if view.seq or _segments(base_dir):
+            raise ReplicationError(
+                "this follower holds journal entries of its own; it cannot continue another "
+                "primary's numbering")
+        if epoch <= int(state["epoch"]):
+            raise ReplicationError(f"epoch {epoch} is not above this box's epoch {state['epoch']}")
+        new_state = {key: value for key, value in state.items()
+                     if key not in ("fenced_by", "set_aside", "retire_journal")}
+        new_state.update(
+            role=ROLE_PRIMARY, primary=None, epoch=epoch, epoch_started_after_seq=after_seq,
+            epoch_chain=chain, epoch_reason=PROMOTE_REASON,
+            epoch_floors={str(k): int(v) for k, v in (floors or {}).items()},
+            promotion={"step": PROMOTION_STEP_REACTIONS, "at": at, "old_primary": old_primary,
+                       "after_seq": after_seq, "row_reactions": ROW_REACTIONS_HELD})
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        view.settled.clear()
+        _append_locked(base_dir, view, [])
+        return dict(new_state)
+
+
+def finish_promotion(base_dir: Path | str) -> dict[str, Any]:
+    """The last step of a promotion: the reaction cursors are set, so the
+    box may take writes and run reactions. Idempotent."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or state["role"] != ROLE_PRIMARY:
+            raise ReplicationError("this box is not a promoted primary")
+        _append_locked(base_dir, view, [])  # the marker first, if it is missing
+        promoted = state.get("promotion")
+        if not isinstance(promoted, dict) or promoted.get("step") == "done":
+            return dict(state)
+        new_state = {**state, "promotion": {**promoted, "step": "done"}}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
+
+
+ROW_REACTIONS_HELD = "held"
+ROW_REACTIONS_RUNNING = "running"
+
+
+def row_reactions_held(state: Mapping[str, Any] | None) -> bool:
+    """A promoted box's mail, connector and timed-transition passes wait
+    for a person (release_row_reactions): they act on a row's state, which
+    may be behind the old primary's."""
+    promoted = (state or {}).get("promotion")
+    return isinstance(promoted, dict) and promoted.get("row_reactions") == ROW_REACTIONS_HELD
+
+
+def release_row_reactions(base_dir: Path | str, at: str) -> dict[str, Any]:
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or state["role"] != ROLE_PRIMARY:
+            raise ReplicationError("only a promoted primary holds its row reactions")
+        promoted = state.get("promotion")
+        if not row_reactions_held(state):
+            return dict(state)
+        new_state = {**state, "promotion": {**promoted, "row_reactions": ROW_REACTIONS_RUNNING,
+                                            "row_reactions_released_at": at}}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
+
+
+def fence_state(base_dir: Path | str, fenced_by: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """A primary learns of a higher epoch: state.json says ``fenced`` (from
+    this moment append() refuses every journalled write, and nothing here
+    prunes or settles), naming who fenced it, with the set-aside still to
+    copy (``set_aside: {"pending": true}``). Returns (state, changed).
+
+    Already fenced: unchanged (the first fence's facts stand; a later,
+    higher epoch is recorded as ``fenced_by_latest``). Refused
+    (ReplicationError) for a follower, or when ``fenced_by["epoch"]`` is not
+    above this box's epoch. Nothing is read or deleted from the journal."""
+    by_epoch = fenced_by.get("epoch")
+    if isinstance(by_epoch, bool) or not isinstance(by_epoch, int):
+        raise ValueError("fenced_by needs the new epoch")
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=True)
+        assert state is not None
+        if state["role"] == ROLE_FENCED:
+            known = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+            if by_epoch > int(known.get("epoch") or 0):
+                new_state = {**state, "fenced_by_latest": dict(fenced_by)}
+                _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+                view.state_sig = None
+                return dict(new_state), False
+            return dict(state), False
+        if state["role"] != ROLE_PRIMARY:
+            raise ReplicationError(f"this box is {state['role']}; only a primary is fenced")
+        if by_epoch <= int(state["epoch"]):
+            raise ReplicationError(
+                f"epoch {by_epoch} is not above this box's epoch {state['epoch']}; "
+                "a primary is fenced only by a higher epoch")
+        new_state = {**state, "role": ROLE_FENCED, "fenced_by": dict(fenced_by),
+                     "set_aside": {"pending": True}}
+        new_state.pop("promotion", None)
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state), True
+
+
+def fenced_tail(base_dir: Path | str, after_seq: int) -> dict[str, Any]:
+    """What a fenced box holds after ``after_seq`` (the seq the new primary
+    started after): {"head_seq","oldest_seq","fork_hash","lines"}. ``lines``
+    are the committed entry lines with seq > after_seq, oldest first, byte
+    for byte; ``fork_hash`` the hash of entry ``after_seq`` (None when the
+    journal no longer holds it, or never did). Only on a fenced box, whose
+    journal no longer changes."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or state["role"] != ROLE_FENCED:
+            raise ReplicationError("only a fenced box's tail is set aside")
+        segments = _segments(base_dir)
+        oldest = _segment_first(segments[0]) if segments else view.seq + 1
+        head = view.seq
+        fork = _hash_of(view, segments, after_seq) if after_seq <= head else None
+        frozen = _Frozen(view.segment, view.end, view.seq, view.hash)
+    lines = _lines_between(frozen, segments, max(after_seq + 1, oldest), head)
+    return {"head_seq": head, "oldest_seq": oldest, "fork_hash": fork, "lines": lines}
+
+
+def record_set_aside(base_dir: Path | str, summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Write the finished set-aside summary into a fenced box's state."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or state["role"] != ROLE_FENCED:
+            raise ReplicationError("only a fenced box records a set-aside")
+        new_state = {**state, "set_aside": dict(summary)}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
+
+
+RETIRED_DIR = "retired"
+
+
+def retire_to_follower(base_dir: Path | str, primary: str, journal_id: str,
+                       at: str) -> dict[str, Any]:
+    """Rejoin: a fenced box becomes a follower of ``primary``. state.json is
+    written first (role follower, a new ``journal_id``, ``retire_journal``
+    set), then the journal directory is MOVED to
+    ``replication/retired/journal-epoch-<e>-<head>-<id>`` (never deleted: the
+    set-aside is a copy of its tail, and the whole old history stays for a
+    person), then the flag is cleared. A crash part way: the same call
+    finishes it. Every other process learns from the new journal_id that the
+    journal it saw was retired on purpose (_sync)."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None:
+            raise ReplicationError("this box has no replication state")
+        if not (state["role"] == ROLE_FENCED
+                or (state["role"] == ROLE_FOLLOWER and state.get("retire_journal"))):
+            raise ReplicationError(f"this box is {state['role']}; only a fenced box rejoins this way")
+        if state["role"] == ROLE_FENCED:
+            head = view.seq
+            new_state = {key: value for key, value in state.items()
+                         if key not in ("fenced_by", "fenced_by_latest", "set_aside",
+                                        "epoch_chain", "promotion")}
+            new_state.update(
+                role=ROLE_FOLLOWER, primary=primary, rejoined_to=primary,
+                epoch_started_after_seq=0, journal_id=journal_id,
+                retire_journal=f"journal-epoch-{state['epoch']}-{head}-{journal_id[:12]}",
+                rejoined={"at": at, "fenced_by": state.get("fenced_by"),
+                          "set_aside": state.get("set_aside")})
+            _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+            view.state_sig = None
+            state = new_state
+        source = journal_dir(base_dir)
+        if source.exists():
+            target = replication_dir(base_dir) / RETIRED_DIR / str(state["retire_journal"])
+            _ensure_dir(target.parent)
+            os.replace(source, target)
+        view.reset()
+        done = {key: value for key, value in state.items() if key != "retire_journal"}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, done)
+        view.state_sig = None
+        return dict(done)
+
+
+def repoint_follower(base_dir: Path | str, primary: str) -> dict[str, Any]:
+    """A follower is told to follow ``primary`` from now on (rejoin on a box
+    that already follows). Only the URL changes."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is None or state["role"] != ROLE_FOLLOWER:
+            raise ReplicationError("this box is not a follower")
+        if state.get("primary") == primary and state.get("rejoined_to") == primary:
+            return dict(state)
+        new_state = {**state, "primary": primary, "rejoined_to": primary}
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         return dict(new_state)

@@ -209,7 +209,13 @@ def dispatch_pending(
     dispatched_pairs = _load_markers(marker_path)
 
     max_ts = cursor
+    import object_replication
+
     for change in fresh:
+        # A box fenced (or demoted) while this pass runs dispatches nothing
+        # more; the cursor stays before the change not dispatched.
+        if not object_replication.may_react(base_dir):
+            break
         # Per-entry isolation: a malformed change or a handler exception
         # must never stop the rest of the batch or prevent the cursor from
         # advancing past everything that DID work.
@@ -424,3 +430,74 @@ def _clear_markers(path: Path) -> None:
         path.write_text("", encoding="utf-8")
     except OSError:
         pass
+
+
+# --- promotion (object_replication.promote) ----------------------------------------------
+#
+# A follower's change logs hold the old primary's lines, verbatim, and the
+# old primary already dispatched (and notified) them. When the follower is
+# promoted, both cursors are set past every one of them before its daemon
+# runs a pass, so its first passes react only to its own writes. Cursors are
+# change-log timestamps; the old primary's clock may run ahead of this box's,
+# so the cursor is the later of now and the newest line held.
+
+# object_daemon.process_notifications' cursor (object_daemon.NOTIFY_CURSOR_NAME;
+# tests/test_replication_promotion.py pins that they are the same name).
+NOTIFY_CURSOR_NAME = ".notify_cursor"
+
+
+def _parse_stamp(text: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def promotion_cursor(base_dir: Path | str, *, now: float) -> str:
+    """The later of ``now`` and the newest change line of any collection,
+    in the change log's own spelling (UTC isoformat). Timestamps are parsed,
+    never compared as text: two spellings of one instant do not sort alike."""
+    newest = datetime.fromtimestamp(now, timezone.utc)
+    root = Path(base_dir) / object_record_changes.RECORD_CHANGES_DIR
+    try:
+        names = sorted(entry.name for entry in os.scandir(root) if entry.is_dir())
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            payload = object_record_changes.list_record_changes(name, base_dir=base_dir, limit=1)
+        except (object_collections.InvalidCollectionNameError, OSError, ValueError):
+            continue
+        for change in payload.get("changes") or []:
+            stamp = _parse_stamp(str(change.get("timestamp") or ""))
+            if stamp is not None and stamp > newest:
+                newest = stamp
+    return newest.astimezone(timezone.utc).isoformat()
+
+
+def set_cursors_after_promotion(base_dir: Path | str, cursor: str) -> None:
+    """Write both cursors (never backwards) and clear the dispatch marker,
+    each file written whole (temp file, fsync, rename)."""
+    base = Path(base_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    target = _parse_stamp(cursor)
+    for name in (CURSOR_FILE_NAME, NOTIFY_CURSOR_NAME):
+        path = base / name
+        try:
+            existing = _parse_stamp(path.read_text(encoding="utf-8").strip())
+        except OSError:
+            existing = None
+        if existing is not None and target is not None and existing >= target:
+            continue
+        _write_whole(path, cursor)
+    _write_whole(base / MARKER_FILE_NAME, "")
+
+
+def _write_whole(path: Path, text: str) -> None:
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(temp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)

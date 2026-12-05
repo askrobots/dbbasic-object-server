@@ -141,6 +141,9 @@ _SESSION_CACHE_MAX_PATHS = 64
 # A file whose mtime is younger than this when we parse it is not cached: a
 # same-size rewrite inside the filesystem's timestamp granularity would be
 # indistinguishable by stat.  Comfortably above coarse (4-10 ms) granularities.
+# "Young" is judged by the newer of mtime and ctime: a writer can set mtime back
+# (os.utime, rsync -t, cp -p), but cannot set ctime, which is the kernel's own
+# record of the last change and moves in the same coarse ticks.
 _SESSION_CACHE_RACY_NS = 50_000_000
 
 # The same stat-signature scheme for users.tsv, holding only user_id ->
@@ -1663,7 +1666,7 @@ def _sessions_snapshot(path: Path) -> _SessionSnapshot:
         generation = _SESSION_CACHE_GENERATION
     parsed_at = time.time_ns()
     snapshot = _build_snapshot(_parse_sessions_file(path))
-    racy = parsed_at - info.st_mtime_ns < _SESSION_CACHE_RACY_NS
+    racy = parsed_at - max(info.st_mtime_ns, info.st_ctime_ns) < _SESSION_CACHE_RACY_NS
     with _SESSION_CACHE_LOCK:
         # A concurrent in-module write bumps the generation; do not store a
         # snapshot that may predate it.
@@ -1775,7 +1778,7 @@ def _stat_cached(path: Path, parse: Any) -> dict[str, Any]:
         generation = _STANDING_CACHE_GENERATION
     parsed_at = time.time_ns()
     standings = parse(path)
-    racy = parsed_at - info.st_mtime_ns < _SESSION_CACHE_RACY_NS
+    racy = parsed_at - max(info.st_mtime_ns, info.st_ctime_ns) < _SESSION_CACHE_RACY_NS
     with _STANDING_CACHE_LOCK:
         if generation == _STANDING_CACHE_GENERATION and not racy:
             if cache_key not in _STANDING_CACHE and len(_STANDING_CACHE) >= _SESSION_CACHE_MAX_PATHS:

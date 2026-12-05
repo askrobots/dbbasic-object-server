@@ -54,6 +54,7 @@ PINNED_MENTIONS = {
     "object_backup.py:<module>": "constants",
     "object_backup.py:_ReplicationRestoreGuard.collection": "row 11: restore bumps the epoch",
     "object_backup.py:_missing_file_bytes": "read",
+    "object_backup.py:_replicated_changes": "read: a restore's refusal before it changes a file",
     "object_backup.py:main": "read (restore --preview)",
     "object_backup.py:read_backup_member": "read",
     "object_backup.py:verify_runtime_backup": "read",
@@ -141,6 +142,10 @@ PINNED_PATH_CALLERS = {
     "object_replication_journal.py:collection_digest": "read",
     "object_replication.py:_make_durable": "fsync only: a follower's rows before its position",
     "object_replication.py:local_data_streams": "read: does the box hold rows before following",
+    "object_replication.py:_rows_removed_by": "read: the rows a prune entry of an open batch "
+                                             "removes, kept to undo it at promotion",
+    "object_replication.py:_keep_replicated_files": "read: copied aside before a forced rejoin's "
+                                                    "reseed",
     "object_server.py:_require_healthy_dns_names": "read: checks dns_names is intact before trusting it",
 }
 

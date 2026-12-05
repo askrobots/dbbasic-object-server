@@ -339,6 +339,39 @@ def dry_run_package(
     }
 
 
+def _refuse_on_fenced_box(base: Path | str) -> None:
+    """A fenced box (replication: another box is the primary now) takes no
+    install at all. Its replicated seeds would be refused one by one while
+    the objects, schemas, unreplicated seeds and the package record went
+    in: a half install on a box whose writes belong on the new primary."""
+    import json
+
+    import object_replication_journal
+
+    # Read the file only, with no lock: a box that never replicated must not
+    # gain a replication directory (or lock file) from an install.
+    path = object_replication_journal.replication_dir(base) / object_replication_journal.STATE_FILE
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return  # never replicated
+    except (OSError, ValueError) as exc:
+        # Unreadable: whether this box is fenced cannot be told, so no
+        # install (as every other fenced check, it fails closed).
+        raise PackageInstallError(
+            f"{path} cannot be read ({exc}), so whether this box is fenced cannot be told; "
+            "fix that file first") from exc
+    if not isinstance(state, dict):
+        raise PackageInstallError(
+            f"{path} is not a replication state, so whether this box is fenced cannot be "
+            "told; fix that file first")
+    if state.get("role") == object_replication_journal.ROLE_FENCED:
+        fenced_by = state.get("fenced_by") if isinstance(state.get("fenced_by"), dict) else {}
+        raise PackageInstallError(
+            f"this box is fenced: {fenced_by.get('primary') or 'another box'} is the primary "
+            "now; install packages there")
+
+
 def install_package(
     package_id: str,
     *,
@@ -370,6 +403,7 @@ def install_package(
     package_dir = _package_dir(package_id, root)
     package = _load_package(package_id, package_dir)
     base = resolve_base_dir(base_dir)
+    _refuse_on_fenced_box(base)
     plan = dry_run_package(package_id, root=root, base_dir=base, object_roots=roots)
 
     blockers = _install_blockers(plan, package=package, allow_replace=allow_replace)

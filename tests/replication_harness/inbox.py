@@ -625,6 +625,111 @@ def cmd_changelog(args):
     return {"ok": True, "lines": path.read_text().splitlines() if path.exists() else []}
 
 
+# --- phase 6: promotion, fencing, rejoin (S6-S9, S11) ------------------------------------------
+
+
+def cmd_promote(args):
+    """What the operator runs on the follower: object_replication promote."""
+    import object_replication
+
+    status = object_replication.follower_status(DATA)
+    try:
+        result = object_replication.promote(DATA, expected_epoch=int(status["epoch"]),
+                                            primary_is_stopped=True,
+                                            force=bool(args.get("force")))
+    except object_replication.PromotionRefused as exc:
+        return {"ok": False, "code": exc.code, "error": str(exc)}
+    return {"ok": True, **result}
+
+
+def cmd_release(args):
+    """The operator, after comparing queued mail: release-reactions."""
+    import object_replication
+
+    return {"ok": True, **object_replication.release_row_reactions(DATA)}
+
+
+def cmd_rejoin(args):
+    import object_replication
+
+    try:
+        result = object_replication.rejoin(DATA, args["primary"])
+    except object_replication.PromotionRefused as exc:
+        return {"ok": False, "code": exc.code, "error": str(exc)}
+    return {"ok": True, **result}
+
+
+def cmd_role(args):
+    import object_replication_journal as journal
+
+    state = journal.read_state(DATA)
+    return {"ok": True, "role": state.get("role"), "epoch": state.get("epoch"),
+            "fenced_by": state.get("fenced_by"), "set_aside": state.get("set_aside"),
+            "head": journal.head_seq(DATA) if journal.journal_dir(DATA).is_dir() else 0}
+
+
+def cmd_journal_lines(args):
+    """The raw journal lines of the given seqs, as stored."""
+    import object_replication_journal as journal
+
+    wanted = set(args["seqs"])
+    lines = {entry["seq"]: line.decode("utf-8") for line, entry in journal.read_entries(DATA)
+             if entry["seq"] in wanted}
+    return {"ok": True, "lines": [lines.get(seq) for seq in args["seqs"]]}
+
+
+def cmd_set_aside(args):
+    import object_replication_journal as journal
+
+    summary = journal.read_state(DATA).get("set_aside") or {}
+    path = journal.replication_dir(DATA) / str(summary.get("file") or "-")
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else None
+    return {"ok": True, "summary": summary, "lines": lines}
+
+
+def cmd_token_probe(args):
+    """GET /objects/repl_reader with each raw device token: their statuses."""
+    statuses = []
+    for raw in args["tokens"]:
+        conn = http.client.HTTPConnection("127.0.0.1", 8001, timeout=30)
+        try:
+            conn.request("GET", "/objects/repl_reader", headers={"Authorization": "Bearer " + raw})
+            response = conn.getresponse()
+            response.read()
+            statuses.append(response.status)
+        finally:
+            conn.close()
+    return {"ok": True, "statuses": statuses}
+
+
+def cmd_revoke_key(args):
+    status, body = call("DELETE", "/admin/replication/keys/" + args["key_id"])
+    return {"ok": status == 200, "status": status, "body": body}
+
+
+def cmd_reactions(args):
+    """repl_reactions rows per source record, and the SMTP log's lines."""
+    import collections
+
+    import object_records
+
+    try:
+        rows = object_records.read_collection_records("repl_reactions", base_dir=DATA)
+    except Exception:  # noqa: BLE001 - none yet
+        rows = []
+    per = collections.Counter(row.get("source") for row in rows)
+    log = Path(os.environ.get("DBBASIC_SMTP_LOG_PATH", "/nonexistent"))
+    mail = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+    try:
+        outbox = object_records.read_collection_records("email_outbox", base_dir=DATA)
+    except Exception:  # noqa: BLE001 - none yet
+        outbox = []
+    return {"ok": True, "rows": len(rows), "sources": len(per),
+            "by_box": collections.Counter(row.get("box") for row in rows),
+            "twice": sorted(k for k, v in per.items() if v > 1)[:10],
+            "mail_lines": mail, "outbox": collections.Counter(r.get("status") for r in outbox)}
+
+
 COMMANDS = {name[4:]: fn for name, fn in globals().items() if name.startswith("cmd_")}
 
 

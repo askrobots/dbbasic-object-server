@@ -21,7 +21,120 @@ that is missing from the Unreleased section below.
 ## Unreleased
 
 - The pre-push gate can run its container lanes (Python 3.12, free-threaded 3.14t, the Linux sandbox, the replication harness) on Linux machines over ssh, side by side with each other and with the lanes on the developer's machine, so a gate takes about as long as its slowest lane. The runners are named in a file outside the repository; without it nothing changes. The exact commit is pushed to the runner and checked there before anything runs, a lane passes only on the runner's own exit status for that commit, and a runner that cannot be reached runs its lanes locally with the reason printed, never skipped. A runner is not trusted with the developer's machine: its log archive is checked before anything is written, and one holding a link or a path outside the lane's logs fails the lane. Ctrl-C on a gate now stops it instead of waiting for it to finish, the Linux sandbox lane works on a Linux host, and the worker-pool tests that failed on slower machines now check overlap and timeouts without depending on CPU speed (74dfd44, 524759d, e2215b8, 750c6ac, dc5be01, a92f481, 5fecbfe, 92a3b95, fed51eb, 1d633b3).
+- A login session or account file that was rewritten from outside the server, keeping its size and its modified-time, could still be answered from the server's remembered copy for a moment (a revoked session could look valid). A file changed within the last 50 ms is now never remembered, judged by the later of its modified and changed times, which a writer cannot set back (be9630f, f299af3). Test-only: the 63-test café simulation file was split into four files so the parallel test run finishes sooner (62ff321). The refused-write test no longer fails when the server's once-per-interval metrics sample happens to land on the refused request (6bbc233).
 - The pre-push gate now checks the changelog and the docs sync first, so a missed entry fails in seconds instead of after the full test run. A passing gate records that the exact commit passed, `scripts/gate_passed.sh <sha>` reads that record from any worktree, and `scripts/heavy_lock.sh` makes the gate and a whole-suite run take turns on one machine (cf56c94, b074e6a, b3fda01, 5d4ee97).
+### When the main box is lost, a person can make the second box the main one, and nothing written is silently lost
+
+A replication follower can now be promoted to primary, by a person and never
+by itself: `python -m object_replication promote --base-dir <data dir>
+--expected-epoch <its epoch> --primary-is-stopped` (or
+`POST /admin/replication/promote`), then unset `DBBASIC_FOLLOWER_OF` and
+`DBBASIC_FOLLOWER_KEY_FILE` and restart its server and daemon. Until that
+restart it takes no writes. It continues the old primary's numbering in a new
+epoch, waits for a pull under way, refuses a box that is mid-reseed, diverged
+or mismatched (unless forced), and counts correctly a change it had stored
+just before it stopped. A crash part way leaves a box that takes no writes and
+runs nothing until `promote` is run again. Handlers, notifications, mail and
+scheduled tasks pick up after the copied changes: nothing the old primary
+already ran runs again, and an overdue one-time task is paused, not run.
+(d0c7edb, e476442, 1b5299e)
+
+When the old primary comes back it is fenced: it asks the boxes named in
+`DBBASIC_REPLICATION_PEERS` (with the key in
+`DBBASIC_REPLICATION_PEER_KEY_FILE`) at start and every
+`DBBASIC_REPLICATION_PROBE_SECONDS`, and a peer that is primary of a newer
+epoch fences it; `python -m object_replication fence` does it by hand. A
+fenced box answers every write with 409 naming the new primary, accepts no
+device token and runs no reaction, but still starts so clients are told where
+to go. The writes it took that never reached the new primary are copied, byte
+for byte and only those, to `replication/set-aside/`, with whether the copy
+is provably exact and any device-token revocation named, for a person to
+re-enter. A request that merely mentions a newer epoch never fences a box by
+itself. (e476442, 1b5299e, 996e16f)
+
+`python -m object_replication rejoin --base-dir <data dir> --primary <new
+primary URL>` makes the old primary (or another follower) follow the new one:
+its old journal is kept under `replication/retired/`, and its first pull
+reseeds. A rejoined box does not pull, and refuses to start, until its
+settings name the primary it was rejoined to: a daemon still running with the
+old setting had quietly undone a rejoin. When `replication/state.json` cannot
+be read, the refusal now names the file and how to repair it by hand instead
+of pointing to `leave`, which cannot read it either. The runbook is in
+docs/http-api-contract.md, "Promotion and fencing". (631f119, 3b40012,
+b63b931, 4dce08a)
+
+The replication test harness adds the failover story (promote, the old
+primary fenced on its return with an exact set-aside, rejoin, a third box
+repointed, device tokens and keys across it) and a handler that writes a row
+and sends mail running exactly once per write across a promotion. (a060685)
+
+### Promotion no longer keeps half a write, re-sends mail, or names writes the new box already has
+
+A follower that lost its primary part way through one write made of
+several changes (a device-token rotation, a multi-row seed or import, a
+prune) was promoted holding only part of it: a rotation's old token revoked
+without its new one locked the device out, and the old box's set-aside
+called itself exact. Promotion now undoes the part it holds and starts
+before that write, so the old box sets the whole write aside. A follower
+promoted straight after a reseed no longer has the old box set aside writes
+it already holds; the new primary's status says which collections those are
+(`epoch_floors`), and `fence` now takes them (`--floors`). (6f24157, ba1a8af)
+
+Mail, connectors and timed transitions on a newly promoted box wait for a
+person: a "sent" mark the old box wrote may not have arrived, and the mail
+would go out twice. Check, then run `python -m object_replication
+release-reactions --base-dir <data dir> --set-aside-checked`. A box fenced
+while its daemon is sending stops at the next message. Two primaries of the
+same epoch now raise an attention item and show on `/admin/replication`
+until they are resolved, and a promoted box whose old primary's clock was
+ahead says how many seconds of its own changes' handlers will not run.
+(1004840, 3225f2d, d264592, 262ec4d)
+
+A follower whose primary says it was replaced is no longer promoted without
+`force` (that made two primaries of one epoch). `leave` refuses a fenced box,
+which it used to make a primary again. A forced `rejoin` with writes missing
+from the set-aside keeps a copy of the collections it is about to replace.
+Installing a package on a fenced box is refused before anything is written.
+(5f671c2, 5b975bb, 38984e8, 3b0f778, 92b42f1, 4ebaeaa)
+
+### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
+
+A follower copying one large write (a 50,000-row seed is one write) slowed
+down with every row: 4,000 rows took 45 seconds and 50,000 about two hours,
+with the pull held all that time. It now copies at the same pace as any
+other write (20,000 rows of that bookkeeping in under 2 seconds).
+(9778d87, 713e8cc, 2158e1b)
+
+`fence` used to accept any floors it was given, so a mistyped one could leave
+every unreplicated write out of the set-aside and still call it exact. A
+floor above the old box's last write, or for a collection with no write in
+its tail, is now not used and the set-aside says it is not exact; floors
+typed by hand while the new primary is a configured peer that answers must
+match its status, or the fence is refused (`floors_differ`) before anything
+changes; and writes the floors leave out are kept in a file beside the
+set-aside (`held_file`), never dropped. A new primary whose status shows
+malformed floors still fences the old box, without floors. (5065e41, 339a7b0)
+
+Floors typed by hand now count toward an exact set-aside only when the new
+primary's status confirms them (the fence asks it when it is a configured
+peer); otherwise the held file is still written, the set-aside is not exact,
+and `rejoin` waits for a person. The automatic probe reads them from the
+status itself, so its set-asides are unaffected. A floor for a collection
+with no write in the tail leaves nothing out and no longer makes a
+legitimate set-aside not exact (which forced a full copy on rejoin).
+(4ed2947, 073f53d)
+
+A promoted box now raises an attention item while its mail, connectors and
+timed transitions wait for `release-reactions`. Installing a package is
+refused when `replication/state.json` cannot be read, since whether the box
+is fenced cannot be told. (a1be1bc, 3e25cd4, 9458368) The attention
+item now goes away when a fence or rejoin ends the hold, too. (e3a684b)
+
+A restore with `prune_extra` on a fenced box or a follower is now refused
+before it changes anything. It used to delete the files missing from the
+backup that it met before the first replicated collection (extra object
+files, lock files) and only then refuse. (eea89b5, 4fa9ac5, 5539839)
+
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
 On a replication follower the daemon now does the pulling: run

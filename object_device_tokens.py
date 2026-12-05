@@ -826,7 +826,8 @@ def _row_from_replicated(rep: dict[str, str], *, seq: int, last_used_at: str) ->
 
 def apply_replicated_token(token_hash: str, row: dict[str, str] | None, *, before_rev: str,
                            after_rev: str, compensation: bool = False,
-                           base_dir: Path | str = DEFAULT_DATA_DIR) -> tuple[str, str]:
+                           base_dir: Path | str = DEFAULT_DATA_DIR,
+                           check_only: bool = False) -> tuple[str, str]:
     """Store one device_token entry (object_replication.apply_entry): as a
     record entry, keyed by token_hash. Returns (outcome, local rev before):
     "present", "applied" or "diverged" (nothing written). A locally revoked
@@ -844,6 +845,8 @@ def apply_replicated_token(token_hash: str, row: dict[str, str] | None, *, befor
         if (found is not None and found.revoked_at and not compensation
                 and (row is None or not row.get("revoked_at"))):
             return "diverged", local_rev
+        if check_only:  # a promotion's question; nothing is written
+            return "absent", local_rev
         if row is None:
             updated = [item for item in rows if item.token_hash != token_hash]
         elif found is None:

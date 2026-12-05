@@ -284,3 +284,44 @@ def helpers(object_id: str, module: Any, base_dir: Path | str) -> tuple[Callable
         return unschedule(object_id, method_name, base_dir=base_dir)
 
     return _schedule, _unschedule
+
+
+def restart_after_promotion(base_dir: Path | str = DEFAULT_DATA_DIR, *, now: int) -> dict[str, int]:
+    """A promoted box's scheduler starts from now (object_replication.promote).
+
+    Its task board is its own (object state is not replicated), and its
+    daemon ran no pass while it followed, so any overdue ``next_run`` would
+    fire at once on the first pass: a catch-up the old primary already ran.
+    Every active row is moved on instead, never run: an interval row to now
+    plus its interval; any other recurring row (cron) to "compute again",
+    which the daemon does from now; a one-time row whose moment has passed
+    is paused (``status: paused``, ``paused_reason``) for a person to look
+    at, since it may already have run on the old primary. Returns the
+    counts. A board that does not exist yet is left alone."""
+    counts = {"moved": 0, "recomputed": 0, "paused": 0}
+
+    def change(state: dict[str, Any]) -> None:
+        for key, row in list(_rows(state)):
+            if row.get("status") != "active":
+                continue
+            kind = row.get("type")
+            if kind == "onetime":
+                due = row.get("next_run")
+                if isinstance(due, (int, float)) and due > now:
+                    continue
+                row.update(status="paused", paused_reason=(
+                    "this box was promoted to primary after the task's time had passed; it may "
+                    "have run on the old primary"))
+                counts["paused"] += 1
+            elif kind == TASK_TYPE and isinstance(row.get("interval_seconds"), int):
+                row["next_run"] = now + int(row["interval_seconds"])
+                counts["moved"] += 1
+            else:
+                row["next_run"] = None
+                counts["recomputed"] += 1
+            state[key] = json.dumps(row, sort_keys=True, separators=(",", ":"))
+
+    if not object_state.object_state_file(SCHEDULER_OBJECT_ID, base_dir).exists():
+        return counts
+    _manager(base_dir).modify(change)
+    return counts
