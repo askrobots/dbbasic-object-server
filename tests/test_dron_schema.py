@@ -1316,7 +1316,17 @@ AGREE += [
     ("collection: set_on_create on a state field", "collection",
      set_field(1, set_on_create=True, permissions=_STAFF_EDIT, transitions={"draft": ["posted"], "posted": []}), False, False),
 ]
+AGREE += [
+    ("collection: set_on_create on owner_id", "collection",
+     add_field(name="owner_id", type="text", set_on_create=True, permissions=_STAFF_EDIT), False, False),
+    ("collection: set_on_create on created_by", "collection",
+     add_field(name="created_by", type="text", set_on_create=True, permissions=_STAFF_EDIT), False, False),
+]
 LOADER_ONLY += [
+    ("collection: set_on_create on a field a locked_when rule reads", "collection",
+     several(set_field(3, set_on_create=True, permissions=_STAFF_EDIT),
+             put("locked_when", [{"when": {"note": "final"}, "except": []}])),
+     "compares a field key with a root-level rule"),
     ("collection: a date bound that is not a day of the calendar", "collection",
      add_field(name="due", type="date", validation={"min": "2026-02-30"}),
      "the pattern reads digits, not the calendar"),

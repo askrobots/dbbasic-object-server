@@ -403,7 +403,11 @@ def validate_row(
         try:
             object_records._validate_field_type(schema_field, value)
             object_records._validate_field_enum(schema_field, value)
-            object_records._validate_field_rules(schema_field, value)
+            # value_is_new=False: an import replays history, so a date
+            # bound relative to today ("min": "today") is not asked, as the
+            # real run's preserve_read_only write does not ask it. Fixed
+            # bounds and every other rule are.
+            object_records._validate_field_rules(schema_field, value, value_is_new=False)
         except object_records.InvalidRecordPayloadError as exc:
             errors.append(str(exc))
             continue

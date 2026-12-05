@@ -289,31 +289,63 @@ def test_a_fixed_bound_is_asked_of_every_write_like_a_numeric_one(tmp_path):
     assert update(data_dir, "o1", cake="vanilla", pickup="2026-06-01")["cake"] == "vanilla"
 
 
-def test_a_trusted_writer_meets_the_bound_too(tmp_path):
-    """`preserve_read_only` lets a loader carry a read-only stamp; it is not
-    a way round validation, for dates any more than for numbers."""
-    data_dir = stage(tmp_path, {"min": "today"})
-    with pytest.raises(object_records.InvalidRecordPayloadError, match="on or after"):
-        object_records.create_collection_record(
-            "orders", {"id": "o1", "pickup": "2020-01-01", "stamped": "x"},
-            base_dir=data_dir, roots=[], preserve_read_only=True)
-    object_records.create_collection_record(
-        "orders", {"id": "o1", "pickup": "2026-12-05", "stamped": "x"},
+def _trusted_create(data_dir, record_id, pickup):
+    return object_records.create_collection_record(
+        "orders", {"id": record_id, "pickup": pickup, "stamped": "x"},
         base_dir=data_dir, roots=[], preserve_read_only=True)
+
+
+def test_a_trusted_loader_may_carry_a_past_date_but_not_past_a_fixed_bound(tmp_path):
+    """`preserve_read_only` is a loader replaying another system's history:
+    its dates were written on another day, so the bounds relative to today
+    are not asked of it. A fixed day is not about when the write is made,
+    and still binds it."""
+    data_dir = stage(tmp_path, {"min": "today", "max": "today+30"})
+    assert _trusted_create(data_dir, "old", "2020-01-01")["pickup"] == "2020-01-01"
+    assert _trusted_create(data_dir, "far", "2030-01-01")["pickup"] == "2030-01-01"
+    object_records.update_collection_record(
+        "orders", "old", {"pickup": "2019-06-01", "stamped": "y"},
+        base_dir=data_dir, roots=[], preserve_read_only=True)
+    # The same rows from an ordinary writer are refused.
     with pytest.raises(object_records.InvalidRecordPayloadError, match="on or after"):
+        create(data_dir, "o1", pickup="2020-01-01")
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="on or after"):
+        update(data_dir, "far", pickup="2020-01-01")
+
+    fixed = stage(tmp_path / "fixed", {"min": "2026-01-01", "max": "today+30"})
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="on or after 2026-01-01"):
+        _trusted_create(fixed, "old", "2020-01-01")
+    assert stored(fixed) == {}
+    _trusted_create(fixed, "ok", "2030-01-01")                       # past the relative max only
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="on or after 2026-01-01"):
         object_records.update_collection_record(
-            "orders", "o1", {"pickup": "2020-01-01", "stamped": "y"},
-            base_dir=data_dir, roots=[], preserve_read_only=True)
-    assert stored(data_dir)["o1"]["pickup"] == "2026-12-05"
+            "orders", "ok", {"pickup": "2020-01-01"}, base_dir=fixed, roots=[],
+            preserve_read_only=True)
 
 
-def test_the_importer_reports_the_bound_before_it_writes(tmp_path):
+def test_an_import_of_old_orders_is_not_refused_for_their_dates(tmp_path):
+    """The importer's row check and its write agree: history passes a bound
+    relative to today, and is still held to a fixed one."""
     data_dir = stage(tmp_path, {"min": "today"})
-    fields = object_schemas.get_schema("orders", base_dir=data_dir, roots=[])["fields"]
-    field = next(f for f in fields if f["name"] == "pickup")
-    with pytest.raises(object_records.InvalidRecordPayloadError, match="on or after"):
-        object_records._validate_field_rules(field, "2020-01-01")       # what validate_row calls
-    assert "_validate_field_rules(schema_field, value)" in Path(object_import.__file__).read_text()
+    row = {"id": "o1", "pickup": "2020-01-01"}
+    assert object_import.validate_row(
+        "orders", row, base_dir=data_dir, roots=[], known_ids={}) == []
+    fixed = stage(tmp_path / "fixed", {"min": "2026-01-01"})
+    assert object_import.validate_row("orders", row, base_dir=fixed, roots=[], known_ids={}) == [
+        "Record field 'pickup' must be on or after 2026-01-01"]
+
+
+@pytest.mark.parametrize("value", ["9999-12-31T23:00:00-05:00", "0001-01-01T00:00:00+05:00"])
+def test_a_datetime_whose_utc_day_is_off_the_calendar_is_a_refusal_not_a_crash(tmp_path, value):
+    """astimezone raised OverflowError, which is not a ValueError: over HTTP
+    it was a 500."""
+    data_dir = stage(tmp_path, {"min": "today"}, field_type="datetime")
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="'pickup' is not a datetime"):
+        create(data_dir, "o1", pickup=value)
+    fixed = stage(tmp_path / "fixed", {"max": "2030-01-01"}, field_type="datetime")
+    with pytest.raises(object_records.InvalidRecordPayloadError, match="'pickup' is not a datetime"):
+        _trusted_create(fixed, "o1", value)
+    assert stored(data_dir) == {} and stored(fixed) == {}
 
 
 def test_a_bound_the_write_cannot_read_refuses_the_write():
@@ -411,6 +443,44 @@ def test_set_on_create_with_permissions_that_cannot_be_read_is_refused_at_load()
 def test_set_on_create_is_refused_where_it_would_contradict_another_rule(changes, message):
     with pytest.raises(ValueError, match=f"deposit_cents.*{message}"):
         object_schemas.normalize_schema("orders", _deposit_schema(**changes))
+
+
+@pytest.mark.parametrize("name", ["owner_id", "user_id", "created_by", "id"])
+def test_set_on_create_on_an_owner_field_is_refused_at_load(name):
+    """Whose a record is belongs to the server (the stamp, `on_behalf`).
+    owner_id is the field the create path stamps; user_id and created_by are
+    the other names the permission engine reads an owner from."""
+    schema = {"name": "orders", "fields": [
+        {"name": "id"}, {"name": "title", "type": "text"}]}
+    field = {"name": name, "type": "text", "set_on_create": True, "permissions": STAFF_EDIT}
+    if name == "id":
+        schema["fields"][0] = field
+    else:
+        schema["fields"].append(field)
+    with pytest.raises(ValueError, match=rf"orders\.{name}: 'set_on_create' cannot sit on {name}"):
+        object_schemas.normalize_schema("orders", schema)
+    assert set(object_permissions.OWNER_KEYS) == {"owner_id", "user_id", "created_by"}
+
+
+@pytest.mark.parametrize("rule", [
+    {"when": {"status": ["approved"]}, "except": []},
+    {"when": {"status": "approved"}, "fields": ["title"]},
+    {"when": {"kind": "x", "status": ["approved", "paid"]}, "except": ["title"], "allow_delete": True},
+])
+def test_set_on_create_on_a_field_that_locks_the_record_is_refused_at_load(rule):
+    """A customer could create an order already "approved"; the rule would
+    then freeze it, and staff could not correct it."""
+    schema = {"name": "orders", "fields": [
+        {"name": "id"}, {"name": "title", "type": "text"}, {"name": "kind", "type": "text"},
+        {"name": "status", "type": "enum", "enum": ["placed", "approved", "paid"],
+         "default": "placed", "set_on_create": True, "permissions": STAFF_EDIT},
+    ], "locked_when": [{"when": {"kind": "never"}, "except": []}, rule]}
+    with pytest.raises(ValueError, match=r"orders\.status: 'set_on_create'.*locked_when rule 2 "
+                                         r"reads \(when\.status\)"):
+        object_schemas.normalize_schema("orders", schema)
+    # A rule that only FREEZES the field (does not read it) is the point of the pair.
+    schema["locked_when"] = [{"when": {"kind": "closed"}, "fields": ["status"]}]
+    assert object_schemas.normalize_schema("orders", schema)["fields"][3]["set_on_create"] is True
 
 
 # --- set_on_create: the resolver ----------------------------------------------------

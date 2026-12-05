@@ -298,7 +298,7 @@
           "type": "boolean"
         },
         "set_on_create": {
-          "description": "true means whoever may create the record may set this field while creating it, even when the field's permissions make it read for them; after the create the permissions decide who may change it, as usual. For a value a customer enters once and only staff may change later (a deposit, a requested date). Needs permissions that make the field read for somebody, such as {\"edit\": [\"role:staff\"], \"default\": \"read\"}; refused on a computed or read-only field and on a field with transitions. A principal the field is hidden from still cannot set it.",
+          "description": "true means whoever may create the record may set this field while creating it, even when the field's permissions make it read for them; after the create the permissions decide who may change it, as usual. For a value a customer enters once and only staff may change later (a deposit, a requested date). Needs permissions that make the field read for somebody, such as {\"edit\": [\"role:staff\"], \"default\": \"read\"}; refused on a computed or read-only field, on id and the owner fields (owner_id, user_id, created_by), on a field with transitions and on a field a locked_when rule reads in its when. A principal the field is hidden from still cannot set it.",
           "type": "boolean"
         },
         "relation": {
@@ -708,7 +708,7 @@
           }
         },
         {
-          "description": "set_on_create needs permissions to fall back on after the create, and cannot sit on a field nobody may send (computed, read-only) or on a state field with transitions.",
+          "description": "set_on_create needs permissions to fall back on after the create, and cannot sit on a field nobody may send (computed, read-only), on a state field with transitions, or on id or an owner field (owner_id, user_id, created_by). A field a locked_when rule reads in its when is refused too, by the loader.",
           "if": {
             "required": [
               "set_on_create"
@@ -732,6 +732,16 @@
               "read_only": {
                 "not": {
                   "const": true
+                }
+              },
+              "name": {
+                "not": {
+                  "enum": [
+                    "id",
+                    "owner_id",
+                    "user_id",
+                    "created_by"
+                  ]
                 }
               }
             },
@@ -766,7 +776,7 @@
           "format": "regex"
         },
         "min": {
-          "description": "Inclusive lower bound. On a numeric field, a number: min: 1 admits 1 and refuses 0. On a date or datetime field, a day: \"2026-01-31\", or \"today\", \"today+N\", \"today-N\" (N whole days). \"today\" is the server's UTC date; a bound relative to today is asked of a create and of an update that changes the value, never of a stored value left as it was. Example: \"today\" on a pickup date refuses a date in the past.",
+          "description": "Inclusive lower bound. On a numeric field, a number: min: 1 admits 1 and refuses 0. On a date or datetime field, a day: \"2026-01-31\", or \"today\", \"today+N\", \"today-N\" (N whole days). \"today\" is the server's UTC date; a bound relative to today is asked of a create and of an update that changes the value, never of a stored value left as it was, nor of a trusted loader replaying history (an import). Example: \"today\" on a pickup date refuses a date in the past.",
           "anyOf": [
             {
               "$ref": "#/$defs/numericBound"

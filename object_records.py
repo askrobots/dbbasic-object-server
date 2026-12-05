@@ -5916,7 +5916,14 @@ def _validate_record_against_schema(
 ) -> None:
     """``existing`` is the stored row on an update (None on a create). It
     decides one thing: a date bound relative to today is asked only of a
-    value this write changes (_validate_date_bounds)."""
+    value this write changes (_validate_date_bounds).
+
+    A trusted loader (``allow_read_only_submission``, the caller's
+    ``preserve_read_only``) is not asked the bounds relative to today
+    either: it replays another system's history, whose dates were written
+    on another day, the same reason it may carry a `created_at`. Fixed-day
+    bounds and every other rule still apply to it. No HTTP request payload
+    is ever written with that flag."""
     fields = _schema_fields(collection, base_dir=base_dir, roots=roots)
     if not fields:
         return
@@ -5947,7 +5954,8 @@ def _validate_record_against_schema(
         _validate_field_enum(field, value)
         _validate_field_rules(
             field, value,
-            value_is_new=existing is None or str(existing.get(name) or "") != value,
+            value_is_new=not allow_read_only_submission and (
+                existing is None or str(existing.get(name) or "") != value),
         )
         _validate_field_relation(field, value, base_dir=base_dir)
 
@@ -6216,8 +6224,10 @@ def _validate_field_relation(
 
 
 def _validate_field_rules(field: dict[str, Any], value: str, *, value_is_new: bool = True) -> None:
-    """``value_is_new`` is False only for an update that leaves the field's
-    stored value as it was; see _validate_date_bounds. A caller that does
+    """``value_is_new`` is False for an update that leaves the field's
+    stored value as it was, and for a trusted loader replaying history
+    (preserve_read_only, the importer); it switches off only the date
+    bounds relative to today, see _validate_date_bounds. A caller that does
     not say is held to every rule."""
     validation = field.get("validation")
     if not isinstance(validation, dict):
@@ -6287,7 +6297,9 @@ def _validate_date_bounds(
 
     A bound relative to today is asked only when ``value_is_new``: every
     create, and an update whose stored value differs from the one it would
-    store. A pickup date that has since passed was in bounds when it was
+    store, by a writer that is not a trusted loader (preserve_read_only and
+    the importer carry dates written on another day; they are still held to
+    fixed bounds). A pickup date that has since passed was in bounds when it was
     written, so editing the order's other fields, or sending the whole row
     back unchanged, is not refused for it; moving the date, even to another
     past day, is. A fixed bound cannot be outgrown, and is asked always.
@@ -6329,7 +6341,14 @@ def _value_day(field: dict[str, Any], value: str) -> date:
         return _parse_date(value, field_name=name)
     moment = _parse_datetime(value, field_name=name)
     if moment.tzinfo is not None:
-        moment = moment.astimezone(timezone.utc)
+        try:
+            moment = moment.astimezone(timezone.utc)
+        except OverflowError as exc:
+            # 9999-12-31T23:00:00-05:00 has no UTC day in the calendar.
+            raise InvalidRecordPayloadError(
+                f"Record field '{name}' is not a datetime that can be compared with its "
+                "bounds (its UTC day is outside the calendar)"
+            ) from exc
     return moment.date()
 
 

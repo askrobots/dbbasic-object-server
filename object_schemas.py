@@ -493,6 +493,7 @@ def _normalize_schema(
         )
         if locked_when:
             normalized["locked_when"] = locked_when
+            _refuse_set_on_create_state_fields(fields, locked_when, schema=schema)
     if "locked_checks" in payload:
         locked_checks = _normalize_locked_checks(payload["locked_checks"], schema=schema)
         if locked_checks:
@@ -2058,6 +2059,25 @@ def _normalize_field(payload: Any, *, schema: str) -> dict[str, Any]:
     return field
 
 
+def _refuse_set_on_create_state_fields(
+    fields: list[dict[str, Any]], locked_when: list[dict[str, Any]], *, schema: str
+) -> None:
+    """A field a ``locked_when`` rule reads in its ``when`` decides whether
+    the record is frozen. With ``set_on_create`` whoever creates the record
+    could create it already in the freezing state ("approved"), and the rule
+    would then stop staff correcting it. Same posture as the refusal on a
+    field with ``transitions``: a state starts at its ``default``."""
+    opened = {field["name"] for field in fields if field.get("set_on_create") is True}
+    for index, rule in enumerate(locked_when):
+        for name in rule.get("when") or {}:
+            if name in opened:
+                raise ValueError(
+                    f"Schema field {schema}.{name}: 'set_on_create' on a field that "
+                    f"locked_when rule {index + 1} reads (when.{name}) would let a record be "
+                    "created already locked; give the field a 'default' to start from instead"
+                )
+
+
 def _normalize_set_on_create(value: Any, *, field: dict[str, Any], schema: str) -> bool:
     """Validate a field's ``set_on_create`` declaration.
 
@@ -2080,6 +2100,11 @@ def _normalize_set_on_create(value: Any, *, field: dict[str, Any], schema: str) 
     - not exactly true or false ("yes" would otherwise read as true);
     - on a computed or read-only field: nobody sends those, the server
       owns them;
+    - on `id` or an owner field (`owner_id`, `user_id`, `created_by`, the
+      names object_permissions.OWNER_KEYS reads): whose a record is belongs
+      to the server (the owner stamp, `on_behalf`), never to a field flag;
+    - on a field a root `locked_when` rule reads in its `when`
+      (_refuse_set_on_create_state_fields, once the rules are known);
     - on a field with `transitions`: a state field would be created
       already in any state (an order born "paid"), walking round the moves
       the map declares. It starts at its `default`.
@@ -2100,6 +2125,11 @@ def _normalize_set_on_create(value: Any, *, field: dict[str, Any], schema: str) 
         raise ValueError(
             f"{where}: 'set_on_create' on a computed or read-only field: nobody may send "
             "that field, on create or after"
+        )
+    if field["name"] == "id" or field["name"] in object_permissions.OWNER_KEYS:
+        raise ValueError(
+            f"{where}: 'set_on_create' cannot sit on {field['name']}: who owns a record "
+            "is decided by the server and the permission rules (on_behalf), not by a field flag"
         )
     if "transitions" in field:
         raise ValueError(
