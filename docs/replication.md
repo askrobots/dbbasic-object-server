@@ -425,11 +425,13 @@ is up and serving clients, **do not promote**: you would have two primaries.
 
       The `state` must say `"role": "fenced"`, with `fenced_by` naming the new
       primary and `set_aside.exact` `true`.
-   c. Give it the peer settings too ([Fencing](#fencing)), so a box that is
-      ever started from a stale environment or restored from a backup fences
-      itself. This is a second line of defence, not the first: a probe that
-      cannot reach the peer, or cannot read its key file, changes nothing and
-      the box stays primary.
+   c. Give it the peer settings too ([Fencing](#fencing)). This is a second line
+      of defence only. **The offline fence you proved in (b) is the protection.**
+      The probe fences a box only when the peer answers and the key file is
+      readable; a probe that cannot reach the peer, or cannot read its key
+      file, changes nothing and the box stays a live primary. Nothing reports
+      that the probe is configured or has run (a probe that fences nothing
+      writes no event, field or log line), so you cannot check it from outside.
    d. Only now start its server and daemon, and **confirm**:
 
       ```
@@ -492,7 +494,8 @@ diverged"; it covers every refusal marked above, not only divergence.
 An old primary that comes back with no one telling it is a second primary.
 It is **fenced** in either of two ways. Both end in the same state.
 
-**By the peer probe (normal).** Give the old primary the URL of the new one
+**By the peer probe (a second line of defence: it works only when the peer
+answers).** Give the old primary the URL of the new one
 and a key the new one issued:
 
 ```
@@ -622,7 +625,9 @@ may be in its unreplicated tail: sent once there, it would go out twice here.
    python -m object_replication release-reactions --base-dir /data/state --set-aside-checked
    ```
 
-   Prints `row reactions running on epoch 2`. Without `--set-aside-checked` it
+   Prints `row reactions running on epoch 2`. It only rewrites `state.json`, so
+   it works with the server up or down; the daemon asks before each pass whether
+   the box may still react, so it takes effect without a restart. Without `--set-aside-checked` it
    prints why you must look first and exits 1. It is refused on a box that is
    not a promoted primary (`only a promoted primary holds its row reactions`).
    Releasing twice is harmless. The attention item goes.
@@ -672,6 +677,13 @@ primary.
    was rejoined to.** Its first pull is answered `410` and **reseeds every
    followed collection**: it replaces its rows with the new primary's. This is
    why you read the set-aside first.
+
+**`DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA` is not needed to rejoin.** That setting
+lets a box that has never been a follower replace rows it already holds. A box
+that was rejoined has `follower` in its `state.json` already (`rejoin` wrote it),
+so its first pull replaces its rows without it; the set-aside and, when it was
+not exact, the `retired/data-epoch-...` copy are what keep your only copy of
+anything.
 
 **Another follower** of the old primary is moved the same way: `rejoin` with the
 new URL, the new key, restart. Anything it took from the old primary after the

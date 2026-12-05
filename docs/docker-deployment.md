@@ -487,8 +487,10 @@ x-primary-env: &primary-env
   <<: *common-env
   DBBASIC_ADMIN_TOKEN: ${PRIMARY_ADMIN_TOKEN:?set PRIMARY_ADMIN_TOKEN}
   # So that this box, if it ever starts again after the follower was promoted,
-  # asks the follower and fences itself. The key file is created in step 4 of
-  # "Bring it up". A box without these comes back as a LIVE primary.
+  # asks the follower and, IF THE FOLLOWER ANSWERS, fences itself. This is a
+  # second line of defence; the first is fencing it offline (see "When the old
+  # primary comes back"). The key file is created in step 5 of "Bring it up";
+  # until then the probe cannot run, which is expected.
   DBBASIC_REPLICATION_PEERS: http://follower-server:8001
   DBBASIC_REPLICATION_PEER_KEY_FILE: /data/state/peer.key
 
@@ -549,9 +551,11 @@ and would show it unhealthy); `DBBASIC_ENABLE_PACKAGE_INSTALLS` is on so you can
 install packages; the follower's services are in a profile so they start only
 once its key is in place; and `DBBASIC_REPLICATION_ALLOW_HTTP` lets the boxes
 use `http://` on the private compose network. The primary's environment names
-the follower as its peer **from the start**, so that if it ever starts again
-after the follower was promoted, it fences itself instead of taking writes
-beside the new primary (see "When the old primary comes back" below).
+the follower as its peer **from the start**, as a second line of defence: if it
+starts again after the follower was promoted **and the follower answers**, it
+fences itself. It does not if the follower cannot be reached, so the real
+protection is fencing the old primary offline before it starts (see "When the
+old primary comes back" below).
 
 **Find the collection names to replicate.** Replicate collections that exist: the
 ones your installed packages declare. `GET /admin/schemas` (admin token) lists
@@ -565,8 +569,15 @@ A collection named but not installed is only a warning, and replicates nothing.
 
 1. Start the primary:
 
+   Every `docker compose -f docker-compose.replication.yml ...` command below
+   needs both tokens, in every shell, or it fails (`set PRIMARY_ADMIN_TOKEN`).
+   Put them in a file named `.env` beside the compose file, which Compose reads
+   by itself, mode `0600`, never committed (`.env` is git-ignored):
+
    ```bash
-   export PRIMARY_ADMIN_TOKEN=<a secret>  FOLLOWER_ADMIN_TOKEN=<another>
+   ( umask 077; printf 'PRIMARY_ADMIN_TOKEN=%s\nFOLLOWER_ADMIN_TOKEN=%s\n' \
+       "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > .env )
+   set -a; . ./.env; set +a      # for the curl commands below, which use the tokens
    docker compose -f docker-compose.replication.yml up -d --build
    ```
 
@@ -614,7 +625,26 @@ A collection named but not installed is only a warning, and replicates nothing.
 
    Look for `"role": "follower"` and `"state": "ok"`. To test a write on the
    primary, `GET /admin/schemas/orders` lists the required fields (`number` and
-   `customer_name`).
+   `customer_name`), and `POST /collections/{collection}/records` writes a row:
+
+   ```bash
+   curl -s -X POST -H "Authorization: Token $PRIMARY_ADMIN_TOKEN" \
+        -H "Content-Type: application/json" http://localhost:8001/collections/orders/records \
+        -d '{"id": "o1", "number": "1", "customer_name": "Ada"}'
+   ```
+
+   Then `GET /admin/replication` on the follower should show `lag_entries` 0,
+   and `GET /replication/digest` on both boxes the same `count` and `hash` for
+   `orders`.
+
+   **Expect two start-up banners that look like problems and are not.** The
+   server's `Reactions NOT RUNNING (daemon_not_running)` means no daemon has run
+   yet against that data directory (it goes once the daemon starts). The
+   daemon's `Reactions: NOT ALL RUNNING` followed by `handlers_inert` means the
+   installed packages declare event handlers and neither
+   `DBBASIC_ENABLE_EVENT_HANDLERS` nor `DBBASIC_ENABLE_CHANGE_DISPATCH` is set,
+   which is the default and is fine for a replication trial. A follower's
+   daemon prints `follower: reactions off` instead.
 
 5. Prepare the primary's fence key now, while both boxes are healthy: issue a
    key **on the follower** for the primary to probe with, and store it on the
@@ -630,6 +660,13 @@ A collection named but not installed is only a warning, and replicates nothing.
        -c 'umask 077 && cat > /data/state/peer.key'
    ```
 
+   **Nothing shows that the probe is configured or has run.** A probe that finds
+   nothing to fence writes nothing: no ops event, no field on
+   `/admin/replication`, no log line. Only a fence (a log line, and the `fenced`
+   and `set_aside` ops events) or an error in the daemon's own probe code is
+   logged. A missing or unreadable key file, or an unreachable peer, leaves the
+   box primary **without a word**. So the probe is a second line of defence you
+   cannot see; do not rely on it.
 **Run the replication CLI inside a container**, as the server's user, never from
 the host against a bind mount (the locks may not be shared; see
 [durability-and-recovery.md](durability-and-recovery.md#keep-the-data-directory-on-a-local-disk)).
@@ -699,20 +736,40 @@ docker-compose.replication.yml stop primary-server primary-daemon`):
 2. Prove it: the same `run` form with `status --base-dir /data/state` must print
    `"role": "fenced"` and `"exact": true`.
 3. Start it (`docker compose -f docker-compose.replication.yml up -d
-   primary-server primary-daemon`). Its environment already names the follower as
-   its peer, so even a box restored from a backup fences itself at start once it
-   can read `peer.key` and reach the peer. Confirm: `curl -s -H "Authorization:
+   primary-server primary-daemon`). **The protection is the offline fence you
+   just proved in step 2, not the peer settings:** the probe fences a box only
+   when the peer answers and the key file is readable, and a box that cannot see
+   its peer stays a live primary. Never start any service of the old primary
+   before step 2 has printed `"role": "fenced"`. Confirm: `curl -s -H "Authorization:
    Token $PRIMARY_ADMIN_TOKEN" http://localhost:8001/admin/replication` shows
    `"role": "fenced"`, and a write to it answers `409` with `"code":
    "not_primary"`.
-4. Copy `/data/state/replication/set-aside/` off the volume and re-enter what it
-   holds through the new primary (a backup does not include it).
+4. Copy `/data/state/replication/set-aside/` off the volume (a backup does not
+   include it) and re-enter what it holds through the new primary:
+
+   ```bash
+   docker compose -f docker-compose.replication.yml run --rm --no-deps -T -u dbbasic \
+       --entrypoint tar primary-server -C /data/state/replication -cf - set-aside \
+       > set-aside-old-primary.tar
+   tar -tf set-aside-old-primary.tar      # lists the .jsonl files
+   ```
 
 **Rejoin it as a follower of the new primary.**
 
-1. Issue a key **on the new primary** (`follower-server`) for it, and store it
-   on the old primary's volume as `/data/state/follower.key`, as in "Bring it
-   up" step 3 with the ports and tokens swapped (`run ... primary-server`).
+1. Issue a key **on the new primary** (`follower-server`, port 8002) for it, and
+   store it on the old primary's volume as `/data/state/follower.key`:
+
+   ```bash
+   KEY=$(curl -s -X POST -H "Authorization: Token $FOLLOWER_ADMIN_TOKEN" \
+         -H "Content-Type: application/json" http://localhost:8002/admin/replication/keys \
+         -d '{"name": "old-primary", "collections": ["orders", "order_lines", "@device_tokens"]}' \
+         | python3 -c 'import sys,json; print(json.load(sys.stdin)["key"])')
+   printf %s "$KEY" | docker compose -f docker-compose.replication.yml \
+       run --rm --no-deps -T -u dbbasic --entrypoint sh primary-server \
+       -c 'umask 077 && cat > /data/state/follower.key'
+   ```
+
+   (No `--profile follower` here: the target is `primary-server`.)
 2. Stop **both** `primary-server` and `primary-daemon`, then, in the `run` form
    (the service's environment carries `DBBASIC_REPLICATION_ALLOW_HTTP`, which an
    `http://` URL needs):
@@ -728,9 +785,32 @@ docker-compose.replication.yml stop primary-server primary-daemon`):
    http://follower-server:8001` and `DBBASIC_FOLLOWER_KEY_FILE:
    /data/state/follower.key`, and recreate its two services with
    `up -d --force-recreate primary-server primary-daemon`. It reseeds and
-   `GET /admin/replication` shows `"role": "follower"`, `"state": "ok"`. After a
-   promotion, give the new primary the same peer settings (pointing back at the
-   box that follows it) for the next failover.
+   `GET /admin/replication` shows `"role": "follower"`, `"state": "ok"`. A box
+   that was rejoined does not need `DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA`: its
+   replication state already says follower (that is what `rejoin` writes), and
+   the refusal to replace local rows exists for a box that has never been a
+   follower. Its reseed does replace its rows, which is why the set-aside is
+   copied off first.
+4. **Prepare the next failover.** The new primary (`follower-server`) now needs
+   what the old one had. Issue a key on the box that now follows it (the old
+   primary, port 8001) and store it on the new primary's volume:
+
+   ```bash
+   PK=$(curl -s -X POST -H "Authorization: Token $PRIMARY_ADMIN_TOKEN" \
+        -H "Content-Type: application/json" http://localhost:8001/admin/replication/keys \
+        -d '{"name": "new-primary-probe", "collections": ["orders", "order_lines", "@device_tokens"]}' \
+        | python3 -c 'import sys,json; print(json.load(sys.stdin)["key"])')
+   printf %s "$PK" | docker compose -f docker-compose.replication.yml --profile follower \
+       run --rm --no-deps -T -u dbbasic --entrypoint sh follower-server \
+       -c 'umask 077 && cat > /data/state/peer.key'
+   ```
+
+   Add `DBBASIC_REPLICATION_PEERS: http://primary-server:8001` and
+   `DBBASIC_REPLICATION_PEER_KEY_FILE: /data/state/peer.key` to `x-follower-env`
+   and **recreate both** `follower-server` and `follower-daemon` (`up -d
+   --force-recreate`): the daemon is what runs the probe, and a container keeps
+   the environment it was created with. As before, the probe is only a second
+   line of defence.
 
 ## See Also
 
