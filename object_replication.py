@@ -2761,6 +2761,7 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
                               "fenced_by": fenced_by})
     summary = complete_set_aside(base_dir, now=moment)
     sync_fenced_attention(base_dir)
+    sync_held_attention(base_dir)  # a fence ends a promotion's hold
     return {"role": journal.ROLE_FENCED, "fenced_by": state.get("fenced_by"),
             "set_aside": summary, "changed": changed}
 
@@ -3112,6 +3113,7 @@ def rejoin(base_dir: Path | str, primary: Any, *, force: bool = False,
     _ROLE_CACHE.clear()
     _ops_event(base_dir, {"event": "rejoined", "from_role": how, "primary": url})
     sync_fenced_attention(base_dir)
+    sync_held_attention(base_dir)
     steps = rejoin_next_steps(base_dir, url)
     if how == "fenced" and kept_copy is not None:
         steps.append(f"the set-aside was not exact: a copy of this box's replicated collections "

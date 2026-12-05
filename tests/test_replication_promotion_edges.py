@@ -642,3 +642,28 @@ def test_a_package_install_refuses_when_state_json_cannot_be_read(boxes, tmp_pat
         object_packages._refuse_on_fenced_box(primary.data)
     assert str(path) in str(refused.value)
 
+
+def test_the_held_reactions_item_is_cleared_when_a_fence_drops_the_hold(boxes, monkeypatch):
+    """A promoted box never released, then fenced by a later promotion: the
+    hold is gone from state.json, and so is its attention item."""
+    import object_attention
+
+    primary, follower = boxes
+    items: dict[str, dict] = {}
+    monkeypatch.setattr(object_attention, "put_system_item", lambda item_id, *, base_dir, **row: (
+        items.__setitem__(item_id, row) or object_attention.SYSTEM_ITEM_WRITTEN))
+    monkeypatch.setattr(object_attention, "remove_system_item", lambda item_id, *, base_dir: (
+        items.pop(item_id, None) is not None))
+    caught_up(primary, follower, "a1")
+    promote(follower)
+    as_primary(follower)
+    assert replication.HELD_ATTENTION_ID in items
+    state = journal.read_state(follower.data)
+    with follower.active():
+        replication.fence(follower.data, epoch=state["epoch"] + 1, primary=PRIMARY_URL,
+                          started_after_seq=journal.head_seq(follower.data), floors={})
+    assert not journal.row_reactions_held(journal.read_state(follower.data))
+    assert replication.HELD_ATTENTION_ID not in items
+    items[replication.HELD_ATTENTION_ID] = {}  # left by a crash: the fenced daemon clears it
+    object_daemon._fenced_upkeep(follower.data)
+    assert replication.HELD_ATTENTION_ID not in items

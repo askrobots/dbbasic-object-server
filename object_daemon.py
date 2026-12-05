@@ -2536,6 +2536,7 @@ def _fenced_upkeep(base_dir) -> None:
         return
     object_replication.complete_set_aside(base_dir)
     object_replication.sync_fenced_attention(base_dir)
+    object_replication.sync_held_attention(base_dir)  # the fence ended any hold
 
 
 def process_follower_pull(*, base_dir: Path | str = "data", loop: DaemonLoop | None = None,
