@@ -660,13 +660,17 @@ A collection named but not installed is only a warning, and replicates nothing.
        -c 'umask 077 && cat > /data/state/peer.key'
    ```
 
-   **Nothing shows that the probe is configured or has run.** A probe that finds
-   nothing to fence writes nothing: no ops event, no field on
-   `/admin/replication`, no log line. Only a fence (a log line, and the `fenced`
-   and `set_aside` ops events) or an error in the daemon's own probe code is
-   logged. A missing or unreadable key file, or an unreachable peer, leaves the
-   box primary **without a word**. So the probe is a second line of defence you
-   cannot see; do not rely on it.
+   **Check that the probe is configured and has run.** `GET /admin/replication`
+   on the primary (and `python -m object_replication status --base-dir
+   /data/state`) shows a `probe` block: `configured` (true once
+   `DBBASIC_REPLICATION_PEERS` is set), `peers`, `last_run_at`, and `last_result`.
+   Expect `last_result` to be `answered` within a minute of the daemon starting
+   and of `peer.key` existing; `key_unreadable`, `unreachable`, `auth_refused`
+   or `refused` (with `problem` naming the peer) mean the probe **cannot fence
+   this box right now**. A primary with followers and no peers shows
+   `no_peers_warning`. These are warnings: the box still takes writes, and the
+   probe is still only a second line of defence, because it fences only when the
+   peer answers.
 **Run the replication CLI inside a container**, as the server's user, never from
 the host against a bind mount (the locks may not be shared; see
 [durability-and-recovery.md](durability-and-recovery.md#keep-the-data-directory-on-a-local-disk)).

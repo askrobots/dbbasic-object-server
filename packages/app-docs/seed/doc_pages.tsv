@@ -5562,6 +5562,7 @@ allowed. Boolean settings take `true`/`false` (also `1`, `0`, `yes`, `no`,
 | `DBBASIC_REPLICATION_ALLOW_HTTP` | every box | off | Allow `http://` for `DBBASIC_FOLLOWER_OF`, the peers, and the URLs given to `fence` and `rejoin`. For a network you trust: the key goes with every request. The CLI reads it from its own environment, so set it there too. |
 | `DBBASIC_REPLICATION_PEERS` | primary | unset | Comma-separated base URLs of the other boxes, for the peer probe. |
 | `DBBASIC_REPLICATION_PEER_KEY_FILE` | primary | unset (required when peers are set) | Absolute path of an owner-only file holding a replication key the peers issued. |
+| `DBBASIC_REPLICATION_NO_PEERS_OK` | primary | off | `true` quiets the warning a primary with followers and no peers gives. For a box you fence by hand. |
 | `DBBASIC_REPLICATION_PROBE_SECONDS` | primary | 15 | Seconds between the daemon's probes of the peers (minimum 1). |
 
 ## Replication keys (`drk_`)
@@ -5708,6 +5709,7 @@ signs):
 | `replication_follower` (urgent) | a follower's pull is stopped (`diverged` or `schema_mismatch`) | the pull is `ok` again |
 | `replication_row_reactions_held` (urgent) | a promoted box is holding mail, connectors and timed transitions | you release them, or the box is fenced or rejoins |
 | `replication_fenced` | this box is fenced | it rejoins |
+| `replication_no_peers` (urgent) | a primary has followers (active replication keys) and no `DBBASIC_REPLICATION_PEERS` | peers are set, the keys are revoked, or `DBBASIC_REPLICATION_NO_PEERS_OK=true` |
 | `replication_split_primary` (""Replication: two primaries"") | a probe found a peer that is primary of the **same** epoch | a probe no longer finds it |
 
 **`split_primary`.** If two boxes are both primary of the same epoch, neither
@@ -5715,6 +5717,28 @@ is fenced (nothing can say which is right). `GET /admin/replication` shows
 `split_primary` (not `null`), the ops log has a `split_primary` event, and the
 attention item is raised. Stop one of them, then fence it by hand and rejoin it
 ([below](#fencing)).
+
+**The peer probe** (a primary's second line of defence) is shown on a primary
+and on a fenced box, by `GET /admin/replication` and by `python -m
+object_replication status`, as a `probe` block:
+
+| Field | Meaning |
+|---|---|
+| `configured` | `DBBASIC_REPLICATION_PEERS` is set (`false`: nothing can fence this box) |
+| `peers`, `interval_seconds` | who it asks and how often |
+| `last_run_at` | when the last probe ran (in the daemon); `null` when none has |
+| `last_result` | `answered` (every peer gave its status), `fenced`, `unreachable`, `key_unreadable`, `auth_refused` (`401` or `403`) or `refused` (an answer that is not a status); `null` before the first probe |
+| `last_peers` | what each peer said |
+| `problem` | when the probe cannot do its job: the peer and what failed |
+
+A healthy primary with peers shows `last_result: ""answered""` and a recent
+`last_run_at`. Anything else in `last_result` means this box would **not** be
+fenced by its peer today. A primary that has followers (active replication keys)
+but no peers shows `no_peers_warning`, a banner at every start, and the urgent
+attention item `replication_no_peers`; it still takes writes, because a restart
+after a promotion looks the same as a healthy restart. A box you fence by hand
+on purpose sets `DBBASIC_REPLICATION_NO_PEERS_OK=true` to quiet that warning
+(it does not silence a probe that is configured but cannot run).
 
 **On the primary** `/admin/replication` shows `head_seq`, `oldest_seq`,
 `journal_bytes` and `split_primary`. A journal that keeps growing past
@@ -5875,9 +5899,9 @@ is up and serving clients, **do not promote**: you would have two primaries.
       of defence only. **The offline fence you proved in (b) is the protection.**
       The probe fences a box only when the peer answers and the key file is
       readable; a probe that cannot reach the peer, or cannot read its key
-      file, changes nothing and the box stays a live primary. Nothing reports
-      that the probe is configured or has run (a probe that fences nothing
-      writes no event, field or log line), so you cannot check it from outside.
+      file, changes nothing and the box stays a live primary. See
+      [Monitoring](#monitoring) for how to read the `probe` block and tell
+      whether it has run.
    d. Only now start its server and daemon, and **confirm**:
 
       ```
@@ -13321,13 +13345,17 @@ A collection named but not installed is only a warning, and replicates nothing.
        -c 'umask 077 && cat > /data/state/peer.key'
    ```
 
-   **Nothing shows that the probe is configured or has run.** A probe that finds
-   nothing to fence writes nothing: no ops event, no field on
-   `/admin/replication`, no log line. Only a fence (a log line, and the `fenced`
-   and `set_aside` ops events) or an error in the daemon's own probe code is
-   logged. A missing or unreadable key file, or an unreachable peer, leaves the
-   box primary **without a word**. So the probe is a second line of defence you
-   cannot see; do not rely on it.
+   **Check that the probe is configured and has run.** `GET /admin/replication`
+   on the primary (and `python -m object_replication status --base-dir
+   /data/state`) shows a `probe` block: `configured` (true once
+   `DBBASIC_REPLICATION_PEERS` is set), `peers`, `last_run_at`, and `last_result`.
+   Expect `last_result` to be `answered` within a minute of the daemon starting
+   and of `peer.key` existing; `key_unreadable`, `unreachable`, `auth_refused`
+   or `refused` (with `problem` naming the peer) mean the probe **cannot fence
+   this box right now**. A primary with followers and no peers shows
+   `no_peers_warning`. These are warnings: the box still takes writes, and the
+   probe is still only a second line of defence, because it fences only when the
+   peer answers.
 **Run the replication CLI inside a container**, as the server's user, never from
 the host against a bind mount (the locks may not be shared; see
 [durability-and-recovery.md](/docs/durability-and-recovery#keep-the-data-directory-on-a-local-disk)).
