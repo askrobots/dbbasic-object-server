@@ -642,6 +642,13 @@ def cmd_promote(args):
     return {"ok": True, **result}
 
 
+def cmd_release(args):
+    """The operator, after comparing queued mail: release-reactions."""
+    import object_replication
+
+    return {"ok": True, **object_replication.release_row_reactions(DATA)}
+
+
 def cmd_rejoin(args):
     import object_replication
 

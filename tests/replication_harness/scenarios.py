@@ -884,14 +884,25 @@ def s11(cluster: Cluster) -> tuple[bool, str]:
                        f"{quiet['rows']}, mail {len(quiet['mail_lines'])}")
     _http(follower, [["POST", RECORDS % "repl_notes", {"id": f"post-{n}", "title": "t"}, [201]]
                      for n in range(5)], "writes on the new primary")
+    # The handlers run at once; mail waits for the operator's release.
+    handled = _wait_reactions(follower, 205, 0)
+    time.sleep(2)
+    held = _reactions(follower)
+    if handled["rows"] != 205 or held["mail_lines"]:
+        return False, (f"before the release: rows {handled['rows']}, mail "
+                       f"{len(held['mail_lines'])} (mail must wait for release-reactions)")
+    released = follower.inbox("release", {})
+    if not released.get("ok"):
+        return False, f"release-reactions: {released}"
     after = _wait_reactions(follower, 205, 5)
     old_mail = [line for line in after["mail_lines"] if "pre-" in line]
     ok = (after["rows"] == 205 and after["sources"] == 205 and not after["twice"]
           and len(after["mail_lines"]) == 5 and not old_mail)
     return ok, (f"200 before (all on the old primary, mail 200 there, none on the follower); "
-                f"after promotion: no reaction for 3 s, then the 5 new writes: rows "
-                f"{after['rows']} over {after['sources']} sources, twice {after['twice']}, "
-                f"mail {len(after['mail_lines'])} (old {len(old_mail)})")
+                f"after promotion: no reaction for 3 s; the 5 new writes' handlers ran, their "
+                f"mail held until release-reactions, then: rows {after['rows']} over "
+                f"{after['sources']} sources, twice {after['twice']}, mail "
+                f"{len(after['mail_lines'])} (old {len(old_mail)})")
 
 
 SCENARIOS: dict[str, Callable[[Cluster], tuple[bool, str]]] = {
