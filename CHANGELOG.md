@@ -20,6 +20,13 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A read-only field now starts with its default value
+
+A schema field marked `read_only` with a `default` was left empty on a new
+record, so a DNS name created without a state had no state instead of
+"new". Read-only stops a client from setting the value; it no longer stops
+the server filling in the default. A client still cannot set it. (88c8429)
+
 ### A device name can belong to a record in the DNS app (off by default)
 
 With `DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names`, who may issue, rotate and
