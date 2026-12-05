@@ -267,13 +267,23 @@ def test_pool_execute_worker_crash_self_heals(tmp_path):
 # Concurrency: loop must not serialize concurrent executions
 #
 # These measure OVERLAP directly rather than inferring it from wall clock.
-# The earlier version asserted a total elapsed time 0.02s below the
+# The first version asserted a total elapsed time 0.02s below the
 # fully-serialized floor, which is not a test of concurrency so much as a
-# test of how busy the machine is: one real run took 1.09s -- longer than
-# serialized execution would have needed -- purely from scheduling
-# pressure, and failed while the pool was working perfectly. Each
-# execution now records when it started and stopped, and the assertion is
-# the actual claim: two of them were running at the same moment.
+# test of how busy the machine is. The second had each execution sleep 0.3 s
+# and record its interval: on a slower CPU under load the pool's second
+# worker took longer than 0.3 s to start, the first execution had finished
+# by then, and the test failed with the pool working perfectly.
+#
+# Now the executions meet: each marks itself in flight and arrived, then
+# waits until two have arrived, noting the most it ever saw in flight at
+# once (from one directory listing). The first to arrive leaves only on a
+# listing that counts the second's arrival, and the second marks itself in
+# flight before arriving, so that listing shows both in flight: they were
+# running at the same moment, however long a worker took to start. (The meeting place travels in
+# the request, not the environment: a worker may come from a warm parent
+# started for an earlier test, with that test's environment.) A pool that serialised them
+# would leave the first waiting alone until its deadline (20 s, far past
+# any start-up time; only a failing run waits for it) and it would report 1.
 # ---------------------------------------------------------------------------
 
 _OVERLAP_OBJECT = """
@@ -282,98 +292,64 @@ import time
 
 
 def GET(request):
-    started = time.time()
-    time.sleep(0.3)
-    with open(os.environ["DBBASIC_OVERLAP_LOG"], "a") as handle:
-        handle.write(f"{started},{time.time()}\\n")
-    return {"ok": True}
+    meet = request["meet"]
+    me = f"{os.getpid()}-{time.time_ns()}"
+    # "in-" first: whoever counts this arrival also sees it in flight.
+    open(os.path.join(meet, "in-" + me), "w").close()        # in flight now
+    open(os.path.join(meet, "seen-" + me), "w").close()      # arrivals, kept
+    peak = 0
+    deadline = time.time() + 20
+    while True:
+        names = os.listdir(meet)
+        peak = max(peak, sum(n.startswith("in-") for n in names))
+        if sum(n.startswith("seen-") for n in names) >= 2 or time.time() > deadline:
+            break
+        time.sleep(0.01)
+    os.remove(os.path.join(meet, "in-" + me))
+    return {"peak": peak}
 """
 
 
-def _max_concurrent(log_path):
-    """The most executions that were in flight at once, from their own
-    recorded intervals. Deterministic: no clock budget to blow."""
-    spans = []
-    for line in log_path.read_text().splitlines():
-        if not line.strip():
-            continue
-        start, end = (float(part) for part in line.split(","))
-        spans.append((start, 1))
-        spans.append((end, -1))
-    spans.sort()
-    running = peak = 0
-    for _stamp, delta in spans:
-        running += delta
-        peak = max(peak, running)
-    return peak
+def _overlap_requests(tmp_path, monkeypatch, count):
+    root = tmp_path / "objects"
+    meet = tmp_path / "meet"
+    meet.mkdir()
+    write_object(root / "basics" / "sleepy.py", _OVERLAP_OBJECT)
+
+    async def scenario():
+        pool = object_worker_pool.WorkerPool(size=2)
+        try:
+            return await asyncio.gather(*[
+                pool.execute(
+                    ObjectExecutionRequest("basics_sleepy", payload={"meet": str(meet)}),
+                    timeout_seconds=60,     # past the 20 s deadline: a lonely wait fails as "peak 1", not a timeout
+                    roots=[root],
+                )
+                for _ in range(count)
+            ])
+        finally:
+            await pool.shutdown()
+
+    return asyncio.run(scenario())
 
 
 def test_pool_size_two_runs_two_requests_concurrently(tmp_path, monkeypatch):
-    root = tmp_path / "objects"
-    log_path = tmp_path / "overlap.csv"
-    monkeypatch.setenv("DBBASIC_OVERLAP_LOG", str(log_path))
-    write_object(root / "basics" / "sleepy.py", _OVERLAP_OBJECT)
+    results = _overlap_requests(tmp_path, monkeypatch, 2)
 
-    async def scenario():
-        pool = object_worker_pool.WorkerPool(size=2)
-        try:
-            started = time.perf_counter()
-            results = await asyncio.gather(
-                pool.execute(
-                    ObjectExecutionRequest("basics_sleepy"),
-                    timeout_seconds=5,
-                    roots=[root],
-                ),
-                pool.execute(
-                    ObjectExecutionRequest("basics_sleepy"),
-                    timeout_seconds=5,
-                    roots=[root],
-                ),
-            )
-            elapsed = time.perf_counter() - started
-            return results, elapsed
-        finally:
-            await pool.shutdown()
-
-    results, _elapsed = asyncio.run(scenario())
-
-    assert all(r.ok for r in results)
-    assert _max_concurrent(log_path) == 2, "the two requests never overlapped"
+    assert all(r.ok for r in results), [r.error for r in results]
+    peaks = [r.result["peak"] for r in results]
+    assert max(peaks) == 2, f"the two requests never overlapped: {peaks}"
 
 
 def test_pool_three_requests_through_size_two_pool_all_complete(tmp_path, monkeypatch):
-    root = tmp_path / "objects"
-    log_path = tmp_path / "overlap.csv"
-    monkeypatch.setenv("DBBASIC_OVERLAP_LOG", str(log_path))
-    write_object(root / "basics" / "sleepy.py", _OVERLAP_OBJECT)
+    results = _overlap_requests(tmp_path, monkeypatch, 3)
 
-    async def scenario():
-        pool = object_worker_pool.WorkerPool(size=2)
-        try:
-            started = time.perf_counter()
-            results = await asyncio.gather(
-                *[
-                    pool.execute(
-                        ObjectExecutionRequest("basics_sleepy"),
-                        timeout_seconds=5,
-                        roots=[root],
-                    )
-                    for _ in range(3)
-                ]
-            )
-            elapsed = time.perf_counter() - started
-            return results, elapsed
-        finally:
-            await pool.shutdown()
-
-    results, _elapsed = asyncio.run(scenario())
-
-    assert all(r.ok for r in results)
+    assert all(r.ok for r in results), [r.error for r in results]
     assert len(results) == 3
-    # Two at a time, never three: the pool is size two, so the third has to
-    # wait for a worker. Both halves of that are the claim, and both are
-    # now measured rather than timed.
-    assert _max_concurrent(log_path) == 2
+    peaks = [r.result["peak"] for r in results]
+    # Two ran at the same moment (they met), and none ever saw three in
+    # flight: the pool is size two, so the third waited for a worker.
+    assert max(peaks) == 2, peaks
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +438,7 @@ def test_pool_waiting_for_a_busy_worker_times_out(tmp_path):
     root = tmp_path / "objects"
     write_object(
         root / "basics" / "slow.py",
-        "import time\n\ndef GET(request):\n    time.sleep(1.0)\n    return {'slow': True}\n",
+        "import time\n\ndef GET(request):\n    time.sleep(3.0)\n    return {'slow': True}\n",
     )
 
     async def scenario():
@@ -487,7 +463,13 @@ def test_pool_waiting_for_a_busy_worker_times_out(tmp_path):
     assert not waited.ok
     assert waited.error.type == object_execution.TIMEOUT_ERROR_TYPE
     assert "No object worker came free" in waited.error.message
-    assert elapsed < 0.9
+    # The waiter gives up at its own 0.3 s, not when the busy worker frees
+    # (2.8 s or more after it started waiting). The busy request used to
+    # sleep 1.0 s against a bound of 0.9 s: a margin of 0.1 s between the two
+    # outcomes, which a slower or loaded machine eats. Now the bound sits far
+    # from both: 2.0 s is over six times the timeout and still 0.8 s short of
+    # the earliest the worker could free.
+    assert elapsed < 2.0
 
 
 def test_pool_cancelled_request_gives_the_slot_back(tmp_path):

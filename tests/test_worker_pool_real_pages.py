@@ -263,17 +263,34 @@ def test_raising_object_returns_same_error_shape(monkeypatch, tmp_path):
 
 
 def test_timeout_returns_504_and_pool_keeps_serving(monkeypatch, tmp_path):
+    """Two claims, kept apart so neither rests on how fast the CPU is.
+
+    1. The timeout fires: with a 0.5 s timeout, a handler that would sleep a
+       minute is cut off with a 504 that names the timeout, twice (killing
+       both workers of the pool).
+    2. The pool keeps serving afterwards: the killed workers are replaced and
+       the next requests succeed.
+
+    The second claim used to run under the same 0.5 s timeout, which also has
+    to cover a freshly started worker's first request (imports, loading the
+    object). On a slower CPU under load that alone took over 0.5 s, and the
+    test failed with the pool working perfectly. The timeout is read per
+    request, so claim 2 runs under the documented 5 s: what it checks is that
+    the pool serves at all after its workers were killed, not how fast a
+    cold worker starts.
+    """
     data_dir, root = configure(monkeypatch, tmp_path, POOLED, timeout="0.5")
     install_real_packages(data_dir, root)
     (root / "basics").mkdir(parents=True, exist_ok=True)
     (root / "basics" / "slow.py").write_text(
-        "import time\n\ndef GET(request):\n    time.sleep(5)\n    return {'ok': True}\n"
+        "import time\n\ndef GET(request):\n    time.sleep(60)\n    return {'ok': True}\n"
     )
     (root / "basics" / "fast.py").write_text("def GET(request):\n    return {'ok': True}\n")
 
     async def scenario():
         slow = await raw_request("/objects/basics_slow", accept="application/json")
         slow_again = await raw_request("/objects/basics_slow", accept="application/json")
+        monkeypatch.setenv(object_server.OBJECT_TIMEOUT_SECONDS_ENV, "5")
         fast = await raw_request("/objects/basics_fast", accept="application/json")
         page = await raw_request("/notes", headers=ADMIN)
         return slow, slow_again, fast, page
@@ -281,6 +298,9 @@ def test_timeout_returns_504_and_pool_keeps_serving(monkeypatch, tmp_path):
     slow, slow_again, fast, page = run(scenario)
     assert slow[0] == 504 and slow_again[0] == 504
     assert json.loads(slow[2])["error"] == (
+        "Execution failed: GET timed out for object basics_slow after 0.5 seconds"
+    )
+    assert json.loads(slow_again[2])["error"] == (
         "Execution failed: GET timed out for object basics_slow after 0.5 seconds"
     )
     assert fast[0] == 200 and json.loads(fast[2]) == {"ok": True}
