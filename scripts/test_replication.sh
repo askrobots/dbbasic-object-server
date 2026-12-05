@@ -15,6 +15,14 @@
 # per scenario; the exit status is non-zero when any failed. Needs docker, git
 # and python3 on the host; installs nothing.
 #
+# The BUILD can reach the internet: when they are not in Docker's cache, it
+# pulls the base image (python:3.14-slim) and pip-installs the server's
+# packages from PyPI, as scripts/test_linux_sandbox.sh does. The boxes never
+# can (the network is --internal). REPL_HARNESS_OFFLINE=1 makes the build
+# fetch nothing: it refuses to start unless every base image is already
+# present, and builds with --network=none, so a RUN step that is not cached
+# fails instead of going to PyPI.
+#
 # Environment:
 #   REPL_HARNESS_COMMIT    commit to test (default: HEAD)
 #   REPL_HARNESS_WORKTREE=1  build the working tree instead (local iteration;
@@ -23,6 +31,7 @@
 #   REPL_HARNESS_KEEP=1    keep the image afterwards (to look at it; the layer cache
 #                          makes the next build fast either way)
 #   REPL_HARNESS_BUDGET    seconds the whole run may take (default: 360)
+#   REPL_HARNESS_OFFLINE=1 build only from what Docker already has (see above)
 #   DOCKER                 the docker command (default: docker)
 set -u
 cd "$(dirname "$0")/.."
@@ -68,8 +77,22 @@ else
   echo "building the image of $SHORT as $IMAGE (log: $LOGS/build.log)"
 fi
 
+BUILD_FLAGS=()
+if [ "${REPL_HARNESS_OFFLINE:-0}" = 1 ]; then
+  # Every external FROM image must already be here; then nothing is pulled.
+  for base in $(awk 'toupper($1) == "FROM" { print $2 }' "$SRC/Dockerfile" | sort -u); do
+    grep -qiE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+$base([[:space:]]|\$)" "$SRC/Dockerfile" && continue
+    "$DOCKER" image inspect "$base" >/dev/null 2>&1 || {
+      echo "REPL_HARNESS_OFFLINE=1: base image $base is not in Docker's cache; refusing to build" \
+           "(it would be pulled). Build once online, or unset REPL_HARNESS_OFFLINE." >&2
+      exit 2; }
+  done
+  BUILD_FLAGS=(--network=none)
+  echo "offline: building from cached images and layers only"
+fi
+
 start=$(date +%s)
-"$DOCKER" build -t "$IMAGE" --build-arg BUILD_COMMIT="$COMMIT" "$SRC" > "$LOGS/build.log" 2>&1 \
+"$DOCKER" build ${BUILD_FLAGS[@]+"${BUILD_FLAGS[@]}"} -t "$IMAGE" --build-arg BUILD_COMMIT="$COMMIT" "$SRC" > "$LOGS/build.log" 2>&1 \
   || { echo "FAIL: the image build failed; see $LOGS/build.log" >&2; tail -20 "$LOGS/build.log" >&2; exit 1; }
 echo "image built in $(( $(date +%s) - start ))s"
 
