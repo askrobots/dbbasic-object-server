@@ -121,6 +121,17 @@ the daemon or the server) and what it found (`answered`, `fenced`,
 prints the warning as a banner each time it changes. (55a5315, f189591,
 a17e2db)
 
+A peer that answers as the primary of a newer epoch but cannot fence the
+box (no starting seq, or a refused fence) used to leave it taking writes in
+silence. Now that box refuses replicated writes (`409 newer_primary_seen`,
+naming the peer and epoch), stops reactions and raises an urgent item,
+until it is fenced or a person runs `python -m object_replication
+confirm-primary --base-dir <data dir> --yes`. Only that answer holds
+writes: an unreachable peer, a refused key or an equal or lower epoch never
+does. A probe that has stopped running (its record is too old, missing or
+unreadable) now warns too: the daemon may be down. (c00ae03, 1493e86,
+062697e, 7708657)
+
 ### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
 
 A follower copying one large write (a 50,000-row seed is one write) slowed
