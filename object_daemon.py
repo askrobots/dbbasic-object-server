@@ -2402,6 +2402,7 @@ class DaemonLoop:
         self.held: str | None = None
         # The peer probe (a primary with DBBASIC_REPLICATION_PEERS): due at once.
         self.last_probe = float("-inf")
+        self.unfenceable: str | None = None  # the warning last printed (process_peer_probe)
 
 
 def follower_banner(primary: str) -> str:
@@ -2499,7 +2500,11 @@ def process_peer_probe(*, base_dir: Path | str = "data", loop: DaemonLoop | None
     DBBASIC_REPLICATION_PROBE_SECONDS (default 15; at once on the first
     poll, before any reaction runs) ask each peer whether it is the primary
     of a higher epoch (object_replication.probe_peers), which fences this
-    box if so. True when this probe fenced it. Never raises."""
+    box if so. True when this probe fenced it. Never raises.
+
+    With or without peers, a primary with followers that nothing can fence
+    (no peers, or a probe that cannot run) says so: an attention item, an
+    ops event and, each time the warning changes, a banner on stderr."""
     import object_replication
 
     try:
@@ -2514,26 +2519,30 @@ def process_peer_probe(*, base_dir: Path | str = "data", loop: DaemonLoop | None
         if moment - loop.last_probe < interval:
             return False
         loop.last_probe = moment
-    # Without peers nothing can fence this box: keep the attention item
-    # saying so (and clear it once peers are set or the keys are gone).
-    object_replication.sync_no_peers_attention(base_dir)
-    if settings is None:
-        return False
-    try:
-        result = object_replication.probe_peers(base_dir)
-    except Exception as e:  # noqa: BLE001 - a failed probe is the partition case
-        log(f"Replication peer probe failed: {e}", 'WARN')
-        return False
-    # A probe that could not ask its peers never fences; it is not silent.
+    fenced = False
+    if settings is not None:
+        try:
+            result = object_replication.probe_peers(base_dir)
+        except Exception as e:  # noqa: BLE001 - a failed probe is the partition case
+            log(f"Replication peer probe failed: {e}", 'WARN')
+            result = {}
+        if result.get("fenced"):
+            fenced_by = result.get("fenced_by") or {}
+            log(f"Replication: FENCED by {fenced_by.get('primary')} (epoch "
+                f"{fenced_by.get('epoch')}); this box takes no writes and runs no reaction "
+                "from now on", 'ERROR')
+            fenced = True
     warning = object_replication.sync_no_peers_attention(base_dir, log=True)
-    if warning is not None:
-        log(f"Replication: {warning}", 'WARN')
-    if result.get("fenced"):
-        fenced_by = result.get("fenced_by") or {}
-        log(f"Replication: FENCED by {fenced_by.get('primary')} (epoch {fenced_by.get('epoch')}); "
-            "this box takes no writes and runs no reaction from now on", 'ERROR')
-        return True
-    return False
+    if loop is not None and warning != loop.unfenceable:
+        if warning is not None:
+            print(f"[dbbasic-daemon] {'!' * 72}\n[dbbasic-daemon] replication WARNING: "
+                  f"{warning}\n[dbbasic-daemon] {'!' * 72}", file=sys.stderr)
+            log(f"Replication: {warning}", 'WARN')
+        elif loop.unfenceable is not None:
+            log("Replication: the warning that nothing can fence this primary has cleared",
+                'INFO')
+        loop.unfenceable = warning
+    return fenced
 
 
 def _fenced_upkeep(base_dir) -> None:

@@ -1965,6 +1965,8 @@ def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str,
         if role == journal.ROLE_PRIMARY:
             answer["split_primary"] = read_split(base_dir)
             answer["no_peers_warning"] = no_peers_warning(base_dir)
+        if role in (journal.ROLE_PRIMARY, journal.ROLE_FENCED):
+            answer["probe"] = probe_status(base_dir)
             answer["row_reactions"] = (journal.ROW_REACTIONS_HELD
                                        if journal.row_reactions_held(role_state)
                                        else journal.ROW_REACTIONS_RUNNING)
@@ -3190,7 +3192,7 @@ def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | No
     probe that cannot ask a peer never fences; it is not silent either)."""
     result = _probe_peers(base_dir, transport=transport, now=now)
     if result.get("probed") or result.get("error"):
-        _PROBE_PROBLEMS[str(base_dir)] = None if result.get("fenced") else _probe_problem(result)
+        _record_probe(base_dir, result, time.time() if now is None else now)
     return result
 
 
@@ -3299,10 +3301,76 @@ NO_PEERS_ATTENTION_ID = "replication_no_peers"
 _NO_PEERS_REPORTED: set[str] = set()
 
 
-# What the last probe in this process could not do, per data directory
-# (None: every peer answered). A probe that cannot ask a peer never fences
-# (the partition case), but the box must not stay silent about it.
-_PROBE_PROBLEMS: dict[str, str | None] = {}
+# What the last probe found, kept on disk: the probe runs in the daemon, and
+# the server (GET /admin/replication, the warning) is another process. A
+# probe that cannot ask a peer never fences (the partition case), but the
+# box must not stay silent about it.
+PROBE_FILE = "probe.json"
+PROBE_ANSWERED = "answered"
+PROBE_FENCED = "fenced"
+PROBE_UNREACHABLE = "unreachable"
+PROBE_KEY_UNREADABLE = "key_unreadable"
+PROBE_AUTH_REFUSED = "auth_refused"
+PROBE_REFUSED = "refused"  # an answer that is not a usable status
+
+
+def _probe_outcome(result: Mapping[str, Any]) -> str:
+    if result.get("fenced"):
+        return PROBE_FENCED
+    if result.get("error"):
+        return PROBE_KEY_UNREADABLE
+    texts = [str(text) for text in (result.get("peers") or {}).values()]
+    if any(text.startswith(("answered 401", "answered 403")) for text in texts):
+        return PROBE_AUTH_REFUSED
+    if any(text.startswith("unreachable") for text in texts):
+        return PROBE_UNREACHABLE
+    if any(text.startswith(("answered", "answer refused")) for text in texts):
+        return PROBE_REFUSED
+    return PROBE_ANSWERED
+
+
+def _record_probe(base_dir: Path | str, result: Mapping[str, Any], moment: float) -> None:
+    """replication/probe.json: when the probe ran and what it found (temp
+    file, rename). Best effort: a probe is never failed by its record."""
+    record = {"at": _utc(moment), "result": _probe_outcome(result),
+              "peers": dict(result.get("peers") or {}),
+              "problem": None if result.get("fenced") else _probe_problem(result)}
+    path = journal.replication_dir(base_dir) / PROBE_FILE
+    try:
+        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temp.write_text(json.dumps(record, sort_keys=True))
+        os.replace(temp, path)
+    except OSError:
+        pass
+
+
+def read_probe(base_dir: Path | str) -> dict[str, Any] | None:
+    try:
+        value = json.loads((journal.replication_dir(base_dir) / PROBE_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def probe_status(base_dir: Path | str) -> dict[str, Any]:
+    """What GET /admin/replication and ``status`` show of the peer probe:
+    whether it is configured, its peers, and its last run (by any process)."""
+    answer: dict[str, Any] = {"configured": False, "peers": [], "interval_seconds": None,
+                              "last_run_at": None, "last_result": None, "last_peers": None,
+                              "problem": None}
+    try:
+        settings = peer_settings()
+    except journal.ReplicationConfigError as exc:
+        answer["problem"] = str(exc)
+        return answer
+    if settings is not None:
+        answer.update(configured=True, peers=list(settings.peers),
+                      interval_seconds=settings.interval)
+    last = read_probe(base_dir)
+    if last is not None:
+        answer.update(last_run_at=last.get("at"), last_result=last.get("result"),
+                      last_peers=last.get("peers"), problem=last.get("problem"))
+    return answer
 
 
 def _probe_problem(result: Mapping[str, Any]) -> str | None:
@@ -3330,7 +3398,7 @@ def _unfenceable(base_dir: Path | str,
         return None  # the start refuses a bad setting by itself
     problem = None
     if peers is not None:
-        problem = _PROBE_PROBLEMS.get(str(base_dir))
+        problem = (read_probe(base_dir) or {}).get("problem")
         if problem is None:
             return None
     elif str(source.get(NO_PEERS_OK_ENV, "")).strip().lower() in ("1", "true", "yes", "on"):
@@ -3391,7 +3459,7 @@ def sync_no_peers_attention(base_dir: Path | str, *, log: bool = False) -> str |
     except Exception:  # noqa: BLE001
         pass
     if found is not None and log:
-        mark = f"{base_dir}\0{found[0]}\0{_PROBE_PROBLEMS.get(str(base_dir))}"
+        mark = f"{base_dir}\0{found[0]}\0{(read_probe(base_dir) or {}).get('problem')}"
         if mark not in _NO_PEERS_REPORTED:
             _NO_PEERS_REPORTED.add(mark)
             _ops_event(base_dir, {"event": "no_peers", "cause": found[0], "warning": found[1]})
@@ -3546,7 +3614,9 @@ def main(argv: list[str] | None = None) -> int:
         follower = read_follower_state(args.base_dir) or {}
         print(json.dumps({"state": state, "follower": {
             key: follower.get(key) for key in ("state", "primary", "epoch", "seq", "chain",
-                                               "last_ok_at", "last_error")}},
+                                               "last_ok_at", "last_error")},
+            "probe": probe_status(args.base_dir),
+            "unfenceable_warning": no_peers_warning(args.base_dir)},
             indent=2, sort_keys=True))
         return 0
     if args.command == "release-reactions":
