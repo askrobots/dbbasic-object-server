@@ -4999,19 +4999,40 @@ line per change, numbered without gaps and hash-chained to the line before it
 
 - if the process dies between the two, the next write to that collection (or
   the server's startup) finds the entry, sees the row still holds its old
-  value, and applies it, so a crash converges instead of diverging;
-- if the data write fails (a full disk), the row is read back and, when it
-  did not change, a compensating entry undoing the first is appended.
+  value, and appends a compensating entry that undoes it. The entry is never
+  applied: the caller is told a write succeeded only after its data is
+  written, so an entry with no data was never acknowledged to anyone. If
+  that compensating append fails too, the write that needed it is refused
+  and the next one tries again;
+- if the data write fails (a full disk), the same check runs at once;
+- if the row holds the entry's new value, the entry stands.
 
-Appends are flushed, not fsynced, like the data files; set
-`DBBASIC_REPLICATION_FSYNC=true` to fsync each one. A write path that reaches
-a journalled collection's file without appending an entry is refused
-(`UnjournalledWriteError`), and `tests/test_replication_write_paths.py` pins
-every function that writes a records file. `data/replication/` is never in a
-backup and never restored; a restore that changes a journalled collection
-starts a new epoch in the journal instead. `scripts/test_replication.sh`
-drives every write path in Docker and replays the journal into an empty
-directory to prove it holds every change.
+**Power loss.** Appends are flushed, not fsynced, like the data files. That
+orders the entry before the data against a process that is killed, but not
+against a power cut: the kernel may write the data to disk and lose the
+journal line, and the journal then misses a change the file holds (the next
+settle reports it as a divergence instead of compensating). Set
+`DBBASIC_REPLICATION_FSYNC=true` to fsync each append before the data is
+written: then an entry is on disk before its data, so after a power cut the
+journal holds every change the files do, at the cost of one fsync per
+journalled write.
+
+Only a journal line with no newline (a write the process never finished) is
+cut off when the journal is next read. A line that has its newline but is not
+an entry, or a gap in the chain, stops every write to a journalled
+collection (`JournalCorruptError`) and records an ops event of kind
+`replication`; a person decides what to do.
+
+A write path that reaches a journalled collection's file without appending
+an entry is refused (`UnjournalledWriteError`), as is a second write under
+one entry, and `tests/test_replication_write_paths.py` pins every function
+that writes a records file. `data/replication/` is never in a backup and
+never restored; a restore that changes a journalled collection starts a new
+epoch before its first change and another at its end. A restore killed in
+between is finished at the next server start, and an epoch marker lost
+between `state.json` and the journal is written by the next write.
+`scripts/test_replication.sh` drives every write path in Docker and replays
+the journal into an empty directory to prove it holds every change.
 
 ## How we test durability
 
