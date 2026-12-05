@@ -3186,6 +3186,16 @@ _SPLIT_REPORTED: set[tuple[str, str, int]] = set()
 
 def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | None = None,
                 now: float | None = None) -> dict[str, Any]:
+    """_probe_peers, then what it could not do is kept for the warning (a
+    probe that cannot ask a peer never fences; it is not silent either)."""
+    result = _probe_peers(base_dir, transport=transport, now=now)
+    if result.get("probed") or result.get("error"):
+        _PROBE_PROBLEMS[str(base_dir)] = None if result.get("fenced") else _probe_problem(result)
+    return result
+
+
+def _probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | None = None,
+                 now: float | None = None) -> dict[str, Any]:
     """Ask each configured peer's GET /replication/status whether it is the
     primary of a higher epoch; if one is, fence this box (fence, how
     ``peer_probe``). Only on a primary. The trust is the TLS identity of a
@@ -3289,18 +3299,41 @@ NO_PEERS_ATTENTION_ID = "replication_no_peers"
 _NO_PEERS_REPORTED: set[str] = set()
 
 
-def no_peers_warning(base_dir: Path | str, env: Mapping[str, str] | None = None) -> str | None:
-    """The warning for a primary with active replication keys and no peers
-    configured; None otherwise (replication off, a follower or fenced box,
-    peers set, no active key, or DBBASIC_REPLICATION_NO_PEERS_OK=true).
-    Reads only: it creates no file. Never raises."""
+# What the last probe in this process could not do, per data directory
+# (None: every peer answered). A probe that cannot ask a peer never fences
+# (the partition case), but the box must not stay silent about it.
+_PROBE_PROBLEMS: dict[str, str | None] = {}
+
+
+def _probe_problem(result: Mapping[str, Any]) -> str | None:
+    if result.get("error"):
+        return f"its peer key file cannot be used ({result['error']})"
+    failing = [f"{peer} {text}" for peer, text in (result.get("peers") or {}).items()
+               if str(text).startswith(("unreachable", "answered", "answer refused"))]
+    return "; ".join(failing) or None
+
+
+def _unfenceable(base_dir: Path | str,
+                 env: Mapping[str, str] | None = None) -> tuple[str, str, str] | None:
+    """(kind, warning, attention detail) for a primary with active
+    replication keys that nothing can fence: no peers configured
+    (``no_peers``), or peers whose last probe here could not ask them
+    (``probe_failing``). None otherwise (replication off, a follower or a
+    fenced box, no active key, no peers with DBBASIC_REPLICATION_NO_PEERS_OK
+    =true). Reads only: it creates no file. Never raises."""
     source = os.environ if env is None else env
     try:
-        if not journal.settings(source).enabled or peer_settings(source) is not None:
+        if not journal.settings(source).enabled:
             return None
+        peers = peer_settings(source)
     except journal.ReplicationConfigError:
         return None  # the start refuses a bad setting by itself
-    if str(source.get(NO_PEERS_OK_ENV, "")).strip().lower() in ("1", "true", "yes", "on"):
+    problem = None
+    if peers is not None:
+        problem = _PROBE_PROBLEMS.get(str(base_dir))
+        if problem is None:
+            return None
+    elif str(source.get(NO_PEERS_OK_ENV, "")).strip().lower() in ("1", "true", "yes", "on"):
         return None
     if str(source.get(FOLLOWER_OF_ENV, "")).strip():
         return None
@@ -3317,36 +3350,52 @@ def no_peers_warning(base_dir: Path | str, env: Mapping[str, str] | None = None)
         return None
     last = max((str(key["last_used_at"]) for key in active if key.get("last_used_at")),
                default=None)
-    return (f"this primary has {len(active)} active replication key(s) (a follower last pulled "
-            f"{last or 'never'}) but {PEERS_ENV} is not set, so nothing can fence it: if a "
-            "follower was promoted while it was down, it is now a second primary taking writes "
-            "beside the new one. If one was, stop this box and fence it (python -m "
-            f"object_replication fence). Otherwise set {PEERS_ENV} and {PEER_KEY_FILE_ENV}, "
-            f"or {NO_PEERS_OK_ENV}=true if you fence by hand")
+    keys = f"this primary has {len(active)} active replication key(s) (a follower last pulled " \
+           f"{last or 'never'})"
+    danger = ("so nothing can fence it: if a follower was promoted while it was down, it is "
+              "now a second primary taking writes beside the new one. If one was, stop this "
+              "box and fence it (python -m object_replication fence)")
+    if problem is not None:
+        return ("probe_failing",
+                f"{keys} and {PEERS_ENV} is set, but its peer probe cannot run: {problem}; "
+                f"{danger}. Otherwise fix what the probe names",
+                f"the peer probe cannot run ({problem}): nothing fences this primary")
+    return ("no_peers",
+            f"{keys} but {PEERS_ENV} is not set, {danger}. Otherwise set {PEERS_ENV} and "
+            f"{PEER_KEY_FILE_ENV}, or {NO_PEERS_OK_ENV}=true if you fence by hand",
+            f"set {PEERS_ENV}: nothing fences this primary if a follower is promoted, so it "
+            "could run as a second primary")
+
+
+def no_peers_warning(base_dir: Path | str, env: Mapping[str, str] | None = None) -> str | None:
+    """The warning _unfenceable gives, or None."""
+    found = _unfenceable(base_dir, env)
+    return found[1] if found else None
 
 
 def sync_no_peers_attention(base_dir: Path | str, *, log: bool = False) -> str | None:
-    """One attention item while no_peers_warning holds, none otherwise;
-    with ``log``, one ops event per process. Returns the warning. Never
-    raises."""
-    warning = no_peers_warning(base_dir)
+    """One attention item while _unfenceable holds, none otherwise; with
+    ``log``, one ops event per process for each kind and problem. Returns
+    the warning. Never raises."""
+    found = _unfenceable(base_dir)
     try:
         import object_attention
 
-        if warning is None:
+        if found is None:
             object_attention.remove_system_item(NO_PEERS_ATTENTION_ID, base_dir=base_dir)
         else:
             object_attention.put_system_item(
                 NO_PEERS_ATTENTION_ID, base_dir=base_dir,
-                label="Replication: no peers, cannot be fenced", path="/admin/replication",
-                detail=(f"set {PEERS_ENV}: nothing fences this primary if a follower is "
-                        "promoted, so it could run as a second primary")[:200])
+                label="Replication: cannot be fenced", path="/admin/replication",
+                detail=found[2][:200])
     except Exception:  # noqa: BLE001
         pass
-    if warning is not None and log and str(base_dir) not in _NO_PEERS_REPORTED:
-        _NO_PEERS_REPORTED.add(str(base_dir))
-        _ops_event(base_dir, {"event": "no_peers", "warning": warning})
-    return warning
+    if found is not None and log:
+        mark = f"{base_dir}\0{found[0]}\0{_PROBE_PROBLEMS.get(str(base_dir))}"
+        if mark not in _NO_PEERS_REPORTED:
+            _NO_PEERS_REPORTED.add(mark)
+            _ops_event(base_dir, {"event": "no_peers", "cause": found[0], "warning": found[1]})
+    return found[1] if found else None
 
 
 _PROBE_REQUESTED: dict[str, float] = {}

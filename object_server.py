@@ -20577,17 +20577,14 @@ def _check_replication_peers() -> str | None:
         print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
         return refusal
     if peers is None:
-        warning = object_replication.sync_no_peers_attention(_data_dir(), log=True)
-        if warning is not None:
-            _LOG.warning(warning)
-            print(f"[dbbasic] {'!' * 72}\n[dbbasic] replication WARNING: {warning}\n"
-                  f"[dbbasic] {'!' * 72}", file=sys.stderr)
+        _warn_if_unfenceable()
         return None
     try:
         result = object_replication.probe_peers(_data_dir())
     except Exception as exc:  # noqa: BLE001 - a probe that fails is the partition case
         print(f"[dbbasic] replication: the startup peer probe failed ({exc})", file=sys.stderr)
         return None
+    _warn_if_unfenceable()
     if result.get("fenced"):
         print(f"[dbbasic] replication: FENCED at startup by {result['fenced_by'].get('primary')} "
               f"(epoch {result['fenced_by'].get('epoch')}); this box takes no writes",
@@ -20595,6 +20592,16 @@ def _check_replication_peers() -> str | None:
     elif result.get("probed"):
         print(f"[dbbasic] replication: peer probe: {result.get('peers')}", file=sys.stderr)
     return None
+
+
+def _warn_if_unfenceable() -> None:
+    """A primary with followers that nothing can fence (no peers, or a peer
+    probe that cannot run): a banner, an attention item, an ops event."""
+    warning = object_replication.sync_no_peers_attention(_data_dir(), log=True)
+    if warning is not None:
+        _LOG.warning(warning)
+        print(f"[dbbasic] {'!' * 72}\n[dbbasic] replication WARNING: {warning}\n"
+              f"[dbbasic] {'!' * 72}", file=sys.stderr)
 
 
 def _replication_settle_at_startup() -> None:

@@ -2524,6 +2524,10 @@ def process_peer_probe(*, base_dir: Path | str = "data", loop: DaemonLoop | None
     except Exception as e:  # noqa: BLE001 - a failed probe is the partition case
         log(f"Replication peer probe failed: {e}", 'WARN')
         return False
+    # A probe that could not ask its peers never fences; it is not silent.
+    warning = object_replication.sync_no_peers_attention(base_dir, log=True)
+    if warning is not None:
+        log(f"Replication: {warning}", 'WARN')
     if result.get("fenced"):
         fenced_by = result.get("fenced_by") or {}
         log(f"Replication: FENCED by {fenced_by.get('primary')} (epoch {fenced_by.get('epoch')}); "
