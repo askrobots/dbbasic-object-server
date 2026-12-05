@@ -3479,7 +3479,8 @@ writes. The rules the server keeps:
        --set-aside-checked
    ```
    Until then the box holds an urgent attention item
-   (`replication_row_reactions_held`) saying so.
+   (`replication_row_reactions_held`) saying so. It goes when the hold does:
+   on release, or when the box is fenced or rejoins.
 
 Promotion sets the reaction cursors (change dispatch, notify) past every
 change the box copied, and moves scheduled tasks on from now (an overdue
@@ -3497,10 +3498,15 @@ follower's position. The promoted box records those as `epoch_floors`
 (`{collection: seq}`, in its `GET /replication/status`), and the old
 primary keeps the entries the new one already holds apart from its
 set-aside: `held_by_new_primary` counts them and `held_file` names the file
-beside the set-aside that holds them (nothing is dropped). A floor is used
-only when it fits the old primary's history: one above its head, or for a
-collection with no entry in its tail, is not used and makes the set-aside
-not exact. A probe that finds a new primary whose `epoch_floors` are
+beside the set-aside that holds them (nothing is dropped). A floor above
+the old primary's head is not used and makes the set-aside not exact; a
+floor for a collection with no entry in its tail leaves nothing out and is
+ignored. Entries kept apart count toward `exact` only when the floors are
+the new primary's own: read from its status by the probe, or given by hand
+and confirmed by its status when the fence asks it (`floors_confirmed` in
+`fenced_by`). Floors typed by hand that the new primary cannot confirm
+still write the held file, but the set-aside is not exact, so `rejoin`
+waits for a person to compare the held file with the new primary. A probe that finds a new primary whose `epoch_floors` are
 malformed fences all the same, without floors (not exact), and logs
 `peer_floors_malformed`.
 
@@ -3522,7 +3528,8 @@ or `POST /admin/replication/fence` with the same fields (`epoch`, `primary`,
 `GET /replication/status`. Without `floors` the set-aside is not exact. When
 the new primary is one of `DBBASIC_REPLICATION_PEERS` and answers, the
 `floors` given must be the ones its status shows, or the fence is refused
-(`floors_differ`) before anything changes. The answer's `set_aside` says how many entries
+(`floors_differ`) before anything changes; when it cannot be asked, entries
+the floors keep apart leave the set-aside not exact. The answer's `set_aside` says how many entries
 were set aside, their seqs, and whether the copy is `exact`: the old journal
 reaches back to the fork and its entry there carries the new epoch's
 `epoch_chain`. A copy that is not exact lists its `problems`.
