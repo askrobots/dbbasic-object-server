@@ -138,6 +138,12 @@ class DeviceTokenCheck:
     name: str | None
     reason: str
     hash_prefix: str
+    # Set only with `name`: who issued the token ("" for the admin token) and
+    # the stored hash, so a caller can judge the token against another
+    # collection (DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names) and revoke exactly
+    # this row. The hash never reaches a log or a response.
+    owner_user_id: str | None = None
+    token_hash: str = ""
 
 
 def hash_prefix_of(token_hash: str) -> str:
@@ -280,6 +286,7 @@ def issue_token(
     now: datetime | None = None,
     may_manage: Callable[[str | None], bool] | None = None,
     max_active_names: int | None = None,
+    owner_is_issuer: bool = False,
 ) -> tuple[DeviceTokenRow, str, DeviceTokenRow | None]:
     """Issue a token for `name`. Returns (new row, RAW TOKEN, revoked row or None).
 
@@ -290,7 +297,10 @@ def issue_token(
     store's lock whether this caller may issue; DeviceNameRefused when not.
     With `max_active_names`, DeviceNameLimitReached when the name's owner
     already has that many active names and this is not one of them (a
-    rotation never counts twice).
+    rotation never counts twice). With `owner_is_issuer` the row records the
+    issuer ("" for the admin) whatever the name's first row says: when another
+    collection decides who owns a name, first-issuer inheritance would let a
+    token outlive a change of owner.
     """
     normalized = normalize_name(name)
     raw_token = new_token()
@@ -302,7 +312,10 @@ def issue_token(
         owner = name_owner(rows, normalized)
         if may_manage is not None and not may_manage(owner):
             raise DeviceNameRefused(normalized)
-        new_owner = owner if owner is not None else (owner_user_id or "")
+        if owner_is_issuer:
+            new_owner = owner_user_id or ""
+        else:
+            new_owner = owner if owner is not None else (owner_user_id or "")
         if max_active_names is not None:
             active = {row.name for row in rows if row.active and row.owner_user_id == new_owner}
             if normalized not in active and len(active) >= max_active_names:
@@ -370,6 +383,38 @@ def revoke_token(
     return revoked
 
 
+def revoke_where(
+    select: Callable[[DeviceTokenRow], bool],
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> list[DeviceTokenRow]:
+    """Revoke every ACTIVE row `select` picks, in one journalled write, and
+    return the revoked rows. `select` runs under the store's lock on the
+    current rows (it must be quick and read-only); if it raises, nothing is
+    revoked. Used to revoke one token by its hash and for the dns_names sweep.
+    """
+    stamp = _format_timestamp(now or _now())
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        _settle_locked(path, base_dir)
+        rows = _read_rows(path)
+        seq = _max_seq(rows)
+        revoked: list[DeviceTokenRow] = []
+        changes: list[tuple[DeviceTokenRow | None, DeviceTokenRow | None]] = []
+        updated: list[DeviceTokenRow] = []
+        for row in rows:
+            if row.active and select(row):
+                seq += 1
+                before, row = row, replace(row, revoked_at=stamp, seq=seq)
+                revoked.append(row)
+                changes.append((before, row))
+            updated.append(row)
+        if revoked:
+            _journalled_write(path, base_dir, changes, updated)
+    return revoked
+
+
 def list_tokens(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
@@ -422,7 +467,7 @@ def check_token(
     last = _parse_timestamp(found.last_used_at) if found.last_used_at else None
     if last is None or moment - last >= LAST_USED_INTERVAL:
         _touch(path, presented, moment)
-    return DeviceTokenCheck(found.name, REASON_OK, prefix)
+    return DeviceTokenCheck(found.name, REASON_OK, prefix, found.owner_user_id, found.token_hash)
 
 
 def _touch(path: Path, token_hash: str, moment: datetime) -> None:

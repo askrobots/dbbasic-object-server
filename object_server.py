@@ -174,6 +174,16 @@ DEFAULT_DEVICE_TOKENS_PER_USER = 100
 # device tokens. "true" brings back first-issuer ownership for signed-in users
 # (any signed-in user may then claim a free name, and can tell taken from free).
 DEVICE_TOKENS_USER_ISSUE_ENV = "DBBASIC_DEVICE_TOKENS_USER_ISSUE"
+# "dns_names": the DNS app's dns_names collection decides who may manage a
+# device name and whether a device token still authenticates
+# (docs/device-tokens.md "Name ownership from dns_names"). Off by default.
+DEVICE_NAME_OWNERSHIP_ENV = "DBBASIC_DEVICE_NAME_OWNERSHIP"
+DEVICE_NAME_OWNERSHIP_DNS_NAMES = "dns_names"
+_DEVICE_NAME_OWNERSHIP_OFF = {"", "off", "none", "false", "0", "no"}
+DNS_NAMES_COLLECTION = "dns_names"
+DNS_NAMES_UNREADABLE_EVENT = "dns_names_unreadable"
+DNS_NAMES_UNREADABLE_LOG_SECONDS = 60.0
+_DNS_NAMES_UNREADABLE_LOGGED: dict[str, float] = {}
 LANDING_PATH_ENV = "DBBASIC_AUTH_LANDING_PATH"
 SIGNUP_ATTEMPTS_PER_HOUR_PER_IP = 5
 RESET_ATTEMPTS_PER_HOUR_PER_IP = 10
@@ -5013,18 +5023,150 @@ async def _handle_admin_identity_session(
     await _handle_identity_session(send, method, session_id, headers)
 
 
-def _may_manage_device_name(user_id: str, owner_user_id: str | None) -> bool:
-    """May this signed-in (non-admin) user issue for or revoke a device name?
+class DnsNamesUnreadable(Exception):
+    """dns_names could not be read (missing collection, damaged file, OSError,
+    or two rows for one fqdn). Every caller refuses: fail closed. Deliberately
+    not an OSError/ValueError, so nothing reads it as "no credential"."""
 
-    `owner_user_id` is the name's current owner: None for a name no token was
-    ever issued for, "" for one the admin token issued. For now a user owns a
-    name they were the first to issue a token for, so they may claim an
-    unissued name and manage their own.
 
-    TODO(app-dns): ownership moves to app-dns's dns_names collection; ask it
-    here (and only here) once that exists, instead of first-issuer-wins.
+def _device_name_ownership_dns() -> bool:
+    """Is DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names? Off for an empty or an
+    explicit off value. Any other value is read as ON (fail closed: a typo
+    must not silently bring first-issuer back); startup also refuses it
+    (_device_name_ownership_setting_refusal)."""
+    value = os.environ.get(DEVICE_NAME_OWNERSHIP_ENV, "").strip().lower()
+    return value not in _DEVICE_NAME_OWNERSHIP_OFF
+
+
+def _device_name_ownership_setting_refusal() -> str | None:
+    value = os.environ.get(DEVICE_NAME_OWNERSHIP_ENV, "").strip().lower()
+    if value in _DEVICE_NAME_OWNERSHIP_OFF or value == DEVICE_NAME_OWNERSHIP_DNS_NAMES:
+        return None
+    return (
+        f"{DEVICE_NAME_OWNERSHIP_ENV}={value!r} is not understood: use "
+        f"'{DEVICE_NAME_OWNERSHIP_DNS_NAMES}' or leave it unset."
+    )
+
+
+def _dns_names_row(name: str) -> dict[str, str] | None:
+    """The dns_names row for the (already normalised) fqdn, None when there
+    is none. One indexed read through the normal records path
+    (object_records.read_collection_records_where): the records cache is
+    validated against the file's stat signature on every call and any write
+    replaces the entry, so there is no cache here to invalidate and a
+    deletion or owner change is seen on the very next call. DnsNamesUnreadable
+    when the collection cannot be read or holds two rows for the name."""
+    try:
+        rows = object_records.read_collection_records_where(
+            DNS_NAMES_COLLECTION, "fqdn", name, base_dir=_data_dir()
+        )
+    except Exception as exc:  # noqa: BLE001 - every failure is a refusal
+        raise DnsNamesUnreadable(type(exc).__name__) from exc
+    if len(rows) > 1:
+        raise DnsNamesUnreadable("duplicate fqdn")
+    return rows[0] if rows else None
+
+
+def _note_dns_names_unreadable(exc: BaseException, where: str) -> None:
+    """Ops event for a refusal because dns_names could not be read: the
+    exception CLASS only (no path, no text). One a minute per place."""
+    now = time.monotonic()
+    with _DEVICE_TOKEN_RATE_LOGGED_LOCK:
+        last = _DNS_NAMES_UNREADABLE_LOGGED.get(where)
+        if last is not None and now - last < DNS_NAMES_UNREADABLE_LOG_SECONDS:
+            return
+        _DNS_NAMES_UNREADABLE_LOGGED[where] = now
+    _append_ops_auth_event(
+        DNS_NAMES_UNREADABLE_EVENT, identifier=where, method="device_token",
+        label=f"error={str(exc)[:40]}",
+    )
+
+
+def _may_manage_device_name(
+    user_id: str | None, owner_user_id: str | None, name: str | None = None, *, action: str = "issue"
+) -> bool:
+    """May this caller issue for, list or revoke a device name? The one
+    decision for management (authentication is _device_token_may_authenticate).
+
+    `user_id` is the signed-in user, None for the admin gate. `owner_user_id`
+    is the token store's owner of the name: None for a name no token was ever
+    issued for, "" for one the admin token issued.
+
+    Default: a user owns a name they were the first to issue a token for, so
+    they may claim an unissued name and manage their own; the admin manages
+    every name.
+
+    With DBBASIC_DEVICE_NAME_OWNERSHIP=dns_names the token store's owner is
+    ignored: the dns_names row for `name` (normalised) decides. A user may act
+    only when a row exists whose owner_id is non-empty and equals their user
+    id. The admin may revoke and list any name, but ISSUING needs a row.
+    Raises DnsNamesUnreadable when the row cannot be read; callers refuse.
     """
-    return owner_user_id is None or owner_user_id == user_id
+    if not _device_name_ownership_dns():
+        return user_id is None or owner_user_id is None or owner_user_id == user_id
+    if not isinstance(name, str):
+        return False
+    row = _dns_names_row(name)
+    if user_id is None:
+        return action != "issue" or row is not None
+    if row is None:
+        return False
+    owner = row.get("owner_id") or ""
+    return bool(owner) and bool(user_id) and owner == user_id
+
+
+def _device_token_may_authenticate(check: object_device_tokens.DeviceTokenCheck) -> str | None:
+    """Sibling of _may_manage_device_name for authentication: None when a
+    good device token may authenticate, else the reason it may not
+    (`dns_names_row_gone`, `dns_names_owner_changed`). Off by default (always
+    None). With dns_names ownership the row for the token's name must still
+    exist; for a token a user issued its owner_id must also still equal that
+    user. An admin-issued token (owner "") needs only the row, so it keeps
+    working if the admin later assigns an owner. DnsNamesUnreadable when the
+    row cannot be read; the caller refuses and does NOT revoke."""
+    if not _device_name_ownership_dns():
+        return None
+    row = _dns_names_row(check.name or "")
+    if row is None:
+        return "dns_names_row_gone"
+    if check.owner_user_id and (row.get("owner_id") or "") != check.owner_user_id:
+        return "dns_names_owner_changed"
+    return None
+
+
+def _sweep_device_tokens_for_dns_names() -> int:
+    """At startup with the mode on: revoke every active token that
+    _device_token_may_authenticate would refuse, each with a
+    `device_token_revoked` ops event naming the reason. Idempotent (a second
+    run finds nothing). If dns_names cannot be read nothing is revoked (the
+    per-request check still refuses). Returns the number revoked."""
+    if not _device_name_ownership_dns():
+        return 0
+    reasons: dict[str, str] = {}
+
+    def select(row: object_device_tokens.DeviceTokenRow) -> bool:
+        reason = _device_token_may_authenticate(
+            object_device_tokens.DeviceTokenCheck(
+                row.name, object_device_tokens.REASON_OK, row.hash_prefix, row.owner_user_id, row.token_hash
+            )
+        )
+        if reason is not None:
+            reasons[row.token_hash] = reason
+        return reason is not None
+
+    try:
+        revoked = object_device_tokens.revoke_where(select, base_dir=_data_dir())
+    except DnsNamesUnreadable as exc:
+        _note_dns_names_unreadable(exc, "sweep")
+        return 0
+    except (OSError, ValueError):
+        return 0
+    for row in revoked:
+        _append_ops_auth_event(
+            "device_token_revoked", identifier=row.name, user_id="dns_names_sweep", method="device_token",
+            label=f"reason={reasons.get(row.token_hash, 'dns_names')} hash={row.hash_prefix}",
+        )
+    return len(revoked)
 
 
 def _device_tokens_per_user() -> int:
@@ -5057,6 +5199,27 @@ def _device_token_manager(headers: dict[str, str]) -> tuple[tuple[int, str] | No
     return None, user_id, user_id
 
 
+async def _send_device_name_refusal(send) -> None:
+    """THE one answer a signed-in user gets with dns_names ownership on for a
+    name they may not manage: unknown, someone else's, unassigned, malformed,
+    or a name with no token to revoke. Same status and same bytes every time,
+    so the answer cannot be used to probe names. (Also the long-standing
+    "No such device name" 404 of a revoke.)"""
+    await _send_json(send, {"status": "error", "error": "No such device name"}, status=404)
+
+
+async def _send_dns_names_unavailable(send, exc: BaseException, where: str) -> None:
+    """dns_names cannot be read: refuse (503, same for every name, so it
+    probes nothing) and write an ops event."""
+    _note_dns_names_unreadable(exc, where)
+    await _send_json(
+        send,
+        {"status": "error", "error": "Device name ownership cannot be checked right now.",
+         "code": "dns_names_unavailable"},
+        status=503,
+    )
+
+
 async def _handle_admin_device_tokens(
     send,
     method: str,
@@ -5081,12 +5244,28 @@ async def _handle_admin_device_tokens(
         status, message = error
         await _send_json(send, {"status": "error", "error": message}, status=status)
         return
-    may_manage = None if user_id is None else (lambda owner: _may_manage_device_name(user_id, owner))
+    dns_mode = _device_name_ownership_dns()
     base_dir = _data_dir()
+
+    def make_may_manage(name_text: str | None, action: str):
+        # Admin (user_id None) is unrestricted by default; with dns_names
+        # ownership issuing for it needs a row too.
+        if user_id is None and not dns_mode:
+            return None
+        return lambda owner: _may_manage_device_name(user_id, owner, name_text, action=action)
 
     if method == "GET":
         try:
-            tokens = object_device_tokens.list_tokens(base_dir=base_dir, owner_user_id=user_id)
+            if dns_mode and user_id is not None:
+                tokens = [
+                    token for token in object_device_tokens.list_tokens(base_dir=base_dir)
+                    if _may_manage_device_name(user_id, None, token["name"], action="list")
+                ]
+            else:
+                tokens = object_device_tokens.list_tokens(base_dir=base_dir, owner_user_id=user_id)
+        except DnsNamesUnreadable as exc:
+            await _send_dns_names_unavailable(send, exc, "list")
+            return
         except (OSError, ValueError) as exc:
             await _send_identity_store_error(send, exc, headers)
             return
@@ -5094,7 +5273,7 @@ async def _handle_admin_device_tokens(
         return
 
     if method == "POST":
-        if user_id is not None and not _env_enabled(DEVICE_TOKENS_USER_ISSUE_ENV):
+        if user_id is not None and not dns_mode and not _env_enabled(DEVICE_TOKENS_USER_ISSUE_ENV):
             # One answer for every name, free, taken or malformed, and before the
             # body is read: a signed-in user learns nothing about which names exist.
             await _send_json(
@@ -5114,11 +5293,26 @@ async def _handle_admin_device_tokens(
         except ValueError as exc:
             await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
             return
+        issue_name = payload.get("name")
+        if dns_mode:
+            try:
+                issue_name = object_device_tokens.normalize_name(issue_name)
+            except object_device_tokens.InvalidDeviceTokenError as exc:
+                if user_id is not None:
+                    # A malformed name looks exactly like an unknown one.
+                    await _send_device_name_refusal(send)
+                    return
+                await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+                return
         try:
             row, raw_token, revoked = object_device_tokens.issue_token(
-                payload.get("name"), user_id, base_dir=base_dir, may_manage=may_manage,
+                issue_name, user_id, base_dir=base_dir, may_manage=make_may_manage(issue_name, "issue"),
                 max_active_names=None if user_id is None else _device_tokens_per_user(),
+                owner_is_issuer=dns_mode,
             )
+        except DnsNamesUnreadable as exc:
+            await _send_dns_names_unavailable(send, exc, "issue")
+            return
         except object_device_tokens.DeviceNameLimitReached:
             limit = _device_tokens_per_user()
             await _send_json(
@@ -5135,6 +5329,22 @@ async def _handle_admin_device_tokens(
             )
             return
         except object_device_tokens.DeviceNameRefused:
+            if dns_mode:
+                if user_id is not None:
+                    await _send_device_name_refusal(send)
+                else:
+                    await _send_json(
+                        send,
+                        {
+                            "status": "error",
+                            "error": (
+                                f"No {DNS_NAMES_COLLECTION} row exists for this name. "
+                                "Create it in the DNS app first."
+                            ),
+                        },
+                        status=404,
+                    )
+                return
             await _send_json(
                 send,
                 {"status": "error", "error": "You cannot issue a token for this name."},
@@ -5161,16 +5371,29 @@ async def _handle_admin_device_tokens(
         )
         return
 
+    revoke_name = name
+    if dns_mode and user_id is not None:
+        try:
+            revoke_name = object_device_tokens.normalize_name(name)
+        except object_device_tokens.InvalidDeviceTokenError:
+            await _send_device_name_refusal(send)
+            return
     try:
-        revoked = object_device_tokens.revoke_token(name, base_dir=base_dir, may_manage=may_manage)
+        revoked = object_device_tokens.revoke_token(
+            revoke_name, base_dir=base_dir,
+            may_manage=None if user_id is None else make_may_manage(revoke_name, "revoke"),
+        )
     except object_device_tokens.InvalidDeviceTokenError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except DnsNamesUnreadable as exc:
+        await _send_dns_names_unavailable(send, exc, "revoke")
         return
     except OSError as exc:
         await _send_identity_store_error(send, exc, headers)
         return
     if revoked is None:
-        await _send_json(send, {"status": "error", "error": "No such device name"}, status=404)
+        await _send_device_name_refusal(send)
         return
     _append_ops_auth_event(
         "device_token_revoked", identifier=revoked.name, user_id=actor, method="device_token_admin",
@@ -17558,9 +17781,36 @@ def _device_token_name(token: str) -> str:
     except (OSError, ValueError) as exc:
         raise IdentityStoreUnavailable(str(exc)) from exc
     if check.name is not None:
-        return check.name
+        try:
+            refused = _device_token_may_authenticate(check)
+        except DnsNamesUnreadable as exc:
+            # Fail closed, and do NOT revoke: an unreadable collection says
+            # nothing about whether the token is still good.
+            _note_dns_names_unreadable(exc, "authenticate")
+            raise IdentityStoreUnavailable("dns_names cannot be read") from exc
+        if refused is None:
+            return check.name
+        _revoke_device_token_for_dns_names(check, refused)
+        _device_token_failed(object_device_tokens.REASON_REVOKED, check.hash_prefix)
+        raise DeviceTokenRefused(401)  # not reached
     _device_token_failed(check.reason, check.hash_prefix)
     raise DeviceTokenRefused(401)  # not reached: _device_token_failed always raises
+
+
+def _revoke_device_token_for_dns_names(check: object_device_tokens.DeviceTokenCheck, reason: str) -> None:
+    """Mark the token revoked in the store (best effort: the request is
+    refused either way) with a `device_token_revoked` ops event naming why."""
+    try:
+        revoked = object_device_tokens.revoke_where(
+            lambda row: row.token_hash == check.token_hash, base_dir=_data_dir()
+        )
+    except (OSError, ValueError):
+        return
+    for row in revoked:
+        _append_ops_auth_event(
+            "device_token_revoked", identifier=row.name, user_id="dns_names", method="device_token",
+            label=f"reason={reason} hash={row.hash_prefix}",
+        )
 
 
 def _device_token_failed(reason: str, hash_prefix: str) -> None:
@@ -19373,6 +19623,14 @@ async def _handle_lifespan(receive, send) -> None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})
                 return
             _replication_settle_at_startup()
+            refusal = _device_name_ownership_setting_refusal()
+            if refusal is not None:
+                await send({"type": "lifespan.startup.failed", "message": refusal})
+                return
+            try:
+                _sweep_device_tokens_for_dns_names()
+            except Exception:  # noqa: BLE001 - the per-request check still refuses
+                pass
             refusal = _note_blocked_permission_enforcement()
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})
