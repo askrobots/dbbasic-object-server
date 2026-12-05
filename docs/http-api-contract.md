@@ -490,6 +490,9 @@ The current public server uses a valid admin token as the rate-limit identity
 for admin requests. Other requests use the client IP address. Proxy headers such
 as `X-Forwarded-For` are ignored unless `DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS`
 is enabled on a server that is only reachable through a trusted reverse proxy.
+The client address is then the `X-Forwarded-For` entry
+`DBBASIC_TRUSTED_PROXY_HOPS` (default 1) from the right; entries the client
+wrote further left are ignored.
 
 Limit response:
 

@@ -13,6 +13,8 @@ import base64
 import binascii
 import hashlib
 import hmac
+import contextvars
+import ipaddress
 import html
 import json
 import mimetypes
@@ -132,6 +134,9 @@ MAX_CONCURRENT_EXECUTIONS_PER_USER_ENV = "DBBASIC_MAX_CONCURRENT_EXECUTIONS_PER_
 RATE_LIMIT_REQUESTS_ENV = "DBBASIC_RATE_LIMIT_REQUESTS"
 RATE_LIMIT_WINDOW_SECONDS_ENV = "DBBASIC_RATE_LIMIT_WINDOW_SECONDS"
 RATE_LIMIT_TRUST_PROXY_HEADERS_ENV = "DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS"
+# How many trusted proxies stand in front of the server, each appending the
+# address it saw to X-Forwarded-For. 1 (Caddy alone) takes the rightmost entry.
+TRUSTED_PROXY_HOPS_ENV = "DBBASIC_TRUSTED_PROXY_HOPS"
 OBJECT_TIMEOUT_SECONDS_ENV = "DBBASIC_OBJECT_TIMEOUT_SECONDS"
 TRUSTED_IN_PROCESS_OBJECTS_ENV = "DBBASIC_TRUSTED_IN_PROCESS_OBJECTS"
 PERMISSION_ENFORCEMENT_ENV = object_access.PERMISSION_ENFORCEMENT_ENV
@@ -480,6 +485,8 @@ async def app(scope: dict[str, Any], receive, send) -> None:
         request_headers.get(object_correlation.CORRELATION_ID_HEADER)
     )
     correlation_token = object_correlation.set_current_correlation_id(correlation_id)
+    # The caller's address, decided once: objects read it as _client_ip.
+    client_ip_token = _REQUEST_CLIENT_IP.set(_client_ip(scope, request_headers))
     # Why this request changes what it changes, when the caller says
     # (object_record_changes: the history records it as the entry message).
     reason_token = object_record_changes.set_change_reason(
@@ -529,6 +536,7 @@ async def app(scope: dict[str, Any], receive, send) -> None:
     finally:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
+        _REQUEST_CLIENT_IP.reset(client_ip_token)
         duration_ms = (time.perf_counter() - started_at) * 1000
         _metrics.record_request(method, path, status_code, duration_ms)
         await _capture_page_view(scope, method, path, status_code, request_headers,
@@ -8649,8 +8657,8 @@ async def _execute_object_method(
 
 
 # Request keys only the server sets (the site router: _path, _cookies; the
-# webhook route: _raw_body, _headers). _identity is overwritten for every
-# object by _payload_with_identity.
+# webhook route: _raw_body, _headers). _identity and _client_ip are
+# overwritten for every object by _payload_with_identity.
 _SERVER_PAYLOAD_KEYS = frozenset({"_path", "_cookies", "_raw_body", "_headers"})
 # Cookies a user object neither reads nor sets, for any caller: the session
 # is a credential, the visitor token must not be joined to a user
@@ -8759,6 +8767,9 @@ def _payload_with_identity(
         "subscriptions": list(subject.subscriptions),
         "auth_method": auth_method,
     }
+    # Always set, so a caller can never supply its own: the address this
+    # request came from (_client_ip), or None outside an HTTP request.
+    request_payload["_client_ip"] = _REQUEST_CLIENT_IP.get()
     return request_payload
 
 
@@ -14017,15 +14028,48 @@ def _hash_identity(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
 
 
-def _client_ip(scope: dict[str, Any], headers: dict[str, str]) -> str:
-    if _env_enabled(RATE_LIMIT_TRUST_PROXY_HEADERS_ENV):
-        forwarded = headers.get("x-forwarded-for", "")
-        if forwarded:
-            return forwarded.split(",", 1)[0].strip()
+_REQUEST_CLIENT_IP: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "dbbasic_request_client_ip", default=None)
 
-        real_ip = headers.get("x-real-ip", "")
+
+def _trusted_proxy_hops() -> int:
+    try:
+        hops = int(os.environ.get(TRUSTED_PROXY_HOPS_ENV, "1"))
+    except ValueError:
+        return 1
+    return max(1, min(hops, 10))
+
+
+def _valid_ip(text: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(text.strip()))
+    except ValueError:
+        return None
+
+
+def _client_ip(scope: dict[str, Any], headers: dict[str, str]) -> str:
+    """The caller's address, for rate limits, signup and objects.
+
+    Proxy headers count only when DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS is
+    on. Each trusted proxy appends the address it saw to X-Forwarded-For,
+    so the client's address is the entry DBBASIC_TRUSTED_PROXY_HOPS from
+    the right. Anything further left was written by the client and can say
+    anything; the leftmost entry used to be taken, which let a client
+    behind an appending proxy pick its own address. A value that is not
+    an IP address is ignored.
+    """
+    if _env_enabled(RATE_LIMIT_TRUST_PROXY_HEADERS_ENV):
+        forwarded = [part.strip() for part in headers.get("x-forwarded-for", "").split(",")]
+        forwarded = [part for part in forwarded if part]
+        if forwarded:
+            hops = _trusted_proxy_hops()
+            chosen = _valid_ip(forwarded[-hops] if len(forwarded) >= hops else forwarded[0])
+            if chosen:
+                return chosen
+
+        real_ip = _valid_ip(headers.get("x-real-ip", ""))
         if real_ip:
-            return real_ip.strip()
+            return real_ip
 
     client = scope.get("client")
     if isinstance(client, (list, tuple)) and client:

@@ -67,6 +67,14 @@ decide what each of them sees, for example to leave phone numbers out of a
 list for everyone but the owner: see
 [user-object-sharing.md](user-object-sharing.md).
 
+`_client_ip` is the address the request came from, as a string (IPv6 in its
+short form), or `None` when the object runs outside an HTTP request (a
+trigger, a schedule). Like `_identity` it is always set by the server, so a
+caller cannot supply its own. Behind a reverse proxy it is the proxy's view
+of the client only when the operator trusts proxy headers (see
+[traffic-limits.md](traffic-limits.md)); otherwise it is the proxy's own
+address.
+
 ## Runtime Helpers
 
 Loaded object modules receive a small set of runtime helpers. The current public

@@ -583,6 +583,14 @@ decide what each of them sees, for example to leave phone numbers out of a
 list for everyone but the owner: see
 [user-object-sharing.md](/docs/user-object-sharing).
 
+`_client_ip` is the address the request came from, as a string (IPv6 in its
+short form), or `None` when the object runs outside an HTTP request (a
+trigger, a schedule). Like `_identity` it is always set by the server, so a
+caller cannot supply its own. Behind a reverse proxy it is the proxy's view
+of the client only when the operator trusts proxy headers (see
+[traffic-limits.md](/docs/traffic-limits)); otherwise it is the proxy's own
+address.
+
 ## Runtime Helpers
 
 Loaded object modules receive a small set of runtime helpers. The current public
@@ -9902,6 +9910,14 @@ proxy:
 DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS=true
 ```
 
+Each trusted proxy appends the address it saw to `X-Forwarded-For`, so the
+client's address is counted from the right: by default the rightmost entry
+(one proxy, such as Caddy). Entries further left were written by the client
+and are ignored. With two proxies in front (a CDN, then Caddy keeping the
+CDN's header), set `DBBASIC_TRUSTED_PROXY_HOPS=2`. A value that is not an IP
+address is ignored and the next source is used (`X-Real-IP`, then the
+connection's peer). Objects see the same address as `_client_ip`.
+
 When the limit is full, the server returns:
 
 ```http
@@ -12517,6 +12533,9 @@ The current public server uses a valid admin token as the rate-limit identity
 for admin requests. Other requests use the client IP address. Proxy headers such
 as `X-Forwarded-For` are ignored unless `DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS`
 is enabled on a server that is only reachable through a trusted reverse proxy.
+The client address is then the `X-Forwarded-For` entry
+`DBBASIC_TRUSTED_PROXY_HOPS` (default 1) from the right; entries the client
+wrote further left are ignored.
 
 Limit response:
 
