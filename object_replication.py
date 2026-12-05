@@ -1,0 +1,981 @@
+"""The follower: a box that copies a primary's replicated collections by
+pulling its journal (docs/http-api-contract.md, "Replication") and takes no
+writes of its own to them.
+
+Off unless configured. A box is a follower when replication is on
+(DBBASIC_ENABLE_REPLICATION) and DBBASIC_FOLLOWER_OF names the primary's base
+URL. Then every collection named in DBBASIC_REPLICATION_COLLECTIONS (and the
+device-token store, when ``@device_tokens`` is named) is read-only here: the
+only writes it takes are the primary's entries, stored by ``pull_once``.
+Without DBBASIC_FOLLOWER_OF nothing here runs, nothing is read or written,
+and ``refuse_follower_write`` costs one environment lookup.
+
+What is here (phase 4 of the replication plan):
+
+  * ``pull_once(base_dir)``: one pull. A plain function the daemon will call
+    on a timer and that tests and the harness step by hand. Seeds from
+    snapshots when it has no position (or the primary says the position is
+    gone), then pages through ``GET /replication/changes`` applying entries
+    in order, writing its position after EVERY entry.
+  * ``apply_entry``: store one entry. Storage level: no schema validation,
+    no defaults, no computed fields, no transitions, no unique or locked_when
+    check, no locked checks, no hook, no rollup, no event, no handler. The
+    primary already ran every gate, and its reactions (a rollup's parent
+    update) arrive as entries of their own. Each row is stored only when its
+    current rev is the entry's ``before_rev``; at ``after_rev`` it is already
+    there; anything else is a divergence and nothing is written.
+  * ``refuse_follower_write(stream)``: the read-only choke point, called
+    beside every ``_refuse_write_in_check`` in object_records, by compaction,
+    by a package's seed copy, by the token store's issue/revoke, and by the
+    two raw writers as a second line. Raises FollowerReadOnlyError, which
+    the server answers 409 naming the primary.
+
+State lives in ``data/replication/follower.json`` (owner-only, temp file and
+rename): position ``(epoch, seq, chain)``, each collection's snapshot floor,
+the state (``ok``, ``reseeding``, ``diverged``, ``schema_mismatch``,
+``unreachable``, ``unauthorized``, ``not_primary``, ``misconfigured``,
+``rejected``, ``local_error``), the backoff, the last error and the divergence. It never
+holds the key.
+
+Order of a record and its position. Two files cannot be written at once, so
+the entry is stored first and the position written second, after every
+entry. A crash between them replays one entry, which the ``after_rev`` rule
+skips. (Writing the position once per page would be wrong: two entries for
+one row replayed after a crash look like a divergence.) The audit line the
+primary wrote (``body.change``) is appended after the row, as the primary
+does; a crash between those two loses that one line, exactly as on the
+primary.
+
+Everything from the primary is untrusted input. Before anything is written:
+the answer must be JSON of the documented shape and under a size cap; each
+entry's ``seq`` must follow the last and its ``prev`` must be the hash of
+the last (a skip stub moves the chain without content); its ``epoch`` must
+be the page's; a stream must be one this box follows (collection names are
+letters, digits and underscores, so no path can be formed from one); a row
+must be strings under TSV-safe field names whose ``id`` is the entry's id;
+an entry's ``after_rev`` must be the rev of its ``after`` row, recomputed
+here. A kind this box does not know stops the pull, as the contract says.
+
+The key (``drk_``) is read from DBBASIC_FOLLOWER_KEY_FILE on every pull. The
+file must be owner-only (no group or other bits) and a regular file; it is
+never copied, logged, put in follower.json or in an error text. Requests
+never follow a redirect, so the key is only ever sent to the configured URL.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import stat
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+import object_replication_journal as journal
+
+FOLLOWER_OF_ENV = "DBBASIC_FOLLOWER_OF"
+FOLLOWER_KEY_FILE_ENV = "DBBASIC_FOLLOWER_KEY_FILE"
+ALLOW_HTTP_ENV = "DBBASIC_REPLICATION_ALLOW_HTTP"
+FOLLOWER_FILE = "follower.json"
+FOLLOWER_FORMAT = 1
+
+STATE_OK = "ok"
+STATE_RESEEDING = "reseeding"
+STATE_DIVERGED = "diverged"
+STATE_SCHEMA_MISMATCH = "schema_mismatch"
+STATE_UNREACHABLE = "unreachable"
+STATE_UNAUTHORIZED = "unauthorized"
+STATE_NOT_PRIMARY = "not_primary"
+STATE_MISCONFIGURED = "misconfigured"
+STATE_REJECTED = "rejected"
+STATE_LOCAL_ERROR = "local_error"
+# Stopped until a person looks (request_reseed): pulling more would build on
+# copies that already differ, or store rows under rules the primary does not use.
+STOPPED_STATES = frozenset({STATE_DIVERGED, STATE_SCHEMA_MISMATCH})
+
+PAGE_LIMIT = 500
+REQUEST_TIMEOUT_SECONDS = 20.0
+BACKOFF_CAP_SECONDS = 60.0
+MAX_PAGES_PER_PULL = 1000
+# A changes page holds at most 1000 entries; a snapshot answer is refused by
+# the primary above 64 MiB. Anything bigger is not an answer we asked for.
+CHANGES_MAX_BYTES = 64 * 1024 * 1024
+SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024 + 64 * 1024
+ERROR_TEXT_MAX = 300
+MAX_FIELDS = 1024
+MAX_PRUNE_IDS = 1000
+
+_KEY_RE = re.compile(r"drk_[a-z2-7]{32}")
+_HASH_RE = re.compile(r"[0-9a-f]{64}")
+_COLLECTION_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
+_RECORD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_TOKEN_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TOKEN_ROW_FIELDS = frozenset({*journal.TOKEN_FIELDS, "dns_row_id"})
+_KNOWN_KINDS = frozenset({journal.KIND_RECORD, journal.KIND_PRUNE, journal.KIND_DEVICE_TOKEN,
+                          journal.KIND_EPOCH, journal.KIND_SETTLED})
+_ENTRY_KEYS = frozenset({"seq", "epoch", "prev", "at", "stream", "kind", "body"})
+
+
+class FollowerReadOnlyError(journal.NotPrimaryError):
+    """A write to a collection this box follows. Answered 409 naming the
+    primary (object_server). ``stream`` is the collection (or
+    ``@device_tokens``), ``primary`` the URL writes go to."""
+
+    def __init__(self, stream: str, primary: str | None) -> None:
+        self.stream = stream
+        self.primary = primary
+        super().__init__(f"This box is a follower for {stream}; write to the primary"
+                         + (f" at {primary}" if primary else ""))
+
+
+@dataclass(frozen=True)
+class FollowerSettings:
+    primary: str
+    key_file: str
+    streams: frozenset[str]
+
+
+# --- configuration and the choke point ---------------------------------------------
+
+
+def configured(env: Mapping[str, str] | None = None) -> bool:
+    """Whether this box is configured as a follower (cheap, never raises)."""
+    source = os.environ if env is None else env
+    return bool(str(source.get(FOLLOWER_OF_ENV, "")).strip()) and journal.enabled(
+        dict(source) if env is not None else None)
+
+
+def primary_url() -> str | None:
+    raw = os.environ.get(FOLLOWER_OF_ENV, "").strip()
+    return raw.rstrip("/") or None
+
+
+def follower_settings(env: Mapping[str, str] | None = None) -> FollowerSettings | None:
+    """The follower settings, checked, or None when this box is not a
+    follower. ReplicationConfigError names what is wrong. With replication
+    off they are not read (journal.settings does the same)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(FOLLOWER_OF_ENV, "")).strip()
+    if not raw:
+        return None
+    parsed_settings = journal.settings(source)
+    if not parsed_settings.enabled:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise journal.ReplicationConfigError(f"{FOLLOWER_OF_ENV} is not a URL: {exc}") from exc
+    allow_http = str(source.get(ALLOW_HTTP_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}
+    if parts.scheme not in ({"https", "http"} if allow_http else {"https"}):
+        raise journal.ReplicationConfigError(
+            f"{FOLLOWER_OF_ENV} must be an https:// URL (the key travels with every request); "
+            f"http:// is accepted only with {ALLOW_HTTP_ENV}=true, on a network you trust")
+    if not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise journal.ReplicationConfigError(
+            f"{FOLLOWER_OF_ENV} must be the primary's base URL: a host, no user name or "
+            "password, no query and no fragment")
+    key_file = str(source.get(FOLLOWER_KEY_FILE_ENV, "")).strip()
+    if not key_file or not os.path.isabs(key_file):
+        raise journal.ReplicationConfigError(
+            f"{FOLLOWER_OF_ENV} is set, so {FOLLOWER_KEY_FILE_ENV} must name the file (an "
+            "absolute path, owner-only) holding the replication key the primary issued")
+    return FollowerSettings(primary=raw.rstrip("/"), key_file=key_file,
+                            streams=parsed_settings.collections)
+
+
+def refuse_follower_write(stream: str) -> None:
+    """The read-only choke point. Raises FollowerReadOnlyError for a write
+    to a stream this box follows, unless the write is the follower storing
+    an entry (inside journal.applying). One environment lookup when this
+    box is not a follower."""
+    if not os.environ.get(FOLLOWER_OF_ENV):
+        return
+    if not journal.is_replicated(stream) or journal.is_applying(stream):
+        return
+    raise FollowerReadOnlyError(stream, primary_url())
+
+
+def follows(stream: str) -> bool:
+    """True when ``stream`` is read-only here because this box follows it."""
+    return bool(os.environ.get(FOLLOWER_OF_ENV)) and journal.is_replicated(stream)
+
+
+# --- follower.json ---------------------------------------------------------------------
+
+
+def follower_path(base_dir: Path | str) -> Path:
+    return journal.replication_dir(base_dir) / FOLLOWER_FILE
+
+
+def _utc(moment: float) -> str:
+    return datetime.fromtimestamp(moment, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc(text: Any) -> float | None:
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _fresh_state(primary: str | None) -> dict[str, Any]:
+    return {"format": FOLLOWER_FORMAT, "primary": primary, "epoch": 0, "seq": None,
+            "chain": "", "floors": {}, "state": STATE_RESEEDING, "reseeds": 0,
+            "reseed_started": False, "failures": 0, "next_attempt_at": None,
+            "last_ok_at": None, "last_applied_at": None, "last_attempt_at": None,
+            "divergence": None, "last_error": None}
+
+
+def read_follower_state(base_dir: Path | str) -> dict[str, Any] | None:
+    """follower.json as stored, or None when there is none (or it cannot be
+    read: the caller then starts over with a reseed)."""
+    try:
+        payload = json.loads(follower_path(base_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _load(base_dir: Path | str, primary: str) -> dict[str, Any]:
+    state = read_follower_state(base_dir)
+    if state is None or state.get("format") != FOLLOWER_FORMAT:
+        return _fresh_state(primary)
+    merged = {**_fresh_state(primary), **state}
+    if not isinstance(merged.get("floors"), dict):
+        merged["floors"] = {}
+    if merged.get("primary") != primary:
+        # Pointed at another primary: its history is not this one's.
+        merged.update(primary=primary, seq=None, chain="", floors={}, epoch=0,
+                      state=STATE_RESEEDING, reseed_started=False, divergence=None)
+    return merged
+
+
+def _save(base_dir: Path | str, state: dict[str, Any]) -> None:
+    path = follower_path(base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    data = json.dumps(state, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.replace(temp, path)
+
+
+def follower_status(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
+    """What follower.json says, for a person: state, position, seconds since
+    the last good pull, the last error and the divergence."""
+    state = read_follower_state(base_dir) or _fresh_state(primary_url())
+    moment = time.time() if now is None else now
+    last_ok = _parse_utc(state.get("last_ok_at"))
+    return {
+        "state": state.get("state"), "primary": state.get("primary"),
+        "epoch": state.get("epoch"), "seq": state.get("seq"),
+        "seconds_since_last_ok": None if last_ok is None else max(0, int(moment - last_ok)),
+        "reseeds": state.get("reseeds", 0), "divergence": state.get("divergence"),
+        "last_error": state.get("last_error"), "failures": state.get("failures", 0),
+    }
+
+
+def request_reseed(base_dir: Path | str) -> dict[str, Any]:
+    """A person has looked at a divergence (or installed the right package
+    after a schema mismatch): clear it, and make the next pull reseed. The
+    divergence stays in the ops log."""
+    settings = follower_settings()
+    if settings is None:
+        raise journal.ReplicationConfigError(f"this box is not a follower ({FOLLOWER_OF_ENV})")
+    state = _load(base_dir, settings.primary)
+    state.update(state=STATE_RESEEDING, reseed_started=False, divergence=None,
+                 next_attempt_at=None, failures=0)
+    _save(base_dir, state)
+    return state
+
+
+# --- the key and the transport -----------------------------------------------------------
+
+
+class KeyFileError(Exception):
+    """The key file cannot be used. The text names the file, never its contents."""
+
+
+def read_key(path: str) -> str:
+    """The drk_ key in ``path``: a regular, owner-only file holding the key."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise KeyFileError(f"the key file {path} cannot be opened ({exc.strerror})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise KeyFileError(f"the key file {path} is not a regular file")
+        if info.st_mode & 0o077:
+            raise KeyFileError(
+                f"the key file {path} can be read by others (mode "
+                f"{stat.S_IMODE(info.st_mode):04o}); make it owner-only (chmod 600)")
+        raw = os.read(fd, 256)
+    finally:
+        os.close(fd)
+    text = raw.decode("ascii", "replace").strip()
+    if not _KEY_RE.fullmatch(text):
+        raise KeyFileError(f"the key file {path} does not hold a replication key (drk_...)")
+    return text
+
+
+def write_key_file(path: Path | str, key: str) -> None:
+    """Store a key the primary issued, owner-only (for operators and tests)."""
+    if not _KEY_RE.fullmatch(key):
+        raise ValueError("not a replication key")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, key.encode("ascii") + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temp, target)
+
+
+class Unreachable(Exception):
+    """The primary could not be asked (connection, TLS, timeout, a cut-off answer)."""
+
+
+@dataclass
+class Answer:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+# A transport takes (route, query, max_bytes) and returns an Answer, or
+# raises Unreachable. Tests pass one that calls a primary in process.
+Transport = Callable[[str, dict[str, str], int], Answer]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error: the key goes to the configured URL only."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+def http_transport(settings: FollowerSettings, key: str) -> Transport:
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def call(route: str, query: dict[str, str], max_bytes: int) -> Answer:
+        url = f"{settings.primary}/replication/{route}?{urllib.parse.urlencode(query)}"
+        req = urllib.request.Request(url, method="GET")
+        req.add_unredirected_header("Authorization", f"Bearer {key}")
+        req.add_unredirected_header("Accept", "application/json")
+        try:
+            response = opener.open(req, timeout=REQUEST_TIMEOUT_SECONDS)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise Unreachable(f"{type(exc).__name__}: {reason}"[:ERROR_TEXT_MAX]) from None
+        try:
+            with response:
+                body = response.read(max_bytes + 1)
+                status = int(response.status if hasattr(response, "status") else response.code)
+                headers = {name.lower(): value for name, value in response.headers.items()}
+        except (OSError, ValueError) as exc:
+            raise Unreachable(f"the answer was cut off ({type(exc).__name__})") from None
+        return Answer(status, headers, body)
+
+    return call
+
+
+# --- reading the primary's answers -----------------------------------------------------------
+
+
+class _Rejected(Exception):
+    """The primary's answer cannot be used (shape, size, sequence)."""
+
+
+class _ChainBroken(Exception):
+    """An entry's prev is not the hash of the entry before it."""
+
+
+def _json_answer(answer: Answer, max_bytes: int) -> Any:
+    if len(answer.body) > max_bytes:
+        raise _Rejected(f"the answer is over {max_bytes} bytes")
+    try:
+        return json.loads(answer.body.decode("utf-8"),
+                          parse_constant=_refuse_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _Rejected(f"the answer is not JSON ({type(exc).__name__})") from None
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _field_name_ok(name: Any) -> bool:
+    return (isinstance(name, str) and 0 < len(name) <= 256 and name.strip() == name
+            and not _CONTROL_RE.search(name) and name != "_op")
+
+
+def _check_row(row: Any, where: str, *, record_id: str | None = None) -> dict[str, str]:
+    if not isinstance(row, dict) or len(row) > MAX_FIELDS:
+        raise _Rejected(f"{where}: a row must be an object of at most {MAX_FIELDS} fields")
+    for name, value in row.items():
+        if not _field_name_ok(name):
+            raise _Rejected(f"{where}: a field name is not usable")
+        if not isinstance(value, str) or "\x00" in value:
+            raise _Rejected(f"{where}: field {name!r} is not a string")
+    rid = row.get("id")
+    if not isinstance(rid, str) or not _RECORD_ID_RE.fullmatch(rid):
+        raise _Rejected(f"{where}: the row's id is not a record id")
+    if record_id is not None and rid != record_id:
+        raise _Rejected(f"{where}: the row's id is not the entry's id")
+    return row
+
+
+def _check_fields(fields: Any, where: str) -> list[str]:
+    if (not isinstance(fields, list) or not fields or len(fields) > MAX_FIELDS
+            or not all(_field_name_ok(name) for name in fields)
+            or len(set(fields)) != len(fields) or "id" not in fields):
+        raise _Rejected(f"{where}: fields must be a list of field names including id")
+    return fields
+
+
+def _check_rev(value: Any, where: str, *, empty: bool) -> str:
+    if not isinstance(value, str) or not (_HASH_RE.fullmatch(value) or (empty and value == "")):
+        raise _Rejected(f"{where}: a rev is not a hash")
+    return value
+
+
+def _check_token_row(row: Any, where: str, token_hash: str) -> dict[str, str]:
+    if not isinstance(row, dict) or not set(row) <= _TOKEN_ROW_FIELDS:
+        raise _Rejected(f"{where}: a token row carries fields it should not")
+    for name in journal.TOKEN_FIELDS:
+        if not isinstance(row.get(name, ""), str):
+            raise _Rejected(f"{where}: token field {name} is not a string")
+    for name, value in row.items():
+        if not isinstance(value, str) or _CONTROL_RE.search(value):
+            raise _Rejected(f"{where}: token field {name} is not usable")
+    if row.get("token_hash") != token_hash or not row.get("name"):
+        raise _Rejected(f"{where}: the token row is not the entry's")
+    return row
+
+
+def validate_entry(entry: Any, *, seq: int, chain: str, epoch: int,
+                   streams: frozenset[str]) -> dict[str, Any]:
+    """Check one entry (not a stub) against the position before it and the
+    contract's shapes. Returns it; raises _Rejected or _ChainBroken. The
+    body is checked in full only for a stream this box follows (it is the
+    only one stored)."""
+    if not isinstance(entry, dict) or set(entry) != _ENTRY_KEYS:
+        raise _Rejected(f"entry after {seq}: not an entry")
+    if not _is_int(entry["seq"]) or entry["seq"] != seq + 1:
+        raise _Rejected(f"entry after {seq}: seq {entry['seq']!r} does not follow")
+    if entry["prev"] != chain:
+        raise _ChainBroken(f"entry {entry['seq']}: prev is not the hash of entry {seq}")
+    where = f"entry {entry['seq']}"
+    if not _is_int(entry["epoch"]) or entry["epoch"] != epoch:
+        raise _Rejected(f"{where}: epoch {entry['epoch']!r} is not the page's {epoch}")
+    kind, stream, body = entry["kind"], entry["stream"], entry["body"]
+    if kind not in _KNOWN_KINDS:
+        # The contract: a follower that meets a kind it does not know stops.
+        raise _Rejected(f"{where}: kind {kind!r} is not one this box knows")
+    if not isinstance(stream, str) or not isinstance(body, dict):
+        raise _Rejected(f"{where}: stream or body missing")
+    if stream not in streams:
+        return entry
+    if kind == journal.KIND_RECORD:
+        if stream.startswith("@") or not _COLLECTION_RE.fullmatch(stream):
+            raise _Rejected(f"{where}: a record entry for {stream!r}")
+        action, record_id = body.get("action"), body.get("id")
+        if action not in ("create", "update", "delete"):
+            raise _Rejected(f"{where}: action {action!r}")
+        if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
+            raise _Rejected(f"{where}: the id is not a record id")
+        before, after = body.get("before"), body.get("after")
+        if (before is None) != (action == "create") or (after is None) != (action == "delete"):
+            raise _Rejected(f"{where}: before/after do not fit action {action}")
+        if before is not None:
+            _check_row(before, where, record_id=record_id)
+        if after is not None:
+            _check_row(after, where, record_id=record_id)
+        _check_rev(body.get("before_rev"), where, empty=action == "create")
+        if _check_rev(body.get("after_rev"), where, empty=action == "delete") != \
+                journal.row_rev(after):
+            raise _Rejected(f"{where}: after_rev is not the rev of the row it carries")
+        if before is not None and body["before_rev"] != journal.row_rev(before):
+            raise _Rejected(f"{where}: before_rev is not the rev of the row it carries")
+        fields = _check_fields(body.get("fields"), where)
+        for row in (before, after):
+            if row is not None and not set(row) <= set(fields):
+                raise _Rejected(f"{where}: a row has a field the entry's fields do not name")
+        change = body.get("change")
+        if change is not None and (
+                not isinstance(change, dict) or change.get("collection") != stream
+                or change.get("record_id") != record_id
+                or change.get("action") not in ("create", "update", "delete")):
+            raise _Rejected(f"{where}: change is not this entry's audit line")
+    elif kind == journal.KIND_PRUNE:
+        if stream.startswith("@") or not _COLLECTION_RE.fullmatch(stream):
+            raise _Rejected(f"{where}: a prune entry for {stream!r}")
+        removed = body.get("removed")
+        if not isinstance(removed, list) or len(removed) > MAX_PRUNE_IDS:
+            raise _Rejected(f"{where}: removed must be a list of at most {MAX_PRUNE_IDS}")
+        for pair in removed:
+            if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str)
+                    or not _RECORD_ID_RE.fullmatch(pair[0])):
+                raise _Rejected(f"{where}: removed holds something that is not [id, rev]")
+            _check_rev(pair[1], where, empty=False)
+    elif kind == journal.KIND_DEVICE_TOKEN:
+        if stream != journal.DEVICE_TOKENS_STREAM:
+            raise _Rejected(f"{where}: a device_token entry for {stream!r}")
+        token_hash = body.get("token_hash")
+        if not isinstance(token_hash, str) or not _TOKEN_HASH_RE.fullmatch(token_hash):
+            raise _Rejected(f"{where}: token_hash is not a token hash")
+        before, row = body.get("before"), body.get("row")
+        if before is not None:
+            _check_token_row(before, where, token_hash)
+        if row is not None:
+            _check_token_row(row, where, token_hash)
+        if _check_rev(body.get("after_rev"), where, empty=True) != journal.row_rev(row):
+            raise _Rejected(f"{where}: after_rev is not the rev of the row it carries")
+        if _check_rev(body.get("before_rev"), where, empty=True) != journal.row_rev(before):
+            raise _Rejected(f"{where}: before_rev is not the rev of the row it carries")
+    return entry
+
+
+# --- applying ------------------------------------------------------------------------
+
+
+def apply_entry(base_dir: Path | str, entry: dict[str, Any], *,
+                floors: Mapping[str, int], streams: frozenset[str],
+                roots: Iterable[Path] | None = None) -> tuple[str, dict[str, Any] | None]:
+    """Store one validated entry. Returns (outcome, divergence): outcome is
+    "applied", "present" (already stored), "skipped" (nothing to store: a
+    marker, a stream not followed, or at or below the stream's snapshot
+    floor) or "diverged" (nothing written; divergence says what differs).
+
+    Storage level, on purpose: it performs no gate and no reaction (see the
+    module docstring). Every write is inside journal.applying(stream), the
+    one cover refuse_follower_write lets through."""
+    import object_device_tokens
+    import object_record_changes
+    import object_records
+
+    kind, stream, body = entry["kind"], entry["stream"], entry["body"]
+    if kind in (journal.KIND_EPOCH, journal.KIND_SETTLED) or stream not in streams:
+        return "skipped", None
+    if entry["seq"] <= int(floors.get(stream, 0)):
+        return "skipped", None
+    if kind == journal.KIND_RECORD:
+        outcome, local_rev = object_records.apply_replicated_record(
+            stream, body["id"], after=body["after"], fields=body["fields"],
+            before_rev=body["before_rev"], after_rev=body["after_rev"],
+            base_dir=base_dir, roots=roots)
+        if outcome == "diverged":
+            return outcome, _divergence(entry, body["id"], body["before_rev"], local_rev)
+        if outcome == "applied" and isinstance(body.get("change"), dict):
+            try:
+                object_record_changes.append_raw_entry(stream, body["change"], base_dir=base_dir)
+            except ValueError as exc:
+                # The row is stored; only its audit line is missing. Say so.
+                import sys
+
+                print(f"[dbbasic] replication: entry {entry['seq']}: the primary's change line "
+                      f"for {stream} was not stored ({exc})", file=sys.stderr, flush=True)
+        return outcome, None
+    if kind == journal.KIND_PRUNE:
+        outcome, problem = object_records.apply_replicated_prune(
+            stream, [(pair[0], pair[1]) for pair in body["removed"]], base_dir=base_dir,
+            roots=roots)
+        if outcome == "diverged":
+            record_id, expected, local_rev = problem
+            return outcome, _divergence(entry, record_id, expected, local_rev)
+        return outcome, None
+    if kind == journal.KIND_DEVICE_TOKEN:
+        outcome, local_rev = object_device_tokens.apply_replicated_token(
+            body["token_hash"], body["row"], before_rev=body["before_rev"],
+            after_rev=body["after_rev"], compensation="compensates" in body, base_dir=base_dir)
+        if outcome == "diverged":
+            return outcome, _divergence(
+                entry, object_device_tokens.hash_prefix_of(body["token_hash"]),
+                body["before_rev"], local_rev)
+        return outcome, None
+    raise _Rejected(f"entry {entry['seq']}: kind {kind!r} cannot be applied")
+
+
+def _divergence(entry: dict[str, Any], row_key: str, expected: str,
+                local_rev: str) -> dict[str, Any]:
+    return {"seq": entry["seq"], "stream": entry["stream"], "id": row_key,
+            "kind": entry["kind"], "expected_rev": expected, "local_rev": local_rev,
+            "at": _utc(time.time())}
+
+
+def _record_divergence(base_dir: Path | str, state: dict[str, Any],
+                       divergence: dict[str, Any]) -> None:
+    """follower.json (state diverged) and one ops-log row. Nothing else is
+    written, and the pull stays stopped until request_reseed."""
+    state.update(state=STATE_DIVERGED, divergence=divergence,
+                 last_error=f"diverged at entry {divergence.get('seq')}")
+    _save(base_dir, state)
+    try:
+        import object_ops_log
+
+        details = {"event": "follower_diverged",
+                   **{("entry_kind" if name == "kind" else name): value
+                      for name, value in divergence.items()}}
+        object_ops_log.append_event(object_ops_log.REPLICATION, details, base_dir=base_dir)
+    except Exception:  # noqa: BLE001 - follower.json already says it
+        pass
+
+
+# --- the pull ---------------------------------------------------------------------------
+
+
+class _Stop(Exception):
+    """End this pull with ``state`` (and wait ``delay`` before the next)."""
+
+    def __init__(self, state: str, error: str | None, *, delay: float | None = None,
+                 count_failure: bool = True) -> None:
+        super().__init__(error or state)
+        self.state = state
+        self.error = error
+        self.delay = delay
+        self.count_failure = count_failure
+
+
+def _backoff(failures: int) -> float:
+    """1, 2, 4 ... capped at 60 s, less up to a quarter at random (jitter),
+    so a fleet that lost its primary does not come back in step."""
+    base = min(BACKOFF_CAP_SECONDS, float(2 ** max(0, min(failures, 16) - 1)))
+    return base * (1 - random.random() * 0.25)
+
+
+def _retry_after(answer: Answer, default: float) -> float:
+    raw = answer.headers.get("retry-after", "")
+    if raw.isdigit():
+        return min(BACKOFF_CAP_SECONDS, float(int(raw)))
+    return default
+
+
+def _error_code(payload: Any) -> str:
+    if isinstance(payload, dict):
+        for key in ("code", "error"):
+            value = payload.get(key)
+            if isinstance(value, str):
+                return value[:80]
+    return ""
+
+
+def _refusal(answer: Answer) -> _Stop:
+    """What a non-200 answer means for the pull (the contract's tables)."""
+    payload: Any = None
+    try:
+        payload = json.loads(answer.body[:65536].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        pass
+    code = _error_code(payload)
+    if answer.status in (401, 403):
+        return _Stop(STATE_UNAUTHORIZED,
+                     f"the primary refused the key ({answer.status} {code}); the data is kept",
+                     delay=BACKOFF_CAP_SECONDS)
+    if answer.status == 429:
+        return _Stop("", f"the primary asked to wait ({code})",
+                     delay=_retry_after(answer, 1.0), count_failure=False)
+    if answer.status == 409 and code == "not_primary":
+        named = payload.get("primary") if isinstance(payload, dict) else None
+        named = named if isinstance(named, str) else None
+        return _Stop(STATE_NOT_PRIMARY,
+                     "the configured primary is not the primary"
+                     + (f"; it names {named[:200]}" if named else ""))
+    if answer.status in (502, 503, 504):
+        return _Stop(STATE_UNREACHABLE, f"the primary is unavailable ({answer.status})")
+    return _Stop(STATE_REJECTED, f"the primary answered {answer.status} {code}".strip())
+
+
+def pull_once(base_dir: Path | str, *, transport: Transport | None = None,
+              now: float | None = None, force: bool = False,
+              roots: Iterable[Path] | None = None,
+              max_pages: int = MAX_PAGES_PER_PULL) -> dict[str, Any]:
+    """One pull: reseed if there is no position, then page through the
+    primary's changes until it says there is no more (or ``max_pages``).
+
+    Returns {"state", "applied", "seq", "reseeded", "waited"}. Does nothing
+    (``waited``) while the backoff says to wait, unless ``force``; does
+    nothing while stopped (diverged, schema_mismatch) until request_reseed.
+    Never raises for anything the primary or the network does; raises
+    ReplicationConfigError when this box is not a follower."""
+    settings = follower_settings()
+    if settings is None:
+        raise journal.ReplicationConfigError(f"this box is not a follower ({FOLLOWER_OF_ENV})")
+    moment = time.time() if now is None else now
+    role = journal.adopt_follower_role(base_dir, settings.primary)
+    state = _load(base_dir, settings.primary)
+    summary = {"state": state["state"], "applied": 0, "seq": state["seq"], "reseeded": False,
+               "waited": False}
+    if role.get("role") != journal.ROLE_FOLLOWER:
+        state.update(state=STATE_MISCONFIGURED,
+                     last_error=f"replication/state.json says this box is {role.get('role')}; "
+                                "it keeps that role and does not pull")
+        _save(base_dir, state)
+        summary["state"] = state["state"]
+        return summary
+    if state["state"] in STOPPED_STATES:
+        return summary
+    next_at = state.get("next_attempt_at")
+    if not force and isinstance(next_at, (int, float)) and moment < next_at:
+        summary["waited"] = True
+        return summary
+    state["last_attempt_at"] = _utc(moment)
+    try:
+        key = read_key(settings.key_file)
+    except KeyFileError as exc:
+        return _finish(base_dir, state, summary, _Stop(STATE_MISCONFIGURED, str(exc),
+                                                       delay=BACKOFF_CAP_SECONDS), moment)
+    call = transport or http_transport(settings, key)
+    stop: _Stop | None = None
+    try:
+        if (state["seq"] is None or state["state"] == STATE_RESEEDING
+                or state.get("reseed_started")):
+            _reseed(base_dir, state, settings, call, roots)
+            summary["reseeded"] = True
+        for _page in range(max_pages):
+            more = _pull_page(base_dir, state, settings, call, roots, summary)
+            if more == "gone":
+                if summary["reseeded"]:
+                    raise _Stop(STATE_REJECTED, "the position was gone again straight after "
+                                "a reseed")
+                state["state"] = STATE_RESEEDING
+                state["reseed_started"] = False
+                _save(base_dir, state)
+                _reseed(base_dir, state, settings, call, roots)
+                summary["reseeded"] = True
+                continue
+            if not more:
+                break
+    except _Stop as exc:
+        stop = exc
+    except Unreachable as exc:
+        stop = _Stop(STATE_UNREACHABLE, f"the primary could not be reached: {exc}")
+    except _Rejected as exc:
+        stop = _Stop(STATE_REJECTED, f"the primary's answer was refused: {exc}")
+    except OSError as exc:
+        # This box's own disk: nothing about the primary. The entry that
+        # failed was not counted as applied; the next pull tries it again.
+        stop = _Stop(STATE_LOCAL_ERROR, f"a local write failed ({type(exc).__name__}: "
+                     f"{exc.strerror or exc})")
+    if stop is not None and stop.state == STATE_DIVERGED:
+        summary.update(state=state["state"], seq=state["seq"])
+        return summary
+    return _finish(base_dir, state, summary, stop, moment)
+
+
+def _finish(base_dir: Path | str, state: dict[str, Any], summary: dict[str, Any],
+            stop: _Stop | None, moment: float) -> dict[str, Any]:
+    if stop is None:
+        state.update(state=STATE_OK, failures=0, next_attempt_at=None, last_error=None,
+                     last_ok_at=_utc(time.time()))
+    else:
+        if stop.state:
+            # A reseed cut short stays pending (reseed_started): the next pull
+            # resumes it whatever the state says now.
+            state["state"] = stop.state
+        if stop.count_failure:
+            state["failures"] = int(state.get("failures") or 0) + 1
+        delay = stop.delay if stop.delay is not None else _backoff(state["failures"])
+        state["next_attempt_at"] = moment + delay
+        state["last_error"] = (stop.error or stop.state)[:ERROR_TEXT_MAX]
+    _save(base_dir, state)
+    summary.update(state=state["state"], seq=state["seq"])
+    return summary
+
+
+def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSettings,
+               call: Transport, roots: Iterable[Path] | None,
+               summary: dict[str, Any]) -> bool | str:
+    """One changes page. True: ask again at once; False: caught up; "gone":
+    the position cannot be continued from (410)."""
+    seq, chain, epoch = int(state["seq"]), str(state["chain"]), int(state["epoch"])
+    answer = call("changes", {"after": str(seq), "epoch": str(epoch), "chain": chain,
+                              "limit": str(PAGE_LIMIT)}, CHANGES_MAX_BYTES)
+    if answer.status == 410:
+        return "gone"
+    if answer.status == 409:
+        payload: Any = None
+        try:
+            payload = json.loads(answer.body[:65536].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+        code = _error_code(payload)
+        if code in ("chain_mismatch", "follower_ahead"):
+            # The two histories differ. A person decides; no reseed by itself.
+            _record_divergence(base_dir, state, {
+                "seq": seq, "stream": None, "id": None, "kind": code,
+                "expected_rev": None, "local_rev": None, "at": _utc(time.time())})
+            raise _Stop(STATE_DIVERGED, code)
+    if answer.status != 200:
+        raise _refusal(answer)
+    page = _json_answer(answer, CHANGES_MAX_BYTES)
+    if (not isinstance(page, dict) or page.get("status") != "ok"
+            or not isinstance(page.get("entries"), list) or not _is_int(page.get("epoch"))
+            or not _is_int(page.get("last_seq")) or not isinstance(page.get("chain"), str)
+            or not isinstance(page.get("has_more"), bool)
+            or len(page["entries"]) > journal.MAX_READ_LIMIT):
+        raise _Rejected("the changes page is not of the documented shape")
+    if page["epoch"] != epoch:
+        raise _Rejected(f"the page is for epoch {page['epoch']}, the position is {epoch}")
+    floors = {name: int(value) for name, value in state["floors"].items()}
+    for item in page["entries"]:
+        if isinstance(item, dict) and "skip" in item:
+            span, digest = item.get("skip"), item.get("hash")
+            if (set(item) != {"skip", "hash"} or not isinstance(span, list) or len(span) != 2
+                    or not all(_is_int(n) for n in span) or span[0] != seq + 1
+                    or span[1] < span[0] or not isinstance(digest, str)
+                    or not _HASH_RE.fullmatch(digest)):
+                raise _Rejected(f"a skip stub after {seq} is not usable")
+            seq, chain = span[1], digest
+        else:
+            try:
+                entry = validate_entry(item, seq=seq, chain=chain, epoch=epoch,
+                                       streams=settings.streams)
+            except _ChainBroken as exc:
+                _record_divergence(base_dir, state, {
+                    "seq": seq + 1, "stream": None, "id": None, "kind": "chain",
+                    "expected_rev": None, "local_rev": None, "at": _utc(time.time())})
+                raise _Stop(STATE_DIVERGED, str(exc)) from None
+            outcome, divergence = apply_entry(base_dir, entry, floors=floors,
+                                              streams=settings.streams, roots=roots)
+            if outcome == "diverged":
+                assert divergence is not None
+                _record_divergence(base_dir, state, divergence)
+                raise _Stop(STATE_DIVERGED, "diverged")
+            seq, chain = entry["seq"], journal.line_hash(journal.encode_entry(entry))
+            if outcome == "applied":
+                summary["applied"] += 1
+                state["last_applied_at"] = _utc(time.time())
+        # The position after EVERY entry (module docstring).
+        state["seq"], state["chain"] = seq, chain
+        summary["seq"] = seq
+        _save(base_dir, state)
+    if page["last_seq"] != seq or (page["entries"] and page["chain"] != chain):
+        raise _Rejected("the page's last_seq and chain do not match its entries")
+    return bool(page["has_more"])
+
+
+def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSettings,
+            call: Transport, roots: Iterable[Path] | None) -> None:
+    """Replace every followed collection with the primary's snapshot.
+
+    ``reseeding`` is saved before the first file is replaced, so a crash
+    part way resumes the reseed (from the start: each snapshot replaces its
+    collection whole). Each collection's floor is its snapshot's seq; the
+    position becomes the lowest snapshot's (seq, chain). A schema whose
+    fingerprint differs from the primary's stops everything before that
+    collection is touched."""
+    import object_device_tokens
+    import object_records
+
+    if not state.get("reseed_started"):
+        state["reseeds"] = int(state.get("reseeds") or 0) + 1
+        state["reseed_started"] = True
+    state["state"] = STATE_RESEEDING
+    _save(base_dir, state)
+    taken: dict[str, tuple[int, int, str]] = {}
+    for stream in sorted(settings.streams):
+        answer = call("snapshot", {"collection": stream}, SNAPSHOT_MAX_BYTES)
+        if answer.status == 404:
+            code = ""
+            try:
+                code = _error_code(json.loads(answer.body[:65536].decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                pass
+            if code == "unknown_collection":
+                raise _Stop(STATE_RESEEDING, f"{stream} does not exist on the primary yet; "
+                            "the reseed waits for it")
+            raise _Stop(STATE_MISCONFIGURED, f"{stream} is not replicated by the primary "
+                        f"({code or 404})")
+        if answer.status == 413:
+            raise _Stop(STATE_REJECTED, f"the primary will not send {stream} whole (over "
+                        "its snapshot limit); seed it from a backup", delay=BACKOFF_CAP_SECONDS)
+        if answer.status != 200:
+            raise _refusal(answer)
+        snap = _json_answer(answer, SNAPSHOT_MAX_BYTES)
+        epoch, seq, chain, fields, records = _check_snapshot(snap, stream)
+        theirs = snap.get("schema_sha256")
+        ours = journal.schema_sha256(base_dir, stream, roots=roots)
+        if theirs != ours:
+            raise _Stop(STATE_SCHEMA_MISMATCH,
+                        f"{stream}: this box's schema is not the primary's (install the same "
+                        "packages, then ask for a reseed)")
+        if stream == journal.DEVICE_TOKENS_STREAM:
+            object_device_tokens.replace_replicated_rows(records, base_dir=base_dir)
+        else:
+            object_records.replace_replicated_collection(stream, fields, records,
+                                                         base_dir=base_dir, roots=roots)
+        taken[stream] = (epoch, seq, chain)
+    epochs = {value[0] for value in taken.values()}
+    if len(epochs) != 1:
+        raise _Stop(STATE_RESEEDING, "the primary's epoch changed during the reseed; "
+                    "it starts again", delay=0.0, count_failure=False)
+    lowest = min(taken.values(), key=lambda value: value[1])
+    state.update(epoch=lowest[0], seq=lowest[1], chain=lowest[2],
+                 floors={stream: value[1] for stream, value in taken.items()},
+                 state=STATE_OK, reseed_started=False, divergence=None)
+    _save(base_dir, state)
+
+
+def _check_snapshot(snap: Any, stream: str) -> tuple[int, int, str, list[str], list[dict]]:
+    if (not isinstance(snap, dict) or snap.get("status") != "ok"
+            or snap.get("collection") != stream or not _is_int(snap.get("epoch"))
+            or snap["epoch"] < 1 or not _is_int(snap.get("seq")) or snap["seq"] < 0
+            or not isinstance(snap.get("chain"), str) or not isinstance(snap.get("records"), list)
+            or not isinstance(snap.get("schema_sha256"), str)
+            or snap.get("count") != len(snap["records"])):
+        raise _Rejected(f"the snapshot of {stream} is not of the documented shape")
+    seq, chain = snap["seq"], snap["chain"]
+    if not (_HASH_RE.fullmatch(chain) or (seq == 0 and chain == "")):
+        raise _Rejected(f"the snapshot of {stream} carries no usable chain")
+    where = f"snapshot of {stream}"
+    seen: set[str] = set()
+    if stream == journal.DEVICE_TOKENS_STREAM:
+        fields: list[str] = []
+        for row in snap["records"]:
+            token_hash = row.get("token_hash") if isinstance(row, dict) else None
+            if not isinstance(token_hash, str) or not _TOKEN_HASH_RE.fullmatch(token_hash):
+                raise _Rejected(f"{where}: a row has no token hash")
+            _check_token_row(row, where, token_hash)
+            if token_hash in seen:
+                raise _Rejected(f"{where}: a token hash appears twice")
+            seen.add(token_hash)
+    else:
+        if snap.get("fields") == [] and not snap["records"]:
+            fields = ["id"]  # a collection with no records file yet
+        else:
+            fields = _check_fields(snap.get("fields"), where)
+        for row in snap["records"]:
+            _check_row(row, where)
+            if not set(row) <= set(fields):
+                raise _Rejected(f"{where}: a row has a field the snapshot's fields do not name")
+            if row["id"] in seen:
+                raise _Rejected(f"{where}: an id appears twice")
+            seen.add(row["id"])
+    return snap["epoch"], seq, chain, fields, snap["records"]

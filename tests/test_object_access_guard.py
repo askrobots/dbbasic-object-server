@@ -123,6 +123,11 @@ WRITERS = frozenset({
     "journal_checkpoint",
     "journal_settle_tail",
     "write_seed_file_journalled",
+    # A follower's storage-level writers (object_replication): the primary's
+    # entries and snapshots, stored with no gate and no reaction.
+    "apply_replicated_record",
+    "apply_replicated_prune",
+    "replace_replicated_collection",
 })
 # Public functions that neither read nor write a caller's rows: id and
 # payload helpers, pure row filters, file locations, a lock-state probe, the

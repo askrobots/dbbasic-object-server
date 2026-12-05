@@ -34,6 +34,7 @@ import object_correlation
 import object_ids
 import object_permissions
 import object_record_changes
+import object_replication
 import object_replication_journal
 import object_schemas
 from object_versions import DEFAULT_DATA_DIR
@@ -1200,6 +1201,8 @@ def create_collection_record(
     wired to a request payload.
     """
     _refuse_write_in_check(collection)
+    # A follower holds this collection read-only (object_replication).
+    object_replication.refuse_follower_write(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
     clean = _normalize_record_payload(record, require_id=True)
@@ -1391,6 +1394,8 @@ def update_collection_record(
     is written (see that class).
     """
     _refuse_write_in_check(collection)
+    # A follower holds this collection read-only (object_replication).
+    object_replication.refuse_follower_write(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     if not validate_record_id(record_id):
         raise InvalidRecordIdError(f"Invalid record id: {record_id}")
@@ -1575,6 +1580,8 @@ def delete_collection_record(
     ``judged_rev``: as update_collection_record's.
     """
     _refuse_write_in_check(collection)
+    # A follower holds this collection read-only (object_replication).
+    object_replication.refuse_follower_write(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     if not validate_record_id(record_id):
         raise InvalidRecordIdError(f"Invalid record id: {record_id}")
@@ -1749,6 +1756,8 @@ def compact_collection(
     (row counts are physical rows on disk before/after; for a collection
     not currently in append physical format, before == after).
     """
+    # Physical only, but a follower's files are the primary's to change.
+    object_replication.refuse_follower_write(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     path = collection_records_file(collection, base_dir=base_dir)
 
@@ -1836,6 +1845,8 @@ def prune_collection_records(
     about.
     """
     _refuse_write_in_check(collection)
+    # A follower holds this collection read-only (object_replication).
+    object_replication.refuse_follower_write(collection)
     _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
     if _record_lock_rules(collection, base_dir=base_dir, roots=roots):
         raise ValueError(
@@ -3487,6 +3498,8 @@ def _write_collection_records(
     # The replication tripwire: a replicated collection is only written by a
     # path that journalled the change (object_replication_journal).
     object_replication_journal.assert_covered(collection)
+    # The second line on a follower: only an applied entry gets past.
+    object_replication.refuse_follower_write(collection)
     if "id" not in fields:
         fields = ["id", *fields]
 
@@ -3861,6 +3874,7 @@ def _append_records_rows(
     # The replication tripwire (see _write_collection_records). The path is
     # always <data>/collections/<collection>/records.tsv.
     object_replication_journal.assert_covered(path.parent.name)
+    object_replication.refuse_follower_write(path.parent.name)
     _repair_torn_tail(path)
     offsets: list[tuple[int, int]] = []
     with path.open("a", newline="") as handle:
@@ -4924,6 +4938,147 @@ def write_seed_file_journalled(
         for change in changes:
             object_record_changes.write_record_change(change, base_dir=base_dir)
     return True
+
+
+# --- a follower's writers (object_replication) ---------------------------------------
+#
+# The only writes a follower takes to a collection it follows: the primary's
+# journal entries, and a snapshot when it reseeds. STORAGE LEVEL, ON PURPOSE:
+# they run no schema validation, no defaults, no computed fields, no
+# transitions, no unique / locked_when / locked_checks, no hook, no rollup, no
+# change event and no handler. The primary ran every gate before it journalled
+# the row, and its reactions (a rollup parent's update) arrive as entries of
+# their own; running them again here would write rows the primary never wrote.
+# Each runs under the records file lock, inside journal.applying(collection),
+# the one cover object_replication.refuse_follower_write lets through.
+
+
+def _apply_rewrite(collection: str, path: Path, fields: list[str],
+                   rows: list[dict[str, str]], *, base_dir: Path | str,
+                   roots: Iterable[Path] | None) -> None:
+    """Rewrite ``path`` whole, in the physical format the collection's
+    schema asks for. Records lock held, inside applying."""
+    _discard_oidx(path)
+    _PENDING_COMPACTION.discard(str(path.resolve(strict=False)))
+    if _collection_storage_mode(collection, base_dir=base_dir,
+                                roots=roots) == object_schemas.STORAGE_APPEND:
+        _write_collection_records(collection, path, [OP_FIELD, *fields], rows,
+                                  cache_fields=list(fields))
+    else:
+        _write_collection_records(collection, path, list(fields), rows)
+
+
+def apply_replicated_record(
+    collection: str,
+    record_id: str,
+    *,
+    after: dict[str, str] | None,
+    fields: list[str],
+    before_rev: str,
+    after_rev: str,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> tuple[str, str]:
+    """Store one record entry from the primary (object_replication.apply_entry).
+
+    Returns (outcome, the stored row's rev before): "present" when the row
+    already has ``after_rev``, "applied" when it had ``before_rev`` and now
+    holds ``after`` (or is gone when ``after`` is None), "diverged" (nothing
+    written) when it has neither. See the block comment above: no gate, no
+    reaction. The header keeps this box's columns and adds the entry's new
+    ones, so an entry that brings no new field is a fast append in an
+    append-mode collection."""
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        local_fields, exists, row, records_ref, id_index_ref = _fast_record_lookup(
+            collection, path, record_id, need_row=True)
+        local = _project_record(row, local_fields) if exists and row is not None else None
+        local_rev = object_replication_journal.row_rev(local)
+        if local_rev == after_rev:
+            return "present", local_rev
+        if local_rev != before_rev:
+            return "diverged", local_rev
+        prior = list(local_fields)
+        merged = prior + [name for name in fields if name not in prior] if prior else list(fields)
+
+        def build_folded_records() -> list[dict[str, str]]:
+            if records_ref is not None and id_index_ref is not None:
+                records, index = [dict(item) for item in records_ref], id_index_ref
+            else:
+                _f, full, index = _cache_entry(collection, path)
+                records = [dict(item) for item in full]
+            position = index.get(record_id)
+            if after is None:
+                if position is not None:
+                    records.pop(position)
+            elif position is None:
+                records.append(dict(after))
+            else:
+                records[position] = dict(after)
+            return records
+
+        with object_replication_journal.applying(collection):
+            _persist_write(
+                collection, path, base_dir=base_dir, roots=roots,
+                prior_fields=prior, merged_fields=merged,
+                folded_records_fn=build_folded_records,
+                delta_row=None if after is None else dict(after),
+                delta_op=OP_DELETE if after is None else OP_UPSERT,
+                delta_id=record_id,
+            )
+        return "applied", local_rev
+
+
+def apply_replicated_prune(
+    collection: str,
+    removed: list[tuple[str, str]],
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> tuple[str, tuple[str, str, str] | None]:
+    """Store one prune entry: remove each listed row whose rev matches, in
+    one rewrite. A listed row this box does not hold is fine. A row with
+    another rev is a divergence: ("diverged", (id, expected rev, local
+    rev)) and nothing is written. Otherwise ("applied" or "present", None).
+    No gate and no reaction (block comment above)."""
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        if not path.exists():
+            return "present", None
+        fields, records, index = _cache_entry(collection, path)
+        gone: set[str] = set()
+        for record_id, expected in removed:
+            position = index.get(record_id)
+            if position is None:
+                continue
+            have = object_replication_journal.row_rev(_project_record(records[position], fields))
+            if have != expected:
+                return "diverged", (record_id, expected, have)
+            gone.add(record_id)
+        if not gone:
+            return "present", None
+        kept = [dict(item) for item in records if item.get("id") not in gone]
+        with object_replication_journal.applying(collection):
+            _apply_rewrite(collection, path, list(fields), kept, base_dir=base_dir, roots=roots)
+        return "applied", None
+
+
+def replace_replicated_collection(
+    collection: str,
+    fields: list[str],
+    records: list[dict[str, str]],
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> None:
+    """A follower's reseed: the collection becomes exactly the primary's
+    snapshot, in one atomic rewrite under its lock. No gate and no reaction
+    (block comment above); the change log is left as it is."""
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        with object_replication_journal.applying(collection):
+            _apply_rewrite(collection, path, list(fields), [dict(row) for row in records],
+                           base_dir=base_dir, roots=roots)
 
 
 @contextmanager

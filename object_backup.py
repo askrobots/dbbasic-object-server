@@ -443,10 +443,17 @@ class _ReplicationRestoreGuard:
 
     @contextmanager
     def changing(self, name: str, destination: Path, after: bytes | None) -> Iterator[None]:
-        if self.collection(name) is None:
+        collection = self.collection(name)
+        if collection is None:
             yield
             return
         import object_records
+        import object_replication
+
+        if object_replication.follows(collection) and _current_bytes(destination) != after:
+            # A follower's copy is the primary's to change: refused before the
+            # first lock (FollowerReadOnlyError, 409 naming the primary).
+            object_replication.refuse_follower_write(collection)
 
         if not self._locked:
             # Lock order: the restore lock, then records locks, then the journal's.

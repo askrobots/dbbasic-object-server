@@ -27,6 +27,7 @@ import object_permissions
 import object_reconciles
 import object_record_changes
 import object_records
+import object_replication
 import object_replication_journal
 import object_schemas
 import object_source
@@ -626,6 +627,18 @@ def install_package(
             except Exception:  # noqa: BLE001 -- unreadable: nothing is refreshed
                 seed_preexisting.setdefault(entry["collection"], set())
     for entry, planned, destination, content in seed_writes:
+        if object_replication.follows(entry["collection"]):
+            # A follower holds this collection read-only: its rows are the
+            # primary's, seed rows included (they arrive as the primary's
+            # entries, or in its snapshot). The schema above is installed, as
+            # it must be: schemas are not replicated. Nothing is written here.
+            installed_seed.append({
+                **planned, "status": "skipped",
+                "reason": "this box is a follower for this collection; its rows come from "
+                          "the primary",
+                "destination": f"collections/{entry['collection']}/records.tsv",
+            })
+            continue
         # Seed into a collection that already holds records: MERGE by id rather
         # than skip. Add only the seed rows whose id isn't already present;
         # existing rows (live data, possibly customized) are never touched. This

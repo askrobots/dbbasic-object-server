@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 import object_identity
+import object_replication
 import object_replication_journal
 from object_versions import DEFAULT_DATA_DIR
 
@@ -310,6 +311,8 @@ def issue_token(
     collection decides who owns a name, first-issuer inheritance would let a
     token outlive a change of owner.
     """
+    # A follower's token store takes the primary's entries only (object_replication).
+    object_replication.refuse_follower_write(STREAM)
     normalized = normalize_name(name)
     raw_token = new_token()
     stamp = _format_timestamp(now or _now())
@@ -366,6 +369,8 @@ def revoke_token(
     """Revoke the active token for `name` (kept as a tombstone). Returns the
     revoked row, or None when there was no active token or `may_manage`
     refuses: the caller cannot tell the two apart."""
+    # A follower's token store takes the primary's entries only (object_replication).
+    object_replication.refuse_follower_write(STREAM)
     normalized = normalize_name(name)
     stamp = _format_timestamp(now or _now())
     path = device_tokens_path(base_dir)
@@ -409,6 +414,8 @@ def revoke_where(
     current rows (it must be quick and read-only); if it raises, nothing is
     revoked. Used to revoke one token by its hash and for the dns_names sweep.
     """
+    # A follower's token store takes the primary's entries only (object_replication).
+    object_replication.refuse_follower_write(STREAM)
     stamp = _format_timestamp(now or _now())
     path = device_tokens_path(base_dir)
     with _write_lock(path):
@@ -480,7 +487,9 @@ def check_token(
         return DeviceTokenCheck(None, REASON_REVOKED, prefix)
     moment = now or _now()
     last = _parse_timestamp(found.last_used_at) if found.last_used_at else None
-    if last is None or moment - last >= LAST_USED_INTERVAL:
+    # A follower writes nothing to a store it follows, last use included.
+    if ((last is None or moment - last >= LAST_USED_INTERVAL)
+            and not object_replication.follows(STREAM)):
         _touch(path, presented, moment)
     return DeviceTokenCheck(found.name, REASON_OK, prefix, found.owner_user_id, found.token_hash,
                             found.dns_row_id)
@@ -583,6 +592,8 @@ def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
     replicated, only a write that appended its entry (or a local-only one)
     gets past the first line."""
     object_replication_journal.assert_covered(STREAM)
+    # The second line on a follower: only an applied entry gets past.
+    object_replication.refuse_follower_write(STREAM)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -794,3 +805,76 @@ def write_replayed_rows(rows: Iterable[dict[str, str]], *,
                        revoked_at=rep.get("revoked_at", ""), dns_row_id=rep.get("dns_row_id", ""))
         for number, rep in enumerate(ordered, start=1)
     ])
+
+
+# --- a follower's writers (object_replication) --------------------------------------
+#
+# The only writes a follower takes to a token store it follows: the primary's
+# entries and its snapshot. Storage level: no name rule, no ownership check,
+# no limit. The local fields (seq, last_used_at) stay this box's own. A row
+# revoked here is never made active again by the primary's word, except by
+# an entry that undoes the primary's own unfinished revoke (``compensates``).
+
+
+def _row_from_replicated(rep: dict[str, str], *, seq: int, last_used_at: str) -> DeviceTokenRow:
+    return DeviceTokenRow(seq=seq, token_hash=rep["token_hash"], name=rep["name"],
+                          owner_user_id=rep.get("owner_user_id", ""),
+                          created_at=rep.get("created_at", ""), last_used_at=last_used_at,
+                          revoked_at=rep.get("revoked_at", ""),
+                          dns_row_id=rep.get("dns_row_id", ""))
+
+
+def apply_replicated_token(token_hash: str, row: dict[str, str] | None, *, before_rev: str,
+                           after_rev: str, compensation: bool = False,
+                           base_dir: Path | str = DEFAULT_DATA_DIR) -> tuple[str, str]:
+    """Store one device_token entry (object_replication.apply_entry): as a
+    record entry, keyed by token_hash. Returns (outcome, local rev before):
+    "present", "applied" or "diverged" (nothing written). A locally revoked
+    row that the entry would make active again is a divergence."""
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        rows = _read_rows(path)
+        found = next((item for item in rows if item.token_hash == token_hash), None)
+        local_rev = object_replication_journal.row_rev(
+            replicated_row(found) if found is not None else None)
+        if local_rev == after_rev:
+            return "present", local_rev
+        if local_rev != before_rev:
+            return "diverged", local_rev
+        if (found is not None and found.revoked_at and not compensation
+                and (row is None or not row.get("revoked_at"))):
+            return "diverged", local_rev
+        if row is None:
+            updated = [item for item in rows if item.token_hash != token_hash]
+        elif found is None:
+            updated = [*rows, _row_from_replicated(row, seq=_max_seq(rows) + 1, last_used_at="")]
+        else:
+            updated = [
+                _row_from_replicated(row, seq=_max_seq(rows) + 1, last_used_at=item.last_used_at)
+                if item.token_hash == token_hash else item
+                for item in rows
+            ]
+        with object_replication_journal.applying(STREAM):
+            _write_rows(path, updated)
+        return "applied", local_rev
+
+
+def replace_replicated_rows(rows: Iterable[dict[str, str]], *,
+                            base_dir: Path | str = DEFAULT_DATA_DIR) -> None:
+    """A follower's reseed: the store becomes the primary's snapshot. A row
+    already revoked here stays revoked (and keeps its revoked_at); last use
+    stays this box's own."""
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        local = {item.token_hash: item for item in _read_rows(path)}
+        ordered = sorted(rows, key=lambda rep: (rep.get("created_at", ""), rep["token_hash"]))
+        updated = []
+        for number, rep in enumerate(ordered, start=1):
+            mine = local.get(rep["token_hash"])
+            rep = dict(rep)
+            if mine is not None and mine.revoked_at and not rep.get("revoked_at"):
+                rep["revoked_at"] = mine.revoked_at
+            updated.append(_row_from_replicated(
+                rep, seq=number, last_used_at=mine.last_used_at if mine is not None else ""))
+        with object_replication_journal.applying(STREAM):
+            _write_rows(path, updated)

@@ -45,6 +45,8 @@ PINNED_WRITERS = {
     ("object_records.py:compact_collection", "_write_collection_records"): "row 9: physical_only",
     ("object_records.py:prune_collection_records", "_write_collection_records"): "row 8: prune entries",
     ("object_replication_journal.py:replay_into", "_write_collection_records"): "replay: applying",
+    ("object_records.py:_apply_rewrite", "_write_collection_records"):
+        "a follower storing the primary's prune or snapshot: applying",
 }
 
 # function -> what it does with the file.
@@ -120,6 +122,8 @@ PINNED_TOKEN_WRITERS = {
     "object_device_tokens.py:_journalled_write": "rows 13: issue/revoke, inside the entry",
     "object_device_tokens.py:_touch": "row 14: last_used_at, local only (physical_only)",
     "object_device_tokens.py:write_replayed_rows": "replay: applying",
+    "object_device_tokens.py:apply_replicated_token": "a follower storing an entry: applying",
+    "object_device_tokens.py:replace_replicated_rows": "a follower's reseed: applying",
 }
 PINNED_TOKEN_RAW_WRITES = {
     "_format_timestamp": ({"replace"}, "str.replace, no file"),
