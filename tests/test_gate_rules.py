@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "gate.sh"
 RULES = ROOT / "scripts" / "gate_rules.tsv"
 
-ALWAYS = {"fast", "replay", "3.12", "release"}
+ALWAYS = {"preflight", "fast", "replay", "3.12", "release"}
 OPTIONAL = {"3.14t", "linux", "replication"}
 EVERYTHING = ALWAYS | OPTIONAL
 
@@ -276,6 +276,8 @@ def repo(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(GATE, repo / "scripts" / "gate.sh")
     shutil.copy(RULES, repo / "scripts" / "gate_rules.tsv")
+    for name in ("heavy_lock.sh", "gate_passed.sh"):
+        shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
     for name in ("test_fast.sh", "release_gate.sh", "test_versions.sh", "test_linux_sandbox.sh",
                  "test_replication.sh", "python-stub"):
         stub = repo / "scripts" / name
@@ -355,7 +357,7 @@ def test_a_run_lists_every_lane_and_passes(repo):
     assert out.rstrip().endswith(f"GATE: PASS {sha}")
     summary = out[out.index("gate summary"):]
     rows = {line.split()[0]: line.split() for line in summary.splitlines()[2:] if line.split()}
-    for lane in ("fast", "replay", "3.12", "release", "3.14t", "replication"):
+    for lane in ("preflight", "fast", "replay", "3.12", "release", "3.14t", "replication"):
         assert rows[lane][1:4] == ["RUN", "PASS", "0"], rows[lane]
         assert Path(rows[lane][5]).is_file()
     for lane in ("linux",):
@@ -367,18 +369,19 @@ def test_a_run_lists_every_lane_and_passes(repo):
     assert f"stub test_versions.sh -c {full} 3.14t" in (logs / "3.14t.log").read_text()
     assert "stub test_replication.sh H0" in (logs / "replication.log").read_text()
     assert "-m conformance tests/test_platform_differential.py" in (logs / "replay.log").read_text()
-    release = (logs / "release.log").read_text()
-    assert "stub release_gate.sh all" in release
-    assert "scripts/changelog_check.py --repo" in release
-    assert "scripts/sync_app_docs.py --check" in release
+    assert "stub release_gate.sh all" in (logs / "release.log").read_text()
+    preflight = (logs / "preflight.log").read_text()
+    assert "scripts/changelog_check.py --repo" in preflight
+    assert "scripts/sync_app_docs.py --check" in preflight
+    assert "changelog_check" not in (logs / "release.log").read_text()
 
 
 def test_a_failure_stops_the_run_and_fails_the_gate(repo, tmp_path):
     first = git(repo, "rev-parse", "HEAD")
     sha = change(repo, "object_records.py")
-    done = gate(repo, "--base", first, "--logs", str(tmp_path / "logs"), fail="python-stub")
+    done = gate(repo, "--base", first, "--logs", str(tmp_path / "logs"), fail="test_fast.sh")
     assert done.returncode == 1
-    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: replay 3.12 release 3.14t replication)")
+    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: fast replay 3.12 release 3.14t replication)")
     assert "NOT-RUN" in done.stdout
     assert (tmp_path / "logs" / "fast.log").is_file()
     assert not (tmp_path / "logs" / "3.12.log").exists()
@@ -389,9 +392,9 @@ def test_keep_going_runs_the_rest(repo):
     sha = change(repo, "object_records.py")
     done = gate(repo, "--base", first, "--keep-going", fail="python-stub test_replication.sh")
     assert done.returncode == 1
-    # The release lane runs the changelog and docs checks with Python, so the
+    # The preflight lane runs the changelog and docs checks with Python, so the
     # failing Python fails it too.
-    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: replay release replication)")
+    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: preflight replay replication)")
     assert "NOT-RUN" not in done.stdout
     assert re.search(r"^replay\s+RUN\s+FAIL\s+7\s", done.stdout, re.M)
     assert re.search(r"^3\.12\s+RUN\s+PASS\s+0\s", done.stdout, re.M)
@@ -408,3 +411,230 @@ def test_an_older_commit_is_gated_from_a_clean_clone(repo):
     assert re.search(r"^linux\s+RUN\s+PASS", done.stdout, re.M)
     assert re.search(r"^replication\s+SKIP", done.stdout, re.M)       # the later runner change is not in this commit
     assert "newer" not in (repo / "build" / "gate" / old / "fast.log").read_text()
+
+
+# ---- preflight --------------------------------------------------------------
+
+def test_preflight_runs_first_and_a_bookkeeping_miss_fails_the_gate_at_once(repo):
+    first = git(repo, "rev-parse", "HEAD")
+    sha = change(repo, "object_records.py")
+    done = gate(repo, "--base", first, fail="python-stub")
+    assert done.returncode == 1
+    out = done.stdout
+    assert out.rstrip().endswith(f"GATE: FAIL {sha} (lanes: preflight fast replay 3.12 release 3.14t replication)")
+    assert out.index("gate: running preflight") < out.index("gate: preflight FAILED")
+    assert "gate: running fast" not in out
+    assert re.search(r"^preflight\s+RUN\s+FAIL\s+7\s", out, re.M)
+    for lane in ("fast", "replay", "3.12", "release", "3.14t", "replication"):
+        assert re.search(rf"^{re.escape(lane)}\s+RUN\s+NOT-RUN", out, re.M), lane
+    assert not (repo / "build" / "gate" / sha / "fast.log").exists()
+
+
+def test_preflight_is_the_first_lane_and_always_runs():
+    got = plan(["README.md"])
+    assert got["preflight"][0] == "RUN" and got["preflight"][1] == "always"
+    assert list(got)[0] == "preflight"
+    assert "preflight" in lanes(["docs/README.md"])
+
+
+# ---- the pass marker --------------------------------------------------------
+
+def marker_dir(repo):
+    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "gate-pass"
+
+
+def passed(repo, rev):
+    return subprocess.run(["bash", str(repo / "scripts" / "gate_passed.sh"), rev],
+                          capture_output=True, text=True, timeout=60).returncode
+
+
+def test_a_pass_writes_a_marker_named_by_the_full_sha_and_the_helper_sees_it(repo):
+    first = git(repo, "rev-parse", "HEAD")
+    change(repo, "object_records.py")
+    full = git(repo, "rev-parse", "HEAD")
+    assert passed(repo, full) == 1
+    done = gate(repo, "--base", first)
+    assert done.returncode == 0, done.stdout + done.stderr
+    marker = marker_dir(repo) / full
+    assert marker.is_file()
+    assert f"GATE: PASS {full[:7]}" in marker.read_text()
+    assert passed(repo, full) == 0
+    assert passed(repo, full[:7]) == 0          # a short sha is resolved
+    assert passed(repo, first) == 1             # another commit has none
+    assert passed(repo, "no-such-commit") == 1
+
+
+def test_the_marker_is_shared_with_other_worktrees(repo, tmp_path):
+    first = git(repo, "rev-parse", "HEAD")
+    change(repo, "object_records.py")
+    other = tmp_path / "other"
+    git(repo, "worktree", "add", "-q", "--detach", str(other), "HEAD")
+    full = git(repo, "rev-parse", "HEAD")
+    assert gate(repo, "--base", first).returncode == 0
+    assert passed(other, full) == 0
+
+
+def test_a_failure_writes_no_marker(repo):
+    first = git(repo, "rev-parse", "HEAD")
+    change(repo, "object_records.py")
+    full = git(repo, "rev-parse", "HEAD")
+    assert gate(repo, "--base", first, fail="test_fast.sh").returncode == 1
+    assert not (marker_dir(repo) / full).exists()
+    assert passed(repo, full) == 1
+
+
+def test_paths_from_and_a_dirty_allowed_run_write_no_marker(repo):
+    first = git(repo, "rev-parse", "HEAD")
+    change(repo, "README.md", "two\n")
+    full = git(repo, "rev-parse", "HEAD")
+    done = subprocess.run(["bash", str(repo / "scripts" / "gate.sh"), "--paths-from", "-"],
+                          input="README.md\n", capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0
+    assert not marker_dir(repo).exists()
+    (repo / "README.md").write_text("dirty\n")
+    done = gate(repo, "--base", first, "--allow-dirty")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not (marker_dir(repo) / full).exists()
+
+
+# ---- the heavy-job lock -----------------------------------------------------
+
+def heavy(repo, *cmd, timeout=60, **env):
+    return subprocess.Popen(["bash", str(repo / "scripts" / "heavy_lock.sh"), *cmd],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            env={**os.environ, "HEAVY_LOCK_POLL": "0.1", "HEAVY_LOCK_REPORT": "1", **env})
+
+
+def lock_dir(repo):
+    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "gate-lock"
+
+
+def wait_for(path, seconds=20):
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        if path.exists():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_a_second_holder_waits_until_the_first_releases(repo, tmp_path):
+    started, go = tmp_path / "started", tmp_path / "go"
+    first = heavy(repo, "bash", "-c", f'touch {started}; while [ ! -e {go} ]; do sleep 0.05; done; echo one-done')
+    assert wait_for(started)
+    assert (lock_dir(repo) / "pid").read_text().strip() == str(first.pid)
+    second = heavy(repo, "bash", "-c", f'echo two-ran; test -e {go}')
+    import time
+    time.sleep(1.5)
+    assert second.poll() is None                     # still waiting
+    go.write_text("")
+    out2, err2 = second.communicate(timeout=30)
+    out1, _ = first.communicate(timeout=30)
+    assert "one-done" in out1
+    assert second.returncode == 0 and "two-ran" in out2   # it ran only after the first left
+    assert "waiting for the heavy-job lock, held by pid" in err2
+    assert not lock_dir(repo).exists()
+
+
+def test_a_stale_lock_is_taken_over(repo):
+    dead = subprocess.Popen(["true"]); dead.wait()
+    lock = lock_dir(repo)
+    lock.mkdir()
+    (lock / "pid").write_text(f"{dead.pid}\n")
+    (lock / "command").write_text("old job\n")
+    proc = heavy(repo, "echo", "took-over")
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0 and "took-over" in out
+    assert "stale lock" in err and "old job" in err
+    assert not lock.exists()
+
+
+def test_the_lock_is_released_when_the_command_fails(repo):
+    proc = heavy(repo, "bash", "-c", "exit 5")
+    proc.communicate(timeout=30)
+    assert proc.returncode == 5
+    assert not lock_dir(repo).exists()
+    again = heavy(repo, "echo", "free")
+    assert again.communicate(timeout=30)[0].strip() == "free"
+
+
+def test_the_lock_is_released_when_the_holder_is_terminated(repo, tmp_path):
+    import signal
+    started = tmp_path / "started"
+    proc = heavy(repo, "bash", "-c", f"touch {started}; exec sleep 60")
+    assert wait_for(started)
+    assert lock_dir(repo).exists()
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=30)
+    assert not lock_dir(repo).exists()
+
+
+def test_the_gate_holds_the_lock_while_it_runs_and_a_dry_run_does_not(repo, tmp_path):
+    first = git(repo, "rev-parse", "HEAD")
+    change(repo, "README.md", "two\n")
+    lock = lock_dir(repo)
+    lock.mkdir()
+    (lock / "pid").write_text(f"{os.getpid()}\n")       # held by a live process: this test
+    (lock / "command").write_text("someone's suite\n")
+    assert gate(repo, "--base", first, "--dry-run").returncode == 0   # no waiting
+    env = {**os.environ, "PYTHON": str(repo / "scripts" / "python-stub"), "HEAVY_LOCK_POLL": "0.1", "HEAVY_LOCK_REPORT": "1"}
+    proc = subprocess.Popen(["bash", str(repo / "scripts" / "gate.sh"), "--base", first],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    import time
+    time.sleep(1.5)
+    assert proc.poll() is None                        # waiting behind the other holder
+    shutil.rmtree(lock)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, out + err
+    assert "someone's suite" in err
+    assert not lock.exists()
+    # inside the lock already: the gate does not wait for itself
+    lock.mkdir()
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    done = subprocess.run(["bash", str(repo / "scripts" / "gate.sh"), "--base", first],
+                          capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": str(lock_dir(repo))})
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_an_old_lock_with_no_pid_file_is_taken_over_and_a_fresh_one_is_waited_on(repo):
+    import time
+    lock = lock_dir(repo)
+    lock.mkdir()
+    old = time.time() - 60
+    os.utime(lock, (old, old))
+    proc = heavy(repo, "echo", "took-over")
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0 and "took-over" in out
+    assert "stale lock" in err and "no pid file" in err
+    assert not lock.exists()
+    # a lock made just now may be a holder about to write its pid: wait
+    lock.mkdir()
+    waiter = heavy(repo, "echo", "ran", HEAVY_LOCK_STALE_EMPTY="3")
+    time.sleep(1.5)
+    assert waiter.poll() is None
+    out, err = waiter.communicate(timeout=30)       # becomes stale after 3 s
+    assert "ran" in out and "stale lock" in err
+
+
+def test_holding_another_checkouts_lock_does_not_skip_this_one(repo):
+    # The gate runs the fast suite inside its own lock, and these tests make
+    # their own repos: a lock held elsewhere must not let this one through.
+    lock = lock_dir(repo)
+    lock.mkdir()
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    (lock / "command").write_text("a gate\n")
+    import time
+    waiter = heavy(repo, "echo", "ran", HEAVY_LOCK_HELD="/some/other/checkout/.git/gate-lock")
+    time.sleep(1.0)
+    assert waiter.poll() is None                      # still waiting
+    shutil.rmtree(lock)
+    out, err = waiter.communicate(timeout=30)
+    assert waiter.returncode == 0 and "ran" in out, out + err
+    # but holding THIS lock does skip it
+    lock.mkdir()
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    inside = heavy(repo, "echo", "inside", HEAVY_LOCK_HELD=str(lock))
+    out, err = inside.communicate(timeout=10)
+    assert inside.returncode == 0 and "inside" in out, out + err
+    shutil.rmtree(lock)

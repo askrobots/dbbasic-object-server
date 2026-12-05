@@ -168,10 +168,11 @@ lane it set out to run passed.
 
 | Lane | Runs | When |
 |---|---|---|
+| `preflight` | `scripts/changelog_check.py` and `scripts/sync_app_docs.py --check`: the bookkeeping, in seconds, so a miss fails the gate at once rather than after the long lanes | always, first |
 | `fast` | `scripts/test_fast.sh`: the whole suite, never a selection of tests | always |
 | `replay` | `pytest -m conformance tests/test_platform_differential.py` | always |
 | `3.12` | `scripts/test_versions.sh 3.12`, the oldest supported Python (it catches newer syntax) | always, except when only documentation changed (`docs/`, any `*.md`, the app-docs seed); `--with 3.12` runs it anyway |
-| `release` | `scripts/release_gate.sh all`, then `scripts/changelog_check.py` and `scripts/sync_app_docs.py --check` | always |
+| `release` | `scripts/release_gate.sh all` | always |
 | `3.14t` | `scripts/test_versions.sh 3.14t`, free-threaded | the change touches threads, locks, logs, rotation, the worker pool, the sandbox, records storage or the journal |
 | `linux` | `scripts/test_linux_sandbox.sh all` | the change touches the sandbox, the launcher, execution, the worker pool, the runtime or the image's entrypoint |
 | `replication` | `scripts/test_replication.sh` | the change touches `object_replication*`, `object_records.py`, `object_record_changes.py`, `object_device_tokens.py`, `object_daemon.py`, `object_packages.py`, `object_backup.py`, `tests/replication_harness/` or `scripts/test_replication.sh` |
@@ -204,12 +205,36 @@ CI does not run the `linux`, `replication` or `release` lanes; only the gate doe
 | `--dry-run` | print the plan and stop |
 | `--paths-from FILE` | plan for the paths listed in a file (`-` for stdin) instead of a git diff, and stop |
 
-`fast`, `replay` and `release` test a working tree: this one when the commit is `HEAD`, otherwise a
+`preflight`, `fast`, `replay` and `release` test a working tree: this one when the commit is `HEAD`, otherwise a
 clean clone of the commit. The container lanes always make their own clean checkout of the commit.
 Set `PYTHON=` to choose the interpreter for `fast` and `replay`. Lanes run one after another: the
 suite lanes each use every CPU and the Docker lanes share a build cache, so running them side by
 side would make the timings and the flaky-test picture worse for little gain. It works with the
 bash 3.2 that macOS ships.
+
+**Pass marker.** When the gate ends with `GATE: PASS <sha>` for a real commit (not `--paths-from`,
+and not `--allow-dirty` with a dirty tree) it writes a file named by the full sha, holding the
+summary, in `<git common dir>/gate-pass/`. Worktrees share the common dir, so a hook or push script
+in any of them can ask whether this exact commit passed: `scripts/gate_passed.sh <sha>` exits 0 only
+if the marker exists (a short sha is resolved first). A failed run never writes one. The repository
+installs no hook; a local `.git/hooks/pre-push` that refuses an ungated push could be:
+
+```bash
+#!/usr/bin/env bash
+# refuse to push a commit that has not passed scripts/gate.sh
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = 0000000000000000000000000000000000000000 ] && continue   # a deletion
+  scripts/gate_passed.sh "$local_sha" || { echo "pre-push: $local_sha has not passed the gate" >&2; exit 1; }
+done
+```
+
+**Heavy-job lock.** The gate and a whole-suite run each use every CPU, so they take turns:
+`scripts/heavy_lock.sh <command...>` holds `<git common dir>/gate-lock/` (the holder's pid and
+command inside) while the command runs, waits its turn saying who holds it every 30 s, takes over a
+lock whose pid is gone, and releases on any exit, signals included. `scripts/gate.sh` takes the same
+lock for its whole run (a `--dry-run` does not), unless `HEAVY_LOCK_HELD` names this checkout's lock
+(a lock held for another checkout does not count). Agents run `scripts/heavy_lock.sh scripts/test_fast.sh` before handing back, never the bare
+script, so their suite never overlaps a gate.
 
 ## Pull Requests
 
