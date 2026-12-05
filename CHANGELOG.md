@@ -68,7 +68,7 @@ probe key's step, preparing the next failover's peer settings (recreate the
 daemon too), copying the set-aside off a named volume, the write route for a
 test, the full rejoin commands, that rejoin needs no
 `DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA`, that `release-reactions` works with the
-server up or down, and what the start-up reaction banners mean. (d27cfa6)
+server up or down, and what the start-up reaction banners mean. (d27cfa6, 6e6c317)
 
 ### When the main box is lost, a person can make the second box the main one, and nothing written is silently lost
 
