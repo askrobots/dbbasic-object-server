@@ -56,6 +56,20 @@ restart, rejoin in Docker, and what the daemon's `Reactions: NOT ALL RUNNING`
 line means (it is about handlers that cannot run, not about the held mail).
 (0182436)
 
+A second cold read (docs only, two boxes in Compose) completed the whole
+failover and found one more way to be hurt: the Docker guide said an old primary
+"fences itself at start" because its environment names the follower. It does so
+only when the follower answers and its key file is readable; otherwise the box
+stays a live primary and says nothing, and nothing in the product shows that the
+probe is configured or has run. Both guides now say the protection is fencing it
+offline and proving it with `status` before any service starts, and that the
+probe is a second line of defence. The rest: the tokens file for Compose, the
+probe key's step, preparing the next failover's peer settings (recreate the
+daemon too), copying the set-aside off a named volume, the write route for a
+test, the full rejoin commands, that rejoin needs no
+`DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA`, that `release-reactions` works with the
+server up or down, and what the start-up reaction banners mean. (d27cfa6)
+
 ### When the main box is lost, a person can make the second box the main one, and nothing written is silently lost
 
 A replication follower can now be promoted to primary, by a person and never
