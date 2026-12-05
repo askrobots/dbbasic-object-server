@@ -49,6 +49,7 @@ import object_notify
 import object_packages
 import object_record_changes
 import object_records
+import object_replication_journal
 import object_rollups
 import object_schedule
 from object_execution import ObjectExecutionFailure, ObjectExecutionRequest, execute_object
@@ -1049,6 +1050,49 @@ def _apply_auto_transition_rule(rule: dict, *, base_dir: Path | str) -> int:
             continue
 
     return moved
+
+
+REPLICATION_PRUNE_INTERVAL_SECONDS_ENV = "DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS"
+_DEFAULT_REPLICATION_PRUNE_INTERVAL_SECONDS = 60
+_last_replication_prune: dict[str, float] = {}
+
+
+def process_replication_prune(*, base_dir: Path | str = "data", now: float | None = None) -> dict | None:
+    """Keep the replication journal inside DBBASIC_REPLICATION_JOURNAL_MAX_BYTES
+    (object_replication_journal.prune: whole oldest segments, never the
+    active one, never one a settle may still read).
+
+    Runs only with DBBASIC_ENABLE_REPLICATION on, only on a box whose
+    replication/state.json says it is the primary (a follower or a fenced
+    box keeps its journal as it is), and at most once per
+    DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS (default 60). With the flag
+    off it touches nothing on disk. Returns None when it did not run, else
+    prune()'s result."""
+    if not object_replication_journal.enabled():
+        return None
+    key = str(base_dir)
+    moment = time.time() if now is None else now
+    interval = _env_int(REPLICATION_PRUNE_INTERVAL_SECONDS_ENV,
+                        _DEFAULT_REPLICATION_PRUNE_INTERVAL_SECONDS)
+    if moment - _last_replication_prune.get(key, float("-inf")) < interval:
+        return None
+    _last_replication_prune[key] = moment
+    if not (object_replication_journal.replication_dir(base_dir)
+            / object_replication_journal.STATE_FILE).exists():
+        return None  # no journal yet
+    state = object_replication_journal.read_state(base_dir)
+    if not state or state.get("role") != object_replication_journal.ROLE_PRIMARY:
+        return None
+    result = object_replication_journal.prune(base_dir, roots=_object_roots())
+    if result.get("deleted") or result.get("checkpointed"):
+        log(f"Replication journal pruned: {len(result.get('deleted') or [])} segment(s) "
+            f"deleted, oldest seq now {result.get('oldest_seq')}, "
+            f"{result.get('bytes_after')} bytes"
+            + (f"; checkpointed {', '.join(result['checkpointed'])}" if result.get("checkpointed") else ""))
+    if result.get("pinned_by"):
+        log(f"Replication journal over its bound, held by unsettled "
+            f"{', '.join(result['pinned_by'])}: {result.get('errors') or ''}", "WARN")
+    return result
 
 
 def process_stale_transitions(*, base_dir: Path | str = "data") -> dict | None:
@@ -2246,6 +2290,10 @@ def main():
         print(f"User objects: status unavailable ({exc})")
     print(f"Croniter: {'available' if croniter else 'NOT installed (cron tasks cannot run; pip install -e .[scheduler])'}")
     print(f"Rate limit cleanup: {'enabled' if (Path(base_dir) / 'ratelimit').exists() else 'no ratelimit dir yet'}")
+    if object_replication_journal.enabled():
+        print(f"Replication journal: prune on a primary every "
+              f"{_env_int(REPLICATION_PRUNE_INTERVAL_SECONDS_ENV, _DEFAULT_REPLICATION_PRUNE_INTERVAL_SECONDS)}s, "
+              f"bound {object_replication_journal.max_bytes()} bytes")
     print(f"Compaction interval: {_env_int(COMPACTION_INTERVAL_SECONDS_ENV, _DEFAULT_COMPACTION_INTERVAL_SECONDS)}s")
     _startup_rules = auto_transition_rules_from_env()
     print(
@@ -2392,6 +2440,11 @@ def main():
             process_compactions(base_dir=base_dir)
         except Exception as e:
             log(f"Compaction error: {e}", 'ERROR')
+
+        try:
+            process_replication_prune(base_dir=base_dir)
+        except Exception as e:
+            log(f"Replication prune error: {e}", 'ERROR')
 
         try:
             process_stale_transitions(base_dir=base_dir)

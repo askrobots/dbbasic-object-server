@@ -502,3 +502,40 @@ def test_a_restore_that_died_is_finished_by_the_next_write(tmp_path, replicated)
     with journal.restore_lock(data):
         object_records.create_collection_record("notes", {"id": "n3"}, base_dir=data)
         assert journal.read_state(data)["restore_in_progress"] is True
+
+
+# --- the daemon's prune pass ---------------------------------------------------------------
+
+
+def test_the_daemon_prunes_only_on_a_primary_with_the_flag_on(tmp_path, replicated, monkeypatch):
+    import object_daemon
+
+    data = _data(tmp_path)
+    monkeypatch.setattr(object_daemon, "_last_replication_prune", {})
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
+    monkeypatch.setenv(object_daemon.REPLICATION_PRUNE_INTERVAL_SECONDS_ENV, "60")
+    # No journal yet: nothing is created.
+    assert object_daemon.process_replication_prune(base_dir=data, now=0) is None
+    assert not (data / "replication").exists()
+    _fill(data, "notes", 40)
+    count = len(journal._segments(data))
+    # Within the interval: not run.
+    assert object_daemon.process_replication_prune(base_dir=data, now=30) is None
+    result = object_daemon.process_replication_prune(base_dir=data, now=61)
+    assert result["status"] == "ok" and result["deleted"]
+    assert len(journal._segments(data)) < count
+    assert journal.bounds(data)["bytes"] <= 2048
+    # A follower keeps its journal.
+    _fill(data, "notes", 30, start=40)
+    count = len(journal._segments(data))
+    state_file = journal.replication_dir(data) / journal.STATE_FILE
+    state = json.loads(state_file.read_text())
+    state_file.write_text(json.dumps({**state, "role": "follower"}))
+    assert object_daemon.process_replication_prune(base_dir=data, now=200) is None
+    assert len(journal._segments(data)) == count
+    # Flag off: nothing, not even a stat.
+    state_file.write_text(json.dumps(state))
+    monkeypatch.delenv(journal.ENABLE_ENV)
+    monkeypatch.setattr(journal, "read_state", lambda *a: pytest.fail("ran with the flag off"))
+    assert object_daemon.process_replication_prune(base_dir=data, now=400) is None
+    assert len(journal._segments(data)) == count
