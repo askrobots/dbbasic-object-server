@@ -173,7 +173,7 @@ def test_process_queue_completes_pending_message(tmp_path, monkeypatch):
 
     updated = json.loads(queue.state_manager.get(key))
     assert updated["status"] == "completed"
-    assert target.calls == [("POST", {"action": "test"})]
+    assert target.calls == [("POST", {"action": "test", "_client_ip": None})]
 
 
 def test_process_queue_marks_expired_message(tmp_path, monkeypatch):

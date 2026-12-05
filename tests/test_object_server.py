@@ -8823,7 +8823,7 @@ def test_post_object_execution_runs_post_method_with_json_body_and_query_merge(
     )
 
     assert status == 200
-    assert payload == {"request": {"name": "body", "count": 2, "mode": "test", "_identity": ANONYMOUS_IDENTITY}}
+    assert payload == {"request": {"name": "body", "count": 2, "mode": "test", "_identity": ANONYMOUS_IDENTITY, "_client_ip": "127.0.0.1"}}
 
 
 def test_post_object_execution_parses_form_encoded_bodies(tmp_path, monkeypatch):
@@ -8849,6 +8849,7 @@ def test_post_object_execution_parses_form_encoded_bodies(tmp_path, monkeypatch)
             "tags": "a,b",
             "mode": "test",
             "_identity": ANONYMOUS_IDENTITY,
+            "_client_ip": "127.0.0.1",
         }
     }
 
@@ -8869,7 +8870,7 @@ def test_put_object_execution_parses_form_encoded_bodies(tmp_path, monkeypatch):
     )
 
     assert status == 200
-    assert payload == {"request": {"name": "Alice", "_identity": ANONYMOUS_IDENTITY}}
+    assert payload == {"request": {"name": "Alice", "_identity": ANONYMOUS_IDENTITY, "_client_ip": "127.0.0.1"}}
 
 
 def test_post_object_execution_passes_raw_body_for_non_json(tmp_path, monkeypatch):
@@ -8905,7 +8906,7 @@ def test_request_body_limit_allows_body_at_configured_limit(tmp_path, monkeypatc
     status, _, payload = request("/objects/basics_echo", method="POST", body=body)
 
     assert status == 200
-    assert payload == {"request": {"name": "body", "_identity": ANONYMOUS_IDENTITY}}
+    assert payload == {"request": {"name": "body", "_identity": ANONYMOUS_IDENTITY, "_client_ip": "127.0.0.1"}}
 
 
 def test_request_body_limit_rejects_oversized_json_body(tmp_path, monkeypatch):
@@ -9009,7 +9010,7 @@ def test_put_object_execution_runs_put_method_with_json_body(tmp_path, monkeypat
     )
 
     assert status == 200
-    assert payload == {"request": {"name": "Alice", "_identity": ANONYMOUS_IDENTITY}}
+    assert payload == {"request": {"name": "Alice", "_identity": ANONYMOUS_IDENTITY, "_client_ip": "127.0.0.1"}}
 
 
 def test_put_object_execution_uses_query_params_when_body_is_empty(tmp_path, monkeypatch):
@@ -9027,7 +9028,7 @@ def test_put_object_execution_uses_query_params_when_body_is_empty(tmp_path, mon
     )
 
     assert status == 200
-    assert payload == {"request": {"name": "Alice", "_identity": ANONYMOUS_IDENTITY}}
+    assert payload == {"request": {"name": "Alice", "_identity": ANONYMOUS_IDENTITY, "_client_ip": "127.0.0.1"}}
 
 
 def test_put_object_execution_rejects_invalid_json(tmp_path, monkeypatch):
@@ -9259,7 +9260,7 @@ def test_object_execution_passes_query_params_as_payload(tmp_path, monkeypatch):
     status, _, payload = request("/objects/basics_echo", query_string="name=dan&mode=test")
 
     assert status == 200
-    assert payload == {"query": {"name": "dan", "mode": "test", "_identity": ANONYMOUS_IDENTITY}}
+    assert payload == {"query": {"name": "dan", "mode": "test", "_identity": ANONYMOUS_IDENTITY, "_client_ip": "127.0.0.1"}}
 
 
 def test_object_execution_returns_404_for_missing_object(tmp_path, monkeypatch):
