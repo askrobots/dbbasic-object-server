@@ -494,6 +494,7 @@ async def app(scope: dict[str, Any], receive, send) -> None:
     correlation_token = object_correlation.set_current_correlation_id(correlation_id)
     # The caller's address, decided once: objects read it as _client_ip.
     client_ip_token = _REQUEST_CLIENT_IP.set(_client_ip(scope, request_headers))
+    device_token_ctx = _REQUEST_DEVICE.set(None)
     # Why this request changes what it changes, when the caller says
     # (object_record_changes: the history records it as the entry message).
     reason_token = object_record_changes.set_change_reason(
@@ -548,6 +549,7 @@ async def app(scope: dict[str, Any], receive, send) -> None:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
         _REQUEST_CLIENT_IP.reset(client_ip_token)
+        _REQUEST_DEVICE.reset(device_token_ctx)
         duration_ms = (time.perf_counter() - started_at) * 1000
         _metrics.record_request(method, path, status_code, duration_ms)
         await _capture_page_view(scope, method, path, status_code, request_headers,
@@ -665,9 +667,11 @@ async def _handle_websocket(scope: dict[str, Any], receive, send) -> None:
     client_ip_token = _REQUEST_CLIENT_IP.set(
         _client_ip(scope, _parse_headers(scope.get("headers", [])))
     )
+    device_token_ctx = _REQUEST_DEVICE.set(None)
     try:
         await _handle_websocket_connection(scope, receive, send)
     finally:
+        _REQUEST_DEVICE.reset(device_token_ctx)
         _REQUEST_CLIENT_IP.reset(client_ip_token)
 
 
@@ -14211,6 +14215,12 @@ def _hash_identity(value: str) -> str:
 
 _REQUEST_CLIENT_IP: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "dbbasic_request_client_ip", default=None)
+# (token, device name) from the request's entry check (_device_token_entry_check).
+# Every later identity lookup in the same request reuses it: one store read
+# per request, and a token revoked mid-request cannot flip the request to a
+# 401 halfway through or count a failure against the device.
+_REQUEST_DEVICE: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "dbbasic_request_device", default=None)
 
 
 def _trusted_proxy_hops() -> int:
@@ -17367,7 +17377,9 @@ def _device_token_entry_check(headers: dict[str, str]) -> str | None:
     credential could be read from (fail closed: never anonymous)."""
     device_token = _device_token_credential(headers)
     if device_token is not None:
-        return _check_device_token_request(device_token)
+        name = _check_device_token_request(device_token)
+        _REQUEST_DEVICE.set((device_token, name))
+        return name
     if _request_is_operator(headers) or not _authorization_mentions_device_token(headers):
         return None
     _device_token_failed(
@@ -17838,7 +17850,11 @@ def _permission_identity_and_device(
     # DeviceTokenRefused (401) and the store unreadable IdentityStoreUnavailable
     # (503), enforced or not.
     if object_device_tokens.looks_like_device_token(token):
-        name = _device_token_name(token)
+        checked = _REQUEST_DEVICE.get()
+        if checked is not None and _secret_equals(token, checked[0]):
+            name = checked[1]
+        else:
+            name = _device_token_name(token)
         return object_permissions.PermissionSubject.anonymous(), "device_token", name
 
     subject, auth_method = _permission_identity_other(headers, token)

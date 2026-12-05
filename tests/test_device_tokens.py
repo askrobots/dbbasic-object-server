@@ -647,3 +647,23 @@ def test_websocket_failures_count_against_the_callers_address(box, tmp_path):
     assert "websocket.accept" not in ws.kinds()
     events = object_ops_log.read_events(base_dir=box, limit=10, event="device_token_refused")
     assert [e["identifier"] for e in events] == ["203.0.113.77"]
+
+
+def test_the_entry_check_is_reused_for_the_rest_of_the_request(box, tmp_path, monkeypatch):
+    token = issued_token("den.example.net")
+    real_check = object_device_tokens.check_token
+    calls = []
+
+    def revoked_after_the_first_look(token_value, **kwargs):
+        calls.append(token_value)
+        result = real_check(token_value, **kwargs)
+        if len(calls) > 1:  # revoked mid-request
+            return object_device_tokens.DeviceTokenCheck(None, "revoked", result.hash_prefix)
+        return result
+
+    monkeypatch.setattr(object_device_tokens, "check_token", revoked_after_the_first_look)
+    status, _, payload = probe(bearer(token))
+    assert status == 200, payload
+    assert payload["identity"]["device"] == {"name": "den.example.net"}
+    assert len(calls) == 1  # one store read for the whole request
+    assert object_ops_log.read_events(base_dir=box, limit=10, event="device_token_refused") == []
