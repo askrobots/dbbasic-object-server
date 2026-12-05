@@ -92,7 +92,29 @@ def append_record_change(
     base_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> dict[str, Any]:
     """Append one record change and return the stored entry."""
-    path = record_changes_file(collection, base_dir=base_dir)
+    entry = build_record_change(
+        collection=collection, record_id=record_id, action=action, before=before,
+        after=after, actor=actor, message=message, correlation_id=correlation_id,
+    )
+    write_record_change(entry, base_dir=base_dir)
+    return entry
+
+
+def build_record_change(
+    *,
+    collection: str,
+    record_id: str,
+    action: str,
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    actor: str = "api",
+    message: str = "",
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """The entry append_record_change would store, without storing it. The
+    replication journal carries it, so it is built before the data write
+    and written (write_record_change) after, where it always was."""
+    record_changes_file(collection)  # the same collection-name check
     if not object_records.validate_record_id(record_id):
         raise object_records.InvalidRecordIdError(f"Invalid record id: {record_id}")
     if action not in VALID_ACTIONS:
@@ -118,14 +140,17 @@ def append_record_change(
         "before": before_snapshot,
         "after": after_snapshot,
     }
+    return entry
 
+
+def write_record_change(entry: dict[str, Any], *, base_dir: Path | str = DEFAULT_DATA_DIR) -> None:
+    """Append an entry built by build_record_change to its collection's log."""
+    path = record_changes_file(entry["collection"], base_dir=base_dir)
     with _file_lock(path):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, sort_keys=True, separators=(",", ":")))
             handle.write("\n")
-
-    return entry
 
 
 def list_record_changes(

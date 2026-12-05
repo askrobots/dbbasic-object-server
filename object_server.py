@@ -79,6 +79,7 @@ import object_reconciles
 import object_record_changes
 import object_finance
 import object_records
+import object_replication_journal
 import object_schema_versions
 import object_stock
 import object_ai
@@ -19101,6 +19102,24 @@ def _note_analytics_posture_once() -> None:
           file=sys.stderr)
 
 
+def _replication_redo_at_startup() -> None:
+    """With replication on, settle each replicated collection's newest
+    journal entry before the first request (object_replication_journal:
+    a write whose process died between its journal entry and its data is
+    re-applied). Every worker runs it; each collection is settled under its
+    records lock. Never raises; says what it did when it did anything."""
+    if not object_replication_journal.enabled():
+        return
+    try:
+        results = object_replication_journal.redo_all(_data_dir(), roots=get_object_roots())
+    except Exception as exc:  # noqa: BLE001
+        print(f"[dbbasic] replication: startup redo failed ({exc})", file=sys.stderr)
+        return
+    for collection, outcome in sorted(results.items()):
+        if outcome not in ("none", "current", "off"):
+            print(f"[dbbasic] replication: {collection}: journal tail {outcome}", file=sys.stderr)
+
+
 def _note_reactions_posture() -> None:
     """Name, at boot, the installed handlers and schedules that cannot run here
     (flags off, croniter missing, no daemon) -- object_daemon_status.reactions_status.
@@ -19209,6 +19228,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
+            _replication_redo_at_startup()
             refusal = _note_blocked_permission_enforcement()
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})

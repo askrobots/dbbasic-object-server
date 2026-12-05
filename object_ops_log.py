@@ -38,7 +38,11 @@ ROW_FILTER_SHADOW = "row_filter_shadow"
 # at most once a minute per process, so it cannot crowd login failures out
 # of the capped window.
 PERMISSION_READINESS = "permission_readiness"
-VALID_KINDS = frozenset({EXECUTION_ERROR, AUTH, ROW_FILTER_SHADOW, PERMISSION_READINESS})
+# The replication journal: a row that matches neither side of a journalled
+# change (object_records._report_journal_divergence).
+REPLICATION = "replication"
+VALID_KINDS = frozenset({EXECUTION_ERROR, AUTH, ROW_FILTER_SHADOW, PERMISSION_READINESS,
+                         REPLICATION})
 
 _LOCK = threading.Lock()
 

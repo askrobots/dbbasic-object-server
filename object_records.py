@@ -16,6 +16,7 @@ import math
 import os
 import re
 import stat
+import sys
 import threading
 import time
 from array import array
@@ -32,6 +33,7 @@ import object_correlation
 import object_ids
 import object_permissions
 import object_record_changes
+import object_replication_journal
 import object_schemas
 from object_versions import DEFAULT_DATA_DIR
 
@@ -1225,6 +1227,7 @@ def create_collection_record(
         collection, base_dir=base_dir, roots=roots)
     with _check_locks(check_locks, base_dir=base_dir, collection=collection), \
             _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
         # _fast_record_lookup resolves the duplicate check via the
         # cheapest source available: warm cache, then (append mode, over
         # threshold) the id->offset sidecar -- neither of which needs a
@@ -1287,21 +1290,31 @@ def create_collection_record(
             records.append(clean)
             return records
 
-        _persist_write(
-            collection,
-            path,
-            base_dir=base_dir,
-            roots=roots,
-            prior_fields=fields,
-            merged_fields=merged_fields,
-            folded_records_fn=build_folded_records,
-            delta_row=clean,
-            delta_op=OP_UPSERT,
-            delta_id=record_id,
+        journal_items, change_entry = _journal_record_items(
+            collection, action="create", record_id=record_id, before=None,
+            after=lambda: _project_record(clean, merged_fields), fields=merged_fields,
+            record_changes=record_changes, actor=actor,
+            change_rows=lambda after: (None, _surface_extra(dict(after), extra_names=extra_names)),
         )
+        with _journalled_write(collection, path, base_dir=base_dir, roots=roots,
+                               items=journal_items):
+            _persist_write(
+                collection,
+                path,
+                base_dir=base_dir,
+                roots=roots,
+                prior_fields=fields,
+                merged_fields=merged_fields,
+                folded_records_fn=build_folded_records,
+                delta_row=clean,
+                delta_op=OP_UPSERT,
+                delta_id=record_id,
+            )
         _commit_unique_index(unique_index, path, record_id=record_id, old_row=None, new_row=clean)
         result = _surface_extra(_project_record(clean, merged_fields), extra_names=extra_names)
-        if record_changes:
+        if change_entry is not None:
+            object_record_changes.write_record_change(change_entry, base_dir=base_dir)
+        elif record_changes:
             object_record_changes.append_record_change(
                 collection=collection,
                 record_id=record_id,
@@ -1392,6 +1405,7 @@ def update_collection_record(
         collection, base_dir=base_dir, roots=roots)
     with _check_locks(check_locks, base_dir=base_dir, collection=collection), \
             _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
         # See the matching comment in create_collection_record: this
         # resolves via warm cache, then (append mode, over threshold) the
         # id->offset sidecar, before a full fold -- see
@@ -1495,23 +1509,35 @@ def update_collection_record(
                 records[full_id_index[record_id]] = updated
             return records
 
-        _persist_write(
-            collection,
-            path,
-            base_dir=base_dir,
-            roots=roots,
-            prior_fields=fields,
-            merged_fields=merged_fields,
-            folded_records_fn=build_folded_records,
-            delta_row=updated,
-            delta_op=OP_UPSERT,
-            delta_id=record_id,
+        journal_items, change_entry = _journal_record_items(
+            collection, action="update", record_id=record_id,
+            before=lambda: _project_record(existing_row, fields),
+            after=lambda: _project_record(updated, merged_fields), fields=merged_fields,
+            record_changes=record_changes, actor=actor,
+            change_rows=lambda after: (existing,
+                                       _surface_extra(dict(after), extra_names=extra_names)),
         )
+        with _journalled_write(collection, path, base_dir=base_dir, roots=roots,
+                               items=journal_items):
+            _persist_write(
+                collection,
+                path,
+                base_dir=base_dir,
+                roots=roots,
+                prior_fields=fields,
+                merged_fields=merged_fields,
+                folded_records_fn=build_folded_records,
+                delta_row=updated,
+                delta_op=OP_UPSERT,
+                delta_id=record_id,
+            )
         _commit_unique_index(
             unique_index, path, record_id=record_id, old_row=existing_row, new_row=updated
         )
         result = _surface_extra(_project_record(updated, merged_fields), extra_names=extra_names)
-        if record_changes:
+        if change_entry is not None:
+            object_record_changes.write_record_change(change_entry, base_dir=base_dir)
+        elif record_changes:
             object_record_changes.append_record_change(
                 collection=collection,
                 record_id=record_id,
@@ -1556,6 +1582,7 @@ def delete_collection_record(
         collection, base_dir=base_dir, roots=roots)
     with _check_locks(check_locks, base_dir=base_dir, collection=collection), \
             _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
         # See the matching comment in create_collection_record.
         # `existing_row` is already a fresh, independent copy -- safe to
         # hand back across the API as-is.
@@ -1614,21 +1641,31 @@ def delete_collection_record(
                 records.pop(full_id_index[record_id])
             return records
 
-        _persist_write(
-            collection,
-            path,
-            base_dir=base_dir,
-            roots=roots,
-            prior_fields=fields,
-            merged_fields=fields,
-            folded_records_fn=build_folded_records,
-            delta_row=None,
-            delta_op=OP_DELETE,
-            delta_id=record_id,
+        journal_items, change_entry = _journal_record_items(
+            collection, action="delete", record_id=record_id,
+            before=lambda: _project_record(removed, fields), after=None, fields=fields,
+            record_changes=record_changes, actor=actor,
+            change_rows=lambda _after: (_project_record(removed, fields), None),
         )
+        with _journalled_write(collection, path, base_dir=base_dir, roots=roots,
+                               items=journal_items):
+            _persist_write(
+                collection,
+                path,
+                base_dir=base_dir,
+                roots=roots,
+                prior_fields=fields,
+                merged_fields=fields,
+                folded_records_fn=build_folded_records,
+                delta_row=None,
+                delta_op=OP_DELETE,
+                delta_id=record_id,
+            )
         _commit_unique_index(unique_index, path, record_id=record_id, old_row=removed, new_row=None)
         result = _project_record(removed, fields)
-        if record_changes:
+        if change_entry is not None:
+            object_record_changes.write_record_change(change_entry, base_dir=base_dir)
+        elif record_changes:
             object_record_changes.append_record_change(
                 collection=collection,
                 record_id=record_id,
@@ -1714,6 +1751,7 @@ def compact_collection(
     path = collection_records_file(collection, base_dir=base_dir)
 
     with _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
         try:
             bytes_before = path.stat().st_size
         except OSError:
@@ -1734,9 +1772,11 @@ def compact_collection(
         folded_records, physical_row_count = _parse_append_body(collection, text, physical_header)
         logical_fields = physical_header[1:]
 
-        _write_collection_records(
-            collection, path, physical_header, folded_records, cache_fields=logical_fields
-        )
+        # Same rows, stored again: no journal entry (replication plan, row 9).
+        with object_replication_journal.physical_only(collection):
+            _write_collection_records(
+                collection, path, physical_header, folded_records, cache_fields=logical_fields
+            )
         _PENDING_COMPACTION.discard(str(path.resolve(strict=False)))
         _discard_oidx(path)
 
@@ -1809,6 +1849,7 @@ def prune_collection_records(
     path = collection_records_file(collection, base_dir=base_dir)
 
     with _records_file_lock(path):
+        _journal_settle(collection, path, base_dir=base_dir, roots=roots)
         physical_header = _physical_header(path)
         if not physical_header or physical_header[0] != OP_FIELD:
             live = len(_read_collection_records(collection, base_dir=base_dir))
@@ -1840,9 +1881,20 @@ def prune_collection_records(
                 "pruned": False,
             }
 
-        _write_collection_records(
-            collection, path, physical_header, kept, cache_fields=logical_fields
-        )
+        journal_items = None
+        removed_rows: dict[str, dict[str, str]] = {}
+        if object_replication_journal.is_replicated(collection):
+            kept_ids = {record.get("id") for record in kept}
+            removed_rows = {
+                str(record.get("id")): _project_record(record, logical_fields)
+                for record in folded_records if record.get("id") not in kept_ids
+            }
+            journal_items = _journal_prune_items(removed_rows, logical_fields)
+        with _journalled_write(collection, path, base_dir=base_dir, roots=roots,
+                               items=journal_items, removed_rows=removed_rows):
+            _write_collection_records(
+                collection, path, physical_header, kept, cache_fields=logical_fields
+            )
         _PENDING_COMPACTION.discard(str(path.resolve(strict=False)))
         _discard_oidx(path)
         return {
@@ -3422,6 +3474,9 @@ def _write_collection_records(
     written `fields` doubles as the cache's fields, exactly as before this
     parameter existed.
     """
+    # The replication tripwire: a replicated collection is only written by a
+    # path that journalled the change (object_replication_journal).
+    object_replication_journal.assert_covered(collection)
     if "id" not in fields:
         fields = ["id", *fields]
 
@@ -3793,6 +3848,9 @@ def _append_records_rows(
     non-ASCII content, mid-stream tell() calls all matched the file's
     actual byte length).
     """
+    # The replication tripwire (see _write_collection_records). The path is
+    # always <data>/collections/<collection>/records.tsv.
+    object_replication_journal.assert_covered(path.parent.name)
     _repair_torn_tail(path)
     offsets: list[tuple[int, int]] = []
     with path.open("a", newline="") as handle:
@@ -4520,9 +4578,330 @@ def _persist_write(
         _write_collection_records(collection, path, merged_fields, folded_records)
 
 
+# --- the replication journal (object_replication_journal) ---------------------------
+#
+# A write to a replicated collection, inside its records file lock:
+#   1. _journal_settle: the collection's newest journal entry that this process
+#      has not seen settle is checked against the file, and re-applied when the
+#      row still holds its before_rev (a writer died between its append and its
+#      data write). Before anything is read for the write itself.
+#   2. the gates run as always; a refused write appends nothing.
+#   3. _journalled_write appends the entry (journal first), then the data is
+#      written inside it. If the data write raises, the row is read back: still
+#      the old row -> a compensating entry; the new row -> nothing to undo.
+# With the feature off every helper here returns at its first line.
+
+
+def _journal_settle(collection: str, path: Path, *, base_dir: Path | str,
+                    roots: Iterable[Path] | None) -> str:
+    """Settle the collection's newest unsettled entry. Records lock held."""
+    if not object_replication_journal.is_replicated(collection):
+        return "off"
+    entry = object_replication_journal.newest_unsettled(base_dir, collection)
+    if entry is None:
+        return "none"
+    group = [entry]
+    part = (entry.get("body") or {}).get("part")
+    if isinstance(part, list) and len(part) == 2 and part[0] > 0:
+        group = object_replication_journal.entries_before(
+            base_dir, entry["seq"], part[0]) + [entry]
+    if isinstance(part, list) and len(part) == 2 and part[0] != part[1] - 1:
+        # The append of a batch was cut short (the process died while
+        # writing it), so its data write never started: undo, never apply.
+        outcome = _settle_journal_entries(collection, path, group, base_dir=base_dir,
+                                          roots=roots, apply=False)
+    else:
+        outcome = _settle_journal_entries(collection, path, group, base_dir=base_dir,
+                                          roots=roots, apply=True)
+    object_replication_journal.mark_settled(base_dir, collection, entry["seq"])
+    return outcome
+
+
+def journal_redo_tail(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR,
+                      roots: Iterable[Path] | None = None) -> str:
+    """object_replication_journal.redo_tail: settle under the records lock."""
+    if not object_replication_journal.is_replicated(collection):
+        return "off"
+    path = collection_records_file(collection, base_dir=base_dir)
+    with _records_file_lock(path):
+        return _journal_settle(collection, path, base_dir=base_dir, roots=roots)
+
+
+def _journal_local_rev(collection: str, path: Path, record_id: str) -> str:
+    """compute_record_rev of the stored row (projected to the header), or
+    "" when there is no such row. Records lock held."""
+    fields, exists, row, _records, _index = _fast_record_lookup(
+        collection, path, record_id, need_row=True)
+    if not exists or row is None:
+        return ""
+    return object_replication_journal.row_rev(_project_record(row, fields))
+
+
+def _settle_journal_entries(collection: str, path: Path, entries: list[dict[str, Any]], *,
+                            base_dir: Path | str, roots: Iterable[Path] | None,
+                            apply: bool) -> str:
+    """Make the file agree with ``entries`` (oldest first), or report that it
+    cannot. ``apply=False``: entries whose data was never written get a
+    compensating entry instead. Returns "current", "applied", "compensated"
+    or "diverged"."""
+    journal = object_replication_journal
+    outcome = "current"
+    compensations: list[tuple[str, str, dict[str, Any]]] = []
+    for entry in entries:
+        kind, body = entry.get("kind"), entry.get("body") or {}
+        if kind == journal.KIND_RECORD:
+            have = _journal_local_rev(collection, path, body["id"])
+            if have == body.get("after_rev", ""):
+                continue
+            if have == body.get("before_rev", ""):
+                if apply:
+                    _apply_journal_record(collection, path, body, base_dir=base_dir, roots=roots)
+                    outcome = "applied"
+                else:
+                    compensations.append((collection, journal.KIND_RECORD,
+                                          journal.compensating_body(body, entry["seq"])))
+                    outcome = "compensated"
+                continue
+            _report_journal_divergence(collection, entry, body["id"], have, base_dir=base_dir)
+            outcome = "diverged"
+        elif kind == journal.KIND_PRUNE:
+            remove: set[str] = set()
+            for record_id, before_rev in body.get("removed") or []:
+                have = _journal_local_rev(collection, path, record_id)
+                if have == "":
+                    continue
+                if have == before_rev:
+                    remove.add(record_id)
+                else:
+                    _report_journal_divergence(collection, entry, record_id, have,
+                                               base_dir=base_dir)
+                    outcome = "diverged"
+            if remove:
+                if apply:
+                    _apply_journal_prune(collection, path, remove)
+                    outcome = "applied" if outcome != "diverged" else outcome
+                else:
+                    # Re-adding the rows takes the rows, which a prune entry
+                    # does not carry: the file still holds them, so read them.
+                    for record_id in sorted(remove):
+                        fields, _exists, row, _r, _i = _fast_record_lookup(
+                            collection, path, record_id, need_row=True)
+                        compensations.append((collection, journal.KIND_RECORD, _prune_undo_body(
+                            record_id, _project_record(row or {}, fields), fields, entry["seq"])))
+                    outcome = "compensated"
+    if compensations:
+        last = journal.append(base_dir, compensations)[-1]
+        journal.mark_settled(base_dir, collection, last["seq"])
+    return outcome
+
+
+def _prune_undo_body(record_id: str, row: dict[str, str], fields: list[str],
+                     seq: int) -> dict[str, Any]:
+    return {
+        "action": "create", "id": record_id, "before": None, "after": row,
+        "before_rev": "", "after_rev": object_replication_journal.row_rev(row),
+        "fields": list(fields),
+        "change": None, "compensates": seq,
+    }
+
+
+def _apply_journal_record(collection: str, path: Path, body: Mapping[str, Any], *,
+                          base_dir: Path | str, roots: Iterable[Path] | None) -> None:
+    """Write one record entry's ``after`` (or remove the row): storage only,
+    no gate, no hook, no rollup, no change log (that was the writer's)."""
+    prior_fields, records, id_index = _cache_entry(collection, path)
+    merged = list(body.get("fields") or ["id"])
+    for name in prior_fields:
+        if name not in merged:
+            merged.append(name)
+    record_id = str(body["id"])
+    after = body.get("after")
+
+    def folded() -> list[dict[str, str]]:
+        rows = [dict(row) for row in records]
+        position = id_index.get(record_id)
+        if after is None:
+            if position is not None:
+                rows.pop(position)
+        elif position is None:
+            rows.append(dict(after))
+        else:
+            rows[position] = dict(after)
+        return rows
+
+    with object_replication_journal.applying(collection):
+        _persist_write(
+            collection, path, base_dir=base_dir, roots=roots,
+            prior_fields=list(prior_fields), merged_fields=merged, folded_records_fn=folded,
+            delta_row=dict(after) if after is not None else None,
+            delta_op=OP_DELETE if after is None else OP_UPSERT, delta_id=record_id,
+        )
+
+
+def _apply_journal_prune(collection: str, path: Path, remove: set[str]) -> None:
+    physical_header = _physical_header(path)
+    if not physical_header:
+        return
+    with path.open(newline="") as handle:
+        text = handle.read()
+    if physical_header[0] == OP_FIELD:
+        rows, _count = _parse_append_body(collection, text, physical_header)
+        cache_fields: list[str] | None = physical_header[1:]
+    else:
+        _fields, rows, _index = _cache_entry(collection, path)
+        rows = [dict(row) for row in rows]
+        cache_fields = None
+    kept = [row for row in rows if row.get("id") not in remove]
+    with object_replication_journal.applying(collection):
+        _write_collection_records(collection, path, physical_header, kept,
+                                  cache_fields=cache_fields)
+    _PENDING_COMPACTION.discard(str(path.resolve(strict=False)))
+    _discard_oidx(path)
+
+
+def _report_journal_divergence(collection: str, entry: Mapping[str, Any], record_id: str,
+                               local_rev: str, *, base_dir: Path | str) -> None:
+    """The file holds neither side of a journalled change: nothing is
+    written; an ops event and a line on stderr say so."""
+    body = entry.get("body") or {}
+    details = {
+        "event": "journal_divergence", "seq": entry.get("seq"), "stream": collection,
+        "id": record_id, "entry_kind": entry.get("kind"),
+        "expected_rev": body.get("before_rev") if entry.get("kind") == "record" else None,
+        "after_rev": body.get("after_rev"), "local_rev": local_rev,
+    }
+    print(f"[dbbasic] replication: {collection}/{record_id} matches neither side of journal "
+          f"entry {entry.get('seq')}; left as it is", file=sys.stderr, flush=True)
+    try:
+        import object_ops_log
+
+        object_ops_log.append_event(object_ops_log.REPLICATION, details, base_dir=base_dir)
+    except Exception:  # noqa: BLE001 - the report must not turn into a refused write
+        pass
+
+
+def _journal_record_items(
+    collection: str,
+    *,
+    action: str,
+    record_id: str,
+    before: Callable[[], dict[str, str]] | None,
+    after: Callable[[], dict[str, str]] | None,
+    fields: list[str],
+    record_changes: bool,
+    actor: str | None,
+    change_rows: Callable[[dict[str, str] | None], tuple[Any, Any]],
+) -> tuple[list[tuple[str, dict[str, Any]]] | None, dict[str, Any] | None]:
+    """(journal items, the change-log entry to write after the data) for one
+    record write; (None, None) when the collection is not replicated. The
+    change entry is built here so the journal can carry it, and written by
+    the caller exactly where it always was."""
+    if not object_replication_journal.is_replicated(collection):
+        return None, None
+    before_row = before() if before is not None else None
+    after_row = after() if after is not None else None
+    change = None
+    if record_changes:
+        change_before, change_after = change_rows(after_row)
+        change = object_record_changes.build_record_change(
+            collection=collection, record_id=record_id, action=action,
+            before=change_before, after=change_after, actor=actor or "unattributed",
+            correlation_id=object_correlation.current_correlation_id(),
+        )
+    body = object_replication_journal.record_body(
+        action=action, record_id=record_id, before=before_row, after=after_row,
+        fields=fields, change=change,
+    )
+    return [(object_replication_journal.KIND_RECORD, body)], change
+
+
+def _journal_prune_items(removed_rows: Mapping[str, dict[str, str]],
+                         fields: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    ids = sorted(removed_rows)
+    chunk = object_replication_journal.PRUNE_CHUNK
+    return [
+        (object_replication_journal.KIND_PRUNE, {
+            "removed": [[record_id, object_replication_journal.row_rev(removed_rows[record_id])]
+                        for record_id in ids[start:start + chunk]],
+            "fields": list(fields),
+        })
+        for start in range(0, len(ids), chunk)
+    ]
+
+
+@contextmanager
+def _journalled_write(collection: str, path: Path, *, base_dir: Path | str,
+                      roots: Iterable[Path] | None,
+                      items: list[tuple[str, dict[str, Any]]] | None,
+                      removed_rows: Mapping[str, dict[str, str]] | None = None):
+    """Append ``items`` (journal first), then run the data write inside.
+    ``items`` None: not replicated, nothing happens. Records lock held."""
+    if items is None:
+        yield None
+        return
+    if not items:
+        # Replicated, but nothing changes (a prune that removes nothing).
+        with object_replication_journal.covering(collection):
+            yield []
+        return
+    journal = object_replication_journal
+    if len(items) > 1:
+        for index, (_kind, body) in enumerate(items):
+            body["part"] = [index, len(items)]
+    entries = journal.append(base_dir, [(collection, kind, body) for kind, body in items])
+    try:
+        with journal.covering(collection):
+            yield entries
+    except BaseException:
+        try:
+            _compensate_failed_write(collection, path, entries, base_dir=base_dir,
+                                     roots=roots, removed_rows=removed_rows or {})
+        except Exception as exc:  # noqa: BLE001 - the data write's error is the one to raise
+            print(f"[dbbasic] replication: could not settle entry {entries[-1]['seq']} after "
+                  f"a failed write to {collection} ({exc}); the next write settles it",
+                  file=sys.stderr, flush=True)
+        raise
+    journal.mark_settled(base_dir, collection, entries[-1]["seq"])
+
+
+def _compensate_failed_write(collection: str, path: Path, entries: list[dict[str, Any]], *,
+                             base_dir: Path | str, roots: Iterable[Path] | None,
+                             removed_rows: Mapping[str, dict[str, str]]) -> None:
+    """The data write raised after its entries were appended. Read the rows
+    back: entries whose data did not land are undone by compensating
+    entries; entries whose data landed stand."""
+    journal = object_replication_journal
+    compensations: list[tuple[str, str, dict[str, Any]]] = []
+    for entry in entries:
+        body = entry["body"]
+        if entry["kind"] == journal.KIND_RECORD:
+            have = _journal_local_rev(collection, path, body["id"])
+            if have == body.get("after_rev", ""):
+                continue
+            if have == body.get("before_rev", ""):
+                compensations.append((collection, journal.KIND_RECORD,
+                                      journal.compensating_body(body, entry["seq"])))
+            else:
+                _report_journal_divergence(collection, entry, body["id"], have,
+                                           base_dir=base_dir)
+        elif entry["kind"] == journal.KIND_PRUNE:
+            for record_id, before_rev in body.get("removed") or []:
+                if _journal_local_rev(collection, path, record_id) == before_rev:
+                    compensations.append((collection, journal.KIND_RECORD, _prune_undo_body(
+                        record_id, dict(removed_rows[record_id]), body.get("fields") or [],
+                        entry["seq"])))
+    if compensations:
+        last = journal.append(base_dir, compensations)[-1]
+        journal.mark_settled(base_dir, collection, last["seq"])
+    else:
+        journal.mark_settled(base_dir, collection, entries[-1]["seq"])
+
+
 @contextmanager
 def _records_file_lock(records_file: Path):
     """Use a best-effort advisory lock for collection record mutations."""
+    # Lock order: never after the replication journal lock.
+    object_replication_journal.refuse_while_holding_journal_lock("a records file lock")
     lock_path = records_file.with_name(f".{records_file.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -4615,6 +4994,7 @@ def _check_locks(names: Iterable[str], *, base_dir: Path | str, collection: str)
     wanted = sorted({_check_lock_path(base_dir, name): name for name in names}.items())
     missing = [(path, name) for path, name in wanted if path not in held]
     if missing:
+        object_replication_journal.refuse_while_holding_journal_lock("a check lock")
         if getattr(_LOCK_STATE, "file_depth", 0):
             raise CheckLockOrderError(
                 f"A write to {collection} needs check lock(s) "
