@@ -587,3 +587,13 @@ def test_the_websocket_refuses_a_device_and_counts_a_bad_one(box, tmp_path, monk
         assert "websocket.accept" not in ws.kinds()
     events = object_ops_log.read_events(base_dir=box, limit=10, event="device_token_refused")
     assert len(events) == 1 and "reason=unknown" in events[0]["label"]
+
+
+def test_an_admin_token_that_looks_like_a_device_token_is_never_admin_over_basic(box, monkeypatch):
+    admin = "ddt_" + "a" * 32
+    monkeypatch.setenv("DBBASIC_ADMIN_TOKEN", admin)
+    assert request("/identity", headers=bearer(admin))[2]["auth"]["method"] == "admin_token"
+    status, _, payload = request("/identity", headers=basic(admin))
+    assert payload.get("auth", {}).get("method") != "admin_token"
+    assert request("/admin/device-tokens", headers=basic(admin))[0] in {401, 403}
+    assert request("/admin/device-tokens", headers=bearer(admin))[0] == 200

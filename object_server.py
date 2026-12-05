@@ -18417,7 +18417,14 @@ def _basic_device_token(value: str) -> str | None:
     except (ValueError, UnicodeDecodeError):
         return None
     password = decoded.partition(":")[2]
-    return password if object_device_tokens.looks_like_device_token(password) else None
+    if not object_device_tokens.looks_like_device_token(password):
+        return None
+    admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
+    if admin_token and _secret_equals(password, admin_token):
+        # A Basic password is never the admin token, even one that looks
+        # like a device token: Basic goes to the device check only.
+        return None
+    return password
 
 
 def _env_enabled(name: str) -> bool:
