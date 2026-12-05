@@ -15719,7 +15719,7 @@ nothing. Its state is in
 |---|---|---|
 | `ok` | caught up at the last pull | the next pull carries on |
 | `reseeding` | taking snapshots (also: a followed collection does not exist on the primary yet) | the next pull takes them again, from the start |
-| `diverged` | a row here matched neither side of an entry, or the primary answered `chain_mismatch` / `follower_ahead`. Nothing was written; `divergence` says where, and a `replication` ops-log row too | stopped until a person asks for a reseed (`object_replication.request_reseed`) |
+| `diverged` | a row here matched neither side of an entry, or the primary answered `chain_mismatch` / `follower_ahead`. Nothing was written; `divergence` says where, and a `replication` ops-log row too | stopped until a person asks for a reseed (`object_replication.request_reseed`; while a pull or digest pass runs it raises `FollowerBusyError`: ask again) |
 | `schema_mismatch` | this box's schema for a collection is not the primary's | stopped: install the same packages, then ask for a reseed |
 | `unauthorized` | the primary refused the key (401 or 403) | data kept; tried again once a minute |
 | `unreachable` | the primary could not be reached, or answered 502 to 504 | tried again after 1, 2, 4 ... seconds, at most 60, less up to a quarter at random |
@@ -15797,14 +15797,28 @@ here too, each would happen twice). Its boot banner and `GET /daemon/status`
 reaction problem reported is `daemon_not_running`. The pull honours the
 backoff above and, while the primary says `has_more`, asks again at once.
 
+**The environment and `state.json` must agree.** `replication/state.json`
+says what a box is; `DBBASIC_FOLLOWER_OF` says what it should be. The server
+and the daemon both refuse to start, naming the conflict, when state.json says
+`follower` (or `fenced`, or cannot be read) and `DBBASIC_FOLLOWER_OF` is not
+set (as a primary it would take writes and rerun every reaction), and when
+`DBBASIC_FOLLOWER_OF` is set on a box whose state.json says `primary` and whose
+journal holds entries (a promoted box: unset the variable). A primary that has
+written nothing becomes a follower at its first pull. If the two come to
+disagree while the daemon runs, it is held: heartbeat and rate-limit cleanup
+only, no reaction and no pull, and one log line says why.
+
 **The digest pass.** Every `DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS`
 (default 300), and when the follower is idle after catching up (a pull stored
 entries and a later one found nothing new; at most every 30 seconds), the
-daemon asks the primary for its [digest](#digest) and compares each followed
-stream whose copy here is exactly the one that digest describes: the
+daemon asks the primary for its [digest](#digest), pulls forward to its `seq`
+(a digest's `seq` is the primary's whole journal head, so any write anywhere
+moves it), and compares each followed stream whose copy here is exactly the
+one that digest describes: the
 primary's `seq` for it is at or below this box's position, and nothing was
 stored here for that stream after it. The others are skipped (a copy a step
-behind or ahead is not a divergence). A difference is a divergence even when
+behind or ahead is not a divergence); a pass that compares nothing is tried
+again at the next idle pass. A difference is a divergence even when
 no entry will ever touch the row (a hand edit, a bad disk): the state becomes
 `diverged` with `divergence.kind` `digest` and both hashes, a `replication`
 ops-log row is written, and nothing is overwritten. Only while the state is
@@ -15844,8 +15858,9 @@ Admin only, and routed only with replication on. On a follower:
 ```
 
 Lag is as of the last good pull: `lag_entries` is the primary's head then
-minus this box's position; `lag_seconds` is `0` when that pull caught up, else
-the seconds since the last pull that did (`null` if none has).
+minus this box's position; `lag_seconds` is `0` when that pull caught up and
+the state is `ok`, else the seconds since the last pull that did (`null` if
+none has), so it grows while the primary cannot be reached.
 `seconds_since_last_ok` says how old that is. `divergence` is set while the
 state is `diverged`, `schema_mismatch` (the same shape, `kind` `schema`) while
 it is `schema_mismatch`. On a primary the answer is `role`, `epoch`,
