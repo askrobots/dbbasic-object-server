@@ -35,6 +35,11 @@ def build_permissions_status(
         "coverage": coverage_status(),
         "readiness": readiness,
         "warnings": warnings,
+        # What looks like a mistake in a schema file (a role in a field's
+        # permissions that nobody holds, stored columns the schema does not
+        # declare): object_schemas.schema_warnings, the schema's half of the
+        # policy warnings in policy.findings. Report only.
+        "schemas": {"warnings": object_permission_store.stored_schema_warnings(base_dir)},
     }
 
 

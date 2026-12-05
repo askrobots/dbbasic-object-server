@@ -13819,6 +13819,9 @@ async def _handle_schema_put(
             "version_id": version_id,
             "collection": schema,
             "schema": saved_schema,
+            # Saved as written; these only say what looks like a mistake
+            # (object_schemas.schema_warnings). Nothing was refused.
+            "warnings": object_permission_store.schema_warnings(saved_schema, _data_dir()),
         },
     )
 
@@ -19270,6 +19273,11 @@ def _note_policy_findings() -> None:
                  else "Permission policy mistake")
         print(f"[dbbasic] {label}, {object_permissions.finding_text(finding)} "
               f"-- GET /permissions/status, then PUT /permissions/policy (docs/permissions-model.md)",
+              file=sys.stderr)
+    for warning in object_permission_store.stored_schema_warnings(_data_dir()):
+        where = warning["collection"] + (f".{warning['field']}" if warning.get("field") else "")
+        print(f"[dbbasic] Schema warning, {where}: {warning['today']}; {warning['fix']} "
+              f"-- GET /permissions/status, then PUT /schemas/{warning['collection']}",
               file=sys.stderr)
 
 

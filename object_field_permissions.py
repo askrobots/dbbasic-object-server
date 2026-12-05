@@ -245,6 +245,13 @@ def _schema_field_map(
     }
 
 
+def permission_entries(permissions: Any, *, field_name: str) -> list[tuple[str, str]]:
+    """(principal, access) for each entry of a field's `permissions`, as the
+    engine reads it (a bare key is a role name); ValueError when it cannot
+    be read. For reports (object_schemas.schema_warnings)."""
+    return _permission_entries(permissions, field_name=field_name)[0]
+
+
 def _permission_entries(
     permissions: Any,
     *,

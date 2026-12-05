@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field, replace
 import os
 from datetime import datetime, timezone
-from typing import Any, Collection, Iterable, Mapping
+from typing import Any, Collection, Iterable, Iterator, Mapping
 
 from object_namespace import parse_user_object_id
 
@@ -1029,12 +1029,245 @@ def _join_words(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
+@dataclass(frozen=True)
+class _PolicyUnderCheck:
+    """A policy payload and what the box knows about it, as each warning
+    check sees it. A context that is None was not available (or could not
+    be read) and the check that needs it says nothing."""
+
+    payload: Mapping[str, Any]
+    rules: list  # the rules as written
+    parsed: list  # PermissionRule | None, by index
+    shipped: frozenset[int]  # indexes of rules a package shipped
+    exempt: Collection[str]  # canonical_rule_keys never warned about
+    collections: Collection[str] | None  # the collections that exist
+    held_roles: Collection[str] | None  # roles identity users hold
+    declared_fields: Mapping[str, Collection[str]] | None  # collection -> its schema's fields
+    stored_fields: Mapping[str, Collection[str]] | None  # collection -> its records file's columns
+
+    def ours(self) -> Iterator[tuple[int, PermissionRule]]:
+        """The rules a check may warn about: readable, not shipped by a
+        package, and not the starter policy's own."""
+        for index, rule in enumerate(self.parsed):
+            if rule is None or index in self.shipped:
+                continue
+            if canonical_rule_key(self.rules[index]) in self.exempt:
+                continue
+            yield index, rule
+
+    def warn(self, index: int, key: str, message: str, today: str, fix: str) -> dict[str, Any]:
+        return _warning(index, self.rules[index], key, message, today, fix)
+
+    def fields_of(self, collection: str | None) -> set[str] | None:
+        """The fields `collection` has: what its schema declares, `id`, and
+        any column its records file already holds (records may carry fields
+        the schema does not declare). None when its schema declares none or
+        is not known: there is then no list to check a name against."""
+        declared = (self.declared_fields or {}).get(collection) if collection else None
+        if not declared:
+            return None
+        return set(declared) | {"id"} | set((self.stored_fields or {}).get(collection, ()))
+
+
+def _warn_duplicate_rules(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    for index, _rule in policy.ours():
+        key = canonical_rule_key(policy.rules[index])
+        if key in seen:
+            out.append(policy.warn(
+                index, "", f"rule {index} is the same as rule {seen[key]}",
+                f"rule {index} is the same as rule {seen[key]}; it adds nothing and decides nothing",
+                f"remove rule {index} and save the policy"))
+        elif key is not None:
+            seen[key] = index
+    return out
+
+
+def _warn_broad_writes(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for index, rule in policy.ours():
+        if (rule.effect == "allow" and rule.collection and not rule.object_id and not rule.row_filter
+                and rule.principal in _BROAD_PRINCIPALS):
+            wanted = [a for a in _WRITE_ACTIONS if a in rule.actions or "*" in rule.actions]
+            if wanted:
+                who = _BROAD_PRINCIPALS[rule.principal]
+                what = _join_words([f"{_WRITE_PHRASES[a]} {rule.collection}" for a in wanted])
+                out.append(policy.warn(
+                    index, "",
+                    f"{rule.principal} may {_join_words(wanted)} in {rule.collection} with no row_filter",
+                    f"{who} can {what}; the rule has no row_filter",
+                    _ROW_FILTER_FIX))
+    return out
+
+
+def _warn_user_object_rules(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for index, rule in policy.ours():
+        user_object = parse_user_object_id(rule.object_id) if rule.object_id else None
+        if rule.effect == "allow" and user_object is not None \
+                and rule.principal != f"user:{user_object[0]}":
+            # The rule an operator writes to share a user object, and which
+            # no route honours (docs/user-object-sharing.md): it saved
+            # cleanly and nothing happened, with nothing to say why.
+            out.append(policy.warn(
+                index, "object_id",
+                f"object_id {rule.object_id!r} is a user object; a policy rule does not share one",
+                f"{rule.object_id!r} still answers everyone but user {user_object[0]} and the operator "
+                "404 on every route; this rule opens it to nobody",
+                f"share it by user id instead (its owner or the operator): "
+                f"PUT /objects/{rule.object_id}?shares=true -- docs/user-object-sharing.md"))
+    return out
+
+
+def _warn_missing_collections(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    if policy.collections is None:
+        return []
+    shipped_collections = {policy.parsed[i].collection for i in policy.shipped if policy.parsed[i].collection}
+    out: list[dict[str, Any]] = []
+    for index, rule in policy.ours():
+        if rule.collection and rule.collection not in policy.collections \
+                and rule.collection not in shipped_collections:
+            close = difflib.get_close_matches(rule.collection, sorted(policy.collections), n=1, cutoff=0.6)
+            fix = ("check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
+                   + " -- a collection created later is matched once it exists")
+            protects = "protects nothing" if rule.effect == "deny" else "grants nothing yet"
+            out.append(policy.warn(
+                index, "collection",
+                f"collection {rule.collection!r} does not exist (no schema, no records, no object)",
+                f"no collection named {rule.collection!r} exists yet, so this {rule.effect} {protects}", fix))
+    return out
+
+
+def _warn_row_filter_fields(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    """A row_filter that tests a field the collection does not have.
+
+    Found by a simulation: `{"customer_idd": "$user_id"}` saved without a
+    word and every customer's list went empty. No row has the field, so
+    every row is tested as if it were blank there. Only for a collection
+    whose schema declares fields (a collection with none has no list to
+    check against); a column the records file already holds counts as a
+    field, because records may carry fields the schema does not declare."""
+    out: list[dict[str, Any]] = []
+    for index, rule in policy.ours():
+        known = policy.fields_of(rule.collection)
+        if known is None or not rule.row_filter:
+            continue
+        for name in rule.row_filter:
+            if name in known:
+                continue
+            close = difflib.get_close_matches(str(name), sorted(known), n=1, cutoff=0.6)
+            effect = ("so this allow matches no row a user could own" if rule.effect == "allow"
+                      else "so this deny matches no row it was meant for and protects nothing")
+            out.append(policy.warn(
+                index, "row_filter",
+                f"row_filter field {name!r} is not a field of {rule.collection}",
+                f"no row of {rule.collection} has a field named {name!r}; every row is tested as if "
+                f"it were blank there, {effect}",
+                "check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
+                + f", or add the field to the {rule.collection} schema"))
+    return out
+
+
+_OWNERSHIP_VARIABLES = ("$user_id", "$account_id")
+_FILTERED_ACTIONS = ("read", "update", "delete")
+
+
+def _ownership_filters(rule: PermissionRule) -> dict[str, Any]:
+    """The row_filter entries of `rule` that say "the caller's own": a field
+    tested for equality with $user_id or $account_id."""
+    found: dict[str, Any] = {}
+    for name, expected in rule.row_filter.items():
+        for condition in _iter_conditions(expected):
+            op, value = _condition_op_value(condition)
+            if op == "eq" and isinstance(value, str) and value in _OWNERSHIP_VARIABLES:
+                found[str(name)] = value
+    return found
+
+
+def _warn_create_outside_row_filter(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    """Rules that do not fit together: rows are shown to (or changed by)
+    whoever a field names, and a create rule lets the same people write
+    that field freely.
+
+    Found by a simulation, and reproduced: `registered` read and update
+    with `{"customer_id": "$user_id"}`, and `registered` create with no
+    row_filter. Any signed-in user then created an order naming another
+    customer's id, and it appeared in that customer's list. Each rule is
+    reasonable alone; a row filter on the create rule refuses it (403).
+
+    Warned for an allow of create whose principal is the filtered rule's
+    own, or everyone (`registered`, `public`). A create given to another
+    role is left alone: staff entering rows for customers is the usual
+    reason, as is an `on_behalf` rule. `owner_id` on a collection that
+    declares it is left alone too: the server fills it in and refuses a
+    create naming somebody else (docs/permissions-model.md, "Who owns a
+    record you create"); when the schema is not known, `owner_id` is given
+    the benefit of the doubt. A filter on a field the collection does not
+    have is the row_filter field check's to report, not this one's."""
+    filtered: dict[str, list[tuple[int, PermissionRule, str, str]]] = {}
+    for index, rule in enumerate(policy.parsed):
+        if rule is None or rule.effect != "allow" or not rule.collection or rule.object_id:
+            continue
+        if not any(action in rule.actions for action in _FILTERED_ACTIONS) and "*" not in rule.actions:
+            continue
+        known = policy.fields_of(rule.collection)
+        for name, variable in _ownership_filters(rule).items():
+            if known is None or name in known:
+                filtered.setdefault(rule.collection, []).append((index, rule, name, variable))
+    out: list[dict[str, Any]] = []
+    for index, rule in policy.ours():
+        if rule.effect != "allow" or rule.object_id or rule.on_behalf \
+                or not ("create" in rule.actions or "*" in rule.actions):
+            continue
+        told: set[str] = set()
+        for other_index, other, name, variable in filtered.get(rule.collection or "", ()):
+            if name in rule.row_filter or name in told:
+                continue
+            if rule.principal != other.principal and rule.principal not in _BROAD_PRINCIPALS:
+                continue
+            if name == "owner_id":
+                declared = (policy.declared_fields or {}).get(rule.collection)
+                if policy.declared_fields is None or (declared and "owner_id" in declared):
+                    continue
+            told.add(name)
+            who = _BROAD_PRINCIPALS.get(rule.principal, f"anyone who is {rule.principal}")
+            acts = _join_words([a for a in _FILTERED_ACTIONS if a in other.actions or "*" in other.actions])
+            row_filter = json.dumps({**rule.row_filter, name: variable})
+            out.append(policy.warn(
+                index, "row_filter",
+                f"rule {index} lets {rule.principal} create rows in {rule.collection} with any {name}, "
+                f"but rule {other_index} limits {acts} to rows whose {name} is the caller's own",
+                f"{who} can create a row in {rule.collection} that names another user in {name}; "
+                f"it then appears among that user's rows, because rule {other_index} decides whose "
+                f"row it is by {name} and rule {index} does not check {name} on create",
+                f'add "row_filter": {row_filter} to rule {index}, so a create is refused unless '
+                f"{name} is the caller's own ({variable})"))
+    return out
+
+
+# One function per rule-level warning: (policy) -> warnings. To warn about
+# something new, write the function and add it here; the save answer,
+# GET /permissions/status and the startup log all read this list through
+# policy_warnings. Order is the order within one rule's warnings.
+_POLICY_RULE_CHECKS = (
+    _warn_duplicate_rules,
+    _warn_broad_writes,
+    _warn_user_object_rules,
+    _warn_missing_collections,
+    _warn_row_filter_fields,
+    _warn_create_outside_row_filter,
+)
+
+
 def policy_warnings(
     payload: Any,
     *,
     collections: Collection[str] | None = None,
     held_roles: Collection[str] | None = None,
     exempt: Collection[str] = (),
+    declared_fields: Mapping[str, Collection[str]] | None = None,
+    stored_fields: Mapping[str, Collection[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """The warnings for a policy payload; changes and refuses nothing.
 
@@ -1042,8 +1275,14 @@ def policy_warnings(
     collection_names, plus any the caller trusts); None skips the missing
     collection check. `held_roles` are the roles users hold (identity users);
     None skips the role check. `exempt` holds canonical_rule_keys of rules
-    never warned about (the starter policy's). A payload the engine cannot read gives none:
-    the save check and the invalid-policy alert already speak for it.
+    never warned about (the starter policy's). `declared_fields` maps a
+    collection to the fields its schema declares and `stored_fields` to the
+    columns its records file holds; None skips the row_filter field check.
+    A payload the engine cannot read gives none: the save check and the
+    invalid-policy alert already speak for it.
+
+    Each check is one function in _POLICY_RULE_CHECKS, and each sees the
+    whole policy, so a check may compare rules with each other.
     """
     if not isinstance(payload, Mapping) or not isinstance(payload.get("rules", []), list):
         return []
@@ -1051,7 +1290,6 @@ def policy_warnings(
         policy_from_dict(payload)
     except (ValueError, TypeError):
         return []
-    warnings: list[dict[str, Any]] = []
     rules = payload.get("rules", [])
     parsed: list[PermissionRule | None] = []
     for rule in rules:
@@ -1059,60 +1297,18 @@ def policy_warnings(
             parsed.append(rule_from_dict(rule))
         except (ValueError, TypeError):
             parsed.append(None)
-    shipped = {i for i, rule in enumerate(parsed) if rule is not None and rule.package}
-    shipped_collections = {parsed[i].collection for i in shipped if parsed[i].collection}
-
-    seen: dict[str, int] = {}
-    for index, rule in enumerate(parsed):
-        if rule is None or index in shipped:
-            continue
-        key = canonical_rule_key(rules[index])
-        if key in exempt:  # the starter policy's own rules: deliberate, and every fresh box has them
-            continue
-        if key in seen:
-            warnings.append(_warning(
-                index, rules[index], "", f"rule {index} is the same as rule {seen[key]}",
-                f"rule {index} is the same as rule {seen[key]}; it adds nothing and decides nothing",
-                f"remove rule {index} and save the policy"))
-        elif key is not None:
-            seen[key] = index
-        if (rule.effect == "allow" and rule.collection and not rule.object_id and not rule.row_filter
-                and rule.principal in _BROAD_PRINCIPALS):
-            wanted = [a for a in _WRITE_ACTIONS if a in rule.actions or "*" in rule.actions]
-            if wanted:
-                who = _BROAD_PRINCIPALS[rule.principal]
-                what = _join_words([f"{_WRITE_PHRASES[a]} {rule.collection}" for a in wanted])
-                warnings.append(_warning(
-                    index, rules[index], "",
-                    f"{rule.principal} may {_join_words(wanted)} in {rule.collection} with no row_filter",
-                    f"{who} can {what}; the rule has no row_filter",
-                    _ROW_FILTER_FIX))
-        user_object = parse_user_object_id(rule.object_id) if rule.object_id else None
-        if rule.effect == "allow" and user_object is not None \
-                and rule.principal != f"user:{user_object[0]}":
-            # The rule an operator writes to share a user object, and which
-            # no route honours (docs/user-object-sharing.md): it saved
-            # cleanly and nothing happened, with nothing to say why.
-            warnings.append(_warning(
-                index, rules[index], "object_id",
-                f"object_id {rule.object_id!r} is a user object; a policy rule does not share one",
-                f"{rule.object_id!r} still answers everyone but user {user_object[0]} and the operator "
-                "404 on every route; this rule opens it to nobody",
-                f"share it by user id instead (its owner or the operator): "
-                f"PUT /objects/{rule.object_id}?shares=true -- docs/user-object-sharing.md"))
-        if collections is not None and rule.collection and rule.collection not in collections \
-                and rule.collection not in shipped_collections:
-            close = difflib.get_close_matches(rule.collection, sorted(collections), n=1, cutoff=0.6)
-            fix = ("check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
-                   + " -- a collection created later is matched once it exists")
-            protects = "protects nothing" if rule.effect == "deny" else "grants nothing yet"
-            warnings.append(_warning(
-                index, rules[index], "collection",
-                f"collection {rule.collection!r} does not exist (no schema, no records, no object)",
-                f"no collection named {rule.collection!r} exists yet, so this {rule.effect} {protects}", fix))
+    shipped = frozenset(i for i, rule in enumerate(parsed) if rule is not None and rule.package)
+    under_check = _PolicyUnderCheck(
+        payload=payload, rules=rules, parsed=parsed, shipped=shipped, exempt=exempt,
+        collections=collections, held_roles=held_roles,
+        declared_fields=declared_fields, stored_fields=stored_fields)
+    warnings: list[dict[str, Any]] = []
+    for check in _POLICY_RULE_CHECKS:
+        warnings.extend(check(under_check))
+    warnings.sort(key=lambda warning: warning["index"])  # stable: a rule's warnings stay in check order
 
     if held_roles is not None:
-        warnings.extend(_role_warnings(payload, parsed, rules, shipped, held_roles))
+        warnings.extend(_role_warnings(payload, parsed, rules, set(shipped), held_roles))
     return warnings
 
 

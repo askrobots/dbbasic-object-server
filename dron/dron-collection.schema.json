@@ -37,8 +37,15 @@
         "append"
       ]
     },
+    "additional_fields": {
+      "description": "What a create or update may do with a field this schema does not declare. \"allow\" (default): it is stored, unchecked, as a new column on every record. \"refuse\": the write is refused, naming the field, for every writer. Use \"refuse\" for a collection people outside your staff write to, so nobody adds a field of their own. Example: \"additional_fields\": \"refuse\".",
+      "enum": [
+        "allow",
+        "refuse"
+      ]
+    },
     "fields": {
-      "description": "The collection's fields, in display order. Every record has an id; declare {\"name\": \"id\"} first by convention. A field not declared here can still be stored but is unchecked.",
+      "description": "The collection's fields, in display order. Every record has an id; declare {\"name\": \"id\"} first by convention. A field not declared here can still be stored but is unchecked, unless additional_fields is \"refuse\".",
       "type": "array",
       "items": {
         "$ref": "#/$defs/field"

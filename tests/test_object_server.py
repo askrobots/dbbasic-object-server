@@ -5982,6 +5982,10 @@ def test_schema_put_writes_manual_schema(tmp_path, monkeypatch):
     detail_status, _, detail_payload = request("/schemas/invoices", headers=auth_headers())
 
     assert status == 200
+    # Saved as written; the answer also says that nobody holds the role
+    # `sales` yet (tests/test_config_warnings.py).
+    [warning] = payload.pop("warnings")
+    assert warning["field"] == "margin" and "the role 'sales'" in warning["message"]
     assert payload == {
         "status": "ok",
         "message": "Schema updated to version 1",

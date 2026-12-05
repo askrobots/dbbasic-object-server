@@ -8,6 +8,7 @@ tables and forms at. Records live in
 from __future__ import annotations
 
 import csv
+import difflib
 import hashlib
 import hmac
 import io
@@ -3451,6 +3452,14 @@ def _physical_header(path: Path) -> list[str] | None:
             return None
 
 
+def stored_field_names(collection: str, *, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[str]:
+    """The columns the collection's records file holds today, from its header
+    line alone (no row is read); [] when there is no file yet. The storage
+    column `_op` is not a field and is left out."""
+    header = _physical_header(collection_records_file(collection, base_dir=base_dir))
+    return [name for name in header or [] if name != OP_FIELD]
+
+
 def _write_collection_records(
     collection: str,
     path: Path,
@@ -5902,6 +5911,7 @@ def _validate_record_against_schema(
     fields = _schema_fields(collection, base_dir=base_dir, roots=roots)
     if not fields:
         return
+    _refuse_undeclared_fields(collection, fields, submitted_fields, base_dir=base_dir, roots=roots)
 
     for field in fields:
         name = field["name"]
@@ -5930,6 +5940,44 @@ def _validate_record_against_schema(
         _validate_field_relation(field, value, base_dir=base_dir)
 
     _check_required_when(fields, record, collection=collection, base_dir=base_dir, roots=roots)
+
+
+def _refuse_undeclared_fields(
+    collection: str,
+    fields: list[dict[str, Any]],
+    submitted_fields: frozenset[str],
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+) -> None:
+    """Schema `additional_fields: "refuse"`: a create or update that names a
+    field the schema does not declare is refused, for every writer.
+
+    Opt-in. Without the key a schema is loose, as it always was: a field it
+    does not declare is stored, unchecked, as a new column on every row.
+    Packages, imports and tests rely on that (object_schemas says "records
+    accept undeclared columns"), so refusing by default would break boxes
+    that work. A collection that takes writes from people it does not trust
+    with its shape (a customer sent `"is_admin": true` with an order, and it
+    was stored) declares the key. Only the keys this write SENT are judged:
+    columns already stored are left alone, and an update that does not name
+    them goes through."""
+    try:
+        schema = object_schemas.get_schema(collection, base_dir=base_dir, roots=roots)
+    except object_schemas.SchemaNotFoundError:
+        return
+    if schema.get("additional_fields") != object_schemas.ADDITIONAL_FIELDS_REFUSE:
+        return
+    declared = {field["name"] for field in fields} | {"id"}
+    undeclared = sorted(submitted_fields - declared)
+    if not undeclared:
+        return
+    name = undeclared[0]
+    close = difflib.get_close_matches(name, sorted(declared), n=1, cutoff=0.6)
+    raise InvalidRecordPayloadError(
+        f"Record field '{name}' is not a field of {collection}, and its schema refuses "
+        f'undeclared fields ("additional_fields": "refuse")'
+        + (f"; did you mean '{close[0]}'?" if close else ""))
 
 
 def _check_field_storable(record: dict[str, Any]) -> None:

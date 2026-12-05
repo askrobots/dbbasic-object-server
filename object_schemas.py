@@ -17,7 +17,7 @@ import threading
 import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 import object_collections
 import object_computed
@@ -38,6 +38,12 @@ _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 STORAGE_CLASSIC = "classic"
 STORAGE_APPEND = "append"
 VALID_STORAGE_MODES = frozenset({STORAGE_CLASSIC, STORAGE_APPEND})
+# What a write may do with a field the schema does not declare. "allow" (the
+# default, and what every schema meant before the key existed): it is stored
+# unchecked, as a new column. "refuse": the write is refused (object_records).
+ADDITIONAL_FIELDS_ALLOW = "allow"
+ADDITIONAL_FIELDS_REFUSE = "refuse"
+ADDITIONAL_FIELDS_MODES = (ADDITIONAL_FIELDS_ALLOW, ADDITIONAL_FIELDS_REFUSE)
 
 # Module-level cache for parsed+normalized manual schemas.
 #
@@ -116,6 +122,21 @@ def list_schemas(
         else _schema_summary(name, _derived_schema(name), source="derived")
         for name in sorted(collection_names | manual_names)
     ]
+    return schemas
+
+
+def list_manual_schemas(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """Every schema file on the box, normalized, by name. One that cannot be
+    read is left out (get_schema reports it to whoever asks for it by name)."""
+    base = Path(base_dir)
+    schemas = []
+    for name in _iter_manual_schema_names(base):
+        try:
+            schema = _load_manual_schema(name, base_dir=base)
+        except (OSError, ValueError):
+            continue
+        if schema is not None:
+            schemas.append(schema)
     return schemas
 
 
@@ -452,6 +473,15 @@ def _normalize_schema(
                 f"Schema storage must be one of {sorted(VALID_STORAGE_MODES)}: {schema}"
             )
         normalized["storage"] = storage
+    if "additional_fields" in payload:
+        # Interpreted, and a gate (object_records refuses a write naming an
+        # undeclared field), so anything but the two words is an error: a
+        # misspelt "refused" must not load as "allow".
+        additional = payload["additional_fields"]
+        if additional not in ADDITIONAL_FIELDS_MODES:
+            raise ValueError(
+                f'Schema additional_fields must be "allow" or "refuse", not {additional!r}: {schema}')
+        normalized["additional_fields"] = additional
     if "unique" in payload:
         unique = _normalize_unique(payload["unique"], schema=schema, fields=fields)
         if unique:
@@ -536,6 +566,7 @@ def _normalize_schema(
 
 DECLARED_ROOT_KEYS = frozenset({
     "$schema", "name", "collection", "title", "description", "version", "storage",
+    "additional_fields",
     "fields", "unique", "locked_when", "locked_checks", "subject_exempt", "permissions",
     "ui", "layout", "views", "forms", "search", "table", "diagram", "validation",
     "flow", "blocks", "capabilities", "hooks",
@@ -1437,6 +1468,117 @@ def _check_field_permissions(permissions: Any, *, where: str) -> None:
                 raise ValueError(f"{here}: a principal must be non-empty text, in {value!r}")
         else:
             _check_access_level(value, where=here)
+
+
+# --- warnings: a schema that saves and works, but probably not as meant ----------
+#
+# The schema's half of object_permissions.policy_warnings, and the same
+# contract: a warning refuses nothing and changes nothing. It is returned in
+# the PUT /schemas answer ("warnings") and listed for every schema file in
+# GET /permissions/status ("schemas.warnings") and the startup log. Each
+# check is one function in _SCHEMA_CHECKS; to warn about something new,
+# write the function and add it there.
+
+
+def _schema_warning(schema: Mapping[str, Any], field: str | None, key: str,
+                    message: str, today: str, fix: str) -> dict[str, Any]:
+    return {"collection": schema.get("name"), "field": field, "key": key, "message": message,
+            "today": today, "fix": fix, "serious": False, "kind": "warning"}
+
+
+def _warn_field_permission_roles(schema: Mapping[str, Any], *, known_roles: Collection[str] | None,
+                                 stored_fields: Collection[str] | None) -> list[dict[str, Any]]:
+    """A role in a field's `permissions` that nobody holds and nothing else
+    names. Found by a simulation: `"edit": ["role:owner", "role:employe"]`
+    saved without a word and the employee lost the field, with a 403 that
+    could not say why. The policy has warned about the same mistake in a
+    rule since its warnings were written; a schema did not."""
+    if known_roles is None:
+        return []
+    import object_field_permissions  # it imports this module, so not at the top
+
+    out: list[dict[str, Any]] = []
+    for field in schema.get("fields") or []:
+        if not isinstance(field, Mapping) or field.get("permissions") is None:
+            continue
+        name = str(field.get("name", ""))
+        try:
+            entries = object_field_permissions.permission_entries(field["permissions"], field_name=name)
+        except ValueError:
+            continue  # unreadable: the write path refuses it, by name, on its own
+        seen: set[str] = set()
+        for principal, access in entries:
+            role = principal.removeprefix("role:")
+            if not principal.startswith("role:") or role in known_roles or role in seen:
+                continue
+            seen.add(role)
+            close = difflib.get_close_matches(role, sorted(set(known_roles) | {"default"}), n=1, cutoff=0.6)
+            out.append(_schema_warning(
+                schema, name, "permissions",
+                f"field {name!r} gives {access!r} to the role {role!r}, which no user holds and "
+                "the policy does not name",
+                f"nobody is {role!r}, so this entry applies to nobody; whoever it was meant for "
+                f"gets the field's default access to {name!r} instead",
+                "check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
+                + ", or give the role to a user"))
+    return out
+
+
+def _warn_undeclared_stored_fields(schema: Mapping[str, Any], *, known_roles: Collection[str] | None,
+                                   stored_fields: Collection[str] | None) -> list[dict[str, Any]]:
+    """Columns the records file holds that the schema does not declare.
+    Found by a simulation: a customer sent `"is_admin": true` with an order;
+    it was stored and every other row gained an empty `is_admin`. A schema
+    is loose by design (a field not declared can still be stored, and
+    packages and imports rely on it), so nothing is refused unless the
+    schema says `"additional_fields": "refuse"`; this says what is there."""
+    declared = {field.get("name") for field in schema.get("fields") or [] if isinstance(field, Mapping)}
+    if stored_fields is None or not declared:
+        return []
+    extra = sorted(set(stored_fields) - declared - _UNDECLARED_BY_DESIGN)
+    if not extra:
+        return []
+    refusing = schema.get("additional_fields") == ADDITIONAL_FIELDS_REFUSE
+    return [_schema_warning(
+        schema, None, "fields",
+        f"{schema.get('name')} records hold {len(extra)} field(s) the schema does not declare: "
+        + ", ".join(extra[:12]) + (" ..." if len(extra) > 12 else ""),
+        "every row carries these columns, and the schema checks nothing about them: no type, no "
+        "validation, no field permissions"
+        + ("; new writes naming them are refused (additional_fields is \"refuse\")" if refusing
+           else "; anyone who may write a record may set them, or add another"),
+        "declare the fields you want in the schema"
+        + ("" if refusing else '; to refuse a write that names an undeclared field, add '
+                               '"additional_fields": "refuse" to the schema')
+        + " -- columns already stored stay until they are removed")]
+
+
+# `id` every record has; `extra` is the JSON column `store: extra` fields live in.
+_UNDECLARED_BY_DESIGN = frozenset({"id", "extra"})
+
+_SCHEMA_CHECKS = (
+    _warn_field_permission_roles,
+    _warn_undeclared_stored_fields,
+)
+
+
+def schema_warnings(
+    schema: Any,
+    *,
+    known_roles: Collection[str] | None = None,
+    stored_fields: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    """The warnings for one (normalized) schema; changes and refuses nothing.
+
+    `known_roles` are the roles some user holds or the policy names; None
+    skips the role check. `stored_fields` are the columns the collection's
+    records file holds; None skips the undeclared-field check."""
+    if not isinstance(schema, Mapping):
+        return []
+    warnings: list[dict[str, Any]] = []
+    for check in _SCHEMA_CHECKS:
+        warnings.extend(check(schema, known_roles=known_roles, stored_fields=stored_fields))
+    return warnings
 
 
 def _check_guard_variables(transitions: Any, *, where: str) -> None:

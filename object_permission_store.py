@@ -319,8 +319,8 @@ def stored_rule_payloads(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[Any]:
 def policy_warnings(payload: Any, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
     """The warnings (object_permissions.policy_warnings) for `payload`, with
     what this box holds as context: the collections that exist (a schema, a
-    records file, an object; plus the starter policy's own) and the roles its
-    users hold. A context that cannot be read skips the check that needs it.
+    records file, an object; plus the starter policy's own), the roles its
+    users hold, and each schema's fields (collection_fields). A context that cannot be read skips the check that needs it.
     Report only; never raises."""
     collections = None
     held_roles = None
@@ -338,11 +338,100 @@ def policy_warnings(payload: Any, base_dir: Path | str = DEFAULT_DATA_DIR) -> li
                       for role in user.get("roles") or ()}
     except Exception:  # noqa: BLE001
         held_roles = None
+    declared_fields, stored_fields = collection_fields(base_dir)
     try:
         exempt = {object_permissions.canonical_rule_key(rule) for rule in starter_policy_payload()["rules"]}
         return object_permissions.policy_warnings(
-            payload, collections=collections, held_roles=held_roles, exempt=exempt)
+            payload, collections=collections, held_roles=held_roles, exempt=exempt,
+            declared_fields=declared_fields, stored_fields=stored_fields)
     except Exception:  # noqa: BLE001 -- a report must never take a route down
+        return []
+
+
+def collection_fields(
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> tuple[dict[str, set[str]] | None, dict[str, set[str]] | None]:
+    """(declared, stored): for each collection with a schema file, the field
+    names the schema declares and the columns its records file holds (its
+    header line; the file's rows are not read). (None, None) when that
+    cannot be read, which skips the checks that need it. Never raises."""
+    try:
+        import object_records  # late: both import this module's neighbours
+        import object_schemas
+
+        declared: dict[str, set[str]] = {}
+        stored: dict[str, set[str]] = {}
+        for summary in object_schemas.list_manual_schemas(base_dir=base_dir):
+            name = summary["name"]
+            declared[name] = {field["name"] for field in summary.get("fields") or []
+                              if isinstance(field, dict) and isinstance(field.get("name"), str)}
+            stored[name] = set(object_records.stored_field_names(name, base_dir=base_dir))
+        return declared, stored
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def known_roles(base_dir: Path | str = DEFAULT_DATA_DIR) -> set[str] | None:
+    """Every role this box gives a meaning to: one an identity user holds,
+    or one the policy in force declares, assigns, treats as admin or names
+    in a rule. None when neither can be read. Never raises."""
+    roles: set[str] = set()
+    read_any = False
+    try:
+        import object_identity
+
+        roles |= {role for user in object_identity.list_users(base_dir=base_dir)
+                  for role in user.get("roles") or ()}
+        read_any = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        policy = load_policy(base_dir)
+        roles |= set(policy.roles) | set(policy.admin_roles)
+        roles |= {role for held in policy.user_roles.values() for role in held}
+        roles |= {rule.principal.removeprefix("role:") for rule in policy.rules
+                  if rule.principal.startswith("role:")}
+        read_any = True
+    except Exception:  # noqa: BLE001
+        pass
+    return roles if read_any else None
+
+
+def schema_warnings(schema: Any, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """The warnings (object_schemas.schema_warnings) for one schema, with
+    what this box holds as context: the roles it knows (known_roles) and the
+    columns the collection's records file holds. Report only; never raises."""
+    try:
+        import object_records
+        import object_schemas
+
+        stored = None
+        try:
+            stored = object_records.stored_field_names(str(schema.get("name")), base_dir=base_dir)
+        except Exception:  # noqa: BLE001
+            stored = None
+        return object_schemas.schema_warnings(
+            schema, known_roles=known_roles(base_dir), stored_fields=stored)
+    except Exception:  # noqa: BLE001 -- a report must never take a route down
+        return []
+
+
+def stored_schema_warnings(base_dir: Path | str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
+    """schema_warnings for every schema file on the box, by collection name."""
+    try:
+        import object_records
+        import object_schemas
+
+        roles = known_roles(base_dir)
+        out: list[dict[str, Any]] = []
+        for schema in object_schemas.list_manual_schemas(base_dir=base_dir):
+            try:
+                stored = object_records.stored_field_names(schema["name"], base_dir=base_dir)
+            except Exception:  # noqa: BLE001
+                stored = None
+            out.extend(object_schemas.schema_warnings(schema, known_roles=roles, stored_fields=stored))
+        return out
+    except Exception:  # noqa: BLE001
         return []
 
 
