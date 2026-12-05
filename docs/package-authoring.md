@@ -1934,6 +1934,15 @@ a URL at the renderer. A package ships both as seed files.
 | `priority` | an integer; the lowest wins, and a tie goes to the pattern with more literal segments |
 | `host` | optional; the row applies to that host only |
 
+A route can also point at your own object instead of `site_view_render`. The
+caller then needs a permission on that object that depends on the HTTP
+method: `execute` for `GET` and `POST`, `update` for `PUT`, `delete` for
+`DELETE`. A routed `PUT` calls the object's `PUT` method; it never replaces
+the object's source (that is `PUT /objects/{id}?source=true` and needs
+`source`). If your page saves with `PUT`, your users need `update` on the
+object, or switch the form to `POST`. See
+[site-routing.md](site-routing.md).
+
 ```text
 id	pattern	object_id	priority
 route_deals	/deals	site_view_render	20

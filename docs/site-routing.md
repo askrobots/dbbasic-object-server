@@ -57,6 +57,12 @@ plan, and what the public server has grown since:
   and correlation ids all apply. Publishing a page is two audited steps:
   create the object, grant `execute` to `public` (or whichever principal).
   A file appearing on disk never silently becomes public under enforcement.
+  Every routed method runs the object's method of the same name, and the
+  permission it needs follows the HTTP method: `GET` and `POST` need
+  `execute`, `PUT` needs `update`, `DELETE` needs `delete`. A routed `PUT`
+  never writes the object's source; only `PUT /objects/{id}?source=true`
+  does, and that needs `source`. So an app whose form saves with `PUT`
+  through a route must grant its users `update`, not only `execute`.
   A user object (`u_<id>_<name>`) behind a route answers each caller
   exactly what `/objects/{id}` does: its owner and the operator run it, a
   user the owner [shared it with](user-object-sharing.md) runs the methods
