@@ -129,6 +129,11 @@ refused when `replication/state.json` cannot be read, since whether the box
 is fenced cannot be told. (a1be1bc, 3e25cd4, 9458368) The attention
 item now goes away when a fence or rejoin ends the hold, too. (e3a684b)
 
+A restore with `prune_extra` on a fenced box or a follower is now refused
+before it changes anything. It used to delete the files missing from the
+backup that it met before the first replicated collection (extra object
+files, lock files) and only then refuse. (eea89b5, 4fa9ac5)
+
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
 On a replication follower the daemon now does the pulling: run
