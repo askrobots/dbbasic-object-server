@@ -54,7 +54,7 @@ trap 'on_signal -INT 130' INT
 trap 'on_signal -TERM 143' TERM
 trap 'on_signal -HUP 129' HUP
 
-mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null; }
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }   # GNU form first: GNU "stat -f" prints filesystem details to stdout before failing, which garbles the age
 
 # Is the lock stale? A pid that is gone, or no pid file at all in a directory
 # older than HEAVY_LOCK_STALE_EMPTY seconds (a holder that died before writing it).
