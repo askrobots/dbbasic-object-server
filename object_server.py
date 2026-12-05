@@ -12944,8 +12944,11 @@ async def _gated_create(
     # 5: field permissions on what the client sent: an owner_id stamped at
     # step 2 is the server's write, and a schema that makes owner_id
     # server-only (thread_comments) must not refuse it.
+    # `creating`: a field that declares set_on_create may be sent here by
+    # a caller for whom it is `read`. This is the only caller that says so.
     if permission_check["enforced"] and await _refuse_denied_fields(
-        out, collection, sent_fields, permission_check=permission_check, record=record_payload
+        out, collection, sent_fields, permission_check=permission_check, record=record_payload,
+        creating=True,
     ):
         return out
 
@@ -13287,10 +13290,12 @@ async def _refuse_denied_fields(
     *,
     permission_check: dict[str, Any],
     record: dict[str, Any],
+    creating: bool = False,
 ) -> bool:
     """Field permissions on the keys a write sends (S14): the 403 with
     `denied_fields`, or a 500 when the schema cannot be read. True when a
-    refusal has been sent. Only asked under enforcement (by the caller)."""
+    refusal has been sent. Only asked under enforcement (by the caller).
+    `creating` is for _gated_create alone (S14a, `set_on_create`)."""
     try:
         denied_fields = _schema_denied_write_fields(
             collection,
@@ -13298,6 +13303,7 @@ async def _refuse_denied_fields(
             subject=permission_check["subject"],
             policy=permission_check["policy"],
             record=record,
+            creating=creating,
         )
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
@@ -17225,6 +17231,7 @@ def _schema_denied_write_fields(
     subject: object_permissions.PermissionSubject,
     policy: object_permissions.PermissionPolicy,
     record: dict[str, Any],
+    creating: bool = False,
 ) -> list[str]:
     return object_field_permissions.denied_write_fields(
         collection,
@@ -17232,6 +17239,7 @@ def _schema_denied_write_fields(
         subject=subject,
         policy=policy,
         record=record,
+        creating=creating,
         base_dir=_data_dir(),
     )
 

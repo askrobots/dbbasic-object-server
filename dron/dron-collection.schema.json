@@ -297,6 +297,10 @@
           "description": "true means a client may not write the field; the server or a trusted writer stamps it. Use for timestamps and values a person must not edit. Computed fields are read-only already.",
           "type": "boolean"
         },
+        "set_on_create": {
+          "description": "true means whoever may create the record may set this field while creating it, even when the field's permissions make it read for them; after the create the permissions decide who may change it, as usual. For a value a customer enters once and only staff may change later (a deposit, a requested date). Needs permissions that make the field read for somebody, such as {\"edit\": [\"role:staff\"], \"default\": \"read\"}; refused on a computed or read-only field and on a field with transitions. A principal the field is hidden from still cannot set it.",
+          "type": "boolean"
+        },
         "relation": {
           "description": "Makes the field a validated pointer to a record of another collection: a write must name an id that exists there. No joins, no cascades. A bare string is shorthand for {\"collection\": ...}.",
           "oneOf": [
@@ -657,6 +661,86 @@
               }
             }
           }
+        },
+        {
+          "description": "On a date, datetime or timestamp field min and max are date bounds; on any other field they are numbers.",
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "date",
+                  "datetime",
+                  "timestamp"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "validation": {
+                "properties": {
+                  "min": {
+                    "$ref": "#/$defs/dateBound"
+                  },
+                  "max": {
+                    "$ref": "#/$defs/dateBound"
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "validation": {
+                "properties": {
+                  "min": {
+                    "$ref": "#/$defs/numericBound"
+                  },
+                  "max": {
+                    "$ref": "#/$defs/numericBound"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "set_on_create needs permissions to fall back on after the create, and cannot sit on a field nobody may send (computed, read-only) or on a state field with transitions.",
+          "if": {
+            "required": [
+              "set_on_create"
+            ],
+            "properties": {
+              "set_on_create": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "permissions"
+            ],
+            "properties": {
+              "type": {
+                "not": {
+                  "const": "computed"
+                }
+              },
+              "read_only": {
+                "not": {
+                  "const": true
+                }
+              }
+            },
+            "not": {
+              "required": [
+                "transitions"
+              ]
+            }
+          }
         }
       ]
     },
@@ -682,12 +766,26 @@
           "format": "regex"
         },
         "min": {
-          "description": "Inclusive lower bound, numeric fields. min: 1 admits 1 and refuses 0. For whole-number counts. Example: 1.",
-          "$ref": "#/$defs/numericBound"
+          "description": "Inclusive lower bound. On a numeric field, a number: min: 1 admits 1 and refuses 0. On a date or datetime field, a day: \"2026-01-31\", or \"today\", \"today+N\", \"today-N\" (N whole days). \"today\" is the server's UTC date; a bound relative to today is asked of a create and of an update that changes the value, never of a stored value left as it was. Example: \"today\" on a pickup date refuses a date in the past.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/numericBound"
+            },
+            {
+              "$ref": "#/$defs/dateBound"
+            }
+          ]
         },
         "max": {
-          "description": "Inclusive upper bound, numeric fields.",
-          "$ref": "#/$defs/numericBound"
+          "description": "Inclusive upper bound: a number on a numeric field, a day on a date or datetime field (see min). Example: \"today+90\" refuses a booking more than 90 days ahead; 100000 caps an amount.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/numericBound"
+            },
+            {
+              "$ref": "#/$defs/dateBound"
+            }
+          ]
         },
         "exclusive_min": {
           "description": "Strict lower bound: the value must be greater than this, compared exactly (decimal, not float). exclusive_min: 0 says \"greater than zero\" and admits 0.0000001. Numeric fields only. Example: 0.",
@@ -999,6 +1097,12 @@
           "pattern": "^\\s*[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][+-]?[0-9]+)?\\s*$"
         }
       ]
+    },
+    "dateBound": {
+      "title": "Date bound",
+      "description": "A day a date may not pass: fixed (\"2026-01-31\"), or relative to the day of the write (\"today\", \"today+1\", \"today-30\"; whole days, 1 to 9999, no spaces). today is the server clock's UTC date. A datetime value is compared by its UTC day.",
+      "type": "string",
+      "pattern": "^(today([+-][1-9][0-9]{0,3})?|[0-9]{4}-[0-9]{2}-[0-9]{2})$"
     }
   }
 }

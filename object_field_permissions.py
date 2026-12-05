@@ -188,8 +188,21 @@ def denied_write_fields(
     base_dir: Path | str = DEFAULT_DATA_DIR,
     roots: Iterable[Path] | None = None,
     allow_id: bool = True,
+    creating: bool = False,
 ) -> list[str]:
-    """Return submitted schema fields that are not editable by ``subject``."""
+    """Return submitted schema fields that are not editable by ``subject``.
+
+    ``creating`` is True only for the write that creates the record. A
+    field that declares ``"set_on_create": true`` may then be sent by a
+    subject whose access to it is ``read``: whoever may create the record
+    sets the value once, and from then on the field's permissions answer as
+    they always did (object_schemas._normalize_set_on_create has the
+    declaration and what is refused at load). Nothing else is lifted: a
+    field hidden from the subject stays refused, a field without the flag
+    is judged as on an update, and the flag must be exactly ``True``.
+    The default is False so that a caller who does not say is held to the
+    update rule.
+    """
     fields = _schema_field_map(collection, base_dir=base_dir, roots=roots)
     if not fields:
         return []
@@ -202,8 +215,11 @@ def denied_write_fields(
         if field is None:
             continue
         access = field_access(field, subject=subject, policy=policy, record=record)
-        if access is not None and access != EDIT:
-            denied.append(name)
+        if access is None or access == EDIT:
+            continue
+        if creating is True and access == READ and field.get("set_on_create") is True:
+            continue
+        denied.append(name)
     return sorted(denied)
 
 
@@ -243,6 +259,17 @@ def _schema_field_map(
         for field in fields
         if isinstance(field, Mapping) and isinstance(field.get("name"), str)
     }
+
+
+def permission_levels(permissions: Any, *, field_name: str) -> set[str]:
+    """Every access level a field's `permissions` gives to anyone, its
+    `default` included; ValueError when it cannot be read. For the load
+    check of `set_on_create` (object_schemas._normalize_set_on_create)."""
+    entries, default = _permission_entries(permissions, field_name=field_name)
+    levels = {access for _principal, access in entries}
+    if default is not None:
+        levels.add(default)
+    return levels
 
 
 def permission_entries(permissions: Any, *, field_name: str) -> list[tuple[str, str]]:

@@ -23,7 +23,7 @@ import time
 from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -1457,6 +1457,7 @@ def update_collection_record(
             roots=roots,
             allow_read_only_submission=preserve_read_only,
             allow_computed_submission=allow_computed_submission,
+            existing=existing,
         )
         _check_field_storable(updated)
         _validate_field_transitions(
@@ -5911,7 +5912,11 @@ def _validate_record_against_schema(
     roots: Iterable[Path] | None,
     allow_read_only_submission: bool = False,
     allow_computed_submission: bool = False,
+    existing: Mapping[str, Any] | None = None,
 ) -> None:
+    """``existing`` is the stored row on an update (None on a create). It
+    decides one thing: a date bound relative to today is asked only of a
+    value this write changes (_validate_date_bounds)."""
     fields = _schema_fields(collection, base_dir=base_dir, roots=roots)
     if not fields:
         return
@@ -5940,7 +5945,10 @@ def _validate_record_against_schema(
 
         _validate_field_type(field, value)
         _validate_field_enum(field, value)
-        _validate_field_rules(field, value)
+        _validate_field_rules(
+            field, value,
+            value_is_new=existing is None or str(existing.get(name) or "") != value,
+        )
         _validate_field_relation(field, value, base_dir=base_dir)
 
     _check_required_when(fields, record, collection=collection, base_dir=base_dir, roots=roots)
@@ -6207,7 +6215,10 @@ def _validate_field_relation(
         ) from exc
 
 
-def _validate_field_rules(field: dict[str, Any], value: str) -> None:
+def _validate_field_rules(field: dict[str, Any], value: str, *, value_is_new: bool = True) -> None:
+    """``value_is_new`` is False only for an update that leaves the field's
+    stored value as it was; see _validate_date_bounds. A caller that does
+    not say is held to every rule."""
     validation = field.get("validation")
     if not isinstance(validation, dict):
         return
@@ -6231,12 +6242,15 @@ def _validate_field_rules(field: dict[str, Any], value: str) -> None:
         if not matches:
             raise InvalidRecordPayloadError(f"Record field '{name}' does not match pattern")
 
-    if "min" in validation:
-        if _parse_float(value, field_name=name) < _rule_float(validation["min"], name, "min"):
-            raise InvalidRecordPayloadError(f"Record field '{name}' is below min")
-    if "max" in validation:
-        if _parse_float(value, field_name=name) > _rule_float(validation["max"], name, "max"):
-            raise InvalidRecordPayloadError(f"Record field '{name}' is above max")
+    if str(field.get("type") or "text").lower() in object_schemas.DATE_FIELD_TYPES:
+        _validate_date_bounds(field, value, validation, value_is_new=value_is_new)
+    else:
+        if "min" in validation:
+            if _parse_float(value, field_name=name) < _rule_float(validation["min"], name, "min"):
+                raise InvalidRecordPayloadError(f"Record field '{name}' is below min")
+        if "max" in validation:
+            if _parse_float(value, field_name=name) > _rule_float(validation["max"], name, "max"):
+                raise InvalidRecordPayloadError(f"Record field '{name}' is above max")
     # Strict bounds, compared exactly (Decimal, not float): "greater than
     # zero" must refuse 0 and must admit 0.0000001. Declared strictly at
     # schema load (object_schemas._normalize_validation_declarations).
@@ -6250,6 +6264,73 @@ def _validate_field_rules(field: dict[str, Any], value: str) -> None:
             raise InvalidRecordPayloadError(
                 f"Record field '{name}' must be less than {validation['exclusive_max']}"
             )
+
+
+def _today_utc() -> date:
+    """The day a date bound calls "today": the server clock's UTC date. No
+    box has a timezone setting, and `created_at` is stamped in UTC too."""
+    return datetime.now(timezone.utc).date()
+
+
+def _validate_date_bounds(
+    field: dict[str, Any],
+    value: str,
+    validation: dict[str, Any],
+    *,
+    value_is_new: bool,
+) -> None:
+    """`validation.min` / `max` on a date, datetime or timestamp field
+    (the grammar and its reasons are above object_schemas.parse_date_bound).
+
+    Both bounds are inclusive whole days. A datetime is compared by its UTC
+    calendar day; a value with no offset is read as UTC.
+
+    A bound relative to today is asked only when ``value_is_new``: every
+    create, and an update whose stored value differs from the one it would
+    store. A pickup date that has since passed was in bounds when it was
+    written, so editing the order's other fields, or sending the whole row
+    back unchanged, is not refused for it; moving the date, even to another
+    past day, is. A fixed bound cannot be outgrown, and is asked always.
+
+    A bound that is not the grammar refuses the write (a stored schema the
+    load check never saw): a gate that cannot be read does not pass.
+    """
+    name = field["name"]
+    day: date | None = None
+    for key in ("min", "max"):
+        if key not in validation:
+            continue
+        bound = object_schemas.parse_date_bound(validation[key])
+        if bound is None:
+            raise InvalidRecordPayloadError(
+                f"Record field '{name}' validation {key} must be a day (YYYY-MM-DD), "
+                "today, today+N or today-N"
+            )
+        kind, what = bound
+        if kind == "today":
+            if not value_is_new:
+                continue
+            limit = _today_utc() + timedelta(days=what)
+            shown = f"{limit.isoformat()} ({validation[key]}, UTC)"
+        else:
+            limit = what
+            shown = limit.isoformat()
+        if day is None:
+            day = _value_day(field, value)
+        if key == "min" and day < limit:
+            raise InvalidRecordPayloadError(f"Record field '{name}' must be on or after {shown}")
+        if key == "max" and day > limit:
+            raise InvalidRecordPayloadError(f"Record field '{name}' must be on or before {shown}")
+
+
+def _value_day(field: dict[str, Any], value: str) -> date:
+    name = field["name"]
+    if str(field.get("type") or "").lower() == "date":
+        return _parse_date(value, field_name=name)
+    moment = _parse_datetime(value, field_name=name)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
+    return moment.date()
 
 
 def _exact_number(value: str, name: str) -> Decimal:

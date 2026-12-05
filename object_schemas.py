@@ -15,6 +15,7 @@ import re
 import tempfile
 import threading
 import time
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping
@@ -575,6 +576,7 @@ DECLARED_FIELD_KEYS = frozenset({
     "name", "type", "required", "label", "description", "relation", "validation",
     "default", "enum", "read_only", "ui", "layout", "permissions", "placeholder", "help",
     "store", "visible_when", "formula", "rollup", "transitions", "subject",
+    "set_on_create",
 })
 # The field types and their aliases; the engine lower-cases whatever it is
 # given and treats anything else as text. DRON spells each one way.
@@ -869,7 +871,7 @@ def check_declaration(schema: str, payload: Any) -> None:
                     '"enum": ["draft", "posted"]')
             raise ValueError(f"{where}: enum must be a list of the allowed values")
         # bool("no") is True: a flag written as text made the field required.
-        for flag in ("required", "read_only"):
+        for flag in ("required", "read_only", "set_on_create"):
             if flag in field and not isinstance(field[flag], bool):
                 raise ValueError(f"{where}: {flag} must be true or false, not {field[flag]!r}")
         validation = field.get("validation")
@@ -880,8 +882,19 @@ def check_declaration(schema: str, payload: Any) -> None:
             # The loader left these to the first write, which then refused
             # every value of the field. (exclusive_min and exclusive_max are
             # already judged when the schema is normalized.)
+            on_a_date = field_type in DATE_FIELD_TYPES
             for key in ("min", "max", "exclusive_min", "exclusive_max"):
+                if on_a_date and key in ("min", "max"):
+                    # A date field's bounds are dates (parse_date_bound).
+                    if key in validation and parse_date_bound(validation[key]) is None:
+                        raise ValueError(
+                            f"{where} validation: {_date_bound_refusal(key, validation[key])}")
+                    continue
                 if key in validation and not _is_numeric_bound(validation[key]):
+                    if key in ("min", "max") and parse_date_bound(validation[key]) is not None:
+                        raise ValueError(
+                            f"{where} validation: {key} {validation[key]!r} is a date bound and "
+                            "needs a date or datetime field")
                     raise ValueError(
                         f"{where} validation: {key} must be a number such as 1 or 2.5, "
                         f"not {validation[key]!r} (every value of the field would be refused)")
@@ -2038,8 +2051,73 @@ def _normalize_field(payload: Any, *, schema: str) -> dict[str, Any]:
             )
     if "subject" in payload:
         field["subject"] = _normalize_subject(payload["subject"], field=field, schema=schema)
+    if "set_on_create" in payload:
+        if _normalize_set_on_create(payload["set_on_create"], field=field, schema=schema):
+            field["set_on_create"] = True
 
     return field
+
+
+def _normalize_set_on_create(value: Any, *, field: dict[str, Any], schema: str) -> bool:
+    """Validate a field's ``set_on_create`` declaration.
+
+        {"name": "deposit_cents", "type": "integer", "required": true,
+         "set_on_create": true,
+         "permissions": {"edit": ["role:staff"], "default": "read"}}
+
+    Whoever may create the record may set this field while creating it;
+    afterwards the field's ``permissions`` decide who may change it, as
+    they always did. It is not a second permission system: it lifts one
+    answer of the existing one, `read`, to `edit`, for the create only
+    (object_field_permissions.denied_write_fields). Without it the field
+    could not be declared at all: field permissions apply to a create, so a
+    customer could not enter a deposit that only staff may later change, and
+    a `required` one deadlocked (must be sent, may not be sent).
+
+    This key WIDENS what a caller may write, so it is strict on every load
+    path, and anything that could be read two ways is refused:
+
+    - not exactly true or false ("yes" would otherwise read as true);
+    - on a computed or read-only field: nobody sends those, the server
+      owns them;
+    - on a field with `transitions`: a state field would be created
+      already in any state (an order born "paid"), walking round the moves
+      the map declares. It starts at its `default`.
+    - without `permissions` that make the field `read` for somebody: the
+      key would change nothing, while its author believes the field is
+      locked after the create. Nothing would be.
+
+    A principal the permissions hide the field from still cannot set it.
+    """
+    where = f"Schema field {schema}.{field['name']}"
+    if not isinstance(value, bool):
+        raise ValueError(f"{where}: 'set_on_create' must be true or false, not {value!r}")
+    if not value:
+        return False
+    if str(field.get("type") or "").lower() == "computed" or field.get("computed") or any(
+        field.get(key) for key in ("read_only", "readonly", "readOnly")
+    ):
+        raise ValueError(
+            f"{where}: 'set_on_create' on a computed or read-only field: nobody may send "
+            "that field, on create or after"
+        )
+    if "transitions" in field:
+        raise ValueError(
+            f"{where}: 'set_on_create' on a field with 'transitions' would let a record be "
+            "created already in any state; give the field a 'default' to start from instead"
+        )
+    import object_field_permissions  # it imports this module, so not at the top
+
+    levels = object_field_permissions.permission_levels(
+        field.get("permissions"), field_name=f"{schema}.{field['name']}")
+    if "read" not in levels:
+        raise ValueError(
+            f"{where}: 'set_on_create' needs 'permissions' that make the field read-only "
+            "for whoever creates the record, and name who may change it afterwards, such as "
+            '{"edit": ["role:staff"], "default": "read"}; without that the field is not '
+            "locked after the create"
+        )
+    return True
 
 
 # What a field says about the data subject a privacy export looks for
@@ -2075,6 +2153,51 @@ RELATION_REQUIRES = frozenset({"read", "update"})
 
 _NUMERIC_FIELD_TYPES = frozenset({"int", "integer", "float", "number", "currency"})
 
+# Bounds on a date. `validation.min` / `max` on a `date`, `datetime` or
+# `timestamp` field are dates, written one of two ways and no other:
+#
+#   "2026-01-31"                a fixed day, YYYY-MM-DD
+#   "today", "today+N", "today-N"   the day the write is made, moved N whole
+#                               days (N is 1 to 9999, no spaces, lower case)
+#
+# "today" is the server clock's UTC date: no box has a timezone setting, and
+# every other date the server stamps (`created_at`) is UTC already. A
+# datetime value is compared by its UTC calendar day (a value with no offset
+# is read as UTC), so a bound is always a whole day and "now", a time of day
+# or a unit other than days is refused when the schema loads. Both bounds
+# are inclusive: "after today" is "min": "today+1".
+#
+# A bound relative to today is asked only of a value the write CHANGES (every
+# create; an update whose stored value differs). Yesterday's pickup date was
+# in bounds when it was written, and an edit to another field of that order,
+# or a form that sends the whole row back, must not be refused for it. A
+# fixed bound is asked of every write, like a numeric one.
+# (object_records._validate_date_bounds.)
+DATE_FIELD_TYPES = frozenset({"date", "datetime", "timestamp"})
+_DATE_BOUND_RE = re.compile(r"today(?:([+-])([1-9][0-9]{0,3}))?|[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def parse_date_bound(value: Any) -> tuple[str, Any] | None:
+    """A date field's `min` or `max`: ("today", days offset), ("date", the
+    day), or None for anything that is not the grammar above."""
+    if not isinstance(value, str) or _DATE_BOUND_RE.fullmatch(value) is None:
+        return None
+    if value.startswith("today"):
+        if value == "today":
+            return ("today", 0)
+        return ("today", int(value[5:]))
+    try:
+        return ("date", date.fromisoformat(value))
+    except ValueError:
+        return None  # 2026-02-30
+
+
+def _date_bound_refusal(key: str, value: Any) -> str:
+    return (
+        f"{key} on a date field must be a day such as \"2026-01-31\", or today, "
+        f"today+N or today-N (whole days, UTC), not {value!r}"
+    )
+
 
 def _validation_number(value: Any, *, where: str, key: str) -> Decimal:
     """A bound as an exact Decimal: a JSON number or a numeric string, finite.
@@ -2103,6 +2226,10 @@ def _normalize_validation_declarations(
     Strict, like `unique` and `locked_when`: these are gates, so a declaration
     that cannot be enforced is an error and never "no rule".
 
+    - ``min`` / ``max`` on a date or datetime field are date bounds (see
+      `parse_date_bound`): a fixed day or today, today+N, today-N. Anything
+      else is refused, and so is a date bound on a field that is not a date.
+      Two bounds of the same kind must leave at least one day.
     - ``exclusive_min`` / ``exclusive_max`` are numbers, on a numeric field
       (a text field would refuse every write with "must be a number"), and
       together with ``min`` / ``max`` they must leave at least one value.
@@ -2117,9 +2244,30 @@ def _normalize_validation_declarations(
     where = f"Schema field {schema}.{name} validation"
     result = dict(validation)
 
+    on_a_date = str(field.get("type") or "text").lower() in DATE_FIELD_TYPES
+    date_bounds: dict[str, tuple[str, Any]] = {}
+    for key in ("min", "max"):
+        if key not in validation:
+            continue
+        parsed = parse_date_bound(validation[key])
+        if on_a_date:
+            if parsed is None:
+                raise ValueError(f"{where}: {_date_bound_refusal(key, validation[key])}")
+            date_bounds[key] = parsed
+        elif parsed is not None:
+            # Read as a number it refused every write of the field.
+            raise ValueError(
+                f"{where}: '{key}' {validation[key]!r} is a date bound and needs a "
+                "date or datetime field"
+            )
+    if len(date_bounds) == 2 and date_bounds["min"][0] == date_bounds["max"][0] and (
+        date_bounds["min"][1] > date_bounds["max"][1]
+    ):
+        raise ValueError(f"{where}: the bounds leave no value that is allowed")
+
     bounds: dict[str, Decimal] = {}
     for key in ("min", "max", "exclusive_min", "exclusive_max"):
-        if key not in validation:
+        if key not in validation or key in date_bounds:
             continue
         if key.startswith("exclusive_"):
             if str(field.get("type") or "text").lower() not in _NUMERIC_FIELD_TYPES:

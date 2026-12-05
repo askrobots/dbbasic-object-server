@@ -1276,6 +1276,62 @@ AGREE += [
 ]
 
 
+# Date bounds (validation.min / max on a date field) and set_on_create.
+_STAFF_EDIT = {"edit": ["role:staff"], "default": "read"}
+AGREE += [
+    ("collection: a date no earlier than today", "collection",
+     add_field(name="due", type="date", validation={"min": "today"}), True, True),
+    ("collection: a datetime within a window of days", "collection",
+     add_field(name="due", type="datetime", validation={"min": "today-30", "max": "today+90"}), True, True),
+    ("collection: fixed days as date bounds", "collection",
+     add_field(name="due", type="date", validation={"min": "2026-01-01", "max": "2026-12-31"}), True, True),
+    ("collection: a number as a date bound", "collection",
+     add_field(name="due", type="date", validation={"min": 5}), False, False),
+    ("collection: a date bound in capitals", "collection",
+     add_field(name="due", type="date", validation={"min": "Today"}), False, False),
+    ("collection: a date bound with spaces", "collection",
+     add_field(name="due", type="date", validation={"min": "today + 1"}), False, False),
+    ("collection: a date bound in weeks", "collection",
+     add_field(name="due", type="date", validation={"max": "today+2w"}), False, False),
+    ("collection: now as a date bound", "collection",
+     add_field(name="due", type="datetime", validation={"min": "now"}), False, False),
+    ("collection: a time of day as a date bound", "collection",
+     add_field(name="due", type="datetime", validation={"min": "2026-01-01T09:00:00Z"}), False, False),
+    ("collection: today+0", "collection",
+     add_field(name="due", type="date", validation={"min": "today+0"}), False, False),
+    ("collection: a date bound on a number", "collection", set_field(2, validation={"min": "today"}), False, False),
+    ("collection: a date bound on a text field", "collection", set_field(3, validation={"max": "2026-01-01"}), False, False),
+    ("collection: an exclusive bound on a date", "collection",
+     add_field(name="due", type="date", validation={"exclusive_min": "today"}), False, False),
+    ("collection: set_on_create with permissions to fall back on", "collection",
+     set_field(2, set_on_create=True, permissions=_STAFF_EDIT), True, True),
+    ("collection: set_on_create false", "collection", set_field(2, set_on_create=False), True, True),
+    ("collection: set_on_create as text", "collection",
+     set_field(2, set_on_create="yes", permissions=_STAFF_EDIT), False, False),
+    ("collection: set_on_create with no permissions", "collection", set_field(2, set_on_create=True), False, False),
+    ("collection: set_on_create on a read-only field", "collection",
+     set_field(2, set_on_create=True, read_only=True, permissions=_STAFF_EDIT), False, False),
+    ("collection: set_on_create on a computed field", "collection",
+     add_field(name="both", type="computed", formula="qty + 1", set_on_create=True, permissions=_STAFF_EDIT), False, False),
+    ("collection: set_on_create on a state field", "collection",
+     set_field(1, set_on_create=True, permissions=_STAFF_EDIT, transitions={"draft": ["posted"], "posted": []}), False, False),
+]
+LOADER_ONLY += [
+    ("collection: a date bound that is not a day of the calendar", "collection",
+     add_field(name="due", type="date", validation={"min": "2026-02-30"}),
+     "the pattern reads digits, not the calendar"),
+    ("collection: date bounds that leave no day", "collection",
+     add_field(name="due", type="date", validation={"min": "today+7", "max": "today"}),
+     "comparing two bounds is not expressible"),
+    ("collection: set_on_create where nobody is read", "collection",
+     set_field(2, set_on_create=True, permissions={"edit": ["role:staff"]}),
+     "which levels a permissions object gives is the engine's reading (a bare key is a role)"),
+    ("collection: set_on_create where the field is hidden from everyone", "collection",
+     set_field(2, set_on_create=True, permissions="hidden"),
+     "which levels a permissions object gives is the engine's reading"),
+]
+
+
 @pytest.mark.parametrize("label,kind,change,loader_accepts,schema_accepts", _case_params(AGREE))
 def test_the_loader_and_the_schema_agree(label, kind, change, loader_accepts, schema_accepts):
     payload = _payload(kind, change)
