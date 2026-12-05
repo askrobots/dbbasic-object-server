@@ -127,6 +127,7 @@ PINNED_TOKEN_RAW_WRITES = {
     "_touch": ({"replace"}, "dataclasses.replace, no file"),
     "issue_token": ({"replace"}, "dataclasses.replace, no file"),
     "revoke_token": ({"replace"}, "dataclasses.replace, no file"),
+    "revoke_where": ({"replace"}, "dataclasses.replace, no file (writes via _journalled_write)"),
     "_write_lock": ({"open:os"}, "the lock file"),
     "_write_rows": ({"mkstemp", "fdopen", "replace", "unlink"}, "the writer (tripwired)"),
 }
@@ -134,6 +135,7 @@ PINNED_TOKEN_RAW_WRITES = {
 PINNED_PATH_CALLERS = {
     "object_replication_journal.py:replay_into": "replay into another directory",
     "object_replication_journal.py:collection_digest": "read",
+    "object_server.py:_require_healthy_dns_names": "read: checks dns_names is intact before trusting it",
 }
 
 
