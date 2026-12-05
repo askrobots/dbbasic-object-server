@@ -114,6 +114,13 @@ answer that is not a status. The box still does not fence itself on that
 (it cannot tell a dead peer from a partition), but it names the peer and
 what failed until a probe works again. (1df7e10, 05b3a64, f38d682, c2f8838)
 
+`GET /admin/replication` and `python -m object_replication status` now show
+the peer probe: whether it is configured, its peers, when it last ran (in
+the daemon or the server) and what it found (`answered`, `fenced`,
+`unreachable`, `key_unreadable`, `auth_refused`, `refused`). The daemon
+prints the warning as a banner each time it changes. (55a5315, f189591,
+a17e2db)
+
 ### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
 
 A follower copying one large write (a 50,000-row seed is one write) slowed
