@@ -461,3 +461,92 @@ def test_the_journal_holds_only_for_a_higher_epoch(boxes):
         assert not journal.hold_for_newer_primary(primary.data, {"peer": NEW_URL, "epoch": lower})
     assert "newer_primary_seen" not in journal.read_state(primary.data)
     assert journal.hold_for_newer_primary(primary.data, {"peer": NEW_URL, "epoch": epoch + 1})
+
+
+# --- the hold covers everything that moves the epoch or replicated data (review repl-29) ---------
+
+
+def _held(primary, follower, monkeypatch, epoch=2):
+    write_note(primary, "n1")
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: _status("primary", epoch))
+    assert journal.read_state(primary.data).get("newer_primary_seen")
+
+
+def test_a_restore_while_held_changes_nothing(boxes, items, monkeypatch, tmp_path):
+    """Review w2: a restore went through on a held box, removed a note and
+    moved its epoch past the new primary's, whose probe then fenced
+    ITSELF. Now it is refused before any file changes."""
+    import object_backup
+    from test_replication_follower import files_of
+    from test_replication_promotion import ids
+
+    primary, follower = boxes
+    write_note(primary, "n0")
+    archive = tmp_path / "before.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=tmp_path / "objects",
+                                        data_dir=primary.data)
+    _held(primary, follower, monkeypatch)
+    before, epoch = files_of(primary), journal.read_state(primary.data)["epoch"]
+    with primary.active(), pytest.raises(Exception) as refused:
+        object_backup.restore_runtime_backup(archive, objects_dir=tmp_path / "objects",
+                                             data_dir=primary.data, overwrite=True)
+    assert "newer" in str(refused.value) or "epoch 2" in str(refused.value)
+    assert files_of(primary) == before and "n1" in ids(primary)
+    assert journal.read_state(primary.data)["epoch"] == epoch
+
+
+def test_the_http_restore_route_refuses_while_held(boxes, items, monkeypatch):
+    import object_server
+
+    primary, follower = boxes
+    _held(primary, follower, monkeypatch)
+    monkeypatch.setenv(object_server.PACKAGE_RESTORE_ENABLED_ENV, "true")
+    status, _h, payload = primary.call("POST", "/packages/anything/restore",
+                                       {"restore_point": "x"})
+    assert status == 409 and payload["code"] == "newer_primary_seen"
+
+
+def test_no_epoch_moves_while_held(boxes, items, monkeypatch):
+    """Every journal writer that moves the epoch refuses: bump_epoch (any
+    caller), the item-less marker path, leaving replication."""
+    primary, follower = boxes
+    _held(primary, follower, monkeypatch)
+    epoch = journal.read_state(primary.data)["epoch"]
+    with pytest.raises(journal.NewerPrimarySeenError):
+        journal.bump_epoch(primary.data, "restore")
+    view = journal._view(primary.data)
+    with journal._journal_lock(primary.data), pytest.raises(journal.NewerPrimarySeenError):
+        journal._append_locked(primary.data, view, [])
+    with pytest.raises(journal.NewerPrimarySeenError):
+        journal.leave_to_primary(primary.data)
+    with primary.active(), pytest.raises((replication.LeaveRefused,
+                                          journal.NewerPrimarySeenError)):
+        replication.leave_replication(primary.data)
+    state = journal.read_state(primary.data)
+    assert state["epoch"] == epoch and state.get("newer_primary_seen")
+
+
+def test_the_server_counts_a_held_box_as_not_the_primary(boxes, items, monkeypatch):
+    import object_server
+
+    primary, follower = boxes
+    _held(primary, follower, monkeypatch)
+    with primary.active():
+        assert object_server._replication_not_primary_here()
+        assert replication.held_for_newer_primary(primary.data)
+
+
+def test_confirm_primary_says_the_lasting_fix_is_the_peer_setting(boxes, items, monkeypatch,
+                                                                  capsys):
+    primary, follower = boxes
+    _held(primary, follower, monkeypatch)
+    with primary.active():
+        assert replication.main(["confirm-primary", "--base-dir", str(primary.data),
+                                 "--yes"]) == 0
+    said = capsys.readouterr().out
+    assert replication.PEERS_ENV in said and "next probe" in said
+    with primary.active():  # and indeed: the next probe holds again
+        replication.probe_peers(primary.data, transport=lambda peer: _status("primary", 9))
+    assert journal.read_state(primary.data)["newer_primary_seen"]["epoch"] == 9
