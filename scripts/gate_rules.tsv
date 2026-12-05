@@ -58,7 +58,6 @@ scripts/test_replication.sh	replication	the replication lane's runner
 object_logs.py	3.14t	logs and rotation
 object_ops_log.py	3.14t	ops log (lock, rotation)
 object_rate_limit.py	3.14t	rate limit (lock)
-object_server.py	3.14t	uses threads or file locks
 object_api_keys.py	3.14t	uses threads or file locks
 object_backup_schedule.py	3.14t	uses threads or file locks
 object_credentials.py	3.14t	uses threads or file locks

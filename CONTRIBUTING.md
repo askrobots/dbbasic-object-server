@@ -184,8 +184,9 @@ whole payload breaks when a key is added somewhere else). The exact paths are in
 `scripts/ci-image/`, the `Dockerfile` or `tests/conftest.py` runs every lane.
 `tests/test_gate_rules.py` checks the table: every glob must match a file that exists (so a rename
 fails the suite instead of silently turning a lane off), every top-level module that uses
-`threading`, `fcntl` or `flock` must be in the `3.14t` rules, and a path with no rule gets only the
-lanes that always run.
+`threading`, `fcntl` or `flock` must be in the `3.14t` rules (one exception, `object_server.py`,
+which changes in almost every commit: its free-threaded run is left to CI, listed in `LEFT_TO_CI`),
+and a path with no rule gets only the lanes that always run.
 
 **CI is the backstop.** GitHub runs Python 3.10 to 3.14 and 3.14t on every push
 (`.github/workflows/tests.yml`). The gate runs 3.10 here and leaves 3.11 to 3.14 (and 3.14t, when no
