@@ -196,3 +196,92 @@ def test_a_probe_that_works_again_clears_the_warning(boxes, items, monkeypatch):
         assert replication.no_peers_warning(primary.data) is None
         replication.sync_no_peers_attention(primary.data)
     assert replication.NO_PEERS_ATTENTION_ID not in items
+
+
+# --- the probe's state, where an operator looks ------------------------------------------------
+
+
+@pytest.mark.parametrize("answer, outcome", [
+    (replication.Unreachable("down"), "unreachable"),
+    (replication.Answer(401, {}, b"{}"), "auth_refused"),
+    (replication.Answer(200, {}, b"<html>"), "refused"),
+    (replication.Answer(200, {}, b'{"status": "ok", "role": "follower", "epoch": 1}'), "answered"),
+])
+def test_admin_replication_shows_the_probe_the_daemon_ran(boxes, items, monkeypatch, answer,
+                                                          outcome):
+    """The probe runs in the daemon, a process of its own: what it found is
+    kept on disk, so the server's /admin/replication (and the warning) show
+    it."""
+    import json
+    import subprocess
+    import sys
+
+    primary, follower = boxes
+    _with_peers(monkeypatch, follower.key_file)
+
+    def transport(peer):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    with primary.active():
+        replication.probe_peers(primary.data, transport=transport)
+        probe = replication.admin_status(primary.data)["probe"]
+    assert probe["configured"] and probe["peers"] == [NEW_URL]
+    assert probe["last_result"] == outcome and probe["last_run_at"]
+    # Another process (the server) sees the same.
+    with primary.active():
+        code = ("import json, object_replication as r; "
+                f"print(json.dumps(r.admin_status({str(primary.data)!r})['probe']))")
+        seen = json.loads(subprocess.run([sys.executable, "-c", code], capture_output=True,
+                                         text=True, check=True).stdout)
+        warning = json.loads(subprocess.run(
+            [sys.executable, "-c", "import json, object_replication as r; "
+             f"print(json.dumps(r.no_peers_warning({str(primary.data)!r})))"],
+            capture_output=True, text=True, check=True).stdout)
+    assert seen["last_result"] == outcome
+    assert (warning is None) == (outcome == "answered")
+
+
+def test_the_probe_block_says_when_no_probe_is_configured(boxes):
+    primary, _follower = boxes
+    with primary.active():
+        probe = replication.admin_status(primary.data)["probe"]
+    assert probe["configured"] is False and probe["last_result"] is None
+
+
+def test_a_key_file_that_cannot_be_read_is_named_in_the_probe_block(boxes, items, monkeypatch,
+                                                                    tmp_path):
+    primary, _follower = boxes
+    _with_peers(monkeypatch, tmp_path / "missing.key")
+    with primary.active():
+        replication.probe_peers(primary.data)
+        probe = replication.admin_status(primary.data)["probe"]
+    assert probe["last_result"] == "key_unreadable" and "missing.key" in probe["problem"]
+
+
+def test_the_status_command_shows_the_probe(boxes, monkeypatch, capsys):
+    primary, follower = boxes
+    _with_peers(monkeypatch, follower.key_file)
+    with primary.active():
+        replication.probe_peers(primary.data, transport=lambda peer: (_ for _ in ()).throw(
+            replication.Unreachable("down")))
+        assert replication.main(["status", "--base-dir", str(primary.data)]) == 0
+    import json
+
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["probe"]["last_result"] == "unreachable"
+    assert shown["unfenceable_warning"] and NEW_URL in shown["unfenceable_warning"]
+
+
+def test_the_daemon_prints_the_banner_once_per_change(boxes, items, capsys, monkeypatch):
+    primary, _follower = boxes
+    loop = object_daemon.DaemonLoop()
+    with primary.active():
+        object_daemon.process_peer_probe(base_dir=primary.data, loop=loop)
+        first = capsys.readouterr().err
+        object_daemon.process_peer_probe(base_dir=primary.data, loop=loop,
+                                         now=10 ** 10)  # a later pass, same warning
+        second = capsys.readouterr().err
+    assert "WARNING" in first and replication.PEERS_ENV in first
+    assert "WARNING" not in second
