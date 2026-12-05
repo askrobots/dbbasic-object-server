@@ -408,21 +408,25 @@ def test_failures_are_rate_limited_per_address_with_429(box, tmp_path, monkeypat
     status, headers, payload = probe(bearer("ddt_" + "y" * 32), client=attacker)
     assert status == 429 and payload["code"] == "device_token_rate_limited"
     assert int(headers[b"retry-after"]) >= 1
-    # Held at 429 even with the right token, until the window passes.
-    assert probe(bearer(token), client=attacker)[0] == 429
+    # A good token from the same address still works (NAT, CGNAT: one
+    # attacker must not lock out every device behind it) ...
+    assert probe(bearer(token), client=attacker)[0] == 200
+    # ... and does not reset the count: failures stay 429.
+    assert probe(bearer("ddt_" + "z" * 32), client=attacker)[0] == 429
     # Another address is not affected.
     assert probe(bearer(token), client=("198.51.100.8", 4000))[0] == 200
     # Requests without a device token are not affected either.
     assert probe([], client=attacker)[0] == 200
 
 
-def test_the_rate_limiter_fails_closed(box, tmp_path):
+def test_the_rate_limiter_fails_closed_for_failures(box, tmp_path):
     token = issued_token("den.example.net")
     (box / "ratelimit").parent.mkdir(parents=True, exist_ok=True)
     (box / "ratelimit").write_text("not a directory")
-    status, _, payload = probe(bearer(token))
+    status, _, payload = probe(bearer("ddt_" + "u" * 32))
     assert status == 429, payload
     assert runs(tmp_path) == 0
+    assert probe(bearer(token))[0] == 200
 
 
 def test_failures_are_logged_without_the_token(box, tmp_path, monkeypatch, capsys, caplog):

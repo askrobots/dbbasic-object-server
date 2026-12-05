@@ -17344,10 +17344,10 @@ def _device_token_client_ip() -> str:
     return _REQUEST_CLIENT_IP.get() or "unknown"
 
 
-def _device_token_failures(ip: str, *, record: bool) -> object_rate_limit.RateLimitResult:
-    """Look at (record=False) or count one failure against (record=True) the
-    address's device-token failure budget. Fails closed: a limiter that
-    cannot read its storage says no."""
+def _device_token_failure(ip: str) -> object_rate_limit.RateLimitResult:
+    """Count one failure against the address's device-token failure budget;
+    not allowed once it is spent. Fails closed: a limiter that cannot read
+    its storage says no."""
     limit, window = _device_token_failure_limit()
     return object_rate_limit.check_rate_limit(
         directory=_rate_limit_dir(),
@@ -17355,19 +17355,16 @@ def _device_token_failures(ip: str, *, record: bool) -> object_rate_limit.RateLi
         limit=limit,
         window_seconds=window,
         fail_closed=True,
-        record=record,
     )
 
 
 def _check_device_token_request(token: str) -> str:
-    """The request-level check: refuse at once (429) while this address is
-    over its failure limit, otherwise check the token (401 when bad). Returns
-    the device name."""
-    ip = _device_token_client_ip()
-    budget = _device_token_failures(ip, record=False)
-    if not budget.allowed:
-        _note_device_token_rate_limited(ip, object_device_tokens.presented_hash_prefix(token))
-        raise DeviceTokenRefused(429, budget.retry_after)
+    """The request-level check. Returns the device name.
+
+    The token is checked first: a good token always passes, whatever its
+    address has done (behind NAT or CGNAT one attacker must not lock out
+    every device). Only a failure counts against the address, and only a
+    failure is answered 429 once the address is over its limit."""
     return _device_token_name(token)
 
 
@@ -17383,14 +17380,25 @@ def _device_token_name(token: str) -> str:
         raise IdentityStoreUnavailable(str(exc)) from exc
     if check.name is not None:
         return check.name
+    _device_token_failed(check.reason, check.hash_prefix)
+    raise DeviceTokenRefused(401)  # not reached: _device_token_failed always raises
+
+
+def _device_token_failed(reason: str, hash_prefix: str) -> None:
+    """Log and count one failed device-token attempt, then refuse it: 401,
+    or 429 when the address is over its failure limit (or the limiter
+    cannot tell)."""
     ip = _device_token_client_ip()
+    budget = _device_token_failure(ip)
+    if not budget.allowed:
+        _note_device_token_rate_limited(ip, hash_prefix)
+        raise DeviceTokenRefused(429, budget.retry_after)
     _append_ops_auth_event(
         DEVICE_TOKEN_REFUSED_EVENT,
         identifier=ip,
         method="device_token",
-        label=f"reason={check.reason} hash={check.hash_prefix}",
+        label=f"reason={reason} hash={hash_prefix}",
     )
-    _device_token_failures(ip, record=True)
     raise DeviceTokenRefused(401)
 
 

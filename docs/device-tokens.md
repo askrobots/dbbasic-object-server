@@ -94,10 +94,12 @@ checked before any route or object runs.
 - **Failures are rate-limited per client address** (the same `_client_ip`
   objects see). After `DBBASIC_DEVICE_TOKEN_FAILURE_LIMIT` failures (default
   20) within `DBBASIC_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS` (default 900),
-  every `ddt_` request from that address is answered 429 with `Retry-After`,
-  even one with a good token, until the window has passed. Requests without
-  a device token are not affected. The limiter fails closed: if its storage
-  under `ratelimit/` cannot be used, `ddt_` requests get 429. A value that
+  every further failure from that address is answered 429 with
+  `Retry-After` until the window has passed. A good token always passes,
+  whatever its address has done: behind NAT or CGNAT one attacker must not
+  lock out every device. Requests without a device token are not affected.
+  The limiter fails closed: if its storage under `ratelimit/` cannot be
+  used, a failed attempt gets 429. A value that
   is not a positive number means the default; the limit cannot be switched
   off.
 - **Every failure is logged** as an `auth` ops row (`GET /admin/ops?kind=auth`):
