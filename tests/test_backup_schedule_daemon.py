@@ -78,7 +78,11 @@ def test_the_daemon_loop_calls_the_backup_pass():
     is the silent failure this whole file is about."""
     import inspect
 
-    assert "process_scheduled_backup(base_dir=base_dir)" in inspect.getsource(object_daemon.main)
+    # The loop body lives in _primary_passes (main calls run_passes), so a
+    # follower can skip it; tests/test_replication_daemon.py pins the order.
+    assert "process_scheduled_backup(base_dir=base_dir)" in inspect.getsource(
+        object_daemon._primary_passes)
+    assert "run_passes(" in inspect.getsource(object_daemon.main)
     assert "Backups:" in inspect.getsource(object_daemon.main)
 
 
