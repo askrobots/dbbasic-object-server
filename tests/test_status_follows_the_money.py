@@ -7,7 +7,7 @@ cancelled only by a credit note; a refund on its own gives money back and
 cancels nothing, so the invoice reopens; refunding a sale is a credit note
 plus a refund and reads refunded; a balance below zero is credit owed to
 the customer. tests/test_findings_handlers.py (M3, M4) and
-tests/test_corner_cup.py drive the same rule through the real handlers.
+tests/test_corner_cup_*.py drive the same rule through the real handlers.
 """
 
 import json
