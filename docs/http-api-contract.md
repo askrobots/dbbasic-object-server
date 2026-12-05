@@ -3448,6 +3448,12 @@ writes. The rules the server keeps:
 **Promoting a follower: the operator's steps.**
 
 1. Make sure the old primary is stopped, or cannot be reached by clients.
+   Before it is started again, give it `DBBASIC_REPLICATION_PEERS` naming the
+   new primary (and `DBBASIC_REPLICATION_PEER_KEY_FILE`), or fence it by hand
+   first: started with its old environment, nothing asks it to stand down
+   and it takes writes as a second primary. It says so at start (a
+   `replication WARNING` banner), on `GET /admin/replication`
+   (`no_peers_warning`) and with an attention item.
 2. On the follower, read its epoch (`GET /admin/replication`, `epoch`), then
    promote it:
    ```
@@ -3571,6 +3577,18 @@ primary. Every outcome is an ops event under `replication`; a fenced box
 holds an urgent attention item until it rejoins. A fenced box also refuses package
 installs, and so does a box whose `replication/state.json` cannot be read
 (whether it is fenced cannot be told).
+
+**A primary with followers and no peers.** A primary that has active
+replication keys but no `DBBASIC_REPLICATION_PEERS` cannot be fenced by
+anything, so it warns: a banner at every start naming the risk and the
+settings, `no_peers_warning` on `GET /admin/replication` (null when it does
+not hold), an urgent attention item (`replication_no_peers`, kept by the
+daemon) and one `no_peers` ops event per process. It still takes writes: it
+cannot tell a restart after a promotion from a healthy restart with a
+follower that is down, and refusing every such start would be an outage.
+Revoked keys do not count, so a box that once tried replication is quiet. A
+box that is fenced by hand on purpose sets
+`DBBASIC_REPLICATION_NO_PEERS_OK=true`.
 
 Answers (admin token, `POST`, same-origin only; any other method is `405`):
 
