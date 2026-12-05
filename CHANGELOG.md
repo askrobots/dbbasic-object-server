@@ -20,6 +20,26 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### A device can update one DNS name, and its secret never leaves the box
+
+Device tokens (`ddt_` + 32 base32 characters) let a router, ddclient or a
+small agent update exactly one DNS name for the dynamic DNS directory, and
+nothing else: a device gets an anonymous visitor's rights everywhere, and
+objects learn only `_identity["device"]["name"]`. Accepted as `Bearer` and
+as the password of HTTP Basic (what dyndns2 clients send). Only a hash is
+stored; a `ddt_` token is never tried as a session and never sent to an
+identity source, so a device secret cannot leave the box. A bad, revoked or
+garbled token is a 401 before any route or object runs, never anonymous;
+failures are limited per address (429), but a good token always passes, so
+one bad neighbour behind the same NAT cannot lock out real devices. Names
+are ASCII host names (`xn--` for international ones). `POST
+/admin/device-tokens` issues a token once (rotation revokes the old one at
+once), `GET` lists, `DELETE /admin/device-tokens/{name}` revokes: the
+operator, or a signed-in user for a name they hold (first issuer, until the
+DNS app decides ownership), up to 100 names each. See docs/device-tokens.md.
+(d47c57b, 21714b3, a27fde2, fd2519e, 3c7409c, b17c1ed, 35a0663, ff5ab03,
+3041628, 16daca6, 5825836)
+
 ### Objects can see the caller's address, and a client can't choose it behind a proxy
 
 Every object run by an HTTP request now gets `request["_client_ip"]` (`None`
