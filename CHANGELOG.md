@@ -29,7 +29,8 @@ replication harness run when the change touches their files (the rules are
 one table, `scripts/gate_rules.tsv`, and a test fails if a rule stops
 matching any file). It prints every lane it runs or skips and why, and CI's
 full Python matrix stays the backstop. A typical push goes from about 18
-minutes to about 8. See CONTRIBUTING.md, "Push gate". (0e4fc8d, e8004af)
+minutes to about 8. See CONTRIBUTING.md, "Push gate", and the routine in
+CLAUDE.md. (0e4fc8d, e8004af, b6596f4)
 
 ### Replication, step one: a journal of every write (off by default)
 
