@@ -9,7 +9,7 @@
 # If the lock is held, this waits its turn, saying who holds it every 30 s
 # (HEAVY_LOCK_REPORT seconds). A lock whose pid is gone is stale: it is taken
 # over, with a message. The lock is released when the command ends, however it
-# ends (failure, INT, TERM). The command sees HEAVY_LOCK_HELD=1, which makes
+# ends (failure, INT, TERM). The command sees HEAVY_LOCK_HELD=<this lock's path>, which makes
 # scripts/gate.sh skip taking the lock again. The exit status is the command's.
 #
 # Environment: HEAVY_LOCK_REPORT (seconds between "waiting" lines, default 30),
@@ -20,12 +20,15 @@ set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 COMMON="$(git -C "$REPO" rev-parse --git-common-dir)" || { echo "heavy_lock: not a git checkout" >&2; exit 2; }
 case "$COMMON" in /*) ;; *) COMMON="$REPO/$COMMON";; esac
-LOCK="$COMMON/gate-lock"
+LOCK="$(cd "$COMMON" && pwd)/gate-lock"
 REPORT="${HEAVY_LOCK_REPORT:-30}"
 POLL="${HEAVY_LOCK_POLL:-1}"
 EMPTY_AGE="${HEAVY_LOCK_STALE_EMPTY:-10}"
 
-if [ -n "${HEAVY_LOCK_HELD:-}" ]; then exec "$@"; fi   # already inside the lock
+# Already inside THIS lock (HEAVY_LOCK_HELD names the lock held, so holding
+# another checkout's lock, e.g. a gate running tests that make their own
+# repos, does not skip this one).
+if [ "${HEAVY_LOCK_HELD:-}" = "$LOCK" ]; then exec "$@"; fi
 
 holder() { cat "$LOCK/pid" 2>/dev/null; }
 describe() { echo "pid $(holder), running: $(cat "$LOCK/command" 2>/dev/null)"; }
@@ -93,7 +96,7 @@ while ! take "$@"; do
   sleep "$POLL"
 done
 
-HEAVY_LOCK_HELD=1; export HEAVY_LOCK_HELD
+HEAVY_LOCK_HELD="$LOCK"; export HEAVY_LOCK_HELD
 "$@" &
 CHILD=$!
 wait "$CHILD"

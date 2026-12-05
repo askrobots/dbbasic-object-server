@@ -99,7 +99,10 @@ in_list() {   # in_list WORD LIST...
 
 # Take the heavy-job lock for the whole run (re-running this script inside it),
 # unless we already hold it. A plan-only run does not wait for anyone.
-if [ "$DRY" != 1 ] && [ -z "${HEAVY_LOCK_HELD:-}" ]; then
+GATE_LOCK="$(git -C "$REPO" rev-parse --git-common-dir)"
+case "$GATE_LOCK" in /*) ;; *) GATE_LOCK="$REPO/$GATE_LOCK";; esac
+GATE_LOCK="$(cd "$GATE_LOCK" && pwd)/gate-lock"
+if [ "$DRY" != 1 ] && [ "${HEAVY_LOCK_HELD:-}" != "$GATE_LOCK" ]; then
   exec "$REPO/scripts/heavy_lock.sh" "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 fi
 

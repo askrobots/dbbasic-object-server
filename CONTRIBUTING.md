@@ -232,8 +232,8 @@ done
 `scripts/heavy_lock.sh <command...>` holds `<git common dir>/gate-lock/` (the holder's pid and
 command inside) while the command runs, waits its turn saying who holds it every 30 s, takes over a
 lock whose pid is gone, and releases on any exit, signals included. `scripts/gate.sh` takes the same
-lock for its whole run (a `--dry-run` does not), unless `HEAVY_LOCK_HELD` says it is already inside
-it. Agents run `scripts/heavy_lock.sh scripts/test_fast.sh` before handing back, never the bare
+lock for its whole run (a `--dry-run` does not), unless `HEAVY_LOCK_HELD` names this checkout's lock
+(a lock held for another checkout does not count). Agents run `scripts/heavy_lock.sh scripts/test_fast.sh` before handing back, never the bare
 script, so their suite never overlaps a gate.
 
 ## Pull Requests

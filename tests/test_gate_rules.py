@@ -593,7 +593,7 @@ def test_the_gate_holds_the_lock_while_it_runs_and_a_dry_run_does_not(repo, tmp_
     lock.mkdir()
     (lock / "pid").write_text(f"{os.getpid()}\n")
     done = subprocess.run(["bash", str(repo / "scripts" / "gate.sh"), "--base", first],
-                          capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": "1"})
+                          capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": str(lock_dir(repo))})
     assert done.returncode == 0, done.stdout + done.stderr
 
 
@@ -615,3 +615,26 @@ def test_an_old_lock_with_no_pid_file_is_taken_over_and_a_fresh_one_is_waited_on
     assert waiter.poll() is None
     out, err = waiter.communicate(timeout=30)       # becomes stale after 3 s
     assert "ran" in out and "stale lock" in err
+
+
+def test_holding_another_checkouts_lock_does_not_skip_this_one(repo):
+    # The gate runs the fast suite inside its own lock, and these tests make
+    # their own repos: a lock held elsewhere must not let this one through.
+    lock = lock_dir(repo)
+    lock.mkdir()
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    (lock / "command").write_text("a gate\n")
+    import time
+    waiter = heavy(repo, "echo", "ran", HEAVY_LOCK_HELD="/some/other/checkout/.git/gate-lock")
+    time.sleep(1.0)
+    assert waiter.poll() is None                      # still waiting
+    shutil.rmtree(lock)
+    out, err = waiter.communicate(timeout=30)
+    assert waiter.returncode == 0 and "ran" in out, out + err
+    # but holding THIS lock does skip it
+    lock.mkdir()
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    inside = heavy(repo, "echo", "inside", HEAVY_LOCK_HELD=str(lock))
+    out, err = inside.communicate(timeout=10)
+    assert inside.returncode == 0 and "inside" in out, out + err
+    shutil.rmtree(lock)
