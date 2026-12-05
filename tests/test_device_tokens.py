@@ -626,3 +626,24 @@ def test_odd_encodings_of_a_device_token_fail_closed(box, tmp_path):
     # A ddt_ in the middle of some other credential is not a device token.
     status, _, payload = probe(bearer("sessionxddt_" + "q" * 20))
     assert status == 200 and payload["identity"]["auth_method"] == "anonymous"
+
+
+def test_websocket_failures_count_against_the_callers_address(box, tmp_path):
+    import asyncio
+
+    from test_object_realtime import _WS, _settle
+
+    async def connect():
+        ws = _WS(bearer("ddt_" + "v" * 32))
+        ws.scope["client"] = ("203.0.113.77", 5000)
+        task = asyncio.ensure_future(object_server.app(ws.scope, ws.receive, ws.send))
+        await ws.to_server.put({"type": "websocket.connect"})
+        await _settle()
+        await ws.to_server.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(task, timeout=2)
+        return ws
+
+    ws = asyncio.run(connect())
+    assert "websocket.accept" not in ws.kinds()
+    events = object_ops_log.read_events(base_dir=box, limit=10, event="device_token_refused")
+    assert [e["identifier"] for e in events] == ["203.0.113.77"]

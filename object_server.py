@@ -660,6 +660,18 @@ def _realtime_queue_max() -> int:
 
 
 async def _handle_websocket(scope: dict[str, Any], receive, send) -> None:
+    """_handle_websocket_connection with the caller's address set, as app()
+    sets it for HTTP: the device-token failure limit counts per address."""
+    client_ip_token = _REQUEST_CLIENT_IP.set(
+        _client_ip(scope, _parse_headers(scope.get("headers", [])))
+    )
+    try:
+        await _handle_websocket_connection(scope, receive, send)
+    finally:
+        _REQUEST_CLIENT_IP.reset(client_ip_token)
+
+
+async def _handle_websocket_connection(scope: dict[str, Any], receive, send) -> None:
     """Live push transport: authenticated, permission-filtered record events.
 
     A client connects to /ws with its session (cookie or bearer),
