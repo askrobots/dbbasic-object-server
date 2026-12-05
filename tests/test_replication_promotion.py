@@ -258,15 +258,25 @@ def test_a_promoted_box_still_refuses_writes_until_the_environment_changes(boxes
     assert "early" not in ids(follower)
 
 
-def test_a_fenced_box_refuses_to_start_naming_rejoin(boxes):
+def test_a_fenced_box_starts_read_only_and_its_daemon_holds(boxes):
+    """It starts (its own workers fence one another at boot: refusing would
+    kill the second), takes no write, runs no reaction; only rejoin makes
+    it a follower."""
     primary, follower = boxes
     failover(primary, follower)
     fence_from(primary, follower)
     with primary.active():
-        refusal = object_server._check_replication_settings()
+        assert object_server._check_replication_settings() is None
         mode, why = replication.daemon_mode(primary.data)
-    assert refusal and "fenced" in refusal and "rejoin" in refusal and NEW_URL in refusal
-    assert mode == replication.MODE_HELD and "fenced" in why
+    assert mode == replication.MODE_HELD and "fenced" in why and "rejoin" in why
+    assert NEW_URL in why
+    status, _h, payload = primary.call("POST", "/admin/collections/notes/records", {"id": "x"})
+    assert status == 409 and payload["primary"] == NEW_URL
+    # Replication turned off does not make it a primary either.
+    primary.env[journal.ENABLE_ENV] = "false"
+    with primary.active():
+        assert "fenced" in object_server._check_replication_settings()
+    primary.env[journal.ENABLE_ENV] = "true"
     # With the follower settings set too (but no rejoin), still refused.
     primary.env[replication.FOLLOWER_OF_ENV] = NEW_URL
     primary.env[replication.FOLLOWER_KEY_FILE_ENV] = "/nonexistent/key"

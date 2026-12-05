@@ -1950,6 +1950,9 @@ def role_conflict(base_dir: Path | str) -> str | None:
     * replication is off and state.json says follower or fenced: the flag
       does not make a follower a primary; ``leave`` does.
 
+    A fenced box with no follower settings starts read-only (its daemon
+    holds); it becomes a follower only through ``rejoin``.
+
     Each refusal says exactly what to change. May write state.json
     (adopt_role, as the server always has at start). Raises
     ReplicationConfigError for settings that do not parse."""
@@ -1986,7 +1989,11 @@ def role_conflict(base_dir: Path | str) -> str | None:
         adopt_role(base_dir, settings)
         return None
     if role == journal.ROLE_FENCED:
-        return _fenced_hint(base_dir, state)
+        # A fenced box starts, read-only: every write path refuses (append()
+        # and the server's own checks) with a 409 naming the new primary, and
+        # its daemon holds. Refusing the start instead would race the box's
+        # own workers: the first to probe fences, the next one would then die.
+        return None
     if role not in (None, journal.ROLE_PRIMARY):
         named = state.get("primary") if isinstance(state.get("primary"), str) else None
         return (f"replication/state.json says this box is {role}"
