@@ -1320,58 +1320,62 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
     applied_seqs = state.setdefault("applied_seqs", {})
     floors = {name: int(value) for name, value in state["floors"].items()}
     items = page["entries"]
-    for index, item in enumerate(items):
-        if isinstance(item, dict) and "skip" in item:
-            span, digest = item.get("skip"), item.get("hash")
-            if (set(item) != {"skip", "hash"} or not isinstance(span, list) or len(span) != 2
-                    or not all(_is_int(n) for n in span) or span[0] != seq + 1
-                    or span[1] < span[0] or not isinstance(digest, str)
-                    or not _HASH_RE.fullmatch(digest)):
-                raise _Rejected(f"a skip stub after {seq} is not usable")
-            seq, chain = span[1], digest
-        else:
-            try:
-                entry = validate_entry(item, seq=seq, chain=chain, epoch=epoch,
-                                       streams=settings.streams)
-            except _ChainBroken as exc:
-                _record_divergence(base_dir, state, {
-                    "seq": seq + 1, "stream": None, "id": None, "kind": "chain",
-                    "expected_rev": None, "local_rev": None, "at": _utc(time.time())})
-                raise _Stop(STATE_DIVERGED, str(exc)) from None
-            if _pending_seq(state) != entry["seq"]:
-                # The entry about to be stored is named on disk first, so a
-                # promotion after a crash here can tell whether it was.
-                state["pending"] = _pending_of(item)
-                _save(base_dir, state)
-            # An entry of a batch is noted (with what it removes) before it
-            # is stored, so a promotion that finds the batch cut short can
-            # undo the part that was stored.
-            _note_batch_entry(base_dir, entry, seq, chain, floors)
-            outcome, divergence = apply_entry(base_dir, entry, floors=floors,
-                                              streams=settings.streams, roots=roots)
-            if outcome == "diverged":
-                assert divergence is not None
-                _record_divergence(base_dir, state, divergence)
-                raise _Stop(STATE_DIVERGED, "diverged")
-            seq, chain = entry["seq"], journal.line_hash(journal.encode_entry(entry))
-            if outcome in ("applied", "present"):
-                # The digest pass compares a stream only when nothing was
-                # stored for it after the primary's digest was taken.
-                applied_seqs[entry["stream"]] = seq
-            if outcome == "applied":
-                _make_durable(base_dir, entry["stream"])
-                summary["applied"] += 1
-                state["last_applied_at"] = _utc(time.time())
-        # The position after EVERY entry (module docstring), and the entry
-        # that comes next when this page holds it (``pending``: one save per
-        # entry still names both).
-        state["seq"], state["chain"] = seq, chain
-        following = items[index + 1] if index + 1 < len(items) else None
-        state["pending"] = (_pending_of(following) if isinstance(following, dict)
-                            and "skip" not in following else None)
-        summary["seq"] = seq
-        _save(base_dir, state)
-        _close_batch_at(base_dir, seq)
+    try:
+        for index, item in enumerate(items):
+            if isinstance(item, dict) and "skip" in item:
+                span, digest = item.get("skip"), item.get("hash")
+                if (set(item) != {"skip", "hash"} or not isinstance(span, list) or len(span) != 2
+                        or not all(_is_int(n) for n in span) or span[0] != seq + 1
+                        or span[1] < span[0] or not isinstance(digest, str)
+                        or not _HASH_RE.fullmatch(digest)):
+                    raise _Rejected(f"a skip stub after {seq} is not usable")
+                seq, chain = span[1], digest
+            else:
+                try:
+                    entry = validate_entry(item, seq=seq, chain=chain, epoch=epoch,
+                                           streams=settings.streams)
+                except _ChainBroken as exc:
+                    _record_divergence(base_dir, state, {
+                        "seq": seq + 1, "stream": None, "id": None, "kind": "chain",
+                        "expected_rev": None, "local_rev": None, "at": _utc(time.time())})
+                    raise _Stop(STATE_DIVERGED, str(exc)) from None
+                if _pending_seq(state) != entry["seq"]:
+                    # The entry about to be stored is named on disk first, so a
+                    # promotion after a crash here can tell whether it was.
+                    state["pending"] = _pending_of(item)
+                    _save(base_dir, state)
+                # An entry of a batch is noted (with what it removes) before it
+                # is stored, so a promotion that finds the batch cut short can
+                # undo the part that was stored.
+                _note_batch_entry(base_dir, entry, seq, chain, floors)
+                outcome, divergence = apply_entry(base_dir, entry, floors=floors,
+                                                  streams=settings.streams, roots=roots)
+                if outcome == "diverged":
+                    assert divergence is not None
+                    _record_divergence(base_dir, state, divergence)
+                    raise _Stop(STATE_DIVERGED, "diverged")
+                seq, chain = entry["seq"], journal.line_hash(journal.encode_entry(entry))
+                if outcome in ("applied", "present"):
+                    # The digest pass compares a stream only when nothing was
+                    # stored for it after the primary's digest was taken.
+                    applied_seqs[entry["stream"]] = seq
+                if outcome == "applied":
+                    _make_durable(base_dir, entry["stream"])
+                    summary["applied"] += 1
+                    state["last_applied_at"] = _utc(time.time())
+            # The position after EVERY entry (module docstring), and the entry
+            # that comes next when this page holds it (``pending``: one save per
+            # entry still names both).
+            state["seq"], state["chain"] = seq, chain
+            following = items[index + 1] if index + 1 < len(items) else None
+            state["pending"] = (_pending_of(following) if isinstance(following, dict)
+                                and "skip" not in following else None)
+            summary["seq"] = seq
+            _save(base_dir, state)
+            _close_batch_at(base_dir, seq)
+    finally:
+        # The notes this page appended, made durable once (not per entry).
+        _flush_open_batch(base_dir)
     if page["last_seq"] != seq or (page["entries"] and page["chain"] != chain):
         raise _Rejected("the page's last_seq and chain do not match its entries")
     return bool(page["has_more"])
@@ -1400,29 +1404,77 @@ def _open_batch_path(base_dir: Path | str) -> Path:
 
 
 def _read_open_batch(base_dir: Path | str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    path = _open_batch_path(base_dir)
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return None, []
-    records: list[dict[str, Any]] = []
-    header = None
-    for number, line in enumerate(raw.split(b"\n")):
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            break  # a torn last line: the entry it noted was not stored
-        if number == 0:
-            header = item
-        else:
-            records.append(item)
+    header, records, _good = _parse_open_batch(_open_batch_path(base_dir))
     return header, records
 
 
+def _parse_open_batch(path: Path) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int]:
+    """The header, the records, and how many bytes of the file they fill
+    (less than its size when its last line is torn)."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None, [], 0
+    records: list[dict[str, Any]] = []
+    header = None
+    good = 0
+    # The piece after the last newline is a torn line (or nothing): the
+    # entry it noted was not stored.
+    for line in raw.split(b"\n")[:-1]:
+        try:
+            item = json.loads(line) if line.strip() else None
+        except ValueError:
+            break  # a torn last line: the entry it noted was not stored
+        if item is not None:
+            if header is None:
+                header = item
+            else:
+                records.append(item)
+        good += len(line) + 1
+    return header, records, good
+
+
+# What this process knows of each open-batch note (keyed by its path), so
+# noting an entry costs one append, not a read of the whole note: a 50,000
+# row seed is one batch. The view is checked against the file's identity and
+# size on every use, and read again when they differ (another process, a
+# reseed, an operator).
+_OPEN_BATCHES: dict[str, dict[str, Any]] = {}
+
+
+def _open_batch_view(base_dir: Path | str) -> tuple[Path, dict[str, Any] | None]:
+    path = _open_batch_path(base_dir)
+    key = str(path)
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        _OPEN_BATCHES.pop(key, None)
+        return path, None
+    view = _OPEN_BATCHES.get(key)
+    if view is None or view["file"] != (stat.st_dev, stat.st_ino) or view["size"] != stat.st_size:
+        header, records, good = _parse_open_batch(path)
+        if header is None:
+            _drop_open_batch(base_dir)
+            return path, None
+        if good != stat.st_size:
+            # Cut the torn line off, so the next note starts a line of its own.
+            os.truncate(path, good)
+        view = {"file": (stat.st_dev, stat.st_ino), "size": good, "header": header,
+                "seq": int(records[-1]["entry"]["seq"]) if records else None, "dirty": False}
+        _OPEN_BATCHES[key] = view
+    return path, view
+
+
+def _drop_open_batch(base_dir: Path | str) -> None:
+    path = _open_batch_path(base_dir)
+    _OPEN_BATCHES.pop(str(path), None)
+    path.unlink(missing_ok=True)
+
+
 def _write_open_batch(base_dir: Path | str, lines: list[dict[str, Any]], *,
-                      append: bool) -> None:
+                      append: bool) -> int:
+    """Write the note's lines; a new note (not ``append``) is made durable at
+    once, an appended line by ``_flush_open_batch``. Returns the bytes written."""
     path = _open_batch_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = b"".join(json.dumps(item, sort_keys=True).encode("utf-8") + b"\n"
@@ -1433,11 +1485,34 @@ def _write_open_batch(base_dir: Path | str, lines: list[dict[str, Any]], *,
         view = memoryview(payload)
         while view:
             view = view[os.write(fd, view):]
-        os.fsync(fd)
+        if not append:
+            os.fsync(fd)
     finally:
         os.close(fd)
     if not append:
         _fsync_directory(path.parent)
+    return len(payload)
+
+
+def _flush_open_batch(base_dir: Path | str) -> None:
+    """Make the lines appended to the note durable: once per page. A crash of
+    the process loses nothing written; a crash of the machine can lose the
+    last lines, and a promotion then finds the note short and refuses
+    (``split_batch``) rather than undo less than was stored."""
+    path = _open_batch_path(base_dir)
+    view = _OPEN_BATCHES.get(str(path))
+    if view is None or not view["dirty"]:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        _OPEN_BATCHES.pop(str(path), None)
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    view["dirty"] = False
 
 
 def _rows_removed_by(base_dir: Path | str, entry: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1461,35 +1536,42 @@ def _rows_removed_by(base_dir: Path | str, entry: dict[str, Any]) -> list[dict[s
 def _note_batch_entry(base_dir: Path | str, entry: dict[str, Any], prev_seq: int,
                       prev_chain: str, floors: Mapping[str, int]) -> None:
     first, last = journal.batch_span(entry)
-    path = _open_batch_path(base_dir)
     if (first == last or entry["kind"] in (journal.KIND_EPOCH, journal.KIND_SETTLED)
             or entry["seq"] <= int(floors.get(entry["stream"], 0))):
         # Not part of a batch this box stores. A batch's seqs are contiguous,
         # so one still open here was cut short on the primary (which undoes
         # it there by itself, with entries that follow).
-        path.unlink(missing_ok=True)
+        if _OPEN_BATCHES.get(str(_open_batch_path(base_dir))) is not None \
+                or _open_batch_path(base_dir).exists():
+            _drop_open_batch(base_dir)
         return
-    header, records = _read_open_batch(base_dir)
-    if records and records[-1].get("entry", {}).get("seq") == entry["seq"] \
-            and header and header.get("first") == first:
+    path, view = _open_batch_view(base_dir)
+    header = view["header"] if view else None
+    noted = view["seq"] if view else None
+    if header is not None and header.get("first") == first and noted == entry["seq"]:
         return  # noted before a crash; pulled again
     record = {"entry": entry, "rows": _rows_removed_by(base_dir, entry)}
-    if (header is None or header.get("first") != first or not records
-            or records[-1].get("entry", {}).get("seq") != entry["seq"] - 1):
+    if view is None or header is None or header.get("first") != first \
+            or noted != entry["seq"] - 1:
         header = {"first": first, "last": last, "prev_seq": prev_seq, "prev_chain": prev_chain,
                   "whole": entry["seq"] == first}
-        _write_open_batch(base_dir, [header, record], append=False)
+        size = _write_open_batch(base_dir, [header, record], append=False)
+        stat = os.stat(path)
+        _OPEN_BATCHES[str(path)] = {"file": (stat.st_dev, stat.st_ino), "size": size,
+                                    "header": header, "seq": entry["seq"], "dirty": False}
     else:
-        _write_open_batch(base_dir, [record], append=True)
+        view["size"] += _write_open_batch(base_dir, [record], append=True)
+        view["seq"], view["dirty"] = entry["seq"], True
 
 
 def _close_batch_at(base_dir: Path | str, seq: int) -> None:
-    path = _open_batch_path(base_dir)
-    if not path.exists():
-        return
-    header, _records = _read_open_batch(base_dir)
-    if header is None or seq >= int(header.get("last") or 0):
-        path.unlink(missing_ok=True)
+    view = _OPEN_BATCHES.get(str(_open_batch_path(base_dir)))
+    if view is None:
+        _path, view = _open_batch_view(base_dir)
+        if view is None:
+            return
+    if seq >= int(view["header"].get("last") or 0):
+        _drop_open_batch(base_dir)
 
 
 def _inverse_entries(record: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1526,7 +1608,7 @@ def _undo_open_batch(base_dir: Path | str, fstate: dict[str, Any], seq: int, cha
         return seq, chain, 0
     first, last = int(header.get("first") or 0), int(header.get("last") or 0)
     if not first <= seq < last:
-        _open_batch_path(base_dir).unlink(missing_ok=True)
+        _drop_open_batch(base_dir)
         return seq, chain, 0
     stored = [record for record in records if int(record["entry"]["seq"]) <= seq]
     problem = None
@@ -1552,7 +1634,7 @@ def _undo_open_batch(base_dir: Path | str, fstate: dict[str, Any], seq: int, cha
     prev_seq, prev_chain = int(header["prev_seq"]), str(header["prev_chain"])
     fstate.update(seq=prev_seq, chain=prev_chain, pending=None)
     _save(base_dir, fstate)
-    _open_batch_path(base_dir).unlink(missing_ok=True)
+    _drop_open_batch(base_dir)
     return prev_seq, prev_chain, len(stored)
 
 
@@ -1660,7 +1742,7 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
                  state=STATE_OK, reseed_started=False, divergence=None, applied_seqs={},
                  pending=None)
     _save(base_dir, state)
-    _open_batch_path(base_dir).unlink(missing_ok=True)  # the snapshots replaced every row
+    _drop_open_batch(base_dir)  # the snapshots replaced every row
 
 
 def _check_snapshot(snap: Any, stream: str) -> tuple[int, int, str, list[str], list[dict]]:
