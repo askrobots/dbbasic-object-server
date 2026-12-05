@@ -683,3 +683,26 @@ def test_a_user_may_hold_only_so_many_active_names(box, tmp_path, monkeypatch):
     # the admin gate is exempt
     for n in range(3):
         assert issue(f"admin{n}.example.net")[0] == 201
+
+
+def test_the_store_is_never_written_readable_by_others(tmp_path, monkeypatch):
+    import os
+
+    modes = []
+    real_replace = os.replace
+
+    def watching_replace(src, dst, *args, **kwargs):
+        modes.append(stat.S_IMODE(os.stat(src).st_mode))
+        return real_replace(src, dst, *args, **kwargs)
+
+    old_umask = os.umask(0o022)
+    try:
+        monkeypatch.setattr(os, "chmod", lambda *a, **k: None)  # mode must not depend on it
+        monkeypatch.setattr(os, "replace", watching_replace)
+        object_device_tokens.issue_token("den.example.net", None, base_dir=tmp_path)
+    finally:
+        os.umask(old_umask)
+    assert modes == [0o600]
+    leftovers = [p.name for p in object_device_tokens.device_tokens_path(tmp_path).parent.iterdir()
+                 if p.name.endswith(".tmp")]
+    assert leftovers == []

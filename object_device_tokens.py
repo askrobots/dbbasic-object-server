@@ -44,6 +44,7 @@ import hmac
 import os
 import re
 import secrets
+import tempfile
 import threading
 import unicodedata
 from dataclasses import dataclass, replace
@@ -475,18 +476,26 @@ def _read_rows(path: Path) -> list[DeviceTokenRow]:
 
 
 def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
+    """Atomic replace. The temp file is created 0600 (mkstemp), never under
+    the umask first: the hashes are never readable by anyone else, even
+    for a moment."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    with temp_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=DEVICE_TOKEN_FIELDS, delimiter="\t")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({
-                "seq": str(row.seq), "token_hash": row.token_hash, "name": row.name,
-                "owner_user_id": row.owner_user_id, "created_at": row.created_at,
-                "last_used_at": row.last_used_at, "revoked_at": row.revoked_at,
-            })
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(temp_path, 0o600)
-    os.replace(temp_path, path)
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=DEVICE_TOKEN_FIELDS, delimiter="\t")
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({
+                    "seq": str(row.seq), "token_hash": row.token_hash, "name": row.name,
+                    "owner_user_id": row.owner_user_id, "created_at": row.created_at,
+                    "last_used_at": row.last_used_at, "revoked_at": row.revoked_at,
+                })
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
