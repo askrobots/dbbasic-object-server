@@ -304,6 +304,8 @@ def test_changes_pages_the_journal_in_order(box):
     assert [e["seq"] for e in page["entries"]] == [1, 2]
     assert (page["last_seq"], page["head_seq"], page["oldest_seq"], page["has_more"]) == (2, 5, 1, True)
     assert page["entries"][0]["prev"] == "" and page["entries"][1]["prev"] == entry_hash(page["entries"][0])
+    assert page["chain"] == entry_hash(page["entries"][1]) == journal._hash_of(
+        journal._view(box), journal._segments(box), 2)
     entry = page["entries"][0]
     assert set(entry) == {"seq", "epoch", "prev", "at", "stream", "kind", "body"}
     assert entry["stream"] == "notes" and entry["kind"] == "record"
@@ -320,6 +322,7 @@ def test_changes_pages_the_journal_in_order(box):
     head = entry_hash(rest["entries"][-1])
     status, _, empty = get("changes", key, f"after=5&epoch=1&chain={head}")
     assert status == 200 and empty["entries"] == [] and empty["last_seq"] == 5
+    assert empty["chain"] == head == journal.head(box)["hash"]
     assert empty["has_more"] is False
 
 
@@ -327,6 +330,7 @@ def test_changes_on_an_empty_journal_is_an_empty_page(box):
     status, _, page = get("changes", key_for("notes"), "after=0&epoch=1")
     assert status == 200 and page["entries"] == []
     assert (page["epoch"], page["head_seq"], page["last_seq"], page["has_more"]) == (1, 0, 0, False)
+    assert page["chain"] == ""
 
 
 def test_changes_409_when_the_chain_differs_or_the_follower_is_ahead(box):
@@ -500,6 +504,9 @@ def test_a_key_sees_only_the_streams_it_names(box):
     tokens_key = key_for(TOKENS)
     seen = get("changes", tokens_key, "after=0&epoch=1")[2]["entries"]
     assert [e.get("stream") for e in seen] == [None, TOKENS, None]
+    # a page that ends in a stub hands on the stub's hash
+    tail = get("changes", tokens_key, "after=0&epoch=1")[2]
+    assert tail["chain"] == tail["entries"][-1]["hash"] == journal.head(box)["hash"]
     assert get("snapshot", tokens_key, f"collection={TOKENS}")[0] == 200
 
     for name in ("tasks", TOKENS, "plain", "no_such_thing"):
@@ -1198,7 +1205,7 @@ class ContractFollower:
                     self.apply(entry)
                     seq, chain = entry["seq"], entry_hash(entry)
                 self.cursor = (epoch, seq, chain)
-            assert seq == page["last_seq"]
+            assert seq == page["last_seq"] and chain == page["chain"]
             if not page["has_more"]:
                 return
 

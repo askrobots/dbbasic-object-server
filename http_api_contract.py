@@ -191,7 +191,7 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "create_object": frozenset({"status", "object_id", "message"}),
     "error": frozenset({"status", "error"}),
     "replication_changes": frozenset(
-        {"status", "epoch", "entries", "last_seq", "head_seq", "oldest_seq", "has_more"}
+        {"status", "epoch", "entries", "last_seq", "chain", "head_seq", "oldest_seq", "has_more"}
     ),
     "replication_cursor_gone": frozenset({"status", "error", "oldest_seq", "head_seq", "epoch"}),
     "replication_cursor_conflict": frozenset({"status", "error", "epoch", "head_seq"}),

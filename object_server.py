@@ -18242,10 +18242,20 @@ def _replication_changes(query: dict[str, str], granted: frozenset[str],
                                 scope=granted & replicated)
     status = result["status"]
     if status == "ok":
+        # The hash of entry last_seq: what the next request sends as `chain`.
+        # A reader should still check each entry's `prev` itself.
+        entries = result["entries"]
+        if not entries:
+            last_hash = chain
+        elif "skip" in entries[-1]:
+            last_hash = entries[-1]["hash"]
+        else:
+            last_hash = journal.line_hash(journal.encode_entry(entries[-1]))
         return 200, {
-            "status": "ok", "epoch": result["epoch"], "entries": result["entries"],
-            "last_seq": result["last_seq"], "head_seq": result["head_seq"],
-            "oldest_seq": result["oldest_seq"], "has_more": result["has_more"],
+            "status": "ok", "epoch": result["epoch"], "entries": entries,
+            "last_seq": result["last_seq"], "chain": last_hash,
+            "head_seq": result["head_seq"], "oldest_seq": result["oldest_seq"],
+            "has_more": result["has_more"],
         }
     if status == "not_primary":
         _role, state = _replication_role(base_dir)
