@@ -44,6 +44,18 @@ CONTRIBUTING says how to run the replication harness and when the gate runs it,
 and lists `object_data_dir_fs.py` among the files that turn that lane on. The
 guide is also a page of the docs app. (7b0a8cc, d939228, cb5b6eb, a5963ad)
 
+A cold read of that guide by someone with only the docs found the dangerous gap:
+an old primary started again with its original settings is a live primary beside
+the new one. The runbook now has a boxed step that fences it offline by hand,
+proves it with `status`, and confirms it over HTTP before it serves anything,
+and the compose example gives the primary its peer settings from the start. The
+same read fixed the Docker walk-through: the Compose v2 prerequisite, the package
+install route and flag, real collection names, installing packages on the
+follower before its daemon starts, the daemon health check, recreate instead of
+restart, rejoin in Docker, and what the daemon's `Reactions: NOT ALL RUNNING`
+line means (it is about handlers that cannot run, not about the held mail).
+(0182436)
+
 ### When the main box is lost, a person can make the second box the main one, and nothing written is silently lost
 
 A replication follower can now be promoted to primary, by a person and never
