@@ -596,6 +596,25 @@ def test_the_gate_holds_the_lock_while_it_runs_and_a_dry_run_does_not(repo, tmp_
                           capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": str(lock_dir(repo))})
     assert done.returncode == 0, done.stdout + done.stderr
 
+def test_an_interrupt_stops_the_command_instead_of_waiting_for_it(repo, tmp_path):
+    # The command runs in the background of a non-interactive bash, which
+    # ignores INT there: passing the INT on did nothing and Ctrl-C waited for
+    # the whole gate. It is passed on as TERM.
+    import signal
+    import time
+    started = tmp_path / "started"
+    proc = heavy(repo, "bash", "-c", f"trap 'echo got-term; exit 4' TERM; touch {started}; "
+                 "for i in $(seq 100); do sleep 0.2; done; echo finished")
+    assert wait_for(started)
+    t = time.time()
+    proc.send_signal(signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+    assert time.time() - t < 5
+    assert "got-term" in out and "finished" not in out
+    assert proc.returncode == 130
+    assert not lock_dir(repo).exists()
+
+
 
 def test_an_old_lock_with_no_pid_file_is_taken_over_and_a_fresh_one_is_waited_on(repo):
     import time
