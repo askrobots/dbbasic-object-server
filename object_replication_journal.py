@@ -1371,9 +1371,20 @@ def adopt_follower_role(base_dir: Path | str, primary: str) -> dict[str, Any]:
         _sync(base_dir, view)
         state = _load_state(base_dir, view, create=False)
         if state is not None and state["role"] == ROLE_FOLLOWER:
-            if state.get("primary") == primary:
+            pinned = state.get("rejoined_to")
+            if pinned:
+                # rejoin named the primary: until the environment names the
+                # same one, this box neither re-points nor pulls (the caller
+                # sees primary != its setting and refuses).
+                if pinned != primary:
+                    return dict(state)
+                new_state = {key: value for key, value in state.items()
+                             if key != "rejoined_to"}
+                new_state["primary"] = primary
+            elif state.get("primary") == primary:
                 return dict(state)
-            new_state = {**state, "primary": primary}
+            else:
+                new_state = {**state, "primary": primary}
         elif state is not None and (state["role"] != ROLE_PRIMARY or view.seq):
             return dict(state)
         else:
@@ -1582,8 +1593,8 @@ def retire_to_follower(base_dir: Path | str, primary: str, journal_id: str,
                          if key not in ("fenced_by", "fenced_by_latest", "set_aside",
                                         "epoch_chain", "promotion")}
             new_state.update(
-                role=ROLE_FOLLOWER, primary=primary, epoch_started_after_seq=0,
-                journal_id=journal_id,
+                role=ROLE_FOLLOWER, primary=primary, rejoined_to=primary,
+                epoch_started_after_seq=0, journal_id=journal_id,
                 retire_journal=f"journal-epoch-{state['epoch']}-{head}-{journal_id[:12]}",
                 rejoined={"at": at, "fenced_by": state.get("fenced_by"),
                           "set_aside": state.get("set_aside")})
@@ -1611,9 +1622,9 @@ def repoint_follower(base_dir: Path | str, primary: str) -> dict[str, Any]:
         state = _load_state(base_dir, view, create=False)
         if state is None or state["role"] != ROLE_FOLLOWER:
             raise ReplicationError("this box is not a follower")
-        if state.get("primary") == primary:
+        if state.get("primary") == primary and state.get("rejoined_to") == primary:
             return dict(state)
-        new_state = {**state, "primary": primary}
+        new_state = {**state, "primary": primary, "rejoined_to": primary}
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         return dict(new_state)

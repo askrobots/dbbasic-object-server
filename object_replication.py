@@ -1190,6 +1190,13 @@ def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
         _save(base_dir, state)
         summary["state"] = state["state"]
         return summary
+    if role.get("rejoined_to") and role["rejoined_to"] != settings.primary:
+        # rejoin named another primary; this process still has the old
+        # setting. No pull (it would send the new key to the old box, or
+        # take the old box's entries), no backoff: a restart with the new
+        # setting pulls at once.
+        summary["state"] = STATE_MISCONFIGURED
+        return summary
     if state["state"] in STOPPED_STATES:
         return summary
     next_at = state.get("next_attempt_at")
@@ -1964,6 +1971,15 @@ def role_conflict(base_dir: Path | str) -> str | None:
         return _promotion_hint(base_dir, state)
     if role == journal.ROLE_FOLLOWER and state.get("retire_journal"):
         return _rejoin_unfinished_hint(base_dir, state)
+    pinned = state.get("rejoined_to") if role == journal.ROLE_FOLLOWER else None
+    if pinned and journal.enabled():
+        settings = follower_settings()
+        if settings is None or settings.primary != pinned:
+            return (f"this box was rejoined to {pinned} (replication/state.json), but "
+                    f"{FOLLOWER_OF_ENV} is "
+                    + (f"{settings.primary}" if settings is not None else "not set")
+                    + f". Set {FOLLOWER_OF_ENV}={pinned} and {FOLLOWER_KEY_FILE_ENV} to a key "
+                    f"{pinned} issued, then start it")
     if not journal.enabled():
         if role in (None, journal.ROLE_PRIMARY):
             return None
