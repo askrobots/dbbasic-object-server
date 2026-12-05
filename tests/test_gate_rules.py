@@ -26,6 +26,13 @@ EVERYTHING = ALWAYS | OPTIONAL
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 
 
+@pytest.fixture(autouse=True)
+def no_runners(monkeypatch):
+    """The machine's own runner config (~/.config/dbbasic/gate-runners) must
+    not send these stub runs over ssh: every lane runs here."""
+    monkeypatch.setenv("GATE_RUNNERS", "")
+
+
 def plan(paths, *args):
     """The gate's plan for these changed paths: {lane: (RUN|SKIP, reason)}."""
     done = subprocess.run(
@@ -214,6 +221,7 @@ def test_a_special_path_turns_on_its_lanes(path, extra):
 
 @pytest.mark.parametrize("path", [
     "scripts/gate.sh", "scripts/gate_rules.tsv", "tests/test_gate_rules.py", ".github/workflows/tests.yml",
+    "scripts/gate_runner.sh", "tests/test_gate_remote.py",
     "pyproject.toml", "scripts/test_fast.sh", "scripts/test_versions.sh", "scripts/ci-image/Dockerfile",
     "Dockerfile", "tests/conftest.py",
 ])
@@ -276,7 +284,7 @@ def repo(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(GATE, repo / "scripts" / "gate.sh")
     shutil.copy(RULES, repo / "scripts" / "gate_rules.tsv")
-    for name in ("heavy_lock.sh", "gate_passed.sh"):
+    for name in ("heavy_lock.sh", "gate_passed.sh", "gate_runner.sh"):
         shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
     for name in ("test_fast.sh", "release_gate.sh", "test_versions.sh", "test_linux_sandbox.sh",
                  "test_replication.sh", "python-stub"):
@@ -596,6 +604,7 @@ def test_the_gate_holds_the_lock_while_it_runs_and_a_dry_run_does_not(repo, tmp_
                           capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": str(lock_dir(repo))})
     assert done.returncode == 0, done.stdout + done.stderr
 
+
 def test_an_interrupt_stops_the_command_instead_of_waiting_for_it(repo, tmp_path):
     # The command runs in the background of a non-interactive bash, which
     # ignores INT there: passing the INT on did nothing and Ctrl-C waited for
@@ -613,7 +622,6 @@ def test_an_interrupt_stops_the_command_instead_of_waiting_for_it(repo, tmp_path
     assert "got-term" in out and "finished" not in out
     assert proc.returncode == 130
     assert not lock_dir(repo).exists()
-
 
 
 def test_an_old_lock_with_no_pid_file_is_taken_over_and_a_fresh_one_is_waited_on(repo):
