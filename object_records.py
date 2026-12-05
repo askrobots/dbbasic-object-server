@@ -4897,7 +4897,7 @@ def _journalled_write(collection: str, path: Path, *, base_dir: Path | str,
         return
     if not items:
         # Replicated, but nothing changes (a prune that removes nothing).
-        with object_replication_journal.covering(collection):
+        with object_replication_journal.recording(collection):
             yield []
         return
     journal = object_replication_journal
@@ -4906,7 +4906,7 @@ def _journalled_write(collection: str, path: Path, *, base_dir: Path | str,
             body["part"] = [index, len(items)]
     entries = journal.append(base_dir, [(collection, kind, body) for kind, body in items])
     try:
-        with journal.covering(collection):
+        with journal.recording(collection):
             yield entries
     except BaseException:
         try:

@@ -45,7 +45,7 @@ its own journal lock after the child's is released.
 
 The tripwire: object_records' two writers call ``assert_covered(collection)``.
 For a replicated collection it raises UnjournalledWriteError unless the
-thread is inside ``covering`` (an entry was appended), ``physical_only``
+thread is inside ``recording`` (an entry was appended), ``physical_only``
 (compaction: the rows do not change) or ``applying`` (a redo, or a replay).
 A new write path that forgets the journal fails on its first write.
 
@@ -206,7 +206,7 @@ def _cover(token: Any) -> Iterator[None]:
         stack.pop()
 
 
-def covering(stream: str):
+def recording(stream: str):
     """The writes inside are the data half of an entry just appended."""
     return _cover(("record", stream))
 
