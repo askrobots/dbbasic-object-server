@@ -20,6 +20,30 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Replication, step one: a journal of every write (off by default)
+
+The first piece of warm-standby replication, which the dynamic DNS directory
+needs (two boxes at two providers, each able to answer alone). With
+`DBBASIC_ENABLE_REPLICATION=true` and the collections named in
+`DBBASIC_REPLICATION_COLLECTIONS`, every write to those collections is first
+written to a replication journal (`data/replication/`), then to the data:
+one numbered, hash-chained line per change, under one lock shared by every
+worker process. Every path that writes records is covered: the API, imports,
+rollups, retention pruning, package seeds and restores (a restore starts a new
+epoch). A check refuses any write that skipped the journal, and a test pins
+the list of writers so a new one can't be added quietly. If a process dies
+between the journal and the data, the next write cancels that entry (it was
+never acknowledged to anyone): a failed write is never applied later, even
+when the disk is full. A damaged journal line stops replicated writes loudly
+instead of being cut off. Without `DBBASIC_REPLICATION_FSYNC=true` the order
+survives a killed process but not a power loss. Followers, endpoints and
+failover come in the next steps; nothing is sent anywhere yet. With the
+switch off (the default), data files are byte-identical to before and writes
+cost 1–4% more. `scripts/test_replication.sh` runs the Docker harness: boxes
+on an internal network, built from a clean clone.
+(f87ba41, 470f489, cdac4c7, 94b8eac, ac435e2, 7379c4b, c79753d, 0f7ed7d,
+2c9f145, df20584, c2cfc11)
+
 ### A device can update one DNS name, and its secret never leaves the box
 
 Device tokens (`ddt_` + 32 base32 characters) let a router, ddclient or a
