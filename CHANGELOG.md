@@ -20,6 +20,15 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Old-Python workarounds removed
+
+The code that existed only to cope with Python 3.10 and 3.11 is gone: dates
+ending in `Z` and times with any number of fractional digits are read by the
+standard library, and the package version is read from `pyproject.toml` with
+the standard TOML reader. One edge differs: a date-only stamp with a stray `Z`
+(`2026-01-01Z`) in an activity feed, a worker board or a deployment check is
+now treated as malformed rather than as midnight. (9057517)
+
 ### The server now needs Python 3.12 or newer
 
 Python 3.10, 3.11 and 3.13 are no longer supported or tested; the versions we
