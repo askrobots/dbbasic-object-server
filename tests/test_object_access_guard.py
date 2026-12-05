@@ -114,6 +114,10 @@ WRITERS = frozenset({
     "compact_collection",
     "prune_collection_records",
     "append_collection_stats",
+    # The replication journal's storage-level writers: a redo of a journal
+    # entry and a package seed's copy (object_replication_journal).
+    "journal_redo_tail",
+    "write_seed_file_journalled",
 })
 # Public functions that neither read nor write a caller's rows: id and
 # payload helpers, pure row filters, file locations, a lock-state probe, the
