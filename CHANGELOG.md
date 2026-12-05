@@ -57,6 +57,14 @@ no longer write lines of its own into the daemon's log, and the lag in seconds
 keeps growing while the primary cannot be reached. (d7a8e8a, e73d583, d797fcc,
 c9c6125, aedaaa3, 59b6733)
 
+Switching replication off on a follower no longer turns it into a primary
+that quietly takes writes to the collections it only copies and reruns every
+reaction: it refuses to start and says how to leave replication on purpose,
+`python -m object_replication leave --base-dir <data dir> --yes`, which makes
+it a standalone primary in a new epoch and is refused while its daemon is still
+running. Text from the primary also loses the rarer line-break characters
+before it reaches a log line. (2877f4e, 5301bb0, b36828c)
+
 The replication test harness now runs the follower's real daemon, and adds
 three scenarios: the primary killed in the middle of writes and restarted, a
 row edited by hand on the follower, and a wrong key or a differing schema.
