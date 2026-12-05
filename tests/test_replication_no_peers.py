@@ -550,3 +550,21 @@ def test_confirm_primary_says_the_lasting_fix_is_the_peer_setting(boxes, items, 
     with primary.active():  # and indeed: the next probe holds again
         replication.probe_peers(primary.data, transport=lambda peer: _status("primary", 9))
     assert journal.read_state(primary.data)["newer_primary_seen"]["epoch"] == 9
+
+
+def test_a_pruning_restore_while_held_deletes_nothing_first(boxes, items, monkeypatch, tmp_path):
+    """The restore's preflight refuses before its prune deletes anything."""
+    import object_backup
+
+    primary, follower = boxes
+    objects = tmp_path / "restore-objects"
+    objects.mkdir()
+    write_note(primary, "n0")
+    archive = tmp_path / "before.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=objects, data_dir=primary.data)
+    (objects / "added_since.py").write_text("# not in the backup\n")
+    _held(primary, follower, monkeypatch)
+    with primary.active(), pytest.raises(object_backup.BackupRestoreError):
+        object_backup.restore_runtime_backup(archive, objects_dir=objects, data_dir=primary.data,
+                                             overwrite=True, prune_extra=True)
+    assert (objects / "added_since.py").exists()
