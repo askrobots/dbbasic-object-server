@@ -3518,6 +3518,11 @@ def _write_collection_records(
             writer.writeheader()
             for record in records:
                 writer.writerow(_project_record(record, fields))
+            if object_replication_journal.is_applying(collection):
+                # A follower's rows reach the disk before its position does
+                # (object_replication, "Order of a record and its position").
+                handle.flush()
+                os.fsync(handle.fileno())
         temp_path.replace(path)
     finally:
         if temp_path.exists():

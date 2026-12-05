@@ -40,7 +40,12 @@ holds the key.
 Order of a record and its position. Two files cannot be written at once, so
 the entry is stored first and the position written second, after every
 entry. A crash between them replays one entry, which the ``after_rev`` rule
-skips. (Writing the position once per page would be wrong: two entries for
+skips. Against a power loss too: the stored rows are fsynced (a rewrite's
+temp file before its rename, the file and its directory after) before the
+position is written, and follower.json is fsynced (temp file, then its
+directory) before the next entry is stored, so the position on disk is
+never ahead of the rows, nor more than one entry behind them. That costs a
+few fsyncs per entry; a follower catching up is bounded by them. (Writing the position once per page would be wrong: two entries for
 one row replayed after a crash look like a divergence.) The audit line the
 primary wrote (``body.change``) is appended after the row, as the primary
 does; a crash between those two loses that one line, exactly as on the
@@ -349,9 +354,57 @@ def _save(base_dir: Path | str, state: dict[str, Any]) -> None:
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, data)
+        os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(temp, path)
+    _fsync_directory(path.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Make a rename in ``directory`` durable (no-op where a directory
+    cannot be opened for it)."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _make_durable(base_dir: Path | str, stream: str) -> None:
+    """Put what was just stored for ``stream`` on the disk, before the
+    position that counts it is saved: the rows file and the change log
+    (fsync), and the directories holding them (the renames). A records
+    rewrite already fsynced its temp file (object_records, inside
+    journal.applying)."""
+    import object_device_tokens
+    import object_record_changes
+    import object_records
+
+    if stream == journal.DEVICE_TOKENS_STREAM:
+        paths = [object_device_tokens.device_tokens_path(base_dir)]
+    else:
+        paths = [object_records.collection_records_file(stream, base_dir=base_dir),
+                 object_record_changes.record_changes_file(stream, base_dir=base_dir)]
+    directories: list[Path] = []
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except FileNotFoundError:
+            continue
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if path.parent not in directories:
+            directories.append(path.parent)
+    for directory in directories:
+        _fsync_directory(directory)
 
 
 def follower_status(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
@@ -1057,6 +1110,7 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
                 raise _Stop(STATE_DIVERGED, "diverged")
             seq, chain = entry["seq"], journal.line_hash(journal.encode_entry(entry))
             if outcome == "applied":
+                _make_durable(base_dir, entry["stream"])
                 summary["applied"] += 1
                 state["last_applied_at"] = _utc(time.time())
         # The position after EVERY entry (module docstring).
@@ -1114,6 +1168,7 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
         else:
             object_records.replace_replicated_collection(stream, fields, records,
                                                          base_dir=base_dir, roots=roots)
+        _make_durable(base_dir, stream)
         taken[stream] = (epoch, seq, chain)
     epochs = {value[0] for value in taken.values()}
     if len(epochs) != 1:

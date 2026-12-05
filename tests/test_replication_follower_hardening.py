@@ -17,7 +17,9 @@ phase 4). Same two in-process boxes as tests/test_replication_follower.py.
 from __future__ import annotations
 
 import json
+import os
 import tracemalloc
+from pathlib import Path
 
 import pytest
 
@@ -233,3 +235,57 @@ def test_a_snapshot_is_prescanned_too(boxes, monkeypatch):
     result = pull(primary, follower)
     assert result["state"] == "rejected" and "tokens" in follower_state(follower)["last_error"]
     assert sizes == [] or max(sizes) < 1000
+
+
+# --- the rows reach the disk before the position -----------------------------------------------
+
+
+def _fd_path(fd):
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        import fcntl
+
+        return fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()
+
+
+def test_rows_are_fsynced_before_the_position_is_saved(boxes, monkeypatch):
+    primary, follower = boxes
+    pull(primary, follower)
+    for index in range(3):
+        write_note(primary, f"n{index}")
+    events: list = []
+    real_fsync, real_save = os.fsync, replication._save
+
+    def fsync(fd):
+        events.append(("fsync", os.path.realpath(_fd_path(fd))))
+        return real_fsync(fd)
+
+    def save(base_dir, state):
+        events.append(("save", state["seq"]))
+        return real_save(base_dir, state)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(replication, "_save", save)
+    result = pull(primary, follower)
+    assert result["applied"] == 3
+    notes = os.path.realpath(object_records.collection_records_file("notes",
+                                                                     base_dir=follower.data))
+    saves = [index for index, event in enumerate(events) if event[0] == "save"]
+    advancing = [index for index in saves if events[index][1] is not None]
+    state_dir = os.path.realpath(replication.follower_path(follower.data).parent)
+    checked = 0
+    previous = -1
+    for index in advancing:
+        between = [path for kind, path in events[previous + 1:index]
+                   if kind == "fsync" and not path.startswith(state_dir)]
+        if between:  # an entry was stored since the last save
+            assert any(Path(path).name.startswith(".records.tsv.") for path in between), between
+            assert notes in between and os.path.dirname(notes) in between, between
+            checked += 1
+        previous = index
+    assert checked == 3, events
+    # follower.json itself: its temp file and its directory, inside every save.
+    assert sum(1 for kind, path in events if kind == "fsync" and path == state_dir) >= 3
+    assert sum(1 for kind, path in events if kind == "fsync"
+               and Path(path).name.startswith(".follower.json.")) >= 3
