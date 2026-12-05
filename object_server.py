@@ -79,6 +79,7 @@ import object_reconciles
 import object_record_changes
 import object_finance
 import object_records
+import object_data_dir_fs
 import object_replication_journal
 import object_schema_versions
 import object_stock
@@ -14359,14 +14360,13 @@ async def _handle_admin_ops(
         await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
         return
 
-    await _send_json(
-        send,
-        {
-            "status": "ok",
-            "events": events,
-            "count": len(events),
-        },
-    )
+    payload: dict[str, Any] = {"status": "ok", "events": events, "count": len(events)}
+    fs_warning = object_data_dir_fs.last_warning()
+    if fs_warning is not None:
+        # Only when there is something to say: the answer is otherwise unchanged.
+        payload["data_dir_filesystem"] = {"path": fs_warning.path, "type": fs_warning.fs_type,
+                                          "warning": fs_warning.message}
+    await _send_json(send, payload)
 
 
 BACKUP_SCHEDULE_ENV = "DBBASIC_BACKUP_SCHEDULE"
@@ -19102,6 +19102,28 @@ def _note_analytics_posture_once() -> None:
           file=sys.stderr)
 
 
+def _check_data_dir_filesystem() -> str | None:
+    """At boot: file locks on a network filesystem are unreliable
+    (object_data_dir_fs). Returns the refusal message when replication is
+    on and the data directory is on one without
+    DBBASIC_ALLOW_NETWORK_DATA_DIR=true; otherwise warns (every start, and
+    on /admin/ops) and returns None. A probe that fails is not a refusal."""
+    try:
+        decision = object_data_dir_fs.check(
+            _data_dir(), replication=object_replication_journal.enabled())
+    except Exception as exc:  # noqa: BLE001 - the probe is advisory unless it finds a network fs
+        print(f"[dbbasic] data directory filesystem check failed ({exc})", file=sys.stderr)
+        return None
+    if decision.action == object_data_dir_fs.ACTION_REFUSE:
+        _LOG.error(decision.message)
+        print(f"[dbbasic] ERROR: {decision.message}", file=sys.stderr)
+        return decision.message
+    if decision.action == object_data_dir_fs.ACTION_WARN:
+        _LOG.warning(decision.message)
+        print(f"[dbbasic] {decision.message}", file=sys.stderr)
+    return None
+
+
 def _replication_settle_at_startup() -> None:
     """With replication on, settle each replicated collection's newest
     journal batch before the first request (object_replication_journal: a
@@ -19229,6 +19251,10 @@ async def _handle_lifespan(receive, send) -> None:
             _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
+            refusal = _check_data_dir_filesystem()
+            if refusal is not None:
+                await send({"type": "lifespan.startup.failed", "message": refusal})
+                return
             _replication_settle_at_startup()
             refusal = _note_blocked_permission_enforcement()
             if refusal is not None:

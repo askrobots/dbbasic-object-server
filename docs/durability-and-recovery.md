@@ -70,6 +70,37 @@ collection file and the change log — either of which can reconstruct the
 other. Your recovery, like your data, needs no special software: a short
 script replays the log.
 
+## Keep the data directory on a local disk
+
+Every write to a collection takes a file lock next to its records file, and
+the replication journal's numbering and hash chain rest on a lock of its
+own. On a network filesystem those locks cannot be trusted: NFS, SMB and
+FUSE network mounts can grant one lock to two writers, or lose it when the
+connection blinks, and two writers that both think they hold it can
+interleave a records file (SQLite's documentation warns the same of its own
+locks; git on a network share breaks commits the same way).
+
+So the server and the daemon look up the data directory's filesystem type
+when they start (`/proc/self/mounts` on Linux, `mount` on macOS; the longest
+matching mount point wins):
+
+- **replication on**, data directory on a network filesystem: they refuse to
+  start, naming the path and the type. `DBBASIC_ALLOW_NETWORK_DATA_DIR=true`
+  starts them anyway, with a warning at every start and on `/admin/ops`;
+- **replication off**: they start, with a loud warning at startup and on
+  `/admin/ops` (the `data_dir_filesystem` key, present only then).
+
+Flagged types: `nfs*`, `smbfs`, `cifs`, `smb2`, `smb3`, `afpfs`, `webdav`,
+`davfs`, `ncpfs`, `ceph`, `glusterfs`, `lustre`, `gpfs`, `beegfs`, `ocfs2`,
+`gfs2`, `afs`, and FUSE network mounts (`fuse.sshfs`, `fuse.rclone`,
+`fuse.s3fs`, `fuse.gcsfuse`, `fuse.davfs`, `fuse.curlftpfs` and the others
+listed in `object_data_dir_fs.py`). Local FUSE and VM filesystems are not:
+Docker's `overlay` and `fuse-overlayfs`, Docker Desktop's `grpcfuse` and
+`fakeowner`, `virtiofs` bind mounts (Docker Desktop, OrbStack). A type the
+list does not name is treated as local. On macOS, macFUSE reports every
+mount as `macfuse`, so an sshfs mount there cannot be told apart and is not
+flagged.
+
 ## The replication journal (off by default; being built)
 
 Replication between boxes is being built in phases; the journal it reads

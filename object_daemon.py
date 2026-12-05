@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +49,7 @@ import object_materialize
 import object_notify
 import object_packages
 import object_record_changes
+import object_data_dir_fs
 import object_records
 import object_replication_journal
 import object_rollups
@@ -2264,6 +2266,19 @@ def main():
 
     # Same data-dir resolution as the server: env first, ./data fallback.
     base_dir = os.environ.get("DBBASIC_DATA_DIR", "data")
+
+    # File locks on a network filesystem are unreliable (object_data_dir_fs):
+    # with replication on that refuses to start, as the server does.
+    try:
+        _fs = object_data_dir_fs.check(base_dir, replication=object_replication_journal.enabled())
+    except Exception as _exc:  # noqa: BLE001 - the probe is advisory unless it finds one
+        _fs = None
+        print(f"Data directory filesystem: check failed ({_exc})")
+    if _fs is not None and _fs.action == object_data_dir_fs.ACTION_REFUSE:
+        print(_fs.message, file=sys.stderr)
+        raise SystemExit(2)
+    if _fs is not None and _fs.action == object_data_dir_fs.ACTION_WARN:
+        print(_fs.message, file=sys.stderr)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
