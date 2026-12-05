@@ -163,3 +163,14 @@ def test_a_shared_object_is_not_told_the_grantees_address(tmp_path, monkeypatch)
     grantee = call("GET", "/objects/u_1_ip", USER_2)
     assert owner["status"] == 200 and owner["json"]["ip"] == "127.0.0.1", owner
     assert grantee["status"] == 200 and grantee["json"]["ip"] is None, grantee
+
+
+def test_fewer_forwarded_entries_than_hops_falls_back_to_the_peer(tmp_path, monkeypatch):
+    """Two hops trusted but one entry present: the entry is the client's own
+    write, so it is not believed; the socket peer is used."""
+    _echo(tmp_path, monkeypatch)
+    monkeypatch.setenv(object_server.RATE_LIMIT_TRUST_PROXY_HEADERS_ENV, "true")
+    monkeypatch.setenv(object_server.TRUSTED_PROXY_HOPS_ENV, "2")
+    ip = _ip(client=("203.0.113.7", 5000),
+             headers=[("x-forwarded-for", "10.9.9.9")])
+    assert ip == "203.0.113.7"

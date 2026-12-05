@@ -5900,7 +5900,9 @@ async def _handle_permissions_policy(
     body: bytes,
     headers: dict[str, str],
 ) -> None:
-    gate_error = _permissions_gate_error(headers)
+    gate_error = _admin_token_gate_error_with_reason(
+        headers, f"Permissions API requires {ADMIN_TOKEN_ENV}.", "The permissions policy"
+    )
     if gate_error is not None:
         status, message = gate_error
         await _send_json(send, {"status": "error", "error": message}, status=status)
@@ -8291,6 +8293,7 @@ async def _handle_object_body_method(
         payload,
         headers,
         permission_action=permission_action,
+        shares_query=query.get("shares") == "true",
     )
 
 
@@ -8714,6 +8717,7 @@ async def _execute_object_method(
     *,
     permission_action: str,
     server_keys: tuple[str, ...] = (),
+    shares_query: bool = False,
 ) -> None:
     # The owner rule before the gate, on every path that runs an object by
     # id, not only /objects/{id} (which already asked it). A site route,
@@ -8853,6 +8857,25 @@ async def _execute_object_method(
             return
 
     _append_ops_execution_error(object_id, method, result, headers)
+    if (
+        shares_query
+        and method == "PUT"
+        and parsed_owner is not None
+        and not _env_enabled(USER_OBJECT_SHARING_ENV)
+        and result.error is not None
+        and result.error.type == MethodNotSupportedError.__name__
+    ):
+        # The caller meant the share route, which is off, and the object has
+        # no PUT: "Method PUT not supported" would send them to the object's
+        # code. Say what is off, with the status a disabled feature gets.
+        await _send_json(
+            send,
+            {"status": "error",
+             "error": f"Sharing user objects is disabled on this server; set "
+                      f"{USER_OBJECT_SHARING_ENV}=true to turn it on."},
+            status=403,
+        )
+        return
     if serves_other and not _is_admin_caller(headers) and result.error is not None:
         # An exception's text is the owner's data as much as the answer is:
         # `KeyError: '555-0101'`, a traceback line quoting a row. The user
@@ -11206,6 +11229,26 @@ async def _handle_search(
     if warnings:
         payload["warnings"] = warnings
     await _send_json(send, payload)
+
+
+def _admin_token_gate_error_with_reason(
+    headers: dict[str, str],
+    missing_token_message: str,
+    what: str,
+) -> tuple[int, str] | None:
+    """The admin gate, with a reason in the 401 for a signed-in non-operator.
+
+    Same check and same status as `_admin_token_gate_error`; only the text
+    changes, and only when the caller is signed in (an owner who would
+    otherwise read a bare "Unauthorized" as "sign in"). Nothing is loosened.
+    """
+    gate_error = _admin_token_gate_error(headers, missing_token_message)
+    if gate_error is None or gate_error[0] != 401:
+        return gate_error
+    if _permission_subject(headers).user_id is None:
+        return gate_error
+    return (401, f"Unauthorized: {what} need the operator (admin) token "
+                 f"({ADMIN_TOKEN_ENV}); a signed-in user session is not enough.")
 
 
 def _operator_only_gate_error(
@@ -13772,9 +13815,10 @@ async def _handle_schema_put(
     body: bytes,
     headers: dict[str, str],
 ) -> None:
-    gate_error = _admin_token_gate_error(
+    gate_error = _admin_token_gate_error_with_reason(
         headers,
         f"Schema writes require {ADMIN_TOKEN_ENV}.",
+        "Schema writes",
     )
     if gate_error is not None:
         status, message = gate_error
@@ -13815,7 +13859,11 @@ async def _handle_schema_put(
         send,
         {
             "status": "ok",
-            "message": f"Schema updated to version {version_id}",
+            "message": (
+                f"Schema updated: saved as history entry {version_id} "
+                f"(version_id); the schema's own version field is "
+                f"{saved_schema.get('version')}"
+            ),
             "version_id": version_id,
             "collection": schema,
             "schema": saved_schema,
@@ -14288,17 +14336,27 @@ def _client_ip(scope: dict[str, Any], headers: dict[str, str]) -> str:
     so the client's address is the entry DBBASIC_TRUSTED_PROXY_HOPS from
     the right. Anything further left was written by the client and can say
     anything; the leftmost entry used to be taken, which let a client
-    behind an appending proxy pick its own address. A value that is not
-    an IP address is ignored.
+    behind an appending proxy pick its own address. With fewer entries than
+    hops, the socket peer is used. A value that is not an IP address is
+    ignored.
     """
     if _env_enabled(RATE_LIMIT_TRUST_PROXY_HEADERS_ENV):
         forwarded = [part.strip() for part in headers.get("x-forwarded-for", "").split(",")]
         forwarded = [part for part in forwarded if part]
         if forwarded:
             hops = _trusted_proxy_hops()
-            chosen = _valid_ip(forwarded[-hops] if len(forwarded) >= hops else forwarded[0])
-            if chosen:
-                return chosen
+            if len(forwarded) >= hops:
+                chosen = _valid_ip(forwarded[-hops])
+                if chosen:
+                    return chosen
+            else:
+                # Fewer entries than trusted proxies: every entry present
+                # may be client-written, so none is believed. The socket
+                # peer is the only address nobody else wrote.
+                client = scope.get("client")
+                if isinstance(client, (list, tuple)) and client:
+                    return str(client[0])
+                return "127.0.0.1"
 
         real_ip = _valid_ip(headers.get("x-real-ip", ""))
         if real_ip:
