@@ -61,6 +61,10 @@ SHORT="$(git rev-parse --short=12 "$COMMIT")"
 GIT_COMMON="$(git rev-parse --path-format=absolute --git-common-dir)"
 LOGS="${LINUX_SANDBOX_LOGS:-build/test-linux-sandbox}"
 rm -rf "$LOGS"; mkdir -p "$LOGS"; LOGS="$(cd "$LOGS" && pwd)"
+# The tests run as the image's server user, not as whoever runs this: on a
+# Linux host (unlike Docker Desktop's file sharing) the bind-mounted log
+# directory keeps its owner and mode, so it must be writable by anyone.
+chmod 777 "$LOGS"
 BASE_IMAGE="dbbasic-linux-sandbox:base-$SHORT"
 TEST_IMAGE="dbbasic-linux-sandbox:test-$SHORT"
 NAME="dbbasic-linux-sandbox-$SHORT-$$"
