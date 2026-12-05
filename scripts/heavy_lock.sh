@@ -13,7 +13,8 @@
 # scripts/gate.sh skip taking the lock again. The exit status is the command's.
 #
 # Environment: HEAVY_LOCK_REPORT (seconds between "waiting" lines, default 30),
-# HEAVY_LOCK_POLL (seconds between tries, default 1).
+# HEAVY_LOCK_POLL (seconds between tries, default 1), HEAVY_LOCK_STALE_EMPTY
+# (a lock directory with no pid file counts as stale after this many seconds, default 10).
 set -u
 [ $# -ge 1 ] || { echo "usage: scripts/heavy_lock.sh <command...>" >&2; exit 2; }
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +23,7 @@ case "$COMMON" in /*) ;; *) COMMON="$REPO/$COMMON";; esac
 LOCK="$COMMON/gate-lock"
 REPORT="${HEAVY_LOCK_REPORT:-30}"
 POLL="${HEAVY_LOCK_POLL:-1}"
+EMPTY_AGE="${HEAVY_LOCK_STALE_EMPTY:-10}"
 
 if [ -n "${HEAVY_LOCK_HELD:-}" ]; then exec "$@"; fi   # already inside the lock
 
@@ -49,15 +51,38 @@ trap 'on_signal -INT 130' INT
 trap 'on_signal -TERM 143' TERM
 trap 'on_signal -HUP 129' HUP
 
+mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null; }
+
+# Is the lock stale? A pid that is gone, or no pid file at all in a directory
+# older than HEAVY_LOCK_STALE_EMPTY seconds (a holder that died before writing it).
+stale_pid() {   # prints the pid read (empty for the pidless case) and returns 0 if stale
+  local pid m now
+  pid="$(holder)"
+  if [ -n "$pid" ]; then
+    kill -0 "$pid" 2>/dev/null && return 1
+    printf '%s' "$pid"; return 0
+  fi
+  [ -d "$LOCK" ] || return 1
+  m="$(mtime "$LOCK")"; now="$(date +%s)"
+  [ -n "$m" ] && [ $((now - m)) -gt "$EMPTY_AGE" ] || return 1
+  return 0
+}
+
 reported=""
 while ! take "$@"; do
-  pid="$(holder)"
-  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-    # re-read just before removing: only take over if it is still the dead one
-    if [ "$(holder)" = "$pid" ]; then
-      echo "heavy_lock: taking over a stale lock ($(describe); that pid is gone)" >&2
-      stale="$LOCK.stale.$$"
-      mv "$LOCK" "$stale" 2>/dev/null && rm -rf "$stale"
+  if seen="$(stale_pid)"; then
+    # Take over by renaming to a unique name, then check that what we moved is
+    # what we judged stale (same pid, still no live holder); otherwise put it back.
+    stale="$LOCK.stale.$$"
+    if mv "$LOCK" "$stale" 2>/dev/null; then
+      now_pid="$(cat "$stale/pid" 2>/dev/null)"
+      if [ "$now_pid" = "$seen" ] && { [ -z "$now_pid" ] || ! kill -0 "$now_pid" 2>/dev/null; }; then
+        echo "heavy_lock: taking over a stale lock (pid ${now_pid:-none}, running: $(cat "$stale/command" 2>/dev/null); ${now_pid:+that pid is gone}${now_pid:-no pid file, older than ${EMPTY_AGE}s})" >&2
+        rm -rf "$stale"
+      else
+        [ -e "$LOCK" ] || mv "$stale" "$LOCK" 2>/dev/null || true
+        [ -e "$stale" ] && rm -rf "$stale"
+      fi
       continue
     fi
   fi

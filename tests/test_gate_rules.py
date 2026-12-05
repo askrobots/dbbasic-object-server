@@ -595,3 +595,23 @@ def test_the_gate_holds_the_lock_while_it_runs_and_a_dry_run_does_not(repo, tmp_
     done = subprocess.run(["bash", str(repo / "scripts" / "gate.sh"), "--base", first],
                           capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": "1"})
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_an_old_lock_with_no_pid_file_is_taken_over_and_a_fresh_one_is_waited_on(repo):
+    import time
+    lock = lock_dir(repo)
+    lock.mkdir()
+    old = time.time() - 60
+    os.utime(lock, (old, old))
+    proc = heavy(repo, "echo", "took-over")
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0 and "took-over" in out
+    assert "stale lock" in err and "no pid file" in err
+    assert not lock.exists()
+    # a lock made just now may be a holder about to write its pid: wait
+    lock.mkdir()
+    waiter = heavy(repo, "echo", "ran", HEAVY_LOCK_STALE_EMPTY="3")
+    time.sleep(1.5)
+    assert waiter.poll() is None
+    out, err = waiter.communicate(timeout=30)       # becomes stale after 3 s
+    assert "ran" in out and "stale lock" in err
