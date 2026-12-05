@@ -2783,6 +2783,43 @@ def sync_fenced_attention(base_dir: Path | str) -> str | None:
 # --- rejoin --------------------------------------------------------------------------------
 
 
+def _keep_replicated_files(base_dir: Path | str, epoch: int, moment: float) -> str:
+    """Copy every replicated collection's files (and the device-token store)
+    to replication/retired/data-epoch-<e>-<time>/data/..., fsynced. Returns
+    the path under replication/. Done before a forced rejoin's reseed."""
+    import shutil
+
+    import object_device_tokens
+    import object_records
+
+    data = Path(base_dir)
+    name = f"data-epoch-{epoch}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(moment))}"
+    target = journal.replication_dir(base_dir) / journal.RETIRED_DIR / name / "data"
+    sources = []
+    for stream in sorted(journal.replicated_streams()):
+        if stream == object_device_tokens.STREAM:
+            sources.append(object_device_tokens.device_tokens_path(base_dir))
+        else:
+            sources.append(object_records.collection_records_file(stream, base_dir=base_dir).parent)
+    for source in sources:
+        if not source.exists():
+            continue
+        destination = target / source.relative_to(data)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, destination)
+    for path in sorted(target.rglob("*")):
+        if path.is_file():
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    return f"{journal.RETIRED_DIR}/{name}"
+
+
 def rejoin(base_dir: Path | str, primary: Any, *, force: bool = False,
            now: float | None = None) -> dict[str, Any]:
     """Make this box a follower of ``primary`` (the new primary).
@@ -2804,14 +2841,23 @@ def rejoin(base_dir: Path | str, primary: Any, *, force: bool = False,
     role = (state or {}).get("role")
     if role == journal.ROLE_FENCED or (role == journal.ROLE_FOLLOWER
                                        and (state or {}).get("retire_journal")):
+        kept_copy = None
         if role == journal.ROLE_FENCED:
             summary = complete_set_aside(base_dir, now=moment) or {}
             if not summary.get("exact") and not force:
                 raise PromotionRefused(
                     "set_aside_not_exact", "the set-aside could not be shown to be exactly the "
                     "unreplicated tail (" + "; ".join(summary.get("problems") or ["unknown"])
-                    + "). Look at it first; rejoin with force to go on (the old journal is kept "
-                    "under replication/retired/ either way)")
+                    + "). Look at it first. Rejoin with force to go on: the old journal and a "
+                    "copy of every replicated collection's files are then kept under "
+                    "replication/retired/, because the reseed replaces the rows and some of "
+                    "this box's writes may be nowhere else")
+            if not summary.get("exact"):
+                # Some of this box's writes may be in no set-aside (pruned
+                # entries, a fork before the start): their only copy is the
+                # rows the reseed is about to replace.
+                kept_copy = _keep_replicated_files(base_dir, int((state or {}).get("epoch") or 0),
+                                                   moment)
         with _pull_lock(base_dir) as mine:
             if not mine:
                 raise PromotionRefused("busy", "a pull runs on this box; stop the daemon first")
@@ -2820,6 +2866,8 @@ def rejoin(base_dir: Path | str, primary: Any, *, force: bool = False,
             journal.retire_to_follower(base_dir, url, secrets.token_hex(16), _utc(moment))
             _save(base_dir, _fresh_state(url))
         how = "fenced"
+        if kept_copy is not None:
+            _ops_event(base_dir, {"event": "rejoin_kept_files", "path": kept_copy})
     elif role == journal.ROLE_FOLLOWER:
         with _pull_lock(base_dir) as mine:
             if not mine:
@@ -2837,8 +2885,14 @@ def rejoin(base_dir: Path | str, primary: Any, *, force: bool = False,
     _ROLE_CACHE.clear()
     _ops_event(base_dir, {"event": "rejoined", "from_role": how, "primary": url})
     sync_fenced_attention(base_dir)
+    steps = rejoin_next_steps(base_dir, url)
+    if how == "fenced" and kept_copy is not None:
+        steps.append(f"the set-aside was not exact: a copy of this box's replicated collections "
+                     f"as they were (data/collections/..., data/identity/...) is kept in "
+                     f"replication/{kept_copy}; compare it with the new primary before "
+                     "deleting it")
     return {"role": journal.ROLE_FOLLOWER, "primary": url, "from_role": how,
-            "next_steps": rejoin_next_steps(base_dir, url)}
+            "next_steps": steps}
 
 
 # --- the peer probe ------------------------------------------------------------------------
