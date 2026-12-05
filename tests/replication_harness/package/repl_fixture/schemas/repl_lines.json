@@ -1,0 +1,2 @@
+{"name": "repl_lines", "fields": [
+  {"name": "id"}, {"name": "invoice_id", "type": "text"}, {"name": "amount_cents", "type": "integer"}]}

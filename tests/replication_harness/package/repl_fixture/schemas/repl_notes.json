@@ -1,0 +1,3 @@
+{"name": "repl_notes", "fields": [
+  {"name": "id"}, {"name": "title", "type": "text"}, {"name": "body", "type": "text"},
+  {"name": "writer", "type": "text"}]}

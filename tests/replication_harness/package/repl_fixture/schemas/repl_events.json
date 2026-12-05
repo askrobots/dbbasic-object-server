@@ -1,0 +1,2 @@
+{"name": "repl_events", "storage": "append", "fields": [
+  {"name": "id"}, {"name": "created_at", "type": "text"}, {"name": "what", "type": "text"}]}

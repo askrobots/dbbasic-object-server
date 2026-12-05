@@ -1,0 +1,5 @@
+{"name": "repl_invoices", "fields": [
+  {"name": "id"}, {"name": "customer", "type": "text"},
+  {"name": "total_cents", "type": "computed",
+   "rollup": {"collection": "repl_lines", "fk_field": "invoice_id", "op": "sum", "field": "amount_cents"}},
+  {"name": "label", "type": "computed", "formula": "customer + \": \" + total_cents"}]}
