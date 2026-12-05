@@ -20,6 +20,14 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### The push check now enforces the changelog, and docs-only pushes are quicker
+
+The project's own pre-push check was documented as refusing a commit the
+changelog doesn't mention, and a docs page out of step with the app's help
+pages, but it ran neither check; one such commit passed it. It runs both
+now. A change that touches only documentation also skips the slow
+older-Python run, which can't find anything in it. (14951e3)
+
 ### Old-Python workarounds removed
 
 The code that existed only to cope with Python 3.10 and 3.11 is gone: dates
