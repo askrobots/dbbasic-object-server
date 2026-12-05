@@ -58,7 +58,7 @@ to it. After about 7pm US Eastern the UTC date is already tomorrow, so a
 shop that takes same-day evening orders should write `"today-1"`. A
 limit the server cannot read is refused when the schema is saved, naming
 the field. Found by a simulated bakery. (cb10843, ce6df11, 88e8444,
-92539ab)
+92539ab, 05b73ff)
 
 ### The guide shows how to cap a number and a text length
 
