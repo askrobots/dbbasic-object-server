@@ -16082,7 +16082,25 @@ primary (a probe cannot fence what it cannot ask). It is not silent: a
 primary with active replication keys whose probe cannot run (key file
 unreadable or not owner-only, a peer unreachable, `401`, an answer that is
 not a status) gives the same warning as one with no peers (below), naming
-the peer and what failed, until a probe works again.
+the peer and what failed, until a probe works again. So does a probe that
+has stopped: no record newer than three probe intervals (or none at all
+once the process has run that long), or a record that cannot be read; the
+daemon may be down.
+
+**A newer primary that cannot fence this box holds its writes.** A
+configured peer that answers (`200`, over the URL and TLS identity the
+operator configured, to this box's key) that it is the primary of a higher
+epoch, but gives no `epoch_started_after_seq`, or whose fence is refused, is
+certain evidence of a second primary. This is the one probe outcome that
+fails closed: `replication/state.json` records `newer_primary_seen`, every
+journalled write is refused with `409` (`code: ""newer_primary_seen""`,
+`primary` and `epoch` naming the peer), reactions stop, and the warning and
+attention item say why. It ends when the box is fenced (by hand, or by a
+later probe that can fence it) or when a person who knows this box is the
+primary runs `python -m object_replication confirm-primary --base-dir <data
+dir> --yes`. A peer at the same or a lower epoch, one that cannot be reached,
+and one that refuses the key never hold writes. The answer is trusted as far
+as a fence is: anyone who could forge it could already fence the box.
 
 The probe runs in the daemon; each run is recorded in
 `replication/probe.json`, so the server shows it too. `GET
@@ -16093,13 +16111,18 @@ object_replication status --base-dir <data dir>`, include:
 ""probe"": {""configured"": true, ""peers"": [""https://new.example""],
           ""interval_seconds"": 15, ""last_run_at"": ""2026-12-05T22:06:05Z"",
           ""last_result"": ""unreachable"",
-          ""last_peers"": {""https://new.example"": ""unreachable: ...""},
-          ""problem"": ""https://new.example unreachable: ...""}
+          ""last_peers"": {""https://new.example"": {""outcome"": ""unreachable"",
+                         ""role"": null, ""epoch"": null, ""detail"": ""...""}},
+          ""problem"": ""https://new.example: unreachable (...)""}
 ```
 
-`last_result` is `answered` (every peer gave its status), `fenced`,
-`unreachable`, `key_unreadable`, `auth_refused` (`401`/`403`) or `refused`
-(an answer that is not a status); `null` when no probe has run.
+`last_result` is the worst of the peers' outcomes: `fenced`,
+`newer_primary` (writes held, above), `key_unreadable`, `auth_refused`
+(`401`/`403`), `unreachable`, `refused` (an answer that is not a status),
+`split_primary` (a primary of the same epoch) or `answered`; `null` when no
+probe has run. A peer's `role` is shown only when it is a known role and its
+`epoch` only when it is a whole number; `problem` also says when the probe
+has stopped running.
 `configured: false` means no `DBBASIC_REPLICATION_PEERS`. `status` also
 prints `unfenceable_warning`. The daemon prints the warning as a banner on
 stderr each time it changes. Every outcome is an ops event under `replication`; a fenced box
@@ -16140,6 +16163,7 @@ the follower was storing when it stopped cannot be checked; `force` promotes
 anyway), `primary_elsewhere`, `split_batch` (a write the follower stored
 only part of could not be undone), `busy`, `set_aside_not_exact`,
 `not_fenced`, `floors_differ`, `replication_state`; a malformed body is `400`.
+A write to a box holding for a newer primary is `409` `newer_primary_seen`.
 
 ## Collections
 
