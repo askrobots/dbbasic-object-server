@@ -5222,6 +5222,11 @@ from is in place and **off** unless
 `data/replication/` directory is made and every data file is written byte for
 byte as before.
 
+Also in place: the routes a second box pulls the journal through, and the
+read-only replication keys (`drk_`) it presents. They are in
+[http-api-contract.md](/docs/http-api-contract#replication). The server does not
+yet act as a follower itself, and promotion is not built.
+
 The journal has a size floor. `DBBASIC_REPLICATION_SEGMENT_BYTES` (default
 8 MiB) is when a segment is sealed and a new one started;
 `DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` (default 256 MiB) is how much journal
@@ -15278,6 +15283,350 @@ names they own; a device token never. A request carrying a `ddt_` token
 is answered 401 `device_token_invalid` before any route runs, and 429
 `device_token_rate_limited` while its address is over the failure limit. See
 device-tokens.md.
+
+## Replication
+
+Off unless `DBBASIC_ENABLE_REPLICATION=true`. With it off none of the routes in
+this section exists (404) and nothing is written for it. With it on, the box
+keeps a journal of every change to the collections named in
+`DBBASIC_REPLICATION_COLLECTIONS`
+([durability-and-recovery.md](/docs/durability-and-recovery#the-replication-journal-off-by-default-being-built)),
+and a second box (a *follower*) can copy those collections by pulling the
+journal over HTTPS. This section is everything a follower needs: it can be
+written from this page alone.
+
+```http
+GET /replication/changes?after=<seq>&epoch=<n>&chain=<hash>&limit=<n>
+GET /replication/snapshot?collection=<name>
+GET /replication/digest?collections=<a>,<b>
+GET /replication/status
+POST /admin/replication/keys
+GET /admin/replication/keys
+DELETE /admin/replication/keys/{key_id}
+```
+
+What is built so far is the primary's side: the routes a follower reads, and
+the keys. The server does not yet act as a follower itself, and promotion is
+not built.
+
+### Replication keys
+
+A follower authenticates with a replication key, `Authorization: Bearer
+drk_<32 characters>`. A key:
+
+- **reads only, and only on the four `/replication/` routes.** Presented to
+  any other route (records, objects, admin, `/identity`, `/health`, the
+  websocket) it is answered 401 `replication_key_invalid` before the route
+  runs, whether or not the key is good. It is never treated as a session, is
+  never sent to an identity source, and is nobody: it carries no user and no
+  role. This holds with replication off too.
+- **is scoped.** It names the collections it may read, and `@device_tokens`
+  if it may read the device-token stream (hashes and revocations, never a
+  raw token). There is no wildcard. What a key can actually read is what it
+  names *and* what the box replicates.
+- **is stored as a hash.** The key is shown once, when issued. The box keeps
+  only its SHA-256, in `identity/replication_keys.tsv` (owner-only, left out
+  of portable backups like the rest of `identity/`).
+- **is revocable.** A revoked key is 401 on its next request and stays in the
+  list as a tombstone.
+
+Keys are managed behind the admin gate, like every `/admin` route.
+
+```http
+POST /admin/replication/keys
+```
+
+```json
+{""name"": ""second-box"", ""collections"": [""orders"", ""customers"", ""@device_tokens""]}
+```
+
+`name` is a label for you (1 to 64 printable characters). `collections` is a
+non-empty list of collection names and, optionally, `@device_tokens`; at most
+64. Any other field is refused. Answer, `201`:
+
+```json
+{
+  ""status"": ""ok"",
+  ""key_id"": ""rk_5f0c2a9d1b7e4c33"",
+  ""name"": ""second-box"",
+  ""collections"": [""@device_tokens"", ""customers"", ""orders""],
+  ""created_at"": ""2026-12-05T10:00:00Z"",
+  ""last_used_at"": null,
+  ""revoked_at"": null,
+  ""key"": ""drk_abcdefghijklmnopqrstuvwxyz234567""
+}
+```
+
+`key` is never shown again. When a named collection is not in
+`DBBASIC_REPLICATION_COLLECTIONS` the answer also carries
+`""not_replicated"": [""...""]`: the key is issued, and reads nothing of those
+until the setting names them.
+
+`GET /admin/replication/keys` answers `{""status"": ""ok"", ""keys"": [...],
+""count"": n}`: every key, revoked ones included, with the fields above except
+`key`. `last_used_at` is updated at most once an hour.
+
+`DELETE /admin/replication/keys/{key_id}` answers `{""status"": ""ok"", ""key"":
+{...}}` with `revoked_at` set. Revoking twice is the same answer.
+
+| Status | When |
+|---|---|
+| 400 | the body is not a JSON object, has an unknown field, or `name` / `collections` is not usable |
+| 401 | not the admin gate (a replication key included) |
+| 404 | `DELETE` for a `key_id` that does not exist; any of these routes with replication off |
+| 405 | another method |
+| 409 | the box already holds 100 active keys (1,000 including revoked ones) |
+| 503 | the key file cannot be read |
+
+Issuing and revoking write `replication_key_issued` and
+`replication_key_revoked` rows to the ops log (`GET /admin/ops?kind=auth`).
+
+### Who may call the `/replication/` routes
+
+| Caller | `changes`, `snapshot` | `digest`, `status` |
+|---|---|---|
+| a live replication key | yes, within its scope | yes, within its scope |
+| the admin token (`DBBASIC_ADMIN_TOKEN` itself) | 403 `replication_key_required` | yes, every replicated collection |
+| anything else (no credential, a session, an API key, a device token) | 401 | 401 |
+
+A key that is unknown, revoked or malformed gets the same answer in every
+case, before anything else runs:
+
+```http
+401 Unauthorized
+WWW-Authenticate: Bearer error=""invalid_token""
+```
+
+```json
+{""status"": ""error"", ""error"": ""Replication key not accepted."", ""code"": ""replication_key_invalid""}
+```
+
+Failed attempts are counted per client address. After
+`DBBASIC_REPLICATION_KEY_FAILURE_LIMIT` failures (default 20) inside
+`DBBASIC_REPLICATION_KEY_FAILURE_WINDOW_SECONDS` (default 900) every further
+*failing* request from that address is:
+
+```http
+429 Too Many Requests
+Retry-After: 840
+```
+
+```json
+{""status"": ""error"", ""error"": ""Too many failed attempts. Try again later."",
+ ""code"": ""replication_key_rate_limited"", ""retry_after"": 840}
+```
+
+A good key is never held up by this, so a follower behind the same address as
+someone guessing keeps working. The limit cannot be switched off. Each failure
+is an ops-log row (`replication_key_refused`, then one
+`replication_key_rate_limited` a minute while the address is held) carrying
+the address, the reason and eight hex characters of a hash of what was sent:
+never the key. The ordinary request rate limit ([Rate Limits](#rate-limits))
+applies to these routes as to any other.
+
+All four routes are `GET` (anything else is 405) and every answer is sent with
+`Cache-Control: no-store`. If the journal or a store cannot be read the answer
+is `503 {""status"": ""error"", ""error"": ""replication_unavailable""}` with
+`Retry-After`; the reason is in the server's log, not in the answer.
+
+### The journal a follower reads
+
+Every change to a replicated collection is one numbered entry:
+
+```json
+{""seq"": 4812, ""epoch"": 3, ""prev"": ""<hash of entry 4811>"", ""at"": ""2026-12-05T10:00:00Z"",
+ ""stream"": ""orders"", ""kind"": ""record"", ""body"": {""..."": ""...""}}
+```
+
+- `seq` counts up by one with no gap, across every stream.
+- `epoch` is the journal's generation. It goes up when history stops being
+  continuous (today: a restore from backup replaced data). A position is the
+  pair `(epoch, seq)`.
+- `stream` is the collection name, `@device_tokens` for the device-token
+  store, or `@epoch` for an epoch marker.
+- **An entry's hash** is the SHA-256 (lowercase hex) of the entry as JSON with
+  keys sorted, no spaces (`"",""` and `"":""` separators), non-ASCII characters
+  written as themselves, encoded as UTF-8. `prev` is the hash of the entry
+  before it (`""""` for entry 1), so the entries form a chain.
+- **A row's rev** is the SHA-256 of the row as JSON in that same form, after
+  leaving out every field whose value is `""""`. No row is rev `""""`.
+
+All values in a row are strings.
+
+| `kind` | `body` | What a follower does |
+|---|---|---|
+| `record` | `action` (`create`, `update`, `delete`), `id`, `before`, `after` (rows, or `null`), `before_rev`, `after_rev`, `fields` (the collection's column order after the write), `change` (the audit-log line the primary wrote, or `null`). May carry `compensates` (the `seq` it undoes) and `part` (`[index, count]` of a multi-row write). | If its row's rev is `before_rev`: store `after` (or delete the row when `after` is `null`). If it is already `after_rev`: nothing. Anything else: stop, the copies have diverged. |
+| `prune` | `removed`: a list of `[id, rev]` pairs; `fields` | Delete each listed row whose rev matches. A listed row it does not hold is fine; a different rev is a divergence. |
+| `device_token` | `token_hash`, `before`, `row` (token rows, or `null`), `before_rev`, `after_rev`; may carry `compensates`, `part`. A token row is `token_hash`, `name`, `owner_user_id`, `created_at`, `revoked_at`, and `dns_row_id` when set. | As `record`, keyed by `token_hash`. Never un-revoke a row. |
+| `epoch` | `epoch`, `started_after_seq`, `reason` | Nothing to apply. |
+| `settled` | `through` | Nothing to apply (the primary's own bookkeeping). |
+
+An entry is applied as stored: the primary has already validated it, so a
+follower runs no validation, no hook and no reaction of its own. A follower
+that meets a `kind` it does not know must stop rather than skip it.
+
+A write that the primary could not finish is followed by a second entry that
+undoes it (`compensates`). Applied in order, the two cancel out; a follower
+needs no special case.
+
+### Changes
+
+```http
+GET /replication/changes?after=4812&epoch=3&chain=<hash of entry 4812>&limit=500
+```
+
+""Give me what comes after entry 4812 of epoch 3, whose hash I believe is
+`chain`."" `after` and `epoch` are required, written in plain digits. `chain`
+is 64 lowercase hex characters; leave it out (or empty) only with `after=0`.
+`limit` is 1 to 1000, default 500.
+
+```json
+{
+  ""status"": ""ok"",
+  ""epoch"": 3,
+  ""entries"": [
+    {""seq"": 4813, ""epoch"": 3, ""prev"": ""..."", ""at"": ""..."", ""stream"": ""orders"", ""kind"": ""record"", ""body"": {}},
+    {""skip"": [4814, 4820], ""hash"": ""<hash of entry 4820>""},
+    {""seq"": 4821, ""epoch"": 3, ""prev"": ""<hash of entry 4820>"", ""at"": ""..."", ""stream"": ""orders"", ""kind"": ""record"", ""body"": {}}
+  ],
+  ""last_seq"": 4821,
+  ""chain"": ""<hash of entry 4821>"",
+  ""head_seq"": 5120,
+  ""oldest_seq"": 4000,
+  ""has_more"": true
+}
+```
+
+Entries come oldest first. Entries the key may not read are replaced by a
+stub, and a run of them by one stub: `skip` is the first and last `seq` of the
+run and `hash` is the hash of the last one. So the chain can still be checked
+(the next entry's `prev` equals the stub's `hash`) and nothing of those
+entries is told but how many there were. `last_seq` is the last `seq` this
+page covers and `chain` is its hash: send them as `after` and `chain` next
+time. `has_more` true means ask again at once. A follower that is caught up
+gets `""entries"": []`.
+
+| Status | Body | Meaning, and what the follower does |
+|---|---|---|
+| 400 | `{""status"": ""error"", ""error"": ""...""}` | a parameter is missing or not usable |
+| 401 | `replication_key_invalid` (above) | stop pulling; keep the data; a person looks |
+| 409 | `{""status"": ""error"", ""error"": ""chain_mismatch"", ""epoch"": 3, ""head_seq"": 5120}` | entry `after` exists here but its hash is not `chain`: the two histories differ. Record a divergence and stop. Do not reseed without a person. |
+| 409 | `{""status"": ""error"", ""error"": ""follower_ahead"", ""epoch"": 3, ""head_seq"": 5120}` | `after` is past this box's newest entry. Same: record it and stop. |
+| 409 | `{""status"": ""error"", ""error"": ""not_primary"", ""role"": ""follower"", ""primary"": ""https://..."", ""epoch"": 3}` | this box does not serve changes (`role` is `follower` or `fenced`; `primary` is the box that does, or `null` when it does not know) |
+| 410 | `{""status"": ""error"", ""error"": ""cursor_gone"", ""oldest_seq"": 4000, ""head_seq"": 5120, ""epoch"": 4}` | the position cannot be continued from: `epoch` is not this box's, or the entries after `after` have been pruned (`after` is below `oldest_seq - 1`). Take a fresh snapshot of every collection and carry on from there. |
+| 429 | (above) | wait `Retry-After` |
+| 503 | `replication_unavailable` | try again later |
+
+Asking with a higher `epoch` than the box has is also 410 and changes nothing
+on the box: a key cannot stop a primary from taking writes.
+
+### Snapshot
+
+```http
+GET /replication/snapshot?collection=orders
+```
+
+One collection, or `@device_tokens`, whole:
+
+```json
+{
+  ""status"": ""ok"",
+  ""collection"": ""orders"",
+  ""epoch"": 3,
+  ""seq"": 5120,
+  ""chain"": ""<hash of entry 5120>"",
+  ""fields"": [""id"", ""customer"", ""total""],
+  ""schema_sha256"": ""<hash>"",
+  ""count"": 2,
+  ""records"": [{""id"": ""o1"", ""customer"": ""c9"", ""total"": ""1200""}, {""id"": ""o2"", ""customer"": ""c4"", ""total"": """"}]
+}
+```
+
+The rows are exactly the collection after entry `seq` and before entry
+`seq + 1`, even while writes are going on: the snapshot is taken holding the
+collection's write lock, and a write that had been cut off half way is undone
+first. Rows are sorted by `id` and carry every field (`""""` when empty). For
+`@device_tokens` the rows are token rows as in a `device_token` entry, revoked
+ones included, sorted by `token_hash`.
+
+To seed, a follower takes a snapshot of each collection, remembers each one's
+`seq` as that collection's floor, and starts pulling changes from the lowest
+`(seq, chain)` of them; it ignores an entry for a collection at or below that
+collection's floor.
+
+`schema_sha256` fingerprints the collection's schema as this box reads it
+(`""""` if it has none). Schemas are not replicated: a follower must have the
+same packages installed, and one whose own fingerprint differs should stop
+rather than store rows under different rules.
+
+| Status | Body `error` | When |
+|---|---|---|
+| 400 | (a sentence) | `collection` is missing or not a collection name |
+| 403 | `out_of_scope` | the key does not name this collection (the same answer whether or not it exists) |
+| 404 | `collection_not_replicated` | the key names it, but it is not in `DBBASIC_REPLICATION_COLLECTIONS` |
+| 404 | `unknown_collection` | replicated and in scope, but no such collection exists on this box yet |
+| 409 | `not_primary` | as for changes |
+| 413 | `snapshot_too_large` (with `limit_bytes`, `count`) | the answer would be over 64 MiB; seed that collection from a backup instead |
+| 503 | `replication_unavailable` | includes: the stored rows match neither side of an unfinished write, so no snapshot is given until a person has looked (see the `replication` ops events) |
+
+### Digest
+
+```http
+GET /replication/digest?collections=orders,customers
+```
+
+A fingerprint of each collection, to compare two boxes without copying rows.
+Without `collections` it covers everything the caller may read.
+
+```json
+{
+  ""status"": ""ok"",
+  ""role"": ""primary"",
+  ""epoch"": 3,
+  ""collections"": {
+    ""orders"": {""seq"": 5120, ""count"": 2, ""hash"": ""<sha256>"", ""schema_sha256"": ""<hash>""}
+  }
+}
+```
+
+`hash` is the SHA-256 of one line per row, `<id> TAB <rev> NEWLINE`, rows
+sorted by `id`. For `@device_tokens` each line is `<token_hash> TAB <name> TAB
+<owner_user_id> TAB <created_at> TAB <revoked_at> NEWLINE`, sorted by
+`token_hash`. `seq` is the journal's newest entry at the moment that
+collection was read (under its write lock), so a follower compares its own
+copy when it has applied every entry up to `seq` and none for that collection
+after it. Unlike changes and snapshot, a box that is
+not the primary answers too (`role` says which it is).
+
+400 for a name that is not a collection name; 403 `out_of_scope` when any
+named collection is outside the key's scope; otherwise 404
+`collection_not_replicated` when one is not replicated here.
+
+### Status
+
+```http
+GET /replication/status
+```
+
+On a primary:
+
+```json
+{
+  ""status"": ""ok"",
+  ""role"": ""primary"",
+  ""epoch"": 3,
+  ""epoch_started_after_seq"": 0,
+  ""head_seq"": 5120,
+  ""oldest_seq"": 4000,
+  ""journal_bytes"": 1048576,
+  ""collections"": [""customers"", ""orders""]
+}
+```
+
+`collections` lists what the caller may read here, not everything the box
+replicates. Entries `oldest_seq` to `head_seq` can still be pulled. On a box
+whose role is `follower` or `fenced` the answer is `status`, `role`, `epoch`
+and `primary` (a URL or `null`); more fields will be added with the follower.
 
 ## Collections
 

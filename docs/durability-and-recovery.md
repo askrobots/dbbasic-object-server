@@ -122,6 +122,11 @@ from is in place and **off** unless
 `data/replication/` directory is made and every data file is written byte for
 byte as before.
 
+Also in place: the routes a second box pulls the journal through, and the
+read-only replication keys (`drk_`) it presents. They are in
+[http-api-contract.md](http-api-contract.md#replication). The server does not
+yet act as a follower itself, and promotion is not built.
+
 The journal has a size floor. `DBBASIC_REPLICATION_SEGMENT_BYTES` (default
 8 MiB) is when a segment is sealed and a new one started;
 `DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` (default 256 MiB) is how much journal
