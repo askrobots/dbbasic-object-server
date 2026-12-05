@@ -1,0 +1,457 @@
+"""Per-name device tokens (`ddt_`): a secret that lets one device update one
+DNS name and nothing else.
+
+A dynamic-DNS client (a router, a Raspberry Pi, `ddclient`) holds a long-lived
+secret and presents it on every update. It must not be a user's session or
+API key: a leaked router config would then be the user. A device token is
+narrower than both. It authenticates as *nobody* (exactly anonymous rights in
+the permission engine) and carries one fact the server vouches for: the DNS
+name it was issued for. The object that handles the update reads that name
+from `request["_identity"]["device"]["name"]` and decides on it alone.
+
+Posture, the same as object_api_keys:
+
+- Rows live in an owner-only TSV under `identity/` (`0600`), excluded from
+  portable backups like the rest of `identity/`.
+- Only the hash is stored (`sha256:<hex>`, object_identity.hash_token). The
+  raw token exists once, in the issue response.
+- Comparison is constant-time (`hmac.compare_digest`).
+- Tokens carry a `ddt_` prefix so the auth layer routes them to this module
+  and nowhere else: a device token is never looked up as a session and never
+  forwarded to an identity source.
+
+What is different from API keys:
+
+- One ACTIVE token per name. Issuing for a name that has one revokes the old
+  one in the same write (rotation, no grace period).
+- Revoked rows are kept as tombstones, and every row carries `seq`, a
+  per-store number bumped on every change, so a later replication step can
+  ship "everything after seq N".
+- `last_used_at` is written, at most once an hour per token.
+
+The name is a fully qualified domain name, normalised the same way on issue
+and on check (normalize_name).
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import csv
+import fcntl
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import threading
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Iterable, Iterator
+
+import object_identity
+from object_versions import DEFAULT_DATA_DIR
+
+IDENTITY_DIR = "identity"
+DEVICE_TOKENS_FILE = "device_tokens.tsv"
+DEVICE_TOKEN_FIELDS = (
+    "seq", "token_hash", "name", "owner_user_id", "created_at", "last_used_at", "revoked_at",
+)
+
+TOKEN_PREFIX = "ddt_"
+_TOKEN_BYTES = 20  # 160 bits: exactly 32 base32 characters, no padding
+_TOKEN_RE = re.compile(r"^ddt_[a-z2-7]{32}$")
+LAST_USED_INTERVAL = timedelta(hours=1)
+
+MAX_NAME_LENGTH = 253
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+# Check reasons (check_token). Only REASON_OK carries a name.
+REASON_OK = "ok"
+REASON_MALFORMED = "malformed"
+REASON_UNKNOWN = "unknown"
+REASON_REVOKED = "revoked"
+
+_FILE_LOCKS: dict[Path, threading.Lock] = {}
+_FILE_LOCKS_LOCK = threading.Lock()
+
+
+class InvalidDeviceTokenError(ValueError):
+    """Raised when a device-token request is not usable (a bad name)."""
+
+
+class DeviceNameRefused(PermissionError):
+    """Raised when the caller may not manage the name (see issue_token's `may_manage`)."""
+
+
+@dataclass(frozen=True)
+class DeviceTokenRow:
+    seq: int
+    token_hash: str
+    name: str
+    owner_user_id: str
+    created_at: str
+    last_used_at: str
+    revoked_at: str
+
+    @property
+    def active(self) -> bool:
+        return not self.revoked_at
+
+    @property
+    def hash_prefix(self) -> str:
+        return hash_prefix_of(self.token_hash)
+
+    def public(self) -> dict[str, str | int | None]:
+        """Safe metadata: never the token or its hash."""
+        return {
+            "name": self.name,
+            "owner_user_id": self.owner_user_id or None,
+            "created_at": self.created_at,
+            "last_used_at": self.last_used_at or None,
+            "seq": self.seq,
+        }
+
+
+@dataclass(frozen=True)
+class DeviceTokenCheck:
+    """The outcome of check_token. `name` is set only when the token is good;
+    `hash_prefix` (at most 8 hex characters) is all a log line may carry."""
+
+    name: str | None
+    reason: str
+    hash_prefix: str
+
+
+def hash_prefix_of(token_hash: str) -> str:
+    return token_hash.partition(":")[2][:8]
+
+
+def presented_hash_prefix(token: str) -> str:
+    """The first 8 hex characters of the hash of whatever was presented: the
+    most a log line may say about a token, even a malformed one."""
+    digest = hashlib.sha256(str(token).encode("utf-8", "surrogatepass")).hexdigest()
+    return digest[:8]
+
+
+def looks_like_device_token(token: str | None) -> bool:
+    """True for anything this box must treat as its own device credential.
+
+    Deliberately wider than a well-formed token (case and surrounding space
+    ignored): a mistyped device secret is still a device secret, and it must
+    be refused here, never forwarded to an identity source."""
+    return isinstance(token, str) and token.strip()[: len(TOKEN_PREFIX)].lower() == TOKEN_PREFIX
+
+
+def new_token() -> str:
+    body = base64.b32encode(secrets.token_bytes(_TOKEN_BYTES)).decode("ascii").rstrip("=").lower()
+    return TOKEN_PREFIX + body
+
+
+def normalize_name(name: object) -> str:
+    """The canonical form of a DNS name: stripped, lowercase, no trailing dot,
+    IDNA (punycode) labels, each label 1-63 of [a-z0-9-] with no leading or
+    trailing hyphen, at least two labels, at most 253 characters."""
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidDeviceTokenError("name is required")
+    text = name.strip().lower()
+    if text.endswith("."):
+        text = text[:-1]
+    if not text:
+        raise InvalidDeviceTokenError("name is required")
+    try:
+        # str.encode("idna") is the stdlib encodings.idna codec: ToASCII per
+        # label (nameprep, then punycode for a label that is not ASCII).
+        ascii_name = text.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError) as exc:
+        raise InvalidDeviceTokenError("name is not a valid domain name") from exc
+    if len(ascii_name) > MAX_NAME_LENGTH:
+        raise InvalidDeviceTokenError(f"name must be at most {MAX_NAME_LENGTH} characters")
+    labels = ascii_name.split(".")
+    if len(labels) < 2:
+        raise InvalidDeviceTokenError("name must be a fully qualified domain name (at least two labels)")
+    for label in labels:
+        if not _LABEL_RE.fullmatch(label):
+            raise InvalidDeviceTokenError("name is not a valid domain name")
+    return ascii_name
+
+
+def device_tokens_path(base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:
+    root = Path(base_dir) / IDENTITY_DIR
+    path = root / DEVICE_TOKENS_FILE
+    try:
+        path.resolve(strict=False).relative_to(root.resolve(strict=False))
+    except ValueError as exc:
+        raise ValueError("Device tokens path escapes identity directory") from exc
+    return path
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_timestamp(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+# --- store operations -------------------------------------------------------
+
+def name_owner(rows: Iterable[DeviceTokenRow], name: str) -> str | None:
+    """Who owns `name`: the owner recorded on its first row ("" when the
+    admin token issued it), or None when no token was ever issued for it."""
+    first = None
+    for row in rows:
+        if row.name == name and (first is None or row.seq < first.seq):
+            first = row
+    return None if first is None else first.owner_user_id
+
+
+def issue_token(
+    name: str,
+    owner_user_id: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+    may_manage: Callable[[str | None], bool] | None = None,
+) -> tuple[DeviceTokenRow, str, DeviceTokenRow | None]:
+    """Issue a token for `name`. Returns (new row, RAW TOKEN, revoked row or None).
+
+    The raw token is the only time it exists. An active token for the same
+    name is revoked in the same write. `owner_user_id` is recorded only when
+    the name has no owner yet: the first issuer owns the name. `may_manage`,
+    given the current owner (None for a name never issued), decides under the
+    store's lock whether this caller may issue; DeviceNameRefused when not.
+    """
+    normalized = normalize_name(name)
+    raw_token = new_token()
+    stamp = _format_timestamp(now or _now())
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        rows = _read_rows(path)
+        owner = name_owner(rows, normalized)
+        if may_manage is not None and not may_manage(owner):
+            raise DeviceNameRefused(normalized)
+        seq = _max_seq(rows)
+        revoked = None
+        updated: list[DeviceTokenRow] = []
+        for row in rows:
+            if row.name == normalized and row.active:
+                seq += 1
+                row = replace(row, revoked_at=stamp, seq=seq)
+                revoked = row
+            updated.append(row)
+        seq += 1
+        new_row = DeviceTokenRow(
+            seq=seq,
+            token_hash=object_identity.hash_token(raw_token),
+            name=normalized,
+            owner_user_id=owner if owner is not None else (owner_user_id or ""),
+            created_at=stamp,
+            last_used_at="",
+            revoked_at="",
+        )
+        updated.append(new_row)
+        _write_rows(path, updated)
+    return new_row, raw_token, revoked
+
+
+def revoke_token(
+    name: str,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+    may_manage: Callable[[str | None], bool] | None = None,
+) -> DeviceTokenRow | None:
+    """Revoke the active token for `name` (kept as a tombstone). Returns the
+    revoked row, or None when there was no active token or `may_manage`
+    refuses: the caller cannot tell the two apart."""
+    normalized = normalize_name(name)
+    stamp = _format_timestamp(now or _now())
+    path = device_tokens_path(base_dir)
+    with _write_lock(path):
+        rows = _read_rows(path)
+        owner = name_owner(rows, normalized)
+        if owner is None or (may_manage is not None and not may_manage(owner)):
+            return None
+        seq = _max_seq(rows)
+        revoked = None
+        updated: list[DeviceTokenRow] = []
+        for row in rows:
+            if row.name == normalized and row.active:
+                seq += 1
+                row = replace(row, revoked_at=stamp, seq=seq)
+                revoked = row
+            updated.append(row)
+        if revoked is None:
+            return None
+        _write_rows(path, updated)
+    return revoked
+
+
+def list_tokens(
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    owner_user_id: str | None = None,
+) -> list[dict[str, str | int | None]]:
+    """Active tokens as safe metadata, oldest first; only `owner_user_id`'s
+    names when given."""
+    rows = _read_rows(device_tokens_path(base_dir))
+    return [
+        row.public()
+        for row in sorted(rows, key=lambda r: r.seq)
+        if row.active and (owner_user_id is None or row.owner_user_id == owner_user_id)
+    ]
+
+
+def read_rows(*, base_dir: Path | str = DEFAULT_DATA_DIR) -> list[DeviceTokenRow]:
+    """Every row, tombstones included, in seq order (for tests and, later,
+    replication)."""
+    return sorted(_read_rows(device_tokens_path(base_dir)), key=lambda r: r.seq)
+
+
+def check_token(
+    token: str | None,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> DeviceTokenCheck:
+    """Is `token` a live device token? Never raises for a bad token; raises
+    OSError/ValueError when the store cannot be read (the caller fails
+    closed). Writes last_used_at at most once an hour per token, best effort.
+    """
+    text = token if isinstance(token, str) else ""
+    prefix = presented_hash_prefix(text)
+    if not _TOKEN_RE.fullmatch(text):
+        return DeviceTokenCheck(None, REASON_MALFORMED, prefix)
+    presented = object_identity.hash_token(text)
+    path = device_tokens_path(base_dir)
+    rows = _read_rows(path)
+    found = None
+    for row in rows:
+        # Every row is compared, so the time taken does not say where the
+        # match was.
+        if hmac.compare_digest(row.token_hash, presented):
+            found = row
+    if found is None:
+        return DeviceTokenCheck(None, REASON_UNKNOWN, prefix)
+    if not found.active:
+        return DeviceTokenCheck(None, REASON_REVOKED, prefix)
+    moment = now or _now()
+    last = _parse_timestamp(found.last_used_at) if found.last_used_at else None
+    if last is None or moment - last >= LAST_USED_INTERVAL:
+        _touch(path, presented, moment)
+    return DeviceTokenCheck(found.name, REASON_OK, prefix)
+
+
+def _touch(path: Path, token_hash: str, moment: datetime) -> None:
+    """Record last_used_at; a failed write never decides an answer."""
+    stamp = _format_timestamp(moment)
+    try:
+        with _write_lock(path):
+            rows = _read_rows(path)
+            seq = _max_seq(rows)
+            changed = False
+            updated: list[DeviceTokenRow] = []
+            for row in rows:
+                if row.token_hash == token_hash and row.active:
+                    last = _parse_timestamp(row.last_used_at) if row.last_used_at else None
+                    if last is None or moment - last >= LAST_USED_INTERVAL:
+                        seq += 1
+                        row = replace(row, last_used_at=stamp, seq=seq)
+                        changed = True
+                updated.append(row)
+            if changed:
+                _write_rows(path, updated)
+    except (OSError, ValueError):
+        pass
+
+
+# --- file IO ------------------------------------------------------------------
+
+def _max_seq(rows: Iterable[DeviceTokenRow]) -> int:
+    return max((row.seq for row in rows), default=0)
+
+
+def _thread_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve(strict=False)
+    with _FILE_LOCKS_LOCK:
+        lock = _FILE_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[resolved] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _write_lock(path: Path) -> Iterator[None]:
+    """One writer at a time, across threads and across worker processes:
+    rotation must never leave two active tokens for a name. Readers need no
+    lock (writes are an atomic rename)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _thread_lock(path):
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_rows(path: Path) -> list[DeviceTokenRow]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    rows: list[DeviceTokenRow] = []
+    for raw in csv.DictReader(text.splitlines(), delimiter="\t"):
+        token_hash = (raw.get("token_hash") or "").strip()
+        name = (raw.get("name") or "").strip()
+        try:
+            seq = int((raw.get("seq") or "").strip())
+        except ValueError:
+            seq = 0
+        if not (token_hash and name):
+            continue
+        rows.append(DeviceTokenRow(
+            seq=seq,
+            token_hash=token_hash,
+            name=name,
+            owner_user_id=(raw.get("owner_user_id") or "").strip(),
+            created_at=(raw.get("created_at") or "").strip(),
+            last_used_at=(raw.get("last_used_at") or "").strip(),
+            revoked_at=(raw.get("revoked_at") or "").strip(),
+        ))
+    return rows
+
+
+def _write_rows(path: Path, rows: Iterable[DeviceTokenRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    with temp_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=DEVICE_TOKEN_FIELDS, delimiter="\t")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({
+                "seq": str(row.seq), "token_hash": row.token_hash, "name": row.name,
+                "owner_user_id": row.owner_user_id, "created_at": row.created_at,
+                "last_used_at": row.last_used_at, "revoked_at": row.revoked_at,
+            })
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temp_path, 0o600)
+    os.replace(temp_path, path)

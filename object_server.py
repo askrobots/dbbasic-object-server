@@ -42,6 +42,7 @@ import object_activity
 import object_backup
 import object_analytics
 import object_api_keys
+import object_device_tokens
 import object_signup
 import object_setup
 import object_webdav
@@ -158,6 +159,12 @@ LOGIN_LOCKOUT_WINDOW_SECONDS_ENV = "DBBASIC_LOGIN_LOCKOUT_WINDOW_SECONDS"
 DEFAULT_LOGIN_LOCKOUT_ATTEMPTS = 5
 DEFAULT_LOGIN_LOCKOUT_WINDOW_SECONDS = 900
 LOGIN_LOCKED_MESSAGE = "Too many failed attempts. Try again later."
+# Failed device-token (ddt_) attempts per client address before every ddt_
+# request from it is answered 429 until the window has passed (docs/device-tokens.md).
+DEVICE_TOKEN_FAILURE_LIMIT_ENV = "DBBASIC_DEVICE_TOKEN_FAILURE_LIMIT"
+DEVICE_TOKEN_FAILURE_WINDOW_SECONDS_ENV = "DBBASIC_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS"
+DEFAULT_DEVICE_TOKEN_FAILURE_LIMIT = 20
+DEFAULT_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS = 900
 LANDING_PATH_ENV = "DBBASIC_AUTH_LANDING_PATH"
 SIGNUP_ATTEMPTS_PER_HOUR_PER_IP = 5
 RESET_ATTEMPTS_PER_HOUR_PER_IP = 10
@@ -533,6 +540,10 @@ async def app(scope: dict[str, Any], receive, send) -> None:
             if response_started:
                 raise
             await _send_account_unusable(send_with_metrics)
+        except DeviceTokenRefused as exc:
+            if response_started:
+                raise
+            await _send_device_token_refused(send_with_metrics, exc)
     finally:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
@@ -671,11 +682,19 @@ async def _handle_websocket(scope: dict[str, Any], receive, send) -> None:
         return
 
     try:
+        device_token = _device_token_credential(headers)
+        if device_token is not None:
+            # Checked (and counted against the address's failure limit) like
+            # any ddt_ request, then refused: a device has anonymous rights,
+            # and anonymous callers get no live push.
+            _check_device_token_request(device_token)
+            await send({"type": "websocket.close", "code": 1008})
+            return
         subject = _permission_subject(headers)
     except IdentityStoreUnavailable:
         await send({"type": "websocket.close", "code": 1013})  # try again later
         return
-    except AccountUnusable:
+    except (AccountUnusable, DeviceTokenRefused):
         await send({"type": "websocket.close", "code": 1008})
         return
     if subject.user_id is None and "admin" not in subject.roles:
@@ -838,6 +857,14 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
             status=400,
         )
         return
+
+    # A device token (ddt_, Bearer or Basic password) is checked here, before
+    # any route or object runs: unknown, revoked or malformed is 401, too
+    # many failures from this address is 429 (app() answers both), never
+    # anonymous. Every later identity lookup resolves it the same way.
+    device_token = _device_token_credential(headers)
+    if device_token is not None:
+        _check_device_token_request(device_token)
 
     _maybe_append_metrics_snapshot()
     _permission_readiness_watch()
@@ -1239,6 +1266,17 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
 
         if path == http_api_contract.ADMIN_IDENTITY_SOURCES_FORGET_PATH:
             await _handle_admin_identity_sources_forget(send, method, body, headers)
+            return
+
+        if path == http_api_contract.ADMIN_DEVICE_TOKENS_PATH:
+            await _handle_admin_device_tokens(send, method, None, body, headers)
+            return
+
+        admin_device_tokens_prefix = f"{http_api_contract.ADMIN_DEVICE_TOKENS_PATH}/"
+        if path.startswith(admin_device_tokens_prefix):
+            await _handle_admin_device_tokens(
+                send, method, path.removeprefix(admin_device_tokens_prefix), body, headers
+            )
             return
 
         if path == http_api_contract.DAEMON_STATUS_PATH:
@@ -4952,6 +4990,131 @@ async def _handle_admin_identity_session(
         return
 
     await _handle_identity_session(send, method, session_id, headers)
+
+
+def _may_manage_device_name(user_id: str, owner_user_id: str | None) -> bool:
+    """May this signed-in (non-admin) user issue for or revoke a device name?
+
+    `owner_user_id` is the name's current owner: None for a name no token was
+    ever issued for, "" for one the admin token issued. For now a user owns a
+    name they were the first to issue a token for, so they may claim an
+    unissued name and manage their own.
+
+    TODO(app-dns): ownership moves to app-dns's dns_names collection; ask it
+    here (and only here) once that exists, instead of first-issuer-wins.
+    """
+    return owner_user_id is None or owner_user_id == user_id
+
+
+def _device_token_manager(headers: dict[str, str]) -> tuple[tuple[int, str] | None, str | None, str]:
+    """Who is managing device tokens: (error, user_id, actor).
+
+    The admin token or an admin session (the admin gate, as for every
+    /admin route) manages every name: user_id None. An ordinary signed-in
+    user manages only their own names: user_id theirs. A device token never
+    manages anything, valid or not.
+    """
+    if _device_token_credential(headers) is not None:
+        return (403, "A device token cannot manage device tokens."), None, ""
+    if _admin_token_gate_error(headers, "") is None:
+        session = _current_identity_session(headers)
+        actor = session.user_id if session is not None and session.user_id else "admin_token"
+        return None, None, actor
+    user_id = _signed_in_user_id(headers)
+    if not user_id:
+        return (401, "Unauthorized"), None, ""
+    return None, user_id, user_id
+
+
+async def _handle_admin_device_tokens(
+    send,
+    method: str,
+    name: str | None,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """Issue (POST, the raw token returned ONCE), list (GET) and revoke
+    (DELETE /admin/device-tokens/{name}) per-name device tokens.
+
+    The admin gate manages every name; a signed-in user only their own
+    (_may_manage_device_name). Another user's name is "No such device name"
+    (404) on revoke, the same answer as a name with no token, and is not
+    listed; issuing for it is refused (403), since issuing for a free name
+    claims it.
+    """
+    if (method == "DELETE") != (name is not None) or method not in {"GET", "POST", "DELETE"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    error, user_id, actor = _device_token_manager(headers)
+    if error is not None:
+        status, message = error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+    may_manage = None if user_id is None else (lambda owner: _may_manage_device_name(user_id, owner))
+    base_dir = _data_dir()
+
+    if method == "GET":
+        try:
+            tokens = object_device_tokens.list_tokens(base_dir=base_dir, owner_user_id=user_id)
+        except (OSError, ValueError) as exc:
+            await _send_identity_store_error(send, exc, headers)
+            return
+        await _send_json(send, {"status": "ok", "device_tokens": tokens, "count": len(tokens)})
+        return
+
+    if method == "POST":
+        try:
+            payload = _parse_json_body(body)
+        except ValueError as exc:
+            await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        try:
+            row, raw_token, revoked = object_device_tokens.issue_token(
+                payload.get("name"), user_id, base_dir=base_dir, may_manage=may_manage
+            )
+        except object_device_tokens.DeviceNameRefused:
+            await _send_json(
+                send,
+                {"status": "error", "error": "You cannot issue a token for this name."},
+                status=403,
+            )
+            return
+        except object_device_tokens.InvalidDeviceTokenError as exc:
+            await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        except OSError as exc:
+            await _send_identity_store_error(send, exc, headers)
+            return
+        label = f"hash={row.hash_prefix}"
+        if revoked is not None:
+            label += f" revoked={revoked.hash_prefix}"
+        _append_ops_auth_event(
+            "device_token_issued", identifier=row.name, user_id=actor, method="device_token_admin", label=label
+        )
+        # The ONLY time the raw token is ever returned.
+        await _send_json(
+            send,
+            {"status": "ok", "token": raw_token, "rotated": revoked is not None, **row.public()},
+            status=201,
+        )
+        return
+
+    try:
+        revoked = object_device_tokens.revoke_token(name, base_dir=base_dir, may_manage=may_manage)
+    except object_device_tokens.InvalidDeviceTokenError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except OSError as exc:
+        await _send_identity_store_error(send, exc, headers)
+        return
+    if revoked is None:
+        await _send_json(send, {"status": "error", "error": "No such device name"}, status=404)
+        return
+    _append_ops_auth_event(
+        "device_token_revoked", identifier=revoked.name, user_id=actor, method="device_token_admin",
+        label=f"hash={revoked.hash_prefix}",
+    )
+    await _send_json(send, {"status": "ok", "revoked": True, "name": revoked.name})
 
 
 async def _handle_admin_identity_sources_forget(
@@ -8762,7 +8925,7 @@ def _payload_with_identity(
     payload: dict[str, Any],
     headers: dict[str, str],
 ) -> dict[str, Any]:
-    subject, auth_method = _permission_identity(headers)
+    subject, auth_method, device_name = _permission_identity_and_device(headers)
     request_payload = dict(payload)
     request_payload["_identity"] = {
         "user_id": subject.user_id,
@@ -8771,6 +8934,12 @@ def _payload_with_identity(
         "subscriptions": list(subject.subscriptions),
         "auth_method": auth_method,
     }
+    if device_name is not None:
+        # Only for a device-token caller, and only from the server: the whole
+        # _identity is replaced here, in the sandbox's composition
+        # (_Session._payload) and in stored daemon payloads, so a body, user
+        # code or a queue row cannot supply one.
+        request_payload["_identity"]["device"] = {"name": device_name}
     # Always set, so a caller can never supply its own: the address this
     # request came from (_client_ip), or None outside an HTTP request.
     request_payload["_client_ip"] = _REQUEST_CLIENT_IP.get()
@@ -16929,7 +17098,11 @@ def _resolve_session_token(token: str | None) -> object_identity.IdentitySession
     operator's DBBASIC_REQUIRE_KNOWN_IDENTITY_USERS, which also refuses one
     naming a user id the registry has no row for (a deleted row must not
     leave its sessions working).
+
+    A device token (ddt_) is never a session and is never looked up as one.
     """
+    if object_device_tokens.looks_like_device_token(token):
+        return None
     try:
         return object_identity.resolve_session_token(
             token,
@@ -17083,6 +17256,161 @@ def _identity_store_failed(exc: BaseException) -> None:
         raise IdentityStoreUnavailable(str(exc)) from exc
 
 
+# --- device tokens (ddt_, object_device_tokens) --------------------------------
+
+DEVICE_TOKEN_INVALID_CODE = "device_token_invalid"
+DEVICE_TOKEN_INVALID_MESSAGE = "Device token not accepted."
+DEVICE_TOKEN_RATE_LIMITED_CODE = "device_token_rate_limited"
+DEVICE_TOKEN_REFUSED_EVENT = "device_token_refused"
+DEVICE_TOKEN_RATE_LIMITED_EVENT = "device_token_rate_limited"
+# One ops row a minute per address while it is held at 429: each refused
+# attempt is still refused, but a client hammering away must not fill the
+# ops log the login lockout counts from.
+DEVICE_TOKEN_RATE_LIMITED_LOG_SECONDS = 60.0
+_DEVICE_TOKEN_RATE_LOGGED: dict[str, float] = {}
+_DEVICE_TOKEN_RATE_LOGGED_LOCK = threading.Lock()
+
+
+class DeviceTokenRefused(Exception):
+    """A request presented a device token (ddt_) that is not accepted.
+
+    401 for an unknown, revoked or malformed token; 429 while the client's
+    address is over the failure limit. app() answers it, before any object
+    runs (_handle_http checks the token first). Never anonymous instead:
+    a device that lost its token must hear so, not quietly act as nobody.
+    Deliberately not an OSError/ValueError, so no caller that reads those as
+    "no credential" can swallow it.
+    """
+
+    def __init__(self, status: int, retry_after: int = 0) -> None:
+        super().__init__(DEVICE_TOKEN_INVALID_MESSAGE)
+        self.status = status
+        self.retry_after = retry_after
+
+
+async def _send_device_token_refused(send, exc: DeviceTokenRefused) -> None:
+    if exc.status == 429:
+        retry_after = max(int(exc.retry_after), 1)
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": "Too many failed attempts. Try again later.",
+                "code": DEVICE_TOKEN_RATE_LIMITED_CODE,
+                "retry_after": retry_after,
+            },
+            status=429,
+            headers=[("retry-after", str(retry_after))],
+        )
+        return
+    await _send_json(
+        send,
+        {"status": "error", "error": DEVICE_TOKEN_INVALID_MESSAGE, "code": DEVICE_TOKEN_INVALID_CODE},
+        status=401,
+        headers=[("www-authenticate", 'Bearer error="invalid_token"')],
+    )
+
+
+def _device_token_credential(headers: dict[str, str]) -> str | None:
+    """The device token this request presents (Bearer/Token, or the password
+    of HTTP Basic), or None. The admin token is never one, even if an
+    operator picked an admin token that starts with ddt_."""
+    token = _authorization_token(headers)
+    if not object_device_tokens.looks_like_device_token(token):
+        return None
+    admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
+    if admin_token and _secret_equals(token, admin_token):
+        return None
+    return token
+
+
+def _device_token_failure_limit() -> tuple[int, int]:
+    """(failures, window seconds). Not switchable off: a value that is not a
+    positive number is the default."""
+    def _positive(name: str, default: int) -> int:
+        try:
+            value = int(os.environ.get(name, "").strip())
+        except ValueError:
+            return default
+        return value if value > 0 else default
+
+    return (
+        _positive(DEVICE_TOKEN_FAILURE_LIMIT_ENV, DEFAULT_DEVICE_TOKEN_FAILURE_LIMIT),
+        _positive(DEVICE_TOKEN_FAILURE_WINDOW_SECONDS_ENV, DEFAULT_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS),
+    )
+
+
+def _device_token_client_ip() -> str:
+    return _REQUEST_CLIENT_IP.get() or "unknown"
+
+
+def _device_token_failures(ip: str, *, record: bool) -> object_rate_limit.RateLimitResult:
+    """Look at (record=False) or count one failure against (record=True) the
+    address's device-token failure budget. Fails closed: a limiter that
+    cannot read its storage says no."""
+    limit, window = _device_token_failure_limit()
+    return object_rate_limit.check_rate_limit(
+        directory=_rate_limit_dir(),
+        identity=f"device_token_failures:{ip}",
+        limit=limit,
+        window_seconds=window,
+        fail_closed=True,
+        record=record,
+    )
+
+
+def _check_device_token_request(token: str) -> str:
+    """The request-level check: refuse at once (429) while this address is
+    over its failure limit, otherwise check the token (401 when bad). Returns
+    the device name."""
+    ip = _device_token_client_ip()
+    budget = _device_token_failures(ip, record=False)
+    if not budget.allowed:
+        _note_device_token_rate_limited(ip, object_device_tokens.presented_hash_prefix(token))
+        raise DeviceTokenRefused(429, budget.retry_after)
+    return _device_token_name(token)
+
+
+def _device_token_name(token: str) -> str:
+    """The DNS name a device token was issued for. DeviceTokenRefused (401)
+    for a token that is malformed, unknown or revoked; the failure is logged
+    (hash prefix only) and counted against the client's address.
+    IdentityStoreUnavailable when the store cannot be read, enforced or not:
+    a device token never falls back to anonymous."""
+    try:
+        check = object_device_tokens.check_token(token, base_dir=_data_dir())
+    except (OSError, ValueError) as exc:
+        raise IdentityStoreUnavailable(str(exc)) from exc
+    if check.name is not None:
+        return check.name
+    ip = _device_token_client_ip()
+    _append_ops_auth_event(
+        DEVICE_TOKEN_REFUSED_EVENT,
+        identifier=ip,
+        method="device_token",
+        label=f"reason={check.reason} hash={check.hash_prefix}",
+    )
+    _device_token_failures(ip, record=True)
+    raise DeviceTokenRefused(401)
+
+
+def _note_device_token_rate_limited(ip: str, hash_prefix: str) -> None:
+    now = time.monotonic()
+    with _DEVICE_TOKEN_RATE_LOGGED_LOCK:
+        last = _DEVICE_TOKEN_RATE_LOGGED.get(ip)
+        if last is not None and now - last < DEVICE_TOKEN_RATE_LIMITED_LOG_SECONDS:
+            return
+        if len(_DEVICE_TOKEN_RATE_LOGGED) >= 1024:
+            _DEVICE_TOKEN_RATE_LOGGED.clear()
+        _DEVICE_TOKEN_RATE_LOGGED[ip] = now
+    _append_ops_auth_event(
+        DEVICE_TOKEN_RATE_LIMITED_EVENT,
+        identifier=ip,
+        method="device_token",
+        label=f"hash={hash_prefix}",
+    )
+
+
 def _identity_source_principal(
     headers: dict[str, str],
     *,
@@ -17099,9 +17427,9 @@ def _identity_source_principal(
     if not sources:
         return None
     token = _authorization_token(headers) or ""
-    if token.startswith(object_api_keys.TOKEN_PREFIX):
+    if token.startswith(object_api_keys.TOKEN_PREFIX) or object_device_tokens.looks_like_device_token(token):
         # This box's own credential shape, valid or not (an unknown or
-        # revoked key): it never leaves the box.
+        # revoked key or device token): it never leaves the box.
         return None
     try:
         policy = object_permission_store.load_policy(_data_dir())
@@ -17379,7 +17707,7 @@ async def _prewarm_identity_sources(headers: dict[str, str]) -> bool:
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
     if admin_token and _secret_equals(token, admin_token):
         return True
-    if token.startswith(object_api_keys.TOKEN_PREFIX):
+    if token.startswith(object_api_keys.TOKEN_PREFIX) or object_device_tokens.looks_like_device_token(token):
         return True
 
     def _warm() -> bool:
@@ -17427,11 +17755,40 @@ def _subject_for_user(user_id: str) -> object_permissions.PermissionSubject:
 def _permission_identity(
     headers: dict[str, str],
 ) -> tuple[object_permissions.PermissionSubject, str]:
+    subject, auth_method, _device_name = _permission_identity_and_device(headers)
+    return subject, auth_method
+
+
+def _permission_identity_and_device(
+    headers: dict[str, str],
+) -> tuple[object_permissions.PermissionSubject, str, str | None]:
+    """_permission_identity, plus the DNS name a device token vouches for
+    (None for every other caller)."""
     token = _authorization_token(headers)
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
     if token and admin_token and _secret_equals(token, admin_token):
-        return object_permissions.PermissionSubject(user_id="admin", roles=("admin",)), "admin_token"
+        return object_permissions.PermissionSubject(user_id="admin", roles=("admin",)), "admin_token", None
 
+    # A device token (ddt_, Bearer or Basic password). Prefix-routed like
+    # dbk_, and to nothing else: never a session lookup, never forwarded to
+    # an identity source, never anonymous. A good one is exactly anonymous
+    # rights (no user, no roles, no account); the name it was issued for
+    # reaches objects as _identity.device.name. A bad one raises
+    # DeviceTokenRefused (401) and the store unreadable IdentityStoreUnavailable
+    # (503), enforced or not.
+    if object_device_tokens.looks_like_device_token(token):
+        name = _device_token_name(token)
+        return object_permissions.PermissionSubject.anonymous(), "device_token", name
+
+    subject, auth_method = _permission_identity_other(headers, token)
+    return subject, auth_method, None
+
+
+def _permission_identity_other(
+    headers: dict[str, str],
+    token: str | None,
+) -> tuple[object_permissions.PermissionSubject, str]:
+    """Every credential that is neither the admin token nor a device token."""
     # A durable per-user API key (Authorization: Bearer dbk_...). Prefix-routed
     # so a session token never reaches this path and vice versa. Resolves to the
     # owning user's full authority (roles/account/project grants).
@@ -17547,6 +17904,8 @@ def _signed_in_user_id(headers: dict[str, str]) -> str | None:
     if session is not None and session.user_id:
         return session.user_id
     token = _authorization_token(headers)
+    if object_device_tokens.looks_like_device_token(token):
+        return None  # a device is nobody
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
         return _resolve_api_key_user(token) or None
     if token and not _request_is_operator(headers):
@@ -18032,9 +18391,25 @@ def _is_sensitive_get(query: dict[str, str]) -> bool:
 def _authorization_token(headers: dict[str, str]) -> str | None:
     authorization = headers.get("authorization", "")
     scheme, _, token = authorization.partition(" ")
+    if scheme.lower() == "basic":
+        # Only a device token is read from Basic (dyndns2 clients send the
+        # secret as the password); any other Basic credential is not a token
+        # here, as before (WebDAV reads its own, _webdav_identity).
+        return _basic_device_token(token)
     if scheme.lower() not in {"token", "bearer"} or not token:
         return None
     return token
+
+
+def _basic_device_token(value: str) -> str | None:
+    """The password of an HTTP Basic credential when it is a device token
+    (the user name is ignored), else None."""
+    try:
+        decoded = base64.b64decode(value.strip(), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    password = decoded.partition(":")[2]
+    return password if object_device_tokens.looks_like_device_token(password) else None
 
 
 def _env_enabled(name: str) -> bool:
