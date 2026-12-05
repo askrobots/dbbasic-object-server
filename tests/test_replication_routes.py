@@ -904,6 +904,128 @@ def test_a_limiter_that_cannot_count_refuses(box, monkeypatch):
     assert get("status", key)[0] == 200
 
 
+# --- what a key holder can cost the writers ---------------------------------------------------------
+
+
+def _only_in(thread_box, real, before):
+    """`real`, with `before()` run first when called on the thread in thread_box."""
+    def wrapped(*args, **kwargs):
+        if threading.current_thread() is thread_box.get("thread"):
+            before()
+        return real(*args, **kwargs)
+    return wrapped
+
+
+def test_a_deep_read_does_not_hold_up_a_writer(box, monkeypatch):
+    """read_after used to scan back to the reader's cursor with the journal
+    lock held, the lock every write to every replicated collection waits
+    on. Here the scan is stopped half way and a write must still go through."""
+    for index in range(10):
+        write_note(box, f"n{index}")
+    scanning, release = threading.Event(), threading.Event()
+    reader = {}
+
+    def pause():
+        scanning.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(journal, "_lines_between",
+                        _only_in(reader, journal._lines_between, pause))
+    results = []
+    chain = journal._hash_of(journal._view(box), journal._segments(box), 2)
+    reader["thread"] = threading.Thread(
+        target=lambda: results.append(journal.read_after(box, 2, 1, chain)))
+    chain_thread = reader["thread"]
+    chain_thread.start()
+    try:
+        assert scanning.wait(5)
+        writer = threading.Thread(target=write_note, args=(box, "during-the-scan"))
+        writer.start()
+        writer.join(3)
+        blocked = writer.is_alive()
+    finally:
+        release.set()
+        chain_thread.join(5)
+    assert not blocked, "a write waited for a reader's scan"
+    assert journal.head_seq(box) == 11
+    # the reader got the journal as it stood when it looked: not the new entry
+    assert results[0]["status"] == "ok" and results[0]["head_seq"] == 10
+    assert [e["seq"] for e in results[0]["entries"]] == list(range(3, 11))
+
+
+def test_a_segment_pruned_in_the_middle_of_a_read_is_gone_not_an_error(box, monkeypatch):
+    key = key_for("notes")
+    monkeypatch.setenv(journal.SEGMENT_BYTES_ENV, "1024")
+    for index in range(60):
+        write_note(box, f"n{index}", body="x" * 200)
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "4096")
+    reader = {"thread": threading.current_thread()}
+    pruned = []
+
+    def prune_now():
+        if not pruned:
+            reader["thread"] = None  # prune reads the journal itself
+            pruned.append(journal.prune(box))
+            reader["thread"] = threading.current_thread()
+
+    monkeypatch.setattr(journal, "_lines_between",
+                        _only_in(reader, journal._lines_between, prune_now))
+    result = journal.read_after(box, 0, 1, "")
+    assert pruned and result["status"] == "gone"
+    assert result["oldest_seq"] == journal.oldest_seq(box) > 1
+    assert result["head_seq"] == 60 and result["epoch"] == 1
+    reader["thread"] = None
+    status, _, payload = get("changes", key, "after=0&epoch=1")
+    assert status == 410 and payload["oldest_seq"] == result["oldest_seq"]
+
+
+def test_one_key_gets_one_changes_or_snapshot_at_a_time(box, monkeypatch):
+    key, other = key_for("notes"), key_for("notes")
+    write_note(box, "n1")
+    started, release = threading.Event(), threading.Event()
+    real = object_server._REPLICATION_ANSWERS["changes"]
+    slow = {"on": True}
+
+    def slow_changes(*args):
+        if slow["on"]:
+            slow["on"] = False
+            started.set()
+            assert release.wait(10)
+        return real(*args)
+
+    monkeypatch.setitem(object_server._REPLICATION_ANSWERS, "changes", slow_changes)
+    first = []
+    thread = threading.Thread(
+        target=lambda: first.append(get("changes", key, "after=0&epoch=1")[0]))
+    thread.start()
+    try:
+        assert started.wait(5)
+        for route, query in (("changes", "after=0&epoch=1"), ("snapshot", "collection=notes")):
+            status, headers, payload = get(route, key, query)
+            assert status == 429 and payload["code"] == "replication_busy", route
+            assert headers[b"retry-after"] == b"1" and payload["retry_after"] == 1
+        # cheap routes, another key and the admin are not held up by it
+        assert get("status", key)[0] == 200 and get("digest", key)[0] == 200
+        assert get("changes", other, "after=0&epoch=1")[0] == 200
+        assert get("status", headers=auth_headers())[0] == 200
+    finally:
+        release.set()
+        thread.join(5)
+    assert first == [200]
+    assert get("changes", key, "after=0&epoch=1")[0] == 200  # the slot came back
+    assert get("changes", key, "after=x&epoch=1")[0] == 400  # and after an error too
+    assert get("snapshot", key, "collection=notes")[0] == 200
+    assert object_server._REPLICATION_SLOTS == {}
+    # a slot nobody gave back does not lock the key out for ever
+    taken = object_server._replication_slot_take("rk_stuck")
+    assert object_server._replication_slot_take("rk_stuck") is None
+    monkeypatch.setattr(object_server, "REPLICATION_SLOT_STALE_SECONDS", 0.0)
+    assert object_server._replication_slot_take("rk_stuck") is not None
+    object_server._replication_slot_release(*taken)  # the old holder cannot free the new slot
+    assert "rk_stuck" in object_server._REPLICATION_SLOTS
+    object_server._REPLICATION_SLOTS.clear()
+
+
 # --- snapshot -------------------------------------------------------------------------------------
 
 

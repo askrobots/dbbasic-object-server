@@ -18213,6 +18213,35 @@ def _replication_key_failed(reason: str, hash_prefix: str) -> None:
     raise ReplicationKeyRefused(401)
 
 
+# changes and snapshot read rows and take locks writers wait on. One key gets
+# one of them at a time in each server process: a second while the first is
+# still being answered is 429 `replication_busy`, so a key cannot stack up
+# scans. A follower pulls in sequence and never meets it. digest and status
+# are not counted. A slot nobody gave back (it should not happen) frees
+# itself after REPLICATION_SLOT_STALE_SECONDS, so a key cannot be locked out.
+REPLICATION_BUSY_CODE = "replication_busy"
+REPLICATION_SLOT_STALE_SECONDS = 300.0
+_REPLICATION_ONE_AT_A_TIME = frozenset({"changes", "snapshot"})
+_REPLICATION_SLOTS: dict[str, float] = {}
+_REPLICATION_SLOTS_LOCK = threading.Lock()
+
+
+def _replication_slot_take(key_id: str) -> tuple[str, float] | None:
+    now = time.monotonic()
+    with _REPLICATION_SLOTS_LOCK:
+        taken = _REPLICATION_SLOTS.get(key_id)
+        if taken is not None and now - taken < REPLICATION_SLOT_STALE_SECONDS:
+            return None
+        _REPLICATION_SLOTS[key_id] = now
+    return key_id, now
+
+
+def _replication_slot_release(key_id: str, taken: float) -> None:
+    with _REPLICATION_SLOTS_LOCK:
+        if _REPLICATION_SLOTS.get(key_id) == taken:
+            del _REPLICATION_SLOTS[key_id]
+
+
 class _ReplicationBadRequest(ValueError):
     """A replication request whose parameters cannot be used (400)."""
 
@@ -18471,9 +18500,33 @@ async def _handle_replication(send, method: str, route: str, query: dict[str, st
             send, {"status": "error", "error": "Unauthorized"}, status=401,
             headers=[("www-authenticate", "Bearer")])
         return
+    slot = None
+    if key is not None and route in _REPLICATION_ONE_AT_A_TIME:
+        slot = _replication_slot_take(str(key.key_id))
+        if slot is None:
+            await _send_json(
+                send,
+                {"status": "error", "error": "A request with this key is still being answered.",
+                 "code": REPLICATION_BUSY_CODE, "retry_after": 1},
+                status=429, headers=[("retry-after", "1")])
+            return
+
+    def answer() -> tuple[int, bytes]:
+        try:
+            return _replication_answer(route, query, granted, replicated)
+        finally:
+            if slot is not None:
+                _replication_slot_release(*slot)
+
     try:
-        status, body = await asyncio.to_thread(_replication_answer, route, query, granted,
-                                               replicated)
+        try:
+            status, body = await asyncio.to_thread(answer)
+        except asyncio.CancelledError:
+            # The caller went away. If the thread never started, nothing else
+            # would give the slot back (a second release is harmless).
+            if slot is not None:
+                _replication_slot_release(*slot)
+            raise
     except _ReplicationBadRequest as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return

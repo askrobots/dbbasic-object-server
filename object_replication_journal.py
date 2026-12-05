@@ -844,7 +844,7 @@ def _iter_backward(path: Path, end: int) -> Iterator[tuple[bytes, dict[str, Any]
         yield line, _parse_or_fail(line, path)
 
 
-def _segment_end(view: _View, segment: Path) -> int:
+def _segment_end(view: "_View | _Frozen", segment: Path) -> int:
     return view.end if segment == view.segment else os.stat(segment).st_size
 
 
@@ -1392,10 +1392,11 @@ def _scan_for_stream(base_dir: Path | str, view: _View, stream: str) -> dict[str
     return None  # pragma: no cover
 
 
-def _lines_between(view: _View, segments: list[Path], first: int,
+def _lines_between(view: "_View | _Frozen", segments: list[Path], first: int,
                    last: int) -> list[bytes]:
     """The lines of entries ``first``..``last``, oldest first (the ones the
-    journal no longer holds are absent). Journal lock held, view synced."""
+    journal no longer holds are absent). Journal lock held and view synced,
+    or a _Frozen copy of one (read_after)."""
     found: list[bytes] = []
     if last < first:
         return found
@@ -1628,7 +1629,18 @@ def head_seq(base_dir: Path | str) -> int:
     return int(bounds(base_dir)["head_seq"])
 
 
-def _hash_of(view: _View, segments: list[Path], seq: int) -> str | None:
+@dataclass(frozen=True)
+class _Frozen:
+    """Where a journal stood at one moment under the lock: what _hash_of and
+    _lines_between read of a _View, for a scan made after the lock is let go."""
+
+    segment: Path | None
+    end: int
+    seq: int
+    hash: str
+
+
+def _hash_of(view: "_View | _Frozen", segments: list[Path], seq: int) -> str | None:
     """The hash of entry ``seq``: "" for 0; for the entry just before the
     oldest kept one, that one's prev. None when the journal cannot say."""
     if seq == 0:
@@ -1661,7 +1673,17 @@ def read_after(base_dir: Path | str, after: int, epoch: int, chain: str, *,
     oldest_seq - 1: the entries were pruned; reseed), "follower_ahead"
     (``after`` is past the head), "chain_mismatch" (entry ``after`` does not
     hash to ``chain``) or "not_primary". Each carries epoch, oldest_seq and
-    head_seq. ValueError for a bad argument."""
+    head_seq. ValueError for a bad argument.
+
+    The journal lock is held only to note where the journal stands (its
+    head, its segments, the committed end of the active one): no entry is
+    read under it. Every writer of every replicated collection waits on
+    that lock, and a reader's cursor can sit megabytes behind the head, so
+    reading under it let anyone with a key hold all writes up for the length
+    of a scan. The scan is safe without it: a segment only grows by whole
+    appended lines past the end that was noted, and a sealed one never
+    changes. The one thing that can happen meanwhile is prune deleting a
+    segment the scan wants, and then the entries are, truthfully, "gone"."""
     if isinstance(after, bool) or not isinstance(after, int) or after < 0:
         raise ValueError("after must be a seq (0 or more)")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
@@ -1686,12 +1708,22 @@ def read_after(base_dir: Path | str, after: int, epoch: int, chain: str, *,
             return {"status": "gone", **base}
         if after > view.seq:
             return {"status": "follower_ahead", **base}
-        if _hash_of(view, segments, after) != chain:
-            return {"status": "chain_mismatch", **base}
-        stop = min(view.seq, after + limit)
-        lines = _lines_between(view, segments, after + 1, stop)
-        if [_line_seq(line) for line in lines] != list(range(after + 1, stop + 1)):
-            raise JournalCorruptError(f"the journal does not hold entries {after + 1}..{stop}")
+        # The journal as it stands now, for the unlocked scan below.
+        frozen = _Frozen(view.segment, view.end, view.seq, view.hash)
+    stop = min(frozen.seq, after + limit)
+    try:
+        with _reporting(base_dir):
+            if _hash_of(frozen, segments, after) != chain:
+                return {"status": "chain_mismatch", **base}
+            lines = _lines_between(frozen, segments, after + 1, stop)
+            if [_line_seq(line) for line in lines] != list(range(after + 1, stop + 1)):
+                raise JournalCorruptError(
+                    f"the journal does not hold entries {after + 1}..{stop}")
+    except FileNotFoundError:
+        # prune deleted a segment between the look and the scan.
+        now = bounds(base_dir)
+        return {"status": "gone", "epoch": now["epoch"], "oldest_seq": now["oldest_seq"],
+                "head_seq": now["head_seq"]}
     items: list[dict[str, Any]] = []
     run: list[Any] | None = None
     for line in lines:
