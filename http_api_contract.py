@@ -35,6 +35,16 @@ ADMIN_IDENTITY_SESSION_PATH = "/admin/identity/sessions/{session_id}"
 # Per-name device tokens (ddt_, object_device_tokens): issue, list, revoke.
 ADMIN_DEVICE_TOKENS_PATH = "/admin/device-tokens"
 ADMIN_DEVICE_TOKEN_PATH = "/admin/device-tokens/{name}"
+# Replication (off unless DBBASIC_ENABLE_REPLICATION): what a follower reads
+# from the primary with a read-only replication key (drk_), and the admin
+# routes that issue, list and revoke those keys.
+REPLICATION_PREFIX = "/replication/"
+REPLICATION_CHANGES_PATH = "/replication/changes"
+REPLICATION_SNAPSHOT_PATH = "/replication/snapshot"
+REPLICATION_DIGEST_PATH = "/replication/digest"
+REPLICATION_STATUS_PATH = "/replication/status"
+ADMIN_REPLICATION_KEYS_PATH = "/admin/replication/keys"
+ADMIN_REPLICATION_KEY_PATH = "/admin/replication/keys/{key_id}"
 COLLECTIONS_PATH = "/collections"
 COLLECTION_PATH = "/collections/{collection}"
 COLLECTION_RECORDS_PATH = "/collections/{collection}/records"
@@ -180,6 +190,32 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "identity_current_session": frozenset({"status", "session"}),
     "create_object": frozenset({"status", "object_id", "message"}),
     "error": frozenset({"status", "error"}),
+    "replication_changes": frozenset(
+        {"status", "epoch", "entries", "last_seq", "head_seq", "oldest_seq", "has_more"}
+    ),
+    "replication_cursor_gone": frozenset({"status", "error", "oldest_seq", "head_seq", "epoch"}),
+    "replication_cursor_conflict": frozenset({"status", "error", "epoch", "head_seq"}),
+    "replication_not_primary": frozenset({"status", "error", "role", "primary", "epoch"}),
+    "replication_snapshot": frozenset(
+        {"status", "collection", "epoch", "seq", "chain", "fields", "schema_sha256", "count",
+         "records"}
+    ),
+    "replication_digest": frozenset({"status", "role", "epoch", "collections"}),
+    "replication_digest_collection": frozenset({"seq", "count", "hash", "schema_sha256"}),
+    "replication_status_primary": frozenset(
+        {"status", "role", "epoch", "epoch_started_after_seq", "head_seq", "oldest_seq",
+         "journal_bytes", "collections"}
+    ),
+    "replication_status_other": frozenset({"status", "role", "epoch", "primary"}),
+    "replication_key_issued": frozenset(
+        {"status", "key_id", "name", "collections", "created_at", "last_used_at", "revoked_at",
+         "key"}
+    ),
+    "replication_key_list": frozenset({"status", "keys", "count"}),
+    "replication_key": frozenset(
+        {"key_id", "name", "collections", "created_at", "last_used_at", "revoked_at"}
+    ),
+    "replication_key_revoked": frozenset({"status", "key"}),
     "source": frozenset({"status", "object_id", "source"}),
     "update_source": frozenset({"status", "message", "version_id", "object_id"}),
     "state": frozenset({"status", "object_id", "state"}),

@@ -81,6 +81,7 @@ import object_finance
 import object_records
 import object_data_dir_fs
 import object_replication_journal
+import object_replication_keys
 import object_schema_versions
 import object_stock
 import object_ai
@@ -519,6 +520,7 @@ async def app(scope: dict[str, Any], receive, send) -> None:
     # The caller's address, decided once: objects read it as _client_ip.
     client_ip_token = _REQUEST_CLIENT_IP.set(_client_ip(scope, request_headers))
     device_token_ctx = _REQUEST_DEVICE.set(None)
+    replication_key_ctx = _REQUEST_REPLICATION_KEY.set(None)
     # Why this request changes what it changes, when the caller says
     # (object_record_changes: the history records it as the entry message).
     reason_token = object_record_changes.set_change_reason(
@@ -569,11 +571,16 @@ async def app(scope: dict[str, Any], receive, send) -> None:
             if response_started:
                 raise
             await _send_device_token_refused(send_with_metrics, exc)
+        except ReplicationKeyRefused as exc:
+            if response_started:
+                raise
+            await _send_replication_key_refused(send_with_metrics, exc)
     finally:
         object_record_changes.reset_change_reason(reason_token)
         object_correlation.reset_current_correlation_id(correlation_token)
         _REQUEST_CLIENT_IP.reset(client_ip_token)
         _REQUEST_DEVICE.reset(device_token_ctx)
+        _REQUEST_REPLICATION_KEY.reset(replication_key_ctx)
         duration_ms = (time.perf_counter() - started_at) * 1000
         _metrics.record_request(method, path, status_code, duration_ms)
         await _capture_page_view(scope, method, path, status_code, request_headers,
@@ -722,6 +729,9 @@ async def _handle_websocket_connection(scope: dict[str, Any], receive, send) -> 
         return
 
     try:
+        # A replication key (drk_) opens no socket: refused like a bad device
+        # token, counted against the address.
+        _replication_key_entry_check(headers, WEBSOCKET_PATH)
         if _device_token_entry_check(headers) is not None:
             # Checked (and counted against the address's failure limit) like
             # any ddt_ request, then refused: a device has anonymous rights,
@@ -732,7 +742,7 @@ async def _handle_websocket_connection(scope: dict[str, Any], receive, send) -> 
     except IdentityStoreUnavailable:
         await send({"type": "websocket.close", "code": 1013})  # try again later
         return
-    except (AccountUnusable, DeviceTokenRefused):
+    except (AccountUnusable, DeviceTokenRefused, ReplicationKeyRefused):
         await send({"type": "websocket.close", "code": 1008})
         return
     if subject.user_id is None and "admin" not in subject.roles:
@@ -901,6 +911,11 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
     # many failures from this address is 429 (app() answers both), never
     # anonymous. Every later identity lookup resolves it the same way.
     _device_token_entry_check(headers)
+    # A replication key (drk_) is checked beside it, also before any route:
+    # it is accepted on the /replication/ routes and nowhere else. On every
+    # other path it is 401 whether or not the key is good, and it is never
+    # anonymous, never a session, never sent to an identity source.
+    _replication_key_entry_check(headers, path)
 
     _maybe_append_metrics_snapshot()
     _permission_readiness_watch()
@@ -1314,6 +1329,26 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
                 send, method, path.removeprefix(admin_device_tokens_prefix), body, headers
             )
             return
+
+        # Replication (off unless DBBASIC_ENABLE_REPLICATION): with it off
+        # none of these routes exists and the path is routed as it always was.
+        if object_replication_journal.enabled():
+            if path.startswith(http_api_contract.REPLICATION_PREFIX):
+                await _handle_replication(
+                    send, method, path.removeprefix(http_api_contract.REPLICATION_PREFIX),
+                    query, headers)
+                return
+
+            if path == http_api_contract.ADMIN_REPLICATION_KEYS_PATH:
+                await _handle_admin_replication_keys(send, method, None, body, headers)
+                return
+
+            admin_replication_keys_prefix = f"{http_api_contract.ADMIN_REPLICATION_KEYS_PATH}/"
+            if path.startswith(admin_replication_keys_prefix):
+                await _handle_admin_replication_keys(
+                    send, method, path.removeprefix(admin_replication_keys_prefix), body, headers
+                )
+                return
 
         if path == http_api_contract.DAEMON_STATUS_PATH:
             await _handle_daemon_status(send, method, headers)
@@ -14639,6 +14674,12 @@ _REQUEST_CLIENT_IP: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 # 401 halfway through or count a failure against the device.
 _REQUEST_DEVICE: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
     "dbbasic_request_device", default=None)
+# The replication key this request was let in with (_replication_key_entry_check):
+# set only for a good key on a /replication/ route. The route reads its scope
+# from here and never looks the key up again.
+_REQUEST_REPLICATION_KEY: contextvars.ContextVar[
+    object_replication_keys.ReplicationKeyCheck | None
+] = contextvars.ContextVar("dbbasic_request_replication_key", default=None)
 
 
 def _trusted_proxy_hops() -> int:
@@ -17552,8 +17593,11 @@ def _resolve_session_token(token: str | None) -> object_identity.IdentitySession
     leave its sessions working).
 
     A device token (ddt_) is never a session and is never looked up as one.
+    Nor is a replication key (drk_).
     """
     if object_device_tokens.looks_like_device_token(token):
+        return None
+    if object_replication_keys.looks_like_replication_key(token):
         return None
     try:
         return object_identity.resolve_session_token(
@@ -17786,10 +17830,14 @@ def _authorization_mentions_device_token(headers: dict[str, str]) -> bool:
     """True when the Authorization header seems to carry a device token in
     some form, read leniently: a tab or extra space after the scheme, space
     before it, Basic base64 without padding or in the URL-safe alphabet."""
+    return _authorization_mentions(headers, _DEVICE_TOKEN_MENTION_RE)
+
+
+def _authorization_mentions(headers: dict[str, str], mention: re.Pattern[str]) -> bool:
     authorization = headers.get("authorization", "")
     if not authorization:
         return False
-    if _DEVICE_TOKEN_MENTION_RE.search(authorization):
+    if mention.search(authorization):
         return True
     for part in authorization.split():
         padded = part + "=" * (-len(part) % 4)
@@ -17798,7 +17846,7 @@ def _authorization_mentions_device_token(headers: dict[str, str]) -> bool:
                 decoded = base64.b64decode(padded, altchars=altchars, validate=True)
             except (ValueError, TypeError):
                 continue
-            if _DEVICE_TOKEN_MENTION_RE.search(decoded.decode("utf-8", "replace")):
+            if mention.search(decoded.decode("utf-8", "replace")):
                 return True
     return False
 
@@ -17945,6 +17993,525 @@ def _note_device_token_rate_limited(ip: str, hash_prefix: str) -> None:
     )
 
 
+# --- replication keys (drk_, object_replication_keys) and the /replication/ routes ---
+
+REPLICATION_KEY_INVALID_CODE = "replication_key_invalid"
+REPLICATION_KEY_INVALID_MESSAGE = "Replication key not accepted."
+REPLICATION_KEY_RATE_LIMITED_CODE = "replication_key_rate_limited"
+REPLICATION_KEY_REFUSED_EVENT = "replication_key_refused"
+REPLICATION_KEY_RATE_LIMITED_EVENT = "replication_key_rate_limited"
+# Failed drk_ attempts per client address before every failing one from it is
+# answered 429. Not switchable off (a value that is not a positive number is
+# the default), and a good key on a replication route always passes.
+REPLICATION_KEY_FAILURE_LIMIT_ENV = "DBBASIC_REPLICATION_KEY_FAILURE_LIMIT"
+REPLICATION_KEY_FAILURE_WINDOW_SECONDS_ENV = "DBBASIC_REPLICATION_KEY_FAILURE_WINDOW_SECONDS"
+DEFAULT_REPLICATION_KEY_FAILURE_LIMIT = 20
+DEFAULT_REPLICATION_KEY_FAILURE_WINDOW_SECONDS = 900
+REPLICATION_KEY_RATE_LIMITED_LOG_SECONDS = 60.0
+_REPLICATION_KEY_RATE_LOGGED: dict[str, float] = {}
+_REPLICATION_KEY_RATE_LOGGED_LOCK = threading.Lock()
+# A snapshot bigger than this is refused (413): seed that collection from a
+# backup instead. The whole answer is built in memory.
+REPLICATION_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
+REPLICATION_DEFAULT_LIMIT = 500
+_REPLICATION_ROUTES = frozenset({"changes", "snapshot", "digest", "status"})
+# The routes the admin token may also read. changes and snapshot hand out
+# rows: only a key, with its scope, reads those.
+_REPLICATION_ADMIN_ROUTES = frozenset({"digest", "status"})
+_REPLICATION_NUMBER_RE = re.compile(r"[0-9]{1,18}")
+_REPLICATION_CHAIN_RE = re.compile(r"[0-9a-f]{64}")
+_REPLICATION_STREAM_RE = re.compile(r"@device_tokens|[A-Za-z0-9_]{1,64}")
+# "drk_" at the start of the header or of a credential inside it, in any
+# case (as _DEVICE_TOKEN_MENTION_RE reads "ddt_").
+_REPLICATION_KEY_MENTION_RE = re.compile(r"(?:^|[\s:=,])drk_", re.IGNORECASE)
+
+
+class ReplicationKeyRefused(Exception):
+    """A request presented a replication key (drk_) that is not accepted
+    here: unknown, revoked or malformed, or presented to a route that is not
+    a /replication/ route (where no drk_ key is accepted, good or not).
+
+    401, or 429 while the client's address is over the failure limit. app()
+    answers it before any route runs. Never anonymous instead. Deliberately
+    not an OSError/ValueError, so no caller that reads those as "no
+    credential" can swallow it.
+    """
+
+    def __init__(self, status: int, retry_after: int = 0) -> None:
+        super().__init__(REPLICATION_KEY_INVALID_MESSAGE)
+        self.status = status
+        self.retry_after = retry_after
+
+
+async def _send_replication_key_refused(send, exc: ReplicationKeyRefused) -> None:
+    if exc.status == 429:
+        retry_after = max(int(exc.retry_after), 1)
+        await _send_json(
+            send,
+            {
+                "status": "error",
+                "error": "Too many failed attempts. Try again later.",
+                "code": REPLICATION_KEY_RATE_LIMITED_CODE,
+                "retry_after": retry_after,
+            },
+            status=429,
+            headers=[("retry-after", str(retry_after))],
+        )
+        return
+    await _send_json(
+        send,
+        {"status": "error", "error": REPLICATION_KEY_INVALID_MESSAGE,
+         "code": REPLICATION_KEY_INVALID_CODE},
+        status=401,
+        headers=[("www-authenticate", 'Bearer error="invalid_token"')],
+    )
+
+
+def _replication_key_credential(headers: dict[str, str]) -> str | None:
+    """The replication key this request presents (Bearer/Token), or None.
+    The admin token is never one, even if an operator picked an admin token
+    that starts with drk_."""
+    token = _authorization_token(headers)
+    if not object_replication_keys.looks_like_replication_key(token):
+        return None
+    admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
+    if admin_token and _secret_equals(token, admin_token):
+        return None
+    return token
+
+
+def _replication_key_entry_check(headers: dict[str, str], path: str) -> None:
+    """The check every HTTP request and WebSocket connection gets before any
+    route runs, beside _device_token_entry_check.
+
+    A request that carries no replication key passes untouched. One that
+    does is let through ONLY when replication is on, the path is under
+    /replication/ and the key is live; the key's row (its scope) is then
+    left in _REQUEST_REPLICATION_KEY for the route. Everything else raises
+    ReplicationKeyRefused (401, or 429 over the failure limit):
+
+      * a key that is unknown, revoked or malformed, on any path;
+      * ANY drk_ credential, good or not, on a path that is not a
+        replication route, or with replication off. It is not looked up
+        there at all: a drk_ key must never act as another credential, and
+        a route outside /replication/ has no use for knowing it is real;
+      * a header that mentions a drk_ credential in a form none can be read
+        from (Basic, a stray scheme), and a session cookie holding one.
+
+    With replication off this still refuses (it does not fall back to the
+    old reading, "an unknown bearer token"): a follower pointed at the wrong
+    box must not have its key tried as a session or sent to that box's
+    identity source. The store unreadable is IdentityStoreUnavailable (503)."""
+    token = _replication_key_credential(headers)
+    if token is None:
+        if _request_is_operator(headers):
+            return
+        if _authorization_mentions(headers, _REPLICATION_KEY_MENTION_RE):
+            _replication_key_failed(
+                object_replication_keys.REASON_MALFORMED,
+                object_replication_keys.presented_hash_prefix(headers.get("authorization", "")),
+            )
+        cookie = _session_cookie_token(headers)
+        if object_replication_keys.looks_like_replication_key(cookie):
+            _replication_key_failed(
+                object_replication_keys.REASON_MALFORMED,
+                object_replication_keys.presented_hash_prefix(cookie),
+            )
+        return
+    if not (object_replication_journal.enabled()
+            and path.startswith(http_api_contract.REPLICATION_PREFIX)):
+        _replication_key_failed("wrong_route",
+                                object_replication_keys.presented_hash_prefix(token))
+    try:
+        check = object_replication_keys.check_key(token, base_dir=_data_dir())
+    except (OSError, ValueError) as exc:
+        raise IdentityStoreUnavailable(str(exc)) from exc
+    if not check.ok:
+        _replication_key_failed(check.reason, check.hash_prefix)
+    _REQUEST_REPLICATION_KEY.set(check)
+
+
+def _replication_key_failure_limit() -> tuple[int, int]:
+    def _positive(name: str, default: int) -> int:
+        try:
+            value = int(os.environ.get(name, "").strip())
+        except ValueError:
+            return default
+        return value if value > 0 else default
+
+    return (
+        _positive(REPLICATION_KEY_FAILURE_LIMIT_ENV, DEFAULT_REPLICATION_KEY_FAILURE_LIMIT),
+        _positive(REPLICATION_KEY_FAILURE_WINDOW_SECONDS_ENV,
+                  DEFAULT_REPLICATION_KEY_FAILURE_WINDOW_SECONDS),
+    )
+
+
+def _replication_key_failed(reason: str, hash_prefix: str) -> None:
+    """Log and count one failed replication-key attempt, then refuse it:
+    401, or 429 when the address is over its failure limit (or the limiter
+    cannot tell: it fails closed). The log line carries the address, the
+    reason and 8 hex characters of the hash of what was presented, never
+    the key. Always raises."""
+    ip = _REQUEST_CLIENT_IP.get() or "unknown"
+    limit, window = _replication_key_failure_limit()
+    budget = object_rate_limit.check_rate_limit(
+        directory=_rate_limit_dir(),
+        identity=f"replication_key_failures:{ip}",
+        limit=limit,
+        window_seconds=window,
+        fail_closed=True,
+    )
+    if not budget.allowed:
+        now = time.monotonic()
+        with _REPLICATION_KEY_RATE_LOGGED_LOCK:
+            last = _REPLICATION_KEY_RATE_LOGGED.get(ip)
+            quiet = last is not None and now - last < REPLICATION_KEY_RATE_LIMITED_LOG_SECONDS
+            if not quiet:
+                if len(_REPLICATION_KEY_RATE_LOGGED) >= 1024:
+                    _REPLICATION_KEY_RATE_LOGGED.clear()
+                _REPLICATION_KEY_RATE_LOGGED[ip] = now
+        if not quiet:
+            # One ops row a minute per address while it is held at 429.
+            _append_ops_auth_event(
+                REPLICATION_KEY_RATE_LIMITED_EVENT, identifier=ip, method="replication_key",
+                label=f"hash={hash_prefix}",
+            )
+        raise ReplicationKeyRefused(429, budget.retry_after)
+    _append_ops_auth_event(
+        REPLICATION_KEY_REFUSED_EVENT, identifier=ip, method="replication_key",
+        label=f"reason={reason} hash={hash_prefix}",
+    )
+    raise ReplicationKeyRefused(401)
+
+
+class _ReplicationBadRequest(ValueError):
+    """A replication request whose parameters cannot be used (400)."""
+
+
+def _replication_number(query: dict[str, str], key: str, *, default: int | None = None,
+                        minimum: int = 0, maximum: int | None = None) -> int:
+    """A whole number written in plain ASCII digits. int() alone also takes
+    "+5", " 5", "1_000" and other scripts' digits; a cursor is none of those."""
+    value = query.get(key)
+    if value is None:
+        if default is None:
+            raise _ReplicationBadRequest(f"Query parameter '{key}' is required")
+        return default
+    if not _REPLICATION_NUMBER_RE.fullmatch(value):
+        raise _ReplicationBadRequest(f"Query parameter '{key}' must be a whole number")
+    parsed = int(value)
+    if parsed < minimum or (maximum is not None and parsed > maximum):
+        allowed = f"at least {minimum}" if maximum is None else f"from {minimum} to {maximum}"
+        raise _ReplicationBadRequest(f"Query parameter '{key}' must be {allowed}")
+    return parsed
+
+
+def _replication_error(error: str, **more: Any) -> dict[str, Any]:
+    return {"status": "error", "error": error, **more}
+
+
+def _replication_role(base_dir: str) -> tuple[str, dict[str, Any]]:
+    """(role, state.json or {}). A box whose journal has no entry yet has no
+    state file and is the primary of epoch 1."""
+    state = object_replication_journal.read_state(base_dir) or {}
+    return str(state.get("role") or object_replication_journal.ROLE_PRIMARY), state
+
+
+def _replication_not_primary(role: str, state: dict[str, Any], epoch: int) -> dict[str, Any]:
+    primary = state.get("primary")
+    return _replication_error("not_primary", role=role,
+                              primary=primary if isinstance(primary, str) else None, epoch=epoch)
+
+
+def _replication_changes(query: dict[str, str], granted: frozenset[str],
+                         replicated: frozenset[str]) -> tuple[int, dict[str, Any]]:
+    journal = object_replication_journal
+    after = _replication_number(query, "after")
+    epoch = _replication_number(query, "epoch", minimum=1)
+    limit = _replication_number(query, "limit", default=REPLICATION_DEFAULT_LIMIT, minimum=1,
+                                maximum=journal.MAX_READ_LIMIT)
+    chain = query.get("chain", "")
+    if chain and not _REPLICATION_CHAIN_RE.fullmatch(chain):
+        raise _ReplicationBadRequest(
+            "Query parameter 'chain' must be the 64 lowercase hex characters of an entry's "
+            "hash (empty for after=0)")
+    base_dir = _data_dir()
+    # The scope is what the key names AND this box replicates: a stream that
+    # is in neither is a stub, whatever the journal still holds of it.
+    result = journal.read_after(base_dir, after, epoch, chain, limit=limit,
+                                scope=granted & replicated)
+    status = result["status"]
+    if status == "ok":
+        return 200, {
+            "status": "ok", "epoch": result["epoch"], "entries": result["entries"],
+            "last_seq": result["last_seq"], "head_seq": result["head_seq"],
+            "oldest_seq": result["oldest_seq"], "has_more": result["has_more"],
+        }
+    if status == "not_primary":
+        _role, state = _replication_role(base_dir)
+        return 409, _replication_not_primary(str(result["role"]), state, result["epoch"])
+    if status == "gone":
+        return 410, _replication_error("cursor_gone", oldest_seq=result["oldest_seq"],
+                                       head_seq=result["head_seq"], epoch=result["epoch"])
+    if status in {"chain_mismatch", "follower_ahead"}:
+        return 409, _replication_error(status, epoch=result["epoch"],
+                                       head_seq=result["head_seq"])
+    raise object_replication_journal.ReplicationError(f"read_after answered {status!r}")
+
+
+def _replication_stream_name(value: str, key: str) -> str:
+    if not _REPLICATION_STREAM_RE.fullmatch(value):
+        raise _ReplicationBadRequest(
+            f"Query parameter '{key}' must name a collection (letters, digits and "
+            f"underscores) or {object_replication_journal.DEVICE_TOKENS_STREAM}")
+    return value
+
+
+def _replication_snapshot(query: dict[str, str], granted: frozenset[str],
+                          replicated: frozenset[str]) -> tuple[int, dict[str, Any]]:
+    journal = object_replication_journal
+    raw = query.get("collection")
+    if raw is None:
+        raise _ReplicationBadRequest("Query parameter 'collection' is required")
+    name = _replication_stream_name(raw, "collection")
+    # Scope first, and the same answer whether or not the collection exists:
+    # a key learns nothing about a collection it does not name.
+    if name not in granted:
+        return 403, _replication_error("out_of_scope", collection=name)
+    if name not in replicated:
+        return 404, _replication_error("collection_not_replicated", collection=name)
+    base_dir = _data_dir()
+    role, state = _replication_role(base_dir)
+    if role != journal.ROLE_PRIMARY:
+        return 409, _replication_not_primary(role, state, journal.bounds(base_dir)["epoch"])
+    roots = get_object_roots()
+    if name == journal.DEVICE_TOKENS_STREAM:
+        snapshot = object_device_tokens.replication_snapshot(base_dir=base_dir)
+    else:
+        if name not in object_collections.existing_collection_names(base_dir=base_dir,
+                                                                    roots=roots):
+            return 404, _replication_error("unknown_collection", collection=name)
+        snapshot = object_records.replication_snapshot(name, base_dir=base_dir, roots=roots)
+    return 200, {
+        "status": "ok", "collection": name, "epoch": snapshot["epoch"], "seq": snapshot["seq"],
+        "chain": snapshot["chain"], "fields": snapshot["fields"],
+        "schema_sha256": journal.schema_sha256(base_dir, name, roots=roots),
+        "count": len(snapshot["records"]), "records": snapshot["records"],
+    }
+
+
+def _replication_digest(query: dict[str, str], granted: frozenset[str],
+                        replicated: frozenset[str]) -> tuple[int, dict[str, Any]]:
+    journal = object_replication_journal
+    raw = query.get("collections")
+    if raw is None:
+        names = sorted(granted & replicated)
+    else:
+        names = sorted({_replication_stream_name(part.strip(), "collections")
+                        for part in raw.split(",") if part.strip()})
+        if not names:
+            raise _ReplicationBadRequest("Query parameter 'collections' names no collection")
+    for name in names:
+        if name not in granted:
+            return 403, _replication_error("out_of_scope", collection=name)
+    for name in names:
+        if name not in replicated:
+            return 404, _replication_error("collection_not_replicated", collection=name)
+    base_dir = _data_dir()
+    roots = get_object_roots()
+    role, _state = _replication_role(base_dir)
+    settle = role == journal.ROLE_PRIMARY
+    collections: dict[str, Any] = {}
+    for name in names:
+        if name == journal.DEVICE_TOKENS_STREAM:
+            digest = object_device_tokens.replication_digest(base_dir=base_dir, settle=settle)
+        else:
+            digest = object_records.replication_digest(name, base_dir=base_dir, roots=roots,
+                                                       settle=settle)
+        digest["schema_sha256"] = journal.schema_sha256(base_dir, name, roots=roots)
+        collections[name] = digest
+    return 200, {"status": "ok", "role": role, "epoch": journal.bounds(base_dir)["epoch"],
+                 "collections": collections}
+
+
+def _replication_status(query: dict[str, str], granted: frozenset[str],
+                        replicated: frozenset[str]) -> tuple[int, dict[str, Any]]:
+    journal = object_replication_journal
+    base_dir = _data_dir()
+    role, state = _replication_role(base_dir)
+    bounds = journal.bounds(base_dir)
+    if role != journal.ROLE_PRIMARY:
+        # What state.json says. The follower's lag and health fields arrive
+        # with the follower itself.
+        payload: dict[str, Any] = {"status": "ok", "role": role, "epoch": bounds["epoch"]}
+        primary = state.get("primary")
+        payload["primary"] = primary if isinstance(primary, str) else None
+        if role == journal.ROLE_FENCED and isinstance(state.get("fenced_by"), dict):
+            payload["fenced_by"] = state["fenced_by"]
+        return 200, payload
+    return 200, {
+        "status": "ok", "role": role, "epoch": bounds["epoch"],
+        "epoch_started_after_seq": int(state.get("epoch_started_after_seq") or 0),
+        "head_seq": bounds["head_seq"], "oldest_seq": bounds["oldest_seq"],
+        "journal_bytes": bounds["bytes"],
+        # Only what this caller may read: a key is not told what else replicates.
+        "collections": sorted(granted & replicated),
+    }
+
+
+_REPLICATION_ANSWERS = {
+    "changes": _replication_changes,
+    "snapshot": _replication_snapshot,
+    "digest": _replication_digest,
+    "status": _replication_status,
+}
+
+
+def _replication_answer(route: str, query: dict[str, str], granted: frozenset[str],
+                        replicated: frozenset[str]) -> tuple[int, bytes]:
+    """One replication read, encoded. Runs in a thread (it takes file
+    locks). A snapshot over REPLICATION_SNAPSHOT_MAX_BYTES is 413."""
+    status, payload = _REPLICATION_ANSWERS[route](query, granted, replicated)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if route == "snapshot" and status == 200 and len(body) > REPLICATION_SNAPSHOT_MAX_BYTES:
+        status = 413
+        body = json.dumps(_replication_error(
+            "snapshot_too_large", collection=payload["collection"], count=payload["count"],
+            limit_bytes=REPLICATION_SNAPSHOT_MAX_BYTES)).encode("utf-8")
+    return status, body
+
+
+async def _handle_replication(send, method: str, route: str, query: dict[str, str],
+                              headers: dict[str, str]) -> None:
+    """GET /replication/{changes,snapshot,digest,status}: what a follower
+    reads from the primary (docs/http-api-contract.md, "Replication").
+
+    Reached only with replication on. The caller is a replication key that
+    _replication_key_entry_check already accepted (its scope decides what it
+    sees), or, for digest and status only, the admin token itself. Nothing
+    else: a session, an API key, a device token or nobody is 401. No
+    permission subject is ever built here and no object runs; the answers
+    come from the journal and the stored rows. Read-only, except that a
+    snapshot or digest first settles a write that died half way, exactly as
+    the next writer would."""
+    if route not in _REPLICATION_ROUTES:
+        await _send_json(send, {"status": "error", "error": "Not found"}, status=404)
+        return
+    if method != "GET":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405,
+                         headers=[("allow", "GET")])
+        return
+    replicated = object_replication_journal.replicated_streams()
+    key = _REQUEST_REPLICATION_KEY.get()
+    if key is not None:
+        granted = key.collections
+    elif _request_is_operator(headers):
+        if route not in _REPLICATION_ADMIN_ROUTES:
+            await _send_json(
+                send, _replication_error("replication_key_required"), status=403)
+            return
+        granted = replicated
+    else:
+        await _send_json(
+            send, {"status": "error", "error": "Unauthorized"}, status=401,
+            headers=[("www-authenticate", "Bearer")])
+        return
+    try:
+        status, body = await asyncio.to_thread(_replication_answer, route, query, granted,
+                                               replicated)
+    except _ReplicationBadRequest as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except (object_replication_journal.ReplicationError, OSError, ValueError) as exc:
+        # The journal (or a store) cannot answer. Said in full on the box,
+        # never to the caller: the text may name paths.
+        print(f"[dbbasic] replication: {route} could not be answered ({exc})",
+              file=sys.stderr, flush=True)
+        await _send_json(send, _replication_error("replication_unavailable"), status=503,
+                         headers=[("retry-after", "30")])
+        return
+    await _send_response(
+        send, status=status,
+        headers=[("content-type", "application/json; charset=utf-8"),
+                 ("cache-control", "no-store")],
+        body=body)
+
+
+async def _handle_admin_replication_keys(send, method: str, key_id: str | None, body: bytes,
+                                         headers: dict[str, str]) -> None:
+    """Issue (POST, the raw key returned ONCE), list (GET) and revoke
+    (DELETE /admin/replication/keys/{key_id}) replication keys. The admin
+    gate only, as every /admin route. Reached only with replication on."""
+    if (method == "DELETE") != (key_id is not None) or method not in {"GET", "POST", "DELETE"}:
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+    gate_error = _admin_token_gate_error(headers, f"Replication keys require {ADMIN_TOKEN_ENV}.")
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+    session = _current_identity_session(headers)
+    actor = session.user_id if session is not None and session.user_id else "admin_token"
+    base_dir = _data_dir()
+    no_store = [("cache-control", "no-store")]
+    name: Any = None
+    collections: Any = None
+    if method == "POST":
+        try:
+            payload = _parse_json_body(body)
+        except ValueError as exc:
+            await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+            return
+        unknown = sorted(set(payload) - {"name", "collections"})
+        if unknown:
+            await _send_json(send, {"status": "error", "error": f"Unknown field: {unknown[0]}"},
+                             status=400)
+            return
+        name, collections = payload.get("name"), payload.get("collections")
+    try:
+        if method == "GET":
+            keys = object_replication_keys.list_keys(base_dir=base_dir)
+            await _send_json(send, {"status": "ok", "keys": keys, "count": len(keys)},
+                             headers=no_store)
+            return
+        if method == "DELETE":
+            revoked = object_replication_keys.revoke_key(key_id, base_dir=base_dir)
+            if revoked is None:
+                await _send_json(send, {"status": "error", "error": "No such replication key"},
+                                 status=404)
+                return
+            _append_ops_auth_event(
+                "replication_key_revoked", identifier=revoked.key_id, user_id=actor,
+                method="replication_key_admin", label=f"name={revoked.name}")
+            await _send_json(send, {"status": "ok", "key": revoked.public()}, headers=no_store)
+            return
+        row, raw_key = object_replication_keys.issue_key(name, collections, base_dir=base_dir)
+    except object_replication_keys.KeyLimitReached as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=409)
+        return
+    except object_replication_keys.InvalidReplicationKeyError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except (OSError, ValueError) as exc:
+        print(f"[dbbasic] replication: the key store could not be used ({exc})",
+              file=sys.stderr, flush=True)
+        await _send_json(
+            send, {"status": "error", "error": "The replication key store cannot be used."},
+            status=503)
+        return
+    _append_ops_auth_event(
+        "replication_key_issued", identifier=row.key_id, user_id=actor,
+        method="replication_key_admin",
+        label=f"name={row.name} collections={','.join(row.collections)}")
+    answer = {"status": "ok", **row.public(), "key": raw_key}
+    not_replicated = sorted(set(row.collections) - object_replication_journal.replicated_streams())
+    if not_replicated:
+        # Not refused: the setting may name them later. Until it does the key
+        # reads nothing of them.
+        answer["not_replicated"] = not_replicated
+    await _send_json(send, answer, status=201, headers=no_store)
+
+
 def _identity_source_principal(
     headers: dict[str, str],
     *,
@@ -17961,9 +18528,12 @@ def _identity_source_principal(
     if not sources:
         return None
     token = _authorization_token(headers) or ""
-    if token.startswith(object_api_keys.TOKEN_PREFIX) or object_device_tokens.looks_like_device_token(token):
+    if (token.startswith(object_api_keys.TOKEN_PREFIX)
+            or object_device_tokens.looks_like_device_token(token)
+            or object_replication_keys.looks_like_replication_key(token)):
         # This box's own credential shape, valid or not (an unknown or
-        # revoked key or device token): it never leaves the box.
+        # revoked key, device token or replication key): it never leaves
+        # the box.
         return None
     try:
         policy = object_permission_store.load_policy(_data_dir())
@@ -18241,7 +18811,9 @@ async def _prewarm_identity_sources(headers: dict[str, str]) -> bool:
     admin_token = os.environ.get(ADMIN_TOKEN_ENV, "")
     if admin_token and _secret_equals(token, admin_token):
         return True
-    if token.startswith(object_api_keys.TOKEN_PREFIX) or object_device_tokens.looks_like_device_token(token):
+    if (token.startswith(object_api_keys.TOKEN_PREFIX)
+            or object_device_tokens.looks_like_device_token(token)
+            or object_replication_keys.looks_like_replication_key(token)):
         return True
 
     def _warm() -> bool:
@@ -18317,6 +18889,13 @@ def _permission_identity_and_device(
         else:
             name = _device_token_name(token)
         return object_permissions.PermissionSubject.anonymous(), "device_token", name
+
+    # A replication key (drk_) confers no subject at all, not even the
+    # anonymous one: anything that asks who a drk_ caller is gets the 401.
+    # (_handle_http refuses it on every non-replication route before this
+    # can be reached; this is the second line.)
+    if object_replication_keys.looks_like_replication_key(token):
+        raise ReplicationKeyRefused(401)
 
     subject, auth_method = _permission_identity_other(headers, token)
     return subject, auth_method, None
@@ -18444,6 +19023,8 @@ def _signed_in_user_id(headers: dict[str, str]) -> str | None:
     token = _authorization_token(headers)
     if object_device_tokens.looks_like_device_token(token):
         return None  # a device is nobody
+    if object_replication_keys.looks_like_replication_key(token):
+        return None  # so is a replication key
     if token and token.startswith(object_api_keys.TOKEN_PREFIX):
         return _resolve_api_key_user(token) or None
     if token and not _request_is_operator(headers):

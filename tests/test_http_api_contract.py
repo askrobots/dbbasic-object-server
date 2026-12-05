@@ -45,6 +45,13 @@ def test_contract_keeps_objects_paths_as_public_surface():
         http_api_contract.ADMIN_IDENTITY_SESSION_PATH
         == "/admin/identity/sessions/{session_id}"
     )
+    assert http_api_contract.REPLICATION_PREFIX == "/replication/"
+    assert http_api_contract.REPLICATION_CHANGES_PATH == "/replication/changes"
+    assert http_api_contract.REPLICATION_SNAPSHOT_PATH == "/replication/snapshot"
+    assert http_api_contract.REPLICATION_DIGEST_PATH == "/replication/digest"
+    assert http_api_contract.REPLICATION_STATUS_PATH == "/replication/status"
+    assert http_api_contract.ADMIN_REPLICATION_KEYS_PATH == "/admin/replication/keys"
+    assert http_api_contract.ADMIN_REPLICATION_KEY_PATH == "/admin/replication/keys/{key_id}"
     assert http_api_contract.COLLECTIONS_PATH == "/collections"
     assert http_api_contract.COLLECTION_PATH == "/collections/{collection}"
     assert http_api_contract.COLLECTION_RECORDS_PATH == "/collections/{collection}/records"
