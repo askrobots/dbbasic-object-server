@@ -5053,6 +5053,9 @@ def _device_name_ownership_setting_refusal() -> str | None:
     )
 
 
+_OWNER_COLUMN_ABSENT = "\x00owner_column_absent"
+
+
 def _dns_names_row(name: str) -> dict[str, str] | None:
     """The dns_names row for the (already normalised) fqdn, None when there
     is none. One indexed read through the normal records path
@@ -5070,9 +5073,17 @@ def _dns_names_row(name: str) -> dict[str, str] | None:
     if len(rows) > 1:
         raise DnsNamesUnreadable("duplicate fqdn")
     if rows:
-        if "owner_id" not in rows[0] or not rows[0].get("id"):
-            raise DnsNamesUnreadable("row lacks owner_id or id")
-        return rows[0]
+        row = dict(rows[0])
+        if not row.get("id"):
+            raise DnsNamesUnreadable("row lacks id")
+        if "owner_id" not in row:
+            # A records file only has the columns some row has used, so no
+            # owner_id column means no name has an owner yet: every owner is
+            # empty. Marked, so this is never evidence for revoking a token a
+            # user issued (_device_token_may_authenticate refuses instead).
+            row["owner_id"] = ""
+            row[_OWNER_COLUMN_ABSENT] = "1"
+        return row
     # "No such row" is the answer that revokes tokens and cannot be undone,
     # so it is given only from a positive, healthy read.
     return _require_healthy_dns_names()
@@ -5092,8 +5103,9 @@ def _require_healthy_dns_names() -> None:
         if not path.is_file():
             raise DnsNamesUnreadable("records file missing")
         fields = object_records.stored_field_names(DNS_NAMES_COLLECTION, base_dir=base)
-        if "fqdn" not in fields or "owner_id" not in fields:
-            raise DnsNamesUnreadable("fqdn or owner_id column missing")
+        if "fqdn" not in fields:
+            raise DnsNamesUnreadable("fqdn column missing")
+        # No owner_id column is normal (no row has an owner yet), not damage.
         text = path.read_text(encoding="utf-8")
         if text.count('"') % 2:
             raise DnsNamesUnreadable("unbalanced quote")
@@ -5174,6 +5186,11 @@ def _device_token_may_authenticate(check: object_device_tokens.DeviceTokenCheck)
     if check.dns_row_id and row.get("id") != check.dns_row_id:
         return "dns_names_row_gone"  # deleted and recreated: not the same name
     if check.owner_user_id and (row.get("owner_id") or "") != check.owner_user_id:
+        if row.get(_OWNER_COLUMN_ABSENT):
+            # A user-issued token means some row once had an owner, so the
+            # column vanishing is damage, not a change of owner: refuse, and
+            # never revoke on it.
+            raise DnsNamesUnreadable("owner_id column missing while a user holds a token")
         return "dns_names_owner_changed"
     return None
 

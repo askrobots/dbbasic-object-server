@@ -251,9 +251,14 @@ mode was on has no row id and is judged by the fqdn and owner alone.
 
 **"Row gone" needs a healthy read.** Revoking is permanent and replicates, so
 a token is revoked only when `dns_names` was read positively: the records file
-exists, its header has `fqdn` and `owner_id`, quotes balance, and the line
-count matches the row count. Anything else is the fail-closed refusal above,
-never a revoke. The startup sweep also holds (nothing revoked, a
+exists, its header has `fqdn`, quotes balance, and the line count matches
+the row count. Anything else is the fail-closed refusal above, never a
+revoke. A records file only has the columns some row has used, so no
+`owner_id` column means no name has an owner yet: the admin issues and
+admin-issued tokens work as usual, and no signed-in user owns anything. A
+token a user issued is the one exception: it means some row once had an
+owner, so a missing `owner_id` column then is treated as damage (refused,
+not revoked). The startup sweep also holds (nothing revoked, a
 `device_token_sweep_held` ops row) when `dns_names` has no rows while tokens
 are active, or when it would revoke more than half of the active tokens;
 `DBBASIC_DEVICE_NAME_SWEEP_FORCE=true` lets it proceed. A user's revoke asks

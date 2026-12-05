@@ -377,8 +377,7 @@ def damage_row_swallowed(box):
     path.write_text(path.read_text() + "\n   \nstray line without tabs\n")
 
 
-DAMAGE = [damage_missing_file, damage_unbalanced_quote, damage_header_without_fqdn,
-          damage_header_without_owner_id]
+DAMAGE = [damage_missing_file, damage_unbalanced_quote, damage_header_without_fqdn]
 
 
 @pytest.mark.parametrize("damage", DAMAGE)
@@ -391,6 +390,23 @@ def test_a_damaged_dns_names_never_revokes_in_the_sweep_or_on_a_request(box, dam
     assert probe(bearer(token))[0] == 503
     assert NAME in active_names(box)
     assert events(box, "device_token_revoked") == []
+
+
+def test_a_lost_owner_column_revokes_nothing_and_grants_no_user(box):
+    """No owner_id column reads as "nobody owns anything yet" (a fresh box
+    looks exactly like that). So an admin-issued token still works, nothing
+    is revoked by the sweep or a request, and no signed-in user may manage the
+    name; a user-issued token is refused instead (see
+    test_a_vanished_owner_column_never_revokes_a_users_token)."""
+    add_row(box, owner="")
+    add_row(box, "other.example.net", owner="bob")
+    token = issued_token(NAME)
+    damage_header_without_owner_id(box)
+    assert object_server._sweep_device_tokens_for_dns_names() == 0
+    assert probe(bearer(token))[0] == 200
+    assert NAME in active_names(box)
+    assert events(box, "device_token_revoked") == []
+    assert raw("/admin/device-tokens", "POST", "other.example.net", user("bob")) == REFUSAL
 
 
 def test_a_stray_line_in_dns_names_is_unreadable_not_row_gone(box):
@@ -469,3 +485,50 @@ def test_a_token_is_tied_to_the_row_not_the_fqdn(box):
     assert probe(bearer(token))[0] == 401
     assert [e["label"].split()[0] for e in events(box, "device_token_revoked")] == ["reason=dns_names_row_gone"]
     assert not object_device_tokens.read_rows(base_dir=box)[0].active
+
+
+# ---- no owner_id column yet (reported by the DNS session, 2026-12-05) -----
+
+def _drop_owner_column(box):
+    """The records file only carries columns some row has used: rewrite it as
+    one written before any row had an owner_id."""
+    path = object_records.collection_records_file("dns_names", base_dir=box)
+    lines = path.read_text(encoding="utf-8").split("\n")
+    header = lines[0].split("\t")
+    keep = [i for i, name in enumerate(header) if name != "owner_id"]
+    path.write_text(
+        "\n".join("\t".join(cells[i] for i in keep if i < len(cells)) if line else line
+                  for line in lines for cells in [line.split("\t")]),
+        encoding="utf-8",
+    )
+    assert "owner_id" not in object_records.stored_field_names("dns_names", base_dir=box)
+
+
+def test_names_nobody_owns_yet_work_before_the_owner_column_exists(box):
+    """A fresh box whose names are all admin-held has no owner_id column at
+    all. That is not damage: the admin issues, and the device authenticates."""
+    object_records.create_collection_record("dns_names", {"fqdn": NAME}, base_dir=box)
+    if "owner_id" in object_records.stored_field_names("dns_names", base_dir=box):
+        _drop_owner_column(box)
+    status, payload = issue(NAME)
+    assert status == 201, payload
+    assert probe(bearer(payload["token"]))[0] == 200
+    # a signed-in user still owns nothing
+    assert raw("/admin/device-tokens", "POST", NAME, user("alice")) == REFUSAL
+    assert object_device_tokens.list_tokens(base_dir=box)[0]["name"] == NAME
+
+
+def test_a_vanished_owner_column_never_revokes_a_users_token(box):
+    """A user-issued token means some row once had an owner, so the column
+    disappearing is damage, not a change of owner: the device is refused
+    (503) and the token is NOT revoked."""
+    add_row(box, owner="alice")
+    add_row(box, "bystander.example.net", owner="bob")
+    status, payload = issue(NAME, user("alice"))
+    assert status == 201, payload
+    token = payload["token"]
+    _drop_owner_column(box)
+    assert probe(bearer(token))[0] == 503
+    active = [r for r in object_device_tokens.read_rows(base_dir=box) if r.active]
+    assert [r.name for r in active] == [NAME]
+    assert events(box, "device_token_revoked") == []
