@@ -52,6 +52,7 @@ import hmac
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, replace
@@ -387,8 +388,18 @@ def _read_rows(path: Path) -> list[ReplicationKeyRow]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
+    _tighten(path)
     rows: list[ReplicationKeyRow] = []
-    for raw in csv.DictReader(text.splitlines(), delimiter="\t"):
+    reader = csv.DictReader(text.splitlines(), delimiter="\t")
+    if tuple(reader.fieldnames or ()) != KEY_FIELDS:
+        raise ValueError("the replication keys file does not start with its header")
+    for raw in reader:
+        # A short row would read as "never revoked" (its revoked_at is
+        # missing, not empty), and a long one holds something this module
+        # did not write. Neither is a row; neither is skipped.
+        if None in raw or any(value is None for value in raw.values()):
+            raise ValueError("the replication keys file holds a row with the wrong number "
+                             "of columns")
         key_id = (raw.get("key_id") or "").strip()
         key_hash = (raw.get("key_hash") or "").strip()
         scope = tuple(part for part in (raw.get("collections") or "").split(",") if part)
@@ -403,6 +414,50 @@ def _read_rows(path: Path) -> list[ReplicationKeyRow]:
             revoked_at=(raw.get("revoked_at") or "").strip(),
         ))
     return rows
+
+
+_TIGHTEN_REPORTED: set[tuple[str, str]] = set()
+
+
+def _tighten(path: Path) -> None:
+    """Put the key file back to owner-only when a read finds it open to the
+    group or to everyone (a hand edit, a copy, a restore), and take away
+    group and world WRITE on its directory (whoever can write there can swap
+    the file). Repaired, not refused: refusing would let one careless
+    `chmod` lock every follower out. Each repair is one ops-log line; one
+    that fails (not the owner) is said once per process.
+
+    The directory keeps its read bits: `identity/` is shared with the user
+    and session stores, which create it under the umask, and the files in
+    it are each owner-only."""
+    for target, forbidden, what in ((path, 0o077, "file"), (path.parent, 0o022, "directory")):
+        try:
+            mode = stat.S_IMODE(os.stat(target).st_mode)
+            if not mode & forbidden:
+                continue
+            wanted = mode & ~forbidden
+            outcome = "repaired"
+            try:
+                os.chmod(target, wanted)
+            except OSError:
+                outcome = "could_not_repair"
+        except OSError:
+            continue
+        key = (str(target), outcome)
+        if outcome != "repaired" and key in _TIGHTEN_REPORTED:
+            continue
+        _TIGHTEN_REPORTED.add(key)
+        try:
+            import object_ops_log
+
+            object_ops_log.append_event(
+                object_ops_log.AUTH,
+                {"event": "replication_keys_mode_" + outcome, "identifier": what,
+                 "auth_method": "replication_key",
+                 "label": f"was={mode:04o} now={wanted if outcome == 'repaired' else mode:04o}"},
+                base_dir=path.parent.parent)
+        except Exception:  # noqa: BLE001 - the repair is the point; the line is extra
+            pass
 
 
 def _write_rows(path: Path, rows: Iterable[ReplicationKeyRow]) -> None:

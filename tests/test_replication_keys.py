@@ -170,3 +170,45 @@ def test_the_comparison_is_constant_time_and_reads_every_row(tmp_path, monkeypat
     seen.clear()
     assert not keys.check_key("drk_" + "c" * 32, base_dir=tmp_path).ok
     assert len(seen) == 4
+
+
+@pytest.mark.parametrize("damage", [
+    lambda lines: [lines[0], "\t".join(lines[1].split("\t")[:6])],        # no revoked_at column
+    lambda lines: [lines[0], "\t".join(lines[1].split("\t")[:5])],
+    lambda lines: [lines[0], lines[1] + "\textra"],                       # one column too many
+    lambda lines: ["\ufeff" + lines[0], lines[1]],                        # a header that is not ours
+    lambda lines: [lines[0].replace("revoked_at", "revoked"), lines[1]],
+    lambda lines: [lines[1]],                                             # no header
+])
+def test_a_row_with_the_wrong_columns_answers_nobody(tmp_path, damage):
+    """A revoked row cut short of its revoked_at column used to read as an
+    active key."""
+    row, raw = keys.issue_key("box-b", ["notes"], base_dir=tmp_path)
+    keys.revoke_key(row.key_id, base_dir=tmp_path)
+    path = keys.keys_path(tmp_path)
+    path.write_text("\n".join(damage(path.read_text().splitlines())) + "\n")
+    with pytest.raises(ValueError):
+        keys.check_key(raw, base_dir=tmp_path)
+    with pytest.raises(ValueError):
+        keys.list_keys(base_dir=tmp_path)
+
+
+def test_a_key_file_left_open_is_closed_again_and_said_so(tmp_path):
+    import os
+
+    import object_ops_log
+
+    _row, raw = keys.issue_key("box-b", ["notes"], base_dir=tmp_path)
+    path = keys.keys_path(tmp_path)
+    os.chmod(path, 0o644)
+    os.chmod(path.parent, 0o777)
+    assert keys.check_key(raw, base_dir=tmp_path).ok  # repaired, not refused
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755  # write taken away, read left
+    events = object_ops_log.read_events(base_dir=tmp_path, limit=10,
+                                        event="replication_keys_mode_repaired")
+    assert sorted((e["identifier"], e["label"]) for e in events) == [
+        ("directory", "was=0777 now=0755"), ("file", "was=0644 now=0600")]
+    assert keys.check_key(raw, base_dir=tmp_path).ok
+    assert len(object_ops_log.read_events(base_dir=tmp_path, limit=10,
+                                          event="replication_keys_mode_repaired")) == 2
