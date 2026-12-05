@@ -56,7 +56,8 @@ on, an X-Forwarded-For shorter than the configured hops now falls back to
 the connection's address, not a client-written one. The docs now cover the
 replication journal floor and paths, the DNS app's device routes, why
 shared objects get no caller address, and numbers arriving as strings.
-(af659dd, cec5ee2, 842e4ec, 738bf91, 77a7afd, bb76e47, 0b8322c, 343f431)
+(af659dd, cec5ee2, 842e4ec, 738bf91, 77a7afd, bb76e47, 0b8322c, 343f431,
+6833f5b)
 
 ### For contributors: one push gate that runs the checks a change needs
 
