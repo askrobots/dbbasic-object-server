@@ -29,6 +29,7 @@ What is enforced today:
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |
 | Uniqueness | root-level `unique: [{fields, scope}]` | ✅ (inside the write lock, for every writer — see below) |
 | Frozen once settled | root-level `locked_when: [{when, except}]` or `[{when, fields}]` | ✅ (update and delete, inside the write lock, for every writer — see below) |
+| Only declared fields | root-level `additional_fields: "refuse"` | ✅ (create and update, every writer; opt-in — see below) |
 | Storable in TSV | (substrate) | ✅ (size, no NUL/control chars) |
 
 Referential integrity and enforced state transitions are the notable ones —
@@ -36,6 +37,30 @@ most no-code tools skip both. A relation is a *validated pointer*: you cannot
 point a `project_id` at a project that doesn't exist. A status field with a
 `transitions` map is a state machine: an order can go `open → cancelled` only
 if the schema says so.
+
+### Fields the schema does not declare
+
+A schema is loose unless it says otherwise: a write may carry a field the
+schema does not declare, and it is stored, unchecked, as a new column on every
+row of the collection. Imports, packages that extend another package's
+collection and seeds rely on that. It also means anyone who may write a record
+may add a field (an order sent with `"is_admin": true` is stored).
+
+```json
+{"name": "cake_orders", "additional_fields": "refuse", "fields": [ ... ]}
+```
+
+With `"additional_fields": "refuse"`, a create or update that names a field
+other than `id` and the declared fields is refused with `400 Record field
+'is_admin' is not a field of cake_orders, and its schema refuses undeclared
+fields ("additional_fields": "refuse")`, with a did-you-mean when a declared
+name is close. Only the keys the write sends are judged: columns stored
+before the key was added stay, and an update that does not name them goes
+through. `"allow"` is the default and may be written out; any other value is
+refused when the schema is saved or installed. Use it for a collection that
+people outside your staff write to. Without the key nothing is refused, and
+`GET /permissions/status` (`schemas.warnings`) and the `PUT /schemas` answer
+list the undeclared fields a collection's records hold.
 
 ### Strict bounds and conditional required fields
 

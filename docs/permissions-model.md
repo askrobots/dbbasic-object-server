@@ -275,10 +275,46 @@ warning, ...`):
 - a role no user holds and nothing else mentions: a `role:` principal that is
   not in `roles`, `user_roles` or held by any identity user, or a `user_roles`
   entry no rule names and no user holds otherwise, with a did-you-mean;
-- two rules that read exactly the same.
+- two rules that read exactly the same;
+- a `row_filter` on a field the collection does not have (`customer_idd` for
+  `customer_id`), with a did-you-mean. No row has the field, so every row is
+  tested as if it were blank there: an allow matches nobody's rows and a deny
+  protects nothing. Checked for a collection whose schema declares fields; a
+  column its records already hold counts as a field;
+- rules that do not fit together: a read, update or delete rule decides whose
+  row it is by a field (`"row_filter": {"customer_id": "$user_id"}`, or
+  `$account_id`), and a create rule for the same principal, or for
+  `registered` or `public`, does not check that field. Each rule is reasonable
+  alone. Together, any of those callers can create a row naming another user,
+  and it appears among that user's rows. The warning names both rules and the
+  fix, which is the same `row_filter` on the create rule: a create that names
+  somebody else is then refused with `403`. A create given to a different role
+  (staff entering rows for customers) or carrying `on_behalf` is not warned
+  about, and neither is `owner_id` on a collection that declares it, which the
+  server fills in and protects itself ("Who owns a record you create").
 
 A rule carrying a `package` tag, and the starter policy's own rules, are never
 warned about.
+
+**Schema warnings.** A schema has the same kind of warning, under the same
+contract (nothing is refused, no decision changes). They are returned as
+`warnings` in the `PUT /schemas/{collection}` answer, and listed for every
+schema file in `schemas.warnings` of `GET /permissions/status` and in the
+startup log (`[dbbasic] Schema warning, ...`). Each carries `collection`,
+`field` (or null), `key`, `message`, `today` and `fix`:
+
+- a role in a field's `permissions` that no user holds and the policy does not
+  name (`"edit": ["role:employe"]`), with a did-you-mean. The entry applies to
+  nobody, so whoever it was meant for gets the field's default access;
+- records that hold fields the schema does not declare. A schema is loose
+  unless it says otherwise: a field it does not declare is stored, unchecked,
+  as a new column on every row, and anyone who may write a record may add one.
+  To refuse such a write, add `"additional_fields": "refuse"` to the schema
+  ([validation-and-logic.md](validation-and-logic.md#validation--declared-once-enforced-on-every-write)).
+
+Each warning, for a policy or a schema, is one function in a list
+(`object_permissions._POLICY_RULE_CHECKS`, `object_schemas._SCHEMA_CHECKS`)
+that is handed the whole policy or schema; a new check is one more function.
 
 `serious` marks the mistakes that make the policy allow more than written: a
 key that would narrow an allow (`row_filter`, `collection`, `object_id`,
@@ -1223,7 +1259,9 @@ Authorization: Token <admin-token>
 ```
 
 That endpoint summarizes the active mode flags, identity counts, persisted
-policy shape, covered route groups, readiness, and warnings. Readiness is
+policy shape (with `policy.findings`: the stored policy's mistakes and
+warnings), covered route groups, readiness, warnings, and what looks like a
+mistake in a schema file (`schemas.warnings`). Readiness is
 advisory: it says what would hurt if enforcement were on now (or, when it is
 on, what is hurting), and never switches enforcement on or off. It is meant
 to be read before enabling enforcement on a live app. For identity-gated

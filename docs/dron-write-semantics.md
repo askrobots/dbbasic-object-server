@@ -120,6 +120,11 @@ and its transform is what is then defaulted, computed and validated. A write
 refused before step 7 never reaches it; a write it lets through can still be
 refused after it.
 
+Before that walk, a schema that says `"additional_fields": "refuse"` refuses
+(`400`, no `code`) a write that sends a key other than `id` and its declared
+fields; without the key such a field is stored unchecked
+(`tests/test_config_warnings.py::test_additional_fields_refuse_refuses_a_write_that_names_an_undeclared_field`).
+
 **S17.** Validation walks the declared fields in declaration order. For each:
 a computed or read-only field that was sent is refused (S73); then `required`;
 a blank value stops there (S3); otherwise its type, `enum`, `validation` rules

@@ -262,7 +262,10 @@ and U+0085 are no longer white space, U+FEFF is). Three shipped patterns use
 `\s` or `\S` (the link URL in app-links, the mail address in app-mail-sync,
 `matched_to` in app-banking) and none uses `\d`, `\w` or `.`, so those three
 fields now take a value holding one of the five control characters and refuse
-one holding U+FEFF; nothing else a shipped package accepts or refuses changed. The deployment policy and the exchange
+one holding U+FEFF; nothing else a shipped package accepts or refuses changed. 0.2 also adds the collection key
+`additional_fields` (`"allow"`, the default and what every schema meant before
+the key existed, or `"refuse"`: a write naming a field the schema does not
+declare is refused); no shipped schema uses it. The deployment policy and the exchange
 envelope have schemas (`dron/dron-policy.schema.json`,
 `dron/dron-document.schema.json`; description only: no engine behaviour
 changed). Likewise, the manifest values listed

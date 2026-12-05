@@ -2132,6 +2132,20 @@ carries `mode`, the current `problems`, and what `appeared` or `cleared`.
 Problems never switch enforcement off; the row is the record of when the box
 started answering `401`/`403`/`503` for a reason other than the policy.
 
+A fifth kind, `replication` (`GET /admin/ops?kind=replication`), is written by
+the replication journal: `journal_corrupt`, `journal_index_rebuilt`, a
+divergence, and `journal_pruned` each time the daemon deletes old segments
+(`segments_deleted`, `oldest_seq`, `head_seq`, `bytes_before`, `bytes_after`,
+and `checkpointed` when a collection was given a `settled` marker first). A
+prune pass that deletes nothing writes no row.
+
+While replication is on and `DBBASIC_REPLICATION_COLLECTIONS` names a
+collection that does not exist (no schema, no records, no object), the answer
+also carries `"replication": {"warnings": [...]}`, one sentence per name with
+a did-you-mean. It is worked out on each request and is absent once the
+collection exists. See
+[durability-and-recovery.md](durability-and-recovery.md#the-replication-journal-off-by-default-being-built).
+
 ## MCP Endpoint
 
 AI agents can operate the server through MCP (Model Context Protocol) instead
@@ -4030,6 +4044,20 @@ Response:
   }
 }
 ```
+
+The answer also carries `warnings`: a list, empty when there is nothing to
+say, of what was saved as written but looks like a mistake (a role in a
+field's `permissions` that nobody holds, stored columns the schema does not
+declare). Each entry has `collection`, `field`, `key`, `message`, `today`,
+`fix`, `"serious": false` and `"kind": "warning"`. Nothing is refused for
+them; `GET /permissions/status` lists the same entries for every schema under
+`schemas.warnings`. See
+[permissions-model.md](permissions-model.md#saving-a-policy-is-checked-reading-one-is-not)
+("Schema warnings").
+
+A schema may say `"additional_fields": "refuse"`: a create or update that
+names a field the schema does not declare is then `400`, naming the field.
+The default, `"allow"`, stores it. Any other value is refused at save.
 
 List schema versions:
 

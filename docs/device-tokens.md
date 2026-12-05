@@ -20,7 +20,9 @@ token must not be its owner.
   removed, lowercased, a trailing dot dropped. Each label must be 1-63
   characters of `a-z`, `0-9` and `-`, with no hyphen at either end; a name
   needs at least two labels and at most 253 characters. So `Den.Example.NET.`
-  and `den.example.net` are the same name.
+  and `den.example.net` are the same name. A refusal (`400`) names the label
+  that broke the rule (cut to 24 characters), its length when it is too long,
+  and the rule.
 - **ASCII only.** An internationalised name must be given in its A-label
   (`xn--`) form, for example `xn--bcher-kva.example`, not `bücher.example`
   (400 otherwise). The server does not convert: Python's IDNA codec follows

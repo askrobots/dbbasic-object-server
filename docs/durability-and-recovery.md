@@ -199,6 +199,39 @@ not the whole journal; it is rebuilt if lost.
 bound, so segments are pruned during the run, and replays the journal from
 snapshots taken along the way to prove it holds every change since each.
 
+**Settings, and what a wrong one does.** The server, the daemon and the
+command-line tools that write the data directory (restore, import, the
+identity tool, the backup schedule) read the replication settings through one
+parser. A value that is not valid stops them at startup, with a message that
+names the setting, the value given and what is allowed, for example
+`Refusing to start: DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS=soon is not
+valid: give a whole number of seconds, from 1 to 86400 (default 60)`:
+
+| Setting | Allowed | Default |
+|---|---|---|
+| `DBBASIC_ENABLE_REPLICATION` | `true` or `false` (also `1`, `0`, `yes`, `no`, `on`, `off`); anything else is refused, so a misspelt `ture` is not read as off | off |
+| `DBBASIC_REPLICATION_COLLECTIONS` | collection names (letters, digits, underscores) or `@device_tokens`, separated by commas; with replication on, at least one | none |
+| `DBBASIC_REPLICATION_SEGMENT_BYTES` | a whole number of bytes, at least 1024 | 8388608 |
+| `DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` | a whole number of bytes, at least 1024 and at least twice the segment size | 268435456 |
+| `DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS` | a whole number of seconds, from 1 to 86400 | 60 |
+| `DBBASIC_REPLICATION_FSYNC` | as `DBBASIC_ENABLE_REPLICATION` | off |
+
+A number is taken as written: no units (`8MB`), no decimals, and a value under
+the minimum is refused, not raised to it. With replication off, only
+`DBBASIC_ENABLE_REPLICATION` itself is checked.
+
+A collection named in `DBBASIC_REPLICATION_COLLECTIONS` that does not exist
+(no schema, no records, no object) cannot be refused: it may be created later.
+It may also be a typing mistake, and then the collection that was meant is not
+journalled at all. So it is a warning, with a did-you-mean: in the server's
+log and the daemon's at every start, and under `replication.warnings` in
+`GET /admin/ops` for as long as the collection does not exist.
+
+Each time the daemon deletes old segments it writes an ops event
+(`GET /admin/ops?kind=replication`, event `journal_pruned`) with how many
+segments went, the oldest entry now held and the journal's size before and
+after.
+
 ## How we test durability
 
 Durability is verified by a dedicated conformance suite, run deliberately

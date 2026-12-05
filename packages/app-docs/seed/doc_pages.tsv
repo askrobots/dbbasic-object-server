@@ -3505,6 +3505,7 @@ What is enforced today:
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |
 | Uniqueness | root-level `unique: [{fields, scope}]` | ✅ (inside the write lock, for every writer — see below) |
 | Frozen once settled | root-level `locked_when: [{when, except}]` or `[{when, fields}]` | ✅ (update and delete, inside the write lock, for every writer — see below) |
+| Only declared fields | root-level `additional_fields: ""refuse""` | ✅ (create and update, every writer; opt-in — see below) |
 | Storable in TSV | (substrate) | ✅ (size, no NUL/control chars) |
 
 Referential integrity and enforced state transitions are the notable ones —
@@ -3512,6 +3513,30 @@ most no-code tools skip both. A relation is a *validated pointer*: you cannot
 point a `project_id` at a project that doesn't exist. A status field with a
 `transitions` map is a state machine: an order can go `open → cancelled` only
 if the schema says so.
+
+### Fields the schema does not declare
+
+A schema is loose unless it says otherwise: a write may carry a field the
+schema does not declare, and it is stored, unchecked, as a new column on every
+row of the collection. Imports, packages that extend another package's
+collection and seeds rely on that. It also means anyone who may write a record
+may add a field (an order sent with `""is_admin"": true` is stored).
+
+```json
+{""name"": ""cake_orders"", ""additional_fields"": ""refuse"", ""fields"": [ ... ]}
+```
+
+With `""additional_fields"": ""refuse""`, a create or update that names a field
+other than `id` and the declared fields is refused with `400 Record field
+'is_admin' is not a field of cake_orders, and its schema refuses undeclared
+fields (""additional_fields"": ""refuse"")`, with a did-you-mean when a declared
+name is close. Only the keys the write sends are judged: columns stored
+before the key was added stay, and an update that does not name them goes
+through. `""allow""` is the default and may be written out; any other value is
+refused when the schema is saved or installed. Use it for a collection that
+people outside your staff write to. Without the key nothing is refused, and
+`GET /permissions/status` (`schemas.warnings`) and the `PUT /schemas` answer
+list the undeclared fields a collection's records hold.
 
 ### Strict bounds and conditional required fields
 
@@ -5111,6 +5136,39 @@ not the whole journal; it is rebuilt if lost.
 `scripts/test_replication.sh` drives every write path in Docker with a small
 bound, so segments are pruned during the run, and replays the journal from
 snapshots taken along the way to prove it holds every change since each.
+
+**Settings, and what a wrong one does.** The server, the daemon and the
+command-line tools that write the data directory (restore, import, the
+identity tool, the backup schedule) read the replication settings through one
+parser. A value that is not valid stops them at startup, with a message that
+names the setting, the value given and what is allowed, for example
+`Refusing to start: DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS=soon is not
+valid: give a whole number of seconds, from 1 to 86400 (default 60)`:
+
+| Setting | Allowed | Default |
+|---|---|---|
+| `DBBASIC_ENABLE_REPLICATION` | `true` or `false` (also `1`, `0`, `yes`, `no`, `on`, `off`); anything else is refused, so a misspelt `ture` is not read as off | off |
+| `DBBASIC_REPLICATION_COLLECTIONS` | collection names (letters, digits, underscores) or `@device_tokens`, separated by commas; with replication on, at least one | none |
+| `DBBASIC_REPLICATION_SEGMENT_BYTES` | a whole number of bytes, at least 1024 | 8388608 |
+| `DBBASIC_REPLICATION_JOURNAL_MAX_BYTES` | a whole number of bytes, at least 1024 and at least twice the segment size | 268435456 |
+| `DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS` | a whole number of seconds, from 1 to 86400 | 60 |
+| `DBBASIC_REPLICATION_FSYNC` | as `DBBASIC_ENABLE_REPLICATION` | off |
+
+A number is taken as written: no units (`8MB`), no decimals, and a value under
+the minimum is refused, not raised to it. With replication off, only
+`DBBASIC_ENABLE_REPLICATION` itself is checked.
+
+A collection named in `DBBASIC_REPLICATION_COLLECTIONS` that does not exist
+(no schema, no records, no object) cannot be refused: it may be created later.
+It may also be a typing mistake, and then the collection that was meant is not
+journalled at all. So it is a warning, with a did-you-mean: in the server's
+log and the daemon's at every start, and under `replication.warnings` in
+`GET /admin/ops` for as long as the collection does not exist.
+
+Each time the daemon deletes old segments it writes an ops event
+(`GET /admin/ops?kind=replication`, event `journal_pruned`) with how many
+segments went, the oldest entry now held and the journal's size before and
+after.
 
 ## How we test durability
 
@@ -7317,10 +7375,46 @@ warning, ...`):
 - a role no user holds and nothing else mentions: a `role:` principal that is
   not in `roles`, `user_roles` or held by any identity user, or a `user_roles`
   entry no rule names and no user holds otherwise, with a did-you-mean;
-- two rules that read exactly the same.
+- two rules that read exactly the same;
+- a `row_filter` on a field the collection does not have (`customer_idd` for
+  `customer_id`), with a did-you-mean. No row has the field, so every row is
+  tested as if it were blank there: an allow matches nobody's rows and a deny
+  protects nothing. Checked for a collection whose schema declares fields; a
+  column its records already hold counts as a field;
+- rules that do not fit together: a read, update or delete rule decides whose
+  row it is by a field (`""row_filter"": {""customer_id"": ""$user_id""}`, or
+  `$account_id`), and a create rule for the same principal, or for
+  `registered` or `public`, does not check that field. Each rule is reasonable
+  alone. Together, any of those callers can create a row naming another user,
+  and it appears among that user's rows. The warning names both rules and the
+  fix, which is the same `row_filter` on the create rule: a create that names
+  somebody else is then refused with `403`. A create given to a different role
+  (staff entering rows for customers) or carrying `on_behalf` is not warned
+  about, and neither is `owner_id` on a collection that declares it, which the
+  server fills in and protects itself (""Who owns a record you create"").
 
 A rule carrying a `package` tag, and the starter policy's own rules, are never
 warned about.
+
+**Schema warnings.** A schema has the same kind of warning, under the same
+contract (nothing is refused, no decision changes). They are returned as
+`warnings` in the `PUT /schemas/{collection}` answer, and listed for every
+schema file in `schemas.warnings` of `GET /permissions/status` and in the
+startup log (`[dbbasic] Schema warning, ...`). Each carries `collection`,
+`field` (or null), `key`, `message`, `today` and `fix`:
+
+- a role in a field's `permissions` that no user holds and the policy does not
+  name (`""edit"": [""role:employe""]`), with a did-you-mean. The entry applies to
+  nobody, so whoever it was meant for gets the field's default access;
+- records that hold fields the schema does not declare. A schema is loose
+  unless it says otherwise: a field it does not declare is stored, unchecked,
+  as a new column on every row, and anyone who may write a record may add one.
+  To refuse such a write, add `""additional_fields"": ""refuse""` to the schema
+  ([validation-and-logic.md](/docs/validation-and-logic#validation--declared-once-enforced-on-every-write)).
+
+Each warning, for a policy or a schema, is one function in a list
+(`object_permissions._POLICY_RULE_CHECKS`, `object_schemas._SCHEMA_CHECKS`)
+that is handed the whole policy or schema; a new check is one more function.
 
 `serious` marks the mistakes that make the policy allow more than written: a
 key that would narrow an allow (`row_filter`, `collection`, `object_id`,
@@ -8265,7 +8359,9 @@ Authorization: Token <admin-token>
 ```
 
 That endpoint summarizes the active mode flags, identity counts, persisted
-policy shape, covered route groups, readiness, and warnings. Readiness is
+policy shape (with `policy.findings`: the stored policy's mistakes and
+warnings), covered route groups, readiness, warnings, and what looks like a
+mistake in a schema file (`schemas.warnings`). Readiness is
 advisory: it says what would hurt if enforcement were on now (or, when it is
 on, what is hurting), and never switches enforcement on or off. It is meant
 to be read before enabling enforcement on a live app. For identity-gated
@@ -14329,6 +14425,20 @@ carries `mode`, the current `problems`, and what `appeared` or `cleared`.
 Problems never switch enforcement off; the row is the record of when the box
 started answering `401`/`403`/`503` for a reason other than the policy.
 
+A fifth kind, `replication` (`GET /admin/ops?kind=replication`), is written by
+the replication journal: `journal_corrupt`, `journal_index_rebuilt`, a
+divergence, and `journal_pruned` each time the daemon deletes old segments
+(`segments_deleted`, `oldest_seq`, `head_seq`, `bytes_before`, `bytes_after`,
+and `checkpointed` when a collection was given a `settled` marker first). A
+prune pass that deletes nothing writes no row.
+
+While replication is on and `DBBASIC_REPLICATION_COLLECTIONS` names a
+collection that does not exist (no schema, no records, no object), the answer
+also carries `""replication"": {""warnings"": [...]}`, one sentence per name with
+a did-you-mean. It is worked out on each request and is absent once the
+collection exists. See
+[durability-and-recovery.md](/docs/durability-and-recovery#the-replication-journal-off-by-default-being-built).
+
 ## MCP Endpoint
 
 AI agents can operate the server through MCP (Model Context Protocol) instead
@@ -16227,6 +16337,20 @@ Response:
   }
 }
 ```
+
+The answer also carries `warnings`: a list, empty when there is nothing to
+say, of what was saved as written but looks like a mistake (a role in a
+field's `permissions` that nobody holds, stored columns the schema does not
+declare). Each entry has `collection`, `field`, `key`, `message`, `today`,
+`fix`, `""serious"": false` and `""kind"": ""warning""`. Nothing is refused for
+them; `GET /permissions/status` lists the same entries for every schema under
+`schemas.warnings`. See
+[permissions-model.md](/docs/permissions-model#saving-a-policy-is-checked-reading-one-is-not)
+(""Schema warnings"").
+
+A schema may say `""additional_fields"": ""refuse""`: a create or update that
+names a field the schema does not declare is then `400`, naming the field.
+The default, `""allow""`, stores it. Any other value is refused at save.
 
 List schema versions:
 
