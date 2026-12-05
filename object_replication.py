@@ -1881,6 +1881,7 @@ def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str,
         if isinstance(role_state.get("promotion"), dict):
             answer["promotion"] = role_state["promotion"]
         if role == journal.ROLE_PRIMARY:
+            answer["split_primary"] = read_split(base_dir)
             answer["row_reactions"] = (journal.ROW_REACTIONS_HELD
                                        if journal.row_reactions_held(role_state)
                                        else journal.ROW_REACTIONS_RUNNING)
@@ -2774,6 +2775,48 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
     return summary
 
 
+SPLIT_FILE = "split-primary.json"
+SPLIT_ATTENTION_ID = "replication_split_primary"
+
+
+def read_split(base_dir: Path | str) -> dict[str, Any] | None:
+    try:
+        value = json.loads((journal.replication_dir(base_dir) / SPLIT_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _split_attention_item(split: Mapping[str, Any] | None) -> dict[str, str] | None:
+    if not split:
+        return None
+    return {"label": "Replication: two primaries", "path": "/admin/replication",
+            "detail": (f"two primaries of epoch {split.get('epoch')}: this box and "
+                       f"{split.get('peer')} both take writes. Stop one, then fence it by hand "
+                       "and rejoin it")[:200]}
+
+
+def _record_split(base_dir: Path | str, split: Mapping[str, Any] | None, *,
+                  all_answered: bool) -> None:
+    path = journal.replication_dir(base_dir) / SPLIT_FILE
+    try:
+        import object_attention
+
+        if split:
+            if read_split(base_dir) is None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                temp.write_text(json.dumps(dict(split), sort_keys=True))
+                os.replace(temp, path)
+            object_attention.put_system_item(SPLIT_ATTENTION_ID, base_dir=base_dir,
+                                             **_split_attention_item(split))
+        elif all_answered and path.exists():
+            path.unlink(missing_ok=True)
+            object_attention.remove_system_item(SPLIT_ATTENTION_ID, base_dir=base_dir)
+    except Exception:  # noqa: BLE001 - the ops event already says it
+        pass
+
+
 def _fenced_attention_item(state: Mapping[str, Any] | None) -> dict[str, str] | None:
     if not state or state.get("role") != journal.ROLE_FENCED:
         return None
@@ -3048,10 +3091,18 @@ def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | No
             result.update(fenced=True, fenced_by=fenced["fenced_by"])
             return result
         if their_epoch == ours:
+            split = {"peer": peer, "epoch": ours, "at": _utc(time.time() if now is None
+                                                               else now)}
             mark = (str(base_dir), peer, ours)
             if mark not in _SPLIT_REPORTED:
                 _SPLIT_REPORTED.add(mark)
                 _ops_event(base_dir, {"event": "split_primary", "peer": peer, "epoch": ours})
+            result["split_primary"] = split
+    # Kept on disk and as an attention item while it lasts (every process,
+    # every restart), cleared by the first probe that no longer finds it.
+    _record_split(base_dir, result.get("split_primary"),
+                  all_answered=all(not str(text).startswith(("unreachable", "answered"))
+                                   for text in result["peers"].values()))
     return result
 
 
