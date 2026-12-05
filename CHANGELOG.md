@@ -33,7 +33,7 @@ against. Caddy's default (replace the header) behaves as before; values that
 are not IP addresses are ignored, and a port the proxy adds is dropped. An
 object calling another passes on the original address, never one it
 chooses, and a user object answering anyone but its owner gets `None`.
-(d4675ea, c59b7ab)
+(d4675ea, c59b7ab, 375bedd)
 
 **A scheduled job or queue message can't claim to come from a signed-in
 user.** A payload stored in a schedule or queue reached its target with any
