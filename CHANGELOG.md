@@ -32,6 +32,31 @@ full Python matrix stays the backstop. A typical push goes from about 18
 minutes to about 8. See CONTRIBUTING.md, "Push gate", and the routine in
 CLAUDE.md. (0e4fc8d, e8004af, b6596f4, 33c5440)
 
+### Replication, step two: a bounded journal a follower can read (off by default)
+
+The journal no longer grows forever. It is split into segments, and old ones
+are deleted past `DBBASIC_REPLICATION_JOURNAL_MAX_BYTES`, by a pass on the
+primary's daemon (`DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS`, default 60).
+Pruning never deletes the segment holding the newest entry, nor anything an
+unfinished repair still needs; if it cannot settle a collection first, the
+journal grows past the limit rather than refusing a write. A limit below twice
+the segment size stops the server at startup. A follower can ask for every
+entry after a number, and gets a plain "gone" with the oldest number still
+kept when that part was pruned, so it knows to copy afresh. A damaged or
+stale index is rebuilt from the segments instead of stopping writes, and a
+repair that finds the data diverged keeps saying so until someone resolves it.
+Device tokens are journalled too: their hashes and revocations, never the
+token. With replication on, the server, the daemon and the CLIs that write
+data refuse to start on a network filesystem (NFS, SMB, AFP, WebDAV, sshfs)
+unless `DBBASIC_ALLOW_NETWORK_DATA_DIR=true`, because file locks there are not
+reliable; with it off they warn. The Docker harness now replays every write
+path from empty on one box and proves pruning on a second. With the switch
+off, writes cost the same as before. A record whose write landed but whose
+change-log line was lost in a crash is a known gap from before replication;
+see docs/durability-and-recovery.md.
+(7902c9f, ca044c7, 1a8a184, 5909c73, dd15963, 3ff9c74, 62b00dc, 523986d,
+2f209b0, 40d8d5a, 7db3486, b724de3, 1a85c28, f95375f, 4cb5e3c)
+
 ### Replication, step one: a journal of every write (off by default)
 
 The first piece of warm-standby replication, which the dynamic DNS directory
