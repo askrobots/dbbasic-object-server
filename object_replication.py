@@ -66,6 +66,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
@@ -79,14 +80,20 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 import object_replication_journal as journal
+
+try:  # pragma: no cover - POSIX everywhere this server runs
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 FOLLOWER_OF_ENV = "DBBASIC_FOLLOWER_OF"
 FOLLOWER_KEY_FILE_ENV = "DBBASIC_FOLLOWER_KEY_FILE"
 ALLOW_HTTP_ENV = "DBBASIC_REPLICATION_ALLOW_HTTP"
 FOLLOWER_FILE = "follower.json"
+PULL_LOCK_FILE = "follower.lock"
 FOLLOWER_FORMAT = 1
 
 STATE_OK = "ok"
@@ -712,6 +719,32 @@ def _refusal(answer: Answer) -> _Stop:
     return _Stop(STATE_REJECTED, f"the primary answered {answer.status} {code}".strip())
 
 
+@contextlib.contextmanager
+def _pull_lock(base_dir: Path | str) -> Iterator[bool]:
+    """One pull at a time per box, across processes (the daemon, a person
+    stepping it). Yields False when another holds it. Two pulls at once
+    would each write the position, and the older one written last would
+    make the next pull replay entries that look like a divergence."""
+    directory = journal.replication_dir(base_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / PULL_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is None:  # pragma: no cover
+            yield True
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def pull_once(base_dir: Path | str, *, transport: Transport | None = None,
               now: float | None = None, force: bool = False,
               roots: Iterable[Path] | None = None,
@@ -719,19 +752,32 @@ def pull_once(base_dir: Path | str, *, transport: Transport | None = None,
     """One pull: reseed if there is no position, then page through the
     primary's changes until it says there is no more (or ``max_pages``).
 
-    Returns {"state", "applied", "seq", "reseeded", "waited"}. Does nothing
-    (``waited``) while the backoff says to wait, unless ``force``; does
-    nothing while stopped (diverged, schema_mismatch) until request_reseed.
-    Never raises for anything the primary or the network does; raises
-    ReplicationConfigError when this box is not a follower."""
+    Returns {"state", "applied", "seq", "reseeded", "waited", "busy"}. Does
+    nothing (``waited``) while the backoff says to wait, unless ``force``;
+    nothing (``busy``) while another pull runs; nothing while stopped
+    (diverged, schema_mismatch) until request_reseed. Never raises for
+    anything the primary or the network does; raises ReplicationConfigError
+    when this box is not a follower."""
     settings = follower_settings()
     if settings is None:
         raise journal.ReplicationConfigError(f"this box is not a follower ({FOLLOWER_OF_ENV})")
+    with _pull_lock(base_dir) as mine:
+        if not mine:
+            state = read_follower_state(base_dir) or {}
+            return {"state": state.get("state"), "applied": 0, "seq": state.get("seq"),
+                    "reseeded": False, "waited": False, "busy": True}
+        return _pull_locked(base_dir, settings, transport=transport, now=now, force=force,
+                            roots=roots, max_pages=max_pages)
+
+
+def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
+                 transport: Transport | None, now: float | None, force: bool,
+                 roots: Iterable[Path] | None, max_pages: int) -> dict[str, Any]:
     moment = time.time() if now is None else now
     role = journal.adopt_follower_role(base_dir, settings.primary)
     state = _load(base_dir, settings.primary)
     summary = {"state": state["state"], "applied": 0, "seq": state["seq"], "reseeded": False,
-               "waited": False}
+               "waited": False, "busy": False}
     if role.get("role") != journal.ROLE_FOLLOWER:
         state.update(state=STATE_MISCONFIGURED,
                      last_error=f"replication/state.json says this box is {role.get('role')}; "

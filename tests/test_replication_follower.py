@@ -670,6 +670,21 @@ def test_a_network_error_is_unreachable_with_a_capped_backoff(boxes):
     assert follower_state(follower)["failures"] == 0
 
 
+def test_one_pull_at_a_time(boxes):
+    """A second pull while one runs does nothing: two at once would each
+    write the position, and the older written last makes the next pull
+    replay entries that look like a divergence."""
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "n1")
+    log: list = []
+    with replication._pull_lock(follower.data) as held:
+        assert held
+        result = pull(primary, follower, transport=transport_to(primary, follower.key, log))
+    assert result["busy"] and log == []
+    assert pull(primary, follower)["applied"] == 1
+
+
 def test_a_busy_primary_is_waited_for_without_counting_a_failure(boxes):
     primary, follower = boxes
     pull(primary, follower)
