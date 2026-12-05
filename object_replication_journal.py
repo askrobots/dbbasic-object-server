@@ -79,14 +79,17 @@ Standard library only.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
+import re
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Mapping
 
 try:  # pragma: no cover - POSIX everywhere this server runs
     import fcntl
@@ -98,6 +101,9 @@ COLLECTIONS_ENV = "DBBASIC_REPLICATION_COLLECTIONS"
 FSYNC_ENV = "DBBASIC_REPLICATION_FSYNC"
 SEGMENT_BYTES_ENV = "DBBASIC_REPLICATION_SEGMENT_BYTES"
 MAX_BYTES_ENV = "DBBASIC_REPLICATION_JOURNAL_MAX_BYTES"
+PRUNE_INTERVAL_ENV = "DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS"
+DEFAULT_PRUNE_INTERVAL_SECONDS = 60
+MAX_PRUNE_INTERVAL_SECONDS = 86400
 DEFAULT_SEGMENT_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 MIN_BOUND_BYTES = 1024
@@ -134,6 +140,8 @@ EPOCH_STREAM = "@epoch"
 PRUNE_CHUNK = 500
 _TAIL_WINDOW = 64 * 1024
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
+_COLLECTION_NAME_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
 
 
 class ReplicationError(Exception):
@@ -170,9 +178,151 @@ class JournalLockOrderError(RuntimeError):
 
 
 # --- configuration -----------------------------------------------------------------
+#
+# Every replication setting is read by ONE parser, settings(), so a value is
+# judged the same way by the server, the daemon and the command-line tools,
+# and a refusal always names the setting, the value given and what is
+# allowed. It used to be read piece by piece: a byte count under 1024 was
+# raised to 1024 without a word (and a later refusal then quoted 1024 to an
+# operator who had typed 1000), a prune interval of "-5" or "soon" was
+# accepted, and replication on with no collection named started and
+# journalled nothing. A new setting is one line in settings(); a new
+# "starts, but not as meant" check is one more entry in settings_warnings().
+
+
+class ReplicationConfigError(ReplicationError, ValueError):
+    """A replication setting is not valid, or two cannot work together."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    """The replication settings as parsed (settings())."""
+
+    enabled: bool = False
+    collections: frozenset[str] = frozenset()
+    fsync: bool = False
+    segment_bytes: int = DEFAULT_SEGMENT_BYTES
+    max_bytes: int = DEFAULT_MAX_BYTES
+    prune_interval_seconds: int = DEFAULT_PRUNE_INTERVAL_SECONDS
+
+
+def _refused(name: str, raw: str, allowed: str) -> ReplicationConfigError:
+    return ReplicationConfigError(f"{name}={raw} is not valid: {allowed}")
+
+
+def _flag(source: Mapping[str, str], name: str) -> bool:
+    raw = str(source.get(name, "")).strip()
+    lowered = raw.lower()
+    if lowered in _TRUE_VALUES:
+        return True
+    if lowered in _FALSE_VALUES:
+        return False
+    raise _refused(name, raw, "write true or false (also 1, 0, yes, no, on, off); "
+                              "leaving it unset means false")
+
+
+def _whole_number(source: Mapping[str, str], name: str, default: int, *,
+                  minimum: int, maximum: int | None, unit: str) -> int:
+    raw = str(source.get(name, "")).strip()
+    if not raw:
+        return default
+    allowed = (f"give a whole number of {unit}, "
+               + (f"at least {minimum}" if maximum is None else f"from {minimum} to {maximum}")
+               + f" (default {default})")
+    if not re.fullmatch(r"[+-]?[0-9]+", raw):
+        raise _refused(name, raw, allowed)
+    value = int(raw)
+    if value < minimum or (maximum is not None and value > maximum):
+        raise _refused(name, raw, allowed)
+    return value
+
+
+def _collections(source: Mapping[str, str]) -> frozenset[str]:
+    raw = str(source.get(COLLECTIONS_ENV, ""))
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    for name in names:
+        if name != DEVICE_TOKENS_STREAM and not _COLLECTION_NAME_RE.fullmatch(name):
+            raise _refused(
+                COLLECTIONS_ENV, raw.strip(),
+                f"{name!r} is not a collection name; give collection names (letters, digits "
+                f"and underscores, 1 to 64 characters) or {DEVICE_TOKENS_STREAM}, separated "
+                "by commas")
+    return frozenset(names)
+
+
+def settings(env: Mapping[str, str] | None = None) -> Settings:
+    """Every replication setting, parsed and checked, or ReplicationConfigError
+    naming the setting, the value given and what is allowed.
+
+    With replication off only DBBASIC_ENABLE_REPLICATION itself is judged
+    (a misspelt "ture" must not read as off without a word); a box that
+    does not replicate is not stopped over a setting it never reads.
+    On: every value must parse and lie in its range, at least one
+    collection must be named (on with none named journals nothing), and the
+    journal bound must hold two segments (prune never deletes the one being
+    written, so a smaller bound could never be met)."""
+    source = os.environ if env is None else env
+    if not _flag(source, ENABLE_ENV):
+        return Settings()
+    collections = _collections(source)
+    if not collections:
+        raise ReplicationConfigError(
+            f"{ENABLE_ENV} is on but {COLLECTIONS_ENV} names no collection, so nothing would "
+            f"be journalled; name the collections to replicate, separated by commas "
+            f"(for example {COLLECTIONS_ENV}=orders,customers), or turn {ENABLE_ENV} off")
+    segment = _whole_number(source, SEGMENT_BYTES_ENV, DEFAULT_SEGMENT_BYTES,
+                            minimum=MIN_BOUND_BYTES, maximum=None, unit="bytes")
+    bound = _whole_number(source, MAX_BYTES_ENV, DEFAULT_MAX_BYTES,
+                          minimum=MIN_BOUND_BYTES, maximum=None, unit="bytes")
+    if bound < 2 * segment:
+        raise ReplicationConfigError(
+            f"{MAX_BYTES_ENV}={bound} is smaller than twice {SEGMENT_BYTES_ENV}={segment}; "
+            f"set it to at least {2 * segment}")
+    return Settings(
+        enabled=True, collections=collections, fsync=_flag(source, FSYNC_ENV),
+        segment_bytes=segment, max_bytes=bound,
+        prune_interval_seconds=_whole_number(
+            source, PRUNE_INTERVAL_ENV, DEFAULT_PRUNE_INTERVAL_SECONDS,
+            minimum=1, maximum=MAX_PRUNE_INTERVAL_SECONDS, unit="seconds"))
+
+
+def settings_warnings(base_dir: Path | str, *, roots: Iterable[Path] | None = None,
+                      env: Mapping[str, str] | None = None) -> list[str]:
+    """What settings() cannot refuse because only time tells: a collection
+    named in DBBASIC_REPLICATION_COLLECTIONS that does not exist (no schema,
+    no records, no object). It may be created later, or it may be a typing
+    mistake, and then the collection that was meant is not journalled at
+    all. Computed when asked (the server and daemon at startup, and
+    GET /admin/ops on every request), so it goes away once the collection
+    exists. [] when replication is off or the settings are refused."""
+    try:
+        parsed = settings(env)
+    except ReplicationConfigError:
+        return []
+    if not parsed.enabled:
+        return []
+    try:
+        import object_collections
+
+        existing = object_collections.existing_collection_names(base_dir=base_dir, roots=roots)
+    except Exception:  # noqa: BLE001 - a report never takes its caller down
+        return []
+    out = []
+    for name in sorted(parsed.collections - {DEVICE_TOKENS_STREAM} - existing):
+        close = difflib.get_close_matches(name, sorted(existing), n=1, cutoff=0.6)
+        out.append(
+            f"{COLLECTIONS_ENV} names {name!r}, and no collection of that name exists (no "
+            f"schema, no records, no object): nothing is journalled for it until one does. "
+            "Check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
+            + " A collection created later is journalled from its first write.")
+    return out
 
 
 def enabled(env: dict[str, str] | None = None) -> bool:
+    """Whether replication is on. The write path asks this on every write,
+    so it is one lookup and never raises; a value settings() would refuse
+    reads as off here, and the server, the daemon and the tools refuse to
+    start on it."""
     source = os.environ if env is None else env
     return str(source.get(ENABLE_ENV, "")).strip().lower() in _TRUE_VALUES
 
@@ -206,37 +356,33 @@ def fsync_enabled() -> bool:
     return str(os.environ.get(FSYNC_ENV, "")).strip().lower() in _TRUE_VALUES
 
 
-def _env_bytes(name: str, default: int) -> int:
-    raw = str(os.environ.get(name, "")).strip()
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return max(MIN_BOUND_BYTES, value)
-
-
 def segment_bytes() -> int:
     """DBBASIC_REPLICATION_SEGMENT_BYTES: a segment past this size is sealed
-    and the next append starts a new one (default 8 MiB, at least 1 KiB)."""
-    return _env_bytes(SEGMENT_BYTES_ENV, DEFAULT_SEGMENT_BYTES)
+    and the next append starts a new one (default 8 MiB, at least 1 KiB).
+    The value as given: one settings() refuses raises here too."""
+    return _whole_number(os.environ, SEGMENT_BYTES_ENV, DEFAULT_SEGMENT_BYTES,
+                         minimum=MIN_BOUND_BYTES, maximum=None, unit="bytes")
 
 
 def max_bytes() -> int:
     """DBBASIC_REPLICATION_JOURNAL_MAX_BYTES: prune() deletes whole oldest
     segments while the journal is bigger than this (default 256 MiB)."""
-    return _env_bytes(MAX_BYTES_ENV, DEFAULT_MAX_BYTES)
+    return _whole_number(os.environ, MAX_BYTES_ENV, DEFAULT_MAX_BYTES,
+                         minimum=MIN_BOUND_BYTES, maximum=None, unit="bytes")
 
 
-class ReplicationConfigError(ReplicationError, ValueError):
-    """The replication settings cannot work together."""
+def prune_interval_seconds() -> int:
+    """DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS: the daemon prunes at most
+    once in this many seconds (default 60, from 1 to 86400)."""
+    return _whole_number(os.environ, PRUNE_INTERVAL_ENV, DEFAULT_PRUNE_INTERVAL_SECONDS,
+                         minimum=1, maximum=MAX_PRUNE_INTERVAL_SECONDS, unit="seconds")
 
 
 def check_bounds() -> None:
     """Refuse a journal bound smaller than two segments: prune would have
-    nothing to keep but the one being written. Raised at server and daemon
-    startup (they refuse to start) and by prune()."""
+    nothing to keep but the one being written. Part of settings(), which
+    the server, the daemon and the tools call at startup; prune() calls
+    this alone (its caller's collection list may differ from the server's)."""
     segment, bound = segment_bytes(), max_bytes()
     if bound < 2 * segment:
         raise ReplicationConfigError(
@@ -1697,6 +1843,22 @@ def prune(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[
         }
     if errors:
         result["errors"] = errors
+    if deleted:
+        # History was cut: say so where an operator watching the box looks
+        # (GET /admin/ops?kind=replication), not only in the daemon's own
+        # output. Written after the journal lock is released; at most one
+        # row per prune pass, and a pass that deleted nothing writes none.
+        try:
+            import object_ops_log
+
+            object_ops_log.append_event(object_ops_log.REPLICATION, {
+                "event": "journal_pruned", "segments_deleted": len(deleted),
+                "oldest_seq": result["oldest_seq"], "head_seq": result["head_seq"],
+                "bytes_before": result["bytes_before"], "bytes_after": result["bytes_after"],
+                "checkpointed": checkpointed or None,
+            }, base_dir=base_dir)
+        except Exception:  # noqa: BLE001 - the prune happened; the report is extra
+            pass
     return result
 
 

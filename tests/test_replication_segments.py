@@ -648,10 +648,10 @@ def test_a_bound_under_two_segments_is_refused(tmp_path, replicated, monkeypatch
         journal.prune(data)
     with pytest.raises(journal.ReplicationConfigError):
         journal.check_bounds()
-    assert object_server._check_replication_bounds().startswith("Refusing to start")
+    assert object_server._check_replication_settings().startswith("Refusing to start")
     monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
     journal.check_bounds()
-    assert object_server._check_replication_bounds() is None
+    assert object_server._check_replication_settings() is None
     monkeypatch.setenv(journal.MAX_BYTES_ENV, "2047")
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data))
     sent = []

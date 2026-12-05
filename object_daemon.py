@@ -1054,8 +1054,7 @@ def _apply_auto_transition_rule(rule: dict, *, base_dir: Path | str) -> int:
     return moved
 
 
-REPLICATION_PRUNE_INTERVAL_SECONDS_ENV = "DBBASIC_REPLICATION_PRUNE_INTERVAL_SECONDS"
-_DEFAULT_REPLICATION_PRUNE_INTERVAL_SECONDS = 60
+REPLICATION_PRUNE_INTERVAL_SECONDS_ENV = object_replication_journal.PRUNE_INTERVAL_ENV
 _last_replication_prune: dict[str, float] = {}
 
 
@@ -1074,8 +1073,10 @@ def process_replication_prune(*, base_dir: Path | str = "data", now: float | Non
         return None
     key = str(base_dir)
     moment = time.time() if now is None else now
-    interval = _env_int(REPLICATION_PRUNE_INTERVAL_SECONDS_ENV,
-                        _DEFAULT_REPLICATION_PRUNE_INTERVAL_SECONDS)
+    # Parsed by the journal's one settings parser: "-5" or "soon" raises
+    # here (and stopped the daemon at startup) instead of being read as some
+    # other number nobody chose.
+    interval = object_replication_journal.prune_interval_seconds()
     if moment - _last_replication_prune.get(key, float("-inf")) < interval:
         return None
     _last_replication_prune[key] = moment
@@ -2279,12 +2280,13 @@ def main():
         raise SystemExit(2)
     if _fs is not None and _fs.action == object_data_dir_fs.ACTION_WARN:
         print(_fs.message, file=sys.stderr)
-    if object_replication_journal.enabled():
-        try:
-            object_replication_journal.check_bounds()
-        except object_replication_journal.ReplicationConfigError as _exc:
-            print(f"Refusing to start: {_exc}", file=sys.stderr)
-            raise SystemExit(2)
+    # One parser for every replication setting, shared with the server and
+    # the command-line tools: an invalid value stops the daemon, named.
+    try:
+        _replication = object_replication_journal.settings()
+    except object_replication_journal.ReplicationConfigError as _exc:
+        print(f"Refusing to start: {_exc}", file=sys.stderr)
+        raise SystemExit(2)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -2311,10 +2313,12 @@ def main():
         print(f"User objects: status unavailable ({exc})")
     print(f"Croniter: {'available' if croniter else 'NOT installed (cron tasks cannot run; pip install -e .[scheduler])'}")
     print(f"Rate limit cleanup: {'enabled' if (Path(base_dir) / 'ratelimit').exists() else 'no ratelimit dir yet'}")
-    if object_replication_journal.enabled():
+    if _replication.enabled:
         print(f"Replication journal: prune on a primary every "
-              f"{_env_int(REPLICATION_PRUNE_INTERVAL_SECONDS_ENV, _DEFAULT_REPLICATION_PRUNE_INTERVAL_SECONDS)}s, "
-              f"bound {object_replication_journal.max_bytes()} bytes")
+              f"{_replication.prune_interval_seconds}s, bound {_replication.max_bytes} bytes, "
+              f"collections {', '.join(sorted(_replication.collections))}")
+        for _warning in object_replication_journal.settings_warnings(base_dir, roots=_object_roots()):
+            print(f"Replication WARNING: {_warning}", file=sys.stderr)
     print(f"Compaction interval: {_env_int(COMPACTION_INTERVAL_SECONDS_ENV, _DEFAULT_COMPACTION_INTERVAL_SECONDS)}s")
     _startup_rules = auto_transition_rules_from_env()
     print(

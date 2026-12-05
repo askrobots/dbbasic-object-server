@@ -217,13 +217,22 @@ def last_warning() -> Decision | None:
 
 def cli_guard(data_dir: Path | str) -> int | None:
     """The same check for a command-line tool about to write ``data_dir``
-    (restore, import, the identity CLI): prints the refusal or the warning
-    on stderr. Returns the exit status to stop with (2), or None to go on.
+    (restore, import, the identity CLI), after the replication settings
+    check (object_replication_journal.settings): prints the refusal or the
+    warning on stderr. Returns the exit status to stop with (2), or None to go on.
     Note: a server in a container and a CLI on the host writing the same
     bind mount (virtiofs, grpcfuse) may not see each other's locks; run the
     CLI inside the container."""
     import object_replication_journal
 
+    # The replication settings, by the same parser as the server and the
+    # daemon: a tool must not write a replicated box under settings the
+    # server itself refuses to start with.
+    try:
+        object_replication_journal.settings()
+    except object_replication_journal.ReplicationConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     try:
         decision = check(data_dir, replication=object_replication_journal.enabled())
     except Exception as exc:  # noqa: BLE001 - advisory unless it finds a network fs

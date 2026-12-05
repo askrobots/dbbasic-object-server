@@ -14366,6 +14366,11 @@ async def _handle_admin_ops(
         # Only when there is something to say: the answer is otherwise unchanged.
         payload["data_dir_filesystem"] = {"path": fs_warning.path, "type": fs_warning.fs_type,
                                           "warning": fs_warning.message}
+    replication_warnings = _replication_settings_warnings()
+    if replication_warnings:
+        # A collection named in DBBASIC_REPLICATION_COLLECTIONS that does not
+        # exist: derived on each request, so it goes once the collection does.
+        payload["replication"] = {"warnings": replication_warnings}
     await _send_json(send, payload)
 
 
@@ -19102,19 +19107,32 @@ def _note_analytics_posture_once() -> None:
           file=sys.stderr)
 
 
-def _check_replication_bounds() -> str | None:
-    """At boot, with replication on: a journal bound under two segments is
-    refused (object_replication_journal.check_bounds). Returns the refusal."""
-    if not object_replication_journal.enabled():
-        return None
+def _check_replication_settings() -> str | None:
+    """At boot: a replication setting that is not valid is refused, naming
+    the setting, the value given and what is allowed
+    (object_replication_journal.settings, the one parser the daemon and the
+    command-line tools use too). Returns the refusal. What only time can
+    tell (a named collection that does not exist yet) is a warning: logged
+    here at every start, and on GET /admin/ops while it holds."""
     try:
-        object_replication_journal.check_bounds()
+        object_replication_journal.settings()
     except object_replication_journal.ReplicationConfigError as exc:
         refusal = f"Refusing to start: {exc}"
         _LOG.error(refusal)
         print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
         return refusal
+    for warning in _replication_settings_warnings():
+        _LOG.warning(warning)
+        print(f"[dbbasic] replication WARNING: {warning}", file=sys.stderr)
     return None
+
+
+def _replication_settings_warnings() -> list[str]:
+    """object_replication_journal.settings_warnings for this box; never raises."""
+    try:
+        return object_replication_journal.settings_warnings(_data_dir(), roots=get_object_roots())
+    except Exception:  # noqa: BLE001 - a report never takes a route or a boot down
+        return []
 
 
 def _check_data_dir_filesystem() -> str | None:
@@ -19266,7 +19284,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
-            refusal = _check_data_dir_filesystem() or _check_replication_bounds()
+            refusal = _check_data_dir_filesystem() or _check_replication_settings()
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})
                 return

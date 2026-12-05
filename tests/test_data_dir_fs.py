@@ -110,6 +110,7 @@ def test_server_refuses_to_start_with_replication_on_a_network_dir(monkeypatch, 
     monkeypatch.setattr(fs, "_CACHE", {})
     monkeypatch.setattr(fs, "probe", lambda path: "nfs4")
     monkeypatch.setenv(journal.ENABLE_ENV, "true")
+    monkeypatch.setenv(journal.COLLECTIONS_ENV, "notes")
     monkeypatch.delenv(fs.ALLOW_ENV, raising=False)
     refusal = object_server._check_data_dir_filesystem()
     assert refusal and "nfs4" in refusal and str(tmp_path) in refusal
@@ -185,6 +186,7 @@ def test_writing_clis_refuse_a_network_data_dir_with_replication_on(monkeypatch,
     monkeypatch.setattr(fs, "_CACHE", {})
     monkeypatch.setattr(fs, "probe", lambda path: "nfs4")
     monkeypatch.setenv(journal.ENABLE_ENV, "true")
+    monkeypatch.setenv(journal.COLLECTIONS_ENV, "notes")
     monkeypatch.delenv(fs.ALLOW_ENV, raising=False)
     assert module.main(args[1:]) == 2
     err = capsys.readouterr().err
