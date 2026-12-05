@@ -115,8 +115,10 @@ part: the same caller sending the same field gets `403 forbidden` with
 `denied_fields`. A create whose id exists is still the `409` of step 9, so the
 allowance never rewrites a stored value. The key is refused when the schema
 loads unless it is `true` or `false`, the field's `permissions` give somebody
-`read`, and the field is not computed, read-only or a field with
-`transitions`. Storage writers are not asked about field permissions at all,
+`read`, and the field is not computed, read-only, `id`, an owner field
+(`owner_id`, `user_id`, `created_by`), a field with `transitions`, or a field
+a `locked_when` rule reads in its `when` (a record could be created already
+locked). Storage writers are not asked about field permissions at all,
 so the key means nothing to them.
 
 **S15.** `relation.requires` reads the target under the same policy for the
@@ -442,7 +444,12 @@ offset is read as UTC. A bound relative to today is asked of every create and
 of an update that would store a different text for the field; an update that
 leaves the stored value as it is, sent or not, is not asked, so a record whose
 date has passed stays editable. A fixed bound is asked of every write, like a
-numeric bound. Every writer meets both. Anything else under `min` or `max` on
+numeric bound. Every writer meets a fixed bound. A trusted loader (a storage
+write made with `preserve_read_only`, and the importer's row check) is not
+asked the bounds relative to today, because it replays history whose dates
+were written on another day; no HTTP request is such a writer. A `datetime`
+whose UTC day falls outside the calendar (`9999-12-31T23:00:00-05:00`) is a
+`400`. Anything else under `min` or `max` on
 such a field, a date bound on any other field, and two bounds of one kind that
 leave no day are refused when the schema loads.
 
@@ -545,6 +552,8 @@ fix shows up as a test to update together with this page.
 | S23 | `tests/test_field_rules.py::test_a_field_hidden_from_the_creator_is_not_settable_on_create` | hidden is not lifted |
 | S23 | `tests/test_field_rules.py::test_a_second_create_on_the_same_id_does_not_rewrite_the_field` | not an update by another name |
 | S23 | `tests/test_field_rules.py::test_set_on_create_without_a_read_level_to_lift_is_refused_at_load` | refused at load |
+| S23 | `tests/test_field_rules.py::test_set_on_create_on_an_owner_field_is_refused_at_load` | owner fields |
+| S23 | `tests/test_field_rules.py::test_set_on_create_on_a_field_that_locks_the_record_is_refused_at_load` | `locked_when` state |
 | S15 | `tests/test_relation_requires.py::test_the_refusal_is_the_same_answer_a_missing_payment_gets` | no oracle |
 | S16 | `tests/test_pre_write_hooks.py::test_denied_write_never_reaches_the_hook` | a refused write never reaches the hook |
 | S19 | `tests/test_pre_write_hooks.py::test_hook_reject_status_is_a_4xx_or_503` | relayed or clamped status |
@@ -599,5 +608,7 @@ fix shows up as a test to update together with this page.
 | S96 | `tests/test_field_rules.py::test_a_datetime_is_compared_by_its_utc_day` | UTC day |
 | S96 | `tests/test_field_rules.py::test_an_old_record_whose_date_has_passed_can_still_be_edited` | only a changed value |
 | S96 | `tests/test_field_rules.py::test_a_fixed_bound_is_asked_of_every_write_like_a_numeric_one` | fixed bounds |
-| S96 | `tests/test_field_rules.py::test_a_trusted_writer_meets_the_bound_too` | every writer |
+| S96 | `tests/test_field_rules.py::test_a_trusted_loader_may_carry_a_past_date_but_not_past_a_fixed_bound` | trusted loaders: fixed bounds only |
+| S96 | `tests/test_field_rules.py::test_an_import_of_old_orders_is_not_refused_for_their_dates` | the importer |
+| S96 | `tests/test_field_rules.py::test_a_datetime_whose_utc_day_is_off_the_calendar_is_a_refusal_not_a_crash` | `400`, not `500` |
 | S96 | `tests/test_field_rules.py::test_anything_outside_the_grammar_is_refused_at_load_naming_the_field` | refused at load |

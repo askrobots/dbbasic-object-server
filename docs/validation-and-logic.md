@@ -106,7 +106,10 @@ ahead. The refusal reads
   hours when your local date and the UTC date differ, the bound follows UTC:
   west of Greenwich an evening order for "today" is refused once UTC has
   moved to tomorrow, and east of it an early-morning order for "yesterday" is
-  still accepted. Where that matters, give a day of slack (`"today-1"`).
+  still accepted. For a shop on US Eastern time, UTC is already tomorrow from
+  about 7pm (8pm in summer), so a customer ordering that evening for the same
+  day is refused by `"min": "today"`. Where that matters, give a day of slack
+  (`"min": "today-1"`).
 - **A datetime is compared by its UTC day**; a value with no offset is read
   as UTC. A bound is always a whole day: `now`, a time of day, weeks and
   months are not in the grammar.
@@ -115,10 +118,15 @@ ahead. The refusal reads
   whose pickup date has since passed can still be edited, marked collected,
   or sent back whole by a form; moving its date, even to another past day,
   is refused. A fixed day is asked of every write, like a numeric bound.
-- It is checked by `object_records`, so every writer meets it: the API, a
-  handler, the daemon, an import. An import of old orders into a collection
-  that declares `"min": "today"` is refused row by row; lift the bound for
-  the import, or leave the past dates out of it.
+- It is checked by `object_records`, so every request meets it, through the
+  API, a form or an agent. One kind of writer is not asked the bounds
+  relative to today: a trusted loader replaying history (the importer, and
+  server code that writes with `preserve_read_only`). Last year's orders were
+  written last year, so an import of them into a collection that declares
+  `"min": "today"` goes through. A fixed day still binds a loader, and no
+  request from outside is ever such a writer.
+- A datetime so close to the ends of the calendar that it has no UTC day
+  (`9999-12-31T23:00:00-05:00`) is refused like any other bad value.
 - **Refused when the schema loads**, naming the field: anything else under
   `min` or `max` on a date field (`"tomorrow"`, `"today + 1"`, `"today+2w"`,
   a number, a time), a date bound on a field that is not a date, a strict
@@ -143,8 +151,11 @@ never be created.
   `true` or `false`; no `permissions`, or permissions under which nobody is
   `read` (the field would not be locked after the create, whatever its author
   meant; write `{"edit": ["role:employee"], "default": "read"}`); a computed
-  or read-only field; a field with `transitions` (a record would be created
-  already in any state: give the state a `default`).
+  or read-only field; `id` or an owner field (`owner_id`, `user_id`,
+  `created_by`: whose a record is belongs to the permission rules); a field
+  with `transitions`, or one a `locked_when` rule reads in its `when` (a
+  record would be created already in any state, or already locked so that
+  staff could not correct it: give the state a `default`).
 - Field permissions are asked by the record API. A handler, the daemon or an
   import writes through storage and is not asked, with or without the key.
 

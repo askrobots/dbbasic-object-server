@@ -54,8 +54,10 @@ code:
 - `max_length` and `max` are the upper bounds: without them a name may be
   40,000 characters and a deposit 26 digits.
 - `"min": "today"` on a date refuses a pickup in the past; `"today+90"`
-  refuses one more than 90 days ahead. "today" is the server's UTC date, and
-  an order whose date has since passed can still be edited.
+  refuses one more than 90 days ahead. "today" is the server's UTC date
+  (from about 7pm US Eastern that is already tomorrow, so write `"today-1"`
+  if evening orders for the same day must pass), and an order whose date has
+  since passed can still be edited.
 - `set_on_create` lets the customer enter the deposit while placing the
   order; after that only the roles the field's `permissions` name can change
   it.
