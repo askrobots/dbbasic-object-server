@@ -3223,32 +3223,44 @@ def _probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | N
     except KeyFileError as exc:
         result["error"] = str(exc)
         return result
+    outcomes: dict[str, dict[str, Any]] = result.setdefault("outcomes", {})
     for peer in settings.peers:
         result["probed"] += 1
         try:
             answer = transport(peer) if transport is not None else _peer_transport(peer, key)()
         except Unreachable as exc:
-            result["peers"][peer] = f"unreachable: {exc}"
+            result["peers"][peer] = f"unreachable: {str(exc)[:200]}"
+            outcomes[peer] = _outcome(PROBE_UNREACHABLE, detail=str(exc))
             continue
         if answer.status != 200:
             result["peers"][peer] = f"answered {answer.status}"
+            outcomes[peer] = _outcome(PROBE_AUTH_REFUSED if answer.status in (401, 403)
+                                      else PROBE_REFUSED, detail=f"answered {answer.status}")
             continue
         try:
             payload = _json_answer(answer, PROBE_MAX_BYTES, 10_000)
         except _Rejected:
-            result["peers"][peer] = "answer refused"
-            continue
+            payload = None
         if not isinstance(payload, dict):
             result["peers"][peer] = "answer refused"
+            outcomes[peer] = _outcome(PROBE_REFUSED, detail="not a status")
             continue
-        their_role, their_epoch = payload.get("role"), payload.get("epoch")
+        # Only a known role and an int epoch in range go any further (to
+        # probe.json, /admin/replication, a decision): it is the peer's text.
+        their_role = payload.get("role") if payload.get("role") in _KNOWN_ROLES else None
+        their_epoch = payload.get("epoch")
+        if not _is_int(their_epoch) or not 0 <= their_epoch < 2 ** 53:
+            their_epoch = None
         result["peers"][peer] = f"{their_role} at epoch {their_epoch}"
-        if their_role != journal.ROLE_PRIMARY or not _is_int(their_epoch):
+        outcomes[peer] = _outcome(PROBE_ANSWERED, role=their_role, epoch=their_epoch)
+        if their_role != journal.ROLE_PRIMARY or their_epoch is None:
             continue
         if their_epoch > ours:
             started, chain = payload.get("epoch_started_after_seq"), payload.get("epoch_chain")
             if not _is_int(started) or started < 0:
                 result["peers"][peer] += " (no starting seq: not fenced by it)"
+                outcomes[peer] = _hold_newer(base_dir, peer, their_epoch,
+                                             "it gave no starting seq", now)
                 continue
             if not (isinstance(chain, str) and (_HASH_RE.fullmatch(chain) or chain == "")):
                 chain = None
@@ -3265,11 +3277,15 @@ def _probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | N
                                chain=chain if chain != "" or started == 0 else None,
                                floors=floors, how="peer_probe", now=now)
             except (PromotionRefused, ValueError) as exc:
-                result["peers"][peer] += f" (fence refused: {exc})"
+                result["peers"][peer] += f" (fence refused: {str(exc)[:200]})"
+                outcomes[peer] = _hold_newer(base_dir, peer, their_epoch,
+                                             f"the fence was refused: {exc}", now)
                 continue
+            outcomes[peer] = _outcome(PROBE_FENCED, role=their_role, epoch=their_epoch)
             result.update(fenced=True, fenced_by=fenced["fenced_by"])
             return result
         if their_epoch == ours:
+            outcomes[peer] = _outcome(PROBE_SPLIT, role=their_role, epoch=their_epoch)
             split = {"peer": peer, "epoch": ours, "at": _utc(time.time() if now is None
                                                                else now)}
             mark = (str(base_dir), peer, ours)
@@ -3308,10 +3324,44 @@ _NO_PEERS_REPORTED: set[str] = set()
 PROBE_FILE = "probe.json"
 PROBE_ANSWERED = "answered"
 PROBE_FENCED = "fenced"
+PROBE_NEWER_PRIMARY = "newer_primary"  # a higher epoch that could not fence: writes held
 PROBE_UNREACHABLE = "unreachable"
 PROBE_KEY_UNREADABLE = "key_unreadable"
 PROBE_AUTH_REFUSED = "auth_refused"
 PROBE_REFUSED = "refused"  # an answer that is not a usable status
+PROBE_SPLIT = "split_primary"  # a primary of the same epoch
+# Most telling first: the outcome of a probe is its peers' worst.
+_PROBE_ORDER = (PROBE_FENCED, PROBE_NEWER_PRIMARY, PROBE_KEY_UNREADABLE, PROBE_AUTH_REFUSED,
+                PROBE_UNREACHABLE, PROBE_REFUSED, PROBE_SPLIT, PROBE_ANSWERED)
+_KNOWN_ROLES = (journal.ROLE_PRIMARY, journal.ROLE_FOLLOWER, journal.ROLE_FENCED)
+# A record older than this many probe intervals (or none, once the process
+# has run that long) means the probe is not running: the daemon may be down.
+PROBE_STALE_INTERVALS = 3
+_PROCESS_STARTED = time.time()
+
+
+def _outcome(outcome: str, *, role: str | None = None, epoch: int | None = None,
+             detail: str | None = None) -> dict[str, Any]:
+    return {"outcome": outcome, "role": role, "epoch": epoch,
+            "detail": None if detail is None else str(detail)[:200]}
+
+
+def _hold_newer(base_dir: Path | str, peer: str, epoch: int, why: str,
+                now: float | None) -> dict[str, Any]:
+    """A configured peer, reached and answering as the primary of a higher
+    epoch, that could not fence this box: certain evidence of another
+    primary, so journalled writes are held (journal.hold_for_newer_primary)
+    until a person fences this box or confirms it."""
+    seen = {"peer": peer, "epoch": epoch, "why": why[:200],
+            "at": _utc(time.time() if now is None else now)}
+    try:
+        if journal.hold_for_newer_primary(base_dir, seen):
+            _ROLE_CACHE.clear()
+            _ops_event(base_dir, {"event": "newer_primary_seen", **seen})
+    except Exception as exc:  # noqa: BLE001 - the record and warning still say it
+        seen["why"] = f"{why[:150]}; could not hold writes: {exc}"[:200]
+    return _outcome(PROBE_NEWER_PRIMARY, role=journal.ROLE_PRIMARY, epoch=epoch,
+                    detail=f"primary of epoch {epoch}, not fenced by it: {why}")
 
 
 def _probe_outcome(result: Mapping[str, Any]) -> str:
@@ -3319,29 +3369,30 @@ def _probe_outcome(result: Mapping[str, Any]) -> str:
         return PROBE_FENCED
     if result.get("error"):
         return PROBE_KEY_UNREADABLE
-    texts = [str(text) for text in (result.get("peers") or {}).values()]
-    if any(text.startswith(("answered 401", "answered 403")) for text in texts):
-        return PROBE_AUTH_REFUSED
-    if any(text.startswith("unreachable") for text in texts):
-        return PROBE_UNREACHABLE
-    if any(text.startswith(("answered", "answer refused")) for text in texts):
-        return PROBE_REFUSED
-    return PROBE_ANSWERED
+    found = {str(item.get("outcome")) for item in (result.get("outcomes") or {}).values()}
+    return next((name for name in _PROBE_ORDER if name in found), PROBE_ANSWERED)
 
 
 def _record_probe(base_dir: Path | str, result: Mapping[str, Any], moment: float) -> None:
     """replication/probe.json: when the probe ran and what it found (temp
-    file, rename). Best effort: a probe is never failed by its record."""
-    record = {"at": _utc(moment), "result": _probe_outcome(result),
-              "peers": dict(result.get("peers") or {}),
+    file, fsync, rename, directory fsync). Best effort: a probe is never
+    failed by its record; a record that cannot be read warns by itself."""
+    record = {"at": _utc(moment), "at_epoch": moment, "result": _probe_outcome(result),
+              "peers": dict(result.get("outcomes") or {}),
               "problem": None if result.get("fenced") else _probe_problem(result)}
     path = journal.replication_dir(base_dir) / PROBE_FILE
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        temp.write_text(json.dumps(record, sort_keys=True))
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(record, sort_keys=True).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(temp, path)
+        _fsync_directory(path.parent)
     except OSError:
-        pass
+        temp.unlink(missing_ok=True)
 
 
 def read_probe(base_dir: Path | str) -> dict[str, Any] | None:
@@ -3350,6 +3401,36 @@ def read_probe(base_dir: Path | str) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _probe_record_problem(base_dir: Path | str, interval: int,
+                          now: float | None = None) -> str | None:
+    """What the probe record says is wrong, None when the last probe was
+    recent and every peer answered. Missing (once this process has run
+    longer than PROBE_STALE_INTERVALS intervals), unreadable or old counts:
+    the probe is not running, and nothing fences this box."""
+    moment = time.time() if now is None else now
+    limit = PROBE_STALE_INTERVALS * max(1, interval)
+    path = journal.replication_dir(base_dir) / PROBE_FILE
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        if moment - _PROCESS_STARTED > limit:
+            return (f"the peer probe has never run here ({path.name} is missing): is the "
+                    "daemon running?")
+        return None
+    except OSError as exc:
+        return f"replication/{PROBE_FILE} cannot be read ({exc}): the probe's last run is unknown"
+    try:
+        record = json.loads(raw)
+        at = float(record["at_epoch"])
+    except (ValueError, TypeError, KeyError):
+        return f"replication/{PROBE_FILE} cannot be read: the probe's last run is unknown"
+    if moment - at > limit:
+        return (f"the peer probe has not run since {_utc(at)} (more than {limit}s): is the "
+                "daemon running?")
+    problem = record.get("problem")
+    return str(problem)[:400] if problem else None
 
 
 def probe_status(base_dir: Path | str) -> dict[str, Any]:
@@ -3370,14 +3451,18 @@ def probe_status(base_dir: Path | str) -> dict[str, Any]:
     if last is not None:
         answer.update(last_run_at=last.get("at"), last_result=last.get("result"),
                       last_peers=last.get("peers"), problem=last.get("problem"))
+    if settings is not None:
+        answer["problem"] = _probe_record_problem(base_dir, settings.interval)
     return answer
 
 
 def _probe_problem(result: Mapping[str, Any]) -> str | None:
     if result.get("error"):
-        return f"its peer key file cannot be used ({result['error']})"
-    failing = [f"{peer} {text}" for peer, text in (result.get("peers") or {}).items()
-               if str(text).startswith(("unreachable", "answered", "answer refused"))]
+        return f"its peer key file cannot be used ({str(result['error'])[:200]})"
+    failing = [f"{peer}: {item.get('outcome')}"
+               + (f" ({item['detail']})" if item.get("detail") else "")
+               for peer, item in (result.get("outcomes") or {}).items()
+               if item.get("outcome") not in (PROBE_ANSWERED, PROBE_SPLIT)]
     return "; ".join(failing) or None
 
 
@@ -3396,9 +3481,22 @@ def _unfenceable(base_dir: Path | str,
         peers = peer_settings(source)
     except journal.ReplicationConfigError:
         return None  # the start refuses a bad setting by itself
+    if stored_role(base_dir) in (None, journal.ROLE_PRIMARY):
+        seen = _state_or_empty(base_dir).get("newer_primary_seen") \
+            if stored_role(base_dir) is not None else None
+        if isinstance(seen, dict):
+            return ("newer_primary",
+                    f"{seen.get('peer')} answered that it is the primary of epoch "
+                    f"{seen.get('epoch')}, above this box's, but could not fence it "
+                    f"({seen.get('why')}). Journalled writes are refused (409 "
+                    "newer_primary_seen) until this box is fenced (python -m "
+                    "object_replication fence) or a person who knows it is the primary runs "
+                    "python -m object_replication confirm-primary --yes",
+                    f"{seen.get('peer')} says it is the primary of epoch {seen.get('epoch')}: "
+                    "writes held. Fence this box, or run confirm-primary")
     problem = None
     if peers is not None:
-        problem = (read_probe(base_dir) or {}).get("problem")
+        problem = _probe_record_problem(base_dir, peers.interval)
         if problem is None:
             return None
     elif str(source.get(NO_PEERS_OK_ENV, "")).strip().lower() in ("1", "true", "yes", "on"):
@@ -3459,7 +3557,7 @@ def sync_no_peers_attention(base_dir: Path | str, *, log: bool = False) -> str |
     except Exception:  # noqa: BLE001
         pass
     if found is not None and log:
-        mark = f"{base_dir}\0{found[0]}\0{(read_probe(base_dir) or {}).get('problem')}"
+        mark = f"{base_dir}\0{found[0]}\0{found[2]}"
         if mark not in _NO_PEERS_REPORTED:
             _NO_PEERS_REPORTED.add(mark)
             _ops_event(base_dir, {"event": "no_peers", "cause": found[0], "warning": found[1]})
@@ -3509,6 +3607,9 @@ def may_react(base_dir: Path | str, *, row_state: bool = False) -> bool:
         mode, _why = daemon_mode(base_dir)
         if mode != MODE_PRIMARY:
             return False
+        if stored_role(base_dir) is not None \
+                and _state_or_empty(base_dir).get("newer_primary_seen") is not None:
+            return False  # another primary answered: nothing reacts twice
         if row_state and stored_role(base_dir) is not None:
             return not journal.row_reactions_held(_state_or_empty(base_dir))
         return True
@@ -3602,9 +3703,26 @@ def main(argv: list[str] | None = None) -> int:
     release_cmd.add_argument("--base-dir", required=True)
     release_cmd.add_argument("--set-aside-checked", action="store_true",
                              help="you compared the queued mail with what the old primary sent")
+    confirm_cmd = commands.add_parser(
+        "confirm-primary", help="drop the hold a newer primary's answer put on writes")
+    confirm_cmd.add_argument("--base-dir", required=True)
+    confirm_cmd.add_argument("--yes", action="store_true",
+                             help="you checked: the peer is not the primary of this data")
     status_cmd = commands.add_parser("status", help="say what replication/state.json says")
     status_cmd.add_argument("--base-dir", required=True)
     args = parser.parse_args(argv)
+    if args.command == "confirm-primary":
+        if not args.yes:
+            print("say --yes: another box answered that it is the primary of a newer epoch; "
+                  "if it is, writes here would be lost. Fence this box instead "
+                  "(python -m object_replication fence)", file=sys.stderr)
+            return 1
+        seen = journal.clear_newer_primary(args.base_dir)
+        _ROLE_CACHE.clear()
+        _ops_event(args.base_dir, {"event": "primary_confirmed", "seen": seen})
+        sync_no_peers_attention(args.base_dir)
+        print("writes resume" if seen is not None else "nothing was held")
+        return 0
     if args.command == "status":
         role = stored_role(args.base_dir)
         if role == ROLE_UNREADABLE:

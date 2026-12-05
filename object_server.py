@@ -12841,6 +12841,9 @@ def _not_primary_refusal(exc: Exception) -> tuple[int, dict[str, Any]]:
     if isinstance(exc, object_replication.FollowerReadOnlyError):
         return 409, {"status": "error", "error": str(exc), "code": "follower_read_only",
                      "collection": exc.stream, "primary": exc.primary}
+    if isinstance(exc, object_replication_journal.NewerPrimarySeenError):
+        return 409, {"status": "error", "error": str(exc), "code": "newer_primary_seen",
+                     "primary": exc.peer, "epoch": exc.epoch}
     primary = None
     role = None
     try:
