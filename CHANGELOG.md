@@ -39,7 +39,11 @@ meant no customer could place an order at all. A field can now say
 and from then on the field's own permissions decide who may change it. A
 field hidden from someone still cannot be set by them. The server refuses
 to save a schema where the setting would not lock anything, naming the
-field. Found by a simulated bakery. (7c88750, 4c919ea)
+field. It also refuses the setting on the field that says who owns a
+record, and on a status that locks the record once set: a customer could
+otherwise have created an order already "approved" that staff could no
+longer correct (found in a security review before release). Found by a
+simulated bakery. (7c88750, 4c919ea, 8748784, c27b86a)
 
 ### A pickup date can be kept out of the past without code
 
@@ -48,9 +52,13 @@ a lower and an upper limit: a fixed day, or `today`, `today+1`,
 `today-30`. `"min": "today"` refuses a past date and `"max": "today+90"`
 refuses one too far ahead, whoever or whatever writes the record. "Today"
 is the server's UTC date. An older order whose date has since passed can
-still be edited; only moving its date is checked. A limit the server
-cannot read is refused when the schema is saved, naming the field. Found
-by a simulated bakery. (7c88750, 4c919ea)
+still be edited; only moving its date is checked. An import of past
+orders is not refused for their dates, though a fixed day still applies
+to it. After about 7pm US Eastern the UTC date is already tomorrow, so a
+shop that takes same-day evening orders should write `"today-1"`. A
+limit the server cannot read is refused when the schema is saved, naming
+the field. Found by a simulated bakery. (7c88750, 4c919ea, 8748784,
+c27b86a)
 
 ### The guide shows how to cap a number and a text length
 
