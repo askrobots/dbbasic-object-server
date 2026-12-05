@@ -752,8 +752,12 @@ def _load_index(base_dir: Path | str, view: _View, segments: list[Path]) -> dict
             index = None
     if (not isinstance(index, dict) or index.get("format") != INDEX_FORMAT
             or not isinstance(index.get("segments"), dict)
-            or not isinstance(index.get("streams"), dict)):
+            or not isinstance(index.get("streams"), dict)
+            or index.get("checksum") != _index_checksum(index)):
+        if key[0] is not None:
+            _note_index_rebuild(base_dir, "index.json is damaged or was edited")
         index = _empty_index()
+    index.pop("checksum", None)
     names = {p.name for p in sealed}
     active_name = segments[-1].name if segments else ""
     changed = False
@@ -778,14 +782,62 @@ def _load_index(base_dir: Path | str, view: _View, segments: list[Path]) -> dict
         if segment.name not in index["segments"]:
             _index_segment(index, segment)
             changed = True
-    if changed:
+    if changed or key[0] is None:
         try:
-            _write_json_atomic(path, index)
+            _write_json_atomic(path, {**index, "checksum": _index_checksum(index)})
         except OSError:
             pass  # a cache: the next load builds it again
     view.index = index
     view.index_key = (_stat_sig(path), key[1])
     return index
+
+
+def _index_checksum(index: dict[str, Any]) -> str:
+    """sha256 of the index's content: an edited or half-written index.json
+    is rebuilt, never believed."""
+    body = {name: index.get(name) for name in ("format", "segments", "streams")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def _rebuild_index(base_dir: Path | str, view: _View, segments: list[Path],
+                   reason: str) -> dict[str, Any]:
+    """Throw the index away and build it again from the segments. Journal
+    lock held; the ops event is written after the lock is released."""
+    _note_index_rebuild(base_dir, reason)
+    try:
+        (journal_dir(base_dir) / INDEX_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    view.index = None
+    view.index_key = None
+    return _load_index(base_dir, view, segments)
+
+
+_PENDING_EVENTS: list[tuple[str, dict[str, Any]]] = []
+
+
+def _note_index_rebuild(base_dir: Path | str, reason: str) -> None:
+    import sys
+
+    print(f"[dbbasic] replication: rebuilding the journal index ({reason})", file=sys.stderr,
+          flush=True)
+    _PENDING_EVENTS.append((str(base_dir), {"event": "journal_index_rebuilt", "reason": reason}))
+
+
+def _flush_events() -> None:
+    """Ops events noted under the journal lock, written once it is released
+    (nothing is acquired while it is held)."""
+    if holding_journal_lock():
+        return
+    while _PENDING_EVENTS:
+        base_dir, details = _PENDING_EVENTS.pop(0)
+        try:
+            import object_ops_log
+
+            object_ops_log.append_event(object_ops_log.REPLICATION, details, base_dir=base_dir)
+        except Exception:  # noqa: BLE001 - the report is extra
+            pass
 
 
 def _read_entry_at(path: Path, offset: int, seq: int) -> dict[str, Any] | None:
@@ -799,8 +851,12 @@ def _read_entry_at(path: Path, offset: int, seq: int) -> dict[str, Any] | None:
         return None
     entry = _parse_line(raw[:-1]) if raw.endswith(b"\n") else None
     if entry is None or entry["seq"] != seq:
-        raise JournalCorruptError(f"the journal index points at no entry {seq} in {path.name}")
+        raise _IndexStale(f"the journal index points at no entry {seq} in {path.name}")
     return entry
+
+
+class _IndexStale(Exception):
+    """The index disagrees with the segments: rebuild it."""
 
 
 # --- state.json ---------------------------------------------------------------------
@@ -867,7 +923,9 @@ def _reporting(base_dir: Path | str) -> Iterator[None]:
     process, on stderr and as an ops event, after the lock is released."""
     try:
         yield
+        _flush_events()
     except JournalCorruptError as exc:
+        _flush_events()
         key = (str(base_dir), str(exc))
         if key not in _REPORTED:
             _REPORTED.add(key)
@@ -1159,15 +1217,28 @@ def _scan_for_stream(base_dir: Path | str, view: _View, stream: str) -> dict[str
             entry = _parse_or_fail(line, view.segment)
             if entry.get("stream") == stream:
                 return entry
-    index = _load_index(base_dir, view, _segments(base_dir))
-    info = index["streams"].get(stream)
-    if not isinstance(info, dict):
-        return None
-    try:
-        seq, name, offset = int(info["seq"]), str(info["segment"]), int(info["offset"])
-    except (KeyError, TypeError, ValueError):
-        raise JournalCorruptError(f"the journal index entry for {stream} is damaged") from None
-    return _read_entry_at(journal_dir(base_dir) / name, offset, seq)
+    segments = _segments(base_dir)
+    index = _load_index(base_dir, view, segments)
+    for attempt in range(2):
+        info = index["streams"].get(stream)
+        if info is None:
+            return None  # no entry of it in the sealed segments (the checksum vouches)
+        try:
+            if not isinstance(info, dict):
+                raise _IndexStale(f"the journal index entry for {stream} is damaged")
+            try:
+                seq, name, offset = int(info["seq"]), str(info["segment"]), int(info["offset"])
+            except (KeyError, TypeError, ValueError):
+                raise _IndexStale(f"the journal index entry for {stream} is damaged") from None
+            entry = _read_entry_at(journal_dir(base_dir) / name, offset, seq)
+            if entry is not None and entry.get("stream") != stream:
+                raise _IndexStale(f"the journal index entry for {stream} names another stream")
+            return entry
+        except _IndexStale as exc:
+            if attempt:
+                raise JournalCorruptError(f"{exc}, even after rebuilding it") from None
+            index = _rebuild_index(base_dir, view, segments, str(exc))
+    return None  # pragma: no cover
 
 
 def _lines_between(view: _View, segments: list[Path], first: int,

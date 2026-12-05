@@ -666,3 +666,37 @@ def test_a_bound_under_two_segments_is_refused(tmp_path, replicated, monkeypatch
                         lambda: pytest.fail("settled on a refused start"))
     asyncio.run(object_server._handle_lifespan(receive, send))
     assert sent[-1]["type"] == "lifespan.startup.failed"
+
+
+@pytest.mark.parametrize("damage", ["torn", "bad_offset", "dropped_stream", "other_stream"])
+def test_a_damaged_index_is_rebuilt_not_a_refusal(tmp_path, replicated, damage):
+    """Review L1 (index.py): the index is a cache. When it disagrees with
+    the segments it is rebuilt from them, with an ops event; writes go on."""
+    data = _data(tmp_path)
+    object_records.create_collection_record("notes", {"id": "n1", "title": "a"}, base_dir=data)
+    _crash_child(data, 'object_records.update_collection_record("notes", "n1", '
+                       '{"title": "lost"}, base_dir=data)')  # unsettled, in the oldest segment
+    _fill(data, "tags", 30)
+    index_file = journal.journal_dir(data) / journal.INDEX_FILE
+    journal.forget()
+    journal.head(data)
+    journal.newest_unsettled(data, "tags")  # builds the index
+    index = json.loads(index_file.read_text())
+    assert index["streams"]["notes"]["seq"] == 2
+    if damage == "torn":
+        index_file.write_text('{"format":1,"segm')
+    elif damage == "bad_offset":
+        index["streams"]["notes"]["offset"] += 3
+    elif damage == "dropped_stream":
+        del index["streams"]["notes"]
+    else:
+        index["streams"]["notes"] = dict(index["streams"]["tags"])
+    if damage != "torn":
+        index_file.write_text(json.dumps(index))
+    journal.forget()  # a cold process
+    # The unsettled entry is still found, so it is compensated, not missed.
+    assert journal.settle_tail(data, "notes") == "compensated"
+    assert object_records.get_collection_record("notes", "n1", base_dir=data)["title"] == "a"
+    assert json.loads(index_file.read_text())["streams"]["notes"]["seq"] == 2
+    events = [json.loads(line) for line in (data / "ops" / "events.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events if e["kind"] == "replication"] == ["journal_index_rebuilt"]
