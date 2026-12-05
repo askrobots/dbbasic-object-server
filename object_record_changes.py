@@ -158,6 +158,43 @@ def write_record_change(entry: dict[str, Any], *, base_dir: Path | str = DEFAULT
             handle.write("\n")
 
 
+MAX_RAW_ENTRY_BYTES = 1024 * 1024
+
+
+def append_raw_entry(collection: str, entry: dict[str, Any], *,
+                     base_dir: Path | str = DEFAULT_DATA_DIR) -> None:
+    """Append a change entry another box built, verbatim (a follower storing
+    the primary's audit line, object_replication): the same bytes the
+    primary wrote, so the two logs agree line for line.
+
+    It came over the network, so it is checked before it is stored: an
+    object, for ``collection`` and a valid record id and action, with
+    nothing that would not survive a JSON line, and at most 1 MiB. Its
+    timestamp, actor and message are the primary's; nothing is restamped.
+    ValueError (InvalidRecordChangeError) when it does not pass."""
+    if not isinstance(entry, dict):
+        raise InvalidRecordChangeError("A change entry must be an object")
+    if entry.get("collection") != collection:
+        raise InvalidRecordChangeError("The change entry is for another collection")
+    record_id = entry.get("record_id")
+    if not isinstance(record_id, str) or not object_records.validate_record_id(record_id):
+        raise InvalidRecordChangeError("The change entry has no valid record id")
+    if entry.get("action") not in VALID_ACTIONS:
+        raise InvalidRecordChangeError("The change entry has no valid action")
+    try:
+        line = json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRecordChangeError(f"The change entry cannot be stored: {exc}") from None
+    if len(line.encode("utf-8")) > MAX_RAW_ENTRY_BYTES:
+        raise InvalidRecordChangeError("The change entry is over 1 MiB")
+    path = record_changes_file(collection, base_dir=base_dir)
+    with _file_lock(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.write("\n")
+
+
 def list_record_changes(
     collection: str,
     *,

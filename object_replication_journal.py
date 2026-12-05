@@ -460,6 +460,16 @@ def applying(stream: str | None = None):
     return _cover(("applying", _ANY if stream is None else stream))
 
 
+def is_applying(stream: str) -> bool:
+    """True inside ``applying(stream)`` (or ``applying()``) on this thread:
+    the write is a follower storing what the primary already journalled
+    (object_replication), the one write a follower takes."""
+    for kind, covered in getattr(_TLS, "cover", None) or ():
+        if kind == "applying" and (covered is _ANY or covered == stream):
+            return True
+    return False
+
+
 def assert_covered(stream: str) -> None:
     """The tripwire. See the module docstring."""
     if not is_replicated(stream):
@@ -1263,6 +1273,37 @@ def bump_epoch(base_dir: Path | str, reason: str, *,
         view.settled.clear()
         marker = _append_locked(base_dir, view, [])
         return marker[0]
+
+
+def adopt_follower_role(base_dir: Path | str, primary: str) -> dict[str, Any]:
+    """Make state.json say this box follows ``primary`` (object_replication,
+    a box configured with DBBASIC_FOLLOWER_OF), and return it.
+
+    Only a box that has written nothing is changed: no state file yet, or a
+    primary's state file with an empty journal. A box that holds entries
+    keeps the role its state file names (a promoted box must not demote
+    itself because its environment still says follower); the caller sees
+    the role and refuses to pull. A follower that is pointed at another
+    primary has the new URL recorded. From then on append() refuses every
+    journalled write here (NotPrimaryError), the second line behind
+    object_replication.refuse_follower_write."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=False)
+        if state is not None and state["role"] == ROLE_FOLLOWER:
+            if state.get("primary") == primary:
+                return dict(state)
+            new_state = {**state, "primary": primary}
+        elif state is not None and (state["role"] != ROLE_PRIMARY or view.seq):
+            return dict(state)
+        else:
+            new_state = {"format": STATE_FORMAT, "role": ROLE_FOLLOWER,
+                         "epoch": int(state["epoch"]) if state else 1,
+                         "epoch_started_after_seq": 0, "primary": primary}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return dict(new_state)
 
 
 def restore_flagged(base_dir: Path | str) -> bool:
