@@ -543,6 +543,9 @@ def test_a_remote_user_disabled_or_stripped_here_is_refused_on_the_next_request(
 # ---- cost: the roles come from the parse the standing check already made ----
 
 def test_resolving_a_session_does_not_re_read_users_tsv_when_unchanged(data, monkeypatch):
+    # Aging mtime no longer makes a just-written file cacheable (ctime is judged
+    # too), so switch the racy window off: this test is about unchanged files.
+    monkeypatch.setattr(object_identity, "_SESSION_CACHE_RACY_NS", 0)
     add_user("bob", ["staff"])
     session = new_session("bob")
     age_identity_files(data)

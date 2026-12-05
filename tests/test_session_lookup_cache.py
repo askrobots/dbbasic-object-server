@@ -130,7 +130,10 @@ def test_external_rewrite_is_picked_up(tmp_path, parse_count):
     assert _resolve(other["token"], tmp_path) is not None
 
 
-def test_external_same_size_rewrite_is_picked_up(tmp_path):
+def test_external_same_size_rewrite_is_picked_up(tmp_path, monkeypatch):
+    # The autouse fixture turns the racy window off; this test is about it, and
+    # without it a rewrite inside one ctime tick of the parse is invisible.
+    monkeypatch.setattr(object_identity, "_SESSION_CACHE_RACY_NS", 50_000_000)
     made = _make(tmp_path)
     path = object_identity.sessions_path(tmp_path)
     assert _resolve(made["token"], tmp_path) is not None
@@ -301,3 +304,44 @@ def test_equivalent_to_original_implementation(tmp_path):
                         assert old.revoked_at == new.revoked_at
                     cases += 1
     assert cases >= 1000
+
+
+def _set_old_mtime(path):
+    """Put mtime far in the past, as a writer that restores it would; ctime
+    stays at the moment of the change, which no writer can set."""
+    old = path.stat().st_mtime_ns - 3600 * 10**9
+    os.utime(path, ns=(old, old))
+    assert path.stat().st_ctime_ns > old + 10**9
+
+
+def test_file_with_old_mtime_but_fresh_ctime_is_not_cached(tmp_path, parse_count, monkeypatch):
+    monkeypatch.setattr(object_identity, "_SESSION_CACHE_RACY_NS", 50_000_000)
+    # Deterministic form of the same-size-rewrite race: a rewrite that restored
+    # mtime inside one ctime tick of the last parse leaves the signature
+    # unchanged, so the racy decision must follow ctime, not mtime alone.
+    made = _make(tmp_path)
+    path = object_identity.sessions_path(tmp_path)
+    _set_old_mtime(path)
+    parse_count.clear()
+    assert _resolve(made["token"], tmp_path) is not None
+    assert _resolve(made["token"], tmp_path) is not None
+    assert len(parse_count) == 2
+    assert str(path) not in object_identity._SESSION_CACHE
+
+
+def test_account_and_user_files_with_old_mtime_but_fresh_ctime_are_not_cached(tmp_path, monkeypatch):
+    monkeypatch.setattr(object_identity, "_SESSION_CACHE_RACY_NS", 50_000_000)
+    object_identity._STANDING_CACHE.clear()
+    calls = []
+
+    def parse(path):
+        calls.append(path)
+        return {}
+
+    target = tmp_path / "users.tsv"
+    target.write_text("x\n", encoding="utf-8")
+    _set_old_mtime(target)
+    object_identity._stat_cached(target, parse)
+    object_identity._stat_cached(target, parse)
+    assert len(calls) == 2
+    assert str(target) not in object_identity._STANDING_CACHE

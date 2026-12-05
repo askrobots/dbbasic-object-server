@@ -5,7 +5,7 @@ to Sales Tax Payable, not to revenue.
 
 The checkout and fold halves are driven end to end in
 tests/test_findings_handlers.py (M1, M2, M18, D2); the counter's void and
-credit notes in tests/test_corner_cup.py. This file holds the arithmetic and
+credit notes in tests/test_corner_cup_*.py. This file holds the arithmetic and
 the books.
 """
 

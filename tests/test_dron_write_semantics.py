@@ -672,8 +672,11 @@ def _files(root: Path) -> dict[str, bytes]:
 
 
 # What a refused write may still leave: empty lock files, the permission audit
-# line and the hook's execution log line. Nothing a reader of the data sees.
-MAY_CHANGE = re.compile(r"(^|/)\.[^/]*\.lock$|^\.locks/|^permissions/audit\.jsonl$|^logs/hook_specs/")
+# line, the hook's execution log line, and the server's metrics sample (one row
+# per interval, written by whichever request arrives after the interval ends, so
+# a slow run can land it on the refused request). Nothing a reader of the data sees.
+MAY_CHANGE = re.compile(
+    r"(^|/)\.[^/]*\.lock$|^\.locks/|^permissions/audit\.jsonl$|^logs/hook_specs/|^metrics/history\.tsv$")
 
 REFUSED = [
     ("validation", "POST", "", {"id": "x", "title": "", "qty": "3", "parent_id": "p1"}),
