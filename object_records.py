@@ -4983,8 +4983,13 @@ def apply_replicated_record(
     after_rev: str,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     roots: Iterable[Path] | None = None,
+    check_only: bool = False,
 ) -> tuple[str, str]:
     """Store one record entry from the primary (object_replication.apply_entry).
+
+    ``check_only`` writes nothing and answers "present", "absent" (the row
+    still has ``before_rev``) or "diverged": a promotion asks whether the
+    entry a follower was storing when it stopped got stored.
 
     Returns (outcome, the stored row's rev before): "present" when the row
     already has ``after_rev``, "applied" when it had ``before_rev`` and now
@@ -5003,6 +5008,8 @@ def apply_replicated_record(
             return "present", local_rev
         if local_rev != before_rev:
             return "diverged", local_rev
+        if check_only:
+            return "absent", local_rev
         prior = list(local_fields)
         merged = prior + [name for name in fields if name not in prior] if prior else list(fields)
 
@@ -5040,6 +5047,7 @@ def apply_replicated_prune(
     *,
     base_dir: Path | str = DEFAULT_DATA_DIR,
     roots: Iterable[Path] | None = None,
+    check_only: bool = False,
 ) -> tuple[str, tuple[str, str, str] | None]:
     """Store one prune entry: remove each listed row whose rev matches, in
     one rewrite. A listed row this box does not hold is fine. A row with
@@ -5062,6 +5070,8 @@ def apply_replicated_prune(
             gone.add(record_id)
         if not gone:
             return "present", None
+        if check_only:
+            return "absent", None
         kept = [dict(item) for item in records if item.get("id") not in gone]
         with object_replication_journal.applying(collection):
             _apply_rewrite(collection, path, list(fields), kept, base_dir=base_dir, roots=roots)
