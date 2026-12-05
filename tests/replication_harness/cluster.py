@@ -130,6 +130,17 @@ class Box:
     def connect(self) -> None:
         self.cluster.sh("network", "connect", self.cluster.network, self.server)
 
+    def put_secret(self, path: str, data: bytes) -> None:
+        """Write ``data`` to ``path`` in the server container, owner-only,
+        through stdin: a secret never goes on a command line (where ps and
+        docker's own logs would show it)."""
+        result = self.cluster.sh(
+            "exec", "-i", "-u", "dbbasic", self.server, "sh", "-c",
+            'umask 077 && mkdir -p "$(dirname "$0")" && cat > "$0"', path, stdin=data, check=False)
+        if result.returncode != 0:
+            raise DockerError(f"could not write a secret on {self.server}: "
+                              f"{result.stderr.decode('utf-8', 'replace')[-300:]}")
+
     def inbox(self, command: str, args: dict | None = None, *, container: str | None = None,
               timeout: float = 300) -> dict:
         result = self.cluster.sh(

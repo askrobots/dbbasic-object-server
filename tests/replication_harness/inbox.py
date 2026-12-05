@@ -22,7 +22,8 @@ Commands (the JSON argument is the command's parameters):
                                          every snapshot still in it; read_after says
                                          "gone" for every snapshot pruned past
   issue_key     {"collections"}          POST /admin/replication/keys; the key (primary)
-  write_key     {"key"}                  store it owner-only at DBBASIC_FOLLOWER_KEY_FILE
+  write_key     {"path"}                 move the key from ``path`` (written owner-only
+                                         through stdin, never argv) to DBBASIC_FOLLOWER_KEY_FILE
   pull          {"max": n}               object_replication.pull_once until caught up (follower)
   digests       {"streams"}              each stream's digest as stored, and the journal head
   status        {}                       object_replication.follower_status (follower)
@@ -436,8 +437,14 @@ def cmd_issue_key(args):
 def cmd_write_key(args):
     import object_replication
 
-    object_replication.write_key_file(os.environ[object_replication.FOLLOWER_KEY_FILE_ENV],
-                                      args["key"])
+    source = args["path"]
+    try:
+        with open(source, encoding="ascii") as handle:
+            key = handle.read().strip()
+    finally:
+        if os.path.exists(source):
+            os.unlink(source)
+    object_replication.write_key_file(os.environ[object_replication.FOLLOWER_KEY_FILE_ENV], key)
     return {"ok": True}
 
 

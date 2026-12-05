@@ -238,7 +238,9 @@ def _pair(cluster: Cluster, primary_env: dict | None = None):
     issued = primary.inbox("issue_key", {"collections": FOLLOWED})
     if not issued.get("ok"):
         raise AssertionError(f"issue key: {issued.get('status')} {issued.get('body')}")
-    if not follower.inbox("write_key", {"key": issued["key"]}).get("ok"):
+    incoming = "/data/state/replication/.key-incoming"
+    follower.put_secret(incoming, issued["key"].encode("ascii"))
+    if not follower.inbox("write_key", {"path": incoming}).get("ok"):
         raise AssertionError("could not store the key on the follower")
     return primary, follower
 
