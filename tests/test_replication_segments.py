@@ -241,12 +241,12 @@ def test_prune_enforces_the_bound_and_never_deletes_the_active_segment(tmp_path,
     assert after["head_seq"] == before["head_seq"] == 40
     assert after["oldest_seq"] == result["oldest_seq"] > 1
     assert journal._segments(data)[-1].name == journal._segments(data)[-1].name
-    # A bound smaller than the active segment leaves exactly the active one.
-    monkeypatch.setenv(journal.MAX_BYTES_ENV, "1024")
+    # The smallest bound allowed (two segments) keeps the active one at least.
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
     active = journal._segments(data)[-1]
     journal.prune(data)
-    assert journal._segments(data) == [active]
-    assert journal.oldest_seq(data) == journal._segment_first(active)
+    assert active in journal._segments(data)
+    assert len(journal._segments(data)) <= 2
     assert journal.head_seq(data) == 40
     # Writes carry on.
     _fill(data, "notes", 2, start=40)
@@ -256,7 +256,7 @@ def test_prune_enforces_the_bound_and_never_deletes_the_active_segment(tmp_path,
 def test_prune_is_inert_with_the_flag_off_and_on_a_follower(tmp_path, replicated, monkeypatch):
     data = _data(tmp_path)
     _fill(data, "notes", 20)
-    monkeypatch.setenv(journal.MAX_BYTES_ENV, "1024")
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
     state_file = journal.replication_dir(data) / journal.STATE_FILE
     state = json.loads(state_file.read_text())
     state_file.write_text(json.dumps({**state, "role": "follower"}))
@@ -553,3 +553,116 @@ def test_a_relative_data_dir_follows_the_working_directory(tmp_path, replicated,
     _fill(Path("data"), "notes", 1)
     assert journal.head("data")["seq"] == 1
     assert journal.head(str(tmp_path / "a" / "data"))["seq"] == 3
+
+
+
+# --- review fixes: a dying rotation, the bound's floor -----------------------------------------
+
+
+def _torn_rotation(data: Path) -> None:
+    """A child process starts a new segment and dies with half a line in it."""
+    while journal._segments(data)[-1].stat().st_size < 1024:
+        journal.append(data, [("@pad", "settled", {"through": 0})])
+    head = journal.head(data)
+    result = _child(data, """
+        import os, sys, object_replication_journal as J
+        real = os.write
+        def half(fd, data):
+            real(fd, bytes(data)[:10]); os._exit(9)
+        J.os.write = half
+        J.append(sys.argv[1], [("notes", "settled", {"through": 0})])
+    """)
+    assert result.returncode == 9, result.stderr
+    torn = journal._segments(data)[-1]
+    assert journal._segment_first(torn) == head["seq"] + 1 and torn.stat().st_size == 10
+
+
+def _big_last_sealed_segment(data: Path) -> None:
+    """The head in a segment bigger than the bound, every stream
+    checkpointed (so nothing pins it and prune appends nothing)."""
+    _fill(data, "notes", 6)
+    journal.checkpoint_stream(data, "notes")
+    journal.append(data, [("@pad", "settled", {"through": 0, "pad": "z" * 3000})])
+
+
+def test_a_torn_rotation_seen_by_a_warm_process_is_removed_not_adopted(tmp_path, replicated,
+                                                                       monkeypatch):
+    """Review M1 (wedge): the warm process used to truncate the new segment
+    to nothing and adopt it; prune then took the segment holding the head,
+    and no cold process could write again."""
+    data = _data(tmp_path)
+    _big_last_sealed_segment(data)
+    _torn_rotation(data)
+    journal.head(data)  # this process is warm: it syncs past the rotation
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
+    journal.prune(data)
+    head = journal.head(data)
+    result = _child(data, """
+        import sys, object_records
+        object_records.update_collection_record("notes", "x1", {"title": "cold"},
+                                                base_dir=sys.argv[1])
+    """)
+    assert result.returncode == 0, result.stderr
+    journal.forget()
+    assert journal.head(data)["seq"] == head["seq"] + 1
+    journal.verify_chain(data)
+
+
+def test_prune_never_deletes_the_segment_holding_the_head(tmp_path, replicated, monkeypatch):
+    """Even when the newest file is an empty one, prune keeps the segment
+    with the head (the chain's anchor) and everything after it."""
+    data = _data(tmp_path)
+    _big_last_sealed_segment(data)
+    holding = journal._segments(data)[-1]
+    head = journal.head(data)
+    empty = journal.journal_dir(data) / journal._segment_name(head["seq"] + 1)
+    empty.write_bytes(b"")  # what a dying rotation leaves once truncated
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
+    real_sync = journal._sync
+    journal._sync = lambda *args: None  # see the empty file as a stale view would
+    try:
+        with journal._journal_lock(data):
+            plan = journal._prune_plan(data, journal._view(data))
+    finally:
+        journal._sync = real_sync
+    assert plan["delete"] and holding not in plan["delete"] and empty not in plan["delete"]
+    journal.prune(data)
+    assert holding.exists()
+    head = journal.head(data)  # prune may have written a checkpoint
+    journal.forget()  # a cold process copes with the empty newest file
+    _fill(data, "tags", 1, start=50)
+    assert journal.head(data)["seq"] == head["seq"] + 1
+    assert not empty.exists() or empty.stat().st_size > 0
+    journal.verify_chain(data)
+
+
+def test_a_bound_under_two_segments_is_refused(tmp_path, replicated, monkeypatch):
+    import asyncio
+
+    import object_server
+
+    data = _data(tmp_path)
+    _fill(data, "notes", 3)
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2047")
+    with pytest.raises(journal.ReplicationConfigError, match="2048"):
+        journal.prune(data)
+    with pytest.raises(journal.ReplicationConfigError):
+        journal.check_bounds()
+    assert object_server._check_replication_bounds().startswith("Refusing to start")
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2048")
+    journal.check_bounds()
+    assert object_server._check_replication_bounds() is None
+    monkeypatch.setenv(journal.MAX_BYTES_ENV, "2047")
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data))
+    sent = []
+
+    async def receive():
+        return {"type": "lifespan.startup"}
+
+    async def send(message):
+        sent.append(message)
+
+    monkeypatch.setattr(object_server, "_replication_settle_at_startup",
+                        lambda: pytest.fail("settled on a refused start"))
+    asyncio.run(object_server._handle_lifespan(receive, send))
+    assert sent[-1]["type"] == "lifespan.startup.failed"

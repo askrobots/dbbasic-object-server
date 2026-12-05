@@ -2279,6 +2279,12 @@ def main():
         raise SystemExit(2)
     if _fs is not None and _fs.action == object_data_dir_fs.ACTION_WARN:
         print(_fs.message, file=sys.stderr)
+    if object_replication_journal.enabled():
+        try:
+            object_replication_journal.check_bounds()
+        except object_replication_journal.ReplicationConfigError as _exc:
+            print(f"Refusing to start: {_exc}", file=sys.stderr)
+            raise SystemExit(2)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)

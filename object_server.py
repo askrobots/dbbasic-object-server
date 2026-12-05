@@ -19102,6 +19102,21 @@ def _note_analytics_posture_once() -> None:
           file=sys.stderr)
 
 
+def _check_replication_bounds() -> str | None:
+    """At boot, with replication on: a journal bound under two segments is
+    refused (object_replication_journal.check_bounds). Returns the refusal."""
+    if not object_replication_journal.enabled():
+        return None
+    try:
+        object_replication_journal.check_bounds()
+    except object_replication_journal.ReplicationConfigError as exc:
+        refusal = f"Refusing to start: {exc}"
+        _LOG.error(refusal)
+        print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
+        return refusal
+    return None
+
+
 def _check_data_dir_filesystem() -> str | None:
     """At boot: file locks on a network filesystem are unreliable
     (object_data_dir_fs). Returns the refusal message when replication is
@@ -19251,7 +19266,7 @@ async def _handle_lifespan(receive, send) -> None:
             _note_policy_findings()
             _note_user_code_isolation()
             _note_identity_sources()
-            refusal = _check_data_dir_filesystem()
+            refusal = _check_data_dir_filesystem() or _check_replication_bounds()
             if refusal is not None:
                 await send({"type": "lifespan.startup.failed", "message": refusal})
                 return

@@ -224,6 +224,21 @@ def max_bytes() -> int:
     return _env_bytes(MAX_BYTES_ENV, DEFAULT_MAX_BYTES)
 
 
+class ReplicationConfigError(ReplicationError, ValueError):
+    """The replication settings cannot work together."""
+
+
+def check_bounds() -> None:
+    """Refuse a journal bound smaller than two segments: prune would have
+    nothing to keep but the one being written. Raised at server and daemon
+    startup (they refuse to start) and by prune()."""
+    segment, bound = segment_bytes(), max_bytes()
+    if bound < 2 * segment:
+        raise ReplicationConfigError(
+            f"{MAX_BYTES_ENV}={bound} is smaller than twice {SEGMENT_BYTES_ENV}={segment}; "
+            f"set it to at least {2 * segment}")
+
+
 def replication_dir(base_dir: Path | str) -> Path:
     return Path(base_dir) / REPLICATION_DIR
 
@@ -518,6 +533,15 @@ def _sync(base_dir: Path | str, view: _View) -> None:
                     if _segment_first(segment) != view.seq + 1:
                         raise JournalCorruptError(
                             f"segment {segment.name} does not start after entry {view.seq}")
+                    if _first_line(segment) is None:
+                        # Its creator died before its first line was whole:
+                        # nothing in it was committed, and it must not be
+                        # taken for the segment holding the head.
+                        if segment != segments[-1]:
+                            raise JournalCorruptError(
+                                f"segment {segment.name} is empty but is not the newest")
+                        segment.unlink()
+                        return
                     view.segment = segment
                     view.ino = os.stat(segment).st_ino
                     view.end = 0
@@ -601,9 +625,9 @@ def _cold(segments: list[Path], view: _View) -> None:
     line, line_start, committed = _last_line(active, size)
     if committed < size:
         _truncate(active, committed)
-    if line is None and len(segments) > 1:
+    while line is None and len(segments) > 1:
         # An append that created this segment died before its line was
-        # whole: nothing in it was committed.
+        # whole: nothing in it was committed. The head is in the one before.
         active.unlink()
         segments = segments[:-1]
         active = segments[-1]
@@ -1480,9 +1504,15 @@ def _prune_plan(base_dir: Path | str, view: _View) -> dict[str, Any]:
     segments = _segments(base_dir)
     sizes = [os.stat(segment).st_size for segment in segments]
     total = sum(sizes)
+    # The segment holding the head (and so the chain's anchor for the next
+    # append) and every one after it are never deleted. That is the active
+    # segment, unless the newest file is an empty one a dying rotation left.
+    keep_from = len(segments) - 1
+    while keep_from > 0 and _segment_first(segments[keep_from]) > view.seq:
+        keep_from -= 1
     want: list[int] = []
     left = total
-    for number in range(len(segments) - 1):
+    for number in range(keep_from):
         if left <= max_bytes():
             break
         want.append(number)
@@ -1528,6 +1558,7 @@ def prune(base_dir: Path | str, *, roots: Iterable[Path] | None = None) -> dict[
     "oldest_seq"}."""
     if not enabled():
         return {"status": "off"}
+    check_bounds()
     view = _view(base_dir)
     with _reporting(base_dir), _journal_lock(base_dir):
         plan = _prune_plan(base_dir, view)
