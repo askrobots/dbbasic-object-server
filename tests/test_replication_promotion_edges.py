@@ -482,9 +482,90 @@ def test_entries_left_out_by_floors_are_still_kept_aside(boxes):
     assert aside["held_by_new_primary"] == 2 and aside["count"] == 1
     held = (journal.replication_dir(primary.data) / aside["held_file"]).read_text().splitlines()
     assert [json.loads(line)["seq"] for line in held] == tail[:2]
+    # Typed by hand and confirmed by nobody (review repl-21): not exact, so
+    # rejoin waits for a person.
+    assert not aside["exact"] and "confirmed" in " ".join(aside["problems"])
+    with primary.active(), pytest.raises(replication.PromotionRefused):
+        replication.rejoin(primary.data, NEW_URL)
 
 
-def test_floors_for_a_stream_this_box_does_not_replicate_are_not_exact(boxes):
+def _reseed_with_a_write(primary, follower, after_stream):
+    """A reseed during which the primary takes a note (review p9)."""
+    write_event(primary, "e0")
+    write_note(primary, "n0")
+    base = transport_to(primary, follower.key)
+    done = []
+
+    def call(route, query, max_bytes):
+        if route == "changes" and done:
+            raise replication.Unreachable("the primary died")
+        answer = base(route, query, max_bytes)
+        if route == "snapshot" and query.get("collection") == after_stream and not done:
+            done.append(1)
+            write_note(primary, "n_between")
+        return answer
+
+    pull(primary, follower, transport=call)
+
+
+def _answering(monkeypatch, new):
+    """``new`` is a configured peer that answers with its live status."""
+    monkeypatch.setenv(replication.PEERS_ENV, NEW_URL)
+    monkeypatch.setenv(replication.PEER_KEY_FILE_ENV, str(new.key_file))
+    monkeypatch.setattr(replication, "_peer_transport", lambda peer, key: lambda: (
+        replication.Answer(200, {}, json.dumps(new.call("GET", "/replication/status")[2])
+                           .encode())))
+
+
+def _fence_by_hand(old, new, floors):
+    status = new.call("GET", "/replication/status")[2]
+    with old.active():
+        return replication.fence(old.data, epoch=status["epoch"], primary=NEW_URL,
+                                 started_after_seq=status["epoch_started_after_seq"],
+                                 chain=status["epoch_chain"], floors=floors)["set_aside"]
+
+
+def test_a_legitimate_floor_for_a_collection_with_no_tail_entry_is_ignored(boxes, monkeypatch):
+    """Review p9 (legit): the floors name events and notes, the tail holds
+    only notes. The events floor leaves nothing out: no problem, exact."""
+    primary, follower = boxes
+    _reseed_with_a_write(primary, follower, "@device_tokens")
+    promote(follower)
+    as_primary(follower)
+    floors = follower.call("GET", "/replication/status")[2]["epoch_floors"]
+    assert {"events", "notes"} <= set(floors)
+    _answering(monkeypatch, follower)
+    aside = _fence_by_hand(primary, follower, floors)
+    assert aside["exact"] and not aside["problems"] and aside["held_by_new_primary"] >= 1
+
+
+def test_hand_floors_count_only_when_the_new_primary_confirms_them(boxes, monkeypatch):
+    """The same floors typed by hand: confirmed by the new primary's status
+    they are exact; with no peer to ask they are kept apart, not exact."""
+    primary, follower = boxes
+    _reseed_with_a_write(primary, follower, "events")
+    promote(follower)
+    as_primary(follower)
+    floors = follower.call("GET", "/replication/status")[2]["epoch_floors"]
+    aside = _fence_by_hand(primary, follower, floors)
+    assert aside["held_by_new_primary"] == 1 and aside["held_file"]
+    assert not aside["exact"] and "confirmed" in " ".join(aside["problems"])
+
+
+def test_hand_floors_the_new_primary_confirms_are_exact(boxes, monkeypatch):
+    primary, follower = boxes
+    _reseed_with_a_write(primary, follower, "events")
+    promote(follower)
+    as_primary(follower)
+    floors = follower.call("GET", "/replication/status")[2]["epoch_floors"]
+    _answering(monkeypatch, follower)
+    aside = _fence_by_hand(primary, follower, floors)
+    assert aside["held_by_new_primary"] == 1 and aside["exact"], aside["problems"]
+
+
+def test_a_floor_for_a_collection_with_no_tail_entry_leaves_nothing_out(boxes):
+    """It drops nothing, so it is ignored (review repl-22); a floor above
+    the head is still refused (test above)."""
     primary, follower = boxes
     tail = failover(primary, follower)
     status = follower.call("GET", "/replication/status")[2]
@@ -493,7 +574,7 @@ def test_floors_for_a_stream_this_box_does_not_replicate_are_not_exact(boxes):
                                   started_after_seq=status["epoch_started_after_seq"],
                                   chain=status["epoch_chain"],
                                   floors={"nowhere": tail[-1]})["set_aside"]
-    assert not aside["exact"] and "nowhere" in " ".join(aside["problems"])
+    assert aside["exact"] and not aside["problems"] and aside["count"] == len(tail)
 
 
 def test_floors_that_differ_from_the_new_primarys_status_are_refused(boxes, monkeypatch):
@@ -560,3 +641,4 @@ def test_a_package_install_refuses_when_state_json_cannot_be_read(boxes, tmp_pat
     with pytest.raises(object_packages.PackageInstallError) as refused:
         object_packages._refuse_on_fenced_box(primary.data)
     assert str(path) in str(refused.value)
+

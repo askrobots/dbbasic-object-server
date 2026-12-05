@@ -2732,6 +2732,10 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
             _HASH_RE.fullmatch(chain) or (chain == "" and started_after_seq == 0))):
         raise ValueError("chain must be the hash of entry started_after_seq")
     url = _check_url(primary, "primary")
+    # Floors only show a set-aside exact when they are the new primary's
+    # own: read from its status by the probe, or typed by hand and the same
+    # as its status shows now.
+    confirmed = floors is not None and how == "peer_probe"
     if floors is not None and how == "operator":
         theirs = _peer_floors(url, epoch)
         if theirs is not None and theirs != {k: int(v) for k, v in floors.items()}:
@@ -2739,8 +2743,10 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
                 f"the floors given ({json.dumps(floors, sort_keys=True)}) are not the ones "
                 f"{url} shows in its status ({json.dumps(theirs, sort_keys=True)}): copy them "
                 "from there"))
+        confirmed = theirs is not None
     fenced_by = {"epoch": epoch, "primary": url, "started_after_seq": started_after_seq,
-                 "chain": chain, "floors": floors, "at": _utc(moment), "how": how}
+                 "chain": chain, "floors": floors, "floors_confirmed": confirmed,
+                 "at": _utc(moment), "how": how}
     try:
         state, changed = journal.fence_state(base_dir, fenced_by)
     except journal.NotPrimaryError as exc:  # pragma: no cover - fence_state raises ReplicationError
@@ -2823,8 +2829,10 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
     The entries the new primary's floors say it holds by a snapshot are
     copied to a file of their own beside it (``held_file``), never dropped.
     A floor is used only when it fits this history: one above this box's
-    head, or for a collection with no entry in the tail, is not used and
-    makes the set-aside not exact."""
+    head is not used and makes the set-aside not exact; one for a collection
+    with no entry in the tail leaves nothing out. Entries kept apart count
+    toward exact only when the floors were confirmed by the new primary's
+    status (``fenced_by.floors_confirmed``)."""
     moment = time.time() if now is None else now
     state = journal.read_state(base_dir)
     if not state or state.get("role") != journal.ROLE_FENCED:
@@ -2879,14 +2887,17 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
             problems.append(f"the floor given for {stream} ({floor}) is above this box's head "
                             f"({head}): it does not come from this history, so it was not used")
         elif stream not in in_tail:
-            problems.append(f"a floor was given for {stream}, which has no entry in this box's "
-                            "tail: it was not used")
+            continue  # leaves out nothing
         else:
             usable[stream] = floor
     kept, apart = [], []
     for line, entry in zip(lines, entries):
         (apart if entry["seq"] <= usable.get(entry["stream"], 0) else kept).append((line, entry))
     held = len(apart)
+    if held and not fenced_by.get("floors_confirmed"):
+        problems.append(f"{held} entries were kept apart (held_file) by floors not confirmed "
+                        "by the new primary's status (typed by hand, and it could not be "
+                        "asked): compare them with its status before rejoining")
     lines = [line for line, _entry in kept]
     entries = [entry for _line, entry in kept]
     streams: dict[str, int] = {}

@@ -108,7 +108,8 @@ def fence_from(old, new):
     with old.active():
         return replication.fence(old.data, epoch=status["epoch"], primary=NEW_URL,
                                  started_after_seq=status["epoch_started_after_seq"],
-                                 chain=status["epoch_chain"], floors=status["epoch_floors"])
+                                 chain=status["epoch_chain"], floors=status["epoch_floors"],
+                                 how="peer_probe")
 
 
 def failover(primary, follower, *, tail=("t1", "t2", "t3")):
