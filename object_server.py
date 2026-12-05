@@ -170,6 +170,10 @@ DEFAULT_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS = 900
 # Active device-token names one user may hold (the admin gate is exempt).
 DEVICE_TOKENS_PER_USER_ENV = "DBBASIC_DEVICE_TOKENS_PER_USER"
 DEFAULT_DEVICE_TOKENS_PER_USER = 100
+# Until app-dns decides who owns a device name, only the admin gate issues
+# device tokens. "true" brings back first-issuer ownership for signed-in users
+# (any signed-in user may then claim a free name, and can tell taken from free).
+DEVICE_TOKENS_USER_ISSUE_ENV = "DBBASIC_DEVICE_TOKENS_USER_ISSUE"
 LANDING_PATH_ENV = "DBBASIC_AUTH_LANDING_PATH"
 SIGNUP_ATTEMPTS_PER_HOUR_PER_IP = 5
 RESET_ATTEMPTS_PER_HOUR_PER_IP = 10
@@ -5090,6 +5094,21 @@ async def _handle_admin_device_tokens(
         return
 
     if method == "POST":
+        if user_id is not None and not _env_enabled(DEVICE_TOKENS_USER_ISSUE_ENV):
+            # One answer for every name, free, taken or malformed, and before the
+            # body is read: a signed-in user learns nothing about which names exist.
+            await _send_json(
+                send,
+                {
+                    "status": "error",
+                    "error": (
+                        "Only the operator (admin) issues device tokens on this server; "
+                        "ask them to issue one for your name."
+                    ),
+                },
+                status=403,
+            )
+            return
         try:
             payload = _parse_json_body(body)
         except ValueError as exc:

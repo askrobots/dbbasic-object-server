@@ -161,7 +161,14 @@ Who may call them:
   `DBBASIC_ENABLE_SESSION_ADMIN_GATES`, as for every `/admin` route): every
   name.
 - **A signed-in user** (a session, an API key or an identity source):
-  only names they own. For now a
+  by default, list and revoke names they own, but **not issue**. Until
+  app-dns decides who owns a name, issuing is the operator's job: a
+  signed-in user's `POST` is always `403` with the same message, whatever the
+  name (free, taken or malformed), so it can't be used to claim a name or to
+  find out which names exist. `DBBASIC_DEVICE_TOKENS_USER_ISSUE=true` brings
+  back the first-issuer rule below, with its known weaknesses: any signed-in
+  user can claim any free name, and can tell taken names from free ones.
+  With that setting on, a user manages only names they own. For now a
   user owns a name when they were the first to issue a token for it; an
   admin rotating or revoking it does not change that, and a name the admin
   token issued first belongs to no user. Another user's name is not listed,
@@ -171,9 +178,9 @@ Who may call them:
   is one function, `_may_manage_device_name` in `object_server.py`.
 - **A device token: never**, valid or not (403).
 
-**First-issuer ownership is temporary.** It stands in until app-dns decides
-who owns a name (its `dns_names` collection); then the first issuer will no
-longer own a name just by issuing first.
+**First-issuer ownership is temporary, and off by default.** It stands in
+until app-dns decides who owns a name (its `dns_names` collection); then
+the first issuer will no longer own a name just by issuing first.
 
 A user may hold at most `DBBASIC_DEVICE_TOKENS_PER_USER` active names
 (default 100; a value that is not a positive number is the default).

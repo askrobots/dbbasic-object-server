@@ -524,7 +524,8 @@ def test_admin_routes_issue_list_and_revoke(box, tmp_path):
     assert request("/admin/device-tokens/den.example.net", method="GET", headers=auth_headers())[0] == 405
 
 
-def test_users_manage_only_names_they_own(box, tmp_path):
+def test_users_manage_only_names_they_own(box, tmp_path, monkeypatch):
+    monkeypatch.setenv(object_server.DEVICE_TOKENS_USER_ISSUE_ENV, "true")
     for user_id in ("alice", "bob"):
         object_identity.create_user({"user_id": user_id}, base_dir=box)
     alice = bearer(create_identity_session({"user_id": "alice"})[0])
@@ -560,6 +561,23 @@ def test_users_manage_only_names_they_own(box, tmp_path):
     assert alice_token  # (rotated away above)
 
 
+def test_by_default_only_the_admin_issues_and_a_user_learns_nothing_about_names(box, tmp_path):
+    """Until app-dns owns names, a signed-in user cannot claim a free name, and
+    the answer is the same for a free, a taken and a malformed name, so it
+    cannot be used to probe which names exist (gremlin 2026-12-05, devtoken
+    F1a/F1b). Their existing names can still be listed and revoked."""
+    object_identity.create_user({"user_id": "alice"}, base_dir=box)
+    alice = bearer(create_identity_session({"user_id": "alice"})[0])
+    assert issue("taken.example.net")[0] == 201  # the admin issues
+    answers = [issue(name, alice) for name in ("free.example.net", "taken.example.net", "not a name")]
+    assert {status for status, _ in answers} == {403}
+    assert answers[0][1] == answers[1][1] == answers[2][1]
+    assert "operator" in answers[0][1]["error"]
+    listed = request("/admin/device-tokens", headers=auth_headers())[2]["device_tokens"]
+    assert [t["name"] for t in listed] == ["taken.example.net"]  # nothing was claimed
+    assert request("/admin/device-tokens", headers=alice)[0] == 200
+
+
 def test_a_device_token_can_never_manage_device_tokens(box, tmp_path):
     token = issued_token("den.example.net")
     for headers in (bearer(token), basic(token)):
@@ -571,6 +589,7 @@ def test_a_device_token_can_never_manage_device_tokens(box, tmp_path):
 
 
 def test_an_admin_session_manages_every_name(box, tmp_path, monkeypatch):
+    monkeypatch.setenv(object_server.DEVICE_TOKENS_USER_ISSUE_ENV, "true")
     monkeypatch.setenv(object_server.SESSION_ADMIN_GATES_ENV, "true")
     object_identity.create_user({"user_id": "alice"}, base_dir=box)
     object_identity.create_user({"user_id": "root", "roles": ["admin"]}, base_dir=box)
@@ -691,6 +710,7 @@ def test_the_entry_check_is_reused_for_the_rest_of_the_request(box, tmp_path, mo
 
 
 def test_a_user_may_hold_only_so_many_active_names(box, tmp_path, monkeypatch):
+    monkeypatch.setenv(object_server.DEVICE_TOKENS_USER_ISSUE_ENV, "true")
     monkeypatch.setenv(object_server.DEVICE_TOKENS_PER_USER_ENV, "2")
     object_identity.create_user({"user_id": "alice"}, base_dir=box)
     alice = bearer(create_identity_session({"user_id": "alice"})[0])
