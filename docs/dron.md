@@ -265,7 +265,12 @@ fields now take a value holding one of the five control characters and refuse
 one holding U+FEFF; nothing else a shipped package accepts or refuses changed. 0.2 also adds the collection key
 `additional_fields` (`"allow"`, the default and what every schema meant before
 the key existed, or `"refuse"`: a write naming a field the schema does not
-declare is refused); no shipped schema uses it. The deployment policy and the exchange
+declare is refused); no shipped schema uses it. 0.2 also adds two field rules,
+neither used by a shipped schema: `validation.min` / `max` on a `date`,
+`datetime` or `timestamp` field are days (`"2026-01-31"`, `today`, `today+N`,
+`today-N`; before, any bound on such a field refused every write of it), and
+the field key `set_on_create` (true lets whoever creates the record send a
+field its `permissions` make `read` for them, in that create only). The deployment policy and the exchange
 envelope have schemas (`dron/dron-policy.schema.json`,
 `dron/dron-document.schema.json`; description only: no engine behaviour
 changed). Likewise, the manifest values listed
@@ -303,7 +308,10 @@ used to make, each of which was refused later (at a write, a request or a
 render) or silently never applied:
 
 - validation: `min`, `max`, `exclusive_min` and `exclusive_max` that are not a
-  number (or text the numeric-bound pattern reads, so not `"1_0"`);
+  number (or text the numeric-bound pattern reads, so not `"1_0"`); on a
+  `date`, `datetime` or `timestamp` field, a `min` or `max` that is not a day
+  (`"2026-01-31"`) or `today`, `today+N`, `today-N`, and such a bound on any
+  other field;
   `min_length` and `max_length` that are not a whole number of at least 0;
   a `pattern` that is not text, does not compile or is outside the dialect
   in "Regular expressions";

@@ -36,6 +36,33 @@ Most business rules are not code and never should be:
 Every surface enforces these because they live on the shared write path,
 not in a page. A large fraction of real apps end here.
 
+What "bounds" covers is wider than it looks. A cake shop's order, with no
+code:
+
+```json
+{"name": "customer_name", "type": "text", "required": true,
+ "validation": {"max_length": 120}},
+{"name": "quantity", "type": "integer", "validation": {"min": 1, "max": 50}},
+{"name": "pickup_date", "type": "date", "required": true,
+ "validation": {"min": "today", "max": "today+90"}},
+{"name": "deposit_cents", "type": "integer", "required": true,
+ "validation": {"min": 0, "max": 100000},
+ "set_on_create": true,
+ "permissions": {"edit": ["role:employee"], "default": "read"}}
+```
+
+- `max_length` and `max` are the upper bounds: without them a name may be
+  40,000 characters and a deposit 26 digits.
+- `"min": "today"` on a date refuses a pickup in the past; `"today+90"`
+  refuses one more than 90 days ahead. "today" is the server's UTC date, and
+  an order whose date has since passed can still be edited.
+- `set_on_create` lets the customer enter the deposit while placing the
+  order; after that only the roles the field's `permissions` name can change
+  it.
+
+Each is in [`validation-and-logic.md`](validation-and-logic.md#upper-bounds-dates-and-fields-set-once),
+with what is refused when the schema is saved.
+
 ## Stage 2 — the first line of Python is a gate
 
 The first rule that *cannot* be declared is almost always a cross-record

@@ -618,3 +618,37 @@ def test_a_package_with_a_bad_declaration_is_not_installed(tmp_path):
             with Sandbox(["app-cakes"],
                          packages_dir=bakery(target, deposit=deposit, pickup_validation=pickup)):
                 pass
+
+
+# --- the documented example ----------------------------------------------------
+
+
+@pytest.mark.parametrize("page,heading", [
+    ("validation-and-logic.md", "### Upper bounds, dates, and fields set once"),
+    ("zero-to-code.md", "What \"bounds\" covers is wider than it looks."),
+])
+def test_the_example_the_docs_print_loads_and_does_what_the_page_says(tmp_path, page, heading):
+    text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+    block = text.split(heading, 1)[1].split("```json\n", 1)[1].split("```", 1)[0]
+    fields = json.loads(f"[{block}]")
+    assert [field["name"] for field in fields] == [
+        "customer_name", "quantity", "pickup_date", "deposit_cents"]
+    schema = object_schemas.normalize_declaration(
+        "cake_orders", {"name": "cake_orders", "fields": [{"name": "id"}, *fields]})
+    data_dir = tmp_path / "data"
+    (data_dir / "schemas").mkdir(parents=True)
+    (data_dir / "schemas" / "cake_orders.json").write_text(json.dumps(schema))
+
+    def make(record_id, **changes):
+        record = {"id": record_id, "customer_name": "Ann", "quantity": "1",
+                  "pickup_date": "2026-12-24", "deposit_cents": "2500", **changes}
+        return object_records.create_collection_record(
+            "cake_orders", record, base_dir=data_dir, roots=[])
+
+    make("ok")
+    for changes in ({"customer_name": "x" * 40000}, {"quantity": "51"},
+                    {"deposit_cents": "99999999999999999999999999"},
+                    {"pickup_date": "2001-02-28"}, {"pickup_date": "2027-03-06"}):
+        with pytest.raises(object_records.InvalidRecordPayloadError):
+            make("bad", **changes)
+    make("edge", pickup_date="2027-03-05")                           # today+90

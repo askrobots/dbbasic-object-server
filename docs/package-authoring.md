@@ -1479,7 +1479,10 @@ next two:
    validates and returns it from here. Rules a field can carry, each in
    [`validation-and-logic.md`](validation-and-logic.md): `required`, `enum`,
    `validation.min_length` / `max_length` / `pattern`, `validation.min` /
-   `max` and `exclusive_min` / `exclusive_max` ([strict bounds](validation-and-logic.md#strict-bounds-and-conditional-required-fields)),
+   `max` (numbers, or days on a date field: `"min": "today"`;
+   [upper bounds, dates, and fields set once](validation-and-logic.md#upper-bounds-dates-and-fields-set-once))
+   and `exclusive_min` / `exclusive_max` ([strict bounds](validation-and-logic.md#strict-bounds-and-conditional-required-fields)),
+   `set_on_create` (the creator sets it, then the field's `permissions` decide; same section),
    `validation.required_when` (non-blank only while the record is in a given
    state, same section), and a root-level `unique` key
    ([uniqueness](validation-and-logic.md#uniqueness--declared-in-the-schema-enforced-inside-the-write-lock)).
@@ -1555,7 +1558,7 @@ doing something wrong: it needs the tool in the right-hand column.
 
 | You want | Why a declaration cannot say it | Use |
 |---|---|---|
-| "close date must not be in the past", "after its date", "older than X" as a rule on a write | no schema rule, `required_when`, `locked_when` or permission filter reads the clock | a **locked check** that reads the record and the clock (below) |
+| a date compared with the clock in a way a day bound cannot say: a time of day, "only while the deal is open", "after another field's date" | `validation.min` / `max` on a date field say "not before today" and "within N days" (`"min": "today"`, [date bounds](validation-and-logic.md#upper-bounds-dates-and-fields-set-once)), in whole UTC days and for every state; nothing else in a schema reads the clock | a **locked check** that reads the record and the clock (below) |
 | the same, as a **count** ("invoices over a week old") | | an `attention` declaration with `{"op": "older_than_days", "value": 7}` (counts only; [Declared counts](#declared-counts-collection--where)) |
 | a status that changes **by itself** when time passes (`open` to `overdue`) | nothing runs on a record because time passed | a scheduled object in the daemon (time-driven state belongs to the daemon, [`logic-decisions.md`](logic-decisions.md)); a check only decides at write time |
 | `OR` / `NOT` in a `where` or a `row_filter` | entries are ANDed. There is no OR and no NOT, by decision; do not ask a package to work around it | two entries (two queues, two rules: rules already add up), `ne` conditions for "not one of these", or a provider object |
@@ -1571,6 +1574,12 @@ A locked check is a function the schema names and the platform calls inside
 the write lock, for every writer (HTTP, MCP, handlers, the daemon, imports),
 and a refusal writes nothing. This one refuses a deal whose `close_on` is in
 the past. Three files change.
+
+(This plain case no longer needs code: `"validation": {"min": "today"}` on
+`close_on` says it, in UTC days. The recipe stays as the shape for every
+check a day bound cannot state, and it differs in two ways worth knowing: it
+reads the server's local date, and it judges the stored date again on any
+update of the fields it names.)
 
 **1. `dbbasic-package.json`**: merge this key into the top level, replacing the
 empty `"objects": []`:

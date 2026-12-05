@@ -97,6 +97,10 @@ code, versioned and rolled back through the normal schema history.
   {"validation": {"min_length": 3, "max_length": 80, "pattern": "^[a-z-]+$", "min": 0, "max": 100}}
   ```
 
+  On a `date` or `datetime` field `min` and `max` are days instead:
+  `{"validation": {"min": "today", "max": "today+90"}}` (see
+  [validation-and-logic.md](validation-and-logic.md#upper-bounds-dates-and-fields-set-once)).
+
   `pattern` is **full-matched** against the whole value (`re.fullmatch`),
   not searched — so it must describe the entire field, not a prefix. A URL
   check is `^https?://\S+$`, not `^https?://` (that would only match the

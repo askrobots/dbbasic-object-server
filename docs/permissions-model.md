@@ -2049,6 +2049,11 @@ change together with that design.
 - **Create is checked too**, against the keys of the new record, with
   `owner` evaluated on the record being created. The refusal is `403` with
   `"code": "forbidden"` and `"denied_fields": [...]`; nothing is written.
+  One declared exception: a field with `"set_on_create": true` may be sent in
+  the create by a subject for whom it is `read` (never `hidden`), so a
+  customer can enter a deposit that only staff may change afterwards. On
+  update the key plays no part
+  ([validation-and-logic.md](validation-and-logic.md#upper-bounds-dates-and-fields-set-once)).
 - **The most restrictive access across ALL of a subject's matching
   principals wins, in either direction.** A field set `{"owner": "edit",
   "role:auditor": "read"}` is read-only for a person who is both the row's

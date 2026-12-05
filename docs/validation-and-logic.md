@@ -21,12 +21,14 @@ What is enforced today:
 | Enum membership | `enum: [...]` | ✅ (value must be in the list) |
 | Length bounds | `validation.min_length` / `max_length` | ✅ |
 | Numeric range | `validation.min` / `max` | ✅ (every writer; `payments.amount_cents` and `refunds.amount_cents` declare `min: 1`) |
+| Date range | `validation.min` / `max` on a `date` or `datetime` field: a day, or `today`, `today+N`, `today-N` | ✅ (every writer; "not in the past" — see below) |
 | Strict numeric bound | `validation.exclusive_min` / `exclusive_max` | ✅ (every writer; "greater than zero" — see below) |
 | Required once a state holds | `validation.required_when` | ✅ (every writer; "a matched line names its target" — see below) |
 | Pattern | `validation.pattern` (regex: Python `re` syntax, matched against the whole value; a package whose pattern does not compile is refused at install, see [dron.md](dron.md#known-gaps-in-02)) | ✅ |
 | Referential integrity | `relation: {collection}` | ✅ (id must exist in the target) |
 | State transition | field `transitions` map / `flow` | ✅ (status can only move where allowed) |
 | Read-only / computed | `read_only` / `type: computed` | ✅ (client value rejected) |
+| Set once, by whoever creates the record | `set_on_create: true` beside the field's `permissions` | ✅ (record API; see below) |
 | Uniqueness | root-level `unique: [{fields, scope}]` | ✅ (inside the write lock, for every writer — see below) |
 | Frozen once settled | root-level `locked_when: [{when, except}]` or `[{when, fields}]` | ✅ (update and delete, inside the write lock, for every writer — see below) |
 | Only declared fields | root-level `additional_fields: "refuse"` | ✅ (create and update, every writer; opt-in — see below) |
@@ -61,6 +63,90 @@ refused when the schema is saved or installed. Use it for a collection that
 people outside your staff write to. Without the key nothing is refused, and
 `GET /permissions/status` (`schemas.warnings`) and the `PUT /schemas` answer
 list the undeclared fields a collection's records hold.
+
+### Upper bounds, dates, and fields set once
+
+Four things a shop owner declares without a developer:
+
+```json
+{"name": "customer_name", "type": "text", "required": true,
+ "validation": {"max_length": 120}},
+
+{"name": "quantity", "type": "integer",
+ "validation": {"min": 1, "max": 50}},
+
+{"name": "pickup_date", "type": "date", "required": true,
+ "validation": {"min": "today", "max": "today+90"}},
+
+{"name": "deposit_cents", "type": "integer", "required": true,
+ "validation": {"min": 0, "max": 100000},
+ "set_on_create": true,
+ "permissions": {"edit": ["role:employee"], "default": "read"}}
+```
+
+**`max_length` and `max`** are the upper bounds. Without them a text field
+takes any length the store can hold and an integer any number of digits; a
+field that people outside your staff fill in should declare one.
+
+**A date bound.** On a `date`, `datetime` or `timestamp` field, `min` and
+`max` are days, both inclusive, written one of two ways:
+
+| Written | Means |
+|---|---|
+| `"2026-01-31"` | that day |
+| `"today"`, `"today+1"`, `"today-30"` | the day of the write, moved N whole days (1 to 9999) |
+
+So `"min": "today"` refuses a date in the past, `"min": "today+1"` means
+"from tomorrow", and `"max": "today+90"` refuses a booking more than 90 days
+ahead. The refusal reads
+`Record field 'pickup_date' must be on or after 2026-12-05 (today, UTC)`.
+
+- **"today" is the server clock's UTC date.** A box has no timezone setting,
+  and the dates the server stamps itself (`created_at`) are UTC too. In the
+  hours when your local date and the UTC date differ, the bound follows UTC:
+  west of Greenwich an evening order for "today" is refused once UTC has
+  moved to tomorrow, and east of it an early-morning order for "yesterday" is
+  still accepted. Where that matters, give a day of slack (`"today-1"`).
+- **A datetime is compared by its UTC day**; a value with no offset is read
+  as UTC. A bound is always a whole day: `now`, a time of day, weeks and
+  months are not in the grammar.
+- **A bound relative to today is asked of a value the write changes**: every
+  create, and an update that stores a different value for the field. An order
+  whose pickup date has since passed can still be edited, marked collected,
+  or sent back whole by a form; moving its date, even to another past day,
+  is refused. A fixed day is asked of every write, like a numeric bound.
+- It is checked by `object_records`, so every writer meets it: the API, a
+  handler, the daemon, an import. An import of old orders into a collection
+  that declares `"min": "today"` is refused row by row; lift the bound for
+  the import, or leave the past dates out of it.
+- **Refused when the schema loads**, naming the field: anything else under
+  `min` or `max` on a date field (`"tomorrow"`, `"today + 1"`, `"today+2w"`,
+  a number, a time), a date bound on a field that is not a date, a strict
+  bound (`exclusive_min`) on a date, and a `min` later than the `max`.
+
+**`set_on_create`** says: whoever may create the record may set this field
+while creating it; afterwards the field's `permissions` decide who may change
+it. A customer enters a deposit with the order, and from then on only an
+employee can change it: the customer's `PUT` of `deposit_cents` is `403` with
+`denied_fields`. Without the key, field permissions apply to the create too,
+so the customer could not send the field at all, and a `required` one could
+never be created.
+
+- It lifts one answer, `read`, to `edit`, for the create only. A principal
+  the field is `hidden` from still cannot set it, and a field without the
+  key is judged on a create exactly as on an update.
+- It grants no create: the permission rules decide who may create the record
+  and whose it is, as before.
+- Someone who may **delete** their record and create another can replace the
+  value that way. If the value must stand, do not give them delete.
+- **Refused when the schema loads**, naming the field: a value that is not
+  `true` or `false`; no `permissions`, or permissions under which nobody is
+  `read` (the field would not be locked after the create, whatever its author
+  meant; write `{"edit": ["role:employee"], "default": "read"}`); a computed
+  or read-only field; a field with `transitions` (a record would be created
+  already in any state: give the state a `default`).
+- Field permissions are asked by the record API. A handler, the daemon or an
+  import writes through storage and is not asked, with or without the key.
 
 ### Strict bounds and conditional required fields
 

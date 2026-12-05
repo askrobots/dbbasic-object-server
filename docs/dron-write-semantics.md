@@ -73,7 +73,7 @@ The first check that refuses ends the request; nothing after it runs.
 | 2 | If the caller is signed in, the schema declares `owner_id` and the body's is blank: set it to the caller | |
 | 3 | Permission to `create` the record as sent (row filters read it) | `403 forbidden`; `503` if the policy cannot be read (S11); `401` if enforcement is off (S12) |
 | 4 | An `owner_id` naming someone else needs an admin role or an `on_behalf` grant | `403 forbidden`, `"field": "owner_id"` |
-| 5 | Field permissions on every key sent | `403 forbidden`, `"denied_fields"` |
+| 5 | Field permissions on every key sent (a `set_on_create` field may be sent where it is `read`, S23) | `403 forbidden`, `"denied_fields"` |
 | 6 | `relation.requires` on every pointer with a value | `400` as if missing, `403 forbidden` with `"field"`, `503`/`500` |
 | 7 | `hooks.before_write` (action `create`) | its `4xx`/`503` with `hook_rejected`; `500 hook_failed` |
 | 8 | Storage, before the lock: id format, `default`s, storable (no NUL, valid UTF-8, size), the `created_at` stamp, the row's own rollups then formulas, validation field by field in declared order, then `required_when`, then booleans made canonical | `400`, no `code` |
@@ -106,6 +106,18 @@ or blank, and only under enforcement. Under enforcement they bind the admin
 token too (`403 forbidden` with `denied_fields`); with enforcement off the
 same request from the admin token is accepted ([open
 question](#open-questions)).
+
+**S23.** A field that declares `"set_on_create": true` is the one exception to
+S14, and only at step 5 of a create: a caller for whom the field's
+permissions answer `read` may send it. `hidden` is still refused, a field
+without the key is judged as S14 says, and on an update (U6) the key plays no
+part: the same caller sending the same field gets `403 forbidden` with
+`denied_fields`. A create whose id exists is still the `409` of step 9, so the
+allowance never rewrites a stored value. The key is refused when the schema
+loads unless it is `true` or `false`, the field's `permissions` give somebody
+`read`, and the field is not computed, read-only or a field with
+`transitions`. Storage writers are not asked about field permissions at all,
+so the key means nothing to them.
 
 **S15.** `relation.requires` reads the target under the same policy for the
 same caller. A target the caller may not read gets the same `400 Record field
@@ -420,6 +432,20 @@ plainly false (another owner, a status the deny does not name) still spares
 the row; a deny that should spare blank rows says so with
 `{"op": "ne", "value": ""}` beside its bound.
 
+**S96.** `validation.min` and `max` on a `date`, `datetime` or `timestamp`
+field are days, inclusive: a fixed day (`"2026-01-31"`) or `today`,
+`today+N`, `today-N` (N whole days, 1 to 9999). `today` is the UTC date of the
+server clock at the write, whatever the server's zone; S93's `older_than_days`
+reads a date against the local date, so the two differ on a server whose zone
+is not UTC. A `datetime` value is compared by its UTC day, and one without an
+offset is read as UTC. A bound relative to today is asked of every create and
+of an update that would store a different text for the field; an update that
+leaves the stored value as it is, sent or not, is not asked, so a record whose
+date has passed stays editable. A fixed bound is asked of every write, like a
+numeric bound. Every writer meets both. Anything else under `min` or `max` on
+such a field, a date bound on any other field, and two bounds of one kind that
+leave no day are refused when the schema loads.
+
 ## Open questions
 
 Behaviour found while writing this page that is inconsistent, surprising or
@@ -515,6 +541,10 @@ fix shows up as a test to update together with this page.
 | S13 | `tests/test_create_owner_id.py::test_the_same_grant_still_edits_and_may_send_the_owner_back_unchanged` | an unchanged owner is no change |
 | S13 | `tests/test_create_owner_id.py::test_an_admin_may_change_the_owner` | admin exemption |
 | S14, S80 | `tests/test_field_permission_semantics.py::test_only_submitted_keys_are_checked_and_create_is_checked_too` | sent keys only, create too |
+| S23 | `tests/test_field_rules.py::test_a_customer_sets_the_deposit_when_ordering_and_only_staff_change_it_after` | set at create, `403` on update |
+| S23 | `tests/test_field_rules.py::test_a_field_hidden_from_the_creator_is_not_settable_on_create` | hidden is not lifted |
+| S23 | `tests/test_field_rules.py::test_a_second_create_on_the_same_id_does_not_rewrite_the_field` | not an update by another name |
+| S23 | `tests/test_field_rules.py::test_set_on_create_without_a_read_level_to_lift_is_refused_at_load` | refused at load |
 | S15 | `tests/test_relation_requires.py::test_the_refusal_is_the_same_answer_a_missing_payment_gets` | no oracle |
 | S16 | `tests/test_pre_write_hooks.py::test_denied_write_never_reaches_the_hook` | a refused write never reaches the hook |
 | S19 | `tests/test_pre_write_hooks.py::test_hook_reject_status_is_a_4xx_or_503` | relayed or clamped status |
@@ -565,3 +595,9 @@ fix shows up as a test to update together with this page.
 | S92, S95 | `tests/test_object_permissions.py::test_record_matches_filter_ordered_op_on_missing_field_never_matches` | missing does not match a filter |
 | S93 | `tests/test_attention_declared.py::test_older_than_days_ages_a_date_in_calendar_days` | calendar days |
 | S93 | `tests/test_attention_declared.py::test_older_than_days_ages_a_datetime_in_elapsed_days_and_an_empty_one_not_at_all` | elapsed days, blank |
+| S96 | `tests/test_field_rules.py::test_a_pickup_date_in_the_past_is_refused_on_create_and_nothing_is_written` | `min: today`, inclusive |
+| S96 | `tests/test_field_rules.py::test_a_datetime_is_compared_by_its_utc_day` | UTC day |
+| S96 | `tests/test_field_rules.py::test_an_old_record_whose_date_has_passed_can_still_be_edited` | only a changed value |
+| S96 | `tests/test_field_rules.py::test_a_fixed_bound_is_asked_of_every_write_like_a_numeric_one` | fixed bounds |
+| S96 | `tests/test_field_rules.py::test_a_trusted_writer_meets_the_bound_too` | every writer |
+| S96 | `tests/test_field_rules.py::test_anything_outside_the_grammar_is_refused_at_load_naming_the_field` | refused at load |
