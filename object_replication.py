@@ -1343,6 +1343,10 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
                 # promotion after a crash here can tell whether it was.
                 state["pending"] = _pending_of(item)
                 _save(base_dir, state)
+            # An entry of a batch is noted (with what it removes) before it
+            # is stored, so a promotion that finds the batch cut short can
+            # undo the part that was stored.
+            _note_batch_entry(base_dir, entry, seq, chain, floors)
             outcome, divergence = apply_entry(base_dir, entry, floors=floors,
                                               streams=settings.streams, roots=roots)
             if outcome == "diverged":
@@ -1367,9 +1371,189 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
                             and "skip" not in following else None)
         summary["seq"] = seq
         _save(base_dir, state)
+        _close_batch_at(base_dir, seq)
     if page["last_seq"] != seq or (page["entries"] and page["chain"] != chain):
         raise _Rejected("the page's last_seq and chain do not match its entries")
     return bool(page["has_more"])
+
+
+# --- the open batch: a batch is promoted whole or not at all -------------------------------
+#
+# One write on the primary can be several entries (a token rotation, a
+# multi-row import or seed, a prune in chunks): ``body.part`` = [index,
+# count]. A follower stores them one by one, so it can stop (its primary
+# lost) holding only the first few. Promoting it there would keep half a
+# write: a rotation's revoke without its new token locks the device out.
+# So, while a batch is open, each entry is noted in replication/
+# open-batch.jsonl before it is stored, with the rows a prune entry removes
+# (which the entry does not carry), and the note is dropped once the
+# batch's last entry is stored. A promotion that finds the position inside
+# an open batch undoes the noted entries it stored, newest first, and starts
+# the new epoch before the batch: the old primary's set-aside then holds the
+# whole of it.
+
+OPEN_BATCH_FILE = "open-batch.jsonl"
+
+
+def _open_batch_path(base_dir: Path | str) -> Path:
+    return journal.replication_dir(base_dir) / OPEN_BATCH_FILE
+
+
+def _read_open_batch(base_dir: Path | str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    path = _open_batch_path(base_dir)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None, []
+    records: list[dict[str, Any]] = []
+    header = None
+    for number, line in enumerate(raw.split(b"\n")):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            break  # a torn last line: the entry it noted was not stored
+        if number == 0:
+            header = item
+        else:
+            records.append(item)
+    return header, records
+
+
+def _write_open_batch(base_dir: Path | str, lines: list[dict[str, Any]], *,
+                      append: bool) -> None:
+    path = _open_batch_path(base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"".join(json.dumps(item, sort_keys=True).encode("utf-8") + b"\n"
+                       for item in lines)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    try:
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not append:
+        _fsync_directory(path.parent)
+
+
+def _rows_removed_by(base_dir: Path | str, entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The rows a prune entry is about to remove, as stored here."""
+    import object_records
+
+    if entry["kind"] != journal.KIND_PRUNE:
+        return []
+    stream, body = entry["stream"], entry["body"]
+    path = object_records.collection_records_file(stream, base_dir=base_dir)
+    rows = []
+    for record_id, _rev in body.get("removed") or []:
+        fields, exists, row, *_rest = object_records._fast_record_lookup(
+            stream, path, str(record_id), need_row=True)
+        if exists and row is not None:
+            rows.append({"id": str(record_id), "fields": list(fields),
+                         "row": object_records._project_record(row, list(fields))})
+    return rows
+
+
+def _note_batch_entry(base_dir: Path | str, entry: dict[str, Any], prev_seq: int,
+                      prev_chain: str, floors: Mapping[str, int]) -> None:
+    first, last = journal.batch_span(entry)
+    path = _open_batch_path(base_dir)
+    if (first == last or entry["kind"] in (journal.KIND_EPOCH, journal.KIND_SETTLED)
+            or entry["seq"] <= int(floors.get(entry["stream"], 0))):
+        # Not part of a batch this box stores. A batch's seqs are contiguous,
+        # so one still open here was cut short on the primary (which undoes
+        # it there by itself, with entries that follow).
+        path.unlink(missing_ok=True)
+        return
+    header, records = _read_open_batch(base_dir)
+    if records and records[-1].get("entry", {}).get("seq") == entry["seq"] \
+            and header and header.get("first") == first:
+        return  # noted before a crash; pulled again
+    record = {"entry": entry, "rows": _rows_removed_by(base_dir, entry)}
+    if (header is None or header.get("first") != first or not records
+            or records[-1].get("entry", {}).get("seq") != entry["seq"] - 1):
+        header = {"first": first, "last": last, "prev_seq": prev_seq, "prev_chain": prev_chain,
+                  "whole": entry["seq"] == first}
+        _write_open_batch(base_dir, [header, record], append=False)
+    else:
+        _write_open_batch(base_dir, [record], append=True)
+
+
+def _close_batch_at(base_dir: Path | str, seq: int) -> None:
+    path = _open_batch_path(base_dir)
+    if not path.exists():
+        return
+    header, _records = _read_open_batch(base_dir)
+    if header is None or seq >= int(header.get("last") or 0):
+        path.unlink(missing_ok=True)
+
+
+def _inverse_entries(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What undoes one noted entry on this box."""
+    import object_device_tokens
+    import object_records
+
+    entry = record["entry"]
+    kind, stream, body, seq = entry["kind"], entry["stream"], entry["body"], entry["seq"]
+    if kind == journal.KIND_RECORD:
+        return [{"kind": kind, "stream": stream, "seq": seq,
+                 "body": journal.compensating_body(body, seq)}]
+    if kind == journal.KIND_DEVICE_TOKEN:
+        return [{"kind": kind, "stream": stream, "seq": seq,
+                 "body": object_device_tokens._compensating_body(body, seq)}]
+    if kind == journal.KIND_PRUNE:
+        return [{"kind": journal.KIND_RECORD, "stream": stream, "seq": seq,
+                 "body": object_records._prune_undo_body(row["id"], row["row"], row["fields"],
+                                                          seq)}
+                for row in record.get("rows") or []]
+    return []
+
+
+def _undo_open_batch(base_dir: Path | str, fstate: dict[str, Any], seq: int, chain: str,
+                     streams: frozenset[str], *, force: bool) -> tuple[int, str, int]:
+    """Promotion inside an open batch: undo the part stored, newest first,
+    and return the position before the batch (seq, chain, entries undone).
+    Outside one: the note is dropped and the position is unchanged. Refused
+    (``split_batch``) when the part cannot be undone, unless ``force``: then
+    the promotion keeps it, and the old primary's set-aside says the fork
+    splits a batch."""
+    header, records = _read_open_batch(base_dir)
+    if header is None:
+        return seq, chain, 0
+    first, last = int(header.get("first") or 0), int(header.get("last") or 0)
+    if not first <= seq < last:
+        _open_batch_path(base_dir).unlink(missing_ok=True)
+        return seq, chain, 0
+    stored = [record for record in records if int(record["entry"]["seq"]) <= seq]
+    problem = None
+    if not header.get("whole") or len(stored) != seq - first + 1:
+        problem = (f"the pull stopped inside batch {first}..{last} and this box did not note "
+                   "all of the part it stored")
+    else:
+        for record in reversed(stored):
+            for inverse in _inverse_entries(record):
+                outcome, _divergence = apply_entry(base_dir, inverse, floors={}, streams=streams)
+                if outcome == "diverged":
+                    problem = (f"entry {record['entry']['seq']} of batch {first}..{last} could "
+                               "not be undone: its row changed since")
+                    break
+            if problem:
+                break
+    if problem is not None:
+        if not force:
+            raise PromotionRefused("split_batch", problem + ". Look first; promote with force "
+                                   "to keep the part stored (the old primary's set-aside then "
+                                   "says the batch was split)")
+        return seq, chain, 0
+    prev_seq, prev_chain = int(header["prev_seq"]), str(header["prev_chain"])
+    fstate.update(seq=prev_seq, chain=prev_chain, pending=None)
+    _save(base_dir, fstate)
+    _open_batch_path(base_dir).unlink(missing_ok=True)
+    return prev_seq, prev_chain, len(stored)
 
 
 # The entry being stored is kept in follower.json whole (a promotion checks
@@ -1476,6 +1660,7 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
                  state=STATE_OK, reseed_started=False, divergence=None, applied_seqs={},
                  pending=None)
     _save(base_dir, state)
+    _open_batch_path(base_dir).unlink(missing_ok=True)  # the snapshots replaced every row
 
 
 def _check_snapshot(snap: Any, stream: str) -> tuple[int, int, str, list[str], list[dict]]:
@@ -2309,21 +2494,32 @@ def promote(base_dir: Path | str, *, expected_epoch: Any, primary_is_stopped: An
             raise PromotionRefused(
                 "not_promotable", f"this follower is {name} ({fstate.get('last_error')}); its "
                 "copy may not be the primary's. Look first; promote with force to do it anyway")
-        seq, chain, problem = _pending_stored(base_dir, fstate, _followed_streams(fstate))
+        streams = _followed_streams(fstate)
+        seq, chain, problem = _pending_stored(base_dir, fstate, streams)
         if problem is not None and not force:
             raise PromotionRefused("pending_entry", problem + "; look first, then promote with "
                                    "force")
+        seq, chain, undone = _undo_open_batch(base_dir, fstate, seq, chain, streams, force=force)
+        # After a reseed a collection's snapshot may hold entries past the
+        # position: the new epoch says so (epoch_floors), and the old
+        # primary leaves them out of its set-aside.
+        held = fstate.get("floors") if isinstance(fstate.get("floors"), dict) else {}
+        floors = {str(name): int(value) for name, value in held.items()
+                  if _is_int(value) and int(value) > seq and name in streams}
         epoch = max(int(fstate["epoch"]), int((current or {}).get("epoch") or 1)) + 1
         state = journal.start_promoted_epoch(base_dir, epoch=epoch, after_seq=seq, chain=chain,
-                                             old_primary=fstate.get("primary"), at=_utc(moment))
+                                             old_primary=fstate.get("primary"), at=_utc(moment),
+                                             floors=floors)
         fstate.update(state=STATE_PROMOTED, pending=None, last_error=None,
                       next_attempt_at=None, promoted_at=_utc(moment))
         _save(base_dir, fstate)
     _ROLE_CACHE.clear()
     _ops_event(base_dir, {"event": "promoted", "epoch": epoch, "started_after_seq": seq,
                           "old_primary": fstate.get("primary"), "forced": bool(force),
-                          "follower_state": name, "problem": problem})
-    return _complete_promotion(base_dir, state, moment, resumed=False)
+                          "follower_state": name, "problem": problem,
+                          "undone_entries": undone})
+    return {**_complete_promotion(base_dir, state, moment, resumed=False),
+            "undone_entries": undone}
 
 
 def _complete_promotion(base_dir: Path | str, state: Mapping[str, Any], moment: float, *,
@@ -2342,6 +2538,7 @@ def _promotion_answer(base_dir: Path | str, state: Mapping[str, Any]) -> dict[st
     return {"role": state.get("role"), "epoch": state.get("epoch"),
             "started_after_seq": state.get("epoch_started_after_seq"),
             "chain": state.get("epoch_chain"), "old_primary": promoted.get("old_primary"),
+            "floors": dict(state.get("epoch_floors") or {}),
             "next_steps": promote_next_steps(base_dir)}
 
 
@@ -2371,7 +2568,8 @@ def set_reaction_cursors(base_dir: Path | str, *, now: float | None = None) -> d
 
 
 def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: Any,
-          chain: Any = None, how: str = "operator", now: float | None = None) -> dict[str, Any]:
+          chain: Any = None, floors: Any = None, how: str = "operator",
+          now: float | None = None) -> dict[str, Any]:
     """Fence this (old) primary: ``primary`` holds ``epoch`` and started it
     after entry ``started_after_seq`` (whose hash is ``chain``, when given).
 
@@ -2382,8 +2580,15 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
     then one ops event and one attention item say how many. Nothing is
     applied, merged or deleted. Run again, it finishes what a crash left.
     PromotionRefused when ``epoch`` is not above this box's, or it is a
-    follower."""
+    follower.
+
+    ``floors`` is the new primary's ``epoch_floors`` ({} when it has none):
+    entries it already holds by a snapshot are left out of the set-aside.
+    Not given (None), the set-aside cannot be shown exact."""
     moment = time.time() if now is None else now
+    if floors is not None and (not isinstance(floors, dict) or not all(
+            isinstance(k, str) and _is_int(v) and v >= 0 for k, v in floors.items())):
+        raise ValueError("floors must be the new primary's epoch_floors: {collection: seq}")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 2:
         raise ValueError("epoch must be the new primary's epoch (2 or more)")
     if (isinstance(started_after_seq, bool) or not isinstance(started_after_seq, int)
@@ -2394,7 +2599,7 @@ def fence(base_dir: Path | str, *, epoch: Any, primary: Any, started_after_seq: 
         raise ValueError("chain must be the hash of entry started_after_seq")
     url = _check_url(primary, "primary")
     fenced_by = {"epoch": epoch, "primary": url, "started_after_seq": started_after_seq,
-                 "chain": chain, "at": _utc(moment), "how": how}
+                 "chain": chain, "floors": floors, "at": _utc(moment), "how": how}
     try:
         state, changed = journal.fence_state(base_dir, fenced_by)
     except journal.NotPrimaryError as exc:  # pragma: no cover - fence_state raises ReplicationError
@@ -2456,10 +2661,28 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
     elif tail["fork_hash"] != chain:
         problems.append(f"entry {after} here is not the entry the new primary continued from: "
                         "the two histories differ before it")
+    floors = fenced_by.get("floors")
+    if not isinstance(floors, dict):
+        problems.append("the new primary's epoch_floors were not given, so entries it may "
+                        "already hold from a snapshot could not be left out")
+        floors = {}
     if head > after and oldest > after + 1:
         problems.append(f"entries {after + 1}..{oldest - 1} were pruned before the fence and "
                         "are not in the set-aside")
     entries = [json.loads(line) for line in lines]
+    if entries and entries[0]["seq"] == after + 1:
+        first_of_batch, last_of_batch = journal.batch_span(entries[0])
+        if first_of_batch <= after:
+            problems.append(f"the new primary started inside batch {first_of_batch}.."
+                            f"{last_of_batch} (one write): entries {first_of_batch}..{after} of "
+                            "it are there, the rest are set aside here")
+    # What the new primary holds by a snapshot taken past its start is not
+    # unreplicated: left out (and counted).
+    kept = [(line, entry) for line, entry in zip(lines, entries)
+            if entry["seq"] > int(floors.get(entry["stream"], 0))]
+    held = len(entries) - len(kept)
+    lines = [line for line, _entry in kept]
+    entries = [entry for _line, entry in kept]
     streams: dict[str, int] = {}
     revoked: list[str] = []
     for entry in entries:
@@ -2494,6 +2717,7 @@ def complete_set_aside(base_dir: Path | str, *, now: float | None = None) -> dic
                "seqs": [entry["seq"] for entry in entries][:10000],
                "file": f"{SET_ASIDE_DIR}/{name}" if name else None, "epoch": epoch,
                "after_seq": after, "streams": streams, "device_token_revocations": revoked,
+               "held_by_new_primary": held,
                "exact": not problems, "problems": problems, "at": _utc(moment)}
     journal.record_set_aside(base_dir, summary)
     _ops_event(base_dir, {"event": "set_aside", **{key: summary[key] for key in (
@@ -2711,8 +2935,10 @@ def probe_peers(base_dir: Path | str, *, transport: Callable[[str], Answer] | No
             if not (isinstance(chain, str) and (_HASH_RE.fullmatch(chain) or chain == "")):
                 chain = None
             try:
+                floors = payload.get("epoch_floors")
                 fenced = fence(base_dir, epoch=their_epoch, primary=peer, started_after_seq=started,
                                chain=chain if chain != "" or started == 0 else None,
+                               floors=floors if isinstance(floors, dict) else None,
                                how="peer_probe", now=now)
             except (PromotionRefused, ValueError) as exc:
                 result["peers"][peer] += f" (fence refused: {exc})"
@@ -2790,6 +3016,9 @@ def main(argv: list[str] | None = None) -> int:
                            help="the seq the new primary's epoch started after")
     fence_cmd.add_argument("--chain", default=None,
                            help="the new primary's epoch_chain (its status shows it)")
+    fence_cmd.add_argument("--floors", required=True,
+                           help="the new primary's epoch_floors, as JSON ('{}' when empty; "
+                                "its status shows it)")
     rejoin_cmd = commands.add_parser(
         "rejoin", help="make this fenced box (or a follower) follow the new primary")
     rejoin_cmd.add_argument("--base-dir", required=True)
@@ -2821,8 +3050,13 @@ def main(argv: list[str] | None = None) -> int:
                       f"{result['started_after_seq']} (chain {result['chain']}). Next:")
                 _print_steps(result["next_steps"])
             elif args.command == "fence":
+                try:
+                    floors = json.loads(args.floors)
+                except ValueError as exc:
+                    raise ValueError("--floors must be JSON, e.g. '{}'") from exc
                 result = fence(args.base_dir, epoch=args.epoch, primary=args.primary,
-                               started_after_seq=args.started_after_seq, chain=args.chain)
+                               started_after_seq=args.started_after_seq, chain=args.chain,
+                               floors=floors)
                 aside = result.get("set_aside") or {}
                 print(f"fenced by {args.primary} (epoch {args.epoch}); set aside "
                       f"{aside.get('count')} entr(y/ies) in {aside.get('file')}"

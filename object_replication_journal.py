@@ -1417,7 +1417,8 @@ def promotion_incomplete(state: Mapping[str, Any] | None) -> bool:
 
 
 def start_promoted_epoch(base_dir: Path | str, *, epoch: int, after_seq: int, chain: str,
-                         old_primary: str | None, at: str) -> dict[str, Any]:
+                         old_primary: str | None, at: str,
+                         floors: Mapping[str, int] | None = None) -> dict[str, Any]:
     """A follower becomes the primary of ``epoch``. Its journal continues the
     old primary's numbering: the epoch marker is entry ``after_seq + 1`` and
     its ``prev`` is ``chain``, the hash of the last old-primary entry this
@@ -1425,6 +1426,11 @@ def start_promoted_epoch(base_dir: Path | str, *, epoch: int, after_seq: int, ch
     marker; a crash between leaves a state the next append (or this call,
     run again with the same arguments) completes. The state carries
     ``promotion: {"step": "reactions"}`` until finish_promotion.
+
+    ``floors`` are the followed collections whose snapshot (a reseed) holds
+    entries past ``after_seq``: {collection: the seq it holds through}. They
+    are kept as ``epoch_floors`` and shown in the status, so the old
+    primary's set-aside leaves out what this box already holds.
 
     Refused (ReplicationError) unless state.json says follower and the
     journal is empty (a follower writes no entries of its own; a rejoined box
@@ -1461,6 +1467,7 @@ def start_promoted_epoch(base_dir: Path | str, *, epoch: int, after_seq: int, ch
         new_state.update(
             role=ROLE_PRIMARY, primary=None, epoch=epoch, epoch_started_after_seq=after_seq,
             epoch_chain=chain, epoch_reason=PROMOTE_REASON,
+            epoch_floors={str(k): int(v) for k, v in (floors or {}).items()},
             promotion={"step": PROMOTION_STEP_REACTIONS, "at": at, "old_primary": old_primary,
                        "after_seq": after_seq})
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)

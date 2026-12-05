@@ -14971,7 +14971,7 @@ _REPLICATION_ACTS = {
 def _replication_act(act: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     base_dir = _data_dir()
     allowed = {"promote": {"expected_epoch", "primary_is_stopped", "force"},
-               "fence": {"epoch", "primary", "started_after_seq", "chain"},
+               "fence": {"epoch", "primary", "started_after_seq", "chain", "floors"},
                "rejoin": {"primary", "force"}}[act]
     unknown = sorted(set(payload) - allowed)
     if unknown:
@@ -14988,7 +14988,8 @@ def _replication_act(act: str, payload: dict[str, Any]) -> tuple[int, dict[str, 
         if act == "fence":
             result = object_replication.fence(
                 base_dir, epoch=payload.get("epoch"), primary=payload.get("primary"),
-                started_after_seq=payload.get("started_after_seq"), chain=payload.get("chain"))
+                started_after_seq=payload.get("started_after_seq"), chain=payload.get("chain"),
+                floors=payload.get("floors"))
             return 200, {"status": "ok", **result}
         result = object_replication.rejoin(base_dir, payload.get("primary"), force=force)
         return 202, {"status": "ok", **result}
@@ -18682,6 +18683,9 @@ def _replication_status(query: dict[str, str], granted: frozenset[str],
         # The hash of the entry the epoch started after (a promoted box's
         # old-primary position): what fencing checks the set-aside against.
         "epoch_chain": str(state.get("epoch_chain") or ""),
+        # Collections whose snapshot (a reseed before the promotion) holds
+        # entries past epoch_started_after_seq: {collection: through seq}.
+        "epoch_floors": dict(state.get("epoch_floors") or {}),
         "head_seq": bounds["head_seq"], "oldest_seq": bounds["oldest_seq"],
         # Only what this caller may read: a key is not told what else replicates.
         "collections": sorted(granted & replicated),

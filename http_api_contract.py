@@ -208,13 +208,13 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "replication_digest": frozenset({"status", "role", "epoch", "collections"}),
     "replication_digest_collection": frozenset({"seq", "count", "hash", "schema_sha256"}),
     "replication_status_primary": frozenset(
-        {"status", "role", "epoch", "epoch_started_after_seq", "epoch_chain", "head_seq",
+        {"status", "role", "epoch", "epoch_started_after_seq", "epoch_chain", "epoch_floors", "head_seq",
          "oldest_seq", "collections"}
     ),
     # The admin token also gets journal_bytes; a key that can read nothing
     # here gets replication_status_bare whatever the box's role.
     "replication_status_primary_admin": frozenset(
-        {"status", "role", "epoch", "epoch_started_after_seq", "epoch_chain", "head_seq",
+        {"status", "role", "epoch", "epoch_started_after_seq", "epoch_chain", "epoch_floors", "head_seq",
          "oldest_seq", "journal_bytes", "collections"}
     ),
     "replication_status_bare": frozenset({"status", "role", "epoch"}),
@@ -225,7 +225,7 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     # POST /admin/replication/promote, /fence and /rejoin (phase 6).
     "replication_promoted": frozenset(
         {"status", "role", "epoch", "started_after_seq", "chain", "old_primary", "next_steps",
-         "reaction_cursors", "resumed"}),
+         "reaction_cursors", "resumed", "floors", "undone_entries"}),
     "replication_fenced": frozenset({"status", "role", "fenced_by", "set_aside", "changed"}),
     "replication_rejoined": frozenset({"status", "role", "primary", "from_role", "next_steps"}),
     "replication_act_refused": frozenset({"status", "error", "code"}),

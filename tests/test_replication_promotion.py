@@ -108,7 +108,7 @@ def fence_from(old, new):
     with old.active():
         return replication.fence(old.data, epoch=status["epoch"], primary=NEW_URL,
                                  started_after_seq=status["epoch_started_after_seq"],
-                                 chain=status["epoch_chain"])
+                                 chain=status["epoch_chain"], floors=status["epoch_floors"])
 
 
 def failover(primary, follower, *, tail=("t1", "t2", "t3")):
@@ -982,7 +982,8 @@ def test_promote_fence_rejoin_over_http(boxes):
     assert payload["epoch_chain"] == promoted["chain"]
     status, _h, fenced = primary.call("POST", "/admin/replication/fence", {
         "epoch": payload["epoch"], "primary": NEW_URL,
-        "started_after_seq": payload["epoch_started_after_seq"], "chain": payload["epoch_chain"]})
+        "started_after_seq": payload["epoch_started_after_seq"], "chain": payload["epoch_chain"],
+        "floors": payload["epoch_floors"]})
     assert status == 200 and fenced["set_aside"]["count"] == 1
     status, _h, payload = primary.call("GET", "/replication/status")
     assert payload["role"] == "fenced" and payload["set_aside"]["count"] == 1
