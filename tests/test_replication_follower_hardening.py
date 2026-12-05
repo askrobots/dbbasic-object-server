@@ -17,6 +17,9 @@ phase 4). Same two in-process boxes as tests/test_replication_follower.py.
 from __future__ import annotations
 
 import json
+import tracemalloc
+
+import pytest
 
 import object_ops_log
 import object_records
@@ -24,8 +27,10 @@ import object_replication as replication
 import object_replication_journal as journal
 from test_replication_follower import (  # noqa: F401 - boxes is a fixture
     boxes,
+    files_of,
     follower_state,
     pull,
+    transport_to,
     write_note,
 )
 
@@ -85,3 +90,146 @@ def test_the_operator_can_let_the_rows_be_replaced(boxes):
     del follower.env[replication.REPLACE_LOCAL_DATA_ENV]
     write_note(primary, "n2")
     assert pull(primary, follower)["state"] == "ok"
+
+
+# --- nothing the primary sends makes a pull raise ----------------------------------------------
+
+
+def _answering(primary, follower, body, *, status=200, route="changes"):
+    """The primary's real answers, except ``route``, which answers ``body``."""
+    inner = transport_to(primary, follower.key)
+
+    def call(name, query, max_bytes):
+        if name == route:
+            return replication.Answer(status, {}, body)
+        return inner(name, query, max_bytes)
+
+    return call
+
+
+def _backed_off(follower, moment):
+    state = follower_state(follower)
+    return state["next_attempt_at"] is not None and state["next_attempt_at"] > moment
+
+
+@pytest.mark.parametrize("status, body", [
+    (200, b"[" * 200_000 + b"]" * 200_000),
+    (200, b'{"status":"ok","entries":' + b"[" * 60_000 + b"]" * 60_000 + b"}"),
+    (500, b"[" * 60_000 + b"]" * 5_000),
+    (409, b"{" * 60_000),
+    (200, b'{"a":' * 30 + b"1" + b"}" * 30),
+])
+def test_deep_json_is_refused_without_raising(boxes, status, body):
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "n1")
+    before = files_of(follower)
+    result = pull(primary, follower, transport=_answering(primary, follower, body,
+                                                          status=status), now=1000.0)
+    assert result["state"] == "rejected", follower_state(follower)
+    assert _backed_off(follower, 1000.0) and follower_state(follower)["last_error"]
+    assert files_of(follower) == before
+
+
+def test_deep_json_in_a_snapshot_is_refused_without_raising(boxes):
+    primary, follower = boxes
+    result = pull(primary, follower, transport=_answering(
+        primary, follower, b"[" * 200_000 + b"]" * 200_000, route="snapshot"), now=1000.0)
+    assert result["state"] == "rejected" and _backed_off(follower, 1000.0)
+
+
+def test_anything_unexpected_is_a_saved_state_with_a_backoff(boxes):
+    primary, follower = boxes
+    pull(primary, follower)
+
+    def broken(route, query, max_bytes):
+        raise RuntimeError("drk_ something the primary said")
+
+    result = pull(primary, follower, transport=broken, now=1000.0)
+    state = follower_state(follower)
+    assert result["state"] == state["state"] == "local_error"
+    assert "RuntimeError" in state["last_error"] and "drk_" not in state["last_error"]
+    assert _backed_off(follower, 1000.0) and state["failures"] == 1
+
+
+def test_an_error_outside_the_pages_does_not_raise_either(boxes, monkeypatch):
+    primary, follower = boxes
+    pull(primary, follower)
+
+    def broken(*args, **kwargs):
+        raise journal.ReplicationError("state.json cannot be read")
+
+    monkeypatch.setattr(replication, "adopt_role", broken)
+    result = pull(primary, follower, now=1000.0)
+    assert result["state"] == "local_error" and _backed_off(follower, 1000.0)
+
+
+# --- a page is refused on its shape before it is parsed ----------------------------------------
+
+
+def _parse_spy(monkeypatch):
+    sizes: list[int] = []
+    real = json.loads
+
+    def loads(text, *args, **kwargs):
+        sizes.append(len(text))
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(replication.json, "loads", loads)
+    return sizes
+
+
+def test_a_page_of_tokens_is_refused_before_parsing(boxes, monkeypatch):
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "n1")
+    count = (replication.CHANGES_MAX_BYTES - 64) // 3
+    body = b'{"status":"ok","entries":[' + b",".join([b"{}"] * count) + b"]}"
+    assert len(body) <= replication.CHANGES_MAX_BYTES
+    asked: list = []
+    inner = _answering(primary, follower, body)
+
+    def call(route, query, max_bytes):
+        asked.append((route, query.get("limit"), max_bytes))
+        return inner(route, query, max_bytes)
+
+    sizes = _parse_spy(monkeypatch)
+    tracemalloc.start()
+    try:
+        result = pull(primary, follower, transport=call)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result["state"] == "rejected"
+    assert "tokens" in follower_state(follower)["last_error"]
+    assert not [size for size in sizes if size > 100_000], sizes
+    # Parsing it would cost ~40 bytes a token (over 100 MiB); refused, a few copies.
+    assert peak < 6 * len(body), peak
+    # Asked once whole, once one entry at a time.
+    assert [(route, limit) for route, limit, _ in asked] == [
+        ("changes", str(replication.PAGE_LIMIT)), ("changes", "1")]
+    assert asked[1][2] == replication.ENTRY_MAX_BYTES
+
+
+def test_a_large_entry_is_fetched_alone(boxes, monkeypatch):
+    primary, follower = boxes
+    pull(primary, follower)
+    write_note(primary, "small")
+    write_note(primary, "large", body="x" * 5000)
+    write_note(primary, "after")
+    monkeypatch.setattr(replication, "CHANGES_MAX_BYTES", 4000)
+    log: list = []
+    result = pull(primary, follower, transport=transport_to(primary, follower.key, log))
+    assert result["state"] == "ok", follower_state(follower)
+    assert {row["id"] for row in _rows(follower)} == {"small", "large", "after"}
+    assert ("1",) in {(query["limit"],) for route, query in log if route == "changes"}
+
+
+def test_a_snapshot_is_prescanned_too(boxes, monkeypatch):
+    primary, follower = boxes
+    write_note(primary, "n1")
+    monkeypatch.setattr(replication, "SNAPSHOT_MAX_TOKENS", 5)
+    sizes = _parse_spy(monkeypatch)
+    result = pull(primary, follower)
+    assert result["state"] == "rejected" and "tokens" in follower_state(follower)["last_error"]
+    assert sizes == [] or max(sizes) < 1000

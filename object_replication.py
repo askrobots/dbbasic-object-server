@@ -115,10 +115,31 @@ PAGE_LIMIT = 500
 REQUEST_TIMEOUT_SECONDS = 20.0
 BACKOFF_CAP_SECONDS = 60.0
 MAX_PAGES_PER_PULL = 1000
-# A changes page holds at most 1000 entries; a snapshot answer is refused by
-# the primary above 64 MiB. Anything bigger is not an answer we asked for.
-CHANGES_MAX_BYTES = 64 * 1024 * 1024
+# What an answer may cost before it is parsed. json.loads spends about 40
+# bytes per token (a comma, colon, bracket or brace), so a page of bare
+# ``{}`` costs some 25 times its size; the token count bounds that, the
+# byte count bounds the strings.
+#
+# A changes page (PAGE_LIMIT entries) is refused over 8 MiB or 1M tokens:
+# a page of ordinary rows is well under both (500 entries of 20 fields is
+# ~60k tokens). The primary has no cap on one entry short of a 16 MiB field
+# (object_records.MAX_TSV_FIELD_BYTES), so a page over either bound is asked
+# again one entry at a time, under ENTRY_MAX_BYTES: room for an entry's
+# before and after copies of one such field, JSON escaping included. One
+# entry over that stops the pull as rejected.
+#
+# A snapshot is refused by the primary above 64 MiB, so that cap stays; its
+# token bound (8M, ~320 MB parsed) is what a 64 MiB snapshot of short rows
+# needs, and keeps a crafted one far from the ~1.5 GB 64 MiB of ``{}`` costs.
+CHANGES_MAX_BYTES = 8 * 1024 * 1024
+ENTRY_MAX_BYTES = 48 * 1024 * 1024
+PAGE_MAX_TOKENS = 1_000_000
 SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024 + 64 * 1024
+SNAPSHOT_MAX_TOKENS = 8_000_000
+# A page nests five deep (page, entries, entry, body, row); an error body
+# less. Anything deeper is not an answer of the contract.
+MAX_JSON_DEPTH = 16
+ERROR_BODY_MAX_BYTES = 65536
 ERROR_TEXT_MAX = 300
 MAX_FIELDS = 1024
 MAX_PRUNE_IDS = 1000
@@ -469,14 +490,54 @@ class _ChainBroken(Exception):
     """An entry's prev is not the hash of the entry before it."""
 
 
-def _json_answer(answer: Answer, max_bytes: int) -> Any:
-    if len(answer.body) > max_bytes:
-        raise _Rejected(f"the answer is over {max_bytes} bytes")
+class _TooBig(_Rejected):
+    """An answer over its byte or token bound (refused before parsing)."""
+
+
+_STRING_RE = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
+_NOT_NESTING = bytes(byte for byte in range(256) if byte not in b"[]{}")
+_INNERMOST_RE = re.compile(rb"\[\]|\{\}")
+
+
+def _prescan(body: bytes, max_bytes: int, max_tokens: int) -> None:
+    """Refuse an answer json.loads must not be given: over ``max_bytes``,
+    over ``max_tokens`` (what parsing costs in memory), or nested deeper
+    than MAX_JSON_DEPTH (what parsing costs in stack). Linear, in C: the
+    strings are blanked, then the nesting is peeled one level per pass."""
+    if len(body) > max_bytes:
+        raise _TooBig(f"the answer is over {max_bytes} bytes")
+    bare = _STRING_RE.sub(b'""', body)
+    tokens = bare.count(b",") + bare.count(b":") + bare.count(b"[") + bare.count(b"{")
+    if tokens > max_tokens:
+        raise _TooBig(f"the answer has over {max_tokens} JSON tokens")
+    nesting = bare.translate(None, _NOT_NESTING)
+    del bare
+    for _level in range(MAX_JSON_DEPTH):
+        if not nesting:
+            return
+        nesting = _INNERMOST_RE.sub(b"", nesting)
+    if nesting:
+        raise _Rejected(f"the answer nests deeper than {MAX_JSON_DEPTH} levels or is unbalanced")
+
+
+def _json_answer(answer: Answer, max_bytes: int, max_tokens: int = PAGE_MAX_TOKENS) -> Any:
+    _prescan(answer.body, max_bytes, max_tokens)
     try:
         return json.loads(answer.body.decode("utf-8"),
                           parse_constant=_refuse_constant)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise _Rejected(f"the answer is not JSON ({type(exc).__name__})") from None
+
+
+def _error_payload(answer: Answer) -> Any:
+    """The JSON of an error answer, or None: an error body is read only for
+    its code, so anything odd about it is just no code."""
+    try:
+        return _json_answer(Answer(answer.status, answer.headers,
+                                   answer.body[:ERROR_BODY_MAX_BYTES]),
+                            ERROR_BODY_MAX_BYTES, ERROR_BODY_MAX_BYTES)
+    except _Rejected:
+        return None
 
 
 def _refuse_constant(name: str) -> Any:
@@ -748,11 +809,7 @@ def _error_code(payload: Any) -> str:
 
 def _refusal(answer: Answer) -> _Stop:
     """What a non-200 answer means for the pull (the contract's tables)."""
-    payload: Any = None
-    try:
-        payload = json.loads(answer.body[:65536].decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        pass
+    payload = _error_payload(answer)
     code = _error_code(payload)
     if answer.status in (401, 403):
         return _Stop(STATE_UNAUTHORIZED,
@@ -808,19 +865,37 @@ def pull_once(base_dir: Path | str, *, transport: Transport | None = None,
     Returns {"state", "applied", "seq", "reseeded", "waited", "busy"}. Does
     nothing (``waited``) while the backoff says to wait, unless ``force``;
     nothing (``busy``) while another pull runs; nothing while stopped
-    (diverged, schema_mismatch) until request_reseed. Never raises for
-    anything the primary or the network does; raises ReplicationConfigError
-    when this box is not a follower."""
+    (diverged, schema_mismatch) until request_reseed. Never raises once this
+    box is a follower: anything no branch names is ``local_error`` with a
+    backoff, saved. Raises ReplicationConfigError when it is not one."""
     settings = follower_settings()
     if settings is None:
         raise journal.ReplicationConfigError(f"this box is not a follower ({FOLLOWER_OF_ENV})")
-    with _pull_lock(base_dir) as mine:
-        if not mine:
-            state = read_follower_state(base_dir) or {}
-            return {"state": state.get("state"), "applied": 0, "seq": state.get("seq"),
-                    "reseeded": False, "waited": False, "busy": True}
-        return _pull_locked(base_dir, settings, transport=transport, now=now, force=force,
-                            roots=roots, max_pages=max_pages)
+    moment = time.time() if now is None else now
+    try:
+        with _pull_lock(base_dir) as mine:
+            if not mine:
+                state = read_follower_state(base_dir) or {}
+                return {"state": state.get("state"), "applied": 0, "seq": state.get("seq"),
+                        "reseeded": False, "waited": False, "busy": True}
+            return _pull_locked(base_dir, settings, transport=transport, now=moment,
+                                force=force, roots=roots, max_pages=max_pages)
+    except Exception as exc:  # noqa: BLE001 - outside the pages: the box's own state
+        state = _load(base_dir, settings.primary)
+        summary = {"state": state["state"], "applied": 0, "seq": state["seq"],
+                   "reseeded": False, "waited": False, "busy": False}
+        try:
+            return _finish(base_dir, state, summary, _unexpected(exc), moment)
+        except Exception:  # noqa: BLE001 - follower.json cannot be written either
+            summary["state"] = STATE_LOCAL_ERROR
+            return summary
+
+
+def _unexpected(exc: BaseException) -> _Stop:
+    """Anything no other branch names. Only the exception's type is said:
+    its text may quote what the primary sent."""
+    return _Stop(STATE_LOCAL_ERROR, f"the pull failed unexpectedly ({type(exc).__name__}); "
+                 "it is tried again after the backoff")
 
 
 def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
@@ -889,6 +964,8 @@ def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
         # failed was not counted as applied; the next pull tries it again.
         stop = _Stop(STATE_LOCAL_ERROR, f"a local write failed ({type(exc).__name__}: "
                      f"{exc.strerror or exc})")
+    except Exception as exc:  # noqa: BLE001 - a pull never raises; it backs off
+        stop = _unexpected(exc)
     if stop is not None and stop.state == STATE_DIVERGED:
         summary.update(state=state["state"], seq=state["seq"])
         return summary
@@ -921,16 +998,20 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
     """One changes page. True: ask again at once; False: caught up; "gone":
     the position cannot be continued from (410)."""
     seq, chain, epoch = int(state["seq"]), str(state["chain"]), int(state["epoch"])
-    answer = call("changes", {"after": str(seq), "epoch": str(epoch), "chain": chain,
-                              "limit": str(PAGE_LIMIT)}, CHANGES_MAX_BYTES)
+    query = {"after": str(seq), "epoch": str(epoch), "chain": chain, "limit": str(PAGE_LIMIT)}
+    max_bytes = CHANGES_MAX_BYTES
+    answer = call("changes", query, max_bytes)
+    if answer.status == 200:
+        try:
+            _prescan(answer.body, max_bytes, PAGE_MAX_TOKENS)
+        except _TooBig:
+            # Some entry is large: ask for one entry alone, with more room.
+            max_bytes = ENTRY_MAX_BYTES
+            answer = call("changes", {**query, "limit": "1"}, max_bytes)
     if answer.status == 410:
         return "gone"
     if answer.status == 409:
-        payload: Any = None
-        try:
-            payload = json.loads(answer.body[:65536].decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            pass
+        payload = _error_payload(answer)
         code = _error_code(payload)
         if code in ("chain_mismatch", "follower_ahead"):
             # The two histories differ. A person decides; no reseed by itself.
@@ -940,7 +1021,7 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
             raise _Stop(STATE_DIVERGED, code)
     if answer.status != 200:
         raise _refusal(answer)
-    page = _json_answer(answer, CHANGES_MAX_BYTES)
+    page = _json_answer(answer, max_bytes)
     if (not isinstance(page, dict) or page.get("status") != "ok"
             or not isinstance(page.get("entries"), list) or not _is_int(page.get("epoch"))
             or not _is_int(page.get("last_seq")) or not isinstance(page.get("chain"), str)
@@ -1009,11 +1090,7 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
     for stream in sorted(settings.streams):
         answer = call("snapshot", {"collection": stream}, SNAPSHOT_MAX_BYTES)
         if answer.status == 404:
-            code = ""
-            try:
-                code = _error_code(json.loads(answer.body[:65536].decode("utf-8")))
-            except (UnicodeDecodeError, ValueError):
-                pass
+            code = _error_code(_error_payload(answer))
             if code == "unknown_collection":
                 raise _Stop(STATE_RESEEDING, f"{stream} does not exist on the primary yet; "
                             "the reseed waits for it")
@@ -1024,7 +1101,7 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
                         "its snapshot limit); seed it from a backup", delay=BACKOFF_CAP_SECONDS)
         if answer.status != 200:
             raise _refusal(answer)
-        snap = _json_answer(answer, SNAPSHOT_MAX_BYTES)
+        snap = _json_answer(answer, SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_TOKENS)
         epoch, seq, chain, fields, records = _check_snapshot(snap, stream)
         theirs = snap.get("schema_sha256")
         ours = journal.schema_sha256(base_dir, stream, roots=roots)

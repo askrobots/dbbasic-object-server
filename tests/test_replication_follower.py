@@ -762,6 +762,7 @@ def test_an_oversized_answer_is_refused(boxes, monkeypatch):
     pull(primary, follower)
     write_note(primary, "n1")
     monkeypatch.setattr(replication, "CHANGES_MAX_BYTES", 64)
+    monkeypatch.setattr(replication, "ENTRY_MAX_BYTES", 64)
     result = pull(primary, follower)
     assert result["state"] == "rejected" and "bytes" in follower_state(follower)["last_error"]
 
