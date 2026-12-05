@@ -108,6 +108,12 @@ healthy restart looks the same. Set `DBBASIC_REPLICATION_NO_PEERS_OK=true` on
 a box you fence by hand; revoked keys do not count. (95687b1, fbe3db2,
 41d08f2)
 
+The same warning now covers peers that are configured but cannot be asked:
+a key file that cannot be read, a peer that cannot be reached, a `401` or an
+answer that is not a status. The box still does not fence itself on that
+(it cannot tell a dead peer from a partition), but it names the peer and
+what failed until a probe works again. (1df7e10, 05b3a64, f38d682, c2f8838)
+
 ### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
 
 A follower copying one large write (a 50,000-row seed is one write) slowed
