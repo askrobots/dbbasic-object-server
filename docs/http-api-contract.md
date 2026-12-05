@@ -2814,7 +2814,9 @@ drk_<32 characters>`. A key:
   websocket) it is answered 401 `replication_key_invalid` before the route
   runs, whether or not the key is good. It is never treated as a session, is
   never sent to an identity source, and is nobody: it carries no user and no
-  role. This holds with replication off too.
+  role. This holds with replication off too, and for a key that arrives
+  wrapped in something (quotes, brackets, inside HTTP Basic, glued to other
+  text): a header that contains a key is refused, never passed on.
 - **is scoped.** It names the collections it may read, and `@device_tokens`
   if it may read the device-token stream (hashes and revocations, never a
   raw token). There is no wildcard. What a key can actually read is what it
@@ -2871,7 +2873,12 @@ until the setting names them.
 | 404 | `DELETE` for a `key_id` that does not exist; any of these routes with replication off |
 | 405 | another method |
 | 409 | the box already holds 100 active keys (1,000 including revoked ones) |
-| 503 | the key file cannot be read |
+| 503 | the key file cannot be read, or holds a row or header this server did not write (nobody is answered from a damaged file) |
+
+If the key file is found readable by the group or by everyone, the server sets
+it back to owner-only on the next read (and takes group and world write off
+its directory) and writes a `replication_keys_mode_repaired` ops-log row. It
+does not refuse: a stray `chmod` must not lock every follower out.
 
 Issuing and revoking write `replication_key_issued` and
 `replication_key_revoked` rows to the ops log (`GET /admin/ops?kind=auth`).
@@ -2918,6 +2925,22 @@ is an ops-log row (`replication_key_refused`, then one
 the address, the reason and eight hex characters of a hash of what was sent:
 never the key. The ordinary request rate limit ([Rate Limits](#rate-limits))
 applies to these routes as to any other.
+
+One key gets one `changes` or `snapshot` request at a time. A second, sent
+while the first is still being answered, is:
+
+```http
+429 Too Many Requests
+Retry-After: 1
+```
+
+```json
+{"status": "error", "error": "A request with this key is still being answered.",
+ "code": "replication_busy", "retry_after": 1}
+```
+
+A follower that pulls one page after another never meets it. `digest` and
+`status` are not counted, and it is not a failed attempt.
 
 All four routes are `GET` (anything else is 405) and every answer is sent with
 `Cache-Control: no-store`. If the journal or a store cannot be read the answer
@@ -3009,7 +3032,7 @@ gets `"entries": []`.
 | 409 | `{"status": "error", "error": "follower_ahead", "epoch": 3, "head_seq": 5120}` | `after` is past this box's newest entry. Same: record it and stop. |
 | 409 | `{"status": "error", "error": "not_primary", "role": "follower", "primary": "https://...", "epoch": 3}` | this box does not serve changes (`role` is `follower` or `fenced`; `primary` is the box that does, or `null` when it does not know) |
 | 410 | `{"status": "error", "error": "cursor_gone", "oldest_seq": 4000, "head_seq": 5120, "epoch": 4}` | the position cannot be continued from: `epoch` is not this box's, or the entries after `after` have been pruned (`after` is below `oldest_seq - 1`). Take a fresh snapshot of every collection and carry on from there. |
-| 429 | (above) | wait `Retry-After` |
+| 429 | `replication_key_rate_limited` or `replication_busy` (above) | wait `Retry-After` |
 | 503 | `replication_unavailable` | try again later |
 
 Asking with a higher `epoch` than the box has is also 410 and changes nothing
@@ -3061,7 +3084,8 @@ rather than store rows under different rules.
 | 404 | `collection_not_replicated` | the key names it, but it is not in `DBBASIC_REPLICATION_COLLECTIONS` |
 | 404 | `unknown_collection` | replicated and in scope, but no such collection exists on this box yet |
 | 409 | `not_primary` | as for changes |
-| 413 | `snapshot_too_large` (with `limit_bytes`, `count`) | the answer would be over 64 MiB; seed that collection from a backup instead |
+| 413 | `snapshot_too_large` (with `limit_bytes`, and `count` when the rows were read) | the answer would be over 64 MiB, or the collection's records file already is (then it is refused before a row is read). Seed that collection from a backup instead. An append-mode collection's file also holds superseded rows; compacting it may bring it under. |
+| 429 | `replication_busy` | this key's previous `changes` or `snapshot` is still being answered |
 | 503 | `replication_unavailable` | includes: the stored rows match neither side of an unfinished write, so no snapshot is given until a person has looked (see the `replication` ops events) |
 
 ### Digest
@@ -3113,15 +3137,19 @@ On a primary:
   "epoch_started_after_seq": 0,
   "head_seq": 5120,
   "oldest_seq": 4000,
-  "journal_bytes": 1048576,
   "collections": ["customers", "orders"]
 }
 ```
 
 `collections` lists what the caller may read here, not everything the box
-replicates. Entries `oldest_seq` to `head_seq` can still be pulled. On a box
-whose role is `follower` or `fenced` the answer is `status`, `role`, `epoch`
-and `primary` (a URL or `null`); more fields will be added with the follower.
+replicates. Entries `oldest_seq` to `head_seq` can still be pulled. The admin
+token also gets `journal_bytes`, the size of the whole journal on disk. On a
+box whose role is `follower` or `fenced` the answer is `status`, `role`,
+`epoch` and `primary` (a URL or `null`); more fields will be added with the
+follower.
+
+A key that can read nothing on this box (none of its collections is
+replicated here) gets `status`, `role` and `epoch` only, whatever the role.
 
 ## Collections
 
