@@ -682,12 +682,10 @@ async def _handle_websocket(scope: dict[str, Any], receive, send) -> None:
         return
 
     try:
-        device_token = _device_token_credential(headers)
-        if device_token is not None:
+        if _device_token_entry_check(headers) is not None:
             # Checked (and counted against the address's failure limit) like
             # any ddt_ request, then refused: a device has anonymous rights,
             # and anonymous callers get no live push.
-            _check_device_token_request(device_token)
             await send({"type": "websocket.close", "code": 1008})
             return
         subject = _permission_subject(headers)
@@ -862,9 +860,7 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
     # any route or object runs: unknown, revoked or malformed is 401, too
     # many failures from this address is 429 (app() answers both), never
     # anonymous. Every later identity lookup resolves it the same way.
-    device_token = _device_token_credential(headers)
-    if device_token is not None:
-        _check_device_token_request(device_token)
+    _device_token_entry_check(headers)
 
     _maybe_append_metrics_snapshot()
     _permission_readiness_watch()
@@ -17322,6 +17318,51 @@ def _device_token_credential(headers: dict[str, str]) -> str | None:
     if admin_token and _secret_equals(token, admin_token):
         return None
     return token
+
+
+# "ddt_" at the start of the header or of a credential inside it (after
+# space, ':', '=' or ','), in any case. Not anywhere: a session token or
+# API key that happens to contain "ddt_" in its middle is not a device token.
+_DEVICE_TOKEN_MENTION_RE = re.compile(r"(?:^|[\s:=,])ddt_", re.IGNORECASE)
+
+
+def _authorization_mentions_device_token(headers: dict[str, str]) -> bool:
+    """True when the Authorization header seems to carry a device token in
+    some form, read leniently: a tab or extra space after the scheme, space
+    before it, Basic base64 without padding or in the URL-safe alphabet."""
+    authorization = headers.get("authorization", "")
+    if not authorization:
+        return False
+    if _DEVICE_TOKEN_MENTION_RE.search(authorization):
+        return True
+    for part in authorization.split():
+        padded = part + "=" * (-len(part) % 4)
+        for altchars in (None, b"-_"):
+            try:
+                decoded = base64.b64decode(padded, altchars=altchars, validate=True)
+            except (ValueError, TypeError):
+                continue
+            if _DEVICE_TOKEN_MENTION_RE.search(decoded.decode("utf-8", "replace")):
+                return True
+    return False
+
+
+def _device_token_entry_check(headers: dict[str, str]) -> str | None:
+    """The check every HTTP request and WebSocket connection gets before any
+    route runs. Returns the device name for a good device token, None when
+    the request carries none; raises DeviceTokenRefused (401/429) for a bad
+    one, and for a header that mentions a device token in a form no
+    credential could be read from (fail closed: never anonymous)."""
+    device_token = _device_token_credential(headers)
+    if device_token is not None:
+        return _check_device_token_request(device_token)
+    if _request_is_operator(headers) or not _authorization_mentions_device_token(headers):
+        return None
+    _device_token_failed(
+        object_device_tokens.REASON_MALFORMED,
+        object_device_tokens.presented_hash_prefix(headers.get("authorization", "")),
+    )
+    raise DeviceTokenRefused(401)  # not reached
 
 
 def _device_token_failure_limit() -> tuple[int, int]:

@@ -92,6 +92,12 @@ checked before any route or object runs.
 - **Unknown, revoked or malformed: 401** with `code: device_token_invalid`
   and the same message for all three. The request never falls back to
   anonymous, enforcement on or off.
+- **A header that seems to carry a device token in a form no credential can
+  be read from** (a tab after `Bearer`, space before it, Basic base64
+  without padding or in the URL-safe alphabet): also 401. `ddt_` counts when
+  it starts the header or a credential in it (after a space, `:`, `=` or
+  `,`), in any case, also inside Basic's base64. A token in a cookie or the
+  query string is ignored.
 - **The token store cannot be read: 503**, never anonymous.
 - **A device token never leaves the box.** It is never looked up as a
   session and never forwarded to a configured identity source

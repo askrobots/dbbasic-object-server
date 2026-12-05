@@ -597,3 +597,32 @@ def test_an_admin_token_that_looks_like_a_device_token_is_never_admin_over_basic
     assert payload.get("auth", {}).get("method") != "admin_token"
     assert request("/admin/device-tokens", headers=basic(admin))[0] in {401, 403}
     assert request("/admin/device-tokens", headers=bearer(admin))[0] == 200
+
+
+def _b64(text, *, urlsafe=False, pad=True):
+    raw = (base64.urlsafe_b64encode if urlsafe else base64.b64encode)(text.encode()).decode()
+    return raw if pad else raw.rstrip("=")
+
+
+def test_odd_encodings_of_a_device_token_fail_closed(box, tmp_path):
+    token = issued_token("den.example.net")
+    unpadded = _b64("a:" + token, pad=False)
+    assert "=" in _b64("a:" + token)  # the case needs padding
+    urlsafe = _b64("~~~:" + token, urlsafe=True)
+    assert "-" in urlsafe or "_" in urlsafe
+    for authorization in (
+        f"Bearer\t{token}",
+        f" Bearer {token}",
+        f"Token\t{token}",
+        f"Basic {unpadded}",
+        f"Basic {urlsafe}",
+        f"Basic {token}",
+        f"Digest username=x, ddt_={token}",
+        f"Bearer\tDDT_{'q' * 32}",
+    ):
+        status, _, payload = probe([("authorization", authorization)])
+        assert status == 401, (authorization, payload)
+    assert runs(tmp_path) == 0
+    # A ddt_ in the middle of some other credential is not a device token.
+    status, _, payload = probe(bearer("sessionxddt_" + "q" * 20))
+    assert status == 200 and payload["identity"]["auth_method"] == "anonymous"
