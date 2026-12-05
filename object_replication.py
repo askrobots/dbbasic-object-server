@@ -1816,12 +1816,17 @@ def role_conflict(base_dir: Path | str) -> str | None:
         return None
     settings = follower_settings()
     if settings is not None:
-        role, refusal = adopt_role(base_dir, settings)
-        if refusal is None and role.get("role") != journal.ROLE_FOLLOWER:
+        role = stored_role(base_dir)
+        # A primary that has written nothing may become a follower (the
+        # first pull adopts it); one that has, or any other role, may not.
+        if role not in (None, journal.ROLE_FOLLOWER) and (
+                role != journal.ROLE_PRIMARY or journal.bounds(base_dir)["head_seq"] > 0):
             return (f"{FOLLOWER_OF_ENV} is set, but replication/state.json says this box is "
-                    f"{role.get('role')} and has written entries of its own; it does not "
-                    f"follow again. Unset {FOLLOWER_OF_ENV} (a promoted box), or move this "
-                    "box's data away to make it a new follower")
+                    f"{role}" + (" and has written entries of its own"
+                                 if role == journal.ROLE_PRIMARY else "")
+                    + f"; it does not follow again. Unset {FOLLOWER_OF_ENV} (a promoted box), "
+                    "or move this box's data away to make it a new follower")
+        adopt_role(base_dir, settings)
         return None
     role = stored_role(base_dir)
     if role not in (None, journal.ROLE_PRIMARY):
