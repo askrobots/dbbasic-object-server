@@ -66,6 +66,35 @@ primary fenced on its return with an exact set-aside, rejoin, a third box
 repointed, device tokens and keys across it) and a handler that writes a row
 and sends mail running exactly once per write across a promotion. (a060685)
 
+### Promotion no longer keeps half a write, re-sends mail, or names writes the new box already has
+
+A follower that lost its primary part way through one write made of
+several changes (a device-token rotation, a multi-row seed or import, a
+prune) was promoted holding only part of it: a rotation's old token revoked
+without its new one locked the device out, and the old box's set-aside
+called itself exact. Promotion now undoes the part it holds and starts
+before that write, so the old box sets the whole write aside. A follower
+promoted straight after a reseed no longer has the old box set aside writes
+it already holds; the new primary's status says which collections those are
+(`epoch_floors`), and `fence` now takes them (`--floors`). (6f24157, ba1a8af)
+
+Mail, connectors and timed transitions on a newly promoted box wait for a
+person: a "sent" mark the old box wrote may not have arrived, and the mail
+would go out twice. Check, then run `python -m object_replication
+release-reactions --base-dir <data dir> --set-aside-checked`. A box fenced
+while its daemon is sending stops at the next message. Two primaries of the
+same epoch now raise an attention item and show on `/admin/replication`
+until they are resolved, and a promoted box whose old primary's clock was
+ahead says how many seconds of its own changes' handlers will not run.
+(1004840, 3225f2d, d264592, 262ec4d)
+
+A follower whose primary says it was replaced is no longer promoted without
+`force` (that made two primaries of one epoch). `leave` refuses a fenced box,
+which it used to make a primary again. A forced `rejoin` with writes missing
+from the set-aside keeps a copy of the collections it is about to replace.
+Installing a package on a fenced box is refused before anything is written.
+(5f671c2, 5b975bb, 38984e8, 3b0f778, 92b42f1, 4ebaeaa)
+
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
 On a replication follower the daemon now does the pulling: run
