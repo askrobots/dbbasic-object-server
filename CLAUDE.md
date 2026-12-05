@@ -18,8 +18,9 @@ The doctrine stays in AGENTS.md; this is the routine.
    PYTHON=.venv/bin/python scripts/gate.sh --dry-run  # the plan only: each lane RUN or SKIP, and why
    ```
    It always runs the whole fast suite, the conformance replay, the release
-   checks and Python 3.12 (the oldest supported version, which catches newer
-   syntax). It adds the free-threaded 3.14t, Linux sandbox and replication
+   checks (including the changelog and docs-sync checks below) and Python 3.12
+   (the oldest supported version, which catches newer syntax; skipped when only
+   documentation changed). It adds the free-threaded 3.14t, Linux sandbox and replication
    harness lanes when the change touches their files (`scripts/gate_rules.tsv`).
    `--all` runs everything; use it before a release tag. Push only on
    `GATE: PASS <sha>`. Never chain a push after the tail of a log. Set `PYTHON`
@@ -41,6 +42,6 @@ The doctrine stays in AGENTS.md; this is the routine.
    - **Replication:** `scripts/test_replication.sh` runs Docker boxes on an
      internal network. With replication off, files must stay byte-identical
      and writes about as fast.
-5. **Bookkeeping the gate enforces:** every commit since the newest tag is
+5. **Bookkeeping the gate enforces** (in its release lane): every commit since the newest tag is
    cited by short hash in CHANGELOG.md (`scripts/changelog_check.py`). After a
    docs change, run `scripts/sync_app_docs.py`; `--check` must pass.

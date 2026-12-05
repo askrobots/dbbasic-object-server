@@ -9,7 +9,7 @@
 #                    --base is required)
 #   --all            run every lane (before a release tag)
 #   --with LANES     also run these optional lanes, comma-separated:
-#                    3.14t linux replication
+#                    3.14t linux replication, or 3.12 (for a docs-only change)
 #   --keep-going     run the remaining lanes after one fails
 #   --logs DIR       where the logs go (default: build/gate/<sha>/)
 #   --allow-dirty    run although the working tree has uncommitted changes
@@ -23,12 +23,15 @@
 #   fast         scripts/test_fast.sh: the whole suite, never a selection
 #   replay       pytest -m conformance tests/test_platform_differential.py
 #   3.12         scripts/test_versions.sh 3.12 (the oldest supported Python)
-#   release      scripts/release_gate.sh all
+#   release      scripts/release_gate.sh all, then scripts/changelog_check.py
+#                and scripts/sync_app_docs.py --check
 #   3.14t        scripts/test_versions.sh 3.14t (free-threaded)
 #   linux        scripts/test_linux_sandbox.sh all
 #   replication  scripts/test_replication.sh
 #
-# fast, replay, 3.12 and release always run. 3.14t, linux and replication run
+# fast, replay, 3.12 and release always run, except that 3.12 is skipped when
+# every changed path is documentation (docs/, any *.md, the app-docs seed);
+# --all or --with 3.12 runs it anyway. 3.14t, linux and replication run
 # when a changed path matches a rule in scripts/gate_rules.tsv, the one place
 # the rules are kept. CI runs Python 3.12, 3.14 and 3.14t on every push and is
 # the backstop for what is skipped here.
@@ -87,7 +90,7 @@ in_list() {   # in_list WORD LIST...
 WITH_LANES=""
 for w in $(printf '%s' "$WITH" | tr ',' ' '); do
   # shellcheck disable=SC2086
-  in_list "$w" $OPTIONAL || die "--with takes any of: $OPTIONAL (got: $w)"
+  in_list "$w" $OPTIONAL 3.12 || die "--with takes any of: $OPTIONAL 3.12 (got: $w)"
   WITH_LANES="$WITH_LANES $w"
 done
 [ -f "$RULES" ] || die "the rules file is missing: $RULES"
@@ -171,6 +174,22 @@ match_rules() {
 }
 match_rules
 
+# Documentation only: every changed path is under docs/, a Markdown file, or
+# the app-docs seed generated from them. Such a change cannot behave
+# differently on another Python, so the 3.12 lane is skipped; fast and
+# release still run, and CI still runs 3.12.
+DOCS_ONLY=0
+if [ "$NCHANGED" -gt 0 ]; then
+  DOCS_ONLY=1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+      docs/*|*.md|packages/app-docs/seed/doc_pages.tsv) ;;
+      *) DOCS_ONLY=0; break;;
+    esac
+  done < "$CHANGED"
+fi
+
 why_skipped() {
   case "$1" in
     3.14t) echo "no threading, lock, log, rotation, worker-pool, sandbox, records or journal path changed";;
@@ -186,7 +205,9 @@ more() {   # ", and N more paths" for a lane with several matches
 
 for lane in $LANES; do
   # shellcheck disable=SC2086
-  if in_list "$lane" $ALWAYS; then
+  if [ "$lane" = 3.12 ] && [ "$DOCS_ONLY" = 1 ] && [ "$ALL" != 1 ] && ! in_list "$lane" $WITH_LANES; then
+    setv "$lane" plan SKIP; setv "$lane" reason "only documentation changed (docs/, *.md, the app-docs seed); CI still runs 3.12 (--with 3.12 to run it here)"
+  elif in_list "$lane" $ALWAYS; then
     setv "$lane" plan RUN; setv "$lane" reason "always"
   elif [ "$ALL" = 1 ]; then
     setv "$lane" plan RUN; setv "$lane" reason "--all"
@@ -244,7 +265,9 @@ run_lane() {   # the lane's command; output goes to its log
   case "$1" in
     fast) cd "$SRC" && PYTHON="$PY" TEST_FAST_LOGS="$LOGS/fast" scripts/test_fast.sh;;
     replay) cd "$SRC" && TZ=UTC "$PY" -m pytest -q -p no:cacheprovider -m conformance tests/test_platform_differential.py;;
-    release) cd "$SRC" && scripts/release_gate.sh all;;
+    release) cd "$SRC" && scripts/release_gate.sh all \
+      && "$PY" scripts/changelog_check.py --repo "$SRC" \
+      && "$PY" scripts/sync_app_docs.py --check;;
     3.12|3.14t) TEST_VERSIONS_LOGS="$LOGS/versions" "$REPO/scripts/test_versions.sh" -c "$SHA" "$1";;
     linux) LINUX_SANDBOX_COMMIT="$SHA" LINUX_SANDBOX_LOGS="$LOGS/linux" "$REPO/scripts/test_linux_sandbox.sh" all;;
     replication)

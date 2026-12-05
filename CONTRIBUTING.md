@@ -170,8 +170,8 @@ lane it set out to run passed.
 |---|---|---|
 | `fast` | `scripts/test_fast.sh`: the whole suite, never a selection of tests | always |
 | `replay` | `pytest -m conformance tests/test_platform_differential.py` | always |
-| `3.12` | `scripts/test_versions.sh 3.12`, the oldest supported Python (it catches newer syntax) | always |
-| `release` | `scripts/release_gate.sh all` | always |
+| `3.12` | `scripts/test_versions.sh 3.12`, the oldest supported Python (it catches newer syntax) | always, except when only documentation changed (`docs/`, any `*.md`, the app-docs seed); `--with 3.12` runs it anyway |
+| `release` | `scripts/release_gate.sh all`, then `scripts/changelog_check.py` and `scripts/sync_app_docs.py --check` | always |
 | `3.14t` | `scripts/test_versions.sh 3.14t`, free-threaded | the change touches threads, locks, logs, rotation, the worker pool, the sandbox, records storage or the journal |
 | `linux` | `scripts/test_linux_sandbox.sh all` | the change touches the sandbox, the launcher, execution, the worker pool, the runtime or the image's entrypoint |
 | `replication` | `scripts/test_replication.sh` | the change touches `object_replication*`, `object_records.py`, `object_record_changes.py`, `object_device_tokens.py`, `object_daemon.py`, `object_packages.py`, `object_backup.py`, `tests/replication_harness/` or `scripts/test_replication.sh` |

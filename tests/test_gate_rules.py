@@ -145,6 +145,23 @@ def test_ordinary_paths_get_only_the_always_lanes():
         assert found[lane][0] == "SKIP" and len(found[lane][1]) > 10   # a skip always says why
 
 
+def test_a_docs_only_change_skips_the_old_python_lane():
+    docs = ["README.md", "CHANGELOG.md", "docs/README.md", "packages/app-docs/seed/doc_pages.tsv"]
+    found = plan(docs)
+    assert {lane for lane, (what, _) in found.items() if what == "RUN"} == ALWAYS - {"3.12"}
+    assert found["3.12"][0] == "SKIP" and "documentation" in found["3.12"][1]
+    # One code path among the docs brings it back; so do --with 3.12 and --all.
+    assert "3.12" in lanes(docs + ["object_money.py"])
+    assert "3.12" in lanes(docs, "--with", "3.12")
+    assert "3.12" in lanes(docs, "--all")
+
+
+def test_a_markdown_name_outside_docs_still_counts_as_docs_but_a_lookalike_does_not():
+    assert "3.12" not in lanes(["packages/app-notes/README.md"])
+    assert "3.12" in lanes(["docs_helper.py"])
+    assert "3.12" in lanes(["packages/app-docs/seed/other.tsv"])
+
+
 def test_every_existing_file_with_no_rule_gets_only_the_always_lanes():
     # All unmatched files in one call: none of them may turn a lane on.
     unmatched = [f for f in repo_files() if not lanes_by_table(f)]
@@ -208,10 +225,10 @@ def test_a_change_to_the_gate_ci_packaging_or_runners_runs_everything(path):
 
 
 def test_optional_lanes_need_asking_for():
-    assert "linux" not in lanes(["README.md"])
-    assert lanes(["README.md"], "--with", "3.14t") == ALWAYS | {"3.14t"}
-    assert lanes(["README.md"], "--with", "3.14t,linux") == ALWAYS | {"3.14t", "linux"}
-    assert lanes(["README.md"], "--all") == EVERYTHING
+    assert "linux" not in lanes(["object_money.py"])
+    assert lanes(["object_money.py"], "--with", "3.14t") == ALWAYS | {"3.14t"}
+    assert lanes(["object_money.py"], "--with", "3.14t,linux") == ALWAYS | {"3.14t", "linux"}
+    assert lanes(["object_money.py"], "--all") == EVERYTHING
 
 
 def test_the_reason_names_the_path_and_the_rule():
@@ -228,7 +245,7 @@ def test_a_deleted_or_new_path_still_matches_by_name():
 
 
 def test_bad_arguments_are_refused():
-    for args in (["--with", "fast"], ["--with", "3.12"], ["--nope"]):
+    for args in (["--with", "fast"], ["--with", "release"], ["--with", "3.10"], ["--nope"]):
         done = subprocess.run(["bash", str(GATE), "--paths-from", "-", *args],
                               input="README.md\n", capture_output=True, text=True, timeout=60)
         assert done.returncode == 2, args
@@ -350,6 +367,10 @@ def test_a_run_lists_every_lane_and_passes(repo):
     assert f"stub test_versions.sh -c {full} 3.14t" in (logs / "3.14t.log").read_text()
     assert "stub test_replication.sh H0" in (logs / "replication.log").read_text()
     assert "-m conformance tests/test_platform_differential.py" in (logs / "replay.log").read_text()
+    release = (logs / "release.log").read_text()
+    assert "stub release_gate.sh all" in release
+    assert "scripts/changelog_check.py --repo" in release
+    assert "scripts/sync_app_docs.py --check" in release
 
 
 def test_a_failure_stops_the_run_and_fails_the_gate(repo, tmp_path):
@@ -368,10 +389,12 @@ def test_keep_going_runs_the_rest(repo):
     sha = change(repo, "object_records.py")
     done = gate(repo, "--base", first, "--keep-going", fail="python-stub test_replication.sh")
     assert done.returncode == 1
-    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: replay replication)")
+    # The release lane runs the changelog and docs checks with Python, so the
+    # failing Python fails it too.
+    assert done.stdout.rstrip().endswith(f"GATE: FAIL {sha} (lanes: replay release replication)")
     assert "NOT-RUN" not in done.stdout
     assert re.search(r"^replay\s+RUN\s+FAIL\s+7\s", done.stdout, re.M)
-    assert re.search(r"^release\s+RUN\s+PASS\s+0\s", done.stdout, re.M)
+    assert re.search(r"^3\.12\s+RUN\s+PASS\s+0\s", done.stdout, re.M)
 
 
 def test_an_older_commit_is_gated_from_a_clean_clone(repo):
