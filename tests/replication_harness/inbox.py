@@ -593,8 +593,14 @@ def cmd_restore_schema(args):
 def cmd_reseed(args):
     import object_replication
 
-    object_replication.request_reseed(DATA)
-    return {"ok": True}
+    # The daemon holds the pull lock while it pulls: busy means ask again.
+    for _attempt in range(100):
+        try:
+            object_replication.request_reseed(DATA)
+            return {"ok": True}
+        except object_replication.FollowerBusyError:
+            time.sleep(0.1)
+    return {"ok": False, "error": "the pull lock stayed busy"}
 
 
 def cmd_key_call(args):
