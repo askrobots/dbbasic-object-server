@@ -20318,12 +20318,15 @@ def _check_replication_settings() -> str | None:
         # The environment seeds the role once; state.json is the authority
         # after (object_replication_journal.adopt_follower_role).
         try:
-            role = object_replication_journal.adopt_follower_role(_data_dir(), follower.primary)
+            role, refusal = object_replication.adopt_role(_data_dir(), follower)
         except object_replication_journal.ReplicationError as exc:
             print(f"[dbbasic] replication: could not record the follower role ({exc})",
                   file=sys.stderr)
         else:
-            if role.get("role") != object_replication_journal.ROLE_FOLLOWER:
+            if refusal is not None:
+                print(f"[dbbasic] replication WARNING: not a follower yet: {refusal}",
+                      file=sys.stderr)
+            elif role.get("role") != object_replication_journal.ROLE_FOLLOWER:
                 print(f"[dbbasic] replication WARNING: {object_replication.FOLLOWER_OF_ENV} is "
                       f"set but replication/state.json says this box is {role.get('role')}; "
                       "it keeps that role and does not pull", file=sys.stderr)

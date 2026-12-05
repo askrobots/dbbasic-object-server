@@ -92,6 +92,7 @@ except ImportError:  # pragma: no cover
 FOLLOWER_OF_ENV = "DBBASIC_FOLLOWER_OF"
 FOLLOWER_KEY_FILE_ENV = "DBBASIC_FOLLOWER_KEY_FILE"
 ALLOW_HTTP_ENV = "DBBASIC_REPLICATION_ALLOW_HTTP"
+REPLACE_LOCAL_DATA_ENV = "DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA"
 FOLLOWER_FILE = "follower.json"
 PULL_LOCK_FILE = "follower.lock"
 FOLLOWER_FORMAT = 1
@@ -216,6 +217,54 @@ def refuse_follower_write(stream: str) -> None:
 def follows(stream: str) -> bool:
     """True when ``stream`` is read-only here because this box follows it."""
     return bool(os.environ.get(FOLLOWER_OF_ENV)) and journal.is_replicated(stream)
+
+
+def _replace_local_data_allowed(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return str(source.get(REPLACE_LOCAL_DATA_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on"}
+
+
+def local_data_streams(base_dir: Path | str, streams: Iterable[str]) -> list[str]:
+    """The followed streams that already hold rows on this box's disk. A
+    stream whose file cannot be read counts as holding rows (fail closed:
+    the first reseed would replace it)."""
+    import object_device_tokens
+    import object_records
+
+    held = []
+    for stream in sorted(streams):
+        try:
+            if stream == journal.DEVICE_TOKENS_STREAM:
+                rows = object_device_tokens.read_rows(base_dir=base_dir)
+            else:
+                path = object_records.collection_records_file(stream, base_dir=base_dir)
+                rows = (object_records._read_collection_records(stream, base_dir=base_dir)
+                        if path.exists() else [])
+        except (OSError, ValueError):
+            rows = [None]
+        if rows:
+            held.append(stream)
+    return held
+
+
+def adopt_role(base_dir: Path | str, settings: FollowerSettings) -> tuple[dict[str, Any], str | None]:
+    """journal.adopt_follower_role, guarded: a box that is not yet a follower
+    and already holds rows in a followed collection is not made one, because
+    the first reseed replaces every followed collection with the primary's
+    copy. Returns (state.json, refusal); with a refusal nothing changed.
+    DBBASIC_FOLLOWER_REPLACE_LOCAL_DATA=1 says the local rows may go."""
+    current = journal.read_state(base_dir)
+    if (current is None or current.get("role") != journal.ROLE_FOLLOWER) \
+            and not _replace_local_data_allowed():
+        held = local_data_streams(base_dir, settings.streams)
+        if held:
+            return dict(current or {}), (
+                f"{', '.join(held)} already hold rows on this box, and following "
+                f"{settings.primary} would replace them with the primary's copy; nothing "
+                f"was replaced. Move this box's data away, or set {REPLACE_LOCAL_DATA_ENV}=1 "
+                "to let the first reseed replace it")
+    return journal.adopt_follower_role(base_dir, settings.primary), None
 
 
 # --- follower.json ---------------------------------------------------------------------
@@ -644,14 +693,18 @@ def _record_divergence(base_dir: Path | str, state: dict[str, Any],
     state.update(state=STATE_DIVERGED, divergence=divergence,
                  last_error=f"diverged at entry {divergence.get('seq')}")
     _save(base_dir, state)
+    _ops_event(base_dir, {"event": "follower_diverged",
+                          **{("entry_kind" if name == "kind" else name): value
+                             for name, value in divergence.items()}})
+
+
+def _ops_event(base_dir: Path | str, details: dict[str, Any]) -> None:
+    """One ops-log row (best effort: follower.json already says it)."""
     try:
         import object_ops_log
 
-        details = {"event": "follower_diverged",
-                   **{("entry_kind" if name == "kind" else name): value
-                      for name, value in divergence.items()}}
         object_ops_log.append_event(object_ops_log.REPLICATION, details, base_dir=base_dir)
-    except Exception:  # noqa: BLE001 - follower.json already says it
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -774,10 +827,17 @@ def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
                  transport: Transport | None, now: float | None, force: bool,
                  roots: Iterable[Path] | None, max_pages: int) -> dict[str, Any]:
     moment = time.time() if now is None else now
-    role = journal.adopt_follower_role(base_dir, settings.primary)
+    role, refusal = adopt_role(base_dir, settings)
     state = _load(base_dir, settings.primary)
     summary = {"state": state["state"], "applied": 0, "seq": state["seq"], "reseeded": False,
                "waited": False, "busy": False}
+    if refusal is not None:
+        if state.get("last_error") != refusal:
+            _ops_event(base_dir, {"event": "follower_refused_local_data", "error": refusal})
+        state.update(state=STATE_MISCONFIGURED, last_error=refusal)
+        _save(base_dir, state)
+        summary["state"] = state["state"]
+        return summary
     if role.get("role") != journal.ROLE_FOLLOWER:
         state.update(state=STATE_MISCONFIGURED,
                      last_error=f"replication/state.json says this box is {role.get('role')}; "
