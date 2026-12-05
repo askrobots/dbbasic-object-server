@@ -171,6 +171,28 @@ def test_create_collection_record_applies_schema_defaults_and_allows_extra_field
     }
 
 
+def test_a_read_only_field_takes_its_schema_default_but_a_client_cannot_set_it(tmp_path):
+    """read_only stops the client, not the server's own default (ledger dns-1)."""
+    data_dir = tmp_path / "data"
+    write_schema(
+        data_dir,
+        "names",
+        [
+            {"name": "id"},
+            {"name": "state", "type": "enum", "enum": ["new", "live"],
+             "default": "new", "read_only": True},
+        ],
+    )
+
+    record = object_records.create_collection_record(
+        "names", {"id": "n1"}, base_dir=data_dir, roots=[])
+    assert record["state"] == "new"
+
+    with pytest.raises(ValueError):
+        object_records.create_collection_record(
+            "names", {"id": "n2", "state": "live"}, base_dir=data_dir, roots=[])
+
+
 @pytest.mark.parametrize(
     ("payload", "message"),
     [

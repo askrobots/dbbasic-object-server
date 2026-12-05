@@ -5378,7 +5378,11 @@ def _apply_schema_defaults(
         name = field["name"]
         if name in clean and clean[name] != "":
             continue
-        if _is_computed_or_read_only(field):
+        # A read_only field still takes its schema default: read_only stops
+        # the CLIENT from setting the value, and the default is the server's
+        # own value (a new dns_names row starts in state "new"). Only a
+        # computed field is skipped, because its formula fills it.
+        if _is_computed_field(field):
             continue
         if "default" not in field:
             continue
