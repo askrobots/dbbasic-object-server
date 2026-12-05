@@ -20,6 +20,15 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### The server now needs Python 3.12 or newer
+
+Python 3.10, 3.11 and 3.13 are no longer supported or tested; the versions we
+test are 3.12, 3.14 and the free-threaded 3.14t. If you run the Docker image
+nothing changes, because it already ships Python 3.14. If you installed on a
+bare Ubuntu 24.04 machine as `docs/single-vm-deployment.md` describes, its own
+Python (3.12) still works. An older machine needs a newer Python before the
+next upgrade. (e387852)
+
 ### The docs say which permission a routed page needs
 
 A page served through a site route checks `execute` for GET and POST,
