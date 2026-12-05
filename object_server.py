@@ -20373,6 +20373,17 @@ def _check_replication_settings() -> str | None:
     for warning in _replication_settings_warnings():
         _LOG.warning(warning)
         print(f"[dbbasic] replication WARNING: {warning}", file=sys.stderr)
+    try:
+        conflict = object_replication.role_conflict(_data_dir())
+    except object_replication_journal.ReplicationError as exc:
+        conflict = f"replication/state.json cannot be read or written ({exc})"
+    if conflict is not None:
+        # The environment and state.json disagree about what this box is
+        # (object_replication.role_conflict): fail closed, as the daemon does.
+        refusal = f"Refusing to start: {conflict}"
+        _LOG.error(refusal)
+        print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
+        return refusal
     if follower is not None:
         # The environment seeds the role once; state.json is the authority
         # after (object_replication_journal.adopt_follower_role).

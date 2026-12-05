@@ -2370,6 +2370,8 @@ class DaemonLoop:
         # (caught up, nothing new) runs the digest pass.
         self.digest_after_catch_up = False
         self.last_pull_state: str | None = None
+        # Why the daemon is held (object_replication.daemon_mode), once logged.
+        self.held: str | None = None
 
 
 def follower_banner(primary: str) -> str:
@@ -2382,29 +2384,58 @@ def _digest_interval() -> int:
     return max(1, _env_int(REPLICATION_DIGEST_INTERVAL_ENV, _DEFAULT_REPLICATION_DIGEST_INTERVAL))
 
 
-def _follower_settings_or_exit():
+def _follower_settings_or_exit(base_dir):
     """object_replication.follower_settings for this box at start, or None
     (not a follower). A follower setting that is wrong stops the daemon,
     named, as journal.settings does."""
     import object_replication
 
     try:
-        return object_replication.follower_settings()
+        settings = object_replication.follower_settings()
+        conflict = object_replication.role_conflict(base_dir)
     except object_replication_journal.ReplicationConfigError as exc:
         print(f"Refusing to start: {exc}", file=sys.stderr)
         raise SystemExit(2)
+    except object_replication_journal.ReplicationError as exc:
+        print(f"Refusing to start: replication/state.json cannot be read or written ({exc})",
+              file=sys.stderr)
+        raise SystemExit(2)
+    if conflict is not None:
+        # The environment and state.json disagree about what this box is.
+        # Either way round, running would be wrong: fail closed, named.
+        print(f"Refusing to start: {conflict}", file=sys.stderr)
+        raise SystemExit(2)
+    return settings
 
 
 def run_passes(base_dir, runtime, loop: DaemonLoop, *, follower: bool | None = None) -> float:
     """One poll: the heartbeat, then a follower's passes or every pass.
-    Returns the moment the passes ended (main sleeps from it)."""
-    if follower is None:
-        import object_replication
+    Returns the moment the passes ended (main sleeps from it).
 
-        follower = object_replication.configured()
+    ``follower`` is what the environment says (DBBASIC_FOLLOWER_OF; read
+    when None). replication/state.json is read too, every poll (one stat):
+    when the two disagree (state.json says follower or fenced and the
+    environment does not, or the other way round) the daemon is HELD -- the
+    heartbeat and the rate-limit cleanup only, no reaction and no pull --
+    and says why once. So a box that becomes a follower while this runs
+    stops reacting at the next poll (object_replication.daemon_mode)."""
+    import object_replication
+
+    mode, why = object_replication.daemon_mode(base_dir, follower_env=follower)
     _beat(base_dir)
-    if not follower:
+    if mode == object_replication.MODE_PRIMARY:
+        loop.held = None
         return _primary_passes(base_dir, runtime, loop)
+    if mode == object_replication.MODE_HELD:
+        if loop.held != why:
+            log(f"Replication: no reaction and no pull runs here: {why}", 'ERROR')
+            loop.held = why
+        try:
+            cleanup_ratelimit(base_dir=base_dir)
+        except Exception as e:
+            log(f"Cleanup error: {e}", 'ERROR')
+        return time.time()
+    loop.held = None
     try:
         pulled = process_follower_pull(base_dir=base_dir, loop=loop)
     except Exception as e:
@@ -2492,7 +2523,10 @@ def process_follower_digest(*, base_dir: Path | str = "data", loop: DaemonLoop,
     if result.get("busy"):
         loop.last_digest = 0.0
         return result
-    loop.digest_after_catch_up = False
+    # A pass that compared nothing (every stream skipped, or no digest to
+    # be had) is not a digest: the next idle pass tries again (at most every
+    # 30 s), rather than the next timer in five minutes.
+    loop.digest_after_catch_up = not (result.get("compared") or result.get("diverged"))
     if result.get("diverged"):
         divergence = result["diverged"]
         log(f"Replication: the digest of {divergence.get('stream')} differs from the "
@@ -2573,7 +2607,7 @@ def main():
         print(f"Refusing to start: {_exc}", file=sys.stderr)
         raise SystemExit(2)
 
-    follower = _follower_settings_or_exit()
+    follower = _follower_settings_or_exit(base_dir)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)

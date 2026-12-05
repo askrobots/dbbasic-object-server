@@ -746,15 +746,19 @@ def rows_for(identity: Mapping[str, Any] | None, *, base_dir: Path | str,
 # Bounded: one row per item id, removed when the condition clears.
 
 SYSTEM_ITEM_ACTOR = "daemon:attention"
+SYSTEM_ITEM_WRITTEN = "written"
+SYSTEM_ITEM_UNCHANGED = "unchanged"
+SYSTEM_ITEM_ABSENT = "absent"
 SYSTEM_ITEM_GROUP = "System"
 
 
 def put_system_item(item_id: str, *, label: str, detail: str, path: str,
-                    severity: str = "urgent", base_dir: Path | str) -> bool:
-    """Raise (or restate) one system attention item. Returns True when a
-    row was written, False when it already said exactly this or there is no
-    attention_counts collection here (app-nav not installed). Raises what
-    the write raises (the caller decides; the follower's caller swallows)."""
+                    severity: str = "urgent", base_dir: Path | str) -> str:
+    """Raise (or restate) one system attention item. Returns
+    SYSTEM_ITEM_WRITTEN, SYSTEM_ITEM_UNCHANGED (it already said exactly
+    this) or SYSTEM_ITEM_ABSENT (no attention_counts collection here:
+    app-nav not installed, so nothing could be written). Raises what the
+    write raises (the caller decides; the follower's caller swallows)."""
     row = {"source_id": item_id, "label": label[:60], "path": path[:200], "nav_id": "",
            "group": SYSTEM_ITEM_GROUP, "severity": severity, "count": "1",
            "detail": detail[:200], "error": ""}
@@ -765,9 +769,9 @@ def put_system_item(item_id: str, *, label: str, detail: str, path: str,
         live = None
     except (object_collections.CollectionNotFoundError,
             object_collections.InvalidCollectionNameError):
-        return False
+        return SYSTEM_ITEM_ABSENT
     if live is not None and all(_text(live.get(name)) == value for name, value in row.items()):
-        return False
+        return SYSTEM_ITEM_UNCHANGED
     row["computed_at"] = datetime.now(timezone.utc).isoformat()
     if live is None:
         object_records.create_collection_record(COUNTS_COLLECTION, {"id": item_id, **row},
@@ -776,7 +780,7 @@ def put_system_item(item_id: str, *, label: str, detail: str, path: str,
         object_records.update_collection_record(COUNTS_COLLECTION, item_id, row,
                                                 base_dir=base_dir, actor=SYSTEM_ITEM_ACTOR,
                                                 preserve_read_only=True)
-    return True
+    return SYSTEM_ITEM_WRITTEN
 
 
 def remove_system_item(item_id: str, *, base_dir: Path | str) -> bool:

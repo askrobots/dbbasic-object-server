@@ -499,15 +499,28 @@ def follower_status(base_dir: Path | str, *, now: float | None = None) -> dict[s
 def request_reseed(base_dir: Path | str) -> dict[str, Any]:
     """A person has looked at a divergence (or installed the right package
     after a schema mismatch): clear it, and make the next pull reseed. The
-    divergence stays in the ops log."""
+    divergence stays in the ops log.
+
+    Under the pull lock: a pull or digest pass running now would save the
+    follower.json it loaded before this, and the request would be lost
+    without a word. While one runs this raises FollowerBusyError (a route
+    answers 409, try again)."""
     settings = follower_settings()
     if settings is None:
         raise journal.ReplicationConfigError(f"this box is not a follower ({FOLLOWER_OF_ENV})")
-    state = _load(base_dir, settings.primary)
-    state.update(state=STATE_RESEEDING, reseed_started=False, divergence=None,
-                 next_attempt_at=None, failures=0)
-    _save(base_dir, state)
-    return state
+    with _pull_lock(base_dir) as mine:
+        if not mine:
+            raise FollowerBusyError("a pull or digest pass is running on this follower; "
+                                    "ask again in a moment")
+        state = _load(base_dir, settings.primary)
+        state.update(state=STATE_RESEEDING, reseed_started=False, divergence=None,
+                     next_attempt_at=None, failures=0)
+        _save(base_dir, state)
+        return state
+
+
+class FollowerBusyError(journal.ReplicationError):
+    """Another pull or digest pass holds this follower's pull lock."""
 
 
 # --- the key and the transport -----------------------------------------------------------
@@ -1038,8 +1051,15 @@ def _error_code(payload: Any) -> str:
         for key in ("code", "error"):
             value = payload.get(key)
             if isinstance(value, str):
-                return value[:80]
+                return _printable(value, 80)
     return ""
+
+
+def _printable(text: str, limit: int) -> str:
+    """Text from the primary, made safe for a log line or a status field:
+    no control character (a newline would let it write a line of its own
+    into the daemon's log), at most ``limit`` characters."""
+    return _CONTROL_RE.sub("?", text[:limit])
 
 
 def _refusal(answer: Answer) -> _Stop:
@@ -1058,7 +1078,7 @@ def _refusal(answer: Answer) -> _Stop:
         named = named if isinstance(named, str) else None
         return _Stop(STATE_NOT_PRIMARY,
                      "the configured primary is not the primary"
-                     + (f"; it names {named[:200]}" if named else ""))
+                     + (f"; it names {_printable(named, 200)}" if named else ""))
     if answer.status in (502, 503, 504):
         return _Stop(STATE_UNREACHABLE, f"the primary is unavailable ({answer.status})")
     return _Stop(STATE_REJECTED, f"the primary answered {answer.status} {code}".strip())
@@ -1456,6 +1476,8 @@ def _check_snapshot(snap: Any, stream: str) -> tuple[int, int, str, list[str], l
 # entries, and running them here too would do each twice.
 
 DIGEST_MAX_BYTES = 1024 * 1024
+# How far the digest pass pulls forward to reach the primary's digest.
+DIGEST_PULL_PAGES = 20
 DIGEST_MAX_TOKENS = 100_000
 
 
@@ -1548,6 +1570,21 @@ def _digest_locked(base_dir: Path | str, settings: FollowerSettings, result: dic
         result["error"] = (f"not compared: the primary is at epoch {payload['epoch']}, this "
                            f"follower at {state['epoch']}")
         return result
+    newest = max(collections[stream]["seq"] for stream in streams)
+    if newest > int(state["seq"]):
+        # A digest's seq is the primary's whole-journal head, so any write
+        # to any stream since the last pull put every stream "ahead" and a
+        # busy primary was never compared. Pull forward to it now, under
+        # the lock already held: then each stream not written after the
+        # digest was taken (applied_seqs) is exactly the copy it describes.
+        pulled = _pull_locked(base_dir, settings, transport=call, now=moment, force=False,
+                              roots=roots, max_pages=DIGEST_PULL_PAGES)
+        result["pulled"] = pulled.get("applied", 0)
+        state = _load(base_dir, settings.primary)
+        result["state"] = state["state"]
+        if state["state"] != STATE_OK:
+            result["error"] = f"not compared: the pull before it ended {state['state']}"
+            return result
     cursor = int(state["seq"])
     floors, applied = state.get("floors") or {}, state.get("applied_seqs") or {}
     skipped: dict[str, str] = result["skipped"]
@@ -1608,9 +1645,11 @@ def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str,
     lag_entries = (max(0, int(head) - int(seq))
                    if _is_int(head) and _is_int(seq) else None)
     caught_up = _parse_utc(state.get("caught_up_at"))
-    if lag_entries == 0:
+    if lag_entries == 0 and state.get("state") == STATE_OK:
         lag_seconds: int | None = 0
     else:
+        # Not ok (unreachable, diverged ...): the head it last saw is stale,
+        # so the lag is how long since it was last caught up, and it grows.
         lag_seconds = None if caught_up is None else max(0, int(moment - caught_up))
     last_ok = _parse_utc(state.get("last_ok_at"))
     next_at = state.get("next_attempt_at")
@@ -1676,12 +1715,118 @@ def sync_attention(base_dir: Path | str) -> str | None:
             return None
         if item is None:
             changed = object_attention.remove_system_item(ATTENTION_ITEM_ID, base_dir=base_dir)
-            outcome = "cleared"
-        else:
-            changed = object_attention.put_system_item(ATTENTION_ITEM_ID, base_dir=base_dir,
-                                                       **item)
-            outcome = "raised"
+            _ATTENTION_SYNCED[key] = signature
+            return "cleared" if changed else None
+        written = object_attention.put_system_item(ATTENTION_ITEM_ID, base_dir=base_dir, **item)
+        if written == object_attention.SYSTEM_ITEM_ABSENT:
+            # No attention_counts here (app-nav not installed): not cached,
+            # so the item appears once it is.
+            return None
         _ATTENTION_SYNCED[key] = signature
-        return outcome if changed else None
+        return "raised" if written == object_attention.SYSTEM_ITEM_WRITTEN else None
     except Exception:  # noqa: BLE001 - the third place; the other two hold it
         return None
+
+
+# --- which role the daemon (and the server) act in --------------------------------------
+#
+# The environment says what this box should be; replication/state.json says
+# what it is. A daemon that trusted the environment alone ran every reaction
+# on a box whose state.json said follower (DBBASIC_FOLLOWER_OF set for the
+# server only): the scheduler, handlers, rollups and the mail outbox, whose
+# write-back the journal then refused, so the same mail went out every poll.
+# Both are read, and a disagreement runs no reaction.
+
+MODE_PRIMARY = "primary"
+MODE_FOLLOWER = "follower"
+MODE_HELD = "held"
+ROLE_UNREADABLE = "unreadable"
+_ROLE_CACHE: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
+
+
+def stored_role(base_dir: Path | str) -> str | None:
+    """The role replication/state.json names, None when there is no state
+    file (a primary that has written nothing), or ROLE_UNREADABLE. One stat
+    per call; the file is read again only when it changed."""
+    path = journal.replication_dir(base_dir) / journal.STATE_FILE
+    try:
+        info = os.stat(path)
+        signature: tuple[int, int, int] | None = (info.st_mtime_ns, info.st_size, info.st_ino)
+    except FileNotFoundError:
+        signature = None
+    except OSError:
+        return ROLE_UNREADABLE
+    cached = _ROLE_CACHE.get(str(path))
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    if signature is None:
+        role = None
+    else:
+        try:
+            state = journal.read_state(base_dir)
+            role = str(state.get("role") or ROLE_UNREADABLE) if state else None
+        except Exception:  # noqa: BLE001 - fail closed: not known to be a primary
+            role = ROLE_UNREADABLE
+    _ROLE_CACHE[str(path)] = (signature, role)
+    return role
+
+
+def daemon_mode(base_dir: Path | str, *,
+                follower_env: bool | None = None) -> tuple[str, str | None]:
+    """(MODE_PRIMARY | MODE_FOLLOWER | MODE_HELD, why). Held means: run no
+    reaction and no pull, because the environment and state.json disagree.
+    With replication off nothing is read: primary, as always.
+
+    DBBASIC_FOLLOWER_OF set: follower, unless state.json names a role
+    other than follower that the pull cannot take over (an empty primary's
+    state is adopted by the first pull; anything else ends the pull
+    ``misconfigured``, which is no reaction either). Unset: primary only
+    while state.json says primary (or does not exist)."""
+    if not journal.enabled():
+        return MODE_PRIMARY, None
+    env = configured() if follower_env is None else follower_env
+    role = stored_role(base_dir)
+    if env:
+        if role in (None, journal.ROLE_PRIMARY, journal.ROLE_FOLLOWER):
+            return MODE_FOLLOWER, None
+        return MODE_HELD, (f"{FOLLOWER_OF_ENV} is set but replication/state.json says this "
+                           f"box is {role}")
+    if role in (None, journal.ROLE_PRIMARY):
+        return MODE_PRIMARY, None
+    return MODE_HELD, (f"replication/state.json says this box is {role} but "
+                       f"{FOLLOWER_OF_ENV} is not set")
+
+
+def role_conflict(base_dir: Path | str) -> str | None:
+    """At start (the server and the daemon): why this process must not run,
+    or None. Fail closed both ways:
+
+    * state.json says follower (or fenced, or cannot be read) and
+      DBBASIC_FOLLOWER_OF is not set: run as a primary, this box would take
+      writes and run every reaction its primary already ran;
+    * DBBASIC_FOLLOWER_OF is set and state.json names a role it cannot take
+      (a primary that has written entries, a fenced box): a promoted box
+      whose environment still says follower must not quietly stop taking
+      writes, nor pull from its old primary. Unset the variable after a
+      promotion (phase 6 says so in its runbook).
+
+    May write state.json (adopt_role, as the server always has at start).
+    Raises ReplicationConfigError for settings that do not parse."""
+    if not journal.enabled():
+        return None
+    settings = follower_settings()
+    if settings is not None:
+        role, refusal = adopt_role(base_dir, settings)
+        if refusal is None and role.get("role") != journal.ROLE_FOLLOWER:
+            return (f"{FOLLOWER_OF_ENV} is set, but replication/state.json says this box is "
+                    f"{role.get('role')} and has written entries of its own; it does not "
+                    f"follow again. Unset {FOLLOWER_OF_ENV} (a promoted box), or move this "
+                    "box's data away to make it a new follower")
+        return None
+    role = stored_role(base_dir)
+    if role not in (None, journal.ROLE_PRIMARY):
+        return (f"replication/state.json says this box is {role}, but {FOLLOWER_OF_ENV} is "
+                f"not set: as a primary it would take writes and run every reaction its "
+                f"primary already ran. Set {FOLLOWER_OF_ENV} and {FOLLOWER_KEY_FILE_ENV} to "
+                "the primary it follows")
+    return None
