@@ -10,7 +10,7 @@ only writes it takes are the primary's entries, stored by ``pull_once``.
 Without DBBASIC_FOLLOWER_OF nothing here runs, nothing is read or written,
 and ``refuse_follower_write`` costs one environment lookup.
 
-What is here (phase 4 of the replication plan):
+What is here (phases 4 and 5 of the replication plan):
 
   * ``pull_once(base_dir)``: one pull. A plain function the daemon will call
     on a timer and that tests and the harness step by hand. Seeds from
@@ -24,6 +24,12 @@ What is here (phase 4 of the replication plan):
     update) arrive as entries of their own. Each row is stored only when its
     current rev is the entry's ``before_rev``; at ``after_rev`` it is already
     there; anything else is a divergence and nothing is written.
+  * ``digest_once(base_dir)``: compare each followed stream's digest with
+    the primary's, for a stream whose copy here is exactly the one the
+    primary's digest describes. A difference is a divergence, even for a row
+    no entry ever touches (a hand edit, a bad disk). The daemon runs it.
+  * ``admin_status`` (GET /admin/replication, /admin/ops) and
+    ``sync_attention`` (one attention item while a divergence stands).
   * ``refuse_follower_write(stream)``: the read-only choke point, called
     beside every ``_refuse_write_in_check`` in object_records, by compaction,
     by a package's seed copy, by the token store's issue/revoke, and by the
@@ -327,7 +333,10 @@ def _fresh_state(primary: str | None) -> dict[str, Any]:
             "chain": "", "floors": {}, "state": STATE_RESEEDING, "reseeds": 0,
             "reseed_started": False, "failures": 0, "next_attempt_at": None,
             "last_ok_at": None, "last_applied_at": None, "last_attempt_at": None,
-            "divergence": None, "last_error": None}
+            "divergence": None, "last_error": None,
+            # Phase 5: what the ops page and the digest pass read.
+            "primary_head_seq": None, "caught_up_at": None, "applied_seqs": {},
+            "last_digest_at": None, "last_digest": None}
 
 
 def read_follower_state(base_dir: Path | str) -> dict[str, Any] | None:
@@ -347,10 +356,13 @@ def _load(base_dir: Path | str, primary: str) -> dict[str, Any]:
     merged = {**_fresh_state(primary), **state}
     if not isinstance(merged.get("floors"), dict):
         merged["floors"] = {}
+    if not isinstance(merged.get("applied_seqs"), dict):
+        merged["applied_seqs"] = {}
     if merged.get("primary") != primary:
         # Pointed at another primary: its history is not this one's.
         merged.update(primary=primary, seq=None, chain="", floors={}, epoch=0,
-                      state=STATE_RESEEDING, reseed_started=False, divergence=None)
+                      state=STATE_RESEEDING, reseed_started=False, divergence=None,
+                      applied_seqs={}, primary_head_seq=None, caught_up_at=None)
     return merged
 
 
@@ -1071,7 +1083,9 @@ def pull_once(base_dir: Path | str, *, transport: Transport | None = None,
     """One pull: reseed if there is no position, then page through the
     primary's changes until it says there is no more (or ``max_pages``).
 
-    Returns {"state", "applied", "seq", "reseeded", "waited", "busy"}. Does
+    Returns {"state", "applied", "seq", "reseeded", "waited", "busy",
+    "more"}; ``more`` is True when ``max_pages`` ran out while the primary
+    still said has_more (the daemon's pull pass then asks again). Does
     nothing (``waited``) while the backoff says to wait, unless ``force``;
     nothing (``busy``) while another pull runs; nothing while stopped
     (diverged, schema_mismatch) until request_reseed. Never raises once this
@@ -1086,13 +1100,13 @@ def pull_once(base_dir: Path | str, *, transport: Transport | None = None,
             if not mine:
                 state = read_follower_state(base_dir) or {}
                 return {"state": state.get("state"), "applied": 0, "seq": state.get("seq"),
-                        "reseeded": False, "waited": False, "busy": True}
+                        "reseeded": False, "waited": False, "busy": True, "more": False}
             return _pull_locked(base_dir, settings, transport=transport, now=moment,
                                 force=force, roots=roots, max_pages=max_pages)
     except Exception as exc:  # noqa: BLE001 - outside the pages: the box's own state
         state = _load(base_dir, settings.primary)
         summary = {"state": state["state"], "applied": 0, "seq": state["seq"],
-                   "reseeded": False, "waited": False, "busy": False}
+                   "reseeded": False, "waited": False, "busy": False, "more": False}
         try:
             return _finish(base_dir, state, summary, _unexpected(exc), moment)
         except Exception:  # noqa: BLE001 - follower.json cannot be written either
@@ -1114,7 +1128,7 @@ def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
     role, refusal = adopt_role(base_dir, settings)
     state = _load(base_dir, settings.primary)
     summary = {"state": state["state"], "applied": 0, "seq": state["seq"], "reseeded": False,
-               "waited": False, "busy": False}
+               "waited": False, "busy": False, "more": False}
     if refusal is not None:
         if state.get("last_error") != refusal:
             _ops_event(base_dir, {"event": "follower_refused_local_data", "error": refusal})
@@ -1162,6 +1176,10 @@ def _pull_locked(base_dir: Path | str, settings: FollowerSettings, *,
                 continue
             if not more:
                 break
+        else:
+            # max_pages used up with the primary still saying has_more: the
+            # caller (the daemon's pull pass) asks again at once.
+            summary["more"] = True
     except _Stop as exc:
         stop = exc
     except Unreachable as exc:
@@ -1187,6 +1205,8 @@ def _finish(base_dir: Path | str, state: dict[str, Any], summary: dict[str, Any]
     if stop is None:
         state.update(state=STATE_OK, failures=0, next_attempt_at=None, last_error=None,
                      last_ok_at=_utc(time.time()))
+        if not summary.get("more"):
+            state["caught_up_at"] = state["last_ok_at"]
     else:
         if stop.state:
             # A reseed cut short stays pending (reseed_started): the next pull
@@ -1241,6 +1261,9 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
     if page["epoch"] != epoch:
         raise _Rejected(f"the page is for epoch {page['epoch']}, the position is {epoch}")
     _check_schemas(base_dir, state, settings, page.get("schemas"), seq, roots)
+    if _is_int(page.get("head_seq")):
+        state["primary_head_seq"] = page["head_seq"]
+    applied_seqs = state.setdefault("applied_seqs", {})
     floors = {name: int(value) for name, value in state["floors"].items()}
     for item in page["entries"]:
         if isinstance(item, dict) and "skip" in item:
@@ -1267,6 +1290,10 @@ def _pull_page(base_dir: Path | str, state: dict[str, Any], settings: FollowerSe
                 _record_divergence(base_dir, state, divergence)
                 raise _Stop(STATE_DIVERGED, "diverged")
             seq, chain = entry["seq"], journal.line_hash(journal.encode_entry(entry))
+            if outcome in ("applied", "present"):
+                # The digest pass compares a stream only when nothing was
+                # stored for it after the primary's digest was taken.
+                applied_seqs[entry["stream"]] = seq
             if outcome == "applied":
                 _make_durable(base_dir, entry["stream"])
                 summary["applied"] += 1
@@ -1364,7 +1391,7 @@ def _reseed(base_dir: Path | str, state: dict[str, Any], settings: FollowerSetti
     lowest = min(taken.values(), key=lambda value: value[1])
     state.update(epoch=lowest[0], seq=lowest[1], chain=lowest[2],
                  floors={stream: value[1] for stream, value in taken.items()},
-                 state=STATE_OK, reseed_started=False, divergence=None)
+                 state=STATE_OK, reseed_started=False, divergence=None, applied_seqs={})
     _save(base_dir, state)
 
 
@@ -1404,3 +1431,243 @@ def _check_snapshot(snap: Any, stream: str) -> tuple[int, int, str, list[str], l
                 raise _Rejected(f"{where}: an id appears twice")
             seen.add(row["id"])
     return snap["epoch"], seq, chain, fields, snap["records"]
+
+
+# --- the daemon's passes (phase 5) ------------------------------------------------------
+#
+# object_daemon runs, on a follower and nothing else: its heartbeat, the pull
+# (pull_once, again while ``more``), the digest pass below, the rate-limit
+# cleanup, and sync_attention. Every reaction (scheduler, handlers, mail,
+# rollups, retention, backups) is the primary's: its results arrive here as
+# entries, and running them here too would do each twice.
+
+DIGEST_MAX_BYTES = 1024 * 1024
+DIGEST_MAX_TOKENS = 100_000
+
+
+def _digest_shape(value: Any) -> bool:
+    return (isinstance(value, dict) and _is_int(value.get("seq")) and value["seq"] >= 0
+            and _is_int(value.get("count")) and value["count"] >= 0
+            and isinstance(value.get("hash"), str) and bool(_HASH_RE.fullmatch(value["hash"]))
+            and isinstance(value.get("schema_sha256"), str))
+
+
+def digest_once(base_dir: Path | str, *, transport: Transport | None = None,
+                roots: Iterable[Path] | None = None, now: float | None = None) -> dict[str, Any]:
+    """One digest pass: ask the primary for its digest of every followed
+    stream and compare each one this box can compare.
+
+    A stream is compared only when the copy here is exactly the one the
+    primary's digest describes: the primary's ``seq`` for it is at or below
+    this box's position (every entry up to it is stored here) and nothing
+    was stored here for that stream after it (``applied_seqs``, and the
+    snapshot floor). Otherwise it is skipped, and says why: comparing a copy
+    one entry behind or ahead would report a divergence that is not there.
+    A schema that differs is skipped too (the pull stops on that itself).
+
+    A difference is a divergence (kind ``digest``): follower.json says
+    ``diverged`` with both hashes, one ``replication`` ops-log row is
+    written, and the pull stays stopped until a reseed is asked for. Nothing
+    is overwritten. Runs under the pull lock, so no pull moves the position
+    while the copy is read.
+
+    Returns {"state", "busy", "compared", "skipped", "diverged", "error"};
+    never raises once this box is a follower. A digest that cannot be had
+    (the primary unreachable, an answer that does not check out) changes
+    nothing: the pull reports the primary's health, and the next pass tries
+    again."""
+    settings = follower_settings()
+    if settings is None:
+        raise journal.ReplicationConfigError(f"this box is not a follower ({FOLLOWER_OF_ENV})")
+    moment = time.time() if now is None else now
+    result: dict[str, Any] = {"state": None, "busy": False, "compared": [], "skipped": {},
+                              "diverged": None, "error": None}
+    try:
+        with _pull_lock(base_dir) as mine:
+            if not mine:
+                result["busy"] = True
+                return result
+            return _digest_locked(base_dir, settings, result, transport=transport,
+                                  roots=roots, moment=moment)
+    except Exception as exc:  # noqa: BLE001 - a pass never raises
+        result["error"] = (f"the digest pass failed ({type(exc).__name__}); "
+                           "it is tried again at the next pass")
+        return result
+
+
+def _digest_locked(base_dir: Path | str, settings: FollowerSettings, result: dict[str, Any], *,
+                   transport: Transport | None, roots: Iterable[Path] | None,
+                   moment: float) -> dict[str, Any]:
+    state = _load(base_dir, settings.primary)
+    result["state"] = state["state"]
+    role = (journal.read_state(base_dir) or {}).get("role")
+    if role != journal.ROLE_FOLLOWER or state["state"] != STATE_OK or state["seq"] is None:
+        result["error"] = f"not compared: this follower is {state['state']}"
+        return result
+    try:
+        key = read_key(settings.key_file)
+    except KeyFileError as exc:
+        result["error"] = str(exc)
+        return result
+    call = transport or http_transport(settings, key)
+    streams = sorted(settings.streams)
+    try:
+        answer = call("digest", {"collections": ",".join(streams)}, DIGEST_MAX_BYTES)
+        if answer.status != 200:
+            code = _error_code(_error_payload(answer))
+            result["error"] = f"the primary answered {answer.status} {code}".strip()
+            return result
+        payload = _json_answer(answer, DIGEST_MAX_BYTES, DIGEST_MAX_TOKENS)
+    except Unreachable as exc:
+        result["error"] = f"the primary could not be reached: {exc}"
+        return result
+    except _Rejected as exc:
+        result["error"] = f"the primary's digest was refused: {exc}"
+        return result
+    collections = payload.get("collections") if isinstance(payload, dict) else None
+    if (not isinstance(payload, dict) or payload.get("status") != "ok"
+            or not _is_int(payload.get("epoch")) or not isinstance(collections, dict)
+            or not all(_digest_shape(collections.get(stream)) for stream in streams)):
+        result["error"] = "the primary's digest is not of the documented shape"
+        return result
+    if payload["epoch"] != state["epoch"]:
+        result["error"] = (f"not compared: the primary is at epoch {payload['epoch']}, this "
+                           f"follower at {state['epoch']}")
+        return result
+    cursor = int(state["seq"])
+    floors, applied = state.get("floors") or {}, state.get("applied_seqs") or {}
+    skipped: dict[str, str] = result["skipped"]
+    for stream in streams:
+        theirs = collections[stream]
+        here = max(int(floors.get(stream, 0) or 0), int(applied.get(stream, 0) or 0))
+        if theirs["seq"] > cursor:
+            skipped[stream] = f"the primary is at {theirs['seq']}, this follower at {cursor}"
+            continue
+        if here > theirs["seq"]:
+            skipped[stream] = (f"this follower stored entry {here}, after the primary's "
+                               f"digest at {theirs['seq']}")
+            continue
+        if theirs["schema_sha256"] != journal.schema_sha256(base_dir, stream, roots=roots):
+            skipped[stream] = "the schema differs (the pull reports it)"
+            continue
+        ours = journal.stream_digest(base_dir, stream)
+        if ours["count"] == theirs["count"] and ours["hash"] == theirs["hash"]:
+            result["compared"].append(stream)
+            continue
+        divergence = {"seq": cursor, "stream": stream, "id": None, "kind": "digest",
+                      "expected_rev": theirs["hash"], "local_rev": ours["hash"],
+                      "at": _utc(time.time())}
+        state["last_digest_at"] = _utc(moment)
+        state["last_digest"] = {"compared": list(result["compared"]), "skipped": dict(skipped),
+                                "diverged": stream}
+        _record_divergence(base_dir, state, divergence)
+        result.update(state=state["state"], diverged=divergence)
+        return result
+    state["last_digest_at"] = _utc(moment)
+    state["last_digest"] = {"compared": list(result["compared"]), "skipped": dict(skipped),
+                            "diverged": None}
+    _save(base_dir, state)
+    return result
+
+
+def admin_status(base_dir: Path | str, *, now: float | None = None) -> dict[str, Any]:
+    """What GET /admin/replication answers (and /admin/ops shows on a
+    follower): this box's role and epoch and, on a follower, where it is
+    against the primary. Admin only: the divergence names a record and two
+    revs, the last error may quote the primary.
+
+    Lag is as of the last good pull: ``lag_entries`` is the primary's head
+    then minus this box's position; ``lag_seconds`` is 0 when that pull
+    caught up, else the seconds since the last pull that did (None if none
+    ever has). ``seconds_since_last_ok`` says how old that knowledge is."""
+    moment = time.time() if now is None else now
+    role_state = journal.read_state(base_dir) or {}
+    role = str(role_state.get("role") or journal.ROLE_PRIMARY)
+    streams = sorted(journal.settings().collections)
+    if not os.environ.get(FOLLOWER_OF_ENV, "").strip():
+        bounds = journal.bounds(base_dir)
+        return {"role": role, "epoch": bounds["epoch"], "primary": None, "follower": False,
+                "collections": streams, "head_seq": bounds["head_seq"],
+                "oldest_seq": bounds["oldest_seq"], "journal_bytes": bounds["bytes"]}
+    state = read_follower_state(base_dir) or _fresh_state(primary_url())
+    seq, head = state.get("seq"), state.get("primary_head_seq")
+    lag_entries = (max(0, int(head) - int(seq))
+                   if _is_int(head) and _is_int(seq) else None)
+    caught_up = _parse_utc(state.get("caught_up_at"))
+    if lag_entries == 0:
+        lag_seconds: int | None = 0
+    else:
+        lag_seconds = None if caught_up is None else max(0, int(moment - caught_up))
+    last_ok = _parse_utc(state.get("last_ok_at"))
+    next_at = state.get("next_attempt_at")
+    name = state.get("state")
+    divergence = state.get("divergence") if isinstance(state.get("divergence"), dict) else None
+    return {
+        "role": role, "epoch": state.get("epoch"), "primary": state.get("primary") or primary_url(),
+        "follower": True, "collections": streams, "state": name, "seq": seq,
+        "primary_head_seq": head, "lag_entries": lag_entries, "lag_seconds": lag_seconds,
+        "seconds_since_last_ok": None if last_ok is None else max(0, int(moment - last_ok)),
+        "last_ok_at": state.get("last_ok_at"), "last_applied_at": state.get("last_applied_at"),
+        "next_attempt_in": (max(0, int(next_at - moment))
+                            if isinstance(next_at, (int, float)) else None),
+        "failures": state.get("failures", 0), "reseeds": state.get("reseeds", 0),
+        "last_error": state.get("last_error"),
+        "divergence": divergence if name == STATE_DIVERGED else None,
+        "schema_mismatch": divergence if name == STATE_SCHEMA_MISMATCH else None,
+        "last_digest_at": state.get("last_digest_at"), "last_digest": state.get("last_digest"),
+    }
+
+
+ATTENTION_ITEM_ID = "replication_follower"
+_ATTENTION_SYNCED: dict[str, str] = {}
+
+
+def _attention_item(state: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """The attention item follower.json calls for, or None (not stopped)."""
+    if not state or state.get("state") not in STOPPED_STATES:
+        return None
+    divergence = state.get("divergence")
+    if not isinstance(divergence, dict):
+        return None
+    where = " ".join(str(part) for part in (divergence.get("stream"), divergence.get("id"))
+                     if part)
+    if state.get("state") == STATE_SCHEMA_MISMATCH:
+        label = "Replication stopped: schema"
+        detail = f"{where or 'a collection'}: this box's schema is not the primary's"
+    else:
+        label = "Replication stopped: diverged"
+        detail = (f"{divergence.get('kind')} at entry {divergence.get('seq')}"
+                  + (f" ({where})" if where else ""))
+    # ``at`` makes a second divergence a second item, never the same one again.
+    return {"label": label, "detail": f"{detail}, {divergence.get('at')}"[:200],
+            "path": "/admin/replication"}
+
+
+def sync_attention(base_dir: Path | str) -> str | None:
+    """Make the attention item match follower.json: one item while the pull
+    is stopped (diverged, schema_mismatch), none otherwise. Writes only
+    when that changes (one item per divergence, not one per pass), so a pass
+    costs one read of follower.json. Returns "raised", "cleared" or None.
+
+    The item is a row in attention_counts with no attention source, which
+    object_attention shows to admins only. Never raises: follower.json and
+    the ops log already hold the divergence; this is the third place."""
+    try:
+        import object_attention
+
+        item = _attention_item(read_follower_state(base_dir))
+        signature = json.dumps(item, sort_keys=True)
+        key = str(follower_path(base_dir))
+        if _ATTENTION_SYNCED.get(key) == signature:
+            return None
+        if item is None:
+            changed = object_attention.remove_system_item(ATTENTION_ITEM_ID, base_dir=base_dir)
+            outcome = "cleared"
+        else:
+            changed = object_attention.put_system_item(ATTENTION_ITEM_ID, base_dir=base_dir,
+                                                       **item)
+            outcome = "raised"
+        _ATTENTION_SYNCED[key] = signature
+        return outcome if changed else None
+    except Exception:  # noqa: BLE001 - the third place; the other two hold it
+        return None

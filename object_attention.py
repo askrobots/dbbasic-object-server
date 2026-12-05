@@ -733,3 +733,59 @@ def rows_for(identity: Mapping[str, Any] | None, *, base_dir: Path | str,
             "error": "",
         })
     return rows
+
+
+# --- items the server raises itself -------------------------------------------------
+#
+# A box condition that needs a person and belongs to no package: a follower
+# whose copy diverged from its primary (object_replication.sync_attention).
+# It is a row in attention_counts with no attention_sources row, so
+# provider_shown_to shows it to admins only (an orphaned count) and the
+# collection's rules let no one else read it. Written only when it changes,
+# so a condition that stands for a week is one item, not one per daemon pass.
+# Bounded: one row per item id, removed when the condition clears.
+
+SYSTEM_ITEM_ACTOR = "daemon:attention"
+SYSTEM_ITEM_GROUP = "System"
+
+
+def put_system_item(item_id: str, *, label: str, detail: str, path: str,
+                    severity: str = "urgent", base_dir: Path | str) -> bool:
+    """Raise (or restate) one system attention item. Returns True when a
+    row was written, False when it already said exactly this or there is no
+    attention_counts collection here (app-nav not installed). Raises what
+    the write raises (the caller decides; the follower's caller swallows)."""
+    row = {"source_id": item_id, "label": label[:60], "path": path[:200], "nav_id": "",
+           "group": SYSTEM_ITEM_GROUP, "severity": severity, "count": "1",
+           "detail": detail[:200], "error": ""}
+    try:
+        live = object_records.get_collection_record(COUNTS_COLLECTION, item_id,
+                                                    base_dir=base_dir)
+    except object_records.RecordNotFoundError:
+        live = None
+    except (object_collections.CollectionNotFoundError,
+            object_collections.InvalidCollectionNameError):
+        return False
+    if live is not None and all(_text(live.get(name)) == value for name, value in row.items()):
+        return False
+    row["computed_at"] = datetime.now(timezone.utc).isoformat()
+    if live is None:
+        object_records.create_collection_record(COUNTS_COLLECTION, {"id": item_id, **row},
+                                                base_dir=base_dir, actor=SYSTEM_ITEM_ACTOR)
+    else:
+        object_records.update_collection_record(COUNTS_COLLECTION, item_id, row,
+                                                base_dir=base_dir, actor=SYSTEM_ITEM_ACTOR,
+                                                preserve_read_only=True)
+    return True
+
+
+def remove_system_item(item_id: str, *, base_dir: Path | str) -> bool:
+    """Clear a system attention item. True when a row was removed."""
+    try:
+        object_records.get_collection_record(COUNTS_COLLECTION, item_id, base_dir=base_dir)
+    except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError,
+            object_collections.InvalidCollectionNameError):
+        return False
+    object_records.delete_collection_record(COUNTS_COLLECTION, item_id, base_dir=base_dir,
+                                            actor=SYSTEM_ITEM_ACTOR)
+    return True
