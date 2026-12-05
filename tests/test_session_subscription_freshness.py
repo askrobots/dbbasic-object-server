@@ -255,6 +255,9 @@ def test_an_unreadable_accounts_file_answers_503_under_enforcement(box):
 
 
 def test_resolving_a_session_does_not_re_read_accounts_tsv_when_unchanged(box, monkeypatch):
+    # Aging mtime no longer makes a just-written file cacheable (ctime is judged
+    # too), so switch the racy window off: this test is about unchanged files.
+    monkeypatch.setattr(object_identity, "_SESSION_CACHE_RACY_NS", 0)
     add_account("acme", ["pro"])
     add_member("bob", "acme")
     session = new_session("bob")

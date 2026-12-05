@@ -389,6 +389,9 @@ def test_an_unreadable_accounts_file_is_503_for_a_key_under_enforcement_and_dele
 
 
 def test_resolving_a_key_does_not_re_read_accounts_tsv_when_unchanged(data, monkeypatch):
+    # Aging mtime no longer makes a just-written file cacheable (ctime is judged
+    # too), so switch the racy window off: this test is about unchanged files.
+    monkeypatch.setattr(object_identity, "_SESSION_CACHE_RACY_NS", 0)
     _, key = acme_with_bob()
     old = time.time() - 600
     for path in (data / "identity").glob("*.tsv"):
