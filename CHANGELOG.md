@@ -20,6 +20,18 @@ that is missing from the Unreleased section below.
 
 ## Unreleased
 
+### Objects can see the caller's address, and a client can't choose it behind a proxy
+
+Every object run by an HTTP request now gets `request["_client_ip"]` (`None`
+for triggers and schedules), set by the server like `_identity`, so a caller
+cannot send its own. With `DBBASIC_RATE_LIMIT_TRUST_PROXY_HEADERS` on, the
+address is now taken from the right of `X-Forwarded-For`
+(`DBBASIC_TRUSTED_PROXY_HOPS`, default 1): the leftmost entry, used before,
+is written by the client whenever the proxy appends to the header, so a
+client could pick the address its rate limit and signup limits were counted
+against. Caddy's default (replace the header) behaves as before; values that
+are not IP addresses are ignored. (d4675ea)
+
 ### Owners can share their own objects with named users
 
 With `DBBASIC_ENABLE_USER_OBJECT_SHARING=true`, the owner of `u_<id>_<name>`
