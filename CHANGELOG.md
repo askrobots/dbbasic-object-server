@@ -28,6 +28,37 @@ nothing changes, because it already ships Python 3.14. If you installed on a
 bare Ubuntu 24.04 machine as `docs/single-vm-deployment.md` describes, its own
 Python (3.12) still works. An older machine needs a newer Python before the
 next upgrade. (e387852)
+### A customer can enter a deposit once, and only staff can change it
+
+A shop wanted a customer to enter a deposit, or a requested pickup date,
+while placing an order, and only staff to change it afterwards. That could
+not be set up without a developer: a field staff alone may edit was also
+closed to the customer at the moment of ordering, and making it required
+meant no customer could place an order at all. A field can now say
+`"set_on_create": true`: whoever may create the record fills it in then,
+and from then on the field's own permissions decide who may change it. A
+field hidden from someone still cannot be set by them. The server refuses
+to save a schema where the setting would not lock anything, naming the
+field. Found by a simulated bakery. (7c88750, 4c919ea)
+
+### A pickup date can be kept out of the past without code
+
+An order could be placed for a date years ago. A date field can now carry
+a lower and an upper limit: a fixed day, or `today`, `today+1`,
+`today-30`. `"min": "today"` refuses a past date and `"max": "today+90"`
+refuses one too far ahead, whoever or whatever writes the record. "Today"
+is the server's UTC date. An older order whose date has since passed can
+still be edited; only moving its date is checked. A limit the server
+cannot read is refused when the schema is saved, naming the field. Found
+by a simulated bakery. (7c88750, 4c919ea)
+
+### The guide shows how to cap a number and a text length
+
+A 26-digit deposit and a 40,000-character name were accepted because the
+schema set no upper limit. The limits already existed (`max` and
+`max_length`); the first guide a new author reads never showed them. It
+now does, in one example with the date limit and the deposit rule.
+(4c919ea)
 
 ### The docs say which permission a routed page needs
 
