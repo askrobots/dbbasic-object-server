@@ -30,6 +30,10 @@
 #   TEST_VERSIONS_LOGS    where logs go (default: build/test-versions);
 #                         per version: run.log and shards/shard-*.log
 #   TEST_VERSIONS_IMAGE   image name without the tag (default: ci-py)
+#   TEST_VERSIONS_TMPFS=1 the container's /tmp (where the tests' temp files go)
+#                         is a RAM disk: on a host whose disk is slow at fsync
+#                         the suite's temp files otherwise set its pace. The
+#                         gate's remote runners set it.
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${TEST_VERSIONS_IMAGE:-ci-py}"
@@ -102,7 +106,8 @@ for v in "$@"; do
   fi
   # The log directory is mounted at the same path inside the container, so
   # the paths test_fast.sh prints are right on the host too.
-  docker run --rm --name "$RUN_ID-$v" -e TZ=UTC \
+  TMPFS=(); [ "${TEST_VERSIONS_TMPFS:-0}" = 1 ] && TMPFS=(--tmpfs /tmp:rw,exec,nosuid)
+  docker run --rm --name "$RUN_ID-$v" -e TZ=UTC ${TMPFS[@]+"${TMPFS[@]}"} \
     -v "$WORK/src:/src:ro" -v "$out:$out" \
     -e "TEST_FAST_LOGS=$out/shards" -e "SHARDS=$SHARDS" \
     "$IMAGE:$v" bash -c '

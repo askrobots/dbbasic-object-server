@@ -32,6 +32,8 @@
 #   LINUX_SANDBOX_ALLOW_SKIPS=1  let a sandbox test skip (a kernel without a
 #                          Landlock feature); the skips are still listed
 #   LINUX_SANDBOX_KEEP=1   keep the two images afterwards (faster next run)
+#   LINUX_SANDBOX_TMPFS=1  the container's /tmp is a RAM disk (a host whose disk
+#                          is slow at fsync; the gate's remote runners set it)
 #   DOCKER                 the docker command (default: docker)
 set -u
 cd "$(dirname "$0")/.."
@@ -100,7 +102,9 @@ printf '/gitobjects\n' > "$WORK/src/.git/objects/info/alternates"
 
 in_container() {   # in_container <log> <command...>: the image's real entrypoint runs the command
   local log="$1"; shift
-  "$DOCKER" run --rm --name "$NAME" -e TZ=UTC \
+  local tmpfs=()
+  [ "${LINUX_SANDBOX_TMPFS:-0}" = 1 ] && tmpfs=(--tmpfs /tmp:rw,exec,nosuid)
+  "$DOCKER" run --rm --name "$NAME" -e TZ=UTC ${tmpfs[@]+"${tmpfs[@]}"} \
     -v "$WORK/src":/src:ro -v "$GIT_COMMON/objects":/gitobjects:ro -v "$LOGS":/logs \
     -w /src "$TEST_IMAGE" "$@" > "$log" 2>&1
 }
