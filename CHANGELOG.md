@@ -95,6 +95,29 @@ from the set-aside keeps a copy of the collections it is about to replace.
 Installing a package on a fenced box is refused before anything is written.
 (5f671c2, 5b975bb, 38984e8, 3b0f778, 92b42f1, 4ebaeaa)
 
+### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
+
+A follower copying one large write (a 50,000-row seed is one write) slowed
+down with every row: 4,000 rows took 45 seconds and 50,000 about two hours,
+with the pull held all that time. It now copies at the same pace as any
+other write (20,000 rows of that bookkeeping in under 2 seconds).
+(9778d87, 713e8cc, 2158e1b)
+
+`fence` used to accept any floors it was given, so a mistyped one could leave
+every unreplicated write out of the set-aside and still call it exact. A
+floor above the old box's last write, or for a collection with no write in
+its tail, is now not used and the set-aside says it is not exact; floors
+typed by hand while the new primary is a configured peer that answers must
+match its status, or the fence is refused (`floors_differ`) before anything
+changes; and writes the floors leave out are kept in a file beside the
+set-aside (`held_file`), never dropped. A new primary whose status shows
+malformed floors still fences the old box, without floors. (5065e41, 339a7b0)
+
+A promoted box now raises an attention item while its mail, connectors and
+timed transitions wait for `release-reactions`. Installing a package is
+refused when `replication/state.json` cannot be read, since whether the box
+is fenced cannot be told. (a1be1bc, 3e25cd4, 9458368)
+
 ### The second box keeps itself up to date, notices a copy that drifted, and says so
 
 On a replication follower the daemon now does the pulling: run
