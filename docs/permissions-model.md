@@ -750,6 +750,12 @@ Order of resolution for a request (`_permission_identity`):
 
 1. the admin token -- always wins, and is never forwarded anywhere;
 2. a `dbk_` API key;
+   a `ddt_` device token ([device-tokens.md](device-tokens.md)) is routed by
+   its prefix the same way, to the device-token store and nowhere else: as a
+   Bearer token or an HTTP Basic password. A good one is exactly anonymous
+   rights plus `_identity.device.name`; an unknown, revoked or malformed one
+   is 401 before any object runs (never anonymous), and it is never looked up
+   as a session or forwarded to an identity source;
 3. a local session (Authorization header or cookie);
 4. configured identity sources, for an Authorization token none of the
    above recognised (cookies are never forwarded);

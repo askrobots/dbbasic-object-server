@@ -79,6 +79,16 @@ of the client only when the operator trusts proxy headers (see
 [traffic-limits.md](traffic-limits.md)); otherwise it is the proxy's own
 address.
 
+A caller that presents a device token (`ddt_...`, see
+[device-tokens.md](device-tokens.md)) arrives as anonymous (`user_id`
+`None`, no roles) with `auth_method` `device_token`, and `_identity` gains
+one more key, `device`: `{"name": "den.example.net"}`, the normalised DNS
+name the token was issued for. Only the server sets it, the same way it sets
+the rest of `_identity`, so an object that updates a DNS record can trust
+it: check that the name the request asks to change equals
+`request["_identity"]["device"]["name"]`. A bad device token never reaches an
+object; the server answers 401 first.
+
 ## Runtime Helpers
 
 Loaded object modules receive a small set of runtime helpers. The current public

@@ -2749,6 +2749,22 @@ password set/reset aliases (`POST/DELETE /admin/identity/users/{user_id}/passwor
 documented under User Passwords). They still do not create accounts or users,
 mint sessions, or revoke sessions.
 
+## Device Tokens
+
+```http
+POST /admin/device-tokens
+GET /admin/device-tokens
+DELETE /admin/device-tokens/{name}
+```
+
+Issue (the raw `ddt_` token is returned once, 201), list and revoke per-name
+device tokens. The admin gate manages every name; a signed-in user only the
+names they own; a device token never. A request carrying a `ddt_` token
+(Bearer, or the password of HTTP Basic) that is unknown, revoked or malformed
+is answered 401 `device_token_invalid` before any route runs, and 429
+`device_token_rate_limited` while its address is over the failure limit. See
+[device-tokens.md](device-tokens.md).
+
 ## Collections
 
 ```http

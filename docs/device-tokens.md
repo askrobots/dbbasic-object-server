@@ -1,0 +1,168 @@
+# Device tokens
+
+A device token (`ddt_...`) is a secret that lets one device update one DNS
+name and nothing else. It is meant for a dynamic DNS client: a router, a
+small computer at home, `ddclient`. The client presents the token on every
+update, and the object that handles the update (for example the app-dns
+package's `PUT /v1/devices/{name}`, `POST /v1/devices/{name}/heartbeat` and
+dyndns2 `/nic/update` routes) learns which name the token was issued for.
+
+A device token is deliberately weaker than a user's session or API key. A
+router's configuration leaks more easily than a laptop, and a leaked device
+token must not be its owner.
+
+## What a device token is
+
+- **Text:** `ddt_` followed by 32 characters of lowercase base32 (`a-z`,
+  `2-7`), no padding: 160 random bits.
+- **Bound to one name.** The name is a fully qualified domain name. On issue
+  and on every check it is normalised the same way: surrounding space
+  removed, lowercased, a trailing dot dropped, then converted to IDNA
+  (punycode) with Python's `encodings.idna`. Each label must be 1-63
+  characters of `a-z`, `0-9` and `-`, with no hyphen at either end; a name
+  needs at least two labels and at most 253 characters. So `Den.Example.NET.`
+  and `den.example.net` are the same name, and `bücher.example` is
+  `xn--bcher-kva.example`.
+- **One active token per name.** Issuing a token for a name that already has
+  one revokes the old token at once. There is no grace period: update the
+  device, then rotate.
+- **Anonymous rights.** A device token authenticates as nobody: no user id,
+  no account, no roles. Everywhere in the permission engine it has exactly
+  the rights an anonymous caller has. What it adds is one fact the server
+  vouches for, the name.
+
+## How a device presents it
+
+Either way works:
+
+```http
+Authorization: Bearer ddt_abcdefghijklmnopqrstuvwxyz234567
+```
+
+```http
+Authorization: Basic <base64 of "anything:ddt_abcdefghijklmnopqrstuvwxyz234567">
+```
+
+With HTTP Basic (what dyndns2 clients send) the password is the token and the
+user name is ignored. A Basic password that does not start with `ddt_` is not
+a device token and is handled exactly as before (WebDAV reads its own API
+key from Basic; nothing else reads Basic).
+
+## What the object sees
+
+The object receives the usual server-controlled `_identity`, with one extra
+key:
+
+```python
+{
+    "user_id": None,
+    "account_id": None,
+    "roles": [],
+    "subscriptions": [],
+    "auth_method": "device_token",
+    "device": {"name": "den.example.net"},
+}
+```
+
+`device` is present only for a device-token caller. It cannot be forged:
+
+- the server replaces the whole `_identity` before the object runs, so a
+  request body or query string cannot supply one;
+- when user code calls another object, the callee gets the `_identity` of
+  the request that started the chain (`object_sandbox`), never one the code
+  chooses;
+- a stored schedule or queue payload carries no `_identity` at all
+  (`object_daemon`).
+
+An object that updates a DNS record should check that the name in the path
+or query equals `request["_identity"]["device"]["name"]`, and refuse
+otherwise.
+
+## What the server does with a bad token
+
+A request that carries anything starting with `ddt_` (as a Bearer/Token
+credential or a Basic password; case and surrounding space ignored) is
+checked before any route or object runs.
+
+- **Unknown, revoked or malformed: 401** with `code: device_token_invalid`
+  and the same message for all three. The request never falls back to
+  anonymous, enforcement on or off.
+- **The token store cannot be read: 503**, never anonymous.
+- **A device token never leaves the box.** It is never looked up as a
+  session and never forwarded to a configured identity source
+  (`DBBASIC_IDENTITY_VERIFY_URL`), valid or not.
+- **Failures are rate-limited per client address** (the same `_client_ip`
+  objects see). After `DBBASIC_DEVICE_TOKEN_FAILURE_LIMIT` failures (default
+  20) within `DBBASIC_DEVICE_TOKEN_FAILURE_WINDOW_SECONDS` (default 900),
+  every `ddt_` request from that address is answered 429 with `Retry-After`,
+  even one with a good token, until the window has passed. Requests without
+  a device token are not affected. The limiter fails closed: if its storage
+  under `ratelimit/` cannot be used, `ddt_` requests get 429. A value that
+  is not a positive number means the default; the limit cannot be switched
+  off.
+- **Every failure is logged** as an `auth` ops row (`GET /admin/ops?kind=auth`):
+  `event: device_token_refused`, `identifier` the client address, `label`
+  `reason=<unknown|revoked|malformed> hash=<8 hex>`. A client held at 429 is
+  one `device_token_rate_limited` row a minute per address. No row holds the
+  token or its full hash: at most the first 8 hex characters of the hash.
+
+## Issuing, listing and revoking
+
+```http
+POST /admin/device-tokens
+Content-Type: application/json
+
+{"name": "den.example.net"}
+```
+
+answers 201 with the raw token. This is the only time it is shown; only its
+hash is stored.
+
+```json
+{"status": "ok", "token": "ddt_...", "rotated": false, "name": "den.example.net",
+ "owner_user_id": "7", "created_at": "2026-12-04T10:00:00Z", "last_used_at": null, "seq": 1}
+```
+
+```http
+GET /admin/device-tokens
+DELETE /admin/device-tokens/den.example.net
+```
+
+`GET` lists active tokens (name, owner, created, last used; never a token or
+a hash). `DELETE` revokes the name's active token; a name with no active
+token is 404.
+
+Who may call them:
+
+- **The admin token, or an admin session** (with
+  `DBBASIC_ENABLE_SESSION_ADMIN_GATES`, as for every `/admin` route): every
+  name.
+- **A signed-in user** (a session, an API key or an identity source):
+  only names they own. For now a
+  user owns a name when they were the first to issue a token for it; an
+  admin rotating or revoking it does not change that, and a name the admin
+  token issued first belongs to no user. Another user's name is not listed,
+  revoking it is the same 404 as a name with no token, and issuing for it is
+  403. (Issuing for a free name claims it, so that 403 does say the name is
+  taken.) Ownership will move to app-dns's `dns_names` collection; the check
+  is one function, `_may_manage_device_name` in `object_server.py`.
+- **A device token: never**, valid or not (403).
+
+Every issue and revoke is an `auth` ops row: `device_token_issued` or
+`device_token_revoked`, with `identifier` the name, `user_id` who did it
+(`admin_token` for the token), the time, and `label` `hash=<8 hex>` (and
+`revoked=<8 hex>` when an issue rotated an older token out).
+
+## Storage
+
+`identity/device_tokens.tsv` under the data directory, owner-only (`0600`),
+written atomically under a file lock, and, like the rest of `identity/`,
+left out of portable backups. Columns: `seq`, `token_hash` (`sha256:<hex>`),
+`name`, `owner_user_id`, `created_at`, `last_used_at`, `revoked_at`.
+
+- Revoked rows are kept as tombstones.
+- `seq` is a per-store number bumped on every change (issue, revoke,
+  last-used), so a later replication step can send "every row after seq N".
+- `last_used_at` is written at most once an hour per token.
+
+There is nothing to do on upgrade: the file is created by the first issue.

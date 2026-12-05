@@ -595,6 +595,16 @@ of the client only when the operator trusts proxy headers (see
 [traffic-limits.md](/docs/traffic-limits)); otherwise it is the proxy's own
 address.
 
+A caller that presents a device token (`ddt_...`, see
+`device-tokens.md`) arrives as anonymous (`user_id`
+`None`, no roles) with `auth_method` `device_token`, and `_identity` gains
+one more key, `device`: `{""name"": ""den.example.net""}`, the normalised DNS
+name the token was issued for. Only the server sets it, the same way it sets
+the rest of `_identity`, so an object that updates a DNS record can trust
+it: check that the name the request asks to change equals
+`request[""_identity""][""device""][""name""]`. A bad device token never reaches an
+object; the server answers 401 first.
+
 ## Runtime Helpers
 
 Loaded object modules receive a small set of runtime helpers. The current public
@@ -7649,6 +7659,12 @@ Order of resolution for a request (`_permission_identity`):
 
 1. the admin token -- always wins, and is never forwarded anywhere;
 2. a `dbk_` API key;
+   a `ddt_` device token (`device-tokens.md`) is routed by
+   its prefix the same way, to the device-token store and nowhere else: as a
+   Bearer token or an HTTP Basic password. A good one is exactly anonymous
+   rights plus `_identity.device.name`; an unknown, revoked or malformed one
+   is 401 before any object runs (never anonymous), and it is never looked up
+   as a session or forwarded to an identity source;
 3. a local session (Authorization header or cookie);
 4. configured identity sources, for an Authorization token none of the
    above recognised (cookies are never forwarded);
@@ -14796,6 +14812,22 @@ aliases are admin-token gated and read-only, with one write exception: the
 password set/reset aliases (`POST/DELETE /admin/identity/users/{user_id}/password`,
 documented under User Passwords). They still do not create accounts or users,
 mint sessions, or revoke sessions.
+
+## Device Tokens
+
+```http
+POST /admin/device-tokens
+GET /admin/device-tokens
+DELETE /admin/device-tokens/{name}
+```
+
+Issue (the raw `ddt_` token is returned once, 201), list and revoke per-name
+device tokens. The admin gate manages every name; a signed-in user only the
+names they own; a device token never. A request carrying a `ddt_` token
+(Bearer, or the password of HTTP Basic) that is unknown, revoked or malformed
+is answered 401 `device_token_invalid` before any route runs, and 429
+`device_token_rate_limited` while its address is over the failure limit. See
+device-tokens.md.
 
 ## Collections
 

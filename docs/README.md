@@ -114,6 +114,9 @@ flowchart TB
   table, `{param}` patterns, `site_404`.
 - [secrets-and-credentials.md](secrets-and-credentials.md) — the write-only
   vault, hash-only tokens, and the trust boundary.
+- [device-tokens.md](device-tokens.md) — `ddt_` tokens: a secret that lets
+  one device update one DNS name; issue, rotate, revoke, and what a bad one
+  gets.
 - [shell-and-ai.md](shell-and-ai.md) — the talk-to-everything terminal: per-user
   AI keys, model choice, MCP tool subsets, and building objects by asking.
 - [event-hooks-decisions.md](event-hooks-decisions.md) — why event handlers
