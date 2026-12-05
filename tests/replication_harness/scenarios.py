@@ -1,11 +1,13 @@
 """The harness scenarios: one function per row of the replication plan's
 section 6 table. Each takes a Cluster and returns (ok, detail). H0 is
-phase 1's; S1-S4 are phase 4's, with the follower's pull stepped by hand
-(`pull`, object_replication.pull_once through docker exec) instead of by a
-daemon. The rest arrive with the phases that build what they test."""
+phase 1's. S1-S4 were phase 4's, stepping pull_once by hand; since phase 5
+the follower's own daemon pulls (every 0.5 s) and they wait for it, as do
+S5, S10 and S12. The rest arrive with the phases that build what they
+test."""
 
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from cluster import Cluster
@@ -209,23 +211,31 @@ def h0(cluster: Cluster) -> tuple[bool, str]:
                   f"{', '.join(n for n, _s in check['gone'])}; tally missed {tally['missed']}")
 
 
-# --- the follower (phase 4) ---------------------------------------------------------------
+# --- the follower (phases 4 and 5) ---------------------------------------------------------
 
-# What S1-S4 replicate: every collection the fixture creates at install
-# (repl_line_totals exists only after a rollup pass), and the token store.
+# What the follower scenarios replicate: every collection the fixture creates
+# at install (repl_line_totals exists only after a rollup pass), and the token
+# store.
 FOLLOWED = ["repl_events", "repl_notes", "repl_seeded", "repl_tags", "@device_tokens"]
 RECORDS = "/admin/collections/%s/records"
+# The follower's daemon: a poll every 0.5 s, a digest pass every 2 s (and
+# when idle after catching up).
+DAEMON_ARGS = ("--interval", "0.5")
+FOLLOWER_DAEMON_ENV = {"DBBASIC_REPLICATION_DIGEST_INTERVAL_SECONDS": "2"}
+CONVERGE_SECONDS = 45
+ATTENTION_SCHEMA = "packages/app-nav/schemas/attention_counts.json"
 
 
-def _pair(cluster: Cluster, primary_env: dict | None = None):
-    """A primary (server and daemon) and a follower (server only: its pull
-    is stepped by the scenario), the fixture package on both, the follower
-    holding a key the primary issued. Returns (primary, follower)."""
+def _pair(cluster: Cluster, primary_env: dict | None = None, *, attention: bool = False):
+    """A primary (server and daemon) and a follower (server and daemon), the
+    fixture package on both, the follower holding a key the primary issued.
+    The follower's daemon starts once the key is in place. Returns
+    (primary, follower)."""
     env = {**BASE_ENV, "DBBASIC_REPLICATION_COLLECTIONS": ",".join(FOLLOWED)}
     primary = cluster.box("primary", {**env, **(primary_env or {})})
     primary.up()
     follower = cluster.box("follower", {
-        **env,
+        **env, **FOLLOWER_DAEMON_ENV,
         "DBBASIC_FOLLOWER_OF": f"http://{primary.server}:8001",
         "DBBASIC_REPLICATION_ALLOW_HTTP": "true",
         "DBBASIC_FOLLOWER_KEY_FILE": "/data/state/replication/follower.key",
@@ -235,21 +245,24 @@ def _pair(cluster: Cluster, primary_env: dict | None = None):
         result = box.inbox("install", {"package": "repl_fixture", "root": "/harness/packages"})
         if not result.get("ok"):
             raise AssertionError(f"install on {box.name}: {result}")
-    issued = primary.inbox("issue_key", {"collections": FOLLOWED})
+    if attention:
+        added = follower.inbox("add_schema", {"path": ATTENTION_SCHEMA,
+                                              "collection": "attention_counts"})
+        if not added.get("ok"):
+            raise AssertionError(f"attention_counts on the follower: {added}")
+    _give_key(primary, follower, FOLLOWED)
+    follower.start_daemon(DAEMON_ARGS)
+    return primary, follower
+
+
+def _give_key(primary, follower, collections: list[str]) -> None:
+    issued = primary.inbox("issue_key", {"collections": collections})
     if not issued.get("ok"):
         raise AssertionError(f"issue key: {issued.get('status')} {issued.get('body')}")
     incoming = "/data/state/replication/.key-incoming"
     follower.put_secret(incoming, issued["key"].encode("ascii"))
     if not follower.inbox("write_key", {"path": incoming}).get("ok"):
         raise AssertionError("could not store the key on the follower")
-    return primary, follower
-
-
-def _pull(follower) -> dict:
-    result = follower.inbox("pull", {"max": 50})
-    if not result.get("ok"):
-        raise AssertionError(f"pull: {result.get('error')} {result.get('traceback', '')[-600:]}")
-    return result
 
 
 def _writes(box, prefix: str, count: int, *, body: str = "") -> None:
@@ -272,8 +285,8 @@ def _writes(box, prefix: str, count: int, *, body: str = "") -> None:
 
 
 def _converged(primary, follower) -> str | None:
-    """None when every followed stream's digest is equal and the follower
-    is ok; otherwise what differs."""
+    """None when every followed stream's digest is equal, the follower is
+    at the primary's head and ok; otherwise what differs."""
     ours = follower.inbox("digests", {"streams": FOLLOWED})
     theirs = primary.inbox("digests", {"streams": FOLLOWED})
     status = follower.inbox("status", {})
@@ -286,19 +299,40 @@ def _converged(primary, follower) -> str | None:
     return f"digests differ: {differ}" if differ else None
 
 
+def _wait_converged(primary, follower, seconds: float = CONVERGE_SECONDS) -> tuple[str | None, float]:
+    """Wait for the follower's daemon to converge: (problem or None, seconds taken)."""
+    start = time.time()
+    problem = _converged(primary, follower)
+    while problem and time.time() - start < seconds:
+        time.sleep(0.5)
+        problem = _converged(primary, follower)
+    return problem, time.time() - start
+
+
+def _wait_state(follower, states: set[str], seconds: float = 20) -> tuple[dict, float]:
+    start = time.time()
+    status = follower.inbox("status", {})
+    while status.get("state") not in states and time.time() - start < seconds:
+        time.sleep(0.5)
+        status = follower.inbox("status", {})
+    return status, time.time() - start
+
+
+def _reseed_lines(follower) -> int:
+    return follower.logs_text(follower.daemon).count("after a reseed")
+
+
 def s1(cluster: Cluster) -> tuple[bool, str]:
-    """Steady writes with the follower pulling between them: converged, and
-    the follower's change log equals the primary's line for line."""
+    """Steady writes while the follower's daemon pulls: converged, and the
+    follower's change log equals the primary's line for line."""
     primary, follower = _pair(cluster)
-    first = _pull(follower)
     for round_no in range(5):
         _writes(primary, f"r{round_no}-", 30)
         tokens = primary.inbox("http", {"requests": [
             ["POST", "/admin/device-tokens", {"name": f"d{round_no}.example.org"}, [201]]]})
         if not tokens.get("ok"):
             return False, f"token issue: {tokens.get('failures')}"
-        _pull(follower)
-    problem = _converged(primary, follower)
+    problem, took = _wait_converged(primary, follower)
     if problem:
         return False, problem
     for collection in ("repl_notes", "repl_events"):
@@ -308,30 +342,31 @@ def s1(cluster: Cluster) -> tuple[bool, str]:
             return False, (f"{collection} change log: follower {len(ours)} lines, "
                            f"primary {len(theirs)}")
     status = follower.inbox("status", {})
-    return True, (f"converged at seq {status['seq']} after 5 rounds; reseeds "
-                  f"{status['reseeds']} (the first seed: {first['reseeded']}); change logs equal")
+    return True, (f"the daemon converged at seq {status['seq']} {took:.1f}s after 5 rounds; "
+                  f"reseeds {status['reseeds']} (the first seed); change logs equal")
 
 
 def s2(cluster: Cluster) -> tuple[bool, str]:
-    """The follower is down for 300 writes, then pulls: converged without a
-    reseed (state never reseeding)."""
+    """The follower (server and daemon) is down for 300 writes, then
+    started: its daemon converges without a reseed."""
     primary, follower = _pair(cluster)
     _writes(primary, "before-", 10)
-    _pull(follower)
-    reseeds = follower.inbox("status", {})["reseeds"]
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"before: {problem}"
+    reseeds, lines = follower.inbox("status", {})["reseeds"], _reseed_lines(follower)
+    follower.stop_daemon()
     follower.stop()
     _writes(primary, "down-", 300)
     follower.start()
-    result = _pull(follower)
-    states = {summary["state"] for summary in result["summaries"]}
-    if result["reseeded"] or result["status"]["reseeds"] != reseeds or "reseeding" in states:
-        return False, f"it reseeded: {result['summaries'][:3]}"
-    problem = _converged(primary, follower)
+    follower.start_daemon()
+    problem, took = _wait_converged(primary, follower)
     if problem:
         return False, problem
-    applied = sum(summary["applied"] for summary in result["summaries"])
-    return True, (f"caught up {applied} entries in {len(result['summaries'])} pull(s) with no "
-                  f"reseed; seq {result['status']['seq']}")
+    status = follower.inbox("status", {})
+    if status["reseeds"] != reseeds or _reseed_lines(follower) != lines:
+        return False, f"it reseeded: reseeds {reseeds} -> {status['reseeds']}"
+    return True, f"caught up in {took:.1f}s with no reseed; seq {status['seq']}"
 
 
 S3_BOUNDS = {
@@ -347,22 +382,25 @@ def s3(cluster: Cluster) -> tuple[bool, str]:
     converged."""
     primary, follower = _pair(cluster, S3_BOUNDS)
     _writes(primary, "before-", 10)
-    _pull(follower)
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"before: {problem}"
     reseeds = follower.inbox("status", {})["reseeds"]
-    follower.stop()
+    follower.stop_daemon()
     _writes(primary, "past-", 400, body="x" * 200)
-    primary.wait(4)  # the daemon's prune pass
-    follower.start()
-    result = _pull(follower)
-    if result["reseeded"] != 1 or result["status"]["reseeds"] != reseeds + 1:
-        return False, f"expected exactly one reseed: {result['summaries'][:3]}"
+    primary.wait(4)  # the primary daemon's prune pass
+    follower.start_daemon()
     _writes(primary, "after-", 10)
-    _pull(follower)
-    problem = _converged(primary, follower)
+    problem, took = _wait_converged(primary, follower)
     if problem:
         return False, problem
-    return True, (f"one reseed after the journal was pruned past the follower; converged at "
-                  f"seq {follower.inbox('status', {})['seq']}")
+    status = follower.inbox("status", {})
+    gone = sum(1 for line in primary.logs_text(primary.server).splitlines()
+               if "/replication/changes" in line and '" 410' in line)
+    if status["reseeds"] != reseeds + 1 or gone != 1:
+        return False, f"expected one 410 and one reseed: {gone} 410s, reseeds {status['reseeds']}"
+    return True, (f"one 410 and one reseed after the journal was pruned past the follower; "
+                  f"converged in {took:.1f}s at seq {status['seq']}")
 
 
 def s4(cluster: Cluster) -> tuple[bool, str]:
@@ -371,13 +409,15 @@ def s4(cluster: Cluster) -> tuple[bool, str]:
     seconds_since_last_ok grows; after the partition heals it converges."""
     primary, follower = _pair(cluster)
     _writes(primary, "before-", 10)
-    _pull(follower)
-    follower.disconnect()
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"before: {problem}"
+    follower.disconnect(daemon=True)
     started = follower.inbox("status", {})
     _writes(primary, "cut-", 60)
-    cut = _pull(follower)
-    if cut["summaries"][-1]["state"] != "unreachable":
-        return False, f"while cut off: {cut['summaries'][-1]}"
+    cut, _waited = _wait_state(follower, {"unreachable"})
+    if cut.get("state") != "unreachable":
+        return False, f"while cut off: {cut}"
     refused = follower.inbox("http", {"requests": [
         ["POST", RECORDS % "repl_notes", {"id": "on-the-follower"}, [409]],
         ["POST", "/admin/device-tokens", {"name": "nope.example.org"}, [409]]]})
@@ -388,15 +428,172 @@ def s4(cluster: Cluster) -> tuple[bool, str]:
     grew = (later.get("seconds_since_last_ok") or 0) - (started.get("seconds_since_last_ok") or 0)
     if grew < 9:
         return False, f"seconds_since_last_ok grew by {grew}"
-    follower.connect()
+    follower.connect(daemon=True)
     _writes(primary, "healed-", 10)
-    _pull(follower)
-    problem = _converged(primary, follower)
+    problem, took = _wait_converged(primary, follower)
     if problem:
         return False, problem
-    return True, (f"unreachable while cut off ({cut['status']['last_error']}); follower writes "
-                  f"409; seconds_since_last_ok grew {grew}s; converged after the heal")
+    return True, (f"unreachable while cut off ({cut['last_error']}); follower writes 409; "
+                  f"seconds_since_last_ok grew {grew}s; converged {took:.1f}s after the heal")
+
+
+def s5(cluster: Cluster) -> tuple[bool, str]:
+    """The primary is killed (-9) in the middle of concurrent writes and
+    started again, with no promotion: its startup settle (the plan's
+    redo_tail) leaves a journal that replays to its live data, every write
+    it acknowledged is there, and the follower converges with no
+    divergence."""
+    primary, follower = _pair(cluster)
+    _writes(primary, "before-", 10)
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"before: {problem}"
+    log = "/tmp/repl-s5-acked.jsonl"
+    writers = primary.inbox_background("writers", {"threads": 8, "ops": 200,
+                                                    "collection": "repl_notes", "log": log})
+    time.sleep(1.5)
+    primary.kill()
+    writers.wait(timeout=60)
+    primary.start()
+    acked = primary.inbox("acked", {"path": log})["acked"]
+    if not acked:
+        return False, "no write was acknowledged before the kill"
+    ids = sorted({record_id for _method, record_id in acked})
+    present = primary.inbox("present", {"collection": "repl_notes", "ids": ids})
+    if not present.get("ok"):
+        return False, f"acknowledged writes missing on the primary: {present.get('missing')}"
+    check = primary.inbox("check", {"streams": ["repl_notes", "repl_seeded"]})
+    if not check.get("ok"):
+        return False, (f"the journal does not replay to the live data after the restart: "
+                       f"{check.get('mismatched')} {check.get('errors')} gapless "
+                       f"{check.get('gapless')}")
+    problem, took = _wait_converged(primary, follower)
+    if problem:
+        return False, problem
+    status = follower.inbox("status", {})
+    if status.get("divergence"):
+        return False, f"divergence: {status['divergence']}"
+    settled = [line.strip() for line in primary.logs_text(primary.server).splitlines()
+               if "journal tail" in line]
+    return True, (f"killed after {len(acked)} acked writes; all present; journal replays to the "
+                  f"live data (head {check['chain']['head_seq']}); startup settle said "
+                  f"{settled[-1] if settled else 'nothing to undo'}; follower converged in "
+                  f"{took:.1f}s, no divergence")
+
+
+def s10(cluster: Cluster) -> tuple[bool, str]:
+    """One follower row edited by hand.
+
+    With no further entry for it, the digest pass reports it (kind
+    ``digest``) within one pass. After a reseed, another row is edited by
+    hand while the follower's daemon is down and the primary then updates
+    it: the next pull stops ``diverged`` with both revs, the row is left as
+    the hand made it, and there is an ops event and one attention item. The
+    primary is unaffected throughout."""
+    primary, follower = _pair(cluster, attention=True)
+    _writes(primary, "n-", 12)
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"before: {problem}"
+    # The digest: no entry will ever touch n-1 again.
+    edit = follower.inbox("hand_edit", {"collection": "repl_notes", "id": "n-1",
+                                        "field": "title", "value": "by hand"})
+    if not edit.get("ok"):
+        return False, f"hand edit: {edit}"
+    digest_status, digest_took = _wait_state(follower, {"diverged"}, seconds=15)
+    divergence = digest_status.get("divergence") or {}
+    if digest_status.get("state") != "diverged" or divergence.get("kind") != "digest" \
+            or divergence.get("stream") != "repl_notes":
+        return False, f"the digest pass did not report the edit: {digest_status}"
+    if digest_took > 2 + 3:  # one digest interval and a poll or two
+        return False, f"reported only after {digest_took:.1f}s"
+    if not follower.inbox("reseed", {}).get("ok"):
+        return False, "reseed request failed"
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"after the reseed: {problem}"
+    # The entry: the row is edited while nothing pulls, then the primary moves it.
+    follower.stop_daemon()
+    edit = follower.inbox("hand_edit", {"collection": "repl_notes", "id": "n-2",
+                                        "field": "title", "value": "by hand"})
+    if not edit.get("ok"):
+        return False, f"second hand edit: {edit}"
+    moved = primary.inbox("http", {"requests": [
+        ["PUT", RECORDS % "repl_notes" + "/n-2", {"title": "from the primary"}, [200]]]})
+    if not moved.get("ok"):
+        return False, f"primary update: {moved.get('failures')}"
+    follower.start_daemon()
+    status, _took = _wait_state(follower, {"diverged"}, seconds=20)
+    divergence = status.get("divergence") or {}
+    if status.get("state") != "diverged" or divergence.get("kind") != "record" \
+            or divergence.get("id") != "n-2":
+        return False, f"the entry did not stop the pull: {status}"
+    if not divergence.get("expected_rev") or not divergence.get("local_rev") \
+            or divergence["expected_rev"] == divergence["local_rev"]:
+        return False, f"the divergence does not carry both revs: {divergence}"
+    row = follower.inbox("row", {"collection": "repl_notes", "id": "n-2"}).get("row") or {}
+    if row.get("title") != "by hand":
+        return False, f"the follower's row was overwritten: {row}"
+    events = [e for e in follower.inbox("ops", {"kind": "replication"})["events"]
+              if "follower_diverged" in str(e)]
+    if len(events) != 2:
+        return False, f"expected one ops event per divergence (2): {len(events)}"
+    time.sleep(1.5)  # a few more polls: still one item
+    items = [r for r in follower.inbox("attention", {})["rows"]
+             if r.get("id") == "replication_follower"]
+    if len(items) != 1 or "n-2" not in items[0].get("detail", ""):
+        return False, f"attention items: {items}"
+    theirs = primary.inbox("row", {"collection": "repl_notes", "id": "n-2"}).get("row") or {}
+    later = primary.inbox("http", {"requests": [
+        ["POST", RECORDS % "repl_notes", {"id": "after", "title": "ok"}, [201]]]})
+    if theirs.get("title") != "from the primary" or not later.get("ok"):
+        return False, f"the primary was affected: {theirs} {later.get('failures')}"
+    return True, (f"digest pass reported the untouched row in {digest_took:.1f}s; the entry "
+                  f"stopped the pull with revs {divergence['expected_rev'][:8]}/"
+                  f"{divergence['local_rev'][:8]}; row kept; 2 ops events; 1 attention item; "
+                  f"primary unaffected")
+
+
+def s12(cluster: Cluster) -> tuple[bool, str]:
+    """A replication key on a records route is 401; a schema that differs on
+    the follower stops the pull (schema_mismatch) with nothing applied; a
+    key whose scope does not cover what the follower follows is 403
+    (unauthorized), the data kept."""
+    primary, follower = _pair(cluster)
+    _writes(primary, "a-", 5)
+    problem, _took = _wait_converged(primary, follower)
+    if problem:
+        return False, f"before: {problem}"
+    for path in ("/admin/collections/repl_notes/records", "/collections/repl_notes/records"):
+        answer = follower.inbox("key_call", {"path": path})
+        if answer.get("status") != 401:
+            return False, f"drk_ key on {path}: {answer}"
+    # The schema.
+    before = follower.inbox("status", {})
+    digests = follower.inbox("digests", {"streams": FOLLOWED})["digests"]
+    altered = follower.inbox("alter_schema", {"collection": "repl_notes", "field": "extra"})
+    if not altered.get("ok"):
+        return False, f"alter schema: {altered}"
+    _writes(primary, "b-", 5)
+    status, _took = _wait_state(follower, {"schema_mismatch"})
+    if status.get("state") != "schema_mismatch":
+        return False, f"a differing schema did not stop the pull: {status}"
+    after = follower.inbox("digests", {"streams": FOLLOWED})["digests"]
+    if status.get("seq") != before.get("seq") or after != digests:
+        return False, f"something was applied: seq {before.get('seq')} -> {status.get('seq')}"
+    follower.inbox("restore_schema", {"collection": "repl_notes", "schema": altered["before"]})
+    # The scope: a key for repl_notes only.
+    _give_key(primary, follower, ["repl_notes"])
+    follower.inbox("reseed", {})
+    status, _took = _wait_state(follower, {"unauthorized"})
+    if status.get("state") != "unauthorized" or "403" not in str(status.get("last_error")):
+        return False, f"a key out of scope: {status}"
+    kept = follower.inbox("digests", {"streams": FOLLOWED})["digests"]
+    if kept != digests:
+        return False, "the data was not kept when the key was refused"
+    return True, ("drk_ on records routes 401; differing schema stopped the pull with nothing "
+                  f"applied; out-of-scope key: {status.get('last_error')}; data kept")
 
 
 SCENARIOS: dict[str, Callable[[Cluster], tuple[bool, str]]] = {
-    "H0": h0, "S1": s1, "S2": s2, "S3": s3, "S4": s4}
+    "H0": h0, "S1": s1, "S2": s2, "S3": s3, "S4": s4, "S5": s5, "S10": s10, "S12": s12}

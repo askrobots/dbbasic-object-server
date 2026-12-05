@@ -31,6 +31,21 @@ Commands (the JSON argument is the command's parameters):
   contents      {"acked", "issued"}      nothing pruned: every write path's entries are
                                          in the journal with the right contents (ids,
                                          actions, values), and no raw token is
+  acked         {"path"}                 the ops a writers run with "log" saw acknowledged
+  present       {"collection", "ids"}    which of ``ids`` are missing from the collection
+  follower      {}                       follower.json as stored (the follower)
+  hand_edit     {"collection", "id", "field", "value"}  a direct edit of the records
+                                         file (no write path), as a person with an editor
+  row           {"collection", "id"}     one stored row, or null
+  ops           {"kind"}                 the ops log's events of that kind
+  attention     {}                       the attention_counts rows
+  add_schema    {"path", "collection"}   install one schema file (app-nav's attention_counts)
+  alter_schema  {"collection", "field"}  add a field to a collection's schema here; answers
+                                         the schema before, for restore_schema
+  restore_schema {"collection", "schema"}
+  reseed        {}                       object_replication.request_reseed (the follower)
+  key_call      {"path"}                 GET <primary><path> with this follower's own key
+                                         (read from its file; never argv): the status
 """
 
 from __future__ import annotations
@@ -103,6 +118,10 @@ def cmd_writers(args):
     failures = []
     acked = []
     lock = threading.Lock()
+    # "log": every acknowledged op is appended (and flushed) as it is acked,
+    # so a run cut short by a kill -9 of this container still says which
+    # writes the server acknowledged.
+    log = open(args["log"], "a", encoding="utf-8") if args.get("log") else None
 
     def work(n):
         for i in range(ops):
@@ -119,6 +138,9 @@ def cmd_writers(args):
                 with lock:
                     if status in (200, 201):
                         acked.append([method, record_id])
+                        if log is not None:
+                            log.write(json.dumps([method, record_id]) + "\n")
+                            log.flush()
                     else:
                         failures.append([method, record_id, status, parsed])
 
@@ -476,6 +498,120 @@ def cmd_status(args):
     import object_replication
 
     return {"ok": True, **object_replication.follower_status(DATA)}
+
+
+def cmd_acked(args):
+    path = Path(args["path"])
+    lines = path.read_text().splitlines() if path.exists() else []
+    return {"ok": True, "acked": [json.loads(line) for line in lines if line.strip()]}
+
+
+def cmd_present(args):
+    import object_records
+
+    have = {row.get("id") for row in object_records.read_collection_records(
+        args["collection"], base_dir=DATA)}
+    missing = [record_id for record_id in args["ids"] if record_id not in have]
+    return {"ok": not missing, "missing": missing[:20], "count": len(have)}
+
+
+def cmd_follower(args):
+    import object_replication
+
+    return {"ok": True, "state": object_replication.read_follower_state(DATA)}
+
+
+def cmd_hand_edit(args):
+    path = DATA / "collections" / args["collection"] / "records.tsv"
+    lines = path.read_text(encoding="utf-8").split("\n")
+    header = lines[0].split("\t")
+    column = header.index(args["field"])
+    edited = 0
+    for number, line in enumerate(lines[1:], start=1):
+        cells = line.split("\t")
+        if cells and cells[0] == args["id"]:
+            cells[column] = args["value"]
+            lines[number] = "\t".join(cells)
+            edited += 1
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return {"ok": edited == 1, "edited": edited}
+
+
+def cmd_row(args):
+    import object_records
+
+    try:
+        row = object_records.get_collection_record(args["collection"], args["id"], base_dir=DATA)
+    except object_records.RecordNotFoundError:
+        row = None
+    return {"ok": True, "row": row}
+
+
+def cmd_ops(args):
+    import object_ops_log
+
+    return {"ok": True, "events": object_ops_log.read_events(kind=args["kind"], base_dir=DATA,
+                                                             limit=1000)}
+
+
+def cmd_attention(args):
+    import object_records
+
+    try:
+        rows = object_records.read_collection_records("attention_counts", base_dir=DATA)
+    except Exception as exc:  # noqa: BLE001 - none yet
+        return {"ok": True, "rows": [], "note": type(exc).__name__}
+    return {"ok": True, "rows": rows}
+
+
+def cmd_add_schema(args):
+    import object_schemas
+
+    payload = json.loads(Path(args["path"]).read_text())
+    object_schemas.replace_schema(args["collection"], payload, base_dir=DATA)
+    return {"ok": True}
+
+
+def cmd_alter_schema(args):
+    import object_schemas
+
+    before = object_schemas.get_schema(args["collection"], base_dir=DATA)
+    changed = json.loads(json.dumps(before))
+    changed["fields"] = list(changed.get("fields") or []) + [
+        {"name": args["field"], "type": "text"}]
+    object_schemas.replace_schema(args["collection"], changed, base_dir=DATA)
+    return {"ok": True, "before": before}
+
+
+def cmd_restore_schema(args):
+    import object_schemas
+
+    object_schemas.replace_schema(args["collection"], args["schema"], base_dir=DATA)
+    return {"ok": True}
+
+
+def cmd_reseed(args):
+    import object_replication
+
+    object_replication.request_reseed(DATA)
+    return {"ok": True}
+
+
+def cmd_key_call(args):
+    import urllib.error
+    import urllib.request
+
+    import object_replication
+
+    settings = object_replication.follower_settings()
+    key = object_replication.read_key(settings.key_file)
+    request = urllib.request.Request(settings.primary + args["path"],
+                                     headers={"Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return {"ok": True, "status": response.status}
+    except urllib.error.HTTPError as exc:
+        return {"ok": True, "status": exc.code}
 
 
 def cmd_changelog(args):

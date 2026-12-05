@@ -102,7 +102,7 @@ class Box:
             args += ["-e", f"{key}={value}"]
         return args
 
-    def up(self, *, daemon: bool = True) -> None:
+    def up(self, *, daemon: bool = True, daemon_args: tuple[str, ...] = ()) -> None:
         for volume in self.volumes:
             self.cluster.sh("volume", "create", "--label", self.cluster.label, volume)
         self.cluster.sh(*self._run_args(self.server), self.cluster.image,
@@ -112,8 +112,24 @@ class Box:
         if not health.get("ok"):
             raise DockerError(f"{self.server} did not become healthy: {health}")
         if daemon:
-            self.cluster.sh(*self._run_args(self.daemon), self.cluster.image,
-                            "python", "object_daemon.py")
+            self.start_daemon(daemon_args)
+
+    def start_daemon(self, args: tuple[str, ...] = ()) -> None:
+        """Run the daemon container (``python object_daemon.py *args``), or
+        start it again when it exists (stopped or killed)."""
+        if self.cluster.sh("ps", "-aq", "--filter", f"name=^{self.daemon}$",
+                           check=False).stdout.strip():
+            self.cluster.sh("start", self.daemon)
+            return
+        self.cluster.sh(*self._run_args(self.daemon), self.cluster.image,
+                        "python", "object_daemon.py", *args)
+
+    def stop_daemon(self) -> None:
+        self.cluster.sh("stop", "-t", "5", self.daemon)
+
+    def kill(self) -> None:
+        """kill -9 the server (both uvicorn workers), mid-whatever."""
+        self.cluster.sh("kill", "-s", "KILL", self.server)
 
     def stop(self) -> None:
         self.cluster.sh("stop", "-t", "5", self.server)
@@ -124,11 +140,13 @@ class Box:
         if not health.get("ok"):
             raise DockerError(f"{self.server} did not come back: {health}")
 
-    def disconnect(self) -> None:
-        self.cluster.sh("network", "disconnect", self.cluster.network, self.server)
+    def disconnect(self, *, daemon: bool = False) -> None:
+        for container in (self.server, self.daemon) if daemon else (self.server,):
+            self.cluster.sh("network", "disconnect", self.cluster.network, container)
 
-    def connect(self) -> None:
-        self.cluster.sh("network", "connect", self.cluster.network, self.server)
+    def connect(self, *, daemon: bool = False) -> None:
+        for container in (self.server, self.daemon) if daemon else (self.server,):
+            self.cluster.sh("network", "connect", self.cluster.network, container)
 
     def put_secret(self, path: str, data: bytes) -> None:
         """Write ``data`` to ``path`` in the server container, owner-only,
@@ -155,6 +173,17 @@ class Box:
             parsed = {"ok": False, "error": "no answer from inbox",
                       "stderr": result.stderr.decode("utf-8", "replace")[-1500:]}
         return parsed
+
+    def inbox_background(self, command: str, args: dict | None = None) -> subprocess.Popen:
+        """inbox, without waiting: for a fault applied while it runs."""
+        process = subprocess.Popen(
+            [self.cluster.docker, "exec", "-i", "-u", "dbbasic", self.server, "python", "-",
+             command, json.dumps(args or {})],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert process.stdin is not None
+        process.stdin.write(INBOX.read_bytes())
+        process.stdin.close()
+        return process
 
     def logs_text(self, container: str) -> str:
         result = self.cluster.sh("logs", container, check=False)
