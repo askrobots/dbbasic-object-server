@@ -132,6 +132,13 @@ does. A probe that has stopped running (its record is too old, missing or
 unreadable) now warns too: the daemon may be down. (c00ae03, 1493e86,
 062697e, 7708657)
 
+While that hold lasts, nothing can move the box's epoch or its replicated
+data: a restore is refused before it changes a file (it used to go through,
+remove rows and move the epoch past the new primary's, whose probe then
+fenced itself), and so are epoch markers and leaving replication.
+`confirm-primary` now says the lasting fix is the peer setting, since the
+next probe holds again. (ff24a00, f1a919a, 8f507f4, 4517a0b)
+
 ### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
 
 A follower copying one large write (a 50,000-row seed is one write) slowed
