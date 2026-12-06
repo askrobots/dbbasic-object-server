@@ -33,6 +33,7 @@ import dataclasses
 import importlib.util
 import json
 import random
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -56,10 +57,38 @@ NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
 FROZEN_PATH = Path(__file__).resolve().parent / "frozen" / "object_permissions_f88e2cc.py"
 
 
+FROZEN_NAME = "object_permissions_f88e2cc"
+
+
 def _load_frozen():
-    spec = importlib.util.spec_from_file_location("object_permissions_f88e2cc", FROZEN_PATH)
+    """The importlib recipe for loading a file as a module, in full.
+
+    The module is registered in sys.modules BEFORE it runs: its dataclasses
+    have string annotations (`from __future__ import annotations`), and on
+    Python 3.12 and 3.14 @dataclass looks the defining module up there while
+    building the class (dataclasses._is_type), so an unregistered module
+    fails at import with "'NoneType' object has no attribute '__dict__'".
+    3.15 does not look, which is how the first version passed locally and
+    failed the gate.
+
+    It stays registered. typing.get_type_hints, pickling and copying of its
+    objects, and anything else that resolves `cls.__module__` later need the
+    entry too; removing it would move the same failure to whichever of those
+    runs first. The name is the file's own, never "object_permissions", so
+    the live module is neither replaced nor shadowed (the guard test below
+    checks they stay two modules).
+    """
+    existing = sys.modules.get(FROZEN_NAME)
+    if existing is not None and getattr(existing, "__file__", None) == str(FROZEN_PATH):
+        return existing
+    spec = importlib.util.spec_from_file_location(FROZEN_NAME, FROZEN_PATH)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[FROZEN_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(FROZEN_NAME, None)
+        raise
     return module
 
 
@@ -109,6 +138,11 @@ def test_the_reference_is_a_separate_module_from_the_live_engine():
     assert frozen is not permissions
     assert frozen._matching_rule is not permissions._matching_rule
     assert not hasattr(frozen, "evaluate_permission")
+    # Registered under its own name (dataclasses on 3.12/3.14 need that), and
+    # the live engine's name still points at the live engine.
+    assert sys.modules[FROZEN_NAME] is frozen
+    assert sys.modules["object_permissions"] is permissions
+    assert frozen.PermissionRule.__module__ == FROZEN_NAME
 
 
 # --- the comparison -------------------------------------------------------------
