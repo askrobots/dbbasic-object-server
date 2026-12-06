@@ -369,8 +369,14 @@ def test_a_rotation_between_opening_and_listing_neither_repeats_nor_drops(tmp_pa
         object_logs.append_object_log(OBJECT, "INFO", f"m{i}", base_dir=data, max_log_bytes=10_000)
     real = object_logs._rotated_log_files
     writers = []
+    reader_thread = threading.current_thread()
 
     def rotate_now(path):
+        # Only the reader's listing is the moment to rotate at. The writer's
+        # own retention cleanup lists archives too; while this patch was
+        # still installed it started a second writer, and m4 was appended twice.
+        if threading.current_thread() is not reader_thread:
+            return real(path)
         writer = threading.Thread(
             target=object_logs.append_object_log,
             args=(OBJECT, "INFO", "m4"),
@@ -391,6 +397,7 @@ def test_a_rotation_between_opening_and_listing_neither_repeats_nor_drops(tmp_pa
     assert messages in (["m0", "m1", "m2", "m3"], ["m0", "m1", "m2", "m3", "m4"])
     after = tail(tmp_path, tail=20)
     assert [entry["message"] for entry in after.entries] == ["m0", "m1", "m2", "m3", "m4"]
+    assert len(writers) == 1
 
 
 def test_a_lock_held_forever_delays_the_read_but_does_not_stop_it(tmp_path, monkeypatch):
