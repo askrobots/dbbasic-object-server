@@ -333,6 +333,27 @@ def combining_mode(policy: PermissionPolicy | None) -> str:
     return policy.combining
 
 
+def decides_dron_1(policy: PermissionPolicy | None) -> bool:
+    """Is ``policy`` to be DECIDED under dron-1? The one question every
+    place that acts on the mode asks (the engine, check_create_on_behalf,
+    subject_reads_every_row, object_field_permissions' levels and write
+    check), so a dron-1 policy object can never be half-applied.
+
+    False for legacy (or no policy). True for dron-1 only while a test has
+    put it in _COMBINING_PREVIEW. Anything else raises ValueError, as the
+    engine always did: a policy built in code that names a mode this server
+    does not decide must not be read as legacy by one caller and as dron-1
+    by another. policy_from_dict never builds one, so on a box this is
+    always False. (combining_mode is for reporting the mode as written.)"""
+    mode = combining_mode(policy)
+    if mode == COMBINING_LEGACY:
+        return False
+    if mode in COMBINING_AVAILABLE or mode in _COMBINING_PREVIEW:
+        return mode == COMBINING_DRON_1
+    raise ValueError(_COMBINING_NOT_BUILT if mode == COMBINING_DRON_1
+                     else f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
+
+
 @dataclass(frozen=True)
 class PermissionDecision:
     """The result Scroll and the server can explain."""
@@ -626,12 +647,10 @@ def _evaluate(
     normalized_action = action.lower()
     explicit_policy = policy is not None
     active_policy = policy or PermissionPolicy(access_mode="public")
-    if (active_policy.combining is not None and active_policy.combining not in COMBINING_AVAILABLE
-            and active_policy.combining not in _COMBINING_PREVIEW):
-        # policy_from_dict never builds one; a policy built in code could.
-        # Deciding it as legacy would not be what it says (fail closed).
-        raise ValueError(_COMBINING_NOT_BUILT if active_policy.combining == COMBINING_DRON_1
-                         else f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
+    # Raises for a mode this server does not decide (a policy built in
+    # code; policy_from_dict never builds one): deciding it as legacy would
+    # not be what it says (fail closed).
+    dron_1 = decides_dron_1(active_policy)
     roles = _subject_roles(actor, active_policy)
     checked_at = now or datetime.now(timezone.utc)
 
@@ -703,7 +722,6 @@ def _evaluate(
     # dron-1 (A3) reads on past the first allow, so it hands _matching_rule
     # an iterator: each call resumes after the rule the last one returned.
     # legacy hands it the tuple, exactly as before.
-    dron_1 = active_policy.combining == COMBINING_DRON_1
     allow_pool: Iterable[PermissionRule] = iter(active_policy.rules) if dron_1 else active_policy.rules
     allow_misses: list[tuple[PermissionRule, str]] | None = [] if steps is not None else None
     allow_rule = _matching_rule(
@@ -2199,6 +2217,7 @@ def check_create_on_behalf(
     actor = subject or PermissionSubject.anonymous()
     if policy is None:
         return PermissionDecision.deny("no permission policy grants on-behalf creation")
+    dron_1 = decides_dron_1(policy)  # first: a mode it cannot decide raises, even for an admin
     roles = _subject_roles(actor, policy)
     if _has_admin_role(roles, policy):
         return PermissionDecision.allow("admin role")
@@ -2222,7 +2241,7 @@ def check_create_on_behalf(
     )
     if grant is None:
         return PermissionDecision.deny("no rule lets you create a record owned by someone else")
-    if policy.combining == COMBINING_DRON_1:
+    if dron_1:
         # Only an on_behalf grant lets this create happen, so (A3) its keys
         # are bounded by the union of those grants' lists; the record API
         # holds the write to this decision AND the ordinary create one.
@@ -2418,6 +2437,7 @@ def subject_reads_every_row(
     """
     if policy is None:
         return False
+    dron_1 = decides_dron_1(policy)  # first: a mode it cannot decide raises, even for an admin
     actor = subject or PermissionSubject.anonymous()
     roles = _subject_roles(actor, policy)
     if _has_admin_role(roles, policy):
@@ -2446,7 +2466,7 @@ def subject_reads_every_row(
     if _access_mode_decision(actor, policy.access_mode, READ,
                              collection=collection, object_id=None).allowed:
         return True
-    if policy.combining == COMBINING_DRON_1 and any(
+    if dron_1 and any(
             rule.effect == "allow" and not rule.not_applied and applies(rule) and rule.denied_fields
             and (rule.principal == "owner"
                  or _principal_matches(rule.principal, actor, roles, record=None))

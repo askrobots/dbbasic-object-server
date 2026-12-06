@@ -137,6 +137,9 @@ def _resolve_access(
     for a subject no entry matches, not one more matching level: counting
     it for everybody would make ``{"edit": ["owner"], "default":
     "hidden"}`` hide the field from its owner."""
+    # First, before any early answer: a mode this server does not decide
+    # raises here for every field, never only for the ones with a match.
+    dron_1 = object_permissions.decides_dron_1(policy)
     if not entries and default is None:
         return None
     matches = [
@@ -145,7 +148,7 @@ def _resolve_access(
         if object_permissions.principal_matches(principal, subject, policy, record=record)
     ]
     if matches:
-        if object_permissions.combining_mode(policy) == object_permissions.COMBINING_DRON_1:
+        if dron_1:
             if HIDDEN in matches:
                 return HIDDEN
             return max(matches, key=lambda access: _ACCESS_RANK[access])
@@ -230,7 +233,7 @@ def denied_write_fields(
     """
     submitted = list(submitted_fields)
     rule_denied: set[str] = set()
-    if object_permissions.combining_mode(policy) == object_permissions.COMBINING_DRON_1:
+    if object_permissions.decides_dron_1(policy):
         decisions = tuple(decisions)
         rule_denied = {
             name for name in submitted

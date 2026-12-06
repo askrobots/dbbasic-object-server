@@ -1746,7 +1746,14 @@ row is allowed never depended on rule order, and A3 is about fields.
   owner lists `owner_id`. An update is decided
   on the stored row and on the row as it would be, and a key must pass
   both decisions. Under `legacy` an allow rule's lists still apply to reads
-  only (below).
+  only (below). **So switching a policy to `dron-1` changes what writes are
+  refused:** a rule written under `legacy` as `"actions": ["read",
+  "update"], "fields": ["status"]` let its holders update any field the
+  schema let them (the list only cut down what they read); under `dron-1`
+  the same rule refuses an update that sends any key but `status`. A
+  restore whose policy switches to `dron-1` lists these rules (every allow
+  covering create or update with `fields` or `denied_fields`) in its
+  `combining` change, under `write_limiting_rules`.
 - **`on_behalf`**: a create whose `owner_id` names someone else needs an
   `on_behalf` grant. Under `dron-1` that decision carries the union of the
   matching `on_behalf` grants' lists, and a key must pass it and the create
@@ -1783,7 +1790,10 @@ the one test of a field against a decision, used by every read redaction
 notifications, feeds, history lines and folds), the list filter's field
 check and the write check (`object_field_permissions.denied_write_fields`).
 The levels: `object_field_permissions._resolve_access`, under every read
-and write. `/ws` pushes carry no fields.
+and write. `/ws` pushes carry no fields. Each of these asks
+`object_permissions.decides_dron_1` whether to apply `dron-1`, and it raises
+for a `dron-1` policy the server may not decide, so a policy object that got
+past the file check cannot be applied in one place and refused in another.
 
 **Trace.** `fields` and `denied_fields` are the combined lists. Under
 `dron-1` the trace also has `field_rules`, the ids of the rules in G in

@@ -599,3 +599,149 @@ def test_with_the_preview_on_a_stored_dron_1_file_still_fails_closed(dron1, tmp_
     enable_admin_token(monkeypatch)
     status, _, body = request("/collections/tickets/records", headers=_as("sam", "support"))
     assert (status, body.get("code")) == (503, "permission_policy_unavailable")
+
+
+# --- a field granted only on some rows (the review's cross-rule probe) -------------------
+#
+# The collection-level answer is the union over every rule that might grant a
+# row, so it decides only which fields may be FILTERED on; every row is then
+# decided, redacted and filter-checked on its own decision. These pin that a
+# field one rule grants on open rows never leaks from a closed row, by the
+# row itself, by a filter on its hidden value, or by search.
+
+PROBE_POLICY = {"access_mode": "role_based", "rules": [
+    {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "tickets",
+     "fields": ["id", "title", "status"]},
+    {"effect": "allow", "principal": "role:support", "actions": ["read"], "collection": "tickets",
+     "fields": ["id", "notes"], "row_filter": {"status": "open"}},
+    {"effect": "allow", "principal": "role:support", "actions": ["read"], "collection": "tickets",
+     "fields": ["id"], "denied_fields": ["cost"], "row_filter": {"status": "closed"}},
+]}
+PROBE_SCHEMA = {"fields": [{"name": name} for name in ("id", "owner_id", "title", "status", "notes", "cost")],
+                "search": {"fields": ["title", "notes"], "result_fields": ["id", "title", "notes"]}}
+
+
+@pytest.fixture(params=["legacy", DRON_1])
+def probe(request, tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    write_records(data_dir, "tickets",
+                  "id\towner_id\ttitle\tstatus\tnotes\tcost\n"
+                  "t1\tolga\tPrinter\topen\tzebra toner\t9\n"
+                  "t2\tpete\tMonitor\tclosed\tcable secret\t4\n")
+    schema = data_dir / "schemas" / "tickets.json"
+    schema.parent.mkdir(parents=True, exist_ok=True)
+    schema.write_text(json.dumps(PROBE_SCHEMA))
+    save_permission_policy(data_dir, PROBE_POLICY)
+    if request.param == DRON_1:
+        _load_as_dron_1(monkeypatch)
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+    monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
+    monkeypatch.setenv(object_server.PERMISSION_TRUST_HEADERS_ENV, "true")
+    enable_admin_token(monkeypatch)
+    return request.param
+
+
+def test_a_field_granted_on_open_rows_shows_on_the_open_row_only(probe):
+    status, _, body = request("/collections/tickets/records", headers=_as("sam", "support"))
+    assert status == 200
+    shown = {row["id"]: set(row) for row in body["records"]}
+    if probe == DRON_1:
+        assert shown == {"t1": {"id", "title", "status", "notes"}, "t2": {"id", "title", "status"}}
+    else:
+        assert shown == {"t1": {"id", "title", "status"}, "t2": {"id", "title", "status"}}
+
+
+@pytest.mark.parametrize("query, dron_1_ids", [
+    ("notes=zebra%20toner", ["t1"]),      # the open row's notes are readable: it matches
+    ("notes=cable%20secret", []),         # the closed row's notes are hidden: no oracle on them
+])
+def test_a_filter_on_a_field_hidden_on_some_rows_matches_only_where_it_is_shown(probe, query, dron_1_ids):
+    status, _, body = request("/collections/tickets/records", query_string=query, headers=_as("sam", "support"))
+    if probe == DRON_1:
+        assert status == 200 and [row["id"] for row in body["records"]] == dron_1_ids
+    else:
+        assert status == 400                  # legacy: the first rule's list has no notes
+
+
+@pytest.mark.parametrize("query", ["cost=4", "cost=9"])
+def test_a_vetoed_field_is_not_filterable(probe, query):
+    status, _, body = request("/collections/tickets/records", query_string=query, headers=_as("sam", "support"))
+    assert status == 400 and "not filterable" in body["error"]
+
+
+@pytest.mark.parametrize("term, dron_1_ids", [("cable", []), ("zebra", ["t1"])])
+def test_search_does_not_match_a_field_hidden_on_that_row(probe, term, dron_1_ids):
+    status, _, body = request("/api/search", query_string=f"q={term}", headers=_as("sam", "support"))
+    assert status == 200
+    found = [row["id"] for row in body["results"].get("tickets", [])]
+    assert found == (dron_1_ids if probe == DRON_1 else [])
+
+
+# --- every place that acts on the mode refuses a dron-1 policy it may not decide ----------
+
+_ADMIN = PermissionSubject(user_id="ada", roles=("admin",))
+MODE_READERS = {
+    "schema level (a field with permissions)": lambda tmp: object_field_permissions.field_access(
+        {"name": "f", "permissions": {"owner": "edit"}}, subject=SUPPORT, policy=_policy(SUPPORT_NOTES),
+        record=ROW),
+    "schema level (a field without)": lambda tmp: object_field_permissions.field_access(
+        {"name": "f"}, subject=SUPPORT, policy=_policy(SUPPORT_NOTES), record=ROW),
+    "write check": lambda tmp: object_field_permissions.denied_write_fields(
+        "tickets", ["title"], subject=SUPPORT, policy=_policy(SUPPORT_NOTES), base_dir=tmp),
+    "on_behalf, even for an admin": lambda tmp: object_permissions.check_create_on_behalf(
+        _ADMIN, policy=_policy(SUPPORT_NOTES), collection="tickets", record=ROW),
+    "every row whole, even for an admin": lambda tmp: object_permissions.subject_reads_every_row(
+        _ADMIN, "tickets", policy=_policy(SUPPORT_NOTES)),
+    "the engine, even for an admin": lambda tmp: object_permissions.check_permission(
+        _ADMIN, "read", policy=_policy(SUPPORT_NOTES), collection="tickets"),
+}
+
+
+@pytest.mark.parametrize("reader", MODE_READERS.values(), ids=MODE_READERS.keys())
+def test_each_place_that_acts_on_the_mode_refuses_dron_1_without_the_preview(reader, tmp_path):
+    """Defence in depth: only policy_from_dict stands between a file and the
+    engine, so a dron-1 policy object built some other way must be refused
+    by every reader of the mode, not decided by some and refused by others
+    (object_permissions.decides_dron_1)."""
+    with pytest.raises(ValueError, match="not available on this server yet"):
+        reader(tmp_path)
+
+
+def test_decides_dron_1_is_false_for_legacy_and_refuses_an_unknown_mode():
+    for mode in ("dron-2", "Legacy"):
+        with pytest.raises(ValueError, match="must be one of"):
+            object_permissions.decides_dron_1(_policy(combining=mode))
+    assert object_permissions.decides_dron_1(_policy(combining=None)) is False
+    assert object_permissions.decides_dron_1(_policy(combining="legacy")) is False
+    assert object_permissions.decides_dron_1(None) is False
+
+
+# --- switching to dron-1 names the rules that start limiting writes ----------------------
+
+def test_a_restore_switching_to_dron_1_names_the_rules_whose_lists_start_limiting_writes():
+    """Under legacy a rule's field lists bind reads only; under dron-1 a
+    read+update rule with `fields` starts refusing an update sending any
+    other key. The restore difference says so, by rule."""
+    import object_policy_diff
+
+    def as_dict(rules, combining=None):
+        payload = {"access_mode": "role_based", "rules": rules, **({"combining": combining} if combining else {})}
+        policy = object_permissions.policy_from_dict({k: v for k, v in payload.items() if k != "combining"})
+        return {**object_permissions.policy_to_dict(policy), **({"combining": combining} if combining else {})}
+
+    rules = [
+        {"effect": "allow", "principal": "role:support", "actions": ["read", "update"],
+         "collection": "tickets", "fields": ["status"]},
+        {"effect": "allow", "principal": "registered", "actions": ["read"],
+         "collection": "tickets", "fields": ["title"]},
+        {"effect": "allow", "principal": "role:clerk", "actions": ["create"],
+         "collection": "tickets", "denied_fields": ["cost"]},
+    ]
+    diff = object_policy_diff.compute_policy_diff(as_dict(rules), as_dict(rules, DRON_1))
+    [change] = diff["changes"]
+    assert (change["kind"], change["effect"]) == ("combining", "loosens")
+    assert "2 allow rules with a field list will also refuse a create or update" in change["text"]
+    assert len(change["write_limiting_rules"]) == 2
+    assert all("registered" not in line for line in change["write_limiting_rules"])
+    back = object_policy_diff.compute_policy_diff(as_dict(rules, DRON_1), as_dict(rules))["changes"][0]
+    assert "write_limiting_rules" not in back

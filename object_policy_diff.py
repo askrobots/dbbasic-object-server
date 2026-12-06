@@ -239,10 +239,22 @@ def compute_policy_diff(
     before_mode = current.get("combining") or object_permissions.COMBINING_LEGACY
     after_mode = snapshot.get("combining") or object_permissions.COMBINING_LEGACY
     if before_mode != after_mode:
+        text = f"rule combining {before_mode} -> {after_mode} (changes how every rule is read)"
+        extra: dict[str, Any] = {}
+        if after_mode == object_permissions.COMBINING_DRON_1:
+            # Under dron-1 an allow's field lists also bound the keys a
+            # create or update may send (docs/permissions-model.md, "dron-1:
+            # field lists and field levels"); under legacy they bind reads
+            # only. Name the rules that will start refusing writes.
+            limited = [describe_rule(rule) for rule in snapshot.get("rules", ())
+                       if _limits_write_keys_under_dron_1(rule)]
+            if limited:
+                text += (f"; {len(limited)} allow rule{'s' if len(limited) != 1 else ''} with a field "
+                         "list will also refuse a create or update sending a key outside it")
+                extra["write_limiting_rules"] = limited
         changes.append(_change(
-            "combining", LOOSENS,
-            f"rule combining {before_mode} -> {after_mode} (changes how every rule is read)",
-            before=before_mode, after=after_mode,
+            "combining", LOOSENS, text,
+            before=before_mode, after=after_mode, **extra,
         ))
 
     for role in sorted(set(snapshot["admin_roles"]) - set(current["admin_roles"])):
@@ -286,6 +298,16 @@ def compute_policy_diff(
         },
         "changes": changes,
     }
+
+
+def _limits_write_keys_under_dron_1(rule: Mapping[str, Any]) -> bool:
+    """A rule_to_dict allow covering create or update with ``fields`` or
+    ``denied_fields``: under legacy its lists bind reads only, under dron-1
+    they also bound the keys such a write may send."""
+    actions = set(rule.get("actions") or ())
+    return (rule.get("effect") == "allow"
+            and bool(actions & {"create", "update", "*"})
+            and (rule.get("fields") is not None or bool(rule.get("denied_fields"))))
 
 
 def _change(kind: str, effect: str, text: str, **extra: Any) -> dict[str, Any]:
