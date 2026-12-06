@@ -9747,8 +9747,29 @@ Covered:
   balance) is NOT fenced: a require that hid a sibling dispute's credit
   raised the credit ceiling, one that hid a refund made a retry refund
   twice, one that hid a payment freed a paid booking's place. Such a read
-  takes every row, and when a require hides any row that matters to the
-  decision from the caller the object refuses with
+  takes every row. There are two kinds of gate.
+
+  A **shared count** answers the caller only yes or no about a resource
+  everyone shares: a promotion's use cap (`action_check_promotion` and
+  checkout's use of a code) and a pickup window's places (`action_pickup_slots`
+  and checkout's lapsed holds). Nothing of the rows is shown, copied or
+  credited to the caller, so it counts every row and never refuses: a
+  refusal would let any ""own rows"" require close the code or the window to
+  every shopper. The answer is the one a box without the rule gives, and
+  carries nothing of the rows beyond what it did before require existed (a
+  used-up code says how many uses its limit allows, as always). The guard
+  holds it to `# access: shared count (unfenced; never refuses; none of its
+  rows is returned)`: not fenced, no `refuse_if_fenced` on it in its
+  function, and (best effort) no name holding its rows in what the function
+  returns (rule 5b; `SHARED_COUNT_FUNCTIONS` names them). Stock
+  availability is read through `object_stock` and the reservations helper,
+  unfenced and never refusing, as before.
+
+  Every other gate (a **credit or copy gate**: dispute and refund ceilings,
+  the ""already done"" checks, what is left to ship or receive, a till
+  correction's evidence, a number allocation, a balance) refuses: when a
+  require hides any row that matters to the decision from the caller the
+  object refuses with
   `object_access.EvidenceFencedError` (`Access.refuse_if_fenced(collection,
   rows, action)`), which the server answers 403 (`forbidden`) with nothing
   written, as `action_reverse_journal` does. Fencing is only for rows shown
@@ -9761,9 +9782,7 @@ Covered:
   is fenced)`, may not be wrapped in `fenced` / `fenced_row`, and its
   function must call `refuse_if_fenced` on the same collection (rule 5);
   `GATE_FUNCTIONS` lists the gates named in review and fails if any of them,
-  or a function of its file it calls, fences a read. The cost: under a
-  require rule a shopper can be refused a pickup slot, a promotion or a
-  checkout because a row they cannot see decides it. Promotions and gift
+  or a function of its file it calls, fences a read. Promotions and gift
   cards looked up by their code stay fenced (an unreadable one answers as
   missing), so a refusal never says a code exists;
 - **refusals are never swallowed.** `object_access.MUST_ESCAPE`
@@ -9816,6 +9835,15 @@ Not covered, and why:
   label purchase's claim, a till approval given back): the write restores the
   same field on the same row the request claimed under a row check, and a
   refusal there would leave the row claimed for good.
+- **Undoing this request's own write** (checkout's reversal of the gift-card
+  debit it just made when the payment cannot be recorded; a till
+  correction's void of the credit-note header it just wrote when the rest
+  cannot be): the forward write was judged, and a refusal of the undo would
+  leave the card charged with no payment, or an empty credit note standing.
+  It carries `# access: rollback of this request's own write: <name>`; the
+  guard checks it is in an `except` handler, its row is made from `<name>`,
+  and its function wrote `<name>` before the `try` (rule 6b). Any failure to
+  write the gift-card reversal answers that the wallet needs a human.
 - **Helper modules a package object calls without a fence**, for example
   `object_banking.reconciliation`, the unattended `compose_posted_journal`
   callers (payments, expenses, stock: they book for the box, not for a
@@ -9834,9 +9862,12 @@ Not covered, and why:
   sheet stay fenced (a report of the rows the caller may read, not a
   decision); with a require on journals they can disagree with the books.
   The kitchen board stays fenced likewise.
-- **Availability.** Gates that refuse rather than decide on part of their
-  evidence refuse shoppers too: under a require on payments, orders or
-  redemptions, a pickup slot, a promotion or a checkout can answer 403.
+- **Availability.** A credit or copy gate refuses whoever runs it when a
+  require hides relevant rows from them. The shopper-facing counts (a
+  promotion's cap, a window's places) are shared counts and never refuse,
+  but a checkout can still be refused by the gift card, the backorder
+  notices or the slot's own counter row when a rule hides those from the
+  shopper.
 - The change history routes (admin token only), and anything with permissions
   not enforced: like every rule, a require applies to the record API only
   when enforcement is on (objects asking `Access` always apply the policy).
