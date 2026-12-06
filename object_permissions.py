@@ -2537,13 +2537,18 @@ def _matching_rule(
 #     subscribe, a write's pre-lookup gate) a filtered require waits for
 #     the row, as a filtered deny does: the question is not about any row.
 #     Every such caller asks again per row before it shows or changes one
-#     (docs/permissions-model.md, "Require rules and lists"), and that is
+#     (docs/permissions-model.md, "Require rules and reads"), and that is
 #     where this refuses. The planner (plan_row_filter) ignores require
 #     rules: ignoring a narrowing rule keeps its candidates a superset.
-#   - Writes need nothing of their own: a create is decided on the row as
-#     sent, an update on the stored row AND on the row as it would be, a
-#     delete on the stored row -- so a write can neither reach a row outside
-#     the fence nor move one out of it.
+#   - Writes: a create is decided on the row as sent, an update on the
+#     stored row AND on the row as it would be, a delete on the stored row,
+#     and storage asks failing_require once more of the row exactly as it
+#     will write it, after the pre-write hook and computed fields
+#     (object_records' row_check) -- so a write can neither reach a row
+#     outside the fence nor move one out of it.
+#   - Code that reads storage without check_permission per row applies the
+#     require step alone through object_access.Access (fenced,
+#     within_requires, row_check), which calls failing_require below.
 #
 # The declaration (check_rule_declaration) holds a require to the shape
 # that means something: a non-empty row_filter, a collection, no object_id,

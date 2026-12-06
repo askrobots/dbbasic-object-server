@@ -306,6 +306,12 @@ because a server that reads only 0.2 would refuse such a package for its
 unknown effect, a message that reads like a typo, where the declared version
 gives it the real reason ("written for DRON 0.3 ... upgrade the server").
 A package declaring 0.2 or 0.1, or nothing, installs as before.
+A require condition on a `$`-variable that resolves to nothing for the
+subject holds for no row, and a stored require with a mistake the save would
+refuse is read strictly (it refuses more, never less); both are described in
+permissions-model.md. Where a require does not reach (rollup and
+materialized totals, some package objects' reads) is listed there too, under
+"Require rules and reads".
 
 ## Known gaps in 0.3
 

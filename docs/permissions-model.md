@@ -1424,6 +1424,13 @@ How it is judged:
   the same fact at different times, and a fence must not change when a column
   appears. An ordered condition that cannot be judged (a date bound against
   text) also refuses.
+- **A variable that resolved to nothing refuses.** A condition on a
+  `$`-variable that is unset for the subject (`$account_id` for a user with
+  no account), blank, or not a variable the engine knows (`$acount_id`)
+  holds for no row, whatever the operator: `{"vendor": {"op": "ne",
+  "value": "$account_id"}}` does not let a user without an account through.
+  A set-valued variable that resolves to an empty set (`$accessible_projects`
+  with no projects) is an answer, "none", and is judged as one.
 - **Who and what.** It applies to the subjects its principal matches, for its
   actions, on its collection, inside its time window. An `owner` require
   fences only the rows the subject owns.
@@ -1432,8 +1439,12 @@ How it is judged:
   the row there, as a filtered deny does, and the row question refuses.
 - **Writes.** A create is judged on the row as sent (owner stamped), an update
   on the stored row and on the row as it would be after the change, a delete
-  on the stored row. So a write can neither reach a row outside the fence nor
-  move a row out of it, nor leave a fenced field blank.
+  on the stored row. Then, after the collection's pre-write hook and the
+  computed fields, storage asks the require rules once more of the row exactly
+  as it would write it, under its lock, and refuses with 403 and nothing
+  written if it fails (a hook may move a row, and a computed field may follow
+  a field that changed). So a write can neither reach a row outside the fence
+  nor move a row out of it, nor leave a fenced field blank.
 - **Refusal.** A 403 with the rule's `reason`; a single-row GET answers 404,
   as for a missing row.
 
@@ -1445,8 +1456,19 @@ field list; the whole row is judged), sets `on_behalf`, or uses the
 `owner_fallback` marker. Time windows are allowed, as on a deny. A package
 that ships a require must declare `"dron": "0.3"` or later in its manifest,
 so a server that cannot read require refuses the package by its version
-rather than by the rule. A stored require with no row filter (a hand edit) is
-still read, refuses nothing, and is reported as a serious finding.
+rather than by the rule.
+
+A stored require with a serious mistake (a hand edit the save would have
+refused) is read strictly, always, whether or not
+`DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS` is on: a broken fence must never
+become no fence. A row filter the engine cannot read (missing, empty or
+misspelt) is one no row meets; an `expires_at` or `valid_from` it cannot read
+keeps the rule in force at all times; a principal that is not one applies it
+to everybody; an action that is not one applies it to every action; an
+`object_id` is ignored and the rule fences its collection. Each is reported
+as a serious finding in `GET /permissions/status`, saying what the engine
+does. An admin role is decided before any require, so this cannot lock an
+admin out of fixing it.
 
 A restore's policy difference counts removing a require, changing its row
 filter in any way, dropping one of its actions or moving its window as a
@@ -1454,11 +1476,19 @@ loosening; adding one tightens.
 
 ### Require rules and reads
 
-Every path that reads rows under a permission filter asks the engine about
-each row before it shows it, so a require (and a filtered deny or allow)
-holds on all of them. Each was checked for require; the tests are in
-`tests/test_permission_require_reads.py`, through the app where there is a
-route, and the two marked *(read)* were checked by reading the code:
+What a require covers, and what it does not, is listed here exactly. The
+record API asks the engine about each row; code that reads storage itself
+asks it through one choke point, `object_access.Access`: `fenced(collection,
+rows)` and `within_requires(action, collection, row)` for what it reads, and
+`row_check=access.row_check(action, collection)` on every write it makes for a
+person, which storage asks of the final row under its lock (a refusal is
+`object_records.RowRefusedError`, answered 403 by the server). The tests are
+in `tests/test_permission_require_reads.py`,
+`tests/test_permission_require_owner_folds.py` and
+`tests/test_permission_require_final_row.py`, through the app where there is a
+route; the items marked *(read)* were checked by reading the code.
+
+Covered:
 
 - the record list `GET /collections/{c}/records`, with the row-filter index
   off, on and in shadow mode (the index's plan ignores require rules, which
@@ -1479,12 +1509,54 @@ route, and the two marked *(read)* were checked by reading the code:
 - `object_corrections.role_grants` and `denied_by_rule`, which ask a policy
   cut down to some of its rules, keep require rules beside the denies;
 - on-behalf creation (`check_create_on_behalf`);
-- WebDAV listings of a user's files, which run the same per-row check *(read)*.
+- WebDAV listings of a user's files, which run the same per-row check *(read)*;
+- the owner-scoped folds the server computes itself: `GET /api/stock` and
+  `GET /api/finance/summary` (and the MCP `get_stock_levels` /
+  `get_finance_summary` and AI chat tools, which call those routes), and the
+  `site_stock`, `site_trial_balance` and `site_statements` pages, through a
+  `fence` the folds in `object_stock` and `object_finance` now take (stock
+  locations are not fenced there: they only classify moves already fenced, and
+  nothing of a location is shown);
+- `/api/share` (a row the owner is fenced out of is not theirs to share: 404),
+  `/prefs`, `/prefs/{key}` and `/api/flags` (the caller's own preference rows);
+- every package object exempted from the access guard because it reads the
+  caller's own rows or is role-only (`# access: own rows only ...`,
+  `# access: role-only object ...`, "the caller's own", "witness"): reads go
+  through `fenced` / `within_requires`, writes pass `row_check`, and
+  `tests/test_object_access_guard.py` fails any such exemption that does not
+  (its rule 3);
+- every create or update a package object makes after asking
+  `can(action, collection, stored_row)`: it passes `row_check` too, so the row
+  after the change is judged (the guard's rule 4). Where a refusal there would
+  come after money or another record was written (resolving a run or a
+  dispute, confirming a scan, raising a time-and-materials invoice), the
+  object asks `within_requires` of the row as it will be before it writes
+  anything.
 
-Not a permission-filtered read, and unchanged: the change history routes
-(admin token only), and stored folds that are written by the server rather
-than read by a caller (rollup and materialized fields hold whatever they
-summed, as they do under an allow's row filter).
+Not covered, and why:
+
+- **Rollups and materialized fields.** They fold rows outside row permissions
+  (the daemon's posture) into their own target collection, so a require on the
+  SOURCE collection does not fence the folded totals; the target rows are
+  fenced only by rules on the target collection. This is the same as under a
+  filtered allow: a rollup counts rows its reader could not list. Fence the
+  target, or do not declare the rollup, where the total itself must be fenced.
+- **Package objects' other exemptions.** An object that reads the children of
+  a record it asked `Access` about ("lines of the order read through Access
+  above", "history of ..."), a capability link (an invoice or order found by
+  its secret token), a guest basket or checkout, the storefront catalog, box
+  configuration, or a system write after an access check, does not apply
+  require rules to the collection it reads or writes that way. A require on
+  `order_lines` does not fence the lines an order page shows for an order the
+  caller may read.
+- **Helper modules a package object calls without a fence**, for example
+  `object_banking.reconciliation`, `object_finance.compose_posted_journal`
+  (the reversing journal `action_reverse_journal` writes), and `object_wallet`
+  and `object_stock` functions other than `stock_levels`. Each reads or writes
+  storage for its caller's object; the guard test does not scan helper calls.
+- The change history routes (admin token only), and anything with permissions
+  not enforced: like every rule, a require applies to the record API only
+  when enforcement is on (objects asking `Access` always apply the policy).
 
 ### How the rules combine: `combining`
 
@@ -1627,6 +1699,19 @@ for admins, roles and unowned rows, and were the bugs. Where the filter is
 strictly tighter than the engine (the caller's own rows and nothing else)
 say so in the comment; where it can pass a row the engine would refuse, use
 `object_access`.
+
+Require rules made "strictly tighter" untrue for two kinds of exemption: a
+require may fence a person out of some of their own rows, and a role out of
+some rows it reads. So the guard checks two more things mechanically. An
+exemption whose reason claims the caller's own rows or a role (own rows,
+the caller's own, role-only, keyed by identity, witness) must apply the
+caller's require rules to that collection in the same file: `access.fenced`
+or `access.within_requires` for a read (or
+`object_corrections.denied_by_rule`, which keeps every require), and
+`row_check=access.row_check(action, collection)` on the call itself for a
+create or update. And every create or update decided through `Access` must
+pass that `row_check` too, because `can(action, collection, stored_row)`
+judged the row before the change ([Require rules and reads](#require-rules-and-reads)).
 
 New public functions in `object_records` must be classified in the test
 (reads rows, writes rows, or neither), so the list the guard enforces
