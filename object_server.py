@@ -12908,8 +12908,13 @@ def _storage_failure(verb: str):
 
 # What the record API answers for each exception a write raises (S61), in
 # the order they are tried. An exception no entry names is not caught.
+def _row_refused(exc) -> tuple[int, dict[str, Any]]:
+    return 403, {"status": "error", "error": str(exc), "code": "forbidden"}
+
+
 _CREATE_STORAGE_ANSWERS: tuple = (
     (object_replication_journal.NotPrimaryError, _not_primary_refusal),
+    (object_records.RowRefusedError, _row_refused),
     (object_collections.InvalidCollectionNameError, _plain_refusal(400)),
     (object_collections.CollectionNotFoundError, _plain_refusal(404)),
     (object_records.DuplicateRecordIdError, _plain_refusal(409)),
@@ -12921,6 +12926,7 @@ _CREATE_STORAGE_ANSWERS: tuple = (
 )
 _UPDATE_STORAGE_ANSWERS: tuple = (
     (object_replication_journal.NotPrimaryError, _not_primary_refusal),
+    (object_records.RowRefusedError, _row_refused),
     (object_records.RecordNotFoundError, _plain_refusal(404)),
     (object_records.VersionConflictError, _conflict_refusal),
     (object_records.UniqueConstraintError, _unique_refusal),
@@ -12992,6 +12998,33 @@ async def _write_landed(
         return _WriteDone(record)
     answer, readable = _record_for_write_answer(record, headers, collection=collection, now=now)
     return _WriteDone(record, answer, readable)
+
+
+def _final_row_require_check(permission_check: dict[str, Any], action: str, *,
+                             collection: str, now: datetime):
+    """The require rules, asked again of the row exactly as storage would
+    write it, under its lock: after the pre-write hook and the computed
+    fields, either of which can change a field a require judges after every
+    gate above has passed. None (nothing to ask) when permissions are not
+    enforced or the policy holds no require rule; an admin role passes."""
+    if not permission_check.get("enforced"):
+        return None
+    subject, policy = permission_check["subject"], permission_check["policy"]
+    if not object_permissions.has_require_rules(policy):
+        return None
+
+    def check(row: Mapping[str, Any]) -> str | None:
+        try:
+            unmet = object_permissions.failing_require(
+                subject, action, policy=policy, collection=collection, record=row, now=now)
+        except ValueError:
+            return "The permission policy cannot be read, so this write cannot be checked. Nothing was written."
+        if unmet is None:
+            return None
+        return (f"{unmet.reason or 'The row does not meet a required condition'} "
+                "(as it would be stored, after the collection's hook and computed fields). "
+                "Nothing was written.")
+    return check
 
 
 async def _gated_create(
@@ -13154,6 +13187,8 @@ async def _gated_create(
             hooked,
             base_dir=_data_dir(),
             actor=_record_change_actor(headers),
+            row_check=_final_row_require_check(permission_check, object_permissions.CREATE,
+                                               collection=collection, now=now),
         ),
     )
     if record is None:
@@ -13322,6 +13357,8 @@ async def _gated_update(
         # never the unkeyed fingerprint (object_records.client_record_rev).
         expected_client_rev=client_rev,
         judged_rev=judged_rev,
+        row_check=_final_row_require_check(permission_check, object_permissions.UPDATE,
+                                           collection=collection, now=now),
     ))
     if record is None:
         return out

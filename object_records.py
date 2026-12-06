@@ -434,6 +434,14 @@ class InvalidRecordPayloadError(ValueError):
     """Raised when a record write payload is not usable."""
 
 
+class RowRefusedError(ValueError):
+    """Raised when a write's ``row_check`` refuses the row as it would be
+    stored (after defaults, computed fields and canonical values). Nothing
+    is written. The record API answers it 403: it is the permission
+    engine's answer about the final row (a require rule it does not meet),
+    which a hook or a computed field may have changed after the gates."""
+
+
 class TransitionNotAllowedError(InvalidRecordPayloadError):
     """Raised when a transition's value is valid but its guard denies the subject.
 
@@ -1147,6 +1155,20 @@ def get_collection_record(
     return _surface_extra(existing_row, extra_names=extra_names)
 
 
+def _run_row_check(row_check: Callable[[Mapping[str, Any]], str | None] | None,
+                   row: Mapping[str, Any]) -> None:
+    """``row_check`` (a create's or update's) on the row exactly as it would
+    be stored, after defaults, computed fields and canonical values: a
+    refusal message raises RowRefusedError and nothing is written. The
+    record API passes one so a require rule is judged on the final row, not
+    only on the row its gates saw before the pre-write hook ran."""
+    if row_check is None:
+        return
+    refusal = row_check(dict(row))
+    if refusal is not None:
+        raise RowRefusedError(refusal)
+
+
 def create_collection_record(
     collection: str,
     record: dict[str, Any],
@@ -1157,6 +1179,7 @@ def create_collection_record(
     preserve_read_only: bool = False,
     allow_computed_submission: bool = False,
     record_changes: bool = True,
+    row_check: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> dict[str, str]:
     """Append one record to a collection TSV and return the stored row.
 
@@ -1224,6 +1247,7 @@ def create_collection_record(
         allow_computed_submission=allow_computed_submission,
     )
     clean = _canonicalize_schema_values(collection, clean, base_dir=base_dir, roots=roots)
+    _run_row_check(row_check, clean)
     clean = _route_extra(clean, existing_blob={}, extra_names=extra_names)
 
     path = collection_records_file(collection, base_dir=base_dir)
@@ -1349,6 +1373,7 @@ def update_collection_record(
     record_changes: bool = True,
     judged_rev: str | None = None,
     expected_client_rev: str | None = None,
+    row_check: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> dict[str, str]:
     """Update one existing record by id and return the stored row.
 
@@ -1476,6 +1501,7 @@ def update_collection_record(
         updated = _canonicalize_schema_values(
             collection, updated, base_dir=base_dir, roots=roots
         )
+        _run_row_check(row_check, updated)
         # Schema `locked_when`: judged here, against the row just read under
         # the lock, not against whatever an earlier gate read. Before
         # _route_extra, while a `store: extra` field is still a top-level
