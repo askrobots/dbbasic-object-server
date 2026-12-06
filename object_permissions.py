@@ -7,13 +7,14 @@ but clients should not be trusted to enforce them.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import math
 import re
 from dataclasses import dataclass, field, replace
 import os
 from datetime import datetime, timezone
-from typing import Any, Collection, Iterable, Iterator, Mapping
+from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple
 
 from object_namespace import parse_user_object_id
 
@@ -287,6 +288,140 @@ class PermissionDecision:
         return cls(False, reason, code, http_status)
 
 
+# --- the decision, and the trace of how it was reached ---------------------
+#
+# THE PROBLEM. "Why was this allowed / refused?" had no answer the engine
+# could give. A decision carried a reason string -- a rule's `reason`, or a
+# fixed phrase -- but not WHICH rule, nor which steps were consulted on the
+# way, nor why the rules that did not decide were passed over. A later
+# "why" route (admin token only) and audit entries need that, and the only
+# answer worth having is one produced by the code that decides: an
+# explanation computed beside the decision, by a second walk over the
+# rules, is a mirror, and a mirror drifts (see the planner's note below on
+# exactly that happening).
+#
+# THE ANSWER. `_evaluate` is the engine. It walks the steps in their one
+# order -- admin role, any matching deny, access mode, the first matching
+# allow, owner fallback -- and, when handed a list, records each step it
+# consulted: the rule that decided (by stable id and position), or for each
+# rule of that effect that names this action and resource, the first test
+# it failed. `evaluate_permission` asks for the trace; `check_permission`
+# calls the same `_evaluate` with no list, so there is one code path, and a
+# trace is built only when one is asked for: the recording is `if steps is
+# not None` beside branches the decision already takes.
+#
+# WHY check_permission does not literally return
+# `evaluate_permission(..., trace=False).decision`: that was the first
+# version, and it cost +6.8% per call on a three-rule policy (the extra
+# keyword call and the result tuple; +1.4% with the 448 shipped rules).
+# check_permission runs once per row of a list, so it calls `_evaluate`
+# directly instead -- the same function, without the wrapper.
+#
+# WHAT IS DELIBERATELY NOT HERE. No HTTP route, no audit change and no log
+# line: step 1 of the DRON combining work (AskRobots 56d98efe) is "the same
+# decisions, now traceable". tests/test_permission_trace.py holds the new
+# path to a frozen copy of the old function over every shipped rule and a
+# grid of made-up policies.
+
+TRACE_STEPS = ("admin", "deny", "access_mode", "allow", "owner_fallback")
+
+# Why a rule of the step's effect was passed over: the FIRST test it failed,
+# in _matching_rule's own order. "action" and "resource" misses are not
+# listed one by one (a box has hundreds of rules about other collections);
+# a step counts them in `unrelated`.
+MISS_REASONS = (
+    "not_applied",              # a widened stored allow, skipped to fail closed
+    "inactive",                 # outside valid_from / expires_at
+    "action",
+    "resource",
+    "principal",                # the subject is not the rule's principal
+    "row_filter_needs_record",  # a filtered deny, asked with no record
+    "row_filter",               # the record does not satisfy the row filter
+)
+
+
+class RuleMiss(NamedTuple):
+    """A rule that was consulted and did not decide, and why."""
+
+    rule_id: str
+    index: int
+    why: str
+
+
+@dataclass(frozen=True)
+class PermissionTraceStep:
+    """One step the engine consulted, in order.
+
+    ``outcome`` is ``allowed`` or ``refused`` when this step decided, and
+    ``passed`` when it did not (the engine went on to the next step).
+    ``rule_id``/``rule_index`` name the rule that decided, when a rule did.
+    ``detail`` is a fixed phrase from the engine (never record data).
+    """
+
+    step: str
+    outcome: str
+    rule_id: str | None = None
+    rule_index: int | None = None
+    detail: str = ""
+    misses: tuple[RuleMiss, ...] = ()
+    unrelated: int = 0
+
+
+@dataclass(frozen=True)
+class PermissionTrace:
+    """How a decision was reached: the steps consulted, then the outcome."""
+
+    steps: tuple[PermissionTraceStep, ...]
+    effect: str                     # "allow" or "deny"
+    decided_by: str                 # the step whose answer stands
+    rule_id: str | None             # the deciding rule, when a rule decided
+    reason: str
+    code: str
+    http_status: int
+    fields: tuple[str, ...] | None
+    denied_fields: tuple[str, ...]
+
+
+class PermissionEvaluation(NamedTuple):
+    """The decision, and its trace when one was asked for (else None)."""
+
+    decision: PermissionDecision
+    trace: PermissionTrace | None
+
+
+def rule_id(rule: PermissionRule) -> str:
+    """A stable id for a rule: ``<source>:<12 hex digits>``.
+
+    DRON 0.1 has no declared rule id (RULE_KEYS), so the id is derived.
+    ``source`` is the rule's ``package`` tag, or ``policy`` for a rule an
+    operator wrote (untagged). The digits are the start of a SHA-256 over
+    the source and the rule as the engine reads it, without ``reason`` and
+    ``package`` -- the same content the installer's merge key compares
+    (object_packages._rule_merge_key). So:
+
+    - adding, removing or reordering OTHER rules never changes an id; the
+      rule's position does change, which is why a trace step carries both;
+    - editing a rule's ``reason`` keeps its id; changing what it decides
+      (actions, principal, resource, filter, fields, window) makes a new id;
+    - the package's fragment file is not part of the id: a rule moved from
+      one of a package's files to another is the same rule to the installer
+      (retirement is per package), and the stored policy does not record
+      the file;
+    - identical rules from one source share an id, because they decide
+      identically (the duplicate is already a policy warning);
+    - only the rule goes in, never a subject or a record, so an id cannot
+      carry record data. A rule's own literals are hashed, not shown.
+    """
+    content = rule_to_dict(rule)
+    content.pop("reason", None)
+    content.pop("package", None)
+    source = rule.package or "policy"
+    canonical = json.dumps(
+        {"source": f"package:{rule.package}" if rule.package else "policy", "rule": content},
+        sort_keys=True, separators=(",", ":"), default=str)
+    return f"{source}:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:12]}"
+
+
 def check_permission(
     subject: PermissionSubject | None,
     action: str,
@@ -301,8 +436,67 @@ def check_permission(
 
     If a matching allow rule has a row filter and no record was supplied, the
     decision is allowed with the filter attached so list/query code can apply it.
-    """
 
+    The decision is ``evaluate_permission``'s, from the same ``_evaluate``,
+    without building a trace.
+    """
+    return _evaluate(subject, action, policy, collection, object_id, record, now, None, None)
+
+
+def evaluate_permission(
+    subject: PermissionSubject | None,
+    action: str,
+    *,
+    policy: PermissionPolicy | None = None,
+    collection: str | None = None,
+    object_id: str | None = None,
+    record: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+    trace: bool = True,
+) -> PermissionEvaluation:
+    """Decide one action, and (with ``trace``) say how.
+
+    The order is fixed: an admin role allows before any rule is read; any
+    matching deny refuses; the access mode may allow; the FIRST matching
+    allow grants, and its row filter and field lists are returned; the
+    owner fallback may grant unless an ``owner_fallback`` deny switches it
+    off; otherwise the access mode's refusal stands. Whether a row is
+    allowed does not depend on rule order; which allow's fields and reason
+    come back does.
+    """
+    if not trace:
+        return PermissionEvaluation(
+            _evaluate(subject, action, policy, collection, object_id, record, now, None, None), None)
+    steps: list[PermissionTraceStep] = []
+    decided: list[tuple[str, PermissionRule | None]] = []
+    decision = _evaluate(subject, action, policy, collection, object_id, record, now, steps, decided)
+    decided_by, rule = decided[0]
+    return PermissionEvaluation(decision, PermissionTrace(
+        steps=tuple(steps),
+        effect="allow" if decision.allowed else "deny",
+        decided_by=decided_by,
+        rule_id=rule_id(rule) if rule is not None else None,
+        reason=decision.reason,
+        code=decision.code,
+        http_status=decision.http_status,
+        fields=tuple(sorted(decision.fields)) if decision.fields is not None else None,
+        denied_fields=tuple(sorted(decision.denied_fields)),
+    ))
+
+
+def _evaluate(
+    subject: PermissionSubject | None,
+    action: str,
+    policy: PermissionPolicy | None,
+    collection: str | None,
+    object_id: str | None,
+    record: Mapping[str, Any] | None,
+    now: datetime | None,
+    steps: list[PermissionTraceStep] | None,
+    decided: list[tuple[str, PermissionRule | None]] | None,
+) -> PermissionDecision:
+    """The engine. With ``steps``/``decided`` lists (both or neither), it
+    appends each step consulted and then ``(deciding step, deciding rule)``."""
     actor = subject or PermissionSubject.anonymous()
     normalized_action = action.lower()
     explicit_policy = policy is not None
@@ -311,8 +505,14 @@ def check_permission(
     checked_at = now or datetime.now(timezone.utc)
 
     if _has_admin_role(roles, active_policy):
+        if steps is not None:
+            steps.append(PermissionTraceStep("admin", "allowed", detail="the subject holds an admin role"))
+            decided.append(("admin", None))
         return PermissionDecision.allow("admin role")
+    if steps is not None:
+        steps.append(PermissionTraceStep("admin", "passed", detail="no admin role"))
 
+    deny_misses: list[tuple[PermissionRule, str]] | None = [] if steps is not None else None
     explicit_deny = _matching_rule(
         active_policy.rules,
         actor,
@@ -323,8 +523,15 @@ def check_permission(
         record=record,
         effect="deny",
         now=checked_at,
+        misses=deny_misses,
     )
+    if steps is not None:
+        steps.append(_rule_step("deny", "refused" if explicit_deny is not None else "passed",
+                                explicit_deny, deny_misses, active_policy.rules,
+                                normalized_action, collection, object_id))
     if explicit_deny is not None:
+        if decided is not None:
+            decided.append(("deny", explicit_deny))
         return PermissionDecision.deny(explicit_deny.reason or "explicit deny")
 
     mode_decision = _access_mode_decision(
@@ -334,9 +541,16 @@ def check_permission(
         collection=collection,
         object_id=object_id,
     )
+    if steps is not None:
+        steps.append(PermissionTraceStep(
+            "access_mode", "allowed" if mode_decision.allowed else "passed",
+            detail=f"{active_policy.access_mode}: {mode_decision.reason}"))
     if mode_decision.allowed:
+        if decided is not None:
+            decided.append(("access_mode", None))
         return mode_decision
 
+    allow_misses: list[tuple[PermissionRule, str]] | None = [] if steps is not None else None
     allow_rule = _matching_rule(
         active_policy.rules,
         actor,
@@ -347,8 +561,18 @@ def check_permission(
         record=record,
         effect="allow",
         now=checked_at,
+        misses=allow_misses,
     )
+    if steps is not None:
+        steps.append(_rule_step(
+            "allow", "allowed" if allow_rule is not None else "passed",
+            allow_rule, allow_misses, active_policy.rules,
+            normalized_action, collection, object_id,
+            detail=("row filter handed back: no record to judge it on"
+                    if allow_rule is not None and record is None and allow_rule.row_filter else "")))
     if allow_rule is not None:
+        if decided is not None:
+            decided.append(("allow", allow_rule))
         return PermissionDecision.allow(
             allow_rule.reason or f"{allow_rule.principal} rule",
             row_filter=allow_rule.row_filter,
@@ -374,12 +598,90 @@ def check_permission(
             now=checked_at,
         )
         if opt_out is None:
+            if steps is not None:
+                steps.append(PermissionTraceStep("owner_fallback", "allowed", detail=fallback.reason))
+                decided.append(("owner_fallback", None))
             return fallback
+        if steps is not None:
+            steps.append(PermissionTraceStep(
+                "owner_fallback", "refused", rule_id=rule_id(opt_out),
+                rule_index=_rule_index(active_policy.rules, opt_out),
+                detail=f"{fallback.reason}, switched off by an owner_fallback deny"))
+            decided.append(("owner_fallback", opt_out))
         return PermissionDecision.deny(
             opt_out.reason or "the owner fallback is switched off for this resource"
         )
 
+    if steps is not None:
+        steps.append(PermissionTraceStep("owner_fallback", "passed", detail=fallback.reason))
+        decided.append(("access_mode", None))
     return mode_decision
+
+
+def _rule_index(rules: tuple[PermissionRule, ...], rule: PermissionRule) -> int:
+    """The position of this very rule object (identity, not equality: two
+    equal rules are two positions)."""
+    for index, candidate in enumerate(rules):
+        if candidate is rule:
+            return index
+    return -1
+
+
+def _rule_step(
+    step: str,
+    outcome: str,
+    rule: PermissionRule | None,
+    misses: list[tuple[PermissionRule, str]] | None,
+    rules: tuple[PermissionRule, ...],
+    action: str,
+    collection: str | None,
+    object_id: str | None,
+    *,
+    detail: str = "",
+) -> PermissionTraceStep:
+    listed: list[RuleMiss] = []
+    unrelated = 0
+    for missed, why in misses or ():
+        if why in ("action", "resource") or not (
+                _action_matches(missed, action)
+                and _resource_matches(missed, collection=collection, object_id=object_id)):
+            unrelated += 1
+            continue
+        listed.append(RuleMiss(rule_id(missed), _rule_index(rules, missed), why))
+    if rule is None and not detail:
+        detail = f"no {step} rule matched"
+    return PermissionTraceStep(
+        step, outcome,
+        rule_id=rule_id(rule) if rule is not None else None,
+        rule_index=_rule_index(rules, rule) if rule is not None else None,
+        detail=detail, misses=tuple(listed), unrelated=unrelated,
+    )
+
+
+def trace_to_dict(trace: PermissionTrace) -> dict[str, Any]:
+    """Return a JSON-compatible trace."""
+    return {
+        "effect": trace.effect,
+        "decided_by": trace.decided_by,
+        "rule_id": trace.rule_id,
+        "reason": trace.reason,
+        "code": trace.code,
+        "http_status": trace.http_status,
+        "fields": list(trace.fields) if trace.fields is not None else None,
+        "denied_fields": list(trace.denied_fields),
+        "steps": [
+            {
+                "step": step.step,
+                "outcome": step.outcome,
+                "rule_id": step.rule_id,
+                "rule_index": step.rule_index,
+                "detail": step.detail,
+                "misses": [miss._asdict() for miss in step.misses],
+                "unrelated": step.unrelated,
+            }
+            for step in trace.steps
+        ],
+    }
 
 
 def subject_from_dict(payload: Mapping[str, Any] | None) -> PermissionSubject:
@@ -1857,21 +2159,42 @@ def _matching_rule(
     record: Mapping[str, Any] | None,
     effect: str,
     now: datetime,
+    misses: list[tuple[PermissionRule, str]] | None = None,
 ) -> PermissionRule | None:
+    """The first rule of ``effect`` that applies, or None.
+
+    ``misses``, when given (evaluate_permission's trace), receives
+    ``(rule, why)`` for each rule of ``effect`` passed over before the
+    answer, ``why`` naming the first test it failed (MISS_REASONS). It is
+    recorded at the very branches that skip the rule, so the explanation
+    cannot disagree with the decision; with None nothing is recorded.
+    """
     for rule in rules:
         if rule.effect != effect:
             continue
         if rule.not_applied and effect == "allow":
+            if misses is not None:
+                misses.append((rule, "not_applied"))
             continue  # fail closed: a widened allow grants nothing
         if not _rule_is_active(rule, now):
+            if misses is not None:
+                misses.append((rule, "inactive"))
             continue
         if not _action_matches(rule, action):
+            if misses is not None:
+                misses.append((rule, "action"))
             continue
         if not _resource_matches(rule, collection=collection, object_id=object_id):
+            if misses is not None:
+                misses.append((rule, "resource"))
             continue
         if not _principal_matches(rule.principal, subject, roles, record=record):
+            if misses is not None:
+                misses.append((rule, "principal"))
             continue
         if effect == "deny" and record is None and rule.row_filter:
+            if misses is not None:
+                misses.append((rule, "row_filter_needs_record"))
             # A filtered deny is about SOME rows, and the collection-level
             # question (a list, a search, a /ws subscribe: record=None) is
             # not about any row. Matching it there refused the whole list
@@ -1891,6 +2214,8 @@ def _matching_rule(
             and not _record_matches_filter(
                 record, rule.row_filter, subject, collection=collection, unknown=(effect == "deny"))
         ):
+            if misses is not None:
+                misses.append((rule, "row_filter"))
             continue
         return rule
     return None

@@ -15,6 +15,7 @@ tests/test_row_filter_pushdown_http.py	10.64
 tests/test_exchange_documents.py	9.76
 tests/test_backup_schedule.py	9.38
 tests/test_exchange_protocol.py	9.37
+tests/test_permission_trace.py	9.30
 tests/test_expense_substantiation.py	8.88
 tests/test_findings_access_control.py	8.39
 tests/test_package_permission_retraction.py	8.29

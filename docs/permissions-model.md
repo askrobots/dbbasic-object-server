@@ -86,6 +86,19 @@ flowchart TD
     I -- no --> Y
 ```
 
+Every decision can also carry a trace of how it was reached:
+`evaluate_permission(...)` takes the same arguments as `check_permission`,
+returns the same decision (both run one engine), and with `trace=True` (its
+default) adds each step above that was consulted, the rule that decided, and
+for the rules of a step that did not, the first test each one failed. A rule
+is named by a stable id, `<source>:<12 hex digits>`: the source is the rule's
+package, or `policy` for a rule an operator wrote, and the digits are the
+start of a SHA-256 of the source and the rule's content without its `reason`
+(the content the installer compares when it skips a duplicate). Adding,
+removing or reordering other rules does not change a rule's id, rewording its
+reason does not either, and the id holds nothing from any record. Nothing
+serves the trace over HTTP yet; `check_permission` builds none.
+
 ## Persistence And API
 
 The current public server stores the active policy as:
