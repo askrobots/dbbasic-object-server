@@ -186,8 +186,11 @@ DRON is defined twice, and the two are held together by tests:
 2. **The conformance replay**, `tests/test_platform_differential.py` (run
    deliberately with `pytest -m conformance`): one long scripted session of
    requests, errors and changes to what is on disk, played against two trees
-   and compared response for response. Today it compares this engine against
-   an earlier commit of itself, which is how caches are proven never stale.
+   and compared response for response. Today it compares this engine and its
+   packages against an earlier commit of both (or, for a change to the engine
+   alone, the earlier engine with today's packages), which is how caches are
+   proven never stale and how a change meant for one kind of rule is proven
+   to change nothing for policies without it.
    It is also the shape a second engine would be held to: install the same
    packages, replay the same session, give the same answers.
 

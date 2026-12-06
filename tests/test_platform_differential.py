@@ -9,10 +9,14 @@ real ASGI app: the requests the request profiler issues, the error paths, and
 then a run of changes to what is on disk (schemas, the policy, object files,
 records files, a package), each made the instant after the requests that
 would warm a cache, through the API and by hand, with the same probe requests
-repeated after every change. This test plays that session twice, against the
-root modules of a baseline commit (extracted with `git archive`) and against
-the working tree, with the current `packages/` in both, and compares status,
-headers and body of every response.
+repeated after every change. This test plays that session twice, against a
+baseline commit (extracted with `git archive`) and against the working tree,
+and compares status, headers and body of every response. The baseline side
+installs the baseline's own `packages/` by default, so the comparison is of
+the whole platform before and after; with
+DBBASIC_DIFFERENTIAL_BASELINE_PACKAGES=current it installs the working
+tree's packages on the baseline's root modules instead, which isolates a
+change to the root modules (see DEFAULT_BASELINE_PACKAGES).
 
 It exists for changes that are meant to change no behaviour, the caches added
 after `scripts/bench/experiments/profile_requests_results.md` being the first.
@@ -90,7 +94,29 @@ BASELINE_ENV = "DBBASIC_DIFFERENTIAL_BASELINE"
 # warnings, an empty "findings" list, 842e4ec), 1 GET /permissions/policy as a
 # signed-in non-admin (the 401 now says why, bb76e47), 1 PUT /schemas (the
 # message says what was saved, bb76e47, 6833f5b).
-DEFAULT_BASELINE = "21ae8b6"
+#
+# Moved to eaf4256 (the main branch the require work starts from), with the
+# baseline's OWN packages/, on 2026-12-06. The require series (46e1786..
+# 12ccb63) changed packages/ as well as the root modules: every package
+# object now asks object_access.Access to fence its reads (fenced,
+# refuse_if_fenced, row_check, ...). Today's packages on 21ae8b6's root
+# modules therefore answered 500 (AttributeError) at every such object (310
+# of 2,276 responses), which compared nothing. The claim this lane must hold
+# for that series is "with no require rule, every response is the one main
+# gave", and main is root modules AND packages together, so the baseline side
+# now installs the packages of the baseline commit (BASELINE_PACKAGES).
+# Keeping 21ae8b6 with its own packages would compare 405 more commits of
+# main that this lane already passed; eaf4256 is the last commit before the
+# change under test, as this header asks. The remaining differences are the
+# new permission summary fields, listed in INTENDED_EDITS_EVERY_STEP.
+DEFAULT_BASELINE = "eaf4256"
+# Which packages/ the baseline side installs: "own" (the baseline commit's,
+# extracted with it) or "current" (the working tree's, as every baseline
+# before eaf4256 was run: right for root-module-only changes such as the
+# caches, whose packages did not change). DBBASIC_DIFFERENTIAL_BASELINE_PACKAGES
+# overrides it.
+BASELINE_PACKAGES_ENV = "DBBASIC_DIFFERENTIAL_BASELINE_PACKAGES"
+DEFAULT_BASELINE_PACKAGES = "own"
 
 # An instant: ISO-8601 with or without fraction and zone, or the compact
 # form backup file names use (20261129T040600910545Z). Each thing masked is a
@@ -107,16 +133,22 @@ def _git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True)
 
 
-def _extract_baseline(ref: str, dest: Path) -> None:
+def _extract_baseline(ref: str, dest: Path, *, own_packages: bool) -> None:
     listing = _git("ls-tree", "--name-only", ref)
     if listing.returncode != 0:
         pytest.skip(f"baseline {ref!r} is not in this checkout ({BASELINE_ENV} selects another)")
     names = [name for name in listing.stdout.decode().split("\n") if name.endswith(".py")]
+    if own_packages:
+        names.append("packages")
     archive = _git("archive", "--format=tar", ref, "--", *names)
     assert archive.returncode == 0, archive.stderr.decode()
     dest.mkdir(parents=True)
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
         tar.extractall(dest, filter="data")
+    if own_packages:
+        # The baseline's packages import only the baseline's modules: the
+        # baseline runs exactly as that commit did, nothing supplied.
+        return
     # Both runs install TODAY's packages, and a package may import a root
     # module the baseline commit did not have yet (object_corrections, which
     # app-orders' and app-invoices' line checks import). Without it the
@@ -129,13 +161,14 @@ def _extract_baseline(ref: str, dest: Path) -> None:
             (dest / module.name).write_bytes(module.read_bytes())
 
 
-def _record(tree: Path, work: Path, out: Path) -> list[list]:
-    """One session against `tree`. `work` is the same path for both runs so
-    a path that reaches a response is the same text in both."""
+def _record(tree: Path, work: Path, out: Path, packages: Path) -> list[list]:
+    """One session against `tree`, installing `packages`. `work` is the same
+    path for both runs so a path that reaches a response is the same text in
+    both (each tree's own path is normalised to <tree>)."""
     env = dict(os.environ, PYTHONHASHSEED="0")
     env.pop("PYTHONPATH", None)
     result = subprocess.run(
-        [sys.executable, str(DRIVER), "--tree", str(tree), "--packages", str(ROOT / "packages"),
+        [sys.executable, str(DRIVER), "--tree", str(tree), "--packages", str(packages),
          "--work", str(work), "--out", str(out), "--set", "full"],
         cwd=work.parent, env=env, capture_output=True, text=True,
     )
@@ -415,12 +448,76 @@ def _schema_put_message_says_more(a: tuple, b: tuple) -> bool:
             and _SCHEMA_MSG_NEW.fullmatch(after) is not None and old == new)
 
 
+# The require series (46e1786, 71e1752) added two fields to every permission
+# summary: "combining" (how the policy's rules combine; "legacy" is the only
+# mode) and a count of require rules beside the allow and deny counts. In
+# GET /collections and GET /collections/<name> each collection's "permission"
+# gains "combining" and "require_count"; in GET /permissions/status "policy"
+# gains "combining" and "require_rules". This session holds no require rule,
+# so every count must be 0, and "combining" must be "legacy" (null only where
+# the policy cannot be read and "access_mode" beside it is null too).
+# Anything else in those answers is still compared. Found against eaf4256 in
+# 125 of 2,276 responses (31 each of the three collection routes, 32 status).
+_REQUIRE_FIELDS = {"permission": "require_count", "policy": "require_rules"}
+_SUMMARY_ROUTE = re.compile(r":: GET /(?:collections(?:/[A-Za-z0-9_]+)?|permissions/status)$")
+
+
+def _without_require_fields(value, old, parent: str = ""):
+    """value (the new answer) with the require series' summary fields taken
+    out where old lacks them, or None when one holds anything but the
+    no-require-rule value."""
+    if isinstance(value, dict) and isinstance(old, dict):
+        out = {}
+        for key, item in value.items():
+            if key not in old and parent in _REQUIRE_FIELDS:
+                if key == "combining" and (item == "legacy" or (
+                        item is None and value.get("access_mode") is None)):
+                    continue
+                if key == _REQUIRE_FIELDS[parent] and item == 0:
+                    continue
+                return None
+            if key in old:
+                item = _without_require_fields(item, old[key], key)
+                if item is None and value[key] is not None:
+                    return None
+            out[key] = item
+        return out
+    if isinstance(value, list) and isinstance(old, list) and len(value) == len(old):
+        items = [_without_require_fields(x, y, parent) for x, y in zip(value, old)]
+        if any(item is None and x is not None for item, x in zip(items, value)):
+            return None
+        return items
+    return value
+
+
+def _summaries_gain_require_fields(a: tuple, b: tuple) -> tuple | None:
+    """b with the require series' summary fields taken out, when that is the
+    only way it differs in them; None when it does not apply."""
+    if not _SUMMARY_ROUTE.search(a[0]) or a[1] != b[1]:
+        return None
+    try:
+        old, new = json.loads(a[3]), json.loads(b[3])
+    except ValueError:
+        return None
+    stripped = _without_require_fields(new, old)
+    if stripped is None or stripped == new:
+        return None
+    return (b[0], b[1], b[2], json.dumps(stripped))
+
+
 def _intended(a: tuple, b: tuple) -> bool:
     """Whether the difference between comparable entries a (baseline) and b
     is exactly one stated above."""
     label = a[0]
     if a[2] != b[2]:
         return False
+    stripped = _summaries_gain_require_fields(a, b)
+    if stripped is not None:
+        # The rest of the answer must match, or be another stated difference.
+        # Key order counts: compared as serialised, not as parsed values.
+        if json.dumps(json.loads(a[3])) == stripped[3]:
+            return True
+        return _intended(a, stripped)
     if _refusal_names_what_was_checked(a, b) or _status_gains_warnings(a, b) \
             or _save_answer_gains_warnings(a, b) or _policy_refusal_gives_reason(a, b) \
             or _schema_put_message_says_more(a, b):
@@ -478,15 +575,18 @@ def test_every_response_matches_the_baseline_tree(tmp_path):
     every on-disk change a cache could miss. A difference is either a stale
     cache or an unintended behaviour change; both are bugs here."""
     ref = os.environ.get(BASELINE_ENV, DEFAULT_BASELINE)
+    which = os.environ.get(BASELINE_PACKAGES_ENV, DEFAULT_BASELINE_PACKAGES)
+    assert which in ("own", "current"), f"{BASELINE_PACKAGES_ENV}={which!r}: own or current"
     baseline_tree = tmp_path / "baseline"
-    _extract_baseline(ref, baseline_tree)
+    _extract_baseline(ref, baseline_tree, own_packages=which == "own")
     work = tmp_path / "work"
 
-    old = _record(baseline_tree, work, tmp_path / "old.json")
+    old = _record(baseline_tree, work, tmp_path / "old.json",
+                  baseline_tree / "packages" if which == "own" else ROOT / "packages")
     import shutil
 
     shutil.rmtree(work)
-    new = _record(ROOT, work, tmp_path / "new.json")
+    new = _record(ROOT, work, tmp_path / "new.json", ROOT / "packages")
 
     assert len(old) > 2000, "the session did not run to the end"
     statuses = {entry[1] for entry in old}
@@ -494,3 +594,35 @@ def test_every_response_matches_the_baseline_tree(tmp_path):
 
     problems = compare(old, new, baseline_tree, ROOT)
     assert not problems, f"{len(problems)} of {len(old)} responses differ from {ref}:\n" + "\n".join(problems[:25])
+
+
+def _summary_pair(old_permission: dict, new_permission: dict, route="GET /collections/notes"):
+    label = f"m00 start/collection-notes :: {route}"
+    old = (label, 200, (), json.dumps({"name": "notes", "permission": old_permission}))
+    new = (label, 200, (), json.dumps({"name": "notes", "permission": new_permission}))
+    return old, new
+
+
+def test_the_require_summary_fields_are_intended_only_as_no_require_rule_values():
+    """The INTENDED rule for 46e1786 / 71e1752 lets through exactly the new
+    fields with the values a policy without require rules has."""
+    before = {"access_mode": "role_based", "rule_count": 3, "allow_count": 3, "deny_count": 0}
+    after = {"access_mode": "role_based", "combining": "legacy", "rule_count": 3,
+             "allow_count": 3, "deny_count": 0, "require_count": 0}
+    assert _intended(*_summary_pair(before, after))
+    for wrong in ({"require_count": 1}, {"combining": "dron-1"}, {"combining": None},
+                  {"rule_count": 4}, {"allow_count": 2}, {"something_else": 0}):
+        assert not _intended(*_summary_pair(before, {**after, **wrong})), wrong
+    reordered = {"rule_count": 3, "access_mode": "role_based", "combining": "legacy",
+                 "allow_count": 3, "deny_count": 0, "require_count": 0}
+    assert not _intended(*_summary_pair(before, reordered)), "the old keys' order is compared"
+    assert not _intended(*_summary_pair(before, after, route="GET /collections/notes/records"))
+    broken = {"access_mode": None, "rules_count": 0}
+    status_old = ("m13 policy file broken/permissions-status :: GET /permissions/status", 200, (),
+                  json.dumps({"policy": broken}))
+    status_new = (status_old[0], 200, (), json.dumps({"policy": {
+        "access_mode": None, "combining": None, "rules_count": 0}}))
+    assert _intended(status_old, status_new), "null beside a null access_mode"
+    status_bad = (status_old[0], 200, (), json.dumps({"policy": {
+        "access_mode": None, "combining": None, "rules_count": 0, "require_rules": 2}}))
+    assert not _intended(status_old, status_bad)
