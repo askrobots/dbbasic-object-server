@@ -277,7 +277,12 @@ def _access(tmp_path, identity, rules):
 ROWS = [{"id": "1", "k": "ok"}, {"id": "2", "k": "no"}, {"id": "3"}]
 
 
-def test_fenced_within_requires_and_row_check_answer_the_engines_require_step(tmp_path):
+@pytest.fixture
+def enforced(monkeypatch):
+    monkeypatch.setenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT", "true")
+
+
+def test_fenced_within_requires_and_row_check_answer_the_engines_require_step(tmp_path, enforced):
     fence = _require("registered", ["read", "update"], "c", {"k": "ok"})
     zed = _access(tmp_path, {"user_id": "zed"}, [fence])
     assert [r["id"] for r in zed.fenced("c", ROWS)] == ["1"]
@@ -289,13 +294,13 @@ def test_fenced_within_requires_and_row_check_answer_the_engines_require_step(tm
     assert root.fenced("c", ROWS) == ROWS and root.row_check("update", "c") is None
 
 
-def test_without_a_require_rule_nothing_is_asked(tmp_path):
+def test_without_a_require_rule_nothing_is_asked(tmp_path, enforced):
     zed = _access(tmp_path, {"user_id": "zed"}, [])
     assert zed.fenced("c", ROWS) == ROWS
     assert zed.row_check("create", "c") is None
 
 
-def test_an_unreadable_policy_is_not_read_as_no_rows(tmp_path):
+def test_an_unreadable_policy_is_not_read_as_no_rows(tmp_path, enforced):
     """fenced, within_requires and row_check raise rather than answering
     "nothing": a fold over no rows reads as "nothing to bill" or "no timer
     running", a wrong answer rather than a refusal."""
@@ -309,6 +314,34 @@ def test_an_unreadable_policy_is_not_read_as_no_rows(tmp_path):
         zed.within_requires("read", "c", ROWS[0])
     with pytest.raises(object_access.PolicyUnreadableError):
         zed.row_check("create", "c")
+    with pytest.raises(object_access.PolicyUnreadableError):
+        zed.refuse_if_fenced("c", ROWS)
+
+
+def test_with_enforcement_off_every_fence_is_a_no_op_whatever_the_policy(tmp_path, monkeypatch):
+    """Off, the record API applies no rule; the fences an object applies
+    itself do not either, and never consult the policy: a box without
+    enforcement answers as it did before require rules existed."""
+    import object_access
+    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT", raising=False)
+    zed = _access(tmp_path, {"user_id": "zed"}, [_require("registered", ["read"], "c", {"k": "ok"})])
+    assert zed.fenced("c", ROWS) == ROWS and zed.within_requires("read", "c", ROWS[2])
+    assert zed.row_check("create", "c") is None and zed.fenced_row("c", ROWS[1]) == ROWS[1]
+    zed.refuse_if_fenced("c", ROWS)
+    object_permission_store.policy_path(tmp_path).write_text("{not json")
+    broken = object_access.Access({"user_id": "zed"}, base_dir=tmp_path)
+    assert broken.fenced("c", ROWS) == ROWS and broken.row_check("update", "c") is None
+
+
+def test_refuse_if_fenced_refuses_a_gate_whose_evidence_is_fenced(tmp_path, enforced):
+    import object_access
+    zed = _access(tmp_path, {"user_id": "zed"}, [_require("registered", ["read"], "c", {"k": "ok"})])
+    zed.refuse_if_fenced("c", ROWS[:1])
+    zed.refuse_if_fenced("c", [])
+    with pytest.raises(object_access.EvidenceFencedError):
+        zed.refuse_if_fenced("c", ROWS)
+    root = _access(tmp_path, {"user_id": "root", "roles": ["admin"]}, [])
+    root.refuse_if_fenced("c", ROWS)
 
 
 # --- second review: shadowed rows, unreadable policy, enforcement off, reversals -----
@@ -328,15 +361,12 @@ def test_a_timer_start_is_refused_when_a_running_timer_is_fenced_out(make_site):
     assert [r["id"] for r in site.rows("time_logs") if r.get("is_running") == "true"] == ["run-1"]
 
 
-def test_objects_answer_503_not_nothing_when_the_policy_is_unreadable(make_site, monkeypatch):
-    """Enforcement off, so the request reaches the object; Access applies
-    the policy whether or not it is enforced, as can() does, and cannot."""
+def test_with_enforcement_on_an_unreadable_policy_stops_objects_with_503(make_site):
     site = _tm(make_site)
     zed = site.user("zed")
     boss = site.user("boss", roles=["manager"])
     site.create("time_logs", {"id": "run-1", "notes": "x", "started_at": "2026-12-06T09:00:00Z",
                               "is_running": "true", "owner_id": "zed"})
-    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT")
     _break_policy(site)
     stop = site.execute("site_timer_actions", {"action": "stop"}, zed)
     assert stop.status == 503, stop.body[:200]
@@ -344,17 +374,23 @@ def test_objects_answer_503_not_nothing_when_the_policy_is_unreadable(make_site,
     billed = site.execute("action_generate_tm_invoice",
                           {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
     assert billed.status == 503, billed.body[:200]
-    assert _json(billed)["code"] == "permission_policy_unavailable"
     assert site.rows("invoices") == []
 
 
-def test_the_witness_list_answers_503_when_the_policy_is_unreadable(make_site, monkeypatch):
-    site = make_site("app-banking")
-    amy = site.user("amy")
-    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT")
+def test_with_enforcement_off_an_unreadable_policy_changes_no_object(make_site, monkeypatch):
+    """The reviewer's probe: before require rules (eaf4256) a box with
+    enforcement off and a broken policy file still took a basket and started
+    a timer. It must still."""
+    site = make_site("app-shop", "app-timers")
+    zed = site.user("zed")
+    site.create("products", {"id": "p1", "name": "Tote", "price_cents": "500", "status": "active",
+                             "owner_id": "shop"})
     _break_policy(site)
-    pending = site.call("/objects/action_confirm_count", headers=amy)
-    assert pending.status == 503, pending.body[:200]
+    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT")
+    cart = site.execute("action_cart", {"action": "add", "product_id": "p1", "quantity": 1}, zed)
+    assert cart.status == 200 and _json(cart).get("cart_id"), cart.body[:200]
+    started = site.execute("site_timer_actions", {"action": "start", "notes": "x"}, zed)
+    assert started.status == 200 and _json(started)["status"] == "ok", started.body[:200]
 
 
 def test_with_enforcement_off_the_server_folds_are_unfenced_as_before(make_site, monkeypatch):

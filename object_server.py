@@ -9274,6 +9274,10 @@ async def _execute_object_method(
     if _object_policy_unreadable(result.error):
         await _send_policy_unavailable(send, headers, result.error.message or "")
         return
+    if _object_evidence_fenced(result.error):
+        await _send_json(send, {"status": "error", "error": _EVIDENCE_FENCED_ANSWER,
+                                "code": "forbidden"}, status=403)
+        return
     if _object_row_refused(result.error):
         # The same 403 the record API gives a write outside a require rule.
         # A fixed text: the exception's message is not passed on.
@@ -12930,6 +12934,23 @@ def _object_policy_unreadable(error) -> bool:
         return False
     return (error.type == object_access.PolicyUnreadableError.__name__
             or bool(_POLICY_UNREADABLE_RE.match(error.message or "")))
+
+
+_EVIDENCE_FENCED_RE = re.compile(
+    r"^\S+ failed for object [^:\s]+: " + object_access.EvidenceFencedError.__name__ + ": ")
+_EVIDENCE_FENCED_ANSWER = ("A required condition hides records this decision depends on, so "
+                           "nothing was done.")
+
+
+def _object_evidence_fenced(error) -> bool:
+    """The object's run ended in object_access.EvidenceFencedError: a gate
+    it runs (a ceiling, an "already done" check, a capacity) depends on rows
+    a require rule fences from the caller, so it refused rather than decide
+    on part of its evidence (raised directly, or wrapped by the runtime)."""
+    if error is None:
+        return False
+    return (error.type == object_access.EvidenceFencedError.__name__
+            or bool(_EVIDENCE_FENCED_RE.match(error.message or "")))
 
 
 def _object_row_refused(error) -> bool:

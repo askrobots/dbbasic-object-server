@@ -298,6 +298,24 @@ class PolicyUnreadableError(RuntimeError):
         super().__init__(message)
 
 
+class EvidenceFencedError(RuntimeError):
+    """A gate (a ceiling, a limit, an "already done" check, a capacity, a
+    number allocation, a balance) must sum every row of its evidence, and a
+    require rule fences some of those rows from the caller. Summing only the
+    rows the caller may see would let money or goods out twice, so the gate
+    refuses instead (Access.refuse_if_fenced). The server answers 403."""
+
+    def __init__(self, message: str = ("A required condition hides records this decision depends "
+                                       "on, so nothing was done.")):
+        super().__init__(message)
+
+
+# What a package object must never swallow in a broad except: a fence it
+# could not apply, a write storage refused, and gate evidence it may not see.
+# Every touched file re-raises these first (tests/test_object_access_guard.py).
+MUST_ESCAPE = (PolicyUnreadableError, EvidenceFencedError, object_records.RowRefusedError)
+
+
 class Access:
     """One subject and the active policy, loaded once per request."""
 
@@ -413,12 +431,15 @@ class Access:
         caller's own rows, a role-only object) and so never asks ``can``,
         and a write that must hold the fence on the row AFTER its change.
         Not a grant: True says only that no require refuses the row. An
-        admin role is always True; a policy that cannot be read raises
-        PolicyUnreadableError."""
-        if self.policy is None:
-            raise PolicyUnreadableError()
+        admin role is always True. With permissions not enforced this is True
+        for every row and the policy is not consulted, as for the record API;
+        enforced, a policy that cannot be read raises PolicyUnreadableError."""
         if not isinstance(record, Mapping):
             return False
+        if not self.fences_apply:
+            return True
+        if self.policy is None:
+            raise PolicyUnreadableError()
         try:
             return object_permissions.failing_require(
                 self.subject, action, policy=self.policy, collection=collection, record=record) is None
@@ -430,14 +451,46 @@ class Access:
         ``within_requires``), in their order: what an owner-scoped fold or
         a role-only object must pass the rows it read through before using
         them. Every row when the policy holds no require (the common case,
-        asked once, not per row). A policy that cannot be read raises
-        PolicyUnreadableError: an unreadable policy is not "no rows"."""
+        asked once, not per row), and every row with permissions not
+        enforced. Enforced, a policy that cannot be read raises
+        PolicyUnreadableError: an unreadable policy is not "no rows".
+
+        Only for rows shown to the caller or copied into what the caller
+        gets. A read that is EVIDENCE for a gate (a ceiling, a limit, an
+        "already done" check, a capacity, a number, a balance) must not be
+        fenced: it reads every row and calls ``refuse_if_fenced``."""
+        rows = list(rows)
+        if not self.fences_apply:
+            return rows
         if self.policy is None:
             raise PolicyUnreadableError()
-        rows = list(rows)
         if not object_permissions.has_require_rules(self.policy) or self.is_admin:
             return rows
         return [row for row in rows if self.within_requires(action, collection, row)]
+
+    @property
+    def fences_apply(self) -> bool:
+        """Do require fences apply at all? Only with permissions enforced:
+        off, every fence, row check and evidence check is a no-op that never
+        consults the policy, so a box without enforcement behaves as it did
+        before require rules existed, whatever its policy file holds."""
+        return enforcement_enabled()
+
+    def refuse_if_fenced(self, collection: str, rows: Iterable[Mapping[str, Any]],
+                         action: str = READ) -> None:
+        """For a gate's evidence, read UNFENCED: raise EvidenceFencedError
+        when a require rule fences any of ``rows`` (the rows the gate sums or
+        checks) from this subject. The gate then refuses (the server answers
+        403) instead of deciding on part of its evidence::
+
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            entries = object_records.read_collection_records("wallet_entries", base_dir=base)
+            mine = [e for e in entries if e.get("generated_from") in markers]
+            access.refuse_if_fenced("wallet_entries", mine)
+        """
+        rows = list(rows)
+        if rows and len(self.fenced(collection, rows, action)) != len(rows):
+            raise EvidenceFencedError()
 
     def fenced_row(self, collection: str, row: Mapping[str, Any], action: str = READ):
         """``row`` when it meets every require rule fencing this subject
@@ -460,13 +513,16 @@ class Access:
         object_records.RowRefusedError and nothing is written. None (nothing
         to ask) when the policy holds no require or the subject is an
         admin; PolicyUnreadableError, before anything is written, when the
-        policy cannot be read. Pass it on every write an object makes for a person, so a
+        policy cannot be read; None with permissions not enforced. Pass it
+        on every write an object makes for a person, so a
         write cannot move a row out of a fence its gate checked it was in::
 
             object_records.update_collection_record(
                 "scans", scan_id, changes, base_dir=base,
                 row_check=access.row_check("update", "scans"))
         """
+        if not self.fences_apply:
+            return None
         if self.policy is None:
             raise PolicyUnreadableError()
         if not object_permissions.has_require_rules(self.policy) or self.is_admin:
