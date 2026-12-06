@@ -88,7 +88,7 @@ stock log, and nothing in either column needed server code to exist.
 | `app-kitchen` | — | `/kitchen` | The make-line view of open orders |
 | `app-exchange` | exchange_identity, exchange_keys, trading_partners, exchange_inbox, exchange_outbox | `/exchange` | Signed business documents between companies' boxes: mutual partners, a verified and frozen inbox, receipts, delivery with backoff ([box-to-box-exchange.md](box-to-box-exchange.md)) |
 | `app-bills` | supplier_bills, supplier_bill_lines | `/bills` | What suppliers bill us; approved and paid by people only; an exchanged bill is the supplier's document, frozen |
-| `app-counter` | correction_reasons, counter_approvals, goodwill, remakes, waste_logs | — | The counter after the sale: voids, corrections after payment, goodwill, remakes, a waste log and hand-over that moves stock; an issued or paid line is corrected by a new record citing it, never edited in place, and larger refunds and waste need an approval spent once |
+| `app-counter` | correction_reasons, counter_approvals, goodwill, remakes, waste_logs | — | The counter after the sale: voids, corrections after payment, goodwill, remakes, a waste log and hand-over that moves stock; an issued or paid line is corrected by a new record citing it, never edited in place. A cashier takes payments and same-sale corrections (unpaid, rung up today); other voids, refunds and credits are a manager's |
 
 ### AI, agents and jobs
 

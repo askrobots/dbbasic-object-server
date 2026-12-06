@@ -42,7 +42,9 @@ send the customer's credit to their own wallet, a friend's or a gift
 card, and an unknown id answered differently from somebody else's, so
 the door also said which wallet ids exist. Every id that is not the
 customer's now gets the one answer a customer with no wallet gets, and
-writes nothing; only an admin may name another wallet.
+writes nothing -- an admin's included (0.6.0): an admin used to be
+able to name any wallet, so the decision "the wallet must be the disputed
+customer's" (the owner's, 2026-12-06) held for everybody but them.
 
 **A replacement is a real order, confirmed.** Not a draft: the order
 schema's own words are that "a draft is not a commitment", and a
@@ -374,8 +376,8 @@ def _wallet_for(base, request, access, dispute, order):
     id -- somebody else's wallet, a gift card, an inactive wallet, an id
     that does not exist -- gets exactly the answer a customer with no
     wallet gets, so the action cannot be used to send a customer's credit
-    elsewhere or to learn which wallet ids exist. Only an admin may name
-    another wallet (it still has to exist).
+    elsewhere or to learn which wallet ids exist. An admin is held to the
+    same rule (0.6.0); 0.5.x let an admin name any wallet.
 
     Without a wallet_id: the customer's store_credit wallet first, then
     their balance wallet. Deliberately no invention: a shop that sells to
@@ -388,15 +390,19 @@ def _wallet_for(base, request, access, dispute, order):
     # Which of the customer's wallets is first decides where the credit
     # lands: a wallet of theirs hidden from the caller refuses the credit
     # rather than sending it to their other wallet.
-    wallets = _rows("wallets", base,
-                    lambda row: _is_customers_wallet(row, keys) or _text(row.get("id")) == wanted,
+    wallets = _rows("wallets", base, lambda row: _is_customers_wallet(row, keys),
                     access=access)
     if wallets is None:
         return None, "wallets"
     theirs = [row for row in wallets if _is_customers_wallet(row, keys)]
     if wanted:
-        pool = wallets if access.is_admin else theirs
-        for row in pool:
+        # The customer's wallets only, for an admin too (app-disputes 0.6.0,
+        # the owner's decision B3 of 2026-12-06: "the wallet must be the
+        # disputed customer's"). An admin used to name any existing wallet,
+        # so one mistyped id credited somebody else with this customer's
+        # compensation; an admin who means to move value elsewhere writes
+        # that wallet entry as its own act.
+        for row in theirs:
             if _text(row.get("id")) == wanted:
                 return row, ""
         return None, "no_wallet_for_customer"

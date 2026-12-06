@@ -91,6 +91,17 @@ was, and nothing about it changes. If you do name a witness on such an
 account, the same rules apply: they must be a real active user, and the count
 is only witnessed once they confirm it.
 
+## Counts recorded before witnesses were checked
+
+Before 2026-12-02 `witnessed_by` was free text that nothing checked. Those
+counts are kept exactly as stored: nothing rewrites a count, because a count
+is evidence. They have a witness name and no `witness_status`, and they read
+as **unchecked**: self-certified (`weak`), never meeting a second-attestor
+requirement, and not confirmable. `action_confirm_count` refuses one with
+`409` and `witness_status: unchecked`, even when the typed text happens to be
+somebody's user id, since nobody can say now whom it named. To get a
+witnessed count for that period, count again with a witness.
+
 ## Fields
 
 On `value_account_counts` (schema v4), all read-only, so the record API
@@ -99,6 +110,6 @@ cannot set them. Only the two actions write them:
 | Field | Meaning |
 | --- | --- |
 | `witnessed_by` | User id of the named witness |
-| `witness_status` | `named`, `confirmed` or `disputed` (empty when no witness) |
+| `witness_status` | `named`, `confirmed` or `disputed` (empty when no witness, and on an unchecked count recorded before witnesses were checked) |
 | `witness_stated_minor` | The figure the witness stated, matched or not |
 | `witness_answered_at` | When the witness answered |

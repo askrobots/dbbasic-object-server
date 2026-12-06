@@ -11,7 +11,7 @@ The rule now: the credit lands in a wallet of the ORDER's customer (the
 dispute's customer_email only when there is no order). A wallet_id picks
 among that customer's active balance / store_credit wallets; anything
 else gets the same answer as a customer with no wallet, byte for byte,
-and writes nothing. Only an admin may name another wallet.
+and writes nothing, for an admin too (app-disputes 0.6.0).
 """
 
 import json
@@ -131,12 +131,18 @@ def test_an_unverified_or_ambiguous_email_resolves_to_nobody(tmp_path, monkeypat
     assert td.entries(data_dir) == []
 
 
-def test_an_admin_may_name_another_wallet(tmp_path, monkeypatch):
+def test_an_admin_may_not_name_another_customers_wallet_either(tmp_path, monkeypatch):
+    """app-disputes 0.6.0, the owner's decision B3 (2026-12-06): the wallet
+    must be the disputed customer's, for everybody. 0.5.x let an admin name
+    any existing wallet, so a mistyped id credited somebody else."""
     data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch)
+    td.wallet(data_dir)                                   # ada's own
     _wallet(data_dir, "wal-other", "someone@example.test")
     result = _credit(root, wallet_id="wal-other", _identity=ADMIN)
-    assert result["ok"] is True, result
-    assert [row["wallet_id"] for row in td.entries(data_dir)] == ["wal-other"]
+    assert result["status"] == 409, result
+    assert result["missing_wallet"] == "no_wallet_for_customer"
+    assert td.entries(data_dir) == []
+    assert _still_open(data_dir)
 
 
 def test_editing_the_disputes_email_does_not_redirect_when_there_is_an_order(

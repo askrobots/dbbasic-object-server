@@ -1888,7 +1888,14 @@ the relation check and the record API would otherwise have checked:
   fallback off, so owning the row never reads as holding the role.
   app-disputes' resolve action pays out only for a role that may update
   every dispute (manager, owner), while a cashier may close their own as
-  `no_action`.
+  `no_action`. app-counter asks the question of the money row itself: a
+  void outside the sale in hand and every refund or credit note need a
+  role that may CREATE the `invoice_credits` (and `refunds`) row it writes
+  (`object_corrections.money_back_refusal`), so a cashier's money writes
+  are never inherited from their read of the bill. Only the same-sale
+  correction (`object_corrections.same_sale`: nothing received, rung up
+  today) is the cashier's own. A permission decision like this one is
+  asked only with enforcement on; the staff check above holds either way.
 - **The record's state.** Only the states the action is for: a counter
   payment only for an issued invoice (not a draft, a void, a quote or a
   credit note) with money open, whichever way the record was named.

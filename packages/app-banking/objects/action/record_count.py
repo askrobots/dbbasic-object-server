@@ -48,6 +48,11 @@ books anything; once the first journal posts, the books have moved and a
 recount gets a new basis. A count whose journal then fails clears its
 basis, so the recount that books it is not refused.
 
+Counts recorded before that (free-text witnessed_by, no witness_status)
+are kept exactly as stored and read as `unchecked` (witness_status() here):
+self-certified, never meeting a second-attestor requirement, and not
+confirmable -- the name was typed, and nobody can say now who it meant.
+
 A named witness is a claim until the witness confirms it (2026-12-02).
 `witnessed_by` used to be any text: a closer could pocket cash, type a
 colleague's name, and the books showed a witnessed shortage that wrongly
@@ -207,10 +212,28 @@ def _witness_refusal(base, identity, witnessed_by):
     return None
 
 
+#: witness_status read for a count that names a witness but has no status:
+#: one recorded before value_account_counts v4 (2026-12-02), when
+#: witnessed_by was free text nobody checked. Such rows are NOT rewritten
+#: (a count is evidence, appended once): they are read as unchecked, which
+#: rates as self-certified and never meets a second-attestor requirement,
+#: and nobody can confirm them (action_confirm_count).
+LEGACY_UNCHECKED = "unchecked"
+
+
+def witness_status(row):
+    """The witness status a count reads as: its stored witness_status, or
+    LEGACY_UNCHECKED for an old row that names a witness without one."""
+    status = str(row.get("witness_status") or "")
+    if not status and str(row.get("witnessed_by") or "").strip():
+        return LEGACY_UNCHECKED
+    return status
+
+
 def witness_summary(account, row):
     """What the count's witness evidence is worth now: the assurance and,
     for an account that requires a second attestor, whether that is met."""
-    status = str(row.get("witness_status") or "")
+    status = witness_status(row)
     confirmed = status == "confirmed"
     required = _requires_witness(account)
     assurance = object_money.assurance_for("physical_count", witnessed=confirmed)

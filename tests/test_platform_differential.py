@@ -505,9 +505,98 @@ def _summaries_gain_require_fields(a: tuple, b: tuple) -> tuple | None:
     return (b[0], b[1], b[2], json.dumps(stripped))
 
 
-def _intended(a: tuple, b: tuple) -> bool:
+# The owner's money-rule decisions B3 (2026-12-06, CHANGELOG) changed what the
+# session's packages declare, and so these answers, each intended:
+#   - invoices v15 gains raised_by (read only): an invoice row reads
+#     "raised_by": "" after its owner_id, and GET /schemas lists invoices at
+#     version 15 with 39 fields (was 14 and 38);
+#   - app-invoices and app-payments give role:owner create on
+#     invoice_credits and on refunds: the policy listing (GET and PUT
+#     /permissions/policy) holds those two rules, /permissions/status counts
+#     two more rules and two more allows (and each finding or save warning
+#     about a rule the operator added names an index two further on), and
+#     GET /collections counts one more rule and allow on each of those two
+#     collections;
+#   - app-counter's execute rules for action_counter_void (cashier) and
+#     action_counter_correct (every staff role) say who may now give money
+#     back: their reasons in the policy listing changed (_B3_REASONS) and
+#     nothing else about them.
+# Found against 9d619808 in 127 of 2,276 responses (31 policy, 30 schemas,
+# 30 status, 30 collections, 4 invoice reads, 2 policy saves), and the same
+# set against eaf4256 on top of the require fields above. The answer is
+# compared with those additions taken back out, once; everything else must
+# match.
+_B3_RULE_COLLECTIONS = {"invoice_credits": "app-invoices", "refunds": "app-payments"}
+_B3_REASONS = {
+    "taking an item off the sale in hand is till work: a cashier voids with a reason code, and the void changes the order and its invoice together. Only a SAME-SALE correction is a cashier's (nothing paid, rung up today); with enforcement on, a void of any other unpaid sale needs a role that may create invoice_credits, i.e. a manager (the owner's decision B3b, app-counter 0.10.0). After payment the action refuses and a correction is the only route":
+        "taking an item off an UNPAID sale is till work: a cashier voids with a reason code, and the void changes the order and its invoice together. After payment the action refuses and a correction (with its approvals) is the only route",
+    "correcting a paid sale by a line refund or credit note citing the item. With enforcement on, the action itself refuses anyone whose role may not create invoice_credits (and refunds, for a refund): a manager or the owner (the owner's decision B3b, app-counter 0.10.0); this grant only lets the others reach that answer. Unenforced, a cashier corrects up to the store threshold and above it with a manager's approval, as before; the ledger's locked checks cap the amount and the quantity whoever asks":
+        "correcting a paid sale by a line refund or credit note citing the item: a cashier up to the store threshold, above it with a manager's approval, which the action checks; the ledger's locked checks cap the amount and the quantity whoever asks",
+}
+
+
+def _is_b3_owner_rule(rule) -> bool:
+    return (isinstance(rule, dict) and rule.get("effect") == "allow"
+            and rule.get("principal") == "role:owner" and rule.get("actions") == ["create"]
+            and rule.get("collection") in _B3_RULE_COLLECTIONS
+            and "the owner's decision B3b" in str(rule.get("reason") or ""))
+
+
+def _without_b3(value, label: str):
+    """value (a new answer) with the B3 additions taken back out."""
+    if isinstance(value, list):
+        return [_without_b3(item, label) for item in value if not _is_b3_owner_rule(item)]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, item in value.items():
+        if (key == "raised_by" and item == "" and "owner_id" in value
+                and "/collections/invoices/records" in label):
+            continue
+        if key == "reason" and item in _B3_REASONS and "/permissions/policy" in label:
+            item = _B3_REASONS[item]
+        out[key] = _without_b3(item, label)
+    if (out.get("name") == "invoices" and out.get("version") == 15
+            and out.get("field_count") == 39 and ":: GET /schemas" in label):
+        out["version"], out["field_count"] = 14, 38
+    permission = out.get("permission")
+    if out.get("name") in _B3_RULE_COLLECTIONS and isinstance(permission, dict) \
+            and ":: GET /collections" in label:
+        permission = dict(permission)
+        for key in ("rule_count", "allow_count"):
+            if isinstance(permission.get(key), int):
+                permission[key] -= 1
+        out["permission"] = permission
+    # A finding about a rule the operator added names its index in the
+    # policy, which follows every package rule, so it sits two further on.
+    if ((label.endswith(":: GET /permissions/status") or label.endswith(":: PUT /permissions/policy"))
+            and isinstance(out.get("index"), int)
+            and out.get("package") is None and "message" in out):
+        out["index"] -= 2
+    if label.endswith(":: GET /permissions/status") and isinstance(out.get("rules_count"), int) \
+            and isinstance(out.get("allow_rules"), int):
+        out["rules_count"] -= 2
+        out["allow_rules"] -= 2
+    return out
+
+
+def _b3_additions_taken_out(a: tuple, b: tuple) -> tuple | None:
+    """b with the B3 additions taken out, or None when that changes nothing."""
+    if a[1] != b[1]:
+        return None
+    try:
+        new = json.loads(b[3])
+    except ValueError:
+        return None
+    stripped = json.dumps(_without_b3(new, a[0]))
+    if stripped == json.dumps(new):
+        return None
+    return (b[0], b[1], b[2], stripped)
+
+
+def _intended(a: tuple, b: tuple, b3_taken_out: bool = False) -> bool:
     """Whether the difference between comparable entries a (baseline) and b
-    is exactly one stated above."""
+    is exactly one stated above. The B3 additions are taken out once."""
     label = a[0]
     if a[2] != b[2]:
         return False
@@ -517,7 +606,15 @@ def _intended(a: tuple, b: tuple) -> bool:
         # Key order counts: compared as serialised, not as parsed values.
         if json.dumps(json.loads(a[3])) == stripped[3]:
             return True
-        return _intended(a, stripped)
+        return _intended(a, stripped, b3_taken_out)
+    b3 = None if b3_taken_out else _b3_additions_taken_out(a, b)
+    if b3 is not None:
+        try:
+            if json.dumps(json.loads(a[3])) == b3[3]:
+                return True
+        except ValueError:
+            return False
+        return _intended(a, b3, b3_taken_out=True)
     if _refusal_names_what_was_checked(a, b) or _status_gains_warnings(a, b) \
             or _save_answer_gains_warnings(a, b) or _policy_refusal_gives_reason(a, b) \
             or _schema_put_message_says_more(a, b):

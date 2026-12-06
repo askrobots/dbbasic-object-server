@@ -467,11 +467,12 @@ ROLE_PRESETS: dict[str, dict[str, Any]] = {
               "description": "Runs the business: everything a manager does, plus the books "
                              "(chart of accounts, journals, closing periods) and settings."},
     "manager": {"label": "Manager", "optional": False,
-                "description": "Staff. Reads every sale, records payments and refunds, approves "
-                               "corrections and expenses. Not the books."},
+                "description": "Staff. Reads every sale, records payments, gives voids, refunds "
+                               "and credits, approves corrections and expenses. Not the books."},
     "cashier": {"label": "Cashier", "optional": True,
-                "description": "Till work only: rings up, takes payment, voids an unpaid item, "
-                               "corrects a paid one up to the shop's limit."},
+                "description": "Till work only: rings up, takes payment, and corrects the sale "
+                               "in hand before it is paid (a same-sale void). Voids of "
+                               "other sales, refunds and credits are a manager's."},
     "finance": {"label": "Bookkeeper", "optional": True,
                 "description": "Keeps the books: chart of accounts, journals, reconciliation, "
                                "closing periods, finance policy. Not the till."},

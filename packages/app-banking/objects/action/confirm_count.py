@@ -124,6 +124,15 @@ def POST(request):
     if not access.within_requires("update", "value_account_counts", row):
         return {"status": 404, "error": NOT_YOURS}
     status = row.get("witness_status") or ""
+    if not status:
+        # A count recorded before witnesses were checked (value_account_counts
+        # v4): its witnessed_by was typed, not resolved, so a user whose id
+        # happens to match it is not the person it named. Kept as stored and
+        # read as unchecked; it stays self-certified.
+        return {"status": 409, "witness_status": "unchecked",
+                "error": ("This count was recorded before witnesses were checked: its witness "
+                          "name was typed, not chosen from the users, so it cannot be "
+                          "confirmed. It stays self-certified; count again with a witness.")}
     if status != "named":
         return {"status": 409,
                 "error": f"You have already answered for this count ({status or 'not named'})."}

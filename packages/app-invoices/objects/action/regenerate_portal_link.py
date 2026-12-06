@@ -68,10 +68,16 @@ def POST(request):
     # app-banking's resolve_bank_line: the object enforces this itself
     # (execute is granted broadly to "registered"; ownership is not a
     # row_filter concern for an action, it is this check).
-    if not is_admin and invoice.get("owner_id") != user_id:
+    # The staff member who raised a machine-raised invoice (raised_by,
+    # read only, app-invoices 0.25.0) may too: the invoice is the
+    # customer's since the owner's decision B3a, and the manager who sent
+    # it is the one who answers "the link does not work".
+    raiser = str(invoice.get("raised_by") or "")
+    if not is_admin and invoice.get("owner_id") != user_id and raiser != user_id:
         return {
             "status": 403,
-            "error": "Only the invoice's owner (or an admin) may regenerate its portal link.",
+            "error": ("Only the invoice's owner, the staff member who raised it, or an admin "
+                      "may regenerate its portal link."),
         }
 
     token = secrets.token_urlsafe(32)

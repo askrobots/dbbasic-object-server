@@ -667,6 +667,71 @@ def staff_refusal(access: Any, object_id: str, *, doing: str) -> dict | None:
     return {"status": 403, "error": f"Only the shop's staff {doing}."}
 
 
+# --- who may give money or credit back (the owner's decision B3b, 2026-12-06) ------
+#
+# A cashier takes payments and makes same-sale corrections; voids, refunds
+# and credits are a manager's. Until 0.10.0 of app-counter every counter
+# action that wrote a credit note, an invoice_credits row or a refund asked
+# only that the caller could READ the bill and run the action, so a cashier
+# gave back money up to the shop's threshold (and, with a manager's
+# approval, above it) on any sale, of any day. Each money row is now asked
+# the question the records API would ask of that row: does a ROLE grant let
+# the caller create it? (role:manager, and role:owner above it, hold create
+# on refunds and invoice_credits; the cashier and shift lead read them.)
+# The one exception is the same-sale correction, below.
+
+
+def same_sale(order: Mapping[str, Any] | None, *, today: str, received: int) -> bool:
+    """Is a correction to this sale a SAME-SALE correction, the one a
+    cashier makes alone?
+
+    Defined as: the sale has taken no money (``received`` is 0 across its
+    bills) AND it was rung up today -- the order's ``order_date`` (or, when
+    that is blank, the date of its ``created_at``) is ``today``, the
+    server's date, the same clock checkout stamps ``order_date`` from. That
+    is the sale still in hand at the till: the customer changed their mind
+    or the cashier rang the wrong item before paying. Anything else is not
+    the same sale: an unpaid tab or pay-at-pickup order from another day,
+    and every sale once money has been received on it (a correction then is
+    a refund or a credit note, action_counter_correct).
+
+    An order with no date at all is not judged to be today's: the answer
+    must not lean towards the cashier when the sale cannot say when it was
+    made.
+    """
+    if order is None or received > 0:
+        return False
+    when = text(order.get("order_date"))[:10] or text(order.get("created_at"))[:10]
+    return bool(when) and when == text(today)[:10]
+
+
+def money_back_refusal(access: Any, collections: Iterable[str], *, enforced: bool,
+                       doing: str) -> dict | None:
+    """None when the caller may write every money row in ``collections``
+    (refunds, invoice_credits) by ROLE, else a 403 answer naming what is
+    needed.
+
+    ``enforced`` is the server's permission enforcement setting
+    (object_access.enforcement_enabled, passed in so this module keeps no
+    I/O): with enforcement off nothing here refuses, and the counter
+    behaves exactly as it did before this decision (the staff check, the
+    shop's threshold and approvals). This is a permission decision, not a
+    data-correctness one, so an unenforced box is not changed by it.
+    """
+    if not enforced:
+        return None
+    if getattr(access, "is_admin", False):
+        return None
+    missing = [name for name in collections if not role_grants(access, "create", collection=name)]
+    if not missing:
+        return None
+    return {"status": 403, "manager_required": True,
+            "error": (f"Only a manager {doing}: voids after the sale, refunds and credits "
+                      f"need a role that may create {' and '.join(missing)} (role:manager). "
+                      f"A cashier takes payments and corrects the sale in hand before it "
+                      f"is paid. Nothing was changed.")}
+
+
 def role_grants(access: Any, action: str, *, object_id: str | None = None,
                 collection: str | None = None,
                 record: Mapping[str, Any] | None = None) -> bool:
