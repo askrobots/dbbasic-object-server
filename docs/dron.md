@@ -294,6 +294,15 @@ version: a save naming it is refused with a 400 that says it is not available
 yet, and a stored file naming it cannot be read, so the box fails closed
 (503) rather than deciding it as `legacy`. A restore whose policy changes the
 key in either direction reports it as a loosening that needs confirming.
+The field half of `dron-1` (owner decisions A3 and A4) is now decided by the
+engine, still behind that refusal until the owner-fallback half (A5) is
+built: field lists combine by union over every allow rule that grants the
+action, a field any of them names in `denied_fields` stays withheld, a
+create or update decision's lists also bound the keys the write sends, and
+a schema field's level is `hidden` if any matching entry says so, else the
+highest. The full statement, with the cases the decisions left open, is in
+[permissions-model.md](permissions-model.md), "`dron-1`: field lists and
+field levels". Nothing a box decides changes.
 
 0.3 also adds a third rule effect, `require` (owner decision A2): a row the
 rule's principal reaches must match its `row_filter`, whatever allows the row,

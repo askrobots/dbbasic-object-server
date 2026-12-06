@@ -123,12 +123,11 @@ def apply_read_decision(
     ``subject`` see: the matched rule's ``fields`` allow-list and
     ``denied_fields``, then the schema's per-field permissions. The record
     API's redaction (object_server._apply_record_field_policy) is this
-    function, so there is one implementation of field visibility."""
-    filtered = dict(record)
-    if decision.fields is not None:
-        filtered = {key: value for key, value in filtered.items() if key in decision.fields}
-    for field in decision.denied_fields:
-        filtered.pop(field, None)
+    function, so there is one implementation of field visibility. Which
+    lists the decision carries is the engine's (under dron-1, every granting
+    rule's, combined); the test of a field against them is
+    object_permissions.rule_allows_field."""
+    filtered = object_permissions.apply_rule_field_lists(record, decision)
     return object_field_permissions.redact_record(
         collection, filtered, subject=subject, policy=policy, base_dir=base_dir)
 

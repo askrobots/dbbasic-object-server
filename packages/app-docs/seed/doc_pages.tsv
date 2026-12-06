@@ -9878,7 +9878,8 @@ A policy may say how its rules combine, `""combining"": ""legacy""`. `legacy` is
 the order above, and a policy without the key is `legacy`, so a box changes
 nothing on upgrade. `dron-1` (field lists combined by union, the highest
 schema field level unless one says `hidden`, no implicit owner fallback) is
-the planned alternative and is not built: saving it is refused with a 400
+the planned alternative and is not available: its field half is built
+(below), its owner-fallback half is not, and saving it is refused with a 400
 that names the key and says so, and a stored file that says it cannot be read
 (non-admin requests get 503) rather than being decided as `legacy`, which
 would tell the operator they had switched when nothing had changed. The mode
@@ -9886,6 +9887,108 @@ is reported by `GET /permissions/status` (`policy.combining`), in each
 collection's permission summary and in the trace. A package install or
 upgrade keeps the key, and a restore that changes it, either way, is flagged
 as a loosening that needs confirming. Require rules apply under every mode.
+
+#### `dron-1`: field lists and field levels (owner decisions A3, A4)
+
+The engine now decides the field half of `dron-1`. The mode is still
+refused at save and unreadable on disk, because A5 (no implicit owner
+fallback) is not built and a `dron-1` policy decided with the fallback
+would grant owners what it means to take away. Nothing on a box uses what
+follows yet; tests reach it through a switch in the engine
+(`object_permissions._COMBINING_PREVIEW`) that no file, setting or route
+can set.
+
+**Rule field lists (A3).** Under `legacy` the FIRST matching allow's
+`fields` and `denied_fields` are the decision's, so which fields a person
+sees depends on rule order and on which of their roles' rules is listed
+first. Under `dron-1` every allow rule that grants the action asked takes
+part: the same tests that pick the first (in its window, the action, the
+resource, the principal, and the row filter on the row when there is one).
+Call them the granting rules G. A field is let through when
+
+- some rule in G lists it in `fields`, or some rule in G has no `fields`
+  (which means every field): allow-lists combine by **union**; and
+- no rule in G names it in `denied_fields`: a deny-list is a **veto**,
+  even against another rule that lists the field.
+
+The owner's decision says field lists combine by union; it does not say
+whether a deny-list is a field list to be outvoted. It is read the way
+that gives less access, and the way A4 reads `hidden`: a field one granting
+rule withholds by name stays withheld. So `registered` reading invoices
+without `internal_notes` and `role:support` reading `fields: [...,
+""internal_notes""]` leaves a support agent, who is also signed in, without
+`internal_notes`; to show it to support, take it out of the `registered`
+rule's `denied_fields` and give that rule an allow-list instead.
+
+The decision carries `fields` = none when any rule in G has none, else the
+union of their `fields`, and `denied_fields` = the union of theirs. Its
+`row_filter` and `reason` are still the first granting rule's: whether a
+row is allowed never depended on rule order, and A3 is about fields.
+
+- **Deny and require rules** carry no field lists that combine: a deny
+  refuses the row, and a require grants nothing and may not have `fields`
+  or `denied_fields` (the save refuses them). Neither changes the fields of
+  a row it lets through.
+- **The access mode, an admin role and the owner fallback** grant with no
+  field list (every field), as under `legacy`. Each is a step of its own:
+  when one decides, the allow rules are not consulted.
+- **Several roles**: every rule whose principal matches is in G, whichever
+  role it names, so holding another role can only add fields, except by a
+  deny-list.
+- **Per action**: G is the rules granting the action asked. A read shows
+  the read rules' union. Under `dron-1` the lists of a create or update
+  decision also bound the keys a write may send: a key outside the union,
+  or vetoed, is refused with `403` and `denied_fields`, beside the schema
+  check, and nothing is written. `id` is not judged; `owner_id` is, when
+  the client sends it (the server's own stamp, when it is left out, is
+  not), so a create rule with a list that should let a caller name the
+  owner lists `owner_id`. An update is decided
+  on the stored row and on the row as it would be, and a key must pass
+  both decisions. Under `legacy` an allow rule's lists still apply to reads
+  only (below).
+- **`on_behalf`**: a create whose `owner_id` names someone else needs an
+  `on_behalf` grant. Under `dron-1` that decision carries the union of the
+  matching `on_behalf` grants' lists, and a key must pass it and the create
+  decision both.
+- **No record** (a list, a search, a filter): G holds the rules whose row
+  filter is handed back, so the collection-level answer is the union over
+  every row the subject might reach. That only decides which fields may be
+  used in a filter; each row is then re-decided, redacted and
+  filter-checked on its own decision, as today.
+- **Every row, whole** (`subject_reads_every_row`, for attention counts):
+  under `dron-1` it is also no when any allow rule that could grant a read
+  to the subject (an `owner` rule included) has `denied_fields`, since that
+  veto removes a field from some row.
+
+**Schema field levels (A4).** Under `legacy` the levels of every principal
+in a field's `permissions` that matches the subject are combined by taking
+the most restrictive. Under `dron-1`: `hidden` if any of them says
+`hidden`, otherwise the **highest** (`edit` over `read`). So `{""owner"":
+""edit"", ""role:auditor"": ""read""}` is editable by an owner who is also an
+auditor. `default` is unchanged: it is the level for a subject no entry
+matches, not one more matching level, since counting it for everybody
+would make `{""edit"": [""owner""], ""default"": ""hidden""}` hide the field from
+its owner.
+
+A field is shown when the rule lists let it through and its schema level is
+not `hidden`; a write may send it when the write decision's lists let it
+through and its level is `edit` (or `read` with `set_on_create`, in a
+create).
+
+**Where it is decided.** The rule lists: `object_permissions._evaluate`
+(and `check_create_on_behalf`), and `object_permissions.rule_allows_field`,
+the one test of a field against a decision, used by every read redaction
+(the record API, search, write answers, `object_access.Access.readable` for
+notifications, feeds, history lines and folds), the list filter's field
+check and the write check (`object_field_permissions.denied_write_fields`).
+The levels: `object_field_permissions._resolve_access`, under every read
+and write. `/ws` pushes carry no fields.
+
+**Trace.** `fields` and `denied_fields` are the combined lists. Under
+`dron-1` the trace also has `field_rules`, the ids of the rules in G in
+policy order (the first is the deciding rule), and the allow step's detail
+says how many rules' lists were combined; a `legacy` trace is unchanged.
+Schema levels are decided outside the engine and are not in the trace.
 
 ## Pointing at a record you may not act on
 
@@ -10585,7 +10688,11 @@ already allowed access to the row.
 **Known limits, pending the owner's rule-combining design.** This is what the
 engine does today, pinned by `tests/test_field_permission_semantics.py`; do
 not build on the corners below as if they were promises, and expect them to
-change together with that design.
+change together with that design. Two of them are what `dron-1` changes
+(decisions A3 and A4, built in the engine, not yet available on a box; see
+""`dron-1`: field lists and field levels""): there the highest matching level
+applies unless one says `hidden`, and a create or update decision's rule
+field lists bound the keys a write may send.
 
 - **Only the keys a write submits are checked.** A `PUT` that sends `title`
   is not stopped by a field it did not send, however restricted that field

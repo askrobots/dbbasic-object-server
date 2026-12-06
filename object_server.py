@@ -13176,6 +13176,7 @@ async def _gated_create(
         return out
 
     # 4: an owner_id naming someone else (S13).
+    write_decisions = (permission_check["decision"],)
     if owned_collection and str(record_payload.get("owner_id")) != owner:
         try:
             on_behalf = object_permissions.check_create_on_behalf(
@@ -13209,6 +13210,9 @@ async def _gated_create(
                 status=403,
             )
             return out
+        # Under dron-1 the on_behalf grant's field lists bound this create
+        # as well as the create rule's (A3); legacy reads neither.
+        write_decisions += (on_behalf,)
 
     # 5: field permissions on what the client sent: an owner_id stamped at
     # step 2 is the server's write, and a schema that makes owner_id
@@ -13217,7 +13221,7 @@ async def _gated_create(
     # a caller for whom it is `read`. This is the only caller that says so.
     if permission_check["enforced"] and await _refuse_denied_fields(
         out, collection, sent_fields, permission_check=permission_check, record=record_payload,
-        creating=True,
+        creating=True, decisions=write_decisions,
     ):
         return out
 
@@ -13344,6 +13348,8 @@ async def _gated_update(
     )
     if permission_check is None:
         return out
+    # Both decisions bound the keys sent under dron-1 (U6, A3).
+    write_decisions = (permission_check["decision"],)
     if _permission_enforcement_enabled():
         permission_check = await _authorize_collection_write(
             out,
@@ -13357,6 +13363,7 @@ async def _gated_update(
         )
         if permission_check is None:
             return out
+        write_decisions += (permission_check["decision"],)
 
     # U5: a changed owner_id (S13).
     if await _refuse_owner_change(
@@ -13373,7 +13380,8 @@ async def _gated_update(
 
     # U6: field permissions on every key sent (S14).
     if permission_check["enforced"] and await _refuse_denied_fields(
-        out, collection, changes.keys(), permission_check=permission_check, record=candidate
+        out, collection, changes.keys(), permission_check=permission_check, record=candidate,
+        decisions=write_decisions,
     ):
         return out
 
@@ -13566,11 +13574,15 @@ async def _refuse_denied_fields(
     permission_check: dict[str, Any],
     record: dict[str, Any],
     creating: bool = False,
+    decisions: tuple[object_permissions.PermissionDecision, ...] = (),
 ) -> bool:
     """Field permissions on the keys a write sends (S14): the 403 with
     `denied_fields`, or a 500 when the schema cannot be read. True when a
     refusal has been sent. Only asked under enforcement (by the caller).
-    `creating` is for _gated_create alone (S14a, `set_on_create`)."""
+    `creating` is for _gated_create alone (S14a, `set_on_create`).
+    `decisions` are every allowed write decision the write passed; under
+    dron-1 (A3) a key must pass each one's rule field lists too, and under
+    legacy they are not read (object_field_permissions.denied_write_fields)."""
     try:
         denied_fields = _schema_denied_write_fields(
             collection,
@@ -13579,6 +13591,7 @@ async def _refuse_denied_fields(
             policy=permission_check["policy"],
             record=record,
             creating=creating,
+            decisions=decisions,
         )
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
@@ -17087,22 +17100,18 @@ def _filterable_field_predicate(
     if object_permissions.subject_has_admin_role(subject, policy):
         return _always_filterable
 
-    denied = set(decision.denied_fields)
-    allowed = set(decision.fields) if decision.fields is not None else None
-
+    hidden: set[str] = set()
     for name, field in _schema_field_defs(collection).items():
         access = object_field_permissions.field_access(
             field, subject=subject, policy=policy, record=None
         )
         if access == object_field_permissions.HIDDEN:
-            denied.add(name)
+            hidden.add(name)
 
     def is_filterable(name: str) -> bool:
-        if name in denied:
-            return False
-        if allowed is not None and name not in allowed:
-            return False
-        return True
+        # The rule lists through the one field test (under dron-1 the
+        # decision's lists are already every granting rule's, combined).
+        return name not in hidden and object_permissions.rule_allows_field(decision, name)
 
     return is_filterable
 
@@ -17679,12 +17688,7 @@ def _apply_record_field_policy(
         return object_access.apply_read_decision(
             record, decision, collection=collection, subject=subject,
             policy=policy, base_dir=_data_dir())
-    filtered = dict(record)
-    if decision.fields is not None:
-        filtered = {key: value for key, value in filtered.items() if key in decision.fields}
-    for field in decision.denied_fields:
-        filtered.pop(field, None)
-    return filtered
+    return object_permissions.apply_rule_field_lists(record, decision)
 
 
 def _schema_denied_write_fields(
@@ -17695,6 +17699,7 @@ def _schema_denied_write_fields(
     policy: object_permissions.PermissionPolicy,
     record: dict[str, Any],
     creating: bool = False,
+    decisions: tuple[object_permissions.PermissionDecision, ...] = (),
 ) -> list[str]:
     return object_field_permissions.denied_write_fields(
         collection,
@@ -17704,6 +17709,7 @@ def _schema_denied_write_fields(
         record=record,
         creating=creating,
         base_dir=_data_dir(),
+        decisions=decisions,
     )
 
 

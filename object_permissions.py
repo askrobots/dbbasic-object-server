@@ -78,10 +78,11 @@ RULE_EFFECTS = frozenset({"allow", "deny", "require"})
 #
 # `legacy` is the engine as it stands. `dron-1` will be the combining rule
 # planned for DRON (field lists combine by union, the highest schema
-# field level wins unless one says hidden, no implicit owner fallback); it
-# is NOT built. So `dron-1` is refused at save and makes a stored policy
-# unreadable (fail closed: 503, as for any policy the engine cannot read),
-# rather than being accepted and quietly decided as `legacy`, which would
+# field level wins unless one says hidden, no implicit owner fallback); its
+# field half is built (_COMBINING_PREVIEW, below) and the owner-fallback
+# half is not, so the mode is NOT available. So `dron-1` is refused at
+# save and makes a stored policy unreadable (fail closed: 503, as for any
+# policy the engine cannot read), rather than being accepted and quietly decided as `legacy`, which would
 # tell an operator they had switched when nothing had changed -- and since
 # dron-1 also takes the owner fallback away, deciding a dron-1 policy as
 # legacy would grant owners what the operator meant to remove.
@@ -94,6 +95,21 @@ _COMBINING_NOT_BUILT = (
     "by union, schema field levels, no implicit owner fallback) are not built, and a policy "
     "that says dron-1 must not be decided as legacy; leave the key out or write 'legacy'"
 )
+# The field half of dron-1 (decisions A3 and A4: field lists combine by
+# union, a deny-list vetoes, schema levels take the highest unless one says
+# hidden) IS built: _evaluate, check_create_on_behalf, rule_allows_field and
+# object_field_permissions._resolve_access decide it. The mode as a whole is
+# not (A5, no implicit owner fallback, is still to come), so it stays out of
+# COMBINING_AVAILABLE: refused at save, unreadable from a file (503).
+#
+# Tests decide a dron-1 policy they build in code by adding the mode here
+# (monkeypatch). It is deliberately a module attribute and nothing else: no
+# environment variable, policy key or route reads or sets it, and
+# policy_from_dict / the save check consult COMBINING_AVAILABLE only, so a
+# file or a PUT naming dron-1 is refused whatever this holds
+# (tests/test_dron_field_combining.py pins both). A policy decided under the
+# preview still gets the legacy owner fallback, because A5 is not built.
+_COMBINING_PREVIEW: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -466,9 +482,14 @@ class PermissionTrace:
     http_status: int
     fields: tuple[str, ...] | None
     denied_fields: tuple[str, ...]
-    # How the policy's rules combined (combining_mode): today always
-    # "legacy", the only mode this engine decides.
+    # How the policy's rules combined (combining_mode): "legacy" on every
+    # box; "dron-1" only for a policy a test decides under _COMBINING_PREVIEW.
     combining: str = COMBINING_LEGACY
+    # dron-1 only: the ids of the allow rules whose field lists were
+    # combined into ``fields``/``denied_fields``, in policy order (the first
+    # is the deciding rule). Empty under legacy, where the deciding rule's
+    # lists are the decision's, and left out of trace_to_dict there.
+    field_rules: tuple[str, ...] = ()
 
 
 class PermissionEvaluation(NamedTuple):
@@ -557,16 +578,21 @@ def evaluate_permission(
     allow grants, and its row filter and field lists are returned; the
     owner fallback may grant unless an ``owner_fallback`` deny switches it
     off; otherwise the access mode's refusal stands. Whether a row is
-    allowed does not depend on rule order; which allow's fields and reason
-    come back does.
+    allowed does not depend on rule order; under legacy, which allow's
+    fields and reason come back does. Under dron-1 (decided only under
+    _COMBINING_PREVIEW) the field lists are those of every granting allow,
+    combined (_combined_field_lists), and the trace names those rules.
     """
     if not trace:
         return PermissionEvaluation(
             _evaluate(subject, action, policy, collection, object_id, record, now, None, None), None)
     steps: list[PermissionTraceStep] = []
-    decided: list[tuple[str, PermissionRule | None]] = []
+    decided: list[tuple[str, Any]] = []
     decision = _evaluate(subject, action, policy, collection, object_id, record, now, steps, decided)
     decided_by, rule = decided[0]
+    # Under dron-1 the allow step also says whose field lists it combined.
+    field_rules = next((tuple(rule_id(r) for r in found) for step, found in decided[1:]
+                        if step == "field_rules"), ())
     return PermissionEvaluation(decision, PermissionTrace(
         steps=tuple(steps),
         effect="allow" if decision.allowed else "deny",
@@ -578,6 +604,7 @@ def evaluate_permission(
         fields=tuple(sorted(decision.fields)) if decision.fields is not None else None,
         denied_fields=tuple(sorted(decision.denied_fields)),
         combining=combining_mode(policy),
+        field_rules=field_rules,
     ))
 
 
@@ -590,15 +617,17 @@ def _evaluate(
     record: Mapping[str, Any] | None,
     now: datetime | None,
     steps: list[PermissionTraceStep] | None,
-    decided: list[tuple[str, PermissionRule | None]] | None,
+    decided: list[tuple[str, Any]] | None,
 ) -> PermissionDecision:
     """The engine. With ``steps``/``decided`` lists (both or neither), it
-    appends each step consulted and then ``(deciding step, deciding rule)``."""
+    appends each step consulted and then ``(deciding step, deciding rule)``;
+    under dron-1 an allow then appends ``("field_rules", granting rules)``."""
     actor = subject or PermissionSubject.anonymous()
     normalized_action = action.lower()
     explicit_policy = policy is not None
     active_policy = policy or PermissionPolicy(access_mode="public")
-    if active_policy.combining is not None and active_policy.combining not in COMBINING_AVAILABLE:
+    if (active_policy.combining is not None and active_policy.combining not in COMBINING_AVAILABLE
+            and active_policy.combining not in _COMBINING_PREVIEW):
         # policy_from_dict never builds one; a policy built in code could.
         # Deciding it as legacy would not be what it says (fail closed).
         raise ValueError(_COMBINING_NOT_BUILT if active_policy.combining == COMBINING_DRON_1
@@ -671,9 +700,14 @@ def _evaluate(
             decided.append(("access_mode", None))
         return mode_decision
 
+    # dron-1 (A3) reads on past the first allow, so it hands _matching_rule
+    # an iterator: each call resumes after the rule the last one returned.
+    # legacy hands it the tuple, exactly as before.
+    dron_1 = active_policy.combining == COMBINING_DRON_1
+    allow_pool: Iterable[PermissionRule] = iter(active_policy.rules) if dron_1 else active_policy.rules
     allow_misses: list[tuple[PermissionRule, str]] | None = [] if steps is not None else None
     allow_rule = _matching_rule(
-        active_policy.rules,
+        allow_pool,
         actor,
         roles,
         normalized_action,
@@ -684,21 +718,36 @@ def _evaluate(
         now=checked_at,
         misses=allow_misses,
     )
+    granting: tuple[PermissionRule, ...] = ()
+    if allow_rule is not None and dron_1:
+        granting = _granting_allows(allow_rule, allow_pool, actor, roles, normalized_action,
+                                    collection=collection, object_id=object_id, record=record,
+                                    now=checked_at)
     if steps is not None:
+        detail = ("row filter handed back: no record to judge it on"
+                  if allow_rule is not None and record is None and allow_rule.row_filter else "")
+        if granting:
+            combined = (f"field lists of {len(granting)} granting rule"
+                        f"{'s' if len(granting) != 1 else ''} combined (dron-1: union, deny-lists veto)")
+            detail = f"{detail}; {combined}" if detail else combined
         steps.append(_rule_step(
             "allow", "allowed" if allow_rule is not None else "passed",
             allow_rule, allow_misses, active_policy.rules,
-            normalized_action, collection, object_id,
-            detail=("row filter handed back: no record to judge it on"
-                    if allow_rule is not None and record is None and allow_rule.row_filter else "")))
+            normalized_action, collection, object_id, detail=detail))
     if allow_rule is not None:
         if decided is not None:
             decided.append(("allow", allow_rule))
+            if granting:
+                decided.append(("field_rules", granting))
+        if granting:
+            fields, denied_fields = _combined_field_lists(granting)
+        else:
+            fields, denied_fields = allow_rule.fields, allow_rule.denied_fields
         return PermissionDecision.allow(
             allow_rule.reason or f"{allow_rule.principal} rule",
             row_filter=allow_rule.row_filter,
-            fields=allow_rule.fields,
-            denied_fields=allow_rule.denied_fields,
+            fields=fields,
+            denied_fields=denied_fields,
         )
 
     fallback = _owner_fallback(
@@ -746,6 +795,90 @@ def _evaluate(
     return mode_decision
 
 
+# --- dron-1 field lists (owner decision A3) ---------------------------------
+#
+# THE PROBLEM. Under legacy the FIRST matching allow's `fields` and
+# `denied_fields` are the decision's. Which fields a person sees then
+# depends on rule order: a signed-in support agent matched the `registered`
+# rule listed first and never saw the field the `role:support` rule below
+# it lists, and moving a rule up or down changed what a whole role could
+# read without changing a single grant.
+#
+# THE ANSWER (dron-1 only). Every allow rule that grants the action on this
+# question is read -- the same tests as the first (_matching_rule), resumed
+# past it -- and their lists combine: allow-lists by union (no `fields` on
+# any of them means every field), `denied_fields` as a veto (any of them
+# withholding a field by name withholds it). The owner's decision says
+# "union" for field lists and is silent on deny-lists; the veto is the
+# reading that gives less access, and it is how A4 reads `hidden`. The row
+# filter and reason stay the first granting rule's: whether a row is
+# allowed never depended on order. docs/permissions-model.md, "dron-1:
+# field lists and field levels", is the full statement.
+
+def _granting_allows(
+    first: PermissionRule,
+    rest: Iterable[PermissionRule],
+    subject: PermissionSubject,
+    roles: frozenset[str],
+    action: str,
+    *,
+    collection: str | None,
+    object_id: str | None,
+    record: Mapping[str, Any] | None,
+    now: datetime,
+) -> tuple[PermissionRule, ...]:
+    """``first`` and every later allow in ``rest`` (an iterator positioned
+    just past ``first``) that grants ``action`` here, in policy order."""
+    found = [first]
+    while (rule := _matching_rule(rest, subject, roles, action, collection=collection,
+                                  object_id=object_id, record=record, effect="allow",
+                                  now=now)) is not None:
+        found.append(rule)
+    return tuple(found)
+
+
+def _combined_field_lists(
+    rules: Iterable[PermissionRule],
+) -> tuple[frozenset[str] | None, frozenset[str]]:
+    """(fields, denied_fields) of a dron-1 decision granted by ``rules``:
+    the union of their allow-lists (None when any has none: every field)
+    and the union of their deny-lists, which rule_allows_field applies as a
+    veto over the allow-lists."""
+    fields: set[str] | None = set()
+    denied: set[str] = set()
+    for rule in rules:
+        if rule.fields is None:
+            fields = None
+        elif fields is not None:
+            fields.update(rule.fields)
+        denied.update(rule.denied_fields)
+    return (frozenset(fields) if fields is not None else None), frozenset(denied)
+
+
+def rule_allows_field(decision: PermissionDecision, name: str) -> bool:
+    """Do ``decision``'s rule field lists let field ``name`` through?
+
+    THE one test of a field against an allowed decision's ``fields`` /
+    ``denied_fields``, in either combining mode (the lists themselves are
+    what differs): read redaction (apply_rule_field_lists), the list
+    filter's field check (object_server._filterable_field_predicate) and,
+    under dron-1, the keys a write may send
+    (object_field_permissions.denied_write_fields). A named deny wins over
+    an allow-list. Schema field levels are a separate, later test
+    (object_field_permissions)."""
+    if name in decision.denied_fields:
+        return False
+    return decision.fields is None or name in decision.fields
+
+
+def apply_rule_field_lists(record: Mapping[str, Any], decision: PermissionDecision) -> dict[str, Any]:
+    """A copy of ``record`` holding only the fields ``rule_allows_field``
+    lets through, in the record's order."""
+    if decision.fields is None and not decision.denied_fields:
+        return dict(record)
+    return {key: value for key, value in record.items() if rule_allows_field(decision, key)}
+
+
 def _rule_index(rules: tuple[PermissionRule, ...], rule: PermissionRule) -> int:
     """The position of this very rule object (identity, not equality: two
     equal rules are two positions)."""
@@ -789,8 +922,9 @@ def _rule_step(
 
 
 def trace_to_dict(trace: PermissionTrace) -> dict[str, Any]:
-    """Return a JSON-compatible trace."""
-    return {
+    """Return a JSON-compatible trace. ``field_rules`` is written only for
+    a trace that is not ``legacy``, so a legacy trace is what it was."""
+    payload = {
         "effect": trace.effect,
         "decided_by": trace.decided_by,
         "rule_id": trace.rule_id,
@@ -813,6 +947,9 @@ def trace_to_dict(trace: PermissionTrace) -> dict[str, Any]:
             for step in trace.steps
         ],
     }
+    if trace.combining != COMBINING_LEGACY:
+        payload["field_rules"] = list(trace.field_rules)
+    return payload
 
 
 def subject_from_dict(payload: Mapping[str, Any] | None) -> PermissionSubject:
@@ -2078,12 +2215,23 @@ def check_create_on_behalf(
     )
     if unmet is not None:
         return PermissionDecision.deny(unmet.reason or _REQUIRE_UNMET)
+    on_behalf_rules = (rule for rule in policy.rules if rule.on_behalf)
     grant = _matching_rule(
-        (rule for rule in policy.rules if rule.on_behalf), actor, roles, CREATE,
+        on_behalf_rules, actor, roles, CREATE,
         collection=collection, object_id=None, record=record, effect="allow", now=checked_at,
     )
     if grant is None:
         return PermissionDecision.deny("no rule lets you create a record owned by someone else")
+    if policy.combining == COMBINING_DRON_1:
+        # Only an on_behalf grant lets this create happen, so (A3) its keys
+        # are bounded by the union of those grants' lists; the record API
+        # holds the write to this decision AND the ordinary create one.
+        # Under legacy the decision carries no lists, as before.
+        fields, denied_fields = _combined_field_lists(_granting_allows(
+            grant, on_behalf_rules, actor, roles, CREATE,
+            collection=collection, object_id=None, record=record, now=checked_at))
+        return PermissionDecision.allow(grant.reason or f"{grant.principal} on_behalf rule",
+                                        fields=fields, denied_fields=denied_fields)
     return PermissionDecision.allow(grant.reason or f"{grant.principal} on_behalf rule")
 
 
@@ -2298,6 +2446,15 @@ def subject_reads_every_row(
     if _access_mode_decision(actor, policy.access_mode, READ,
                              collection=collection, object_id=None).allowed:
         return True
+    if policy.combining == COMBINING_DRON_1 and any(
+            rule.effect == "allow" and not rule.not_applied and applies(rule) and rule.denied_fields
+            and (rule.principal == "owner"
+                 or _principal_matches(rule.principal, actor, roles, record=None))
+            for rule in policy.rules):
+        # dron-1 (A3): a deny-list on ANY allow that grants a read vetoes the
+        # field on the rows it grants, even beside a rule granting the row
+        # whole, so no rule here proves "every row, whole". Fail closed.
+        return False
     return any(
         rule.effect == "allow" and not rule.not_applied and applies(rule) and not rule.row_filter
         and rule.fields is None and not rule.denied_fields

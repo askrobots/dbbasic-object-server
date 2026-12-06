@@ -126,6 +126,17 @@ def _resolve_access(
     policy: object_permissions.PermissionPolicy,
     record: Mapping[str, Any] | None,
 ) -> str | None:
+    """THE level of one schema field for ``subject``: every read redaction
+    and write check comes here.
+
+    legacy: the most restrictive level of the principals that match.
+    dron-1 (owner decision A4): ``hidden`` if any of them says hidden,
+    otherwise the HIGHEST, so holding one more role never takes edit away
+    (an owner who is also an auditor of ``{"owner": "edit",
+    "role:auditor": "read"}`` may edit). In both, ``default`` is the level
+    for a subject no entry matches, not one more matching level: counting
+    it for everybody would make ``{"edit": ["owner"], "default":
+    "hidden"}`` hide the field from its owner."""
     if not entries and default is None:
         return None
     matches = [
@@ -134,6 +145,10 @@ def _resolve_access(
         if object_permissions.principal_matches(principal, subject, policy, record=record)
     ]
     if matches:
+        if object_permissions.combining_mode(policy) == object_permissions.COMBINING_DRON_1:
+            if HIDDEN in matches:
+                return HIDDEN
+            return max(matches, key=lambda access: _ACCESS_RANK[access])
         return min(matches, key=lambda access: _ACCESS_RANK[access])
     return default
 
@@ -151,7 +166,8 @@ def may_hide_a_field(
     viewer (object_attention.provider_shown_to): it may only reach someone
     ``redact_record`` would never take a field from.
 
-    Fail closed, so True whenever it cannot be ruled out: a field hidden
+    Fail closed, so True whenever it cannot be ruled out (the same answer
+    under legacy and dron-1, where a matching ``hidden`` wins too): a field hidden
     from a principal the subject matches; hidden from ``owner`` (anyone can
     be a row's owner); hidden by ``default`` unless a principal the subject
     matches whatever the row (not ``owner``) grants read or edit; or a schema
@@ -189,8 +205,17 @@ def denied_write_fields(
     roots: Iterable[Path] | None = None,
     allow_id: bool = True,
     creating: bool = False,
+    decisions: Iterable[object_permissions.PermissionDecision] = (),
 ) -> list[str]:
     """Return submitted schema fields that are not editable by ``subject``.
+
+    ``decisions`` are the allowed write decisions the write was let through
+    on (the create; the update on the stored row and on the changed row; an
+    on_behalf grant). Under dron-1 (owner decision A3) their rule field
+    lists bound the keys a write may send: a key one of them does not let
+    through (object_permissions.rule_allows_field) is refused, whether or
+    not the schema declares it. Under legacy they are not read: an allow
+    rule's lists apply to reads only, as before.
 
     ``creating`` is True only for the write that creates the record. A
     field that declares ``"set_on_create": true`` may then be sent by a
@@ -203,13 +228,25 @@ def denied_write_fields(
     The default is False so that a caller who does not say is held to the
     update rule.
     """
+    submitted = list(submitted_fields)
+    rule_denied: set[str] = set()
+    if object_permissions.combining_mode(policy) == object_permissions.COMBINING_DRON_1:
+        decisions = tuple(decisions)
+        rule_denied = {
+            name for name in submitted
+            if not (allow_id and name == "id")
+            and not all(object_permissions.rule_allows_field(decision, name) for decision in decisions)
+        }
     fields = _schema_field_map(collection, base_dir=base_dir, roots=roots)
     if not fields:
-        return []
+        return sorted(rule_denied)
 
     denied: list[str] = []
-    for name in submitted_fields:
+    for name in submitted:
         if allow_id and name == "id":
+            continue
+        if name in rule_denied:
+            denied.append(name)
             continue
         field = fields.get(name)
         if field is None:
@@ -233,7 +270,8 @@ def field_access(
     """Resolve one schema field's access for a subject.
 
     Missing permissions mean the field is not constrained by schema metadata.
-    When multiple principals match, the most restrictive access wins.
+    When multiple principals match, the most restrictive access wins under
+    legacy; under dron-1 hidden wins, else the highest (_resolve_access).
     """
     permissions = field.get("permissions")
     entries, default = _permission_entries(permissions, field_name=str(field.get("name", "")))
