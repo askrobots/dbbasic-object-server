@@ -148,6 +148,11 @@ class ReplicationError(Exception):
     """Base class for journal errors."""
 
 
+# What a restore says on a box that is not the primary, from the HTTP route
+# (package restore) and from the command line alike.
+RESTORE_NOT_PRIMARY_MESSAGE = "This box is not the primary; restore on the primary"
+
+
 class NotPrimaryError(ReplicationError):
     """The box is not the primary (fenced or a follower): no write is taken."""
 

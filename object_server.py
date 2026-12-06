@@ -7096,7 +7096,7 @@ async def _handle_package_restore(
     if _replication_not_primary_here():
         # A fenced box (state.json is not the primary's): the same, before anything is read.
         await _send_json(send, _not_primary_refusal(_held_or_not_primary(
-            "This box is not the primary; restore on the primary"))[1], status=409)
+            object_replication_journal.RESTORE_NOT_PRIMARY_MESSAGE))[1], status=409)
         return
 
     from_change: dict[str, Any] | None = None

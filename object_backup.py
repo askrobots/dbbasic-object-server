@@ -949,6 +949,19 @@ def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _refuse_restore_on_fenced_box(data_dir: Path) -> None:
+    """A fenced box (another box is the primary now) takes no restore from
+    the command line, the same refusal the HTTP route gives. Before this the
+    guard refused only what touched a replicated records file, so a restore
+    that changed none of them still pruned the box's other files while its
+    writes belonged on the new primary. Checked before any file is read or
+    changed; no state file (replication never ran here) is no refusal."""
+    import object_replication
+
+    if object_replication.stored_role(data_dir) == object_replication_journal.ROLE_FENCED:
+        raise BackupRestoreError(object_replication_journal.RESTORE_NOT_PRIMARY_MESSAGE)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Create, verify, and restore DBBASIC runtime backups.")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -1032,6 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 _print_result(result, json_output=args.json)
                 return 0
+            _refuse_restore_on_fenced_box(_data_dir(args.data_dir))
             refused = object_data_dir_fs.cli_guard(_data_dir(args.data_dir))
             if refused is not None:
                 return refused
