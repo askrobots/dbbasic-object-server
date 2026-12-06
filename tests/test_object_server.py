@@ -1524,6 +1524,17 @@ def test_admin_role_session_matches_admin_token_across_gated_surfaces(tmp_path, 
                 "collection": "contacts",
             },
         ),
+        (
+            "POST",
+            "/permissions/why",
+            "",
+            lambda label: {
+                "subject": {"user_id": "7", "roles": ["sales"]},
+                "action": "read",
+                "collection": "contacts",
+                "id": "c1",
+            },
+        ),
     ]
 
     mismatches = []

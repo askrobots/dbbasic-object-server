@@ -427,7 +427,9 @@ class PermissionDecision:
 #
 # WHAT IS DELIBERATELY NOT HERE. No HTTP route, no audit change and no log
 # line: step 1 of the DRON combining work (AskRobots 56d98efe) is "the same
-# decisions, now traceable". tests/test_permission_trace.py holds the new
+# decisions, now traceable". The route came later and lives elsewhere:
+# POST /permissions/why (owner decision A7, admin-only), built by
+# object_permission_why from this trace. tests/test_permission_trace.py holds the new
 # path to a frozen copy of the old function over every shipped rule and a
 # grid of made-up policies.
 

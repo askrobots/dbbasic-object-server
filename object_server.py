@@ -71,6 +71,7 @@ import object_permission_audit
 import object_permission_store
 import object_permission_status
 import object_permissions
+import object_permission_why
 import object_policy_diff
 import object_packages
 import object_rate_limit
@@ -1188,6 +1189,10 @@ async def _handle_http(scope: dict[str, Any], receive, send) -> None:
 
         if path == http_api_contract.PERMISSIONS_UNSHIPPED_PATH:
             await _handle_permissions_unshipped(send, method, headers)
+            return
+
+        if path == http_api_contract.PERMISSIONS_WHY_PATH:
+            await _handle_permissions_why(send, method, body, headers)
             return
 
         if path == http_api_contract.EVENTS_PATH:
@@ -6458,6 +6463,241 @@ async def _handle_permissions_check(
             "decision": object_permissions.decision_to_dict(decision),
         },
     )
+
+
+# Where the subject `user` resolves to can be wider than what one of the
+# person's own credentials carries. Fixed text, given with every `user`
+# answer; the decision is not changed to match any one credential.
+_WHY_USER_CAVEATS = (
+    "This answer uses all of the user's current roles and subscriptions. A session created "
+    "with an explicit roles or subscriptions list carries only that subset (capped by the "
+    "user's current roles), so such a session may be refused what this answer allows.",
+    "An API key carries the user's own subscriptions, not their account's, so a request made "
+    "with an API key may be refused a 'subscription:' rule that this answer allows.",
+)
+_WHY_KEYS = frozenset({"user", "subject", "action", "collection", "id", "fields", "now"})
+_WHY_ENFORCEMENT_NOTES = {
+    "enforced": "Permissions are enforced: a request would get this decision.",
+    "audit": ("Permissions are audited, not enforced: a request would be served whatever this "
+              "says, and the decision would be logged."),
+    "off": ("Permission enforcement is off: a request would be served without asking the "
+            "policy. This is what the policy would decide if it were on."),
+}
+
+
+async def _handle_permissions_why(
+    send,
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
+    """POST /permissions/why: would this person be allowed this action, and
+    why (DRON owner decision A7). object_permission_why builds the answer.
+
+    ADMIN-ONLY, by the owner's decision: the trace names rules, their
+    principals, other people's roles and whether a row matched a filter, so
+    nobody else may ask it, about anyone, themselves included. The gate is
+    _permissions_gate_error, the one every /permissions/* route uses: the
+    admin token, or (with DBBASIC_ENABLE_SESSION_ADMIN_GATES) a session
+    holding one of the policy's admin roles. There is no lesser
+    "policy reader" role to let in.
+
+    Read-only: it reads the policy, the person's identity rows, the row
+    and the schema; it writes nothing (no audit entry, no ops row, no
+    session touched -- the person is read from users.tsv, never through a
+    session lookup, which can end sessions) and runs no hook or handler.
+    The answer names a row's fields, never their values.
+    """
+    gate_error = _permissions_gate_error(headers)
+    if gate_error is not None:
+        status, message = gate_error
+        await _send_json(send, {"status": "error", "error": message}, status=status)
+        return
+
+    if method != "POST":
+        await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
+        return
+
+    try:
+        payload = _parse_json_body(body)
+        unknown = sorted(set(payload) - _WHY_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown request JSON field(s): {', '.join(unknown)} "
+                             f"(expected {', '.join(sorted(_WHY_KEYS))})")
+        if ("user" in payload) == ("subject" in payload):
+            raise ValueError("Name exactly one of 'user' (a user id, resolved from the identity "
+                             "store) or 'subject' (an explicit principal set; {} is anonymous)")
+        action = _required_payload_text(payload, "action").strip().lower()
+        if action not in object_permissions.ADMIN_ACTIONS:
+            raise ValueError(f"Request JSON field 'action' must be one of "
+                             f"{', '.join(sorted(object_permissions.ADMIN_ACTIONS))}")
+        collection = _required_payload_text(payload, "collection").strip()
+        if not object_collections.validate_collection_name(collection):
+            raise ValueError(f"Invalid collection name: {collection}")
+        record_id = _optional_payload_text(payload, "id")
+        if record_id is not None and not object_records.validate_record_id(record_id):
+            raise ValueError(f"Invalid record id: {record_id}")
+        asked_fields = payload.get("fields")
+        if asked_fields is not None and not (
+                isinstance(asked_fields, list)
+                and all(isinstance(name, str) and name for name in asked_fields)):
+            raise ValueError("Request JSON field 'fields' must be a list of field names")
+        checked_at = _optional_datetime_payload(payload, "now")
+        user_id = _required_payload_text(payload, "user").strip() if "user" in payload else None
+        if "subject" in payload:
+            explicit = payload["subject"]
+            if not isinstance(explicit, dict):
+                raise ValueError("Request JSON field 'subject' must be an object ({} is anonymous)")
+            subject = object_permissions.subject_from_dict(explicit)
+    except ValueError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+
+    try:
+        policy = object_permission_store.load_policy(_data_dir())
+    except (OSError, ValueError) as exc:
+        # Nothing to explain: answered as every admin route that needs the
+        # policy answers a broken one (503, the detail for the operator).
+        # A stored dron-1 policy is refused here, as everywhere.
+        await _send_policy_unavailable(send, headers, _policy_unavailable_error(exc))
+        return
+
+    identity: dict[str, Any] | None = None
+    if user_id is not None:
+        try:
+            resolved = _why_subject_for_user(user_id)
+        except (OSError, ValueError) as exc:
+            await _send_identity_store_error(send, exc, headers)
+            return
+        if resolved is None:
+            await _send_json(send, {
+                "status": "error",
+                "code": "user_not_found",
+                "error": (f"No user '{user_id}' in this box's identity store. To ask about a "
+                          "person it does not hold (one an identity source vouches for, or "
+                          "someone not yet created), name them as 'subject' with their roles."),
+            }, status=404)
+            return
+        subject, identity = resolved
+        subject_from = "identity_store"
+    else:
+        subject_from = "request"
+
+    record: dict[str, Any] | None = None
+    if record_id is not None:
+        try:
+            record = object_records.get_collection_record(collection, record_id, base_dir=_data_dir())
+        except (object_collections.CollectionNotFoundError, object_records.RecordNotFoundError):
+            await _send_json(send, {"status": "error", "code": "not_found",
+                                    "error": f"Record not found: {collection}/{record_id}"}, status=404)
+            return
+        except (OSError, ValueError) as exc:
+            await _send_json(send, {"status": "error",
+                                    "error": f"Could not read {collection}/{record_id}: {exc}"},
+                             status=500)
+            return
+
+    try:
+        schema_fields = object_field_permissions._schema_field_map(
+            collection, base_dir=_data_dir(), roots=None)
+    except (OSError, ValueError) as exc:
+        await _send_json(send, {"status": "error",
+                                "error": f"Could not read the schema of {collection}: {exc}"},
+                         status=500)
+        return
+    if asked_fields is not None:
+        field_names = list(dict.fromkeys(asked_fields))
+    else:
+        # Every field the schema declares, then any the row holds that it
+        # does not: the names only.
+        field_names = list(dict.fromkeys([*schema_fields, *(record or {})]))
+
+    explained = object_permission_why.explain(
+        subject, action, policy=policy, collection=collection, record=record,
+        now=checked_at, field_names=field_names, schema_fields=schema_fields)
+    mode = _permission_mode()
+    answer: dict[str, Any] = {
+        "status": "ok",
+        "question": {
+            "action": action,
+            "collection": collection,
+            "id": record_id,
+            "fields": asked_fields,
+            "now": checked_at.isoformat() if checked_at is not None else None,
+        },
+        "subject": {
+            **_permission_subject_payload(subject),
+            # Record shares decide a `$shared_records` row filter; the ids
+            # are the operator's own grants, never record contents.
+            "shared_records": {name: list(ids) for name, ids in sorted(subject.shared_records.items())},
+            "from": subject_from,
+        },
+        "enforcement": {
+            "mode": mode,
+            "applied": mode == "enforced",
+            "note": _WHY_ENFORCEMENT_NOTES[mode],
+        },
+        **explained,
+    }
+    if identity is not None:
+        answer["identity"] = identity
+        answer["caveats"] = list(_WHY_USER_CAVEATS)
+    if record_id is not None:
+        answer["record"] = {"id": record_id, "found": True, "field_names": sorted(record or {})}
+    await _send_json(send, answer)
+
+
+def _why_subject_for_user(
+    user_id: str,
+) -> tuple[object_permissions.PermissionSubject, dict[str, Any]] | None:
+    """The subject a session of ``user_id`` would carry, read from users.tsv
+    and accounts.tsv as they are now, with their project grants and record
+    shares; None when the store has no row for them. OSError when a file
+    cannot be read.
+
+    Read only: object_identity.user_record / account_record /
+    member_account (stat-cached reads), not resolve_session_token, which
+    ends the sessions of a disabled user or account. The roles and
+    subscriptions are those resolve_session_token gives a session now
+    (users.tsv's roles, the user's own subscriptions plus an active
+    account's). ``identity`` says whether such a person could act at all:
+    a disabled user or an unusable account is refused before the policy is
+    read, so the answer below it is what the policy says, not what they
+    would get."""
+    base_dir = _data_dir()
+    record = object_identity.user_record(user_id, base_dir=base_dir)
+    if record is None:
+        return None
+    refusals: list[str] = []
+    if not record.active:
+        refusals.append("the user is disabled (or their row does not parse)")
+    account = None
+    try:
+        account = object_identity.member_account(user_id, record.account_id, base_dir=base_dir)
+    except object_identity.AccountUnusableError as exc:
+        refusals.append(f"their account cannot be used ({exc})")
+    if account is not None and not account.active:
+        refusals.append("their account is disabled")
+    subject = _with_shared_records(_with_accessible_projects(object_permissions.PermissionSubject(
+        user_id=user_id.strip(),
+        account_id=record.account_id,
+        roles=tuple(record.roles or ()),
+        subscriptions=object_identity._current_subscriptions(record, account),
+    )))
+    identity: dict[str, Any] = {
+        "found": True,
+        "usable": not refusals,
+        "refused_because": refusals,
+        "identity_source": record.identity_source,
+    }
+    if refusals:
+        identity["note"] = ("Every request from this person is refused before the policy is "
+                            "read; the decision below is what the policy alone would say.")
+    elif record.identity_source:
+        identity["note"] = ("This person signs in through an identity source, which sends "
+                            "their roles at sign-in; these are the roles this box holds. Ask "
+                            "with 'subject' to check other roles.")
+    return subject, identity
 
 
 async def _handle_permissions_unshipped(

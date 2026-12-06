@@ -130,6 +130,7 @@ PERMISSIONS_STATUS_PATH = "/permissions/status"
 PERMISSIONS_CHECK_PATH = "/permissions/check"
 PERMISSIONS_AUDIT_PATH = "/permissions/audit"
 PERMISSIONS_UNSHIPPED_PATH = "/permissions/unshipped"
+PERMISSIONS_WHY_PATH = "/permissions/why"
 
 SOURCE_QUERY = {"source": "true", "format": "json"}
 STATE_QUERY = {"state": "true"}
