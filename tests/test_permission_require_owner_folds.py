@@ -128,10 +128,11 @@ def _tm(make_site):
     return site
 
 
-def test_a_managers_role_only_invoice_run_bills_only_rows_inside_their_require(make_site):
+@pytest.mark.parametrize("actions", [["read", "update"], ["update"]])
+def test_a_managers_role_only_invoice_run_bills_only_rows_inside_their_require(make_site, actions):
     site = _tm(make_site)
     boss = site.user("boss", roles=["manager"])
-    _add_rules(site, _require("role:manager", ["read", "update"], "time_logs", {"notes": "ok"}))
+    _add_rules(site, _require("role:manager", actions, "time_logs", {"notes": "ok"}))
     response = site.execute("action_generate_tm_invoice",
                             {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
     assert response.status == 200, response.body[:300]
