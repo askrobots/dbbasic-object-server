@@ -16095,10 +16095,15 @@ certain evidence of a second primary. This is the one probe outcome that
 fails closed: `replication/state.json` records `newer_primary_seen`, every
 journalled write is refused with `409` (`code: ""newer_primary_seen""`,
 `primary` and `epoch` naming the peer), reactions stop, and the warning and
-attention item say why. It ends when the box is fenced (by hand, or by a
+attention item say why. Nothing else may move the box's epoch or its
+replicated data either: a restore (refused before it changes a file, the
+HTTP route with `409 newer_primary_seen`), an epoch marker, or leaving
+replication. It ends when the box is fenced (by hand, or by a
 later probe that can fence it) or when a person who knows this box is the
 primary runs `python -m object_replication confirm-primary --base-dir <data
-dir> --yes`. A peer at the same or a lower epoch, one that cannot be reached,
+dir> --yes`. That lasts only until the next probe while the peer
+still answers as a newer primary: the lasting fix is to remove or correct it
+in `DBBASIC_REPLICATION_PEERS` (or to fence this box, if the peer is right). A peer at the same or a lower epoch, one that cannot be reached,
 and one that refuses the key never hold writes. The answer is trusted as far
 as a fence is: anyone who could forge it could already fence the box.
 
