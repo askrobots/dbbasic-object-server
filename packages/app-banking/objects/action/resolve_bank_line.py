@@ -66,6 +66,8 @@ def _get(base, collection, record_id, *, access):
     try:
         # access: the bank line's own account, after the line was read through Access above
         return access.fenced_row(collection, object_records.get_collection_record(collection, record_id, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
 
@@ -194,6 +196,8 @@ def POST(request):
                     object_records.update_collection_record(
                         "payments", payment_id, {"status": "bounced"},
                         base_dir=base, actor=ACTOR, row_check=access.row_check("update", "payments"))
+                except object_access.MUST_ESCAPE:
+                    raise
                 except Exception as exc:
                     return {"status": 409,
                             "error": f"Could not bounce payment {payment_id}: {str(exc)[:160]}"}
@@ -216,6 +220,8 @@ def POST(request):
     try:
         object_records.update_collection_record(
             "bank_lines", line_id, changes, base_dir=base, actor=ACTOR, row_check=access.row_check("update", "bank_lines"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         return {"status": 409, "error": f"Could not update the line: {str(exc)[:160]}"}
 

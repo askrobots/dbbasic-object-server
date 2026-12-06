@@ -177,11 +177,15 @@ def _returnable(base, order_id, order_lines, *, access):
     """Shipped minus already claimed, per order line -- the same fold
     action_authorize_return gates on."""
     try:
-        # access: children of the order the caller was let into (Access.can above, or the order's portal token)
-        shipments = access.fenced("shipments", object_records.read_collection_records("shipments",
-                                                           base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        shipments = object_records.read_collection_records("shipments", base_dir=base)
     except Exception:
         shipments = []
+    # Returnable is a ceiling summed over every parcel of the order: one
+    # hidden from the caller refuses the form rather than offering goods
+    # already promised back.
+    access.refuse_if_fenced("shipments", [
+        row for row in shipments if _text(row.get("order_id")) == order_id])
     outbound = {row["id"] for row in shipments
                 if _text(row.get("order_id")) == order_id
                 and _text(row.get("direction")) != "inbound"
@@ -191,11 +195,12 @@ def _returnable(base, order_id, order_lines, *, access):
                and _text(row.get("direction")) == "inbound"
                and _text(row.get("status")) not in RELEASED_INBOUND_STATUSES}
     try:
-        # access: children of the order the caller was let into (Access.can above, or the order's portal token)
-        lines = access.fenced("shipment_lines", object_records.read_collection_records("shipment_lines",
-                                                       base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        lines = object_records.read_collection_records("shipment_lines", base_dir=base)
     except Exception:
         lines = []
+    access.refuse_if_fenced("shipment_lines", [
+        line for line in lines if _text(line.get("shipment_id")) in outbound | inbound])
 
     shipped, claimed = {}, {}
     for line in lines:
@@ -217,6 +222,8 @@ def _returns_for(base, order_id, *, access):
         # access: children of the order the caller was let into (Access.can above, or the order's portal token)
         rows = access.fenced("return_authorizations", object_records.read_collection_records("return_authorizations",
                                                       base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
     return [row for row in rows if _text(row.get("order_id")) == order_id]
@@ -304,6 +311,8 @@ def _render(base, order, notice="", token="", *, access):
         order_lines = [row for row in access.fenced("order_lines", object_records.read_collection_records(
             "order_lines", base_dir=base))
             if _text(row.get("order_id")) == order_id]
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         order_lines = []
     order_lines.sort(key=lambda row: _text(row.get("description")))

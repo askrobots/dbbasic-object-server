@@ -128,8 +128,8 @@ def POST(request):
     algorithm = object_notary.normalize_algorithm(algorithm)
 
     try:
-        # access: open by design: an append-only digest ledger; the submission gate is in this object (the action_notarize grant reason)
-        rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         # The log cannot be read, so a first-seen row cannot be found, so a
         # new row would be a SECOND stamp on a digest that may already have
@@ -144,6 +144,10 @@ def POST(request):
         }
 
     existing = object_notary.first_seen(digest, rows, algorithm)
+    # First-seen is the whole point: a stamp hidden from the caller refuses
+    # the submission rather than lodging a second, later one.
+    access.refuse_if_fenced(COLLECTION, [
+        row for row in rows if object_notary.first_seen(digest, [row], algorithm) is not None])
     if existing is not None:
         receipt = object_notary.receipt(existing)
         receipt["already_recorded"] = True
@@ -170,6 +174,8 @@ def POST(request):
             base_dir=base,
             actor=user_id or ACTOR,
          row_check=access.row_check("create", COLLECTION))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as error:
         return {"status": 500,
                 "error": f"The digest could not be recorded: {error}"}

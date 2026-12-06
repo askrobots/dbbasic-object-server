@@ -91,17 +91,22 @@ def POST(request):
         return {"status": 409, "error": f"as_of must fall in the current period ({start} to {end})."}
 
     marker = f"subscriptions/{sub['id']}:"
-    # access: the subscription was read through access.get above; these are the invoices its biller raised for it
-    invoices = {row["id"]: row for row in access.fenced("invoices", object_records.read_collection_records(
-        "invoices", base_dir=base))
+    # What was billed decides whether and how much is credited: every
+    # invoice and line of this subscription is read, and the credit is
+    # refused when a require rule hides any of them from the caller.
+    # access: gate evidence (unfenced; refuses if any row is fenced)
+    invoices = {row["id"]: row for row in object_records.read_collection_records(
+        "invoices", base_dir=base)
         if (_text(row.get("generated_from")).startswith(marker)
             or f"[{marker}" in _text(row.get("notes")))
         and _text(row.get("status")) != "void"}
-    # access: lines of the invoices above
-    billed = next((line for line in access.fenced("invoice_lines", object_records.read_collection_records(
-        "invoice_lines", base_dir=base))
-        if line.get("invoice_id") in invoices
-        and _text(line.get("service_start"))[:10] == start), None)
+    access.refuse_if_fenced("invoices", invoices.values())
+    # access: gate evidence (unfenced; refuses if any row is fenced)
+    lines = [line for line in object_records.read_collection_records("invoice_lines", base_dir=base)
+             if line.get("invoice_id") in invoices]
+    access.refuse_if_fenced("invoice_lines", lines)
+    billed = next((line for line in lines
+                   if _text(line.get("service_start"))[:10] == start), None)
     if billed is None:
         return {"status": 409,
                 "error": ("This period's base fee was not billed in advance, so there is no "

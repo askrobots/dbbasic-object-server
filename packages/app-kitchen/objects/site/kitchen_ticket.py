@@ -177,12 +177,14 @@ def GET(request):
     # The order is the unit of access: its lines are part of it, and a
     # ticket missing a line is a dish nobody makes.
     try:
-        # access: lines of the order read through Access above
-        lines = [row for row in access.fenced("order_lines", object_records.read_collection_records(
-            "order_lines", base_dir=base))
-            if _text(row.get("order_id")) == order_id]
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        lines = [row for row in object_records.read_collection_records("order_lines", base_dir=base)
+                 if _text(row.get("order_id")) == order_id]
     except Exception:
         lines = []
+    # A line hidden from the caller refuses the ticket rather than printing
+    # it without that dish.
+    access.refuse_if_fenced("order_lines", lines)
     lines.sort(key=lambda row: _text(row.get("description")))
 
     number = _text(order.get("number")) or order_id

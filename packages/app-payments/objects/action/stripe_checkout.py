@@ -52,6 +52,8 @@ def _invoice_by_token(base, token, *, access):
     try:
         # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         rows = access.fenced("invoices", object_records.read_collection_records("invoices", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     for row in rows:
@@ -74,11 +76,14 @@ def _open_balance_cents(base, invoice, *, access):
     total = cents(invoice.get("total_cents"))
     received = refunded = 0
     invoice_id = invoice.get("id")
-    for p in _history(base, "payments", access=access):
-        if p.get("invoice_id") == invoice_id and (p.get("status") or "received") == "received":
+    def on_this_invoice(row):
+        return row.get("invoice_id") == invoice_id
+
+    for p in _history(base, "payments", on_this_invoice, access=access):
+        if on_this_invoice(p) and (p.get("status") or "received") == "received":
             received += cents(p.get("amount_cents"))
-    for r in _history(base, "refunds", access=access):
-        if r.get("invoice_id") == invoice_id:
+    for r in _history(base, "refunds", on_this_invoice, access=access):
+        if on_this_invoice(r):
             refunded += cents(r.get("amount_cents"))
     return total - (received - refunded)
 
@@ -87,18 +92,27 @@ class Unreadable(Exception):
     """The money already received cannot be read."""
 
 
-def _history(base, collection, *, access):
+def _history(base, collection, relevant, *, access):
     """Rows of `collection`; [] only when it is not installed (no payments
     can exist), Unreadable for anything else. A read error used to fold to
     "nothing received", so an invoice paid in full with its payments
-    unreadable was offered a checkout for the whole total again."""
+    unreadable was offered a checkout for the whole total again.
+
+    The open balance is summed from every row, whatever require rule the
+    caller is held to: a hidden payment would read as money still owed and
+    be charged again. A ``relevant`` row hidden from the caller refuses the
+    checkout (EvidenceFencedError) instead."""
     try:
-        # access: payments and refunds of the invoice found by its secret portal token
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         raise Unreadable(f"{collection}: {str(exc)[:120]}") from exc
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _idempotency_key(invoice, balance, params):

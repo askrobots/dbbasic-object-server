@@ -127,12 +127,14 @@ def POST(request):
     # Idempotent: match the predecessor's get_or_create-by-name. Only this
     # entity's existing accounts count -- two entities may share account names.
     try:
-        # access: accounts of the caller's own entity, after the owner check above
+        # access: gate evidence (unfenced; refuses if any row is fenced)
         all_accounts = object_records.read_collection_records(ACCOUNTS_COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         all_accounts = []
     mine = [a for a in all_accounts if a.get("entity_id") == entity_id]
-    if len(access.fenced(ACCOUNTS_COLLECTION, mine)) != len(mine):
+    try:
+        access.refuse_if_fenced(ACCOUNTS_COLLECTION, mine)
+    except object_access.EvidenceFencedError:
         # Some of this entity's accounts are outside a fence the caller is
         # held to: matching names against only the rest would add duplicates.
         return _error(403, "A required condition keeps you from some of this entity's accounts; "

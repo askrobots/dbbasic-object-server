@@ -206,6 +206,8 @@ def POST(request):
                 "expense_categories", expense["category_id"], base_dir=base))
         except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError):
             return {"status": 400, "error": f"No expense category {expense['category_id']}."}
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             return {"status": 503, "error": "Expense categories are unreadable; try again."}
         try:
@@ -272,6 +274,8 @@ def POST(request):
         # expense is this scan's record; booking ours too is the bug.
         expense["id"] = exc.existing_id
         linked_existing = True
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         return {"status": 400,
                 "error": f"Could not create the expense: {str(exc)[:200]}"}
@@ -282,6 +286,8 @@ def POST(request):
             "scans", scan_id,
             {"status": "confirmed", "confirmed_record": reference},
             base_dir=base, actor=ACTOR, row_check=access.row_check("update", "scans"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         return {"status": 409,
                 "error": (f"The draft expense {expense['id']} exists, but the "

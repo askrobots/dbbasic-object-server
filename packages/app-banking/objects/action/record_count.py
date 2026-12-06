@@ -120,20 +120,29 @@ def _book_state(base, fin_account_id, as_of, *, access):
     against the same books from both booking the variance."""
     if not fin_account_id:
         return None, ""
-    # access: folds the book account of the value account read through Access above
-    posted = {j.get("id") for j in
-              access.fenced("fin_journals", object_records.read_collection_records("fin_journals", base_dir=base))
-              if j.get("status") == "posted"
-              and (not as_of or (j.get("date") or "") <= as_of)}
+    # The book balance decides the variance this count books and is its
+    # claim key: a balance over only the rows a require lets the caller see
+    # would book the wrong variance. So every posted row is read, and a
+    # count whose evidence the caller may not see is refused.
+    # access: gate evidence (unfenced; refuses if any row is fenced)
+    journals = [j for j in object_records.read_collection_records("fin_journals", base_dir=base)
+                if j.get("status") == "posted"
+                and (not as_of or (j.get("date") or "") <= as_of)]
+    posted = {j.get("id") for j in journals}
     debits = credits = 0
     folded = []
-    # access: folds the book account of the value account read through Access above
-    for line in access.fenced("fin_journal_lines", object_records.read_collection_records("fin_journal_lines", base_dir=base)):
+    lines = []
+    # access: gate evidence (unfenced; refuses if any row is fenced)
+    for line in object_records.read_collection_records("fin_journal_lines", base_dir=base):
         if line.get("journal_id") not in posted or line.get("account_id") != fin_account_id:
             continue
+        lines.append(line)
         debits += int(line.get("debit_cents") or 0)
         credits += int(line.get("credit_cents") or 0)
         folded.append(str(line.get("id") or ""))
+    access.refuse_if_fenced("fin_journal_lines", lines)
+    access.refuse_if_fenced("fin_journals", [j for j in journals
+                                             if j.get("id") in {l.get("journal_id") for l in lines}])
     basis = hashlib.sha256(
         f"{fin_account_id}|{as_of}|{','.join(sorted(folded))}".encode()).hexdigest()
     return debits - credits, basis
@@ -143,10 +152,10 @@ def _release_basis(base, count_id, *, access):
     """A count whose variance was NOT booked gives up its claim on the
     books, so the recount that books it is not refused as a duplicate."""
     try:
-        # access: system write for the account read through Access above
+        # access: claim clear (same row and field this request claimed)
         object_records.update_collection_record(
             "value_account_counts", count_id, {"book_basis": ""},
-            base_dir=base, actor=ACTOR, preserve_read_only=True, row_check=access.row_check("update", "value_account_counts"))
+            base_dir=base, actor=ACTOR, preserve_read_only=True)
     except Exception:
         pass
 
@@ -362,6 +371,8 @@ def POST(request):
                 object_records.update_collection_record(
                     "value_account_counts", count_id, {"journal_id": journal_id},
                     base_dir=base, actor=ACTOR, row_check=access.row_check("update", "value_account_counts"))
+            except object_access.MUST_ESCAPE:
+                raise
             except Exception as exc:
                 warning = (f"journal {journal_id} was booked, but linking it to "
                            f"the count failed ({str(exc)[:120]}); the journal's "

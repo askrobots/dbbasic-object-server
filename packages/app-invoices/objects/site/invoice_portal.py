@@ -133,6 +133,8 @@ def _find_invoice_by_token(base, token: str, *, access) -> dict | None:
     try:
         # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         rows = access.fenced("invoices", object_records.read_collection_records("invoices", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     for row in rows:
@@ -152,6 +154,8 @@ def _invoice_lines_for(base, invoice_id: str, *, access) -> list[dict]:
     try:
         # access: capability link: the invoice is found by its secret portal_token, compared in constant time
         rows = access.fenced("invoice_lines", object_records.read_collection_records("invoice_lines", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
     return [r for r in rows if r.get("invoice_id") == invoice_id]
@@ -183,6 +187,8 @@ def _stamp_view(base, invoice: dict, *, access) -> None:
             base_dir=base,
             actor=ACTOR,
          row_check=access.row_check("update", "invoices"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         pass
 

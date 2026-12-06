@@ -147,14 +147,18 @@ def _wallet_for(base, owner_id, access):
     it, not a default.
     """
     try:
-        # access: the caller's own wallet: owner_id == the caller's user_id
+        # access: gate evidence (unfenced; refuses if any row is fenced)
         rows = object_records.read_collection_records("wallets", base_dir=base)
     except Exception:
         return None
-    candidates = [row for row in access.fenced("wallets", rows, "update")
+    candidates = [row for row in rows
                   if _text(row.get("owner_id")) == owner_id
                   and _text(row.get("kind")) in ("", "balance")
                   and _text(row.get("is_active")).lower() != "false"]
+    # Which wallet is first decides where the hold lands: one of the
+    # caller's wallets that a require rule keeps them from spending refuses
+    # the run rather than holding the money in the next one.
+    access.refuse_if_fenced("wallets", candidates, "update")
     candidates.sort(key=lambda row: _text(row.get("created_at")))
     return candidates[0] if candidates else None
 
@@ -342,6 +346,8 @@ def POST(request):
                     base_dir=base, actor=ACTOR)
             except Exception:
                 pass
+        if isinstance(exc, object_access.MUST_ESCAPE):
+            raise   # the hold is given back above; the refusal is not swallowed
         return {"status": 500,
                 "error": f"The run could not be queued: {str(exc)[:160]}"}
 

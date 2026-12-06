@@ -92,14 +92,22 @@ def _remaining_by_line(base, order_id, order_lines, *, access):
     mirrors, refuses with 503 in the same situation, and so does this.
     """
     try:
-        # access: history of, and shipment for, the order read through Access above
-        shipments = access.fenced("shipments", object_records.read_collection_records("shipments",
-                                                           base_dir=base))
-        # access: history of, and shipment for, the order read through Access above
-        lines = access.fenced("shipment_lines", object_records.read_collection_records("shipment_lines",
-                                                       base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        shipments = object_records.read_collection_records("shipments", base_dir=base)
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        lines = object_records.read_collection_records("shipment_lines", base_dir=base)
     except Exception as exc:
         raise HistoryUnreadable(str(exc)[:160]) from exc
+    # What is still owed is a ceiling summed over every parcel: a shipment
+    # line for this order hidden from the caller (or its parcel) would read
+    # as goods never sent and go into a second box, so it refuses instead.
+    ours = {_text(line.get("id")) for line in order_lines}
+    shipped_lines = [line for line in lines if _text(line.get("order_line_id")) in ours]
+    parents = {_text(line.get("shipment_id")) for line in shipped_lines}
+    access.refuse_if_fenced("shipment_lines", shipped_lines)
+    access.refuse_if_fenced("shipments", [
+        row for row in shipments
+        if _text(row.get("id")) in parents or _text(row.get("order_id")) == order_id])
     counted = {row["id"] for row in shipments
                if _text(row.get("status")) not in NOT_DELIVERED_STATUSES}
 
@@ -217,13 +225,15 @@ def _compose(base, request, access, order, order_id):
                           f"asked us not to.")}
 
     try:
-        # access: history of, and shipment for, the order read through Access above
-        all_lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
-                                                           base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        all_lines = object_records.read_collection_records("order_lines", base_dir=base)
     except Exception:
         all_lines = []
     order_lines = [line for line in all_lines
                    if _text(line.get("order_id")) == order_id]
+    # What was ordered is the other half of the ceiling, and the lines are
+    # what goes in the box: a line hidden from the caller refuses.
+    access.refuse_if_fenced("order_lines", order_lines)
     if not order_lines:
         return {"status": 409,
                 "error": "This order has no lines, so there is nothing to put "

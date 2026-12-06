@@ -117,13 +117,19 @@ def POST(request):
     # as a success, and keep the bytes of a re-snapped receipt from being
     # written a second time before the create is refused.
     try:
-        # access: the caller's own scan: owner_id is the caller's user_id
-        for row in access.fenced("scans", object_records.read_collection_records("scans", base_dir=base)):
-            if (row.get("content_sha256") == digest
-                    and _text(row.get("owner_id")) == owner):
-                return {"ok": True, "scan_id": row["id"], "duplicate": True,
-                        "status_of_scan": row.get("status"),
-                        "note": "this document was already received"}
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        earlier = [row for row in object_records.read_collection_records("scans", base_dir=base)
+                   if row.get("content_sha256") == digest
+                   and _text(row.get("owner_id")) == owner]
+        # A duplicate hidden from the caller refuses the ingest rather than
+        # storing the same receipt twice.
+        access.refuse_if_fenced("scans", earlier)
+        for row in earlier:
+            return {"ok": True, "scan_id": row["id"], "duplicate": True,
+                    "status_of_scan": row.get("status"),
+                    "note": "this document was already received"}
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return {"status": 503,
                 "error": "Scan history unreadable; refusing to ingest against "

@@ -208,6 +208,8 @@ def _store_label(base, shipment, outcome, *, access):
                 "owner_id": owner,
             },
             base_dir=base, actor=ACTOR, row_check=access.row_check("create", "files"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:                          # noqa: BLE001
         return file_id, "", (f"the label bytes were stored but no files record "
                              f"could be written ({str(exc)[:120]}), so it will "
@@ -301,11 +303,11 @@ def _settle_the_claim(base, shipment_id, claim, value, *, access):
                                                        base_dir=base)
         if _text(current.get("label_purchase")) != claim:
             return
-        # access: system write after access check above (settling this request's claim marker, which must never stick)
+        # access: claim clear (same row and field this request claimed)
         object_records.update_collection_record(
             "shipments", shipment_id, {"label_purchase": value},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(current), row_check=access.row_check("update", "shipments"))
+            expected_rev=object_records.compute_record_rev(current))
     except Exception:                                  # noqa: BLE001
         pass
 
@@ -361,6 +363,16 @@ def POST(request):
                          "the packing slip")}
 
     paid = provider != MANUAL_PROVIDER
+    # The label's files row and the shipment's stamp are asked of the
+    # caller's require rules before anything is bought: a refusal after a
+    # paid purchase would leave a charged label nobody recorded.
+    if not (access.within_requires("create", "files", {
+                "parent_collection": "shipments", "parent_id": shipment_id,
+                "owner_id": _text(shipment.get("owner_id")) or "shipping",
+                "content_type": "application/pdf"})
+            and access.within_requires("update", "shipments", shipment)):
+        return {"status": 403, "error": ("A required condition keeps you from recording a label "
+                                         "on this shipment. Nothing was bought.")}
     claim = ""
     if paid:
         claim, refusal = _claim_the_purchase(base, shipment, provider,

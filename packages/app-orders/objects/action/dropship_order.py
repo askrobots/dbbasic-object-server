@@ -135,6 +135,8 @@ def _rows(collection, base, *, access):
     try:
         # access: history of the order read through Access above
         return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
 
@@ -144,7 +146,7 @@ class HistoryUnreadable(Exception):
     its goods are still on our shelf is unknown."""
 
 
-def _history(collection, base, *, access):
+def _history(collection, base, relevant, *, access):
     """Every row of `collection` for a read the refusal decides from: []
     only when it is not installed (a fact -- no shipment, no move, no line
     exists), HistoryUnreadable for anything else (an unknown).
@@ -152,14 +154,22 @@ def _history(collection, base, *, access):
     _rows above answers None for both, which is right for the vendor's
     printable name and wrong here: read as "nothing moved", an unreadable
     ledger let an order whose goods had already left be drop-shipped, and
-    the same units were bought a second time."""
+    the same units were bought a second time.
+
+    For the same reason every row is read whatever require rule the caller
+    is held to, and a ``relevant`` row hidden from them refuses the
+    drop-ship (EvidenceFencedError) rather than buying the goods again."""
     try:
-        # access: history of the order read through Access above
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _vendor_name(base, vendor_id, given, *, access):
@@ -198,14 +208,20 @@ def _moves_against(base, order_id, *, access):
     have typed: goods that left the shelf are the fact, and the order's
     status is only ever a read of it.
     """
-    ours = [_text(row.get("id")) for row in _history("shipments", base, access=access)
-            if _text(row.get("order_id")) == order_id]
+    def of_this_order(row):
+        return _text(row.get("order_id")) == order_id
+
+    ours = [_text(row.get("id")) for row in _history("shipments", base, of_this_order, access=access)
+            if of_this_order(row)]
     if not ours:
         return [], []
-    moves = _history("stock_moves", base, access=access)
-    hits = [row for row in moves
-            if any(f"shipments/{shipment_id}:" in _text(row.get("reference"))
-                   for shipment_id in ours)]
+
+    def against_ours(row):
+        return any(f"shipments/{shipment_id}:" in _text(row.get("reference"))
+                   for shipment_id in ours)
+
+    moves = _history("stock_moves", base, against_ours, access=access)
+    hits = [row for row in moves if against_ours(row)]
     return ours, hits
 
 
@@ -311,7 +327,10 @@ def _dropship(base, request, access, order, order_id):
             "is a commitment to buy from somebody, and 'a vendor' is not "
             "somebody anybody can send an order to.")
 
-    lines = [row for row in _history("order_lines", base, access=access)
+    # The goods bought on the order's behalf: every line of it, or none.
+    lines = [row for row in _history("order_lines", base,
+                                     lambda row: _text(row.get("order_id")) == order_id,
+                                     access=access)
              if _text(row.get("order_id")) == order_id]
     if not lines:
         blockers["no_lines"] = (

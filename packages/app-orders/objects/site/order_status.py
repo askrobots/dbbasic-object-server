@@ -178,6 +178,8 @@ def _find_order_by_token(base, token, *, access):
     try:
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         rows = access.fenced("orders", object_records.read_collection_records("orders", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     for row in rows:
@@ -198,9 +200,11 @@ def _lines_for(base, order_id, *, access):
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         rows = access.fenced("order_lines", object_records.read_collection_records("order_lines",
                                                       base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
-    lines = [row for row in rows if _text(row.get("order_id")) == order_id]
+    lines =[row for row in rows if _text(row.get("order_id")) == order_id]
     lines.sort(key=lambda row: _text(row.get("description")))
     return lines
 
@@ -216,6 +220,8 @@ def _shipments_for(base, order_id, *, access):
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         rows = access.fenced("shipments", object_records.read_collection_records("shipments",
                                                       base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
     return [row for row in rows
@@ -242,6 +248,8 @@ def _invoice_for(base, order, *, access):
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
         invoice = access.fenced_row("invoices", object_records.get_collection_record("invoices", invoice_id,
                                                        base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     if _text(invoice.get("owner_id")) != _text(order.get("owner_id")):

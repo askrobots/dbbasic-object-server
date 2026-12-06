@@ -135,21 +135,24 @@ def _received_by_line(base, order_id, *, access):
     lines it was folded from -- one read of the collections, used by both
     tables on the page."""
     try:
-        # access: children of the purchase order read through Access above
-        receipts = [row for row in access.fenced("receipts", object_records.read_collection_records(
-            "receipts", base_dir=base))
-            if _text(row.get("order_id")) == order_id
-            and _text(row.get("status")) not in NOT_RECEIVED_STATUSES]
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        receipts = [row for row in object_records.read_collection_records("receipts", base_dir=base)
+                    if _text(row.get("order_id")) == order_id
+                    and _text(row.get("status")) not in NOT_RECEIVED_STATUSES]
     except Exception:
         receipts = []
+    # The received and outstanding quantities are sums over every receipt
+    # of this order; a receipt or line hidden from the caller refuses the
+    # sheet rather than showing goods as still owed.
+    access.refuse_if_fenced("receipts", receipts)
     counted = {row["id"]: row for row in receipts}
     try:
-        # access: children of the purchase order read through Access above
-        lines = [row for row in access.fenced("receipt_lines", object_records.read_collection_records(
-            "receipt_lines", base_dir=base))
-            if _text(row.get("receipt_id")) in counted]
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        lines = [row for row in object_records.read_collection_records("receipt_lines", base_dir=base)
+                 if _text(row.get("receipt_id")) in counted]
     except Exception:
         lines = []
+    access.refuse_if_fenced("receipt_lines", lines)
 
     received = {}
     for line in lines:
@@ -252,6 +255,8 @@ def GET(request):
         order_lines = [row for row in access.fenced("order_lines", object_records.read_collection_records(
             "order_lines", base_dir=base))
             if _text(row.get("order_id")) == order_id]
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         order_lines = []
     order_lines.sort(key=lambda row: _text(row.get("description")))

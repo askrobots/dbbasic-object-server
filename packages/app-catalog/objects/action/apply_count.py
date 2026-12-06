@@ -274,6 +274,8 @@ def _open_loss_event(base, product, move, on_hand, counted, expected, user_id, *
         return {"skipped": "loss events are not installed (app-assets)"}
     except object_records.DuplicateRecordIdError:
         return {"id": event["id"], "skipped": "already opened for this count"}
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         return {"skipped": f"could not open a loss event: {str(exc)[:160]}"}
     return {"id": event["id"], "status": "reported"}

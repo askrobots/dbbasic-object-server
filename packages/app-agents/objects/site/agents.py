@@ -121,6 +121,8 @@ def _rows(collection, base, *, access):
     try:
         # access: registry and settings rows are registered-readable by design; the wallet_entries caller filters through Access.visible
         return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
 

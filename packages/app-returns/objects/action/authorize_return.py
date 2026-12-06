@@ -134,17 +134,27 @@ class HistoryUnreadable(Exception):
     """What shipped, or what is already promised back, cannot be read."""
 
 
-def _history(base, collection, *, access):
+def _history(base, collection, relevant, *, access):
     """Every row of `collection`; [] only when it is not installed (a fact),
     HistoryUnreadable for anything else (an unknown). Read as empty, an
-    unreadable history said the order shipped nothing."""
+    unreadable history said the order shipped nothing.
+
+    What may still come back is a ceiling, so every row is read whatever
+    require rule the caller is held to (a hidden inbound parcel would read
+    as nothing promised back yet, and the same goods would be authorized
+    twice); a ``relevant`` row hidden from the caller refuses the return
+    (EvidenceFencedError) instead."""
     try:
-        # access: the order's own history and the return raised against it, after the Access.can / portal token check above
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _returnable_by_line(base, order_id, order_lines, *, access):
@@ -155,7 +165,8 @@ def _returnable_by_line(base, order_id, order_lines, *, access):
     folds over shipment_lines, because that is where the quantities are;
     nothing on the order itself is asked what it thinks.
     """
-    shipments = _history(base, "shipments", access=access)
+    shipments = _history(base, "shipments",
+                         lambda row: _text(row.get("order_id")) == order_id, access=access)
     outbound = {row["id"] for row in shipments
                 if _text(row.get("order_id")) == order_id
                 and _text(row.get("direction")) != "inbound"
@@ -165,7 +176,9 @@ def _returnable_by_line(base, order_id, order_lines, *, access):
                and _text(row.get("direction")) == "inbound"
                and _text(row.get("status")) not in RELEASED_INBOUND_STATUSES}
 
-    lines = _history(base, "shipment_lines", access=access)
+    lines = _history(base, "shipment_lines",
+                     lambda line: _text(line.get("shipment_id")) in outbound | inbound,
+                     access=access)
 
     shipped = {}
     authorized = {}
@@ -276,7 +289,8 @@ def _authorize(base, request, order, order_id):
 
     reason = _text(request.get("reason"))
     try:
-        all_lines = _history(base, "order_lines", access=access)
+        all_lines = _history(base, "order_lines",
+                             lambda line: _text(line.get("order_id")) == order_id, access=access)
         order_lines = [line for line in all_lines
                        if _text(line.get("order_id")) == order_id]
         returnable, shipped, _claimed = _returnable_by_line(base, order_id,

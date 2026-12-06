@@ -124,11 +124,15 @@ def report(*, base=None, access):
         settings.get(ENDPOINTS_KEY, ""))
 
     try:
-        # access: chain verdicts and row counts only, no row is shown; registered-readable by design (the site_ledger_integrity grant reason)
-        anchor_rows = access.fenced(ANCHORS, object_records.read_collection_records(ANCHORS,
-                                                             base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        anchor_rows = object_records.read_collection_records(ANCHORS, base_dir=base)
     except Exception:
         anchor_rows = []
+    # Chain verdicts and row counts are worked out over whole ledgers: a
+    # verdict over the part a require rule lets through would report a
+    # sound ledger as tampered (or a count as smaller), so a hidden row
+    # refuses the report instead.
+    access.refuse_if_fenced(ANCHORS, anchor_rows)
 
     ledgers = {}
     for row in anchor_rows:
@@ -147,10 +151,11 @@ def report(*, base=None, access):
         except Exception:
             fields = []
         try:
-            # access: chain verdicts and row counts only, no row is shown; registered-readable by design (the site_ledger_integrity grant reason)
-            live = access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            live = object_records.read_collection_records(collection, base_dir=base)
         except Exception:
             live = []
+        access.refuse_if_fenced(collection, live)
 
         checked = []
         for row, spec in zip(rows_for, specs):

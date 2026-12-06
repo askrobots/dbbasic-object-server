@@ -126,6 +126,8 @@ def _rows(collection, base, *, access):
     try:
         # access: the conversions caller filters the rows through Access.visible
         return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
 

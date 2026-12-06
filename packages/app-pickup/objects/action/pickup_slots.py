@@ -160,18 +160,28 @@ def _lapsed_holds(base, now, slots=(), *, access):
     """
     def rows(collection, *, absent):
         try:
-            # access: pickup capacity: counts which bookings still hold a window; nothing is shown
-            return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            return object_records.read_collection_records(collection, base_dir=base)
         except object_collections.CollectionNotFoundError:
             return absent
         except Exception:
             return None
 
+    # Capacity: which bookings still hold a window is counted over every
+    # booking, its bill and its payments, whatever require rule the caller
+    # is held to. A hidden payment would lapse a paid booking's hold and
+    # free its place twice; such a row refuses instead.
     orders = rows("orders", absent=[])
     invoices = rows("invoices", absent=[])
     payments = rows("payments", absent=[])
     if orders is None or invoices is None:
         return {}
+    booked = [order for order in orders if object_pickup.slot_of(order)]
+    billed = {_text(order.get("invoice_id")) for order in booked if _text(order.get("invoice_id"))}
+    access.refuse_if_fenced("orders", booked)
+    access.refuse_if_fenced("invoices", [row for row in invoices if _text(row.get("id")) in billed])
+    access.refuse_if_fenced("payments", [row for row in payments or []
+                                         if _text(row.get("invoice_id")) in billed])
     minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
     grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
     return object_pickup.lapsed_holds(
@@ -209,6 +219,8 @@ def _bookable(request):
         # access: storefront catalog: bookable slots are shown to shoppers, by design
         rows = access.fenced("pickup_slots", object_records.read_collection_records("pickup_slots",
                                                       base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         # A box without this app installed has no slots, which is a real
         # answer to "what can I book?" and not an error page on somebody's

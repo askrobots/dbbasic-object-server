@@ -74,9 +74,8 @@ def _base_dir():
 
 def _setting(base, key, default, access):
     try:
-        # access: role-only object (execute grant role:manager)
-        for row in access.fenced("app_settings",
-                                 object_records.read_collection_records("app_settings", base_dir=base)):
+        # access: box configuration
+        for row in object_records.read_collection_records("app_settings", base_dir=base):
             if row.get("key") == key and str(row.get("value") or "").strip():
                 return row["value"].strip()
     except Exception:
@@ -416,7 +415,7 @@ def POST(request):
     claim_error = claim_error or expense_error
     if not claimed_entries and not claimed_expenses:
         try:
-            # access: role-only object (execute grant role:manager)
+            # access: rollback: invoice_id was created by this request
             object_records.delete_collection_record(
                 "invoices", invoice_id, base_dir=base, actor=ACTOR)
         except Exception:
@@ -481,12 +480,21 @@ def _claim_number(base, header, base_number, access):
     numbers are not constrained, but it keeps old duplicates from growing.
     Returns the number, or None when every candidate is taken.
     """
+    candidates = {base_number if n == 1 else f"{base_number}-{n}"
+                  for n in range(1, MAX_NUMBER_SUFFIX + 1)}
     try:
-        # access: role-only object (execute grant role:manager)
-        taken = {_text(r.get("number")) for r in access.fenced(
-                 "invoices", object_records.read_collection_records("invoices", base_dir=base))}
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        invoices = object_records.read_collection_records("invoices", base_dir=base)
+    except object_collections.CollectionNotFoundError:
+        invoices = []
     except Exception:
-        taken = set()
+        invoices = []
+    # Number allocation: every invoice is read, so a number held by one a
+    # require rule hides is not handed out again; one of those holding a
+    # candidate number refuses the run.
+    holding = [r for r in invoices if _text(r.get("number")) in candidates]
+    access.refuse_if_fenced("invoices", holding)
+    taken = {_text(r.get("number")) for r in holding}
     for n in range(1, MAX_NUMBER_SUFFIX + 1):
         number = base_number if n == 1 else f"{base_number}-{n}"
         if number in taken:
@@ -519,6 +527,8 @@ def _claim_all(base, collection, rows, invoice_id, access):
         except (object_records.VersionConflictError,
                 object_records.RecordNotFoundError):
             continue            # another run (or an edit) got there first
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception as exc:
             return won, str(exc)[:200]
         won.append(row)

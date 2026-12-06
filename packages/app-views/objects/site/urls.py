@@ -41,6 +41,8 @@ def _safe_records(collection, *, access):
     try:
         # access: URL map: route patterns only, no record content
         return access.fenced(collection, object_records.read_collection_records(collection, base_dir=_base_dir()))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
 

@@ -112,16 +112,25 @@ class HistoryUnreadable(Exception):
     outstanding is unknown."""
 
 
-def _history(base, collection, *, access):
+def _history(base, collection, relevant, *, access):
     """Every row of `collection`; [] only when it is not installed (a fact),
-    HistoryUnreadable for anything else (an unknown)."""
+    HistoryUnreadable for anything else (an unknown).
+
+    What is still outstanding is a ceiling, so every row is read whatever
+    require rule the caller is held to (a hidden receipt would read as goods
+    still owed and be received twice), and a ``relevant`` row hidden from
+    the caller refuses the receipt (EvidenceFencedError) instead."""
     try:
-        # access: history and receipts of the purchase order read through Access above
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _outstanding_by_line(base, order_lines, *, access):
@@ -131,10 +140,17 @@ def _outstanding_by_line(base, order_lines, *, access):
     Raises HistoryUnreadable rather than folding an unreadable history to
     "nothing received yet" (see the module docstring).
     """
-    receipts = _history(base, "receipts", access=access)
+    ours = {_text(line.get("id")) for line in order_lines}
+
+    def against_ours(line):
+        return _text(line.get("order_line_id")) in ours
+
+    lines = _history(base, "receipt_lines", against_ours, access=access)
+    parents = {_text(line.get("receipt_id")) for line in lines if against_ours(line)}
+    receipts = _history(base, "receipts", lambda row: _text(row.get("id")) in parents,
+                        access=access)
     counted = {row["id"] for row in receipts
                if _text(row.get("status")) not in NOT_RECEIVED_STATUSES}
-    lines = _history(base, "receipt_lines", access=access)
 
     received = {}
     for line in lines:
@@ -225,9 +241,8 @@ def _receive(base, request, access, order, order_id):
                           f"stop.")}
 
     try:
-        # access: history and receipts of the purchase order read through Access above
-        all_lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
-                                                           base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        all_lines = object_records.read_collection_records("order_lines", base_dir=base)
     except Exception:
         return {"status": 503,
                 "error": ("The lines of this purchase order cannot be read "
@@ -235,6 +250,9 @@ def _receive(base, request, access, order, order_id):
                           "moment.")}
     order_lines = [line for line in all_lines
                    if _text(line.get("order_id")) == order_id]
+    # What was ordered is the other half of the ceiling: a line hidden from
+    # the caller refuses the receipt.
+    access.refuse_if_fenced("order_lines", order_lines)
     if not order_lines:
         return {"status": 409,
                 "error": "This purchase order has no lines, so there is "

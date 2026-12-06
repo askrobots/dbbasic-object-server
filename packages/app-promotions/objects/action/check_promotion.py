@@ -68,6 +68,8 @@ def POST(request):
         # access: open by design: answers only for a code the caller supplies; the redemption log is counted, never shown
         promotions = access.fenced("promotions", object_records.read_collection_records("promotions",
                                                             base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         # No promotions app on this box. An honest "that code does not
         # work here" beats a 500, and beats pretending it did.
@@ -76,9 +78,8 @@ def POST(request):
                 "problems": [f"There is no promotion with the code '{code}'."]}
 
     try:
-        # access: open by design: answers only for a code the caller supplies; the redemption log is counted, never shown
-        redemptions = access.fenced("promotion_redemptions", object_records.read_collection_records(
-            "promotion_redemptions", base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        redemptions = object_records.read_collection_records("promotion_redemptions", base_dir=base)
     except Exception:
         # Unreadable redemption log means the limits cannot be counted, and
         # a limit that cannot be counted has not been met -- refusing is the
@@ -96,6 +97,11 @@ def POST(request):
     email = _text(request.get("customer_email"))
 
     promo = object_promotions.resolve(code, promotions, on_date=today)
+    # The use limits are counted over every redemption of this promotion:
+    # one hidden from the caller refuses the quote rather than counting it
+    # as unused.
+    access.refuse_if_fenced("promotion_redemptions",
+                            object_promotions.redemptions_of(promo, redemptions))
     problems = object_promotions.blockers(
         promo, subtotal, email, redemptions, on_date=today, code=code)
     if problems:

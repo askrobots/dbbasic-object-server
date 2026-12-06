@@ -190,15 +190,20 @@ def _resolve(request, base, run, run_id, decision, user_id, access):
     # (money written, status not yet) the markers exist to survive. Refuse
     # and write nothing; the decision can simply be made again.
     try:
-        # access: ledger entries of the run read through Access above
-        entries = access.fenced("wallet_entries", object_records.read_collection_records("wallet_entries",
-                                                         base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        entries = object_records.read_collection_records("wallet_entries", base_dir=base)
     except Exception as exc:
         return {"status": 503,
                 "error": (f"The wallet ledger could not be read "
                           f"({str(exc)[:160]}), so whether run {run_id} is "
                           f"already settled is unknown. Nothing was written; "
                           f"try again once the ledger is readable.")}
+    # The run's own entries (hold, charge, release) are the idempotency
+    # markers: one hidden from the caller refuses rather than settling the
+    # run a second time.
+    access.refuse_if_fenced("wallet_entries", [
+        row for row in entries
+        if _text(row.get("generated_from")).startswith(f"template_run/{run_id}/")])
     if object_template_runs.already_settled(run_id, entries):
         settled = "already settled"
     else:

@@ -72,12 +72,19 @@ def _fields(base, collection):
     return {f.get("name") for f in schema.get("fields") or []}
 
 
-def _rows(base, collection, *, access):
+def _evidence(base, collection, relevant, *, access):
+    """Every row of ``collection``: whether the sale was paid or sent, which
+    invoice lines bill the item and what the order is restated to are the
+    gates of a void, so they are read whole (a require rule must not make
+    them smaller), and the void is refused when a rule hides any
+    ``relevant`` row from the caller."""
     try:
-        # access: every caller reaches this only after access.get on the order above; rows are filtered to that order
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _post(request):
@@ -109,9 +116,14 @@ def _post(request):
     if reason is None:
         return {"status": 422, "error": why}
 
-    invoices = [inv for inv in object_corrections.bills_for_order(order, _rows(base, "invoices", access=access))
+    every_invoice = _evidence(base, "invoices",
+                              lambda inv: bool(object_corrections.bills_for_order(order, [inv])),
+                              access=access)
+    bill_ids = {text(inv.get("id")) for inv in object_corrections.bills_for_order(order, every_invoice)}
+    invoices = [inv for inv in object_corrections.bills_for_order(order, every_invoice)
                 if access.can("read", "invoices", inv)]
-    payments = _rows(base, "payments", access=access)
+    payments = _evidence(base, "payments", lambda p: text(p.get("invoice_id")) in bill_ids,
+                         access=access)
     received = object_corrections.received_cents([i.get("id") for i in invoices], payments)
     if received > 0:
         return {"status": 409,
@@ -124,7 +136,9 @@ def _post(request):
     # their books as it was signed; restating ours alone would make the two
     # sets of books disagree. The exchange corrects a sent document with a
     # new one -- a credit note citing the line -- never a second copy.
-    sent = sorted({text(row.get("partner_domain")) for row in _rows(base, "exchange_outbox", access=access)
+    outbox = _evidence(base, "exchange_outbox",
+                       lambda row: text(row.get("source_record_id")) in bill_ids, access=access)
+    sent = sorted({text(row.get("partner_domain")) for row in outbox
                    if text(row.get("source_collection")) == "invoices"
                    and text(row.get("source_record_id")) in {text(i.get("id")) for i in issued}
                    and text(row.get("document_type")) == "invoice"})
@@ -134,7 +148,9 @@ def _post(request):
                           f"voiding a line here would leave their books billing it. Nothing was "
                           f"voided; issue a credit note citing the item instead."),
                 "sent_to": sent}
-    all_invoice_lines = _rows(base, "invoice_lines", access=access)
+    all_invoice_lines = _evidence(base, "invoice_lines",
+                                  lambda row: text(row.get("order_line_id")) == line_id
+                                  or text(row.get("invoice_id")) in bill_ids, access=access)
     billing = [row for row in all_invoice_lines
                if text(row.get("order_line_id")) == line_id
                and text(row.get("invoice_id")) in {text(i.get("id")) for i in issued}
@@ -154,7 +170,9 @@ def _post(request):
     # restated at all -- its total never changes (the owner's decision of
     # 2026-11-30) -- so each invoice line billing this item is credited by a
     # credit note applied at once, and the invoice owes that much less.
-    order_lines = [row for row in _rows(base, "order_lines", access=access)
+    order_lines = [row for row in _evidence(
+                       base, "order_lines",
+                       lambda row: text(row.get("order_id")) == text(order.get("id")), access=access)
                    if text(row.get("order_id")) == text(order.get("id"))]
     billed = billing[0] if billing else None
     billed_siblings = [row for row in all_invoice_lines
@@ -182,6 +200,18 @@ def _post(request):
             approved_by=who, note=note, today=when[:10],
             credit_note_id=object_ids.new_uuid4(), line_id=object_ids.new_uuid4(),
             credit_id=object_ids.new_uuid4()))
+    voided_line = object_corrections.voided(line, when=when, reason_code=reason_code, by=who,
+                                            fields=_fields(base, "order_lines"))
+    # Every row the void writes is asked of the caller's require rules
+    # before the first is written, so a refusal never stops it part way.
+    if not (all(access.within_requires("create", "invoices", header)
+                and access.within_requires("create", "invoice_lines", credit_line)
+                and access.within_requires("create", "invoice_credits", credit)
+                for header, credit_line, credit in credits)
+            and access.within_requires("update", "order_lines", {**line, **voided_line})
+            and access.within_requires("update", "orders", {**order, **order_changes})):
+        raise object_records.RowRefusedError(
+            "A required condition refuses a row this void would write. Nothing was changed.")
     done = []
     try:
         for header, credit_line, credit in credits:
@@ -198,9 +228,7 @@ def _post(request):
             done.append(f"invoice_credits/{credit['id']}")
         # access: system write after access check above (access.get on the order line)
         object_records.update_collection_record(
-            "order_lines", line_id,
-            object_corrections.voided(line, when=when, reason_code=reason_code, by=who,
-                                      fields=_fields(base, "order_lines")),
+            "order_lines", line_id, voided_line,
             base_dir=base, actor=actor, preserve_read_only=True,
             expected_rev=object_records.compute_record_rev(line), row_check=access.row_check("update", "order_lines"))
         done.append(f"order_lines/{line_id}")
@@ -208,6 +236,8 @@ def _post(request):
         object_records.update_collection_record(
             "orders", order["id"], order_changes, base_dir=base, actor=actor, row_check=access.row_check("update", "orders"))
         done.append(f"orders/{order['id']}")
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:  # noqa: BLE001 -- say exactly what landed
         status = getattr(exc, "status", None) or 409
         return {"status": status if isinstance(status, int) and 400 <= status < 600 else 409,

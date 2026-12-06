@@ -105,11 +105,14 @@ def _totals(base, order, *, access):
     if stamped:
         return stamped, "stamped"
     try:
-        # access: lines of the order read through Access above
-        lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
-                                                       base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        lines = object_records.read_collection_records("order_lines", base_dir=base)
     except Exception:
         return 0, "unknown"
+    # A total folded from part of the order's lines is a wrong number, so a
+    # line hidden from the caller refuses the page instead.
+    access.refuse_if_fenced("order_lines", [
+        line for line in lines if _text(line.get("order_id")) == order["id"]])
     folded = 0
     for line in lines:
         if _text(line.get("order_id")) != order["id"]:

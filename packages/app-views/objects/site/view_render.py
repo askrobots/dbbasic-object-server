@@ -729,6 +729,8 @@ def _views_records(base_dir, *, access):
     try:
         # access: route resolution only: reads each view's route, never returns a view; the browser fetches it through the records API
         return access.fenced("views", object_records.read_collection_records("views", base_dir=base_dir))
+    except object_access.MUST_ESCAPE:
+        raise
     except (LookupError, OSError, ValueError):
         return []
 

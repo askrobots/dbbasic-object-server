@@ -116,22 +116,28 @@ def _split_source(source):
     return collection, record_id
 
 
-def _lines_for(base, spec, record_id):
+def _lines_for(base, spec, record_id, *, access):
     """The document's line rows, or none at all.
 
     Wrapped whole: the lines collection belongs to another package, and a
     server that never installed line-item detail must still be able to send a
     document -- one without lines, honestly, rather than a traceback.
+
+    The lines are mailed out, so a line hidden from the caller by a require
+    rule refuses the send: leaving it out would mail part of the document
+    as though it were all of it.
     """
     collection = spec.get("lines_collection")
     if not collection:
         return []
     try:
+        # access: gate evidence (unfenced; refuses if any row is fenced)
         rows = object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return []
     key = spec.get("lines_fk")
     lines = [row for row in rows if _text(row.get(key)) == record_id]
+    access.refuse_if_fenced(collection, lines)
     lines.sort(key=lambda row: _text(row.get("description")))
     return lines
 
@@ -139,14 +145,16 @@ def _lines_for(base, spec, record_id):
 def _existing_document(base, source, to, *, access):
     """The document already sent for this (source, recipient), or None."""
     try:
-        # access: lines and sent-document rows of the record read through Access above
-        rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(COLLECTION, base_dir=base)
     except Exception:
         return None
-    for row in rows:
-        if _text(row.get("source")) == source and _text(row.get("sent_to")) == to:
-            return row
-    return None
+    # Idempotency: a document already sent for this pair hidden from the
+    # caller refuses the send rather than minting a second link for it.
+    matches = [row for row in rows
+               if _text(row.get("source")) == source and _text(row.get("sent_to")) == to]
+    access.refuse_if_fenced(COLLECTION, matches)
+    return matches[0] if matches else None
 
 
 def _marker(source, to):
@@ -162,12 +170,15 @@ def _already_queued(base, marker, *, access):
     a message sent twice is already in somebody's inbox.
     """
     try:
-        # access: checks whether this document's email is already queued; the rows are never shown
-        rows = access.fenced(object_email.OUTBOX_COLLECTION, object_records.read_collection_records(
-            object_email.OUTBOX_COLLECTION, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(object_email.OUTBOX_COLLECTION, base_dir=base)
     except Exception:
         return None
-    return any(_text(row.get("source_object_id")) == marker for row in rows)
+    # Idempotency: a queued copy hidden from the caller refuses the send
+    # rather than queueing the same message twice.
+    matches = [row for row in rows if _text(row.get("source_object_id")) == marker]
+    access.refuse_if_fenced(object_email.OUTBOX_COLLECTION, matches)
+    return bool(matches)
 
 
 def _email_body(model, link, settings):
@@ -262,7 +273,7 @@ def POST(request):
             return f"{cents or 0} (minor units)"
 
     facts = object_documents.facts_from_records(
-        kind, record, _lines_for(base, spec, record_id), money=money)
+        kind, record, _lines_for(base, spec, record_id, access=access), money=money)
     try:
         model = object_documents.build_model(kind, facts, settings)
     except object_documents.NamelessBusinessError as exc:
@@ -298,6 +309,8 @@ def POST(request):
                  "snapshot": object_documents.snapshot_json(model),
                  "owner_id": user_id},
                 base_dir=base, actor=ACTOR, preserve_read_only=True, row_check=access.row_check("create", COLLECTION))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception as exc:
             return {"status": 500,
                     "error": f"Could not record the sent document: {exc}"}

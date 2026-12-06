@@ -98,6 +98,8 @@ def _books_warning(base, settings, reason, *, access):
         access.fenced("fin_journals", object_records.read_collection_records("fin_journals", base_dir=base))
     except object_collections.CollectionNotFoundError:
         return ""
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return "The books could not be read, so whether this waste will be booked is unknown."
     inventory = settings.get("inventory.journal.inventory_account", "")
@@ -233,15 +235,28 @@ def _post(request):
         row["estimated_cost_cents"] = str(estimate)
     books_warning = _books_warning(base, settings, "waste", access=access) if move else ""
     actor = f"{ACTOR}:{access.user_id}"
+    spent = None
     if approval is not None:
         row["approval_id"] = text(approval.get("id"))
         now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        spent = {"used_at": now, "used_for": f"waste_logs/{log_id}"}
+    # Every row this writes is asked of the caller's require rules before the
+    # first is written, so a refusal never leaves the approval spent.
+    if not ((move is None or access.within_requires("create", "stock_moves", move))
+            and access.within_requires("create", "waste_logs", row)
+            and (spent is None or access.within_requires("update", "counter_approvals",
+                                                         {**approval, **spent}))):
+        raise object_records.RowRefusedError(
+            "A required condition refuses a row this waste record would write. Nothing was recorded.")
+    if approval is not None:
         try:
             # access: system write after access check above (access.get on the approval)
             object_records.update_collection_record(
-                "counter_approvals", approval["id"], {"used_at": now, "used_for": f"waste_logs/{log_id}"},
+                "counter_approvals", approval["id"], spent,
                 base_dir=base, actor=actor, preserve_read_only=True,
                 expected_rev=object_records.compute_record_rev(approval), row_check=access.row_check("update", "counter_approvals"))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception as exc:  # noqa: BLE001
             return {"status": 409, "error": f"That approval could not be spent ({str(exc)[:160]}); "
                                             f"it may have just been used. Nothing was recorded."}
@@ -257,12 +272,14 @@ def _post(request):
     except Exception as exc:  # noqa: BLE001
         if approval is not None and not moved:
             try:
-                # access: system write after access check above (giving back the approval this call spent)
+                # access: claim clear (same row and field this request claimed)
                 object_records.update_collection_record(
                     "counter_approvals", approval["id"], {"used_at": "", "used_for": ""},
-                    base_dir=base, actor=actor, preserve_read_only=True, row_check=access.row_check("update", "counter_approvals"))
+                    base_dir=base, actor=actor, preserve_read_only=True)
             except Exception:  # noqa: BLE001
                 pass
+        if isinstance(exc, object_access.MUST_ESCAPE):
+            raise
         return {"status": getattr(exc, "status", None) or 409,
                 "error": (f"Nothing more was recorded: {str(exc)[:200]}"
                           + (f" (the stock move {move['id']} was written)" if moved else ""))}

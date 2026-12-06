@@ -110,6 +110,8 @@ def _find_by_token(base, token, *, access):
     try:
         # access: capability link: reached only through the sent document's secret token
         rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     for row in rows:
@@ -133,6 +135,8 @@ def _stamp_opened(base, row, *, access):
         object_records.update_collection_record(
             COLLECTION, row["id"], {"opened_at": now},
             base_dir=base, actor=ACTOR, row_check=access.row_check("update", COLLECTION))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         pass
 
@@ -151,6 +155,8 @@ def _source_record(base, source, *, access):
         record = access.fenced_row(_text(collection), object_records.get_collection_record(_text(collection),
                                                       _text(record_id),
                                                       base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     return record or None
@@ -203,6 +209,8 @@ def _live_model(base, row, settings, *, access):
             lines = [line for line in rows
                      if _text(line.get(spec["lines_fk"])) == record_id]
             lines.sort(key=lambda line: _text(line.get("description")))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             lines = []
 

@@ -148,12 +148,14 @@ def GET(request):
     order = order or {}
 
     try:
-        # access: lines of the shipment read through Access above
-        lines = [row for row in access.fenced("shipment_lines", object_records.read_collection_records(
-            "shipment_lines", base_dir=base))
-            if _text(row.get("shipment_id")) == shipment_id]
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        lines = [row for row in object_records.read_collection_records("shipment_lines", base_dir=base)
+                 if _text(row.get("shipment_id")) == shipment_id]
     except Exception:
         lines = []
+    # A slip is the list of what is in the box: a line hidden from the
+    # caller refuses the slip rather than printing it without that line.
+    access.refuse_if_fenced("shipment_lines", lines)
     lines.sort(key=lambda row: _text(row.get("description")))
 
     number = _text(order.get("number")) or _text(shipment.get("order_id"))

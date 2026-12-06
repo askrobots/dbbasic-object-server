@@ -186,12 +186,18 @@ def _ask_the_gate(record):
     return None
 
 
-def _rows(collection, base, *, access):
+def _rows(collection, base, relevant, *, access):
+    """Every row of ``collection``, or None when it cannot be read. Which
+    wallet is the customer's, and whether wallets exist at all, decide
+    where the credit goes, so the rows are read whole and the resolution is
+    refused when a rule hides any ``relevant`` row from the caller."""
     try:
-        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except Exception:
         return None
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _int_or_none(value):
@@ -249,15 +255,18 @@ def _scope(base, access, dispute):
         invoice_id = _text(order.get("invoice_id"))
         if invoice_id:
             try:
-                # access: the order's own bill, read under this action's authority after the staff and payout checks; its owner is compared with the order's below
-                invoice = access.fenced_row("invoices", object_records.get_collection_record(
-                    "invoices", invoice_id, base_dir=base))
+                # access: gate evidence (unfenced; refuses if any row is fenced)
+                invoice = object_records.get_collection_record(
+                    "invoices", invoice_id, base_dir=base)
             except (object_records.RecordNotFoundError,
                     object_records.InvalidRecordIdError,
                     object_collections.CollectionNotFoundError):
                 invoice = {}
             except Exception as exc:
                 raise Unreadable(f"invoices: {str(exc)[:120]}") from exc
+            # The order's own bill decides whose money this is; a bill
+            # hidden from the caller refuses the payout.
+            access.refuse_if_fenced("invoices", [invoice] if invoice else [])
             if invoice:
                 if _text(invoice.get("owner_id")) != account:
                     return {}, [], _mismatch(
@@ -268,10 +277,12 @@ def _scope(base, access, dispute):
                     return {}, [], _mismatch(
                         "The bill this dispute's order names is another "
                         "order's bill")
-                payments = [row for row in _history(base, "payments", access=access)
-                            if _text(row.get("invoice_id")) == invoice_id
-                            and _text(row.get("owner_id")) == account
-                            and access.can("read", "payments", row)]
+                def on_the_bill(row):
+                    return (_text(row.get("invoice_id")) == invoice_id
+                            and _text(row.get("owner_id")) == account)
+
+                payments = [row for row in _history(base, "payments", on_the_bill, access=access)
+                            if on_the_bill(row) and access.can("read", "payments", row)]
         if payment_id:
             named = [row for row in payments if _text(row.get("id")) == payment_id]
             if not named:
@@ -372,12 +383,17 @@ def _wallet_for(base, request, access, dispute, order):
     into a wallet nobody owns would be a number the customer can never
     spend.
     """
-    wallets = _rows("wallets", base, access=access)
+    keys = _customer_keys(base, dispute, order)
+    wanted = _text(request.get("wallet_id"))
+    # Which of the customer's wallets is first decides where the credit
+    # lands: a wallet of theirs hidden from the caller refuses the credit
+    # rather than sending it to their other wallet.
+    wallets = _rows("wallets", base,
+                    lambda row: _is_customers_wallet(row, keys) or _text(row.get("id")) == wanted,
+                    access=access)
     if wallets is None:
         return None, "wallets"
-    keys = _customer_keys(base, dispute, order)
     theirs = [row for row in wallets if _is_customers_wallet(row, keys)]
-    wanted = _text(request.get("wallet_id"))
     if wanted:
         pool = wallets if access.is_admin else theirs
         for row in pool:
@@ -405,13 +421,15 @@ def _dispute_currency(base, dispute, order, *, access):
     invoice_id = ""
     payment_id = _text(dispute.get("payment_id"))
     if payment_id:
-        for row in _history(base, "payments", access=access):
+        for row in _history(base, "payments", lambda row: _text(row.get("id")) == payment_id,
+                            access=access):
             if _text(row.get("id")) == payment_id:
                 invoice_id = _text(row.get("invoice_id"))
                 break
     currency = ""
     if invoice_id:
-        for row in _history(base, "invoices", access=access):
+        for row in _history(base, "invoices", lambda row: _text(row.get("id")) == invoice_id,
+                            access=access):
             if _text(row.get("id")) == invoice_id:
                 currency = row.get("currency")
                 break
@@ -433,10 +451,13 @@ def _currency_mismatch(base, dispute, order, wallet, *, access):
         # currency. A pointer that cannot be followed is a wallet whose
         # currency is unknown, which is not a match.
         try:
-            # access: the wallet's own denomination, after the wallet was chosen as the customer's own above
-            held = _code(access.fenced_row(object_money.DENOMINATIONS_COLLECTION, object_records.get_collection_record(
-                object_money.DENOMINATIONS_COLLECTION, denomination_id,
-                base_dir=base)).get("code"))
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            denomination = object_records.get_collection_record(
+                object_money.DENOMINATIONS_COLLECTION, denomination_id, base_dir=base)
+            access.refuse_if_fenced(object_money.DENOMINATIONS_COLLECTION, [denomination])
+            held = _code(denomination.get("code"))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             held = f"an unreadable denomination ({denomination_id})"
     if money == held:
@@ -460,22 +481,31 @@ def _already_refunded(base, dispute_id, *, access):
     This and its two siblings read strictly (_history): an unreadable
     history used to read as "not yet", so a retry after a crash between
     the compensation and the close sent a second replacement."""
-    for row in _history(base, "refunds", access=access):
-        if _marker(dispute_id) in _text(row.get("reason")):
+    def marked(row):
+        return _marker(dispute_id) in _text(row.get("reason"))
+
+    for row in _history(base, "refunds", marked, access=access):
+        if marked(row):
             return row
     return None
 
 
 def _already_replaced(base, dispute_id, *, access):
-    for row in _history(base, "orders", access=access):
-        if _marker(dispute_id) in _text(row.get("notes")):
+    def marked(row):
+        return _marker(dispute_id) in _text(row.get("notes"))
+
+    for row in _history(base, "orders", marked, access=access):
+        if marked(row):
             return row
     return None
 
 
 def _already_credited(base, dispute_id, *, access):
-    for row in _history(base, "wallet_entries", access=access):
-        if _marker(dispute_id) in _text(row.get("generated_from")):
+    def marked(row):
+        return _marker(dispute_id) in _text(row.get("generated_from"))
+
+    for row in _history(base, "wallet_entries", marked, access=access):
+        if marked(row):
             return row
     return None
 
@@ -702,26 +732,37 @@ def _release_the_claim(base, dispute_id, claim, *, access):
                                                        base_dir=base)
         if _text(current.get("resolution_claim")) != claim:
             return
-        # access: system write after access check above (clearing this request's claim marker, which must never stick)
+        # access: claim clear (same row and field this request claimed)
         object_records.update_collection_record(
             "disputes", dispute_id, {"resolution_claim": ""},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(current), row_check=access.row_check("update", "disputes"))
+            expected_rev=object_records.compute_record_rev(current))
     except Exception:
         pass
 
 
-def _history(base, collection, *, access):
+def _history(base, collection, relevant, *, access):
     """Rows of `collection`: [] when it is not installed, Unreadable for any
     other failure -- a ceiling computed from an unread history is not a
-    ceiling."""
+    ceiling.
+
+    Every row is read, whatever require rule the caller is held to: what
+    was paid, refunded, credited and already done for this dispute is the
+    evidence its gates sum, and a rule that made it smaller would let money
+    or goods out twice. When a rule hides any ``relevant`` row from the
+    caller, the resolution is refused (EvidenceFencedError, 403, nothing
+    written) rather than decided on part of the evidence."""
     try:
-        # access: the dispute's own order, payment, wallet and compensation, after Access.can on the dispute above
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:
         raise Unreadable(f"{collection}: {str(exc)[:120]}") from exc
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 class Unreadable(Exception):
@@ -757,20 +798,30 @@ def _credit_ceiling(base, dispute, order, payments, *, access):
     if total is not None and total > 0:
         paid = min(paid, total)
 
+    def refunds_these(row):
+        return _text(row.get("payment_id")) in payment_ids
+
     refunded = sum(_cents(row.get("amount_cents"))
-                   for row in _history(base, "refunds", access=access)
-                   if _text(row.get("payment_id")) in payment_ids)
+                   for row in _history(base, "refunds", refunds_these, access=access)
+                   if refunds_these(row))
 
     order_id = _text(dispute.get("order_id"))
-    siblings = {_text(row.get("id")) for row in _history(base, "disputes", access=access)
-                if _text(row.get("id")) != dispute_id
-                and ((order_id and _text(row.get("order_id")) == order_id)
-                     or (payment_id and _text(row.get("payment_id")) == payment_id))}
+
+    def sibling(row):
+        return (_text(row.get("id")) != dispute_id
+                and bool((order_id and _text(row.get("order_id")) == order_id)
+                         or (payment_id and _text(row.get("payment_id")) == payment_id)))
+
+    siblings = {_text(row.get("id"))
+                for row in _history(base, "disputes", sibling, access=access) if sibling(row)}
     markers = {_marker(other) for other in siblings}
+
+    def credits_these(row):
+        return _text(row.get("generated_from")) in markers
+
     credited = sum(_cents(row.get("amount_minor"))
-                   for row in _history(base, "wallet_entries", access=access)
-                   if _text(row.get("generated_from")) in markers
-                   and _cents(row.get("amount_minor")) > 0)
+                   for row in _history(base, "wallet_entries", credits_these, access=access)
+                   if credits_these(row) and _cents(row.get("amount_minor")) > 0)
     return max(0, paid - refunded - credited), {
         "paid_cents": paid, "refunded_cents": refunded,
         "credited_by_other_disputes_cents": credited}
@@ -875,7 +926,12 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                                   "to send them to.")}
             # Read before the replacement order exists: an unreadable
             # order_lines used to make a replacement with no lines at all.
-            lines = _history(base, "order_lines", access=access)
+            # The goods sent again: every line of the order, or none. A line
+            # hidden from the caller refuses the replacement rather than
+            # sending part of the order as though it were all of it.
+            lines = _history(base, "order_lines",
+                             lambda row: _text(row.get("order_id")) == _text(order.get("id")),
+                             access=access)
             replacement_id = object_ids.new_uuid4()
             number = (_text(request.get("number"))
                       or f"{_text(order.get('number'))}-R")
@@ -918,7 +974,7 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
                         "error": ("A credit of nothing is not a credit: pass "
                                   "amount_cents, or resolve this as no_action "
                                   "with a reason.")}
-            if _rows("wallet_entries", base, access=access) is None:
+            if _rows("wallet_entries", base, lambda row: False, access=access) is None:
                 return {"status": 409,
                         "error": ("There is no wallet on this server to credit: "
                                   "store credit is a wallet entry and wallets "

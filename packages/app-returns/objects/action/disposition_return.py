@@ -197,31 +197,34 @@ def _rma_for(base, shipment_id, *, access):
     authorization may say `declined`.
     """
     try:
-        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        rows = access.fenced("return_authorizations", object_records.read_collection_records("return_authorizations",
-                                                      base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records("return_authorizations", base_dir=base)
     except object_collections.CollectionNotFoundError:
         return None
     except Exception as exc:
         raise Unreadable(f"return_authorizations: {str(exc)[:160]}") from exc
-    for row in rows:
-        if _text(row.get("shipment_id")) == shipment_id:
-            return row
-    return None
+    # A declined RMA hidden from the caller would read as "no RMA", a path
+    # that restocks and refunds: it refuses instead.
+    matches = [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
+    access.refuse_if_fenced("return_authorizations", matches)
+    return matches[0] if matches else None
 
 
 def _lines_of(base, shipment_id, *, access):
     """What came back in this parcel. Unreadable raises: read as empty,
     every line the request named was refused as unknown."""
     try:
-        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        rows = access.fenced("shipment_lines", object_records.read_collection_records("shipment_lines",
-                                                      base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records("shipment_lines", base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
     except Exception as exc:
         raise Unreadable(f"shipment_lines: {str(exc)[:160]}") from exc
-    return [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
+    # The parcel's lines cap what may be dispositioned: one hidden from the
+    # caller refuses.
+    lines = [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
+    access.refuse_if_fenced("shipment_lines", lines)
+    return lines
 
 
 def _order_line(base, order_line_id, *, access):
@@ -231,14 +234,15 @@ def _order_line(base, order_line_id, *, access):
     if not order_line_id:
         return {}
     try:
-        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        return access.fenced_row("order_lines", object_records.get_collection_record("order_lines",
-                                                    order_line_id,
-                                                    base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        line = object_records.get_collection_record("order_lines", order_line_id, base_dir=base)
     except object_records.RecordNotFoundError:
         return {}
     except Exception as exc:
         raise Unreadable(f"order line {order_line_id}: {str(exc)[:120]}") from exc
+    # The refund is priced off this line: hidden from the caller, it refuses.
+    access.refuse_if_fenced("order_lines", [line])
+    return line
 
 
 def _payment_for(base, order):
@@ -538,14 +542,18 @@ def _disposition(base, request, shipment, shipment_id, access):
     # with its moves silently missing -- the outcome this action exists to
     # refuse, because a dispositioned parcel never comes back.
     try:
-        # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        moves = access.fenced("stock_moves", object_records.read_collection_records("stock_moves",
-                                                       base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        moves = object_records.read_collection_records("stock_moves", base_dir=base)
         stock_installed = True
     except object_collections.CollectionNotFoundError:
         moves, stock_installed = [], False
     except Exception as exc:
         return _unreadable(Unreadable(f"stock_moves: {str(exc)[:160]}"))
+    # The moves already composed for this parcel are its idempotency
+    # markers: one hidden from the caller refuses rather than moving the
+    # same goods twice.
+    access.refuse_if_fenced("stock_moves", [
+        move for move in moves if f"returns/{shipment_id}:" in _text(move.get("reference"))])
 
     from_location = (_setting(base, "returns.customer_location")
                      or _setting(base, "shop.customer_location"))

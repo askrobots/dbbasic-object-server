@@ -82,6 +82,8 @@ def _document_by_token(base, token, *, access):
     try:
         # access: capability link: the sent document is found by its secret token
         rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
     for row in rows:

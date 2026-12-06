@@ -211,6 +211,8 @@ def _orders_for(base, identity, *, access):
         # access: lines of the orders the caller may read (Access.visible above)
         all_lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
                                                            base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         all_lines = []
     lines = {}

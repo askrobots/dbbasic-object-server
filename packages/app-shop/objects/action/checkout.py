@@ -422,6 +422,8 @@ def _pay_path_for_order(base, order_id, *, access):
         invoice = access.fenced_row("invoices", object_records.get_collection_record("invoices", invoice_id,
                                                        base_dir=base))
         token = _text(invoice.get("portal_token"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return ""
     return f"/pay/{token}" if token else ""
@@ -438,6 +440,8 @@ def _track_path_for_order(base, order_id, *, access):
         # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         order = access.fenced_row("orders", object_records.get_collection_record("orders", order_id, base_dir=base))
         token = _text(order.get("portal_token"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return ""
     return f"/orders/track/{token}" if token else ""
@@ -450,6 +454,8 @@ def _products(base, product_ids, *, access):
             # access: storefront catalog: products and pickup slots are shown to shoppers, by design
             row = access.fenced_row("products", object_records.get_collection_record(
                 "products", product_id, base_dir=base))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             row = None
         if row:
@@ -539,18 +545,28 @@ def _lapsed_holds(base, now, slots=(), *, access):
     """
     def rows(collection, *, absent):
         try:
-            # access: pickup capacity: counts which bookings still hold a window; nothing is shown
-            return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            return object_records.read_collection_records(collection, base_dir=base)
         except object_collections.CollectionNotFoundError:
             return absent
         except Exception:
             return None
 
+    # Capacity: which bookings still hold a window is counted over every
+    # booking, its bill and its payments, whatever require rule the caller
+    # is held to. A hidden payment would lapse a paid booking's hold and
+    # sell its place twice; such a row refuses the checkout instead.
     orders = rows("orders", absent=[])
     invoices = rows("invoices", absent=[])
     payments = rows("payments", absent=[])
     if orders is None or invoices is None:
         return {}
+    booked = [order for order in orders if object_pickup.slot_of(order)]
+    billed = {_text(order.get("invoice_id")) for order in booked if _text(order.get("invoice_id"))}
+    access.refuse_if_fenced("orders", booked)
+    access.refuse_if_fenced("invoices", [row for row in invoices if _text(row.get("id")) in billed])
+    access.refuse_if_fenced("payments", [row for row in payments or []
+                                         if _text(row.get("invoice_id")) in billed])
     minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
     grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
     return object_pickup.lapsed_holds(
@@ -656,6 +672,8 @@ def _pickup_gate(base, request):
         # access: storefront catalog: products and pickup slots are shown to shoppers, by design
         slots = access.fenced("pickup_slots", object_records.read_collection_records("pickup_slots",
                                                        base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         # The pickup app is not installed on this box. Refusing is the only
         # honest answer -- the shopper asked for a collection time and this
@@ -722,11 +740,31 @@ def _pickup_gate(base, request):
 
 
 def _rows(base, collection, *, access):
+    """Rows of a record the shopper names (a promotion or gift card by its
+    code): one hidden from them reads exactly like one that does not exist,
+    so the answer is no oracle for codes."""
     try:
-        # access: gift card: found by its secret code, and only that wallet's own entries are summed
+        # access: a promotion or gift card found by the code the shopper typed; a hidden one reads as missing
         return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None
+
+
+def _evidence(base, collection, relevant, *, access):
+    """Every row of ``collection``, for a gate that sums or counts them (a
+    promotion's uses, a card's balance, the open notify rows), or None when
+    it cannot be read. A require rule must not make the sum smaller, so the
+    rows are read whole and the checkout is refused when a rule hides any
+    ``relevant`` row from the caller."""
+    try:
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records(collection, base_dir=base)
+    except Exception:
+        return None
+    access.refuse_if_fenced(collection, [row for row in rows if relevant(row)])
+    return rows
 
 
 def _call(object_id, payload, *, method="POST"):
@@ -775,7 +813,10 @@ def _promotion_gate(base, request, subtotal_cents, postage_cents, today):
         # ignoring a code the shopper believes they are getting.
         return {**empty, "code": code,
                 "problems": [f"There is no promotion with the code '{code}'."]}
-    redemptions = _rows(base, "promotion_redemptions", access=access)
+    found = object_promotions.resolve(code, promotions, on_date=today)
+    redemptions = _evidence(
+        base, "promotion_redemptions",
+        lambda row: bool(object_promotions.redemptions_of(found, [row])), access=access)
     if redemptions is None:
         # The limits cannot be counted, and a limit that cannot be counted
         # has not been met. Refusing is the safe direction: a code honoured
@@ -784,7 +825,7 @@ def _promotion_gate(base, request, subtotal_cents, postage_cents, today):
                 "problems": ["That code cannot be checked right now (the "
                              "redemption log is unreadable)."]}
 
-    promo = object_promotions.resolve(code, promotions, on_date=today)
+    promo = found
     problems = object_promotions.blockers(
         promo, subtotal_cents, _text(request.get("customer_email")),
         redemptions, on_date=today, code=code)
@@ -832,7 +873,9 @@ def _gift_card_gate(base, request):
     if not _truthy(wallet.get("is_active") or "true"):
         problems.append(f"The gift card {code} is not active.")
 
-    entries = _rows(base, "wallet_entries", access=access)
+    entries = _evidence(base, "wallet_entries",
+                        lambda row: _text(row.get("wallet_id")) == _text(wallet.get("id")),
+                        access=access)
     if entries is None:
         return {**empty, "code": code, "wallet": wallet,
                 "problems": problems + [
@@ -921,6 +964,20 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
     # one's debit. That is what makes "the card can afford this" hold under a
     # race, which the gate cannot: it runs before the lock, so two debits
     # both passed it and a 1000 card paid for two 1000 orders.
+    # The payment this charge records, and the entry that would reverse it,
+    # are asked of the caller's require rules before the card is charged:
+    # a refusal after the charge would leave money taken and unrecorded.
+    if not (access.within_requires("create", "payments", {
+                "invoice_id": invoice_id, "method": "other", "status": "received",
+                "reference": f"wallets/{wallet_id}", "owner_id": owner_id})
+            and access.within_requires("create", "wallet_entries", {
+                "wallet_id": wallet_id, "kind": "adjustment",
+                "reference": f"orders/{order_id}",
+                "generated_from": f"checkout_reversal/{order_id}",
+                "owner_id": _text(wallet.get("owner_id")) or owner_id})):
+        raise object_records.RowRefusedError(
+            "A required condition refuses the payment this gift card would record; "
+            "it was not charged.")
     try:
         stored = object_wallet.append_debit(wallet_id, compose, base_dir=base,
                                             actor=ACTOR, gate=gate)
@@ -982,11 +1039,15 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
                  # spend_seq (blank is exempt from the constraint).
                  "owner_id": _text(wallet.get("owner_id")) or owner_id},
                 base_dir=base, actor=ACTOR, row_check=access.row_check("create", "wallet_entries"))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             return int(amount_cents), (
                 f"the gift card was charged but the payment could not be "
                 f"recorded ({str(exc)[:100]}) AND the charge could not be "
                 f"reversed -- this wallet is short and needs a human")
+        if isinstance(exc, object_access.MUST_ESCAPE):
+            raise exc   # the charge was reversed above; the refusal is not swallowed
         return 0, (f"the payment could not be recorded "
                    f"({str(exc)[:120]}); the gift card was charged and the "
                    f"charge has been reversed")
@@ -1027,6 +1088,8 @@ def _record_backorders(base, lines, order_id, line_ids, email, today, cart, *, a
                  "requested_on": today,
                  "owner_id": _text(cart.get("owner_id"))},
                 base_dir=base, actor=ACTOR, row_check=access.row_check("create", "backorders"))
+        except object_access.MUST_ESCAPE:
+            raise   # asked up front (the checkout's pre-check); never swallowed
         except Exception:
             continue
         written.append({"backorder_id": row_id,
@@ -1053,7 +1116,11 @@ def _record_notify_interest(base, lines, products, email, today, cart, *, access
     """
     if not lines or not email:
         return []
-    existing = _rows(base, "backorders", access=access)
+    wanted = {(line["product_id"], email.lower()) for line in lines}
+    existing = _evidence(
+        base, "backorders",
+        lambda row: (_text(row.get("product_id")),
+                     _text(row.get("customer_email")).lower()) in wanted, access=access)
     if existing is None:
         return []
     already = {(_text(row.get("product_id")),
@@ -1085,6 +1152,8 @@ def _record_notify_interest(base, lines, products, email, today, cart, *, access
                  "requested_on": today,
                  "owner_id": _text(cart.get("owner_id"))},
                 base_dir=base, actor=ACTOR, row_check=access.row_check("create", "backorders"))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             continue
         written.append({"backorder_id": row_id,
@@ -1181,13 +1250,15 @@ def _claim_the_cart(base, cart, order_id, *, access):
     checked_out_order_id are stamped at the end, as before.
     """
     try:
-        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-        fresh = access.fenced_row("carts", object_records.get_collection_record("carts", cart["id"],
-                                                     base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        fresh = object_records.get_collection_record("carts", cart["id"], base_dir=base)
     except Exception as exc:
         return None, {"status": 503,
                       "error": f"The basket cannot be read right now ({str(exc)[:120]}); "
                                f"nothing was ordered. Try again in a moment."}
+    # The claim is the idempotency check: a basket that has become hidden
+    # from the caller refuses rather than reading as unclaimed.
+    access.refuse_if_fenced("carts", [fresh])
     if _claim_of(fresh) or _text(fresh.get("status")) != "open":
         return None, _already_checked_out(base, fresh, access=access)
     try:
@@ -1203,6 +1274,8 @@ def _claim_the_cart(base, cart, order_id, *, access):
             # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
             fresh = access.fenced_row("carts", object_records.get_collection_record("carts", cart["id"],
                                                          base_dir=base))
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             fresh = {}
         if _claim_of(fresh):
@@ -1219,17 +1292,16 @@ def _release_the_cart(base, claimed, order_id, *, access):
     an order that does not exist. Only our own claim, and only if nobody
     has changed the cart since; anything else is left for a human."""
     try:
-        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-        current = access.fenced_row("carts", object_records.get_collection_record("carts", claimed["id"],
-                                                       base_dir=base))
+        # access: claim clear (same row and field this request claimed)
+        current = object_records.get_collection_record("carts", claimed["id"], base_dir=base)
         if (_text(current.get("checkout_claim")) != order_id
                 or _text(current.get("checked_out_order_id"))):
             return
-        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+        # access: claim clear (same row and field this request claimed)
         object_records.update_collection_record(
             "carts", claimed["id"], {"checkout_claim": ""},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(current), row_check=access.row_check("update", "carts"))
+            expected_rev=object_records.compute_record_rev(current))
     except Exception:
         pass
 
@@ -1247,13 +1319,13 @@ def _undo_the_order(base, claimed, order_id, line_ids, *, access):
     """
     for line_id in line_ids:
         try:
-            # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+            # access: rollback: line_id was created by this request
             object_records.delete_collection_record(
                 "order_lines", line_id, base_dir=base, actor=ACTOR)
         except Exception:
             pass
     try:
-        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
+        # access: rollback: order_id was created by this request
         object_records.delete_collection_record("orders", order_id,
                                                 base_dir=base, actor=ACTOR)
     except Exception:
@@ -1312,9 +1384,12 @@ def _count_the_slot(base, slot_id, *, access):
     """
     for _ in range(SLOT_COUNT_ATTEMPTS):
         try:
-            # access: storefront catalog: products and pickup slots are shown to shoppers, by design
-            current = access.fenced_row("pickup_slots", object_records.get_collection_record(
-                "pickup_slots", slot_id, base_dir=base))
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            current = object_records.get_collection_record(
+                "pickup_slots", slot_id, base_dir=base)
+            # The count is added to, so it is read whole; a slot hidden
+            # from the caller refuses.
+            access.refuse_if_fenced("pickup_slots", [current])
             # access: storefront catalog: products and pickup slots are shown to shoppers, by design
             object_records.update_collection_record(
                 "pickup_slots", slot_id,
@@ -1324,6 +1399,8 @@ def _count_the_slot(base, slot_id, *, access):
             return ""
         except object_records.VersionConflictError:
             continue
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception as exc:
             return f"the collection slot's count could not be updated: {str(exc)[:120]}"
     return ("the collection slot's count could not be updated: it kept "
@@ -1350,6 +1427,8 @@ def POST(request):
     try:
         # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
         carts = access.fenced("carts", object_records.read_collection_records("carts", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return {"ok": True, "skipped": "shop not installed (carts absent)"}
 
@@ -1366,11 +1445,15 @@ def POST(request):
         return {"status": 404, "error": "No open basket for this session."}
 
     try:
-        # access: guest checkout: the basket is found by its unguessable session_token; the order and its records are created for it
-        all_items = access.fenced("cart_items", object_records.read_collection_records("cart_items", base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        all_items = object_records.read_collection_records("cart_items", base_dir=base)
     except Exception:
         all_items = []
     items = [i for i in all_items if _text(i.get("cart_id")) == cart["id"]]
+    # The basket's lines become the order and are what the stock, limit and
+    # price checks are asked about: a line hidden from the caller refuses
+    # the checkout rather than ordering part of the basket.
+    access.refuse_if_fenced("cart_items", items)
 
     products = _products(base, {_text(i.get("product_id")) for i in items}, access=access)
     try:
@@ -1645,6 +1728,38 @@ def POST(request):
     if pickup["pay_at_pickup"] and _has_field(base, "orders", "pay_at_pickup"):
         order_row["pay_at_pickup"] = "true"
 
+    # Every row this checkout will write is asked of the caller's require
+    # rules BEFORE the first is written. Each write below checks its final
+    # row again (row_check), and a refusal there escapes rather than being
+    # swallowed; asked here, a refused checkout is refused whole, with the
+    # claim released and nothing else written.
+    owner = _text(cart.get("owner_id"))
+    planned = [("create", "orders", order_row)]
+    planned += [("create", "order_lines", {"order_id": order_id, "product_id": line["product_id"],
+                                           "owner_id": owner})
+                for line in summary["lines"]]
+    if promo["promo"] and summary["discount_cents"]:
+        planned.append(("create", "promotion_redemptions",
+                        {"order_id": order_id, "customer_email": email, "owner_id": owner}))
+    planned += [("create", "backorders", {"product_id": line["product_id"], "kind": "backorder",
+                                          "order_id": order_id, "customer_email": email,
+                                          "status": "open", "owner_id": owner})
+                for line in blockers["backordered"]]
+    planned.append(("update", "carts", {**claimed, "status": "checked_out",
+                                        "checked_out_order_id": order_id,
+                                        "customer_email": email}))
+    planned.append(("create", "invoices", {"source_order_id": order_id, "status": "sent",
+                                           "customer_email": email, "owner_id": owner}))
+    planned.append(("create", "invoice_lines", {"owner_id": owner}))
+    planned.append(("update", "orders", {**order_row, "invoice_id": "pending"}))
+    if slot is not None:
+        planned.append(("update", "pickup_slots", slot))
+    if not all(access.within_requires(action, collection, row)
+               for action, collection, row in planned):
+        _release_the_cart(base, claimed, order_id, access=access)
+        return {"status": 403, "error": ("A required condition refuses a record this checkout "
+                                         "would write. Nothing was ordered.")}
+
     # portal_token is schema read_only so no client can choose its own; a
     # server-side writer passes preserve_read_only, which is exactly the
     # narrow escape hatch that flag exists for -- the same call the
@@ -1703,7 +1818,7 @@ def POST(request):
                 base_dir=base, actor=ACTOR, row_check=access.row_check("create", "promotion_redemptions"))
         except object_records.CheckRefusedError as exc:
             try:
-                # access: guest checkout: taking back the draft order this very request just created
+                # access: rollback: order_id was created by this request
                 object_records.delete_collection_record(
                     "orders", order_id, base_dir=base, actor=ACTOR)
             except Exception:
@@ -1713,6 +1828,11 @@ def POST(request):
             return {"status": exc.status if exc.status in (409, 503) else 409,
                     "error": sentence, "money_problems": [sentence],
                     "promo_problems": [sentence]}
+        except object_access.MUST_ESCAPE:
+            # A refusal is not a redemption that merely failed to record:
+            # the bare draft order is taken back and the refusal escapes.
+            _undo_the_order(base, claimed, order_id, [], access=access)
+            raise
         except Exception as exc:
             redemption_id = ""
             redemption_error = str(exc)[:200]
@@ -1765,6 +1885,8 @@ def POST(request):
             # order is taken back whole and the shopper is told, exactly
             # as if the gate had seen it.
             _undo_the_order(base, claimed, order_id, list(line_ids.values()), access=access)
+            if isinstance(exc, object_access.MUST_ESCAPE):
+                raise   # taken back whole above; the refusal is not swallowed
             return _lost_the_race(base, items, products, exc)
         line_ids[line["cart_item_id"]] = order_line["id"]
 
@@ -1968,6 +2090,8 @@ def POST(request):
             "orders", order_id, {"invoice_id": invoice_id},
             base_dir=base, actor=ACTOR, row_check=access.row_check("update", "orders"))
         pay_path = f"/pay/{token}"
+    except object_access.MUST_ESCAPE:
+        raise   # asked up front (the checkout's pre-check); never swallowed
     except Exception as exc:
         invoice_error = str(exc)[:200]
 

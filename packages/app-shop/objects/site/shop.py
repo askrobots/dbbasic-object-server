@@ -188,6 +188,8 @@ def _products(base, *, access):
     try:
         # access: storefront catalog: the shop page shows live products to anyone, by design
         rows = access.fenced("products", object_records.read_collection_records("products", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
     # An in-store-only product the shop chose not to show online

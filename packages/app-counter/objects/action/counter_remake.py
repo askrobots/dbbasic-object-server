@@ -49,12 +49,35 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def _rows(base, collection, *, access):
+def _settings(base):
     try:
-        # access: rows read here are filtered to the order and product the caller read through access.get above
-        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
+        # access: box configuration
+        return object_records.read_collection_records("app_settings", base_dir=base)
     except object_collections.CollectionNotFoundError:
         return []
+
+
+def _moved_for(base, line_id, *, access):
+    """How much of each order line has already left the shelf. It decides
+    whether the remake's waste is booked against this line or the new one,
+    so every move and shipment line is read (a require rule must not make
+    the count smaller), and the remake is refused when a rule hides any row
+    that counts toward this line from the caller."""
+    rows = {}
+    for collection in ("stock_moves", "shipment_lines"):
+        try:
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            rows[collection] = object_records.read_collection_records(collection, base_dir=base)
+        except object_collections.CollectionNotFoundError:
+            rows[collection] = []
+    shipped = [row for row in rows["shipment_lines"]
+               if object_corrections.text(row.get("order_line_id")) == line_id]
+    keys = {line_id} | {object_corrections.text(row.get("id")) for row in shipped}
+    access.refuse_if_fenced("shipment_lines", shipped)
+    access.refuse_if_fenced("stock_moves", [
+        move for move in rows["stock_moves"]
+        if any(key and key in object_corrections.text(move.get("reference")) for key in keys)])
+    return object_reservations.moved_by_line(rows["stock_moves"], rows["shipment_lines"])
 
 
 def _post(request):
@@ -98,17 +121,20 @@ def _post(request):
     product = None
     if product_id:
         try:
-            # access: the product of an order line the caller read through access.get above; only whether it is stocked and its cost are used, and nothing of it is returned
-            product = access.fenced_row("products", object_records.get_collection_record("products", product_id, base_dir=base))
+            # access: gate evidence (unfenced; refuses if any row is fenced)
+            product = object_records.get_collection_record("products", product_id, base_dir=base)
         except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError,
                 object_records.InvalidRecordIdError):
             product = None
+        # Whether the product is stocked decides whether the waste leaves the
+        # shelf: a product hidden from the caller is refused, not untracked.
+        access.refuse_if_fenced("products", [product] if product else [])
     tracked = object_reservations.tracked(product)
     from_location = ""
     cost = None
     moved = {}
     if tracked:
-        from_location = next((text(r.get("value")) for r in _rows(base, "app_settings", access=access)
+        from_location = next((text(r.get("value")) for r in _settings(base)
                               if text(r.get("key")) == "shop.stock_location"), "")
         if not from_location:
             return {"status": 409, "error": ("shop.stock_location is not configured, so the waste "
@@ -116,8 +142,9 @@ def _post(request):
                                              "app_settings; nothing was recorded.")}
         try:
             cost = object_stock.average_cost_for_product(product_id, base_dir=base)
-            moved = object_reservations.moved_by_line(_rows(base, "stock_moves", access=access),
-                                                      _rows(base, "shipment_lines", access=access))
+            moved = _moved_for(base, text(line.get("id")), access=access)
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception as exc:  # noqa: BLE001
             return {"status": 503, "error": f"The stock log could not be read ({str(exc)[:120]}); "
                                             f"nothing was recorded."}
@@ -129,52 +156,68 @@ def _post(request):
     qty_text = object_corrections.fmt_qty(quantity)
     unmoved = object_corrections.qty(line.get("quantity")) - moved.get(text(line.get("id")), 0)
     waste_for = text(line.get("id")) if unmoved >= quantity else new_line_id
+    ticket = {"id": new_line_id, "order_id": text(order.get("id")), "product_id": product_id,
+              "description": f"{text(line.get('description'))} (remake)",
+              "quantity": qty_text, "unit_price_cents": "0", "modifier_cents": "0",
+              "line_total_cents": "0", "line_tax_cents": "0",
+              "line_note": text(line.get("line_note")),
+              "remake_of_line_id": text(line.get("id")),
+              "owner_id": text(order.get("owner_id"))}
+    if text(line.get("unit_code")):
+        # The remake counts in the unit the original did (app-exchange's
+        # units on lines): a second kilogram, not a second "one".
+        ticket["unit_code"] = text(line.get("unit_code"))
+    move = None
+    if tracked:
+        move = {"id": object_ids.new_uuid4(), "product_id": product_id,
+                "from_location_id": from_location, "quantity": qty_text, "reason": "waste",
+                "reference": (f"{object_corrections.counter_marker(order['id'], waste_for)} "
+                              f"remakes/{remake_id}"),
+                "occurred_at": date.today().isoformat(),
+                "owner_id": text(order.get("owner_id"))}
+        if cost:
+            move["unit_cost_cents"] = str(cost)
+    record = {"id": remake_id, "order_id": text(order.get("id")),
+              "original_line_id": text(line.get("id")), "remake_line_id": new_line_id,
+              "waste_move_id": move["id"] if move else "", "quantity": qty_text,
+              "reason_code": text(reason.get("code")),
+              "note": text(request.get("note"))[:300], "owner_id": who}
+    spent = None
+    if approval is not None:
+        record["approval_id"] = text(approval.get("id"))
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        spent = {"used_at": now, "used_for": f"remakes/{remake_id}"}
+    # Every row the remake writes is asked of the caller's require rules
+    # before the first is written, so a refusal never stops it part way.
+    if not (access.within_requires("create", "order_lines", ticket)
+            and (move is None or access.within_requires("create", "stock_moves", move))
+            and (spent is None or access.within_requires("update", "counter_approvals",
+                                                         {**approval, **spent}))
+            and access.within_requires("create", "remakes", record)):
+        raise object_records.RowRefusedError(
+            "A required condition refuses a row this remake would write. Nothing was written.")
     done = []
+    waste_id = ""
     try:
-        ticket = {"id": new_line_id, "order_id": text(order.get("id")), "product_id": product_id,
-                  "description": f"{text(line.get('description'))} (remake)",
-                  "quantity": qty_text, "unit_price_cents": "0", "modifier_cents": "0",
-                  "line_total_cents": "0", "line_tax_cents": "0",
-                  "line_note": text(line.get("line_note")),
-                  "remake_of_line_id": text(line.get("id")),
-                  "owner_id": text(order.get("owner_id"))}
-        if text(line.get("unit_code")):
-            # The remake counts in the unit the original did (app-exchange's
-            # units on lines): a second kilogram, not a second "one".
-            ticket["unit_code"] = text(line.get("unit_code"))
         # access: system write after access check above (access.get on the order and its line)
         object_records.create_collection_record("order_lines", ticket, base_dir=base, actor=actor,
                                                 preserve_read_only=True, row_check=access.row_check("create", "order_lines"))
         done.append(f"order_lines/{new_line_id}")
-        waste_id = ""
-        if tracked:
-            move = {"id": object_ids.new_uuid4(), "product_id": product_id,
-                    "from_location_id": from_location, "quantity": qty_text, "reason": "waste",
-                    "reference": (f"{object_corrections.counter_marker(order['id'], waste_for)} "
-                                  f"remakes/{remake_id}"),
-                    "occurred_at": date.today().isoformat(),
-                    "owner_id": text(order.get("owner_id"))}
-            if cost:
-                move["unit_cost_cents"] = str(cost)
+        if move is not None:
             # access: system write after access check above (access.get on the product)
             object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor, row_check=access.row_check("create", "stock_moves"))
             waste_id = move["id"]
             done.append(f"stock_moves/{waste_id}")
-        record = {"id": remake_id, "order_id": text(order.get("id")),
-                  "original_line_id": text(line.get("id")), "remake_line_id": new_line_id,
-                  "waste_move_id": waste_id, "quantity": qty_text,
-                  "reason_code": text(reason.get("code")),
-                  "note": text(request.get("note"))[:300], "owner_id": who}
-        if approval is not None:
-            record["approval_id"] = text(approval.get("id"))
-            now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        if spent is not None:
             # access: system write after access check above (access.get on the approval)
             object_records.update_collection_record(
-                "counter_approvals", approval["id"], {"used_at": now, "used_for": f"remakes/{remake_id}"},
+                "counter_approvals", approval["id"], spent,
                 base_dir=base, actor=actor, preserve_read_only=True,
                 expected_rev=object_records.compute_record_rev(approval), row_check=access.row_check("update", "counter_approvals"))
         # access: system write after access check above (the remake of a line the caller read)
         object_records.create_collection_record("remakes", record, base_dir=base, actor=actor, row_check=access.row_check("create", "remakes"))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception as exc:  # noqa: BLE001
         return {"status": getattr(exc, "status", None) or 409,
                 "error": (f"The remake stopped part way: {str(exc)[:200]}. "

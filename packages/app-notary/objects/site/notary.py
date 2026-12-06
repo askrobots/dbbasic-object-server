@@ -89,6 +89,8 @@ def _rows(base, *, access):
     try:
         # access: open by design: the lookup answers only for a digest the caller supplies (the site_notary grant reason)
         return access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return []
 

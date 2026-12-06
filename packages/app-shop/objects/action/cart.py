@@ -185,14 +185,18 @@ def _variants_of(base, product_id, *, access):
     refuses a real product.
     """
     try:
-        # access: storefront catalog: the shop page shows live products to anyone, by design
-        rows = access.fenced("products", object_records.read_collection_records("products", base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records("products", base_dir=base)
     except Exception:
         return []
-    return [row for row in rows
-            if _text(row.get("parent_product_id")) == product_id
-            and _text(row.get("id")) != product_id
-            and _text(row.get("is_active")).lower() not in INACTIVE]
+    variants = [row for row in rows
+                if _text(row.get("parent_product_id")) == product_id
+                and _text(row.get("id")) != product_id
+                and _text(row.get("is_active")).lower() not in INACTIVE]
+    # A variant hidden from the caller would make its heading read as a
+    # thing for sale: it refuses instead.
+    access.refuse_if_fenced("products", variants)
+    return variants
 
 
 def _modifier_cents(value):
@@ -237,6 +241,8 @@ def _find_cart(base, token, *, access):
     try:
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
         rows = access.fenced("carts", object_records.read_collection_records("carts", base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         return None, "shop not installed (carts absent)"
     for row in rows:
@@ -252,20 +258,27 @@ def _token_known(base, token, *, access):
     writes carts, and it opens one only on a token it minted (or that an
     in-process caller named)."""
     try:
-        # access: guest basket: found by its unguessable session_token; its items are the basket's own
-        rows = access.fenced("carts", object_records.read_collection_records("carts", base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records("carts", base_dir=base)
     except Exception:
         return False
-    return any(_text(row.get("session_token")) == token for row in rows)
+    matches = [row for row in rows if _text(row.get("session_token")) == token]
+    access.refuse_if_fenced("carts", matches)
+    return bool(matches)
 
 
 def _items_of(base, cart_id, *, access):
     try:
-        # access: guest basket: found by its unguessable session_token; its items are the basket's own
-        rows = access.fenced("cart_items", object_records.read_collection_records("cart_items", base_dir=base))
+        # access: gate evidence (unfenced; refuses if any row is fenced)
+        rows = object_records.read_collection_records("cart_items", base_dir=base)
     except Exception:
         return []
-    return [row for row in rows if _text(row.get("cart_id")) == cart_id]
+    # The basket's lines are shown, and they are also what the per-order
+    # online limit counts: a line hidden from the caller refuses rather
+    # than letting the limit be passed.
+    items = [row for row in rows if _text(row.get("cart_id")) == cart_id]
+    access.refuse_if_fenced("cart_items", items)
+    return items
 
 
 def _promised(base, product_ids, *, access):
@@ -291,6 +304,8 @@ def _promised(base, product_ids, *, access):
             if not object_reservations.tracked(product):
                 continue
             on_hand = object_stock.total_quantity(product_id, base_dir=base)
+        except object_access.MUST_ESCAPE:
+            raise
         except Exception:
             continue
         out[product_id] = object_reservations.promise(
@@ -372,6 +387,9 @@ def POST(request):
         return _state(base, cart, items, access=access)
 
     if action == "clear":
+        # Every line is asked of the caller's require rules for delete
+        # before the first goes, so a refusal never half-empties a basket.
+        access.refuse_if_fenced("cart_items", items, "delete")
         for item in items:
             # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
@@ -416,6 +434,7 @@ def POST(request):
 
     if action == "remove":
         if existing:
+            access.refuse_if_fenced("cart_items", [existing], "delete")
             # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
@@ -426,6 +445,8 @@ def POST(request):
         # access: storefront catalog: the shop page shows live products to anyone, by design
         product = access.fenced_row("products", object_records.get_collection_record(
             "products", product_id, base_dir=base))
+    except object_access.MUST_ESCAPE:
+        raise
     except Exception:
         product = None
     if not product:
@@ -479,6 +500,7 @@ def POST(request):
         # Setting a line to nothing removes it: nothing about its extras or
         # its note can stop a shopper taking a thing OUT of a basket.
         if existing:
+            access.refuse_if_fenced("cart_items", [existing], "delete")
             # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
@@ -551,6 +573,7 @@ def POST(request):
             return {"status": 409, "code": "online_limit", "error": limit}
     if wanted <= 0:
         if existing:
+            access.refuse_if_fenced("cart_items", [existing], "delete")
             # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
