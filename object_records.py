@@ -1247,7 +1247,7 @@ def create_collection_record(
         allow_computed_submission=allow_computed_submission,
     )
     clean = _canonicalize_schema_values(collection, clean, base_dir=base_dir, roots=roots)
-    _run_row_check(row_check, clean)
+    final_row = dict(clean)  # as row_check judges it: before extra fields go to the blob
     clean = _route_extra(clean, existing_blob={}, extra_names=extra_names)
 
     path = collection_records_file(collection, base_dir=base_dir)
@@ -1283,6 +1283,9 @@ def create_collection_record(
         )
         if exists:
             raise DuplicateRecordIdError(f"Record already exists: {collection}/{record_id}")
+        # The caller's require rules on the row exactly as it will be
+        # stored, under the lock like every other check of this write.
+        _run_row_check(row_check, final_row)
 
         # Schema `unique` constraints: checked here, under the lock, against
         # the rows as they are now -- the one place a duplicate check is

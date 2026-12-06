@@ -106,8 +106,10 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
-def _find_running(owner_id: str, base_dir: str, access, action: str = "update") -> dict | None:
-    """Return one owner's running row, or None.
+def _find_running(owner_id: str, base_dir: str, access, action: str = "update",
+                  *, fenced: bool = True) -> dict | None:
+    """Return one owner's running row, or None. ``fenced=False`` looks past
+    the caller's require rules (see _start), never to act on the row.
 
     Expected scale is trivially small (a handful of rows per user per
     day, per 62's Storage section) -- a full read + filter, no index. If
@@ -121,7 +123,7 @@ def _find_running(owner_id: str, base_dir: str, access, action: str = "update") 
     except (LookupError, OSError, ValueError):
         return None
     running = [
-        row for row in access.fenced(COLLECTION, rows, action)
+        row for row in (access.fenced(COLLECTION, rows, action) if fenced else rows)
         if row.get("owner_id") == owner_id
         and (row.get("is_running") or "").strip().lower() == "true"
     ]
@@ -173,6 +175,12 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
         return {"content_type": "application/json", "status": status, "body": json.dumps(body)}
 
     running = _find_running(user_id, base_dir, access)
+    if running is None and _find_running(user_id, base_dir, access, fenced=False) is not None:
+        # The caller has a running timer a require rule fences them out
+        # of: starting must not leave two running, and must not stop a row
+        # the caller may not change. Refuse, as a fenced preference does.
+        return _error(403, "A required condition refuses your running timer, so a new one "
+                           "cannot start until it is stopped.")
     if running is not None:
         # Open Question resolved per the task brief: starting auto-stops
         # the caller's existing timer rather than refusing. Swallow a

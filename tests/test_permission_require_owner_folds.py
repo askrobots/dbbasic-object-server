@@ -295,10 +295,125 @@ def test_without_a_require_rule_nothing_is_asked(tmp_path):
     assert zed.row_check("create", "c") is None
 
 
-def test_an_unreadable_policy_fences_out_every_row_and_refuses_every_write(tmp_path):
+def test_an_unreadable_policy_is_not_read_as_no_rows(tmp_path):
+    """fenced, within_requires and row_check raise rather than answering
+    "nothing": a fold over no rows reads as "nothing to bill" or "no timer
+    running", a wrong answer rather than a refusal."""
     import object_access
     (tmp_path / "permissions").mkdir(exist_ok=True)
     object_permission_store.policy_path(tmp_path).write_text("{not json")
     zed = object_access.Access({"user_id": "zed"}, base_dir=tmp_path)
-    assert zed.fenced("c", ROWS) == [] and not zed.within_requires("read", "c", ROWS[0])
-    assert zed.row_check("create", "c")(ROWS[0]) is not None
+    with pytest.raises(object_access.PolicyUnreadableError):
+        zed.fenced("c", ROWS)
+    with pytest.raises(object_access.PolicyUnreadableError):
+        zed.within_requires("read", "c", ROWS[0])
+    with pytest.raises(object_access.PolicyUnreadableError):
+        zed.row_check("create", "c")
+
+
+# --- second review: shadowed rows, unreadable policy, enforcement off, reversals -----
+
+def _break_policy(site):
+    (site.data / "permissions" / "policy.json").write_text('{"rules": "nope"}')
+
+
+def test_a_timer_start_is_refused_when_a_running_timer_is_fenced_out(make_site):
+    site = make_site("app-timers")
+    zed = site.user("zed")
+    site.create("time_logs", {"id": "run-1", "notes": "fenced", "started_at": "2026-12-06T09:00:00Z",
+                              "is_running": "true", "owner_id": "zed"})
+    _add_rules(site, _require("registered", ["read", "update"], "time_logs", {"notes": "ok"}))
+    started = site.execute("site_timer_actions", {"action": "start", "notes": "ok"}, zed)
+    assert started.status == 403, started.body[:200]
+    assert [r["id"] for r in site.rows("time_logs") if r.get("is_running") == "true"] == ["run-1"]
+
+
+def test_objects_answer_503_not_nothing_when_the_policy_is_unreadable(make_site, monkeypatch):
+    """Enforcement off, so the request reaches the object; Access applies
+    the policy whether or not it is enforced, as can() does, and cannot."""
+    site = _tm(make_site)
+    zed = site.user("zed")
+    boss = site.user("boss", roles=["manager"])
+    site.create("time_logs", {"id": "run-1", "notes": "x", "started_at": "2026-12-06T09:00:00Z",
+                              "is_running": "true", "owner_id": "zed"})
+    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT")
+    _break_policy(site)
+    stop = site.execute("site_timer_actions", {"action": "stop"}, zed)
+    assert stop.status == 503, stop.body[:200]
+    assert site.row("time_logs", "run-1")["is_running"] == "true"
+    billed = site.execute("action_generate_tm_invoice",
+                          {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
+    assert billed.status == 503, billed.body[:200]
+    assert _json(billed)["code"] == "permission_policy_unavailable"
+    assert site.rows("invoices") == []
+
+
+def test_the_witness_list_answers_503_when_the_policy_is_unreadable(make_site, monkeypatch):
+    site = make_site("app-banking")
+    amy = site.user("amy")
+    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT")
+    _break_policy(site)
+    pending = site.call("/objects/action_confirm_count", headers=amy)
+    assert pending.status == 503, pending.body[:200]
+
+
+def test_with_enforcement_off_the_server_folds_are_unfenced_as_before(make_site, monkeypatch):
+    site, zed = _stock(make_site, "app-settings")
+    site.create("user_prefs", {"id": "u-1", "owner_id": "zed", "key": "secret", "value": "v"})
+    _add_rules(site, _require("registered", ["read"], "stock_moves", {"product_id": "p-ok"}),
+               _require("registered", ["read", "update"], "user_prefs", {"key": "theme"}))
+    monkeypatch.delenv("DBBASIC_ENABLE_PERMISSION_ENFORCEMENT")
+    levels = _json(site.call("/api/stock", headers=zed))["levels"]
+    assert sorted(level["product_id"] for level in levels) == ["p-fenced", "p-ok"]
+    assert _json(site.call("/prefs", headers=zed))["prefs"] == {"secret": "v"}
+    assert site.call("/prefs/secret", method="PUT", headers=zed, payload={"value": "w"}).status == 200
+    _break_policy(site)
+    assert _json(site.call("/prefs", headers=zed))["prefs"] == {"secret": "w"}
+    assert site.call("/api/flags", headers=zed).status == 200
+
+
+def test_with_enforcement_on_an_unreadable_policy_is_503_not_empty(make_site):
+    site, zed = _stock(make_site, "app-settings")
+    site.create("user_prefs", {"id": "u-1", "owner_id": "zed", "key": "theme", "value": "v"})
+    _break_policy(site)
+    for path in ("/prefs", "/api/stock", "/api/finance/summary", "/api/flags"):
+        answer = site.call(path, headers=zed)
+        assert answer.status == 503, (path, answer.status, answer.body[:200])
+
+
+def _books(make_site):
+    site = make_site("app-finance")
+    kim = site.user("kim", roles=["finance"])
+    site.create("entities", {"id": "e1", "name": "e1", "owner_id": "kim"})
+    for account in ("a-cash", "a-sales"):
+        site.create("fin_accounts", {"id": account, "name": account, "code": account,
+                                     "account_type": "asset", "owner_id": "kim"})
+    site.create("fin_journals", {"id": "j1", "status": "posted", "date": "2026-11-01",
+                                 "entity_id": "e1", "owner_id": "kim"})
+    for line, account, dr, cr, memo in (("l1", "a-cash", "100", "0", "ok"),
+                                        ("l2", "a-sales", "0", "100", "fenced")):
+        site.create("fin_journal_lines", {"id": line, "journal_id": "j1", "account_id": account,
+                                          "debit_cents": dr, "credit_cents": cr, "memo": memo,
+                                          "owner_id": "kim"})
+    return site, kim
+
+
+@pytest.mark.parametrize("rule", [
+    _require("role:finance", ["create"], "fin_journals", {"kind": "standard"}),
+    _require("role:finance", ["create"], "fin_journal_lines", {"memo": "never"}),
+    _require("role:finance", ["read"], "fin_journal_lines", {"memo": "ok"}),
+], ids=["reversing-header", "mirror-lines", "a-fenced-source-line"])
+def test_a_reversal_is_refused_before_anything_is_booked_when_a_require_fences_it(make_site, rule):
+    site, kim = _books(make_site)
+    _add_rules(site, rule)
+    reversed_ = site.execute("action_reverse_journal", {"journal_id": "j1"}, kim)
+    assert reversed_.status == 403, reversed_.body[:300]
+    assert [j["id"] for j in site.rows("fin_journals")] == ["j1"]
+    assert sorted(line["id"] for line in site.rows("fin_journal_lines")) == ["l1", "l2"]
+
+
+def test_without_the_require_the_reversal_books(make_site):
+    site, kim = _books(make_site)
+    reversed_ = site.execute("action_reverse_journal", {"journal_id": "j1"}, kim)
+    assert reversed_.status == 200, reversed_.body[:300]
+    assert len(site.rows("fin_journals")) == 2

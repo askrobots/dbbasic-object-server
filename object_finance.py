@@ -302,7 +302,8 @@ def _accounts_missing(base_dir, account_ids):
 
 def compose_posted_journal(base_dir, *, generated_from, date, description,
                            lines, owner_id, entity_id="", kind="standard",
-                           actor="object_finance", post=True, if_closed="next_open"):
+                           actor="object_finance", post=True, if_closed="next_open",
+                           access=None):
     """Compose one journal from line specs and post it when balanced.
 
     lines: iterable of {"account_id", "debit_cents", "credit_cents",
@@ -341,6 +342,13 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
 
     The period read is strict: closed periods that cannot be read raise
     (as the locked check would at the write) rather than read as open.
+
+    access: an object_access.Access when a person asked for this journal
+    (action_reverse_journal). The header, every line and the posted header
+    must then be inside that person's require rules, asked before anything
+    is written ({"ok": False, "refused": True} otherwise), and each write
+    checks its final row again (row_check). None for the unattended
+    composers, which write for the box, not for a caller.
     """
     normalized, debits, credits = [], 0, 0
     for spec in lines or []:
@@ -397,6 +405,24 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
     journal_id = object_ids.new_uuid4()
     natural = str(date or "")
     redated = None
+    if access is not None:
+        header = {"id": journal_id, "date": natural, "description": description or "",
+                  "status": "draft", "generated_from": generated_from or "", "kind": kind,
+                  "owner_id": owner_id or "", **({"entity_id": entity_id} if entity_id else {})}
+        planned = [{"journal_id": journal_id, "owner_id": owner_id or "", **spec}
+                   for spec in normalized]
+        if not (access.within_requires("create", "fin_journals", header)
+                and all(access.within_requires("create", "fin_journal_lines", line)
+                        for line in planned)
+                and (not post or access.within_requires(
+                    "update", "fin_journals", {**header, "status": "posted"}))):
+            return {"ok": False, "refused": True,
+                    "error": ("A required condition refuses this journal or one of its lines "
+                              "for you, so nothing was booked.")}
+    checks = ({"journal": access.row_check("create", "fin_journals"),
+               "line": access.row_check("create", "fin_journal_lines"),
+               "post": access.row_check("update", "fin_journals")}
+              if access is not None else {"journal": None, "line": None, "post": None})
     # Two looks at most: the second only when a period was closed between
     # the first look and the header write (the locked check refused it).
     for attempt in (1, 2):
@@ -434,6 +460,7 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
                 allow_computed_submission=False,
                 # occurred_on is read_only: no client sets it, a composer does.
                 preserve_read_only=bool(passed),
+                row_check=checks["journal"],
             )
         except object_records.CheckRefusedError as exc:
             if (attempt == 2 or exc.check != PERIOD_CHECK
@@ -460,7 +487,8 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
         if spec["entity_id"]:
             line["entity_id"] = spec["entity_id"]
         object_records.create_collection_record(
-            "fin_journal_lines", line, base_dir=base_dir, actor=actor
+            "fin_journal_lines", line, base_dir=base_dir, actor=actor,
+            row_check=checks["line"],
         )
 
     # Balanced by construction; verify by RE-READING what actually landed
@@ -470,7 +498,7 @@ def compose_posted_journal(base_dir, *, generated_from, date, description,
     if (post and landed["is_balanced"] and landed["total_debits_cents"] > 0):
         object_records.update_collection_record(
             "fin_journals", journal_id, {"status": "posted"},
-            base_dir=base_dir, actor=actor,
+            base_dir=base_dir, actor=actor, row_check=checks["post"],
         )
         return {"ok": True, "journal_id": journal_id, "posted": True, **extra}
     note = ("left draft: did not balance" if not landed["is_balanced"]

@@ -132,3 +132,20 @@ def test_without_a_require_rule_no_row_check_is_passed():
     assert object_server._final_row_require_check(check, "update", collection="widgets", now=None) is None
     assert object_server._final_row_require_check({**check, "enforced": False}, "update",
                                                   collection="widgets", now=None) is None
+
+
+def test_the_row_check_runs_under_the_records_file_lock_on_create_and_update(make_box):
+    """The check is atomic with the write it guards, as the unique and
+    locked checks are: it runs holding the records file lock."""
+    box = make_box()
+    held = []
+
+    def check(row):
+        held.append(getattr(object_records._LOCK_STATE, "file_depth", 0) > 0)
+        return None
+
+    object_records.create_collection_record("widgets", {"id": "w9", "note": "x", "account_id": "acme"},
+                                            base_dir=box.data_dir, row_check=check)
+    object_records.update_collection_record("widgets", "w9", {"note": "y"},
+                                            base_dir=box.data_dir, row_check=check)
+    assert held == [True, True]

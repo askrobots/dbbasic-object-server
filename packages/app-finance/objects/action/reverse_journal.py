@@ -71,7 +71,8 @@ def POST(request):
         return {"status": 404, "error": f"Journal not found: {journal_id}"}
     # A keeper's role or owning the journal is stricter than the allow rules,
     # not than a require: a journal outside one reads as missing.
-    if not object_access.Access(identity, base_dir=base).within_requires("read", "fin_journals", journal):
+    access = object_access.Access(identity, base_dir=base)
+    if not access.within_requires("read", "fin_journals", journal):
         return {"status": 404, "error": f"Journal not found: {journal_id}"}
 
     # The books are kept by the bookkeeper and the owner (decision 5,
@@ -115,6 +116,11 @@ def POST(request):
     ]
     if not lines:
         return {"status": 409, "error": "Journal has no lines to reverse."}
+    # A mirror of only the lines the caller may read would not balance and
+    # would not reverse the journal: a fenced line refuses the reversal.
+    if len(access.fenced("fin_journal_lines", lines)) != len(lines):
+        return {"status": 403, "error": ("A required condition refuses a line of this journal "
+                                         "for you, so it cannot be reversed.")}
 
     composed = object_finance.compose_posted_journal(
         base,
@@ -136,7 +142,10 @@ def POST(request):
         kind="reversing",
         actor=ACTOR,
         if_closed="refuse",
+        access=access,
     )
+    if composed.get("refused"):
+        return {"status": 403, "error": composed["error"]}
     if not composed.get("ok"):
         return {"status": 409, "error": composed.get("error", "could not compose the mirror"),
                 **({"closed_period": composed["closed_period"]}

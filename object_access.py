@@ -286,6 +286,18 @@ def with_grants(
                                base_dir=base_dir)
 
 
+class PolicyUnreadableError(RuntimeError):
+    """The permission policy cannot be read, so a require fence cannot be
+    applied. Raised by Access.fenced, within_requires and row_check rather
+    than answering "no rows": a fold over nothing reads as "nothing to bill",
+    "no timer running", "nothing pending", which is a wrong answer, not a
+    refusal. The server answers an object that ends in it 503."""
+
+    def __init__(self, message: str = ("The permission policy cannot be read, so this cannot be "
+                                       "answered safely. Nothing was read or written.")):
+        super().__init__(message)
+
+
 class Access:
     """One subject and the active policy, loaded once per request."""
 
@@ -400,9 +412,12 @@ class Access:
         not cover: code whose own check is stricter than the rules (the
         caller's own rows, a role-only object) and so never asks ``can``,
         and a write that must hold the fence on the row AFTER its change.
-        Not a grant: True says only that no require refuses the row. False
-        when the policy cannot be read; an admin role is always True."""
-        if self.policy is None or not isinstance(record, Mapping):
+        Not a grant: True says only that no require refuses the row. An
+        admin role is always True; a policy that cannot be read raises
+        PolicyUnreadableError."""
+        if self.policy is None:
+            raise PolicyUnreadableError()
+        if not isinstance(record, Mapping):
             return False
         try:
             return object_permissions.failing_require(
@@ -415,13 +430,27 @@ class Access:
         ``within_requires``), in their order: what an owner-scoped fold or
         a role-only object must pass the rows it read through before using
         them. Every row when the policy holds no require (the common case,
-        asked once, not per row); none when the policy cannot be read."""
+        asked once, not per row). A policy that cannot be read raises
+        PolicyUnreadableError: an unreadable policy is not "no rows"."""
         if self.policy is None:
-            return []
+            raise PolicyUnreadableError()
         rows = list(rows)
         if not object_permissions.has_require_rules(self.policy) or self.is_admin:
             return rows
         return [row for row in rows if self.within_requires(action, collection, row)]
+
+    def fenced_row(self, collection: str, row: Mapping[str, Any], action: str = READ):
+        """``row`` when it meets every require rule fencing this subject
+        (``within_requires``); otherwise object_records.RecordNotFoundError,
+        as for a missing row, so a ``get_collection_record`` an object made
+        under an exemption is fenced where it is read::
+
+            order = access.fenced_row("orders", object_records.get_collection_record(
+                "orders", order_id, base_dir=base))
+        """
+        if not self.within_requires(action, collection, row):
+            raise object_records.RecordNotFoundError(f"Record not found: {collection}")
+        return row
 
     def row_check(self, action: str, collection: str):
         """A ``row_check`` for object_records.create_collection_record /
@@ -430,8 +459,8 @@ class Access:
         fields), under the write lock. A row they refuse raises
         object_records.RowRefusedError and nothing is written. None (nothing
         to ask) when the policy holds no require or the subject is an
-        admin; a check that refuses every row when the policy cannot be
-        read. Pass it on every write an object makes for a person, so a
+        admin; PolicyUnreadableError, before anything is written, when the
+        policy cannot be read. Pass it on every write an object makes for a person, so a
         write cannot move a row out of a fence its gate checked it was in::
 
             object_records.update_collection_record(
@@ -439,8 +468,7 @@ class Access:
                 row_check=access.row_check("update", "scans"))
         """
         if self.policy is None:
-            return lambda row: ("The permission policy cannot be read, so this write cannot be "
-                                "checked. Nothing was written.")
+            raise PolicyUnreadableError()
         if not object_permissions.has_require_rules(self.policy) or self.is_admin:
             return None
 
