@@ -9704,7 +9704,9 @@ Covered:
   attention counts and notifications use;
 - numbers computed over every row (a code attention provider's count, the
   fringe-benefit export): `subject_reads_every_row` is no longer true for a
-  subject a require applies to;
+  subject a require applies to, judged with the engine's own reading of the
+  rule's reach (`_require_miss`), so a broken require (a principal, window or
+  action the engine reads strictly) counts as applying, as it does to rows;
 - `object_corrections.role_grants` and `denied_by_rule`, which ask a policy
   cut down to some of its rules, keep require rules beside the denies;
 - on-behalf creation (`check_create_on_behalf`);
@@ -9718,19 +9720,38 @@ Covered:
   nothing of a location is shown);
 - `/api/share` (a row the owner is fenced out of is not theirs to share: 404),
   `/prefs`, `/prefs/{key}` and `/api/flags` (the caller's own preference rows);
-- every package object exempted from the access guard because it reads the
-  caller's own rows or is role-only (`# access: own rows only ...`,
-  `# access: role-only object ...`, ""the caller's own"", ""witness""): reads go
-  through `fenced` / `within_requires`, writes pass `row_check`, and
-  `tests/test_object_access_guard.py` fails any such exemption that does not
-  (its rule 3);
+- every package object exempted from the access guard, whatever the reason
+  (the caller's own rows, a role, the children of a record read through
+  `Access`, a capability link, a guest basket or checkout, the storefront
+  catalog, a system write after an access check), except `admin-only`,
+  `public` and box configuration of `app_settings` / `feature_flags`: reads
+  go through `fenced` / `fenced_row` / `within_requires`, writes pass
+  `row_check`, and `tests/test_object_access_guard.py` fails any that does
+  not (its rule 3). A guest's request is judged as the anonymous subject, so
+  a require whose principal is `public` fences it;
 - every create or update a package object makes after asking
   `can(action, collection, stored_row)`: it passes `row_check` too, so the row
   after the change is judged (the guard's rule 4). Where a refusal there would
   come after money or another record was written (resolving a run or a
   dispute, confirming a scan, raising a time-and-materials invoice), the
   object asks `within_requires` of the row as it will be before it writes
-  anything.
+  anything;
+- reversing a journal (`action_reverse_journal`): the source journal and
+  every line it mirrors must be readable to the caller, and
+  `object_finance.compose_posted_journal`, given the caller's `Access`, asks
+  the reversal's header, each line and the posted header before it books
+  anything, and checks each write's final row.
+
+With permissions not enforced, the server's own folds (`/api/stock`,
+`/api/finance/summary`, `/api/share`, `/prefs`, `/api/flags`) apply no
+require rule, as they did before require existed, and the admin token
+never is fenced. Package objects asking `Access` apply the policy whether or
+not it is enforced, as `can` always has. A policy that cannot be read is
+never read as ""no rows"": a server fold answers the usual 503
+(`permission_policy_unavailable`) when enforcement is on, and `Access.fenced`,
+`fenced_row`, `within_requires` and `row_check` raise
+`object_access.PolicyUnreadableError`, which the server answers with the same
+503 for any object that ends in it.
 
 Not covered, and why:
 
@@ -9740,19 +9761,21 @@ Not covered, and why:
   fenced only by rules on the target collection. This is the same as under a
   filtered allow: a rollup counts rows its reader could not list. Fence the
   target, or do not declare the rollup, where the total itself must be fenced.
-- **Package objects' other exemptions.** An object that reads the children of
-  a record it asked `Access` about (""lines of the order read through Access
-  above"", ""history of ...""), a capability link (an invoice or order found by
-  its secret token), a guest basket or checkout, the storefront catalog, box
-  configuration, or a system write after an access check, does not apply
-  require rules to the collection it reads or writes that way. A require on
-  `order_lines` does not fence the lines an order page shows for an order the
-  caller may read.
+- **Box configuration and the admin-only and public exemptions** read
+  without a fence: settings are the box's, an admin passes every require, and
+  a public read is checked against a rule letting `public` read it.
+- **A delete that undoes a create of the same request** (a checkout that
+  takes back an order whose hold was refused): the create was judged, and the
+  rollback must not be refused.
 - **Helper modules a package object calls without a fence**, for example
-  `object_banking.reconciliation`, `object_finance.compose_posted_journal`
-  (the reversing journal `action_reverse_journal` writes), and `object_wallet`
-  and `object_stock` functions other than `stock_levels`. Each reads or writes
-  storage for its caller's object; the guard test does not scan helper calls.
+  `object_banking.reconciliation`, the unattended `compose_posted_journal`
+  callers (payments, expenses, stock: they book for the box, not for a
+  caller), and `object_wallet` and `object_stock` functions other than
+  `stock_levels`. Each reads or writes storage for its caller's object; the
+  guard test does not scan helper calls.
+- **The guard's granularity.** It checks that a file fences each collection
+  it reads under an exemption, not that every read in the file is fenced; a
+  second, unfenced read of the same collection in that file passes it.
 - The change history routes (admin token only), and anything with permissions
   not enforced: like every rule, a require applies to the record API only
   when enforcement is on (objects asking `Access` always apply the policy).
@@ -9899,18 +9922,22 @@ strictly tighter than the engine (the caller's own rows and nothing else)
 say so in the comment; where it can pass a row the engine would refuse, use
 `object_access`.
 
-Require rules made ""strictly tighter"" untrue for two kinds of exemption: a
-require may fence a person out of some of their own rows, and a role out of
-some rows it reads. So the guard checks two more things mechanically. An
-exemption whose reason claims the caller's own rows or a role (own rows,
-the caller's own, role-only, keyed by identity, witness) must apply the
-caller's require rules to that collection in the same file: `access.fenced`
-or `access.within_requires` for a read (or
-`object_corrections.denied_by_rule`, which keeps every require), and
-`row_check=access.row_check(action, collection)` on the call itself for a
-create or update. And every create or update decided through `Access` must
-pass that `row_check` too, because `can(action, collection, stored_row)`
-judged the row before the change ([Require rules and reads](#require-rules-and-reads)).
+Require rules made ""strictly tighter"" untrue for every exemption that acts
+for a person: a require may fence a person out of some of their own rows, a
+role out of some rows it reads, and a guest out of rows a capability link
+reaches. So the guard checks two more things mechanically, whatever the
+reason's wording. Every exempted create or update passes
+`row_check=access.row_check(action, collection)` on the call itself, except
+under `admin-only`. Every exempted read or delete applies the caller's
+require rules to that collection in the same file (`access.fenced`,
+`access.fenced_row`, `access.within_requires`, an `Access` ask, or
+`object_corrections.denied_by_rule`, which keeps every require), except under
+`admin-only`, `public`, and box configuration of `app_settings` or
+`feature_flags`; a delete that undoes a create of the same collection, made
+with a row check in the same file, also passes. And every create or update
+decided through `Access` passes that `row_check` too, because
+`can(action, collection, stored_row)` judged the row before the change
+([Require rules and reads](#require-rules-and-reads)).
 
 New public functions in `object_records` must be classified in the test
 (reads rows, writes rows, or neither), so the list the guard enforces
@@ -15492,6 +15519,7 @@ Response:
     ""rules_count"": 4,
     ""allow_rules"": 3,
     ""deny_rules"": 1,
+    ""require_rules"": 0,
     ""findings"": []
   },
   ""readiness"": {
@@ -17747,6 +17775,7 @@ Response:
         ""rule_count"": 1,
         ""allow_count"": 1,
         ""deny_count"": 0,
+        ""require_count"": 0,
         ""actions"": [""execute"", ""read""],
         ""principals"": [""role:admin""]
       }
@@ -17818,6 +17847,7 @@ Response:
       ""rule_count"": 0,
       ""allow_count"": 0,
       ""deny_count"": 0,
+      ""require_count"": 0,
       ""actions"": [],
       ""principals"": []
     },

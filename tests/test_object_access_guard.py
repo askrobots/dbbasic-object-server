@@ -72,21 +72,22 @@ object_wallet, object_cart ...). A helper that takes the request's caller is
 the helper's contract to document; an object that calls one still needs to
 decide access for the collection it passes.
 
-REQUIRE RULES (DRON 0.3) make two of those exemptions untrue as written. A
-require may fence a person out of some of their OWN rows, and out of rows a
-role reads, so "the caller's own rows" and "role-only object" are no longer
-"strictly tighter than the engine". So, checked here mechanically:
+REQUIRE RULES (DRON 0.3) make the exemptions that act for a person untrue
+as written: a require may fence a person out of some of their OWN rows, a
+role out of rows it reads, a guest out of rows a capability link reaches. So,
+checked here mechanically, whatever the reason's wording:
 
-3. An exemption whose reason claims the caller's own rows or a role
-   (SUBJECT_REASON: "own rows", "caller's own", "role-only", "keyed by
-   identity", "witness" ...) must still apply the caller's require
-   rules to that collection: a READ must be fenced in the same file
-   (``access.fenced(collection, rows)``, ``access.within_requires(action,
-   collection, row)`` or ``object_corrections.denied_by_rule(access, action,
-   collection, row)``, which keeps every deny and require); a create or update must pass ``row_check=
-   access.row_check(action, collection)`` on THAT call, which storage asks
-   of the final row under its lock; a delete must ask ``within_requires``
-   about the collection in the same file.
+3. Every exempted create or update passes ``row_check=access.row_check(
+   action, collection)`` on THAT call (storage asks it of the final row under
+   its lock), except under ``admin-only`` (an admin passes every require).
+   Every exempted read or delete applies the caller's require rules to that
+   collection in the same file -- ``access.fenced(collection, rows)``,
+   ``access.fenced_row(collection, row)``, ``access.within_requires(action,
+   collection, row)``, an Access ask, or ``object_corrections.denied_by_rule
+   (access, action, collection, row)`` -- except under the short checked
+   list: ``admin-only``, ``public`` (reads only) and ``box configuration`` of
+   BOX_CONFIGURATION (reads only). A delete that undoes a create of the same
+   collection, made with a row check in the same file, also passes.
 4. A create or update decided through object_access (rule 1) must pass the
    same ``row_check=``: its ``can("update", collection, stored_row)`` judged
    the row BEFORE the change, and the row after it must still be inside
