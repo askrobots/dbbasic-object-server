@@ -78,7 +78,7 @@ def POST(request):
                 "problems": [f"There is no promotion with the code '{code}'."]}
 
     try:
-        # access: gate evidence (unfenced; refuses if any row is fenced)
+        # access: shared count (unfenced; never refuses; none of its rows is returned)
         redemptions = object_records.read_collection_records("promotion_redemptions", base_dir=base)
     except Exception:
         # Unreadable redemption log means the limits cannot be counted, and
@@ -97,11 +97,12 @@ def POST(request):
     email = _text(request.get("customer_email"))
 
     promo = object_promotions.resolve(code, promotions, on_date=today)
-    # The use limits are counted over every redemption of this promotion:
-    # one hidden from the caller refuses the quote rather than counting it
-    # as unused.
-    access.refuse_if_fenced("promotion_redemptions",
-                            object_promotions.redemptions_of(promo, redemptions))
+    # The use limits are a count over every redemption of this promotion,
+    # whatever require rule the caller is held to: a hidden one counted as
+    # unused would hand the code out once too often, and refusing would let
+    # any "own rows" rule close the code to every shopper. Only the yes/no
+    # (and the limit the code already states) is answered; no redemption
+    # row or id is.
     problems = object_promotions.blockers(
         promo, subtotal, email, redemptions, on_date=today, code=code)
     if problems:

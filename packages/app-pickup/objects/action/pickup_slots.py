@@ -160,7 +160,7 @@ def _lapsed_holds(base, now, slots=(), *, access):
     """
     def rows(collection, *, absent):
         try:
-            # access: gate evidence (unfenced; refuses if any row is fenced)
+            # access: shared count (unfenced; never refuses; none of its rows is returned)
             return object_records.read_collection_records(collection, base_dir=base)
         except object_collections.CollectionNotFoundError:
             return absent
@@ -170,18 +170,14 @@ def _lapsed_holds(base, now, slots=(), *, access):
     # Capacity: which bookings still hold a window is counted over every
     # booking, its bill and its payments, whatever require rule the caller
     # is held to. A hidden payment would lapse a paid booking's hold and
-    # free its place twice; such a row refuses instead.
+    # free its place twice. Nothing of these rows is answered (only how many places a
+    # window has left), so a row hidden from the caller is counted, not
+    # refused: refusing would let any "own rows" rule close every window.
     orders = rows("orders", absent=[])
     invoices = rows("invoices", absent=[])
     payments = rows("payments", absent=[])
     if orders is None or invoices is None:
         return {}
-    booked = [order for order in orders if object_pickup.slot_of(order)]
-    billed = {_text(order.get("invoice_id")) for order in booked if _text(order.get("invoice_id"))}
-    access.refuse_if_fenced("orders", booked)
-    access.refuse_if_fenced("invoices", [row for row in invoices if _text(row.get("id")) in billed])
-    access.refuse_if_fenced("payments", [row for row in payments or []
-                                         if _text(row.get("invoice_id")) in billed])
     minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
     grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
     return object_pickup.lapsed_holds(

@@ -19,6 +19,7 @@ pattern mechanically (rule 5 and GATE_FUNCTIONS).
 from __future__ import annotations
 
 import importlib.util
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -220,11 +221,11 @@ def cafe():
         yield box
 
 
-def _book(box, email):
-    status, answer = box.call("anon", "POST", "/objects/action_cart",
+def _book(box, email, who="anon"):
+    status, answer = box.call(who, "POST", "/objects/action_cart",
                               {"action": "add", "product_id": "latte"})
     assert status == 200, answer
-    return box.call("anon", "POST", "/objects/action_checkout",
+    return box.call(who, "POST", "/objects/action_checkout",
                     {"session_token": answer["session_token"], "customer_email": email,
                      "fulfillment_method": "pickup", "pickup_slot_id": "slot1"})
 
@@ -243,13 +244,15 @@ def _paid_and_old(box, first):
 def test_a_payment_hidden_by_a_require_does_not_free_a_paid_place(cafe):
     """Overbooking: a require that hides payments from the shopper made the
     paid booking look unpaid, its hold lapsed, and the one-place window was
-    sold again."""
+    sold again. A window's places are a SHARED count (third closing check):
+    the hidden payment is counted, and the shopper gets the same "full" as
+    without the rule, not a refusal."""
     status, first = _book(cafe, "paid@example.test")
     assert status == 200, first
     _paid_and_old(cafe, first)
     _require(cafe.data_dir, "public", "payments", {"owner_id": "$user_id"})
     status, second = _book(cafe, "late@example.test")
-    assert status == 403, (status, second)
+    assert status == 409 and "full" in second["error"], (status, second)
     orders = object_records.read_collection_records("orders", base_dir=cafe.data_dir)
     assert len(orders) == 1, "the window was not sold twice"
 
@@ -260,4 +263,86 @@ def test_without_the_require_the_paid_place_stays_taken(cafe):
     _paid_and_old(cafe, first)
     status, second = _book(cafe, "late@example.test")
     assert status == 409, (status, second)
+    assert len(object_records.read_collection_records("orders", base_dir=cafe.data_dir)) == 1
+
+
+# --- shared counts: a yes/no about a shared resource never refuses ---------------------
+#
+# Third closing check (2026-12-06, MED, decided): a promotion's use cap and a
+# pickup window's places are counted over every row, and an "own rows"
+# require on those rows must neither shrink the count (handing the resource
+# out twice) nor refuse (closing it to every shopper). The answer is the one
+# a box without the rule gives, and it carries nothing of the hidden rows.
+
+@pytest.fixture()
+def promo_shop():
+    with Sandbox(["app-promotions", "app-shop"]) as box:
+        box.add_user("ann")
+        box.add_user("bob")
+        object_records.create_collection_record(
+            "promotions", {"id": "promo-spring", "code": "SPRING", "kind": "percent",
+                           "value": "1000", "max_redemptions": "2", "is_active": "true",
+                           "owner_id": "shop"}, base_dir=box.data_dir)
+        yield box
+
+
+def _redeemed_by(box, user, n):
+    for index in range(n):
+        object_records.create_collection_record(
+            "promotion_redemptions", {"id": f"red-{user}-{index}", "promotion_id": "promo-spring",
+                                      "code_used": "SPRING", "customer_email": f"{user}@example.test",
+                                      "owner_id": user}, base_dir=box.data_dir)
+
+
+def _quote(box, who):
+    return box.call(who, "POST", "/objects/action_check_promotion",
+                    {"code": "SPRING", "subtotal_cents": "2000",
+                     "customer_email": f"{who or 'guest'}@example.test"})
+
+
+@pytest.mark.parametrize("principal, who", [("registered", "bob"), ("public", None)])
+def test_another_customers_hidden_redemption_still_counts_and_never_refuses(
+        promo_shop, principal, who):
+    """The repro: Ann redeemed SPRING once; an own-rows require hides that
+    from Bob (or a guest). Bob's quote answers as without the rule."""
+    _redeemed_by(promo_shop, "ann", 1)
+    without = _quote(promo_shop, who)
+    assert without[0] == 200 and without[1]["applies"] is True, without
+    _require(promo_shop.data_dir, principal, "promotion_redemptions", {"owner_id": "$user_id"})
+    assert _quote(promo_shop, who) == without
+
+
+@pytest.mark.parametrize("principal, who", [("registered", "bob"), ("public", None)])
+def test_a_cap_reached_by_hidden_redemptions_is_still_reached(promo_shop, principal, who):
+    _redeemed_by(promo_shop, "ann", 2)
+    without = _quote(promo_shop, who)
+    assert without[0] == 409, without
+    _require(promo_shop.data_dir, principal, "promotion_redemptions", {"owner_id": "$user_id"})
+    fenced = _quote(promo_shop, who)
+    assert fenced == without, "the same answer: counted, not refused and not shrunk"
+    body = json.dumps(fenced[1])
+    assert "red-ann" not in body and "ann@example.test" not in body, "nothing of Ann's rows"
+
+
+@pytest.mark.parametrize("principal", ["registered", "public"])
+def test_a_booking_hidden_by_a_require_still_fills_the_window_without_refusing(cafe, principal):
+    """Ann's booking fills the one-place window; a rule hides it (and its
+    bill) from the next shopper: a signed-in Bob under a registered rule, a
+    guest under a public one."""
+    cafe.add_user("ann")
+    cafe.add_user("bob")
+    who = "bob" if principal == "registered" else "anon"
+    status, first = _book(cafe, "ann@example.test", who="ann")
+    assert status == 200, first
+    slots_without = cafe.call(who, "POST", "/objects/action_pickup_slots", {})
+    full_without = _book(cafe, "late@example.test", who=who)
+    assert full_without[0] == 409 and "full" in full_without[1]["error"], full_without
+    _require(cafe.data_dir, principal, "orders", {"owner_id": "$user_id"})
+    _require(cafe.data_dir, principal, "invoices", {"owner_id": "$user_id"})
+    slots_with = cafe.call(who, "POST", "/objects/action_pickup_slots", {})
+    assert slots_with[0] == 200, slots_with
+    assert [s["id"] for s in slots_with[1]["slots"]] == [s["id"] for s in slots_without[1]["slots"]]
+    assert first["order_id"] not in json.dumps(slots_with[1])
+    full_with = _book(cafe, "later@example.test", who=who)
+    assert full_with[0] == 409 and "full" in full_with[1]["error"], full_with
     assert len(object_records.read_collection_records("orders", base_dir=cafe.data_dir)) == 1

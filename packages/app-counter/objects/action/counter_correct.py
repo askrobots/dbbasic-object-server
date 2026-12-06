@@ -341,9 +341,11 @@ def _credit_note(base, header, credit_line, credit, actor, *, access):
     except Exception:
         # The ceiling refused inside the lock (a racing correction took the
         # last unit): the header must not stand alone as an empty credit.
-        # access: system write after access check above (taking back the header this call wrote)
-        object_records.update_collection_record("invoices", record_id, {"status": "void"},
-                                                base_dir=base, actor=actor, row_check=access.row_check("update", "invoices"))
+        # No row check: a refusal here would leave the empty credit note
+        # standing, and the header was judged when this request wrote it.
+        # access: rollback of this request's own write: header
+        object_records.update_collection_record("invoices", header["id"], {"status": "void"},
+                                                base_dir=base, actor=actor)
         raise
     # Applied in the same act that issues it, as the exchange applies a
     # credit note it sends: the bill owes this much less, and the credit
@@ -355,9 +357,10 @@ def _credit_note(base, header, credit_line, credit, actor, *, access):
     except Exception:
         # A credit note that reduces nothing is the bug this exists to stop:
         # take back the header (its line stays as the record, at a void note).
-        # access: system write after access check above (taking back the header this call wrote)
-        object_records.update_collection_record("invoices", record_id, {"status": "void"},
-                                                base_dir=base, actor=actor, row_check=access.row_check("update", "invoices"))
+        # No row check, as above: the void undoes this request's own header.
+        # access: rollback of this request's own write: header
+        object_records.update_collection_record("invoices", header["id"], {"status": "void"},
+                                                base_dir=base, actor=actor)
         raise
     return {"credit_note_id": record_id, "number": header["number"],
             "invoice_credit_id": credit["id"]}

@@ -545,7 +545,7 @@ def _lapsed_holds(base, now, slots=(), *, access):
     """
     def rows(collection, *, absent):
         try:
-            # access: gate evidence (unfenced; refuses if any row is fenced)
+            # access: shared count (unfenced; never refuses; none of its rows is returned)
             return object_records.read_collection_records(collection, base_dir=base)
         except object_collections.CollectionNotFoundError:
             return absent
@@ -555,18 +555,14 @@ def _lapsed_holds(base, now, slots=(), *, access):
     # Capacity: which bookings still hold a window is counted over every
     # booking, its bill and its payments, whatever require rule the caller
     # is held to. A hidden payment would lapse a paid booking's hold and
-    # sell its place twice; such a row refuses the checkout instead.
+    # sell its place twice. Nothing of these rows is answered (only how many places a
+    # window has left), so a row hidden from the caller is counted, not
+    # refused: refusing would let any "own rows" rule close every window.
     orders = rows("orders", absent=[])
     invoices = rows("invoices", absent=[])
     payments = rows("payments", absent=[])
     if orders is None or invoices is None:
         return {}
-    booked = [order for order in orders if object_pickup.slot_of(order)]
-    billed = {_text(order.get("invoice_id")) for order in booked if _text(order.get("invoice_id"))}
-    access.refuse_if_fenced("orders", booked)
-    access.refuse_if_fenced("invoices", [row for row in invoices if _text(row.get("id")) in billed])
-    access.refuse_if_fenced("payments", [row for row in payments or []
-                                         if _text(row.get("invoice_id")) in billed])
     minutes = object_pickup.hold_minutes(_setting(base, "pickup.hold_minutes", ""))
     grace = object_pickup.grace_minutes(_setting(base, "pickup.grace_minutes", ""))
     return object_pickup.lapsed_holds(
@@ -754,7 +750,7 @@ def _rows(base, collection, *, access):
 
 def _evidence(base, collection, relevant, *, access):
     """Every row of ``collection``, for a gate that sums or counts them (a
-    promotion's uses, a card's balance, the open notify rows), or None when
+    card's balance, the open notify rows), or None when
     it cannot be read. A require rule must not make the sum smaller, so the
     rows are read whole and the checkout is refused when a rule hides any
     ``relevant`` row from the caller."""
@@ -814,9 +810,16 @@ def _promotion_gate(base, request, subtotal_cents, postage_cents, today):
         return {**empty, "code": code,
                 "problems": [f"There is no promotion with the code '{code}'."]}
     found = object_promotions.resolve(code, promotions, on_date=today)
-    redemptions = _evidence(
-        base, "promotion_redemptions",
-        lambda row: bool(object_promotions.redemptions_of(found, [row])), access=access)
+    # The use limits are a count over every redemption, whatever require
+    # rule the shopper is held to (a hidden one counted as unused hands the
+    # code out once too often; refusing would let an "own rows" rule close
+    # the code to every shopper). Only the yes/no comes back.
+    try:
+        # access: shared count (unfenced; never refuses; none of its rows is returned)
+        redemptions = object_records.read_collection_records(
+            "promotion_redemptions", base_dir=base)
+    except Exception:
+        redemptions = None
     if redemptions is None:
         # The limits cannot be counted, and a limit that cannot be counted
         # has not been met. Refusing is the safe direction: a code honoured
@@ -1022,14 +1025,17 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
     except Exception as exc:
         # Put the money back. A compensating entry, never an edit: the
         # ledger is append-only and a mistaken charge is corrected by a
-        # record that says so.
+        # record that says so. No row check: it gives back exactly the
+        # debit this request wrote, and a refusal here would leave the card
+        # charged with no payment and skip the "needs a human" answer below.
+        # Any failure at all to write it takes that answer.
         try:
-            # access: spends the gift card the shopper presented by its secret code
+            # access: rollback of this request's own write: stored
             object_records.create_collection_record(
                 "wallet_entries",
                 {"id": object_ids.new_uuid4(),
-                 "wallet_id": wallet_id,
-                 "amount_minor": str(int(amount_cents)),
+                 "wallet_id": _text(stored.get("wallet_id")) or wallet_id,
+                 "amount_minor": str(-_int(stored.get("amount_minor"))),
                  "kind": "adjustment",
                  "description": ("Reversed: the payment against this order "
                                  "could not be recorded"),
@@ -1038,9 +1044,7 @@ def _spend_the_card(base, wallet, amount_cents, *, order_id, invoice_id,
                  # A credit gives back; it claims nothing, so it takes no
                  # spend_seq (blank is exempt from the constraint).
                  "owner_id": _text(wallet.get("owner_id")) or owner_id},
-                base_dir=base, actor=ACTOR, row_check=access.row_check("create", "wallet_entries"))
-        except object_access.MUST_ESCAPE:
-            raise
+                base_dir=base, actor=ACTOR)
         except Exception:
             return int(amount_cents), (
                 f"the gift card was charged but the payment could not be "
