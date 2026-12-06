@@ -136,7 +136,25 @@ def _to_frozen_policy(policy: PermissionPolicy | None):
 def _frozen_check_permission(subject, action, *, policy=None, collection=None, object_id=None,
                              record=None, now=None) -> PermissionDecision:
     """check_permission at f88e2cc, through its own module; the answer is
-    converted back to today's PermissionDecision so the two compare whole."""
+    converted back to today's PermissionDecision so the two compare whole.
+
+    ONE INTENDED DIFFERENCE since f88e2cc, applied here and nowhere else
+    (object_permissions._owner_rule_waits_for_row, the DRON A5
+    prerequisite): asked about a collection with no record and no object,
+    by a signed-in subject, for anything but create, an `owner` allow rule
+    lets the question through to the per-row check, exactly as a rule for
+    `registered` would. So for those questions the frozen engine is handed
+    each such rule as that `registered` rule (with the reason the live
+    engine gives an unnamed `owner` rule). Every other question, and every
+    deny or require rule for `owner`, is compared untouched."""
+    if (record is None and object_id is None and collection is not None
+            and action.lower() != permissions.CREATE and subject is not None
+            and subject.is_authenticated and policy is not None
+            and any(r.effect == "allow" and r.principal == "owner" for r in policy.rules)):
+        policy = dataclasses.replace(policy, rules=tuple(
+            dataclasses.replace(r, principal="registered", reason=r.reason or "owner rule")
+            if r.effect == "allow" and r.principal == "owner" else r
+            for r in policy.rules))
     decision = frozen.check_permission(
         _same_fields(frozen.PermissionSubject, subject) if subject is not None else None,
         action, policy=_to_frozen_policy(policy), collection=collection, object_id=object_id,

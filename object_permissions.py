@@ -746,6 +746,10 @@ def _evaluate(
     if steps is not None:
         detail = ("row filter handed back: no record to judge it on"
                   if allow_rule is not None and record is None and allow_rule.row_filter else "")
+        if allow_rule is not None and _owner_rule_waits_for_row(
+                allow_rule, actor, normalized_action, collection, object_id, record):
+            waits = "owner rule: no record to judge ownership on; each row is decided on its own"
+            detail = f"{detail}; {waits}" if detail else waits
         if granting:
             combined = (f"field lists of {len(granting)} granting rule"
                         f"{'s' if len(granting) != 1 else ''} combined (dron-1: union, deny-lists veto)")
@@ -2652,7 +2656,9 @@ def _matching_rule(
             if misses is not None:
                 misses.append((rule, "resource"))
             continue
-        if not _principal_matches(rule.principal, subject, roles, record=record):
+        if not _principal_matches(rule.principal, subject, roles, record=record) and not (
+                effect == "allow" and _owner_rule_waits_for_row(rule, subject, action, collection,
+                                                                object_id, record)):
             if misses is not None:
                 misses.append((rule, "principal"))
             continue
@@ -2683,6 +2689,54 @@ def _matching_rule(
             continue
         return rule
     return None
+
+
+def _owner_rule_waits_for_row(
+    rule: PermissionRule,
+    subject: PermissionSubject,
+    action: str,
+    collection: str | None,
+    object_id: str | None,
+    record: Mapping[str, Any] | None,
+) -> bool:
+    """Does an `owner` allow rule let this collection-level question through
+    to the per-row check?
+
+    THE PROBLEM (DRON A5's prerequisite, reproduced). An allow rule for the
+    `owner` principal is about rows, like a rule filtered on
+    `{"owner_id": "$user_id"}`, but it could not pass the question the
+    record API asks before it looks a row up (a list, a search, a /ws
+    subscribe, the pre-lookup write gate: collection, no record, no object):
+    `owner` needs a record to match, so the question found no rule and
+    answered 403. `{"effect": "allow", "principal": "owner", "actions":
+    ["update"], "collection": "notes"}` therefore let nobody update their
+    own note through the API, and a list was refused outright, while the
+    same rule asked per row said yes. Under legacy it went unnoticed: no
+    shipped rule names `owner`, and object_access, which asks no
+    collection-level question, said yes. Under dron-1, where an `owner`
+    rule is how an operator gives owners what the fallback used to, it
+    would have locked every owner out of the record API.
+
+    THE ANSWER. Treat it as the filtered allow it is: the collection-level
+    question lets a signed-in subject through, and every such caller asks
+    again per row before it shows or changes one (the same contract the
+    filtered allow and deny rules rely on, _matching_rule), where the rule
+    matches only the rows the subject owns. It never grants a row: with a
+    record (or an object) the rule is judged on ownership as before.
+
+    Not for `create`: a create is decided on the row as sent, so the record
+    API never asks it without one, and a record-less create question is
+    what objects ask as "may this person approve" (app-counter), which this
+    must not widen. Not for an anonymous subject, who owns nothing. Not
+    for a question with no collection either (nothing to defer to)."""
+    return (
+        rule.principal == "owner"
+        and record is None
+        and object_id is None
+        and collection is not None
+        and action != CREATE
+        and subject.is_authenticated
+    )
 
 
 # --- the restrictive effect: require ---------------------------------------

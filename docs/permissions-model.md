@@ -1391,6 +1391,22 @@ no record): the list is allowed and the deny hides exactly the rows its
 filter names, per record. Before 2026-11-28 such a deny refused the whole
 list with 403 for every principal except `owner`.
 
+An allow rule for `owner` is about rows too: it matches a row whose
+`owner_id`, `user_id` or `created_by` names the subject, the way a rule
+filtered on `{"owner_id": "$user_id"}` does. So the collection-level
+question lets a signed-in subject through on it, and each row is then
+decided on its own: a list shows the subject's own rows, and a `PUT` or
+`DELETE` reaches the row and is refused there when the row is somebody
+else's. It defers, it never grants a row. Before 2026-12-06 it matched
+nothing without a record, so the record API answered 403 to the very
+owners such a rule was written for (a list of their own notes, a `PUT` to
+their own note) while the same rule, asked per row, said yes. It does not
+defer for `create` (a create is decided on the row as sent, so a
+record-less create question stays a refusal), for an anonymous caller, or
+for a question about an object. A deny or require for `owner` asked with
+no record still waits for the row, as before. No shipped rule names
+`owner`, so a stock box answers nothing differently.
+
 ### Require rules: a fence every row must be inside
 
 `"effect": "require"` (DRON 0.3) is a restrictive rule: a row its principal
@@ -2227,7 +2243,8 @@ Where that answer reaches:
   With no update or delete rule on the collection that question is a 403,
   which is why a stock install refuses the owner. It stops refusing as
   soon as ANY allow rule for that action matches the subject at the
-  collection level, row filter or not: a rule "support may update runs
+  collection level, row filter or not (an `owner` rule included, see
+  [Rules](#rules)): a rule "support may update runs
   that need review" lets a support user update their own settled runs,
   through the fallback. Do not rely on the first question as access
   control; it exists so a missing id cannot be told from a forbidden one.
