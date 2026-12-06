@@ -34,13 +34,13 @@ def test_a_session_token_that_reads_as_a_box_secret_is_re_rolled(box, monkeypatc
 
 
 @pytest.mark.parametrize("bad", ["ddt_" + "a" * 32 + "Q", "Zdrk_" + "b" * 32])
-def test_an_api_key_holding_a_whole_box_secret_is_re_rolled_too(monkeypatch, bad):
+def test_an_api_key_holding_a_whole_box_secret_is_re_rolled_too(monkeypatch, tmp_path, bad):
     # "dbk_" itself keeps an API key from starting with ddt_/drk_; only a whole
-    # secret inside the random part could be read as one.
+    # secret inside the random part could be read as one. Goes through
+    # create_api_key so the call site itself is proven wired, not just the helper.
     rolls = iter([bad, CLEAN])
     monkeypatch.setattr(object_api_keys.secrets, "token_urlsafe", lambda _n: next(rolls))
-    token = object_secret_mentions.mint_bearer_token(
-        lambda: object_api_keys.TOKEN_PREFIX + object_api_keys.secrets.token_urlsafe(1))
+    _meta, token = object_api_keys.create_api_key("u1", "k", base_dir=tmp_path)
     assert token == object_api_keys.TOKEN_PREFIX + CLEAN
 
 
