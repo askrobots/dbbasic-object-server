@@ -13822,13 +13822,20 @@ def _upsert_user_pref(user_id: str, key: str, value: str, fence=None) -> dict[st
     ``user_id`` must come from the session-derived subject, never from
     client input -- this is the only thing that keeps prefs owner-scoped.
     """
-    existing = _find_user_pref(user_id, key, fence)
+    refused = "A required condition refuses this preference row. Nothing was written."
+    # The caller's row for this key, fenced or not: a row a require fences
+    # the caller out of must refuse the write, not be shadowed by a second
+    # row for the same key.
+    existing = _find_user_pref(user_id, key)
+    if existing is not None and fence is not None and not fence(
+            USER_PREFS_COLLECTION, [existing], object_permissions.UPDATE):
+        raise object_records.RowRefusedError(refused)
     # The row as it would be stored, through the same fence: a require the
     # caller's own preference row does not meet refuses the write
     # (object_records.RowRefusedError, answered 403), and nothing is written.
+    action = object_permissions.CREATE if existing is None else object_permissions.UPDATE
     row_check = None if fence is None else (
-        lambda row: None if fence(USER_PREFS_COLLECTION, [row]) else
-        "A required condition refuses this preference row. Nothing was written.")
+        lambda row: None if fence(USER_PREFS_COLLECTION, [row], action) else refused)
     if existing is not None:
         # write-path: the caller's own preference row, keyed by the session's identity
         return object_records.update_collection_record(

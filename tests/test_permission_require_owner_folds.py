@@ -128,6 +128,25 @@ def _tm(make_site):
     return site
 
 
+def test_preferences_answer_only_through_the_callers_fence(make_site):
+    site = make_site("app-settings")
+    zed = site.user("zed")
+    for pref_id, key in (("u-ok", "theme"), ("u-fenced", "secret")):
+        site.create("user_prefs", {"id": pref_id, "owner_id": "zed", "key": key, "value": "v"})
+    _add_rules(site, _require("registered", ["read", "create", "update"], "user_prefs",
+                              {"key": "theme"}))
+    assert _json(site.call("/prefs", headers=zed))["prefs"] == {"theme": "v"}
+    assert site.call("/prefs/secret", headers=zed).status == 404
+    # a fenced row is refused, not shadowed by a second row for the same key
+    changed = site.call("/prefs/secret", method="PUT", headers=zed, payload={"value": "w"})
+    assert changed.status == 403, changed.body[:200]
+    created = site.call("/prefs/other", method="PUT", headers=zed, payload={"value": "w"})
+    assert created.status == 403, created.body[:200]
+    assert sorted((r["key"], r["value"]) for r in site.rows("user_prefs")) == [
+        ("secret", "v"), ("theme", "v")]
+    assert site.call("/prefs/theme", method="PUT", headers=zed, payload={"value": "w"}).status == 200
+
+
 @pytest.mark.parametrize("actions", [["read", "update"], ["update"]])
 def test_a_managers_role_only_invoice_run_bills_only_rows_inside_their_require(make_site, actions):
     site = _tm(make_site)
