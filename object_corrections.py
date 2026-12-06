@@ -673,7 +673,7 @@ def role_grants(access: Any, action: str, *, object_id: str | None = None,
     """Does a ROLE grant (or admin) allow the caller ``action`` here?
 
     The question staff_refusal asks, for any action: only the installed
-    rules whose principal is a role, plus every deny, under role-based
+    rules whose principal is a role, plus every deny and require, under role-based
     mode. A registered or public grant, an owner-row grant and the owner
     fallback do not count, so "this cashier owns the row" never reads as
     "this cashier holds the role that may act on every row". Signed-out
@@ -692,7 +692,7 @@ def role_grants(access: Any, action: str, *, object_id: str | None = None,
     by_role = dataclasses.replace(
         policy, access_mode="role_based",
         rules=tuple(rule for rule in policy.rules
-                    if rule.effect == "deny" or rule.principal.startswith("role:"))
+                    if rule.effect in ("deny", "require") or rule.principal.startswith("role:"))
         + (no_fallback,))
     try:
         decision = object_permissions.check_permission(
@@ -704,7 +704,8 @@ def role_grants(access: Any, action: str, *, object_id: str | None = None,
 
 
 def denied_by_rule(access: Any, action: str, collection: str, record: Mapping[str, Any]) -> bool:
-    """Does an explicit deny rule refuse the caller ``action`` on this record?
+    """Does an explicit deny rule (or a require the record does not meet)
+    refuse the caller ``action`` on this record?
 
     For a role-granted action that reads a record under its own authority
     rather than as the caller: the caller's grants do not decide, but a
@@ -718,9 +719,11 @@ def denied_by_rule(access: Any, action: str, collection: str, record: Mapping[st
     policy = getattr(access, "policy", None)
     if policy is None:
         return True
+    # The restrictive rules: denies, and require rules (a row outside a
+    # require's fence is refused to the caller as surely as a denied one).
     denies_only = dataclasses.replace(
         policy, access_mode="public",
-        rules=tuple(rule for rule in policy.rules if rule.effect == "deny"))
+        rules=tuple(rule for rule in policy.rules if rule.effect in ("deny", "require")))
     try:
         decision = object_permissions.check_permission(
             access.subject, action, policy=denies_only, collection=collection, record=record)

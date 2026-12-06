@@ -2039,7 +2039,8 @@ def check_create_on_behalf(
     only when owner_id is not the caller. Allowed for an admin role, or when
     an active allow rule with `on_behalf: true` covers create on this
     collection for this subject and its row filter matches the record as
-    sent; an explicit deny that matches still refuses. Anything else is a
+    sent; an explicit deny that matches, or a require the record does not
+    meet, still refuses. Anything else is a
     refusal: without a policy there is nobody to grant it (fail closed).
     """
     actor = subject or PermissionSubject.anonymous()
@@ -2055,6 +2056,12 @@ def check_create_on_behalf(
     )
     if explicit_deny is not None:
         return PermissionDecision.deny(explicit_deny.reason or "explicit deny")
+    unmet = _failing_require(
+        _require_rules(policy.rules), actor, roles, CREATE,
+        collection=collection, object_id=None, record=record, now=checked_at,
+    )
+    if unmet is not None:
+        return PermissionDecision.deny(unmet.reason or _REQUIRE_UNMET)
     grant = _matching_rule(
         (rule for rule in policy.rules if rule.on_behalf), actor, roles, CREATE,
         collection=collection, object_id=None, record=record, effect="allow", now=checked_at,
@@ -2235,10 +2242,10 @@ def subject_reads_every_row(
     viewer, so it may only reach someone the rows themselves could reach).
 
     Fail closed: anything this cannot prove is False. Concretely, in the
-    engine's own order: yes for an admin role; no when any deny that applies
-    to the subject could refuse a row (unfiltered, filtered, or for the
-    `owner` principal -- the collection-level question skips the last two,
-    see _matching_rule, so they are looked for here); yes when the access
+    engine's own order: yes for an admin role; no when any deny or require
+    that applies to the subject could refuse a row (unfiltered, filtered, or
+    for the `owner` principal -- the collection-level question skips the
+    last two, see _matching_rule, so they are looked for here); yes when the access
     mode allows the read with no rule; yes when some active allow rule that
     applies grants the read with no row filter and no field restriction --
     ANY such rule, not the first matching one, since a manager usually also
@@ -2258,7 +2265,10 @@ def subject_reads_every_row(
                 and _resource_matches(rule, collection=collection, object_id=None))
 
     for rule in policy.rules:
-        if rule.effect == "deny" and applies(rule) and (
+        # A require that applies to the subject may refuse a row as surely
+        # as a filtered deny: whatever its filter, some row can fail it (a
+        # blank field always does), so a number over all rows is not theirs.
+        if rule.effect in ("deny", "require") and applies(rule) and (
                 rule.principal == "owner"
                 or _principal_matches(rule.principal, actor, roles, record=None)):
             return False
