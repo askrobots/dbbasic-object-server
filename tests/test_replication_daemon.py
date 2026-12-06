@@ -23,6 +23,7 @@ Two boxes in one process, as tests/test_replication_follower.py runs them
 from __future__ import annotations
 
 import json
+import sys
 import time
 
 import pytest
@@ -489,7 +490,12 @@ def test_the_banner_line_on_held_reactions_never_stops_the_daemon(tmp_path, monk
     assert "unreadable (disk gone)" in object_daemon.held_reactions_banner(tmp_path)
 
 
-def test_main_prints_the_held_reactions_line():
-    import inspect
-
-    assert "print(held_reactions_banner(base_dir))" in inspect.getsource(object_daemon.main)
+def test_main_prints_the_held_reactions_line(tmp_path, monkeypatch, capsys):
+    """The real main, with its loop switched off, prints the line: a banner
+    function nobody calls would pass the tests above and show an operator
+    nothing."""
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["object_daemon.py"])
+    monkeypatch.setattr(object_daemon, "_running", False)
+    object_daemon.main()
+    assert "Held reactions: none" in capsys.readouterr().out

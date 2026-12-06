@@ -741,3 +741,36 @@ def test_the_command_line_restore_is_unchanged_with_replication_off(tmp_path):
                                "--data-dir", str(data), "--overwrite", "--prune-extra", "--yes"])
     assert code == 0
     assert not (objects / "added_since.py").exists()
+
+
+@pytest.mark.parametrize("state_text, why", [
+    ('{"role": "follower", "epoch": 2}', "a follower"),
+    ('{garbage', "an unreadable state"),
+    ('{"role": "primary", "epoch": 3, "newer_primary_seen": {"primary": "https://new.example", "epoch": 4}}',
+     "a primary held by a newer one"),
+])
+def test_the_command_line_restore_refuses_whole_on_any_box_the_http_route_refuses(
+        tmp_path, capsys, state_text, why):
+    """The HTTP route and the command line share one predicate
+    (object_replication.not_primary_here). The command line once refused only
+    the fenced role, so a follower or an unreadable state still pruned files."""
+    import object_backup
+
+    objects, data = tmp_path / "objects", tmp_path / "data"
+    objects.mkdir()
+    data.mkdir()
+    (objects / "kept.py").write_text("# in the backup\n")
+    archive = tmp_path / "b.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=objects, data_dir=data)
+    (objects / "extra.py").write_text("# not in the backup\n")
+    (objects / "kept.py").write_text("# edited since\n")
+    state = data / "replication" / "state.json"
+    state.parent.mkdir()
+    state.write_text(state_text)
+    before = _tree(objects, data)
+    code = object_backup.main(["restore", str(archive), "--objects-dir", str(objects),
+                               "--data-dir", str(data), "--overwrite", "--prune-extra", "--yes"])
+    out = capsys.readouterr().out
+    assert code != 0, why
+    assert journal.RESTORE_NOT_PRIMARY_MESSAGE in out, why
+    assert _tree(objects, data) == before, why

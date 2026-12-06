@@ -175,7 +175,8 @@ def with_install_state(
     mean by it: the package has a recorded baseline under package_baselines,
     the only record of an install, and the baseline names the version
     installed (which can differ from the version the catalog now offers). One
-    directory read answers for every package; nothing per package is scanned.
+    pass over the baseline directory answers for every package (each baseline
+    file is parsed once); no package's files or objects are scanned.
     """
     baselines = object_package_baselines.list_baselines(base_dir=base_dir)
     out = []

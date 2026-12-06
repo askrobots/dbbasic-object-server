@@ -1102,13 +1102,35 @@ def _load_state(base_dir: Path | str, view: _View, *, create: bool) -> dict[str,
             state = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise JournalCorruptError(f"replication/state.json cannot be read: {exc}") from exc
-    if (not isinstance(state, dict) or state.get("role") not in VALID_ROLES
-            or not isinstance(state.get("epoch"), int) or state["epoch"] < 1
-            or not isinstance(state.get("epoch_started_after_seq"), int)):
+    if not _state_is_valid(state):
         raise JournalCorruptError("replication/state.json does not hold a role and an epoch")
     view.state_sig = sig
     view.state = state
     view.journal_id = state.get("journal_id") if isinstance(state.get("journal_id"), str) else None
+    return state
+
+
+def _state_is_valid(state: Any) -> bool:
+    return (isinstance(state, dict) and state.get("role") in VALID_ROLES
+            and isinstance(state.get("epoch"), int) and state["epoch"] >= 1
+            and isinstance(state.get("epoch_started_after_seq"), int))
+
+
+def peek_state(base_dir: Path | str) -> dict[str, Any] | None:
+    """state.json as it is, read-only: no lock, no lock file made, nothing
+    reported. None when there is no file. Raises JournalCorruptError when it
+    cannot be read or does not hold a role and an epoch (the same test
+    read_state applies). For a caller that must change nothing, such as the
+    command-line restore's refusal."""
+    path = replication_dir(base_dir) / STATE_FILE
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise JournalCorruptError(f"replication/state.json cannot be read: {exc}") from exc
+    if not _state_is_valid(state):
+        raise JournalCorruptError("replication/state.json does not hold a role and an epoch")
     return state
 
 

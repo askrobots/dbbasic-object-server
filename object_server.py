@@ -13205,8 +13205,7 @@ def _replication_not_primary_here() -> bool:
     (fenced, or a follower whose environment does not say so)."""
     if not object_replication_journal.enabled():
         return False
-    return (object_replication.stored_role(_data_dir()) not in (None, "primary")
-            or object_replication.held_for_newer_primary(_data_dir()))
+    return object_replication.not_primary_here(_data_dir()) is not None
 
 
 def _follower_refusal(what: str) -> dict[str, Any]:

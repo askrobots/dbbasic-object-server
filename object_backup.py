@@ -950,16 +950,27 @@ def _utc_timestamp() -> str:
 
 
 def _refuse_restore_on_fenced_box(data_dir: Path) -> None:
-    """A fenced box (another box is the primary now) takes no restore from
-    the command line, the same refusal the HTTP route gives. Before this the
-    guard refused only what touched a replicated records file, so a restore
-    that changed none of them still pruned the box's other files while its
-    writes belonged on the new primary. Checked before any file is read or
-    changed; no state file (replication never ran here) is no refusal."""
+    """A box that is not the primary (fenced, a follower, a primary held by a
+    newer one, or a state file that cannot be read) takes no restore from the
+    command line, the same refusal the HTTP route gives, from the same
+    predicate (object_replication.not_primary_here). Before this the guard
+    refused only what touched a replicated records file, so a restore that
+    changed none of them still pruned the box's other files while its writes
+    belonged on the new primary. Checked before any file is read or changed;
+    no state file (replication never ran here) is no refusal, and it is read
+    even when replication is switched off, so a stale fenced state still
+    blocks."""
     import object_replication
 
-    if object_replication.stored_role(data_dir) == object_replication_journal.ROLE_FENCED:
-        raise BackupRestoreError(object_replication_journal.RESTORE_NOT_PRIMARY_MESSAGE)
+    why = object_replication.not_primary_here(data_dir)
+    if why is None:
+        return
+    if why == "unreadable":
+        raise BackupRestoreError(
+            f"{object_replication_journal.RESTORE_NOT_PRIMARY_MESSAGE} "
+            "(replication/state.json cannot be read, so whether this box is the primary "
+            "cannot be told; fix that file first)")
+    raise BackupRestoreError(object_replication_journal.RESTORE_NOT_PRIMARY_MESSAGE)
 
 
 def main(argv: list[str] | None = None) -> int:
