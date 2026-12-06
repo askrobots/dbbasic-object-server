@@ -87,7 +87,7 @@ A real fragment, from the fixed-asset app's `asset_disposals` collection:
 ```
 
 Two sentences of JSON replace a hook, a test of the hook and the bug where
-one writer forgot to call it. JSON Schema files for DRON 0.2 live in
+one writer forgot to call it. JSON Schema files for DRON 0.3 live in
 [`dron/`](dron/), held to the loaders by a test. Full definition and the row-
 filter language: [`docs/dron.md`](docs/dron.md). Where each kind of rule goes
 when it cannot be declared: [`docs/business-logic-patterns.md`](docs/business-logic-patterns.md).

@@ -40,7 +40,7 @@ MANIFEST_FILE = "dbbasic-package.json"
 # The DRON this server reads (docs/dron.md, "Versioning"): a manifest's
 # optional `dron` key may name this version or an earlier minor of the same
 # major. Raise it with every change to the files in dron/.
-DRON_VERSION = "0.2"
+DRON_VERSION = "0.3"
 _DRON_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 PACKAGE_MIGRATIONS_DIR = "package_migrations"
 
@@ -2921,16 +2921,10 @@ def _apply_permission_retractions(
         base_dir=base_dir,
     )
     if any(entry["action"] != "keep" for entry in entries):
-        object_permission_store.save_policy(
-            object_permissions.PermissionPolicy(
-                access_mode=policy.access_mode,
-                rules=remaining,
-                roles=policy.roles,
-                user_roles=policy.user_roles,
-                admin_roles=policy.admin_roles,
-            ),
-            base_dir=base_dir,
-        )
+        # replace(), not a policy built field by field: every other key
+        # (`combining` included) is the operator's, and an install that
+        # rebuilt the policy without it would switch a box back to legacy.
+        object_permission_store.save_policy(replace(policy, rules=remaining), base_dir=base_dir)
     return [{**entry, "status": _RETRACTION_STATUS[entry["action"]]} for entry in entries]
 
 
@@ -3072,13 +3066,9 @@ def _merge_permission_rules(
         existing_keys.add(_rule_merge_key(rule))
 
     if added:
-        merged = object_permissions.PermissionPolicy(
-            access_mode=policy.access_mode,
-            rules=tuple(policy.rules) + tuple(added),
-            roles=policy.roles,
-            user_roles=policy.user_roles,
-            admin_roles=policy.admin_roles,
-        )
+        # replace(): keeps every key of the policy but its rules (see the
+        # retraction save above; `combining` must survive an install).
+        merged = replace(policy, rules=tuple(policy.rules) + tuple(added))
         object_permission_store.save_policy(merged, base_dir=base_dir)
 
     return len(rules), len(added)

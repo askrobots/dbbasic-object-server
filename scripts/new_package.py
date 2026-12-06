@@ -49,7 +49,7 @@ def files_for(package_id: str, collection: str) -> dict[str, str]:
     """Relative path -> file text, for the whole package."""
     title = collection.replace("_", " ").title()
     manifest = {
-        "dron": "0.2",
+        "dron": "0.3",
         "id": package_id,
         "name": title,
         "version": "0.1.0",

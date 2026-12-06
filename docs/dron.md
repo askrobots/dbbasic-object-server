@@ -1,6 +1,6 @@
 # DRON: Data Rules Object Notation
 
-**Version 0.2.** DRON is a portable description of an application's data and
+**Version 0.3.** DRON is a portable description of an application's data and
 the rules over it. This repository's Python server is the first engine that
 reads it; the description does not mention Python, and a second engine that
 reads the same files and refuses the same writes is the test of whether the
@@ -29,7 +29,7 @@ built. They are data a box sends, not declarations. `dron/dron-document.schema.j
 describes the envelope and the body of each document kind as far as
 `object_exchange.validate_envelope` checks them; the engine stays the
 authority, and what needs computation is the engine's alone (see "Known gaps
-in 0.2").
+in 0.3").
 
 ## What is in it, and what is not
 
@@ -159,7 +159,7 @@ schemas/widgets.json: widgets: field 'code' validation: pattern '(?i)[a-z]+' is 
 A schema already on a box (an operator's own, or one saved through the schema
 API) is not refused. If its pattern is in the dialect it has the meaning
 above; if not, it is matched with Python's `re` as it always was, and nothing
-reports it (see "Known gaps in 0.2").
+reports it (see "Known gaps in 0.3").
 
 `tests/test_dron_regex.py` holds the table of patterns with the verdict for
 each, and compares the engine with ECMAScript on every allowed pattern (the
@@ -215,7 +215,7 @@ pinned by a test.
 
 ## Versioning
 
-This is DRON 0.2. A version is `MAJOR.MINOR`, and the two parts promise
+This is DRON 0.3. A version is `MAJOR.MINOR`, and the two parts promise
 different things:
 
 - **A minor version only adds**: a key, a choice, an operator or a
@@ -229,7 +229,7 @@ different things:
   older or newer: the same file could mean something else.
 
 A package names the version it was written for in its manifest,
-`"dron": "0.2"` (`dron/dron-package.schema.json`; the scaffold,
+`"dron": "0.3"` (`dron/dron-package.schema.json`; the scaffold,
 `scripts/new_package.py`, writes it). The check is made when a package is
 installed or upgraded, and in a dry run, before anything is written: a value
 that is not `"MAJOR.MINOR"` text, another major, or a later minor than the
@@ -274,15 +274,25 @@ field its `permissions` make `read` for them, in that create only). The deployme
 envelope have schemas (`dron/dron-policy.schema.json`,
 `dron/dron-document.schema.json`; description only: no engine behaviour
 changed). Likewise, the manifest values listed
-under "Known gaps in 0.2" as refused at install (a null section, an attention
+under "Known gaps in 0.3" as refused at install (a null section, an attention
 `severity` or where-operator of the wrong kind, and so on) were read as absent
 or as a default before; they are refused now, and no shipped manifest used
 one. The engine's version is `object_packages.DRON_VERSION`. Each
-schema file says "DRON 0.2" in its description; raise it there, in
+schema file says "DRON 0.3" in its description; raise it there, in
 `DRON_VERSION`, in the scaffold and on this page in the same commit as any
 change to the files in `dron/`, and say here what the change means.
 
-## Known gaps in 0.2
+0.3 adds to the deployment policy the key `combining`, how its rules combine
+(owner decision A1). `legacy` is the only value 0.3 defines, and leaving the
+key out means the same, so every policy written before 0.3 means what it
+meant. `dron-1` (field lists combined by union, the highest schema field level
+unless one says `hidden`, no implicit owner fallback) is reserved for a later
+version: a save naming it is refused with a 400 that says it is not available
+yet, and a stored file naming it cannot be read, so the box fails closed
+(503) rather than deciding it as `legacy`. A restore whose policy changes the
+key in either direction reports it as a loosening that needs confirming.
+
+## Known gaps in 0.3
 
 Where the Python loaders are laxer than the schema, the schema is the intended
 definition and the loader is the thing to tighten.

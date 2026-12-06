@@ -71,6 +71,30 @@ ADMIN_ACTIONS = frozenset(
 ACCESS_MODES = frozenset({"public", "password", "registered", "subscription", "role_based", "private"})
 RULE_EFFECTS = frozenset({"allow", "deny"})
 
+# How a policy's rules combine (DRON decision A1, AskRobots 7ff96d81): a
+# per-policy switch, `"combining": "legacy" | "dron-1"`. A policy without
+# the key is `legacy` -- every box that existed before the switch -- so an
+# upgrade changes nothing, and an operator switches deliberately.
+#
+# `legacy` is the engine as it stands. `dron-1` will be the combining rule
+# of AskRobots 56d98efe (field lists combine by union, the highest schema
+# field level wins unless one says hidden, no implicit owner fallback); it
+# is NOT built. So `dron-1` is refused at save and makes a stored policy
+# unreadable (fail closed: 503, as for any policy the engine cannot read),
+# rather than being accepted and quietly decided as `legacy`, which would
+# tell an operator they had switched when nothing had changed -- and since
+# dron-1 also takes the owner fallback away, deciding a dron-1 policy as
+# legacy would grant owners what the operator meant to remove.
+COMBINING_LEGACY = "legacy"
+COMBINING_DRON_1 = "dron-1"
+COMBINING_MODES = (COMBINING_LEGACY, COMBINING_DRON_1)
+COMBINING_AVAILABLE = (COMBINING_LEGACY,)
+_COMBINING_NOT_BUILT = (
+    "combining 'dron-1' is not available on this server yet: its rules (field lists combined "
+    "by union, schema field levels, no implicit owner fallback) are not built, and a policy "
+    "that says dron-1 must not be decided as legacy; leave the key out or write 'legacy'"
+)
+
 
 @dataclass(frozen=True)
 class PermissionSubject:
@@ -237,6 +261,11 @@ class PermissionPolicy:
 
     ``roles`` names broad roles such as ``admin`` or ``sales``. ``user_roles``
     assigns users to roles. ``rules`` contains grants and explicit denies.
+
+    ``combining`` is the policy's ``combining`` key as written: None when
+    the file has none, which means ``legacy`` (``combining_mode``). It is
+    kept as written so a policy round-trips: a file that never had the key
+    is saved without it.
     """
 
     access_mode: str = "role_based"
@@ -244,6 +273,14 @@ class PermissionPolicy:
     user_roles: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     rules: tuple[PermissionRule, ...] = ()
     admin_roles: tuple[str, ...] = ("admin", "superuser")
+    combining: str | None = None
+
+
+def combining_mode(policy: PermissionPolicy | None) -> str:
+    """How ``policy``'s rules combine: ``legacy`` unless it says otherwise."""
+    if policy is None or policy.combining is None:
+        return COMBINING_LEGACY
+    return policy.combining
 
 
 @dataclass(frozen=True)
@@ -392,6 +429,9 @@ class PermissionTrace:
     http_status: int
     fields: tuple[str, ...] | None
     denied_fields: tuple[str, ...]
+    # How the policy's rules combined (combining_mode): today always
+    # "legacy", the only mode this engine decides.
+    combining: str = COMBINING_LEGACY
 
 
 class PermissionEvaluation(NamedTuple):
@@ -500,6 +540,7 @@ def evaluate_permission(
         http_status=decision.http_status,
         fields=tuple(sorted(decision.fields)) if decision.fields is not None else None,
         denied_fields=tuple(sorted(decision.denied_fields)),
+        combining=combining_mode(policy),
     ))
 
 
@@ -520,6 +561,11 @@ def _evaluate(
     normalized_action = action.lower()
     explicit_policy = policy is not None
     active_policy = policy or PermissionPolicy(access_mode="public")
+    if active_policy.combining is not None and active_policy.combining not in COMBINING_AVAILABLE:
+        # policy_from_dict never builds one; a policy built in code could.
+        # Deciding it as legacy would not be what it says (fail closed).
+        raise ValueError(_COMBINING_NOT_BUILT if active_policy.combining == COMBINING_DRON_1
+                         else f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
     roles = _subject_roles(actor, active_policy)
     checked_at = now or datetime.now(timezone.utc)
 
@@ -697,6 +743,7 @@ def trace_to_dict(trace: PermissionTrace) -> dict[str, Any]:
         "http_status": trace.http_status,
         "fields": list(trace.fields) if trace.fields is not None else None,
         "denied_fields": list(trace.denied_fields),
+        "combining": trace.combining,
         "steps": [
             {
                 "step": step.step,
@@ -997,7 +1044,7 @@ def _check_filter_condition(condition: Mapping[str, Any], *, where: str) -> None
 #     object_permission_store.load_policy). Deny rules are never touched; the
 #     deny side is the owner's open decision (docs/dron.md).
 
-POLICY_KEYS = frozenset({"$schema", "access_mode", "roles", "user_roles", "admin_roles", "rules"})
+POLICY_KEYS = frozenset({"$schema", "access_mode", "combining", "roles", "user_roles", "admin_roles", "rules"})
 
 # Keys that NARROW an allow rule: dropping one (a misspelling the engine
 # ignores) makes the allow apply more widely than written. What it then does:
@@ -1080,6 +1127,14 @@ def _policy_key_problems(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
         hint = did_you_mean(mode, ACCESS_MODES) if isinstance(mode, str) and mode else ""
         problems.append(("access_mode", f"access_mode {mode!r} is not one of "
                                         f"{', '.join(sorted(ACCESS_MODES))}{hint}"))
+    if "combining" in payload:
+        combining = payload["combining"]
+        if combining == COMBINING_DRON_1:
+            problems.append(("combining", _COMBINING_NOT_BUILT))
+        elif combining not in COMBINING_AVAILABLE:
+            hint = did_you_mean(combining, COMBINING_MODES) if isinstance(combining, str) and combining else ""
+            problems.append(("combining", f"combining {combining!r} is not one of "
+                                          f"{', '.join(COMBINING_MODES)}{hint}"))
     roles = payload.get("roles", {})
     if not isinstance(roles, Mapping) or not all(
         isinstance(name, str) and name and isinstance(meta, Mapping) for name, meta in roles.items()
@@ -1895,12 +1950,22 @@ def policy_from_dict(payload: Mapping[str, Any]) -> PermissionPolicy:
         raise ValueError("Permission policy rules must be a list")
     rules = tuple(rule_from_dict(rule) for rule in rules_payload)
 
+    combining = payload.get("combining")
+    if combining is not None and combining not in COMBINING_AVAILABLE:
+        # Not read loosely, unlike most of a stored file: a mode the engine
+        # does not decide cannot be decided as another one (see
+        # COMBINING_LEGACY). Raising makes the policy invalid: callers fail
+        # closed (503), as for an unknown access_mode.
+        raise ValueError(_COMBINING_NOT_BUILT if combining == COMBINING_DRON_1
+                         else f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
+
     return PermissionPolicy(
         access_mode=access_mode,
         roles=roles,
         user_roles=user_roles,
         rules=rules,
         admin_roles=_string_tuple(payload.get("admin_roles", ("admin", "superuser")), "admin_roles"),
+        combining=combining,
     )
 
 
@@ -1962,8 +2027,11 @@ def wide_rule_reason(rule: PermissionRule) -> str | None:
 
 
 def policy_to_dict(policy: PermissionPolicy) -> dict[str, Any]:
-    """Return a JSON-compatible policy."""
-    return {
+    """Return a JSON-compatible policy.
+
+    ``combining`` is written only when the policy holds the key, so a file
+    that never had it is saved byte for byte as before."""
+    payload: dict[str, Any] = {
         "access_mode": policy.access_mode,
         "roles": {role: dict(metadata) for role, metadata in sorted(policy.roles.items())},
         "user_roles": {
@@ -1973,6 +2041,9 @@ def policy_to_dict(policy: PermissionPolicy) -> dict[str, Any]:
         "rules": [rule_to_dict(rule) for rule in policy.rules],
         "admin_roles": list(policy.admin_roles),
     }
+    if policy.combining is not None:
+        payload["combining"] = policy.combining
+    return payload
 
 
 def decision_to_dict(decision: PermissionDecision) -> dict[str, Any]:

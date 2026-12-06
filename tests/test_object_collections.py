@@ -92,6 +92,7 @@ def test_list_collections_derives_summaries_from_sources_state_logs_files_and_po
         "kinds": {"system": 2},
         "permission": {
             "access_mode": "role_based",
+            "combining": "legacy",
             "rule_count": 2,
             "allow_count": 1,
             "deny_count": 1,
@@ -212,6 +213,7 @@ def test_permission_only_collection_is_listed(tmp_path):
             "kinds": {},
             "permission": {
                 "access_mode": "role_based",
+                "combining": "legacy",
                 "rule_count": 1,
                 "allow_count": 1,
                 "deny_count": 0,
@@ -242,6 +244,7 @@ def test_record_only_collection_is_listed(tmp_path):
             "kinds": {},
             "permission": {
                 "access_mode": "role_based",
+                "combining": "legacy",
                 "rule_count": 0,
                 "allow_count": 0,
                 "deny_count": 0,

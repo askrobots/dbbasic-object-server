@@ -115,6 +115,10 @@ def _to_frozen_policy(policy: PermissionPolicy | None):
     # be left at its default on the frozen side and hide a difference; the
     # frozen class must have the same fields, or construction fails loudly.
     values = {f.name: getattr(policy, f.name) for f in dataclasses.fields(policy)}
+    # `combining` (DRON A1) came after f88e2cc. Only a policy without it is
+    # the frozen engine's to judge: absent is legacy, which is what the
+    # frozen engine is. Anything else fails here, loudly, as a new field would.
+    assert values.pop("combining") is None, "the frozen engine judges only policies without combining"
     values["rules"] = tuple(_same_fields(frozen.PermissionRule, rule) for rule in policy.rules)
     converted = frozen.PermissionPolicy(**values)
     _FROZEN_POLICIES[id(policy)] = (policy, converted)

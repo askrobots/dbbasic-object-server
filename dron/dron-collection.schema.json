@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DRON collection",
-  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. A DRON collection is one table of records: its fields and types, what a valid record looks like, which states a record may move between, what freezes it, what must be unique, and how it is listed, searched and shown. It states facts about data; it has no loops, functions or wiring. This file validates one packages/<id>/schemas/<collection>.json. DRON 0.2.",
+  "description": "DRON (Data Rules Object Notation) is a portable, declarative description of an application's data and the rules over it. A DRON collection is one table of records: its fields and types, what a valid record looks like, which states a record may move between, what freezes it, what must be unique, and how it is listed, searched and shown. It states facts about data; it has no loops, functions or wiring. This file validates one packages/<id>/schemas/<collection>.json. DRON 0.3.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -206,7 +206,7 @@
       "type": "object"
     },
     "validation": {
-      "description": "Reserved for collection-level validation declarations. Kept and passed through, not interpreted by DRON 0.2.",
+      "description": "Reserved for collection-level validation declarations. Kept and passed through, not interpreted by DRON 0.3.",
       "type": "object"
     },
     "permissions": {
@@ -489,7 +489,7 @@
           "type": "object"
         },
         "formula": {
-          "description": "For type computed: a small arithmetic expression over this record's other fields, stored on every write of the record. Grammar: numbers, \"strings\", field names, + - * / and parentheses; + adds two numbers or joins text. A broken formula stores blank and never fails the write. This is DRON 0.2's single expression form; money must not be derived by formula (a fold must not replace a value it cannot reproduce). Example: \"first_name + \\\" \\\" + last_name\".",
+          "description": "For type computed: a small arithmetic expression over this record's other fields, stored on every write of the record. Grammar: numbers, \"strings\", field names, + - * / and parentheses; + adds two numbers or joins text. A broken formula stores blank and never fails the write. This is DRON 0.3's single expression form; money must not be derived by formula (a fold must not replace a value it cannot reproduce). Example: \"first_name + \\\" \\\" + last_name\".",
           "type": "string",
           "pattern": "\\S"
         },

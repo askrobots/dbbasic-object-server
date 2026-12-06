@@ -364,6 +364,7 @@ def _permission_summary(
     principals = sorted({rule.principal for rule in rules})
     return {
         "access_mode": policy.access_mode,
+        "combining": object_permissions.combining_mode(policy),
         "rule_count": len(rules),
         "allow_count": sum(1 for rule in rules if rule.effect == "allow"),
         "deny_count": sum(1 for rule in rules if rule.effect == "deny"),

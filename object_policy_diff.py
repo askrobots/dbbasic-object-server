@@ -6,8 +6,9 @@ loses it, a field hidden since becomes editable again. Nobody should apply
 that without seeing it. This module computes, for a runtime backup and a
 live data directory, what the restore would change in who may do what:
 
-- ``data/permissions/policy.json``: access mode, admin roles, user roles,
-  role metadata and the rules (added, removed, changed, reordered). A
+- ``data/permissions/policy.json``: access mode, rule combining, admin
+  roles, user roles, role metadata and the rules (added, removed, changed,
+  reordered). A
   missing file is the server's default policy, exactly as load_policy
   reads it, because a package restore prunes a policy the snapshot did
   not have.
@@ -229,6 +230,19 @@ def compute_policy_diff(
             TIGHTENS if to_mode == "role_based" else LOOSENS,
             f"access mode {current['access_mode']} -> {to_mode}",
             before=current["access_mode"], after=to_mode,
+        ))
+
+    # How the rules combine (object_permissions.combining_mode). Every change
+    # of mode counts as loosening, whichever way it goes: a mode decides how
+    # every rule is read, so no direction can be proven only to narrow (the
+    # planned dron-1 both widens field lists and removes the owner fallback).
+    before_mode = current.get("combining") or object_permissions.COMBINING_LEGACY
+    after_mode = snapshot.get("combining") or object_permissions.COMBINING_LEGACY
+    if before_mode != after_mode:
+        changes.append(_change(
+            "combining", LOOSENS,
+            f"rule combining {before_mode} -> {after_mode} (changes how every rule is read)",
+            before=before_mode, after=after_mode,
         ))
 
     for role in sorted(set(snapshot["admin_roles"]) - set(current["admin_roles"])):

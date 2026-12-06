@@ -105,6 +105,9 @@ def policy_status(*, base_dir: Path | str, with_findings: bool = False) -> dict[
         "valid": True,
         "policy_file_exists": policy_file_exists,
         "access_mode": policy.access_mode,
+        # How the rules combine (object_permissions.combining_mode): "legacy"
+        # unless the policy says otherwise.
+        "combining": object_permissions.combining_mode(policy),
         "rules_count": len(rules),
         "allow_rules": sum(1 for rule in rules if rule.effect == "allow"),
         "deny_rules": sum(1 for rule in rules if rule.effect == "deny"),
@@ -401,6 +404,7 @@ def _empty_policy_status(*, error: str, policy_file_exists: bool) -> dict[str, A
         "error": error,
         "policy_file_exists": policy_file_exists,
         "access_mode": None,
+        "combining": None,
         "rules_count": 0,
         "allow_rules": 0,
         "deny_rules": 0,

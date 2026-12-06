@@ -1204,7 +1204,7 @@ AGREE += [
     ("package: dron blank", "package", put("dron", ""), False, False),
 ]
 LOADER_ONLY += [
-    ("package: dron naming a later minor", "package", put("dron", "0.3"),
+    ("package: dron naming a later minor", "package", put("dron", "0.4"),
      "which versions this server reads is the engine's, not the schema's"),
     ("package: dron naming another major", "package", put("dron", "1.0"),
      "which versions this server reads is the engine's, not the schema's"),

@@ -62,7 +62,7 @@ invoices. Small enough to review, complete enough to install and use.
 
 ```json
 {
-  "dron": "0.2",
+  "dron": "0.3",
   "id": "contacts",
   "name": "Contacts",
   "version": "0.1.0",
@@ -106,7 +106,7 @@ Rules the server enforces:
   that is not `"MAJOR.MINOR"` text refuses the install (and the dry run)
   before anything is written, naming the version asked for and the version
   the server reads: `Package app-tickets dbbasic-package.json: the package
-  was written for DRON 0.3 and this server reads DRON 0.2, ...; upgrade the
+  was written for DRON 0.4 and this server reads DRON 0.3, ...; upgrade the
   server ...`. Leave it out and the package installs as it always did. The
   scaffold writes the server's version. See [dron.md](dron.md#versioning).
 - **A key DRON does not define refuses the install.** A misspelt section
