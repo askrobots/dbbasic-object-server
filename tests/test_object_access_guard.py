@@ -86,12 +86,32 @@ checked here mechanically, whatever the reason's wording:
    collection, row)``, an Access ask, or ``object_corrections.denied_by_rule
    (access, action, collection, row)`` -- except under the short checked
    list: ``admin-only``, ``public`` (reads only) and ``box configuration`` of
-   BOX_CONFIGURATION (reads only). A delete that undoes a create of the same
-   collection, made with a row check in the same file, also passes.
+   BOX_CONFIGURATION (reads only). A delete passes only when its function
+   asks ``access.refuse_if_fenced(collection, rows, "delete")`` first, or
+   under ``# access: rollback: <id> was created by this request`` where
+   <id> is what a create of that collection with a row check in the same
+   file wrote (a create elsewhere in the file no longer covers every delete).
 4. A create or update decided through object_access (rule 1) must pass the
    same ``row_check=``: its ``can("update", collection, stored_row)`` judged
    the row BEFORE the change, and the row after it must still be inside
    every fence.
+5. GATE EVIDENCE. A read that feeds a ceiling, limit, "already done" check,
+   capacity, number allocation or balance carries ``# access: gate evidence
+   (unfenced; refuses if any row is fenced)``: it may not be wrapped in
+   ``fenced`` / ``fenced_row``, and its top-level function must call
+   ``access.refuse_if_fenced`` on that collection. ``GATE_FUNCTIONS`` names
+   the gates found in review; none of them, nor a function of its file it
+   calls, may fence a read, and each must refuse.
+6. CLAIM CLEAR. An update under ``# access: claim clear (same row and field
+   this request claimed)`` writes literal fields that the same file writes
+   to that collection with a row check (the claim it undoes or settles).
+7. (rule 3's delete clause, above).
+8. NO SWALLOWING. A fence, require check or row check (directly, or through
+   a function of the same file that makes one) inside a ``try`` whose broad
+   handler (``Exception``, ``ValueError``, ``RuntimeError``, ...) comes
+   before any handler of ``object_access.MUST_ESCAPE`` fails, unless that
+   handler re-raises (a bare ``raise``, or ``if isinstance(exc,
+   object_access.MUST_ESCAPE): raise`` after compensating).
 
 ``test_every_public_record_function_is_classified`` fails when somebody adds
 a public function to ``object_records`` without saying whether it reads rows,
@@ -184,9 +204,28 @@ EXEMPT_RE = re.compile(r"#\s*access:\s*(?P<reason>\S.*?)\s*$")
 BOX_CONFIGURATION = frozenset({"app_settings", "feature_flags"})
 # The Access methods that apply a caller's require rules to a collection,
 # and where the collection sits among their positional arguments.
-FENCE = {"fenced": 0, "fenced_row": 0, "within_requires": 1}
+FENCE = {"fenced": 0, "fenced_row": 0, "within_requires": 1, "refuse_if_fenced": 0}
 FENCED_WRITES = frozenset({"create_collection_record", "update_collection_record"})
 MIN_REASON_WORDS = 2
+
+# Rule 5: a read whose rows a gate sums or counts (a ceiling, a limit, an
+# "already done" check, a capacity, a number allocation, a balance) carries
+# this reason, reads every row, and refuses when the caller's require rules
+# hide a relevant one (Access.refuse_if_fenced in the same function).
+GATE_EVIDENCE = "gate evidence (unfenced; refuses if any row is fenced)"
+# Rule 6: a system write that undoes or settles the very row and field this
+# request claimed (a claim marker, a spent approval) needs no row check of
+# its own; the guard checks the claim it undoes.
+CLAIM_CLEAR = "claim clear (same row and field this request claimed)"
+# Rule 7: a delete that takes back a row this request created names the id
+# it deletes: "# access: rollback: <id expression> was created by this request".
+ROLLBACK_RE = re.compile(r"^rollback:\s*(?P<expr>.+?)\s+was created by this request\b")
+# Exceptions an object must never swallow (object_access.MUST_ESCAPE): a
+# handler that catches one of these broader classes must re-raise them.
+SWALLOWING = frozenset({"Exception", "BaseException", "RuntimeError", "ValueError"})
+ESCAPING = frozenset({"MUST_ESCAPE", "PolicyUnreadableError", "EvidenceFencedError",
+                      "RowRefusedError"})
+CHECKS = frozenset({"fenced", "fenced_row", "within_requires", "row_check", "refuse_if_fenced"})
 
 HOW_TO_FIX = (
     "Ask the permission engine for this collection:\n"
@@ -371,11 +410,21 @@ class _Scan:
                 statement = parents[id(statement)]
             top = getattr(statement, "lineno", node.lineno)
             end = max(node.lineno, getattr(first, "end_lineno", None) or node.lineno)
+            enclosing = []
+            walker = node
+            while id(walker) in parents:
+                walker = parents[id(walker)]
+                if isinstance(walker, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    enclosing.append(walker)
             self.sites.append({
                 "function": function, "line": node.lineno, "key": key, "literal": literal,
                 "writes": function in WRITERS,
                 "window": (top, node.lineno, end),
                 "row_check": self._row_check_key(call),
+                "call": call,
+                # Innermost first; the last is the top-level function.
+                "enclosing": enclosing,
+                "wrapped_in": (parents.get(id(call)) if call is not None else None),
             })
 
     def exemption(self, site) -> str | None:
@@ -473,11 +522,120 @@ def _unfenced_exemption(reason: str, site) -> bool:
     return lowered.startswith("box configuration") and site["key"] in BOX_CONFIGURATION
 
 
+def _access_calls(scan: _Scan, node: ast.AST, methods) -> list[ast.Call]:
+    return [call for call in ast.walk(node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr in methods and scan._is_access(call.func.value)]
+
+
+def _gate_evidence_problem(site, scan: _Scan) -> str | None:
+    """Rule 5: the marked read is not fenced, and its top-level function
+    refuses when a relevant row is fenced from the caller."""
+    if site["writes"]:
+        return "gate evidence is a read; a write needs its own reason"
+    wrapped = site["wrapped_in"]
+    if (isinstance(wrapped, ast.Call) and isinstance(wrapped.func, ast.Attribute)
+            and wrapped.func.attr in ("fenced", "fenced_row") and scan._is_access(wrapped.func.value)):
+        return ("gate evidence must be read whole: a fenced read lets a require rule shrink "
+                "what the gate sums (refuse with access.refuse_if_fenced instead)")
+    if not site["enclosing"]:
+        return "gate evidence must be read inside a function that refuses"
+    top = site["enclosing"][-1]
+    refusals = _access_calls(scan, top, {"refuse_if_fenced"})
+    if not refusals:
+        return (f"no access.refuse_if_fenced in {top.name}: a gate whose evidence a require rule "
+                f"hides must refuse, not decide on part of it")
+    if site["literal"]:
+        keys = {_collection_key(call.args[0] if call.args else None, scan.constants)[0]
+                for call in refusals}
+        if site["key"] not in keys and not any(
+                not _collection_key(call.args[0] if call.args else None, scan.constants)[1]
+                for call in refusals):
+            return f"{top.name} never refuses on {site['key']!r}"
+    return None
+
+
+def _claim_clear_problem(site, scan: _Scan) -> str | None:
+    """Rule 6: an update of a literal collection, with a literal set of
+    fields, that this file also writes WITH a row check (the claim)."""
+    call = site["call"]
+    if site["function"] != "update_collection_record" or call is None or len(call.args) < 3:
+        return "a claim clear is an update_collection_record(collection, id, {fields}) call"
+    if not site["literal"]:
+        return "a claim clear names its collection as a literal"
+    changes = call.args[2]
+    if not (isinstance(changes, ast.Dict) and all(
+            isinstance(key, ast.Constant) for key in changes.keys)):
+        return "a claim clear writes a literal set of fields"
+    fields = {key.value for key in changes.keys}
+    for other in scan.sites:
+        if (other is site or other["key"] != site["key"] or other["row_check"] != site["key"]
+                or other["function"] not in FENCED_WRITES or other["call"] is None):
+            continue
+        data = other["call"].args[2] if other["function"] == "update_collection_record" \
+            and len(other["call"].args) > 2 else (other["call"].args[1]
+                                                  if len(other["call"].args) > 1 else None)
+        if fields <= _literal_keys(data, other):
+            return None
+    return (f"no write of {sorted(fields)} on {site['key']!r} with a row check in this file: "
+            f"a claim clear undoes a claim this request made")
+
+
+def _literal_keys(data, site) -> set[str]:
+    """The constant keys a write's data argument certainly carries: a dict
+    literal's, or those of the dict literal its name was assigned in the
+    same function."""
+    if isinstance(data, ast.Dict):
+        return {key.value for key in data.keys if isinstance(key, ast.Constant)}
+    if isinstance(data, ast.Name) and site["enclosing"]:
+        found: set[str] = set()
+        for node in ast.walk(site["enclosing"][0]):
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+                    and any(isinstance(t, ast.Name) and t.id == data.id for t in node.targets)):
+                found |= {key.value for key in node.value.keys if isinstance(key, ast.Constant)}
+        return found
+    return set()
+
+
+def _delete_problem(site, scan: _Scan, exempt_reason: str) -> str | None:
+    """Rule 7: an exempted delete is asked about for delete in its own
+    function, or is a checked rollback of a create made in this file."""
+    for function in site["enclosing"]:
+        for call in _access_calls(scan, function, {"refuse_if_fenced", "within_requires", "can"}):
+            position = 0 if call.func.attr == "refuse_if_fenced" else 1
+            action = (call.args[2] if call.func.attr == "refuse_if_fenced" and len(call.args) > 2
+                      else call.args[0] if call.func.attr != "refuse_if_fenced" and call.args
+                      else None)
+            if (len(call.args) > position
+                    and _collection_key(call.args[position], scan.constants)[0] == site["key"]
+                    and isinstance(action, ast.Constant) and action.value == "delete"):
+                return None
+    match = ROLLBACK_RE.match(exempt_reason)
+    call = site["call"]
+    if match and call is not None and len(call.args) > 1:
+        if ast.unparse(call.args[1]) != match.group("expr").strip():
+            return (f"the rollback names {match.group('expr')!r} but deletes "
+                    f"{ast.unparse(call.args[1])!r}")
+        if any(other["function"] == "create_collection_record" and other["row_check"] == site["key"]
+               for other in scan.sites):
+            return None
+        return f"no create of {site['key']!r} with a row check in this file to roll back"
+    return (f"ask access.refuse_if_fenced({site['key']}, rows, 'delete') (or within_requires"
+            f"('delete', ...)) in this function before the delete, or, for a row this request "
+            f"created, say '# access: rollback: <id> was created by this request'")
+
+
 def _fence_problem(site, scan: _Scan, *, exempt_reason: str | None) -> str | None:
-    """Rules 3 and 4: None when the caller's require rules are applied to
+    """Rules 3 to 7: None when the caller's require rules are applied to
     this site's collection, otherwise what is missing."""
     if exempt_reason is not None and _unfenced_exemption(exempt_reason, site):
         return None
+    if exempt_reason is not None and exempt_reason.startswith(GATE_EVIDENCE):
+        return _gate_evidence_problem(site, scan)
+    if exempt_reason is not None and exempt_reason.startswith(CLAIM_CLEAR):
+        if site["function"] == "get_collection_record":
+            return None   # the claim's own row, read to clear it; nothing of it is used
+        return _claim_clear_problem(site, scan)
     if site["function"] in FENCED_WRITES:
         if site["row_check"] == site["key"]:
             return None
@@ -485,12 +643,10 @@ def _fence_problem(site, scan: _Scan, *, exempt_reason: str | None) -> str | Non
                 "require rule is judged on the row as stored")
     if exempt_reason is None:
         return None  # rule 1's ask decides a read or a delete, require included
+    if site["function"] == "delete_collection_record":
+        return _delete_problem(site, scan, exempt_reason)
     if site["key"] in scan.fenced or site["key"] in scan.asked:
         return None
-    if site["function"] == "delete_collection_record" and any(
-            other["function"] == "create_collection_record" and other["row_check"] == site["key"]
-            for other in scan.sites):
-        return None  # undoing a create of this request, which was itself judged (row_check)
     if site["writes"]:
         return (f"'{exempt_reason}' does not apply the caller's require rules: ask "
                 f"access.within_requires(<action>, {site['key']}, row) before this write")
@@ -545,6 +701,139 @@ def _violations() -> list[str]:
                 detail = "this file never asks object_access"
             problems.append(f"{where}  {what}\n    {detail}")
     return problems
+
+
+def _caught(handler: ast.ExceptHandler) -> set[str]:
+    if handler.type is None:
+        return {"<bare>"}
+    kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return {kind.attr if isinstance(kind, ast.Attribute) else getattr(kind, "id", "")
+            for kind in kinds}
+
+
+def _reraises(handler: ast.ExceptHandler) -> bool:
+    """Does the handler hand MUST_ESCAPE on: a bare ``raise`` at its top
+    level, or ``if isinstance(exc, ...MUST_ESCAPE): raise``."""
+    for statement in handler.body:
+        if isinstance(statement, ast.Raise) and (
+                statement.exc is None or (isinstance(statement.exc, ast.Name)
+                                          and statement.exc.id == handler.name)):
+            return True
+        if (isinstance(statement, ast.If) and isinstance(statement.test, ast.Call)
+                and isinstance(statement.test.func, ast.Name)
+                and statement.test.func.id == "isinstance" and len(statement.test.args) == 2
+                and "MUST_ESCAPE" in ast.unparse(statement.test.args[1])
+                and any(isinstance(inner, ast.Raise) for inner in statement.body)):
+            return True
+    return False
+
+
+def _swallow_problems(scan: _Scan) -> list[tuple[int, str]]:
+    """Rule 8: a fence, require check or row check whose refusal a broad
+    ``except`` would turn into an ordinary answer. Calls to functions of the
+    same file that make such a check count as the check (to a fixpoint)."""
+    functions = {node.name: node for node in ast.walk(scan.tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    checking = {name for name, node in functions.items() if _access_calls(scan, node, CHECKS)}
+    while True:
+        more = {name for name, node in functions.items() if name not in checking and any(
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and call.func.id in checking for call in ast.walk(node))}
+        if not more:
+            break
+        checking |= more
+    found = []
+    for node in ast.walk(scan.tree):
+        if not isinstance(node, ast.Try):
+            continue
+        for handler in node.handlers:
+            caught = _caught(handler)
+            if caught & ESCAPING:
+                break     # an earlier handler hands the refusals on
+            if not caught & (SWALLOWING | {"<bare>"}):
+                continue
+            if _reraises(handler):
+                break
+            for statement in node.body:
+                for call in ast.walk(statement):
+                    if not isinstance(call, ast.Call):
+                        continue
+                    direct = (isinstance(call.func, ast.Attribute) and call.func.attr in CHECKS
+                              and scan._is_access(call.func.value))
+                    local = isinstance(call.func, ast.Name) and call.func.id in checking
+                    if direct or local:
+                        found.append((call.lineno, ast.unparse(call.func)))
+            break
+    return sorted(set(found))
+
+
+def test_no_object_swallows_a_refusal_or_an_unreadable_policy():
+    """PolicyUnreadableError, EvidenceFencedError and RowRefusedError
+    (object_access.MUST_ESCAPE) reach the server, which answers 503 or 403
+    with nothing written. A broad ``except`` around a check turned them into
+    "not found", "shop not installed" or a silent pass (counter_correct's
+    approval give-back)."""
+    problems = [f"{_rel(path)}:{line}  {what}(...) inside a broad except that does not "
+                f"re-raise object_access.MUST_ESCAPE"
+                for path in _object_files() for line, what in _swallow_problems(_Scan(path))]
+    assert not problems, (
+        "\n".join(problems) + "\n\nAdd `except object_access.MUST_ESCAPE: raise` before the "
+        "broad handler (or re-raise them from it after any compensation).")
+
+
+# Functions that sum or count gate evidence (HIGH-1 of the second closing
+# check, 2026-12-06): none of them, nor anything of this file they call, may
+# fence a read, and each must refuse when a relevant row is fenced.
+GATE_FUNCTIONS = {
+    "packages/app-disputes/objects/action/resolve_dispute.py": (
+        "_credit_ceiling", "_already_refunded", "_already_replaced", "_already_credited",
+        "_dispute_currency"),
+    "packages/app-shipping/objects/action/create_shipment.py": ("_remaining_by_line",),
+    "packages/app-shop/objects/action/checkout.py": ("_lapsed_holds", "_count_the_slot",
+                                                     "_record_notify_interest"),
+    "packages/app-pickup/objects/action/pickup_slots.py": ("_lapsed_holds",),
+    "packages/app-counter/objects/action/counter_correct.py": ("_evidence",),
+    "packages/app-counter/objects/action/counter_void.py": ("_evidence",),
+    "packages/app-counter/objects/action/counter_remake.py": ("_moved_for",),
+    "packages/app-receiving/objects/action/receive_goods.py": ("_outstanding_by_line",),
+    "packages/app-returns/objects/action/authorize_return.py": ("_returnable_by_line",),
+    "packages/app-orders/objects/action/dropship_order.py": ("_moves_against",),
+    "packages/app-payments/objects/action/stripe_checkout.py": ("_open_balance_cents",),
+    "packages/app-banking/objects/action/record_count.py": ("_book_state",),
+}
+
+
+def _gate_function_problems(path: Path, names) -> list[str]:
+    scan = _Scan(path)
+    functions = {node.name: node for node in ast.walk(scan.tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    problems = []
+    for name in names:
+        if name not in functions:
+            problems.append(f"{_rel(path)}: no function {name}")
+            continue
+        reach, todo = set(), [name]
+        while todo:
+            current = todo.pop()
+            if current in reach or current not in functions:
+                continue
+            reach.add(current)
+            todo += [call.func.id for call in ast.walk(functions[current])
+                     if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)]
+        fenced = [call for current in sorted(reach)
+                  for call in _access_calls(scan, functions[current], {"fenced", "fenced_row"})]
+        if fenced:
+            problems.append(f"{_rel(path)}:{fenced[0].lineno} {name} fences its evidence")
+        if not any(_access_calls(scan, functions[current], {"refuse_if_fenced"})
+                   for current in reach):
+            problems.append(f"{_rel(path)}: {name} never refuses on fenced evidence")
+    return problems
+
+
+def test_gates_read_their_evidence_whole_and_refuse_when_it_is_fenced():
+    problems = [problem for rel, names in GATE_FUNCTIONS.items()
+                for problem in _gate_function_problems(ROOT / rel, names)]
+    assert not problems, "\n".join(problems)
 
 
 def test_objects_that_touch_records_decide_access_or_say_why():
@@ -817,15 +1106,116 @@ def test_any_exempted_read_off_the_short_list_must_be_fenced_or_asked(tmp_path):
     assert _fence_problems(fenced) == []
 
 
-def test_a_delete_undoing_a_judged_create_of_the_same_collection_passes(tmp_path):
+def test_a_delete_passes_only_as_a_named_rollback_or_after_a_delete_ask(tmp_path):
+    """A create of the same collection in the file no longer covers every
+    delete of it (cart.py's ``clear`` passed that way by accident): the
+    delete names the id this request created, or its function asks the
+    caller's require rules about deleting those rows."""
     scan = _scan_source(tmp_path, (
         "import object_records\n"
-        "def run(base, access):\n"
+        "def run(base, access, order_id, item, items):\n"
         "    # access: guest checkout: the order is created for the basket\n"
-        "    object_records.create_collection_record('orders', {}, base_dir=base,\n"
+        "    object_records.create_collection_record('orders', {'id': order_id}, base_dir=base,\n"
         "        row_check=access.row_check('create', 'orders'))\n"
         "    # access: guest checkout: undoing the order above\n"
-        "    object_records.delete_collection_record('orders', 'o', base_dir=base)\n"
-        "    # access: guest checkout: something else\n"
-        "    object_records.delete_collection_record('carts', 'c', base_dir=base)\n"))
-    assert _fence_problems(scan) == [(9, "carts")]
+        "    object_records.delete_collection_record('orders', order_id, base_dir=base)\n"
+        "    # access: rollback: order_id was created by this request\n"
+        "    object_records.delete_collection_record('orders', order_id, base_dir=base)\n"
+        "    # access: rollback: other_id was created by this request\n"
+        "    object_records.delete_collection_record('orders', order_id, base_dir=base)\n"
+        "    # access: rollback: c was created by this request\n"
+        "    object_records.delete_collection_record('carts', c, base_dir=base)\n"
+        "    # access: guest basket: its own lines\n"
+        "    object_records.delete_collection_record('cart_items', item, base_dir=base)\n"
+        "def clear(base, access, items):\n"
+        "    access.refuse_if_fenced('cart_items', items, 'delete')\n"
+        "    for item in items:\n"
+        "        # access: guest basket: its own lines\n"
+        "        object_records.delete_collection_record('cart_items', item, base_dir=base)\n"
+        "def read_only_fence(base, access, items):\n"
+        "    access.refuse_if_fenced('cart_items', items)\n"
+        "    # access: guest basket: its own lines\n"
+        "    object_records.delete_collection_record('cart_items', 'x', base_dir=base)\n"))
+    assert _fence_problems(scan) == [(7, "orders"), (11, "orders"), (13, "carts"),
+                                     (15, "cart_items"), (24, "cart_items")]
+
+
+def test_gate_evidence_is_read_whole_and_its_function_refuses(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def ceiling(base, access):\n"
+        "    # access: gate evidence (unfenced; refuses if any row is fenced)\n"
+        "    rows = object_records.read_collection_records('wallet_entries', base_dir=base)\n"
+        "    access.refuse_if_fenced('wallet_entries', rows)\n"
+        "    return sum(1 for _ in rows)\n"
+        "def fenced_gate(base, access):\n"
+        "    # access: gate evidence (unfenced; refuses if any row is fenced)\n"
+        "    rows = access.fenced('refunds', object_records.read_collection_records('refunds', base_dir=base))\n"
+        "    access.refuse_if_fenced('refunds', rows)\n"
+        "def no_refusal(base, access):\n"
+        "    # access: gate evidence (unfenced; refuses if any row is fenced)\n"
+        "    return object_records.read_collection_records('payments', base_dir=base)\n"
+        "def other_collection(base, access):\n"
+        "    # access: gate evidence (unfenced; refuses if any row is fenced)\n"
+        "    rows = object_records.read_collection_records('orders', base_dir=base)\n"
+        "    access.refuse_if_fenced('invoices', rows)\n"))
+    assert _fence_problems(scan) == [(9, "refunds"), (13, "payments"), (16, "orders")]
+
+
+def test_a_claim_clear_must_undo_a_claim_this_file_writes_with_a_row_check(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def claim(base, access, d):\n"
+        "    # access: system write after access check above (the dispute read through Access)\n"
+        "    object_records.update_collection_record('disputes', d, {'resolution_claim': 'x'},\n"
+        "        base_dir=base, row_check=access.row_check('update', 'disputes'))\n"
+        "def release(base, d):\n"
+        "    # access: claim clear (same row and field this request claimed)\n"
+        "    object_records.update_collection_record('disputes', d, {'resolution_claim': ''},\n"
+        "        base_dir=base)\n"
+        "    # access: claim clear (same row and field this request claimed)\n"
+        "    object_records.update_collection_record('disputes', d, {'status': 'open'},\n"
+        "        base_dir=base)\n"
+        "    # access: claim clear (same row and field this request claimed)\n"
+        "    object_records.update_collection_record('orders', d, {'resolution_claim': ''},\n"
+        "        base_dir=base)\n"))
+    assert _fence_problems(scan) == [(11, "disputes"), (14, "orders")]
+
+
+def test_the_guard_flags_a_check_inside_a_broad_except_that_swallows(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_access, object_records\n"
+        "def helper(access, rows):\n"
+        "    return access.fenced('carts', rows)\n"
+        "def swallowed(base, access, rows):\n"
+        "    try:\n"
+        "        return access.fenced('carts', rows)\n"
+        "    except Exception:\n"
+        "        return []\n"
+        "def swallowed_through_a_helper(base, access, rows):\n"
+        "    try:\n"
+        "        return helper(access, rows)\n"
+        "    except (LookupError, ValueError):\n"
+        "        return []\n"
+        "def handed_on(base, access, rows):\n"
+        "    try:\n"
+        "        return access.fenced('carts', rows)\n"
+        "    except object_access.MUST_ESCAPE:\n"
+        "        raise\n"
+        "    except Exception:\n"
+        "        return []\n"
+        "def compensated(base, access, d):\n"
+        "    try:\n"
+        "        object_records.update_collection_record('x', d, {}, base_dir=base,\n"
+        "            row_check=access.row_check('update', 'x'))\n"
+        "    except Exception as exc:\n"
+        "        undo()\n"
+        "        if isinstance(exc, object_access.MUST_ESCAPE):\n"
+        "            raise\n"
+        "        return {}\n"
+        "def narrow(base, access, rows):\n"
+        "    try:\n"
+        "        return access.fenced('carts', rows)\n"
+        "    except LookupError:\n"
+        "        return []\n"))
+    assert _swallow_problems(scan) == [(6, "access.fenced"), (11, "helper")]
