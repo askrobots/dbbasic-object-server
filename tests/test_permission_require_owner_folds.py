@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import object_permission_store
 import test_findings_access_control as fac
 
@@ -157,6 +159,34 @@ def test_a_require_on_the_invoice_itself_stops_the_run_before_anything_is_claime
                             {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
     assert response.status == 403, response.body[:300]
     assert site.rows("invoices") == []
+    assert {r["status"] for r in site.rows("time_logs")} == {"approved"}
+
+
+def test_a_read_only_require_on_time_logs_keeps_the_fenced_entry_off_the_invoice(make_site):
+    """Fenced for read alone: the update fence would let the claim through,
+    so only the read fence keeps the entry off the run."""
+    site = _tm(make_site)
+    boss = site.user("boss", roles=["manager"])
+    _add_rules(site, _require("role:manager", ["read"], "time_logs", {"notes": "ok"}))
+    body = _json(site.execute("action_generate_tm_invoice",
+                              {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss))
+    assert (body["entries_billed"], body["time_cents"]) == (1, 15000), body
+    assert site.row("time_logs", "t-fenced")["status"] == "approved"
+
+
+@pytest.mark.parametrize("rule", [
+    # holds on the header as created (total 0), not on the finished invoice
+    _require("role:manager", ["update"], "invoices", {"total_cents": "0"}),
+    _require("role:manager", ["create"], "invoice_lines", {"description": "nothing billable"}),
+], ids=["finished-total", "lines"])
+def test_a_require_the_finished_invoice_or_its_lines_fail_stops_the_run_before_any_claim(make_site, rule):
+    site = _tm(make_site)
+    boss = site.user("boss", roles=["manager"])
+    _add_rules(site, rule)
+    response = site.execute("action_generate_tm_invoice",
+                            {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
+    assert response.status == 403, response.body[:300]
+    assert site.rows("invoices") == [] and site.rows("invoice_lines") == []
     assert {r["status"] for r in site.rows("time_logs")} == {"approved"}
 
 
