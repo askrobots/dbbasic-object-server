@@ -8180,8 +8180,14 @@ async def _handle_object_schedules_get(send, object_id: str) -> None:
 
 
 async def _handle_object_metadata_get(send, object_id: str) -> None:
+    # Off the event loop: the summary reads every retained log file to count
+    # it, and that read waits (up to 2 s) for the log writer's lock while a
+    # rotation holds it. On the loop, that stalled every other request.
+    base_dir = _data_dir()
     try:
-        metadata = object_metadata.get_object_metadata(object_id, base_dir=_data_dir())
+        metadata = await asyncio.to_thread(
+            object_metadata.get_object_metadata, object_id, base_dir=base_dir
+        )
     except InvalidObjectIdError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return

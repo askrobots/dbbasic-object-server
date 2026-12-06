@@ -250,3 +250,48 @@ def test_a_damaged_archive_no_longer_fails_the_default_route_or_metadata(box, ro
     assert payload["unreadable_files"] == ["log-20260101-000000.tsv.gz"]
     assert meta_status == 200
     assert meta["metadata"]["log_count"] == 9
+
+
+def test_a_metadata_read_waiting_on_the_log_lock_does_not_stall_other_requests(box, monkeypatch):
+    """The summary counts the log, and the log read waits for the writer's
+    lock while a rotation holds it. Run on the event loop, that wait held up
+    every other request on the server for as long as it lasted."""
+    fcntl = pytest.importorskip("fcntl")
+    objects = box.parents[2] / "objects"
+    (objects / "basics" / "other.py").write_text("def GET(request):\n    return {}\n")
+    monkeypatch.setattr(object_logs, "_TAIL_LOCK_WAIT_SECONDS", 0.5)
+    finished = []
+
+    async def get(path, query, name):
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        statuses = []
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        scope = {
+            "type": "http", "method": "GET", "path": path, "query_string": query.encode(),
+            "headers": [(b"authorization", f"Token {ADMIN_TOKEN}".encode())],
+            "client": ("127.0.0.1", 12345),
+        }
+        await object_server.app(scope, receive, send)
+        finished.append((name, statuses[0]))
+
+    async def both():
+        metadata = asyncio.create_task(get(f"/admin/objects/{OBJECT}", "metadata=true", "metadata"))
+        await asyncio.sleep(0.05)  # the metadata read is now waiting on the lock
+        await get("/admin/objects/basics_other", "state=true", "other")
+        await metadata
+
+    (box / ".log.tsv.lock").touch()
+    with (box / ".log.tsv.lock").open("a") as rotating_writer:
+        fcntl.flock(rotating_writer, fcntl.LOCK_EX)
+        try:
+            asyncio.run(both())
+        finally:
+            fcntl.flock(rotating_writer, fcntl.LOCK_UN)
+
+    assert finished == [("other", 200), ("metadata", 200)]
