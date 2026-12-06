@@ -5709,7 +5709,7 @@ signs):
 | `replication_follower` (urgent) | a follower's pull is stopped (`diverged` or `schema_mismatch`) | the pull is `ok` again |
 | `replication_row_reactions_held` (urgent) | a promoted box is holding mail, connectors and timed transitions | you release them, or the box is fenced or rejoins |
 | `replication_fenced` | this box is fenced | it rejoins |
-| `replication_no_peers` (urgent) | a primary has followers (active replication keys) and no `DBBASIC_REPLICATION_PEERS` | peers are set, the keys are revoked, or `DBBASIC_REPLICATION_NO_PEERS_OK=true` |
+| `replication_no_peers` (urgent) | a primary has followers (active replication keys) and no `DBBASIC_REPLICATION_PEERS`; or its probe cannot run or has stopped; or a newer primary holds its writes (`newer_primary_seen`) | peers are set and the probe works, the keys are revoked, `DBBASIC_REPLICATION_NO_PEERS_OK=true`, or the hold ends (fenced, or `confirm-primary`) |
 | `replication_split_primary` (""Replication: two primaries"") | a probe found a peer that is primary of the **same** epoch | a probe no longer finds it |
 
 **`split_primary`.** If two boxes are both primary of the same epoch, neither
@@ -5727,13 +5727,36 @@ object_replication status`, as a `probe` block:
 | `configured` | `DBBASIC_REPLICATION_PEERS` is set (`false`: nothing can fence this box) |
 | `peers`, `interval_seconds` | who it asks and how often |
 | `last_run_at` | when the last probe ran (in the daemon); `null` when none has |
-| `last_result` | `answered` (every peer gave its status), `fenced`, `unreachable`, `key_unreadable`, `auth_refused` (`401` or `403`) or `refused` (an answer that is not a status); `null` before the first probe |
-| `last_peers` | what each peer said |
-| `problem` | when the probe cannot do its job: the peer and what failed |
+| `last_result` | the worst of the peers' outcomes: `fenced`, `newer_primary` (writes held, below), `key_unreadable`, `auth_refused` (`401` or `403`), `unreachable`, `refused` (an answer that is not a status), `split_primary` (a primary of the same epoch) or `answered` (every peer gave its status); `null` before the first probe |
+| `last_peers` | what each peer said: an `outcome` (one of the values above), its `role` and `epoch` when known, and a `detail` |
+| `problem` | when the probe cannot do its job: the peer and what failed. It also says when the probe has **stopped**: no record newer than three probe intervals (or none at all once the daemon has had that long), or one that cannot be read. The text ends ""is the daemon running?"" |
 
 A healthy primary with peers shows `last_result: ""answered""` and a recent
 `last_run_at`. Anything else in `last_result` means this box would **not** be
-fenced by its peer today. A primary that has followers (active replication keys)
+fenced by its peer today; a `problem` that ends ""is the daemon running?"" means
+the daemon, which runs the probe, is not (start it, or `docker compose up -d`
+its service).
+
+**A newer primary that cannot fence this box holds its writes
+(`newer_primary_seen`).** When a configured peer answers, over the URL you
+configured and with this box's key, that it is the primary of a **higher** epoch,
+but cannot fence this box (it gave no `epoch_started_after_seq`, or its fence was
+refused), that is certain evidence of a second primary, and it is the one probe
+outcome that fails closed. `state.json` records `newer_primary_seen` and then:
+
+- every journalled write (a write to a replicated collection) is refused with
+  `409`, `""code"": ""newer_primary_seen""`, naming the peer and its `epoch`;
+  writes to collections that are not replicated are still taken;
+- reactions stop;
+- nothing else may move the box's epoch or its replicated data: a restore (the
+  route answers `409 newer_primary_seen`; the CLI refuses before it changes a
+  file), an epoch marker, and `leave` are refused;
+- an urgent attention item (`replication_no_peers`) and the banner say why.
+
+It ends in one of two ways, and **you** choose (see runbook step 6, below): the
+box is fenced (by hand, or by a later probe that can fence it), or a person who
+knows this box is the primary runs `confirm-primary`. An unreachable peer, a
+refused key, or a peer at the same or a lower epoch never hold writes. A primary that has followers (active replication keys)
 but no peers shows `no_peers_warning`, a banner at every start, and the urgent
 attention item `replication_no_peers`; it still takes writes, because a restart
 after a promotion looks the same as a healthy restart. A box you fence by hand
@@ -5762,15 +5785,17 @@ what follows is what this page was written against.
 | `fence` | `--base-dir`, `--epoch`, `--primary`, `--started-after-seq`, `--chain` (optional), `--floors` (required) | Fences this old primary by hand. |
 | `rejoin` | `--base-dir`, `--primary`, `--force` | Makes this fenced box (or a follower) follow the new primary. |
 | `release-reactions` | `--base-dir`, `--set-aside-checked` | Starts mail, connectors and timed transitions on a promoted box. |
+| `confirm-primary` | `--base-dir`, `--yes` | Drops the `newer_primary_seen` hold on a box that you know is the primary. Prints `writes resume` (or `nothing was held`). |
 | `leave` | `--base-dir`, `--yes` | Leaves replication: makes this box a standalone primary. |
 
 `promote`, `fence` and `rejoin` are also routes (`POST /admin/replication/promote`,
 `/fence`, `/rejoin`, admin token, same-origin only). **`release-reactions`,
-`status`, `leave` and the reseed have no route**: they are CLI (or, for the
+`confirm-primary`, `status`, `leave` and the reseed have no route**: they are CLI (or, for the
 reseed, Python) only.
 
 Exit codes: `0` done; `2` refused (the reason is printed to stderr); `1` for
-`leave` without `--yes` and `release-reactions` without `--set-aside-checked`.
+`leave` or `confirm-primary` without `--yes`, and `release-reactions` without
+`--set-aside-checked`.
 
 ## Promoting a follower: the runbook
 
@@ -5911,6 +5936,31 @@ is up and serving clients, **do not promote**: you would have two primaries.
       shows `""role"": ""fenced""` and a `fenced_by` naming the new primary, and a
       write to it is refused with `409` and `""code"": ""not_primary""`. If it shows
       `""role"": ""primary""`, stop it again at once.
+
+   **If the box starts as a primary and shows `newer_primary_seen`** (a banner,
+   `GET /admin/replication`, a `409` with `""code"": ""newer_primary_seen""` on a
+   write, and the `replication_no_peers` attention item), the probe found the
+   peer answering as the primary of a higher epoch and could not fence the box.
+   Its replicated writes are held. Do this, in order:
+
+   1. **Do not run `confirm-primary` yet.** Find out which box is right: read
+      the peer's `GET /replication/status` (its `role`, `epoch` and
+      `epoch_started_after_seq`).
+   2. **If the peer is the real primary** (the normal case after a promotion):
+      fence this box by hand with that status (step 6a), then prove it (6b).
+      The hold ends because the box is fenced. Then rejoin it ([Rejoin](#rejoin)).
+   3. **Only if this box is the real primary** and the peer is wrong (a
+      misconfigured `DBBASIC_REPLICATION_PEERS`, the wrong URL, a box that was
+      itself promoted by mistake): run
+      `python -m object_replication confirm-primary --base-dir /data/state --yes`.
+      It prints `writes resume`. **This lasts only until the next probe while the
+      peer still answers as a newer primary.** The lasting fix is to remove or
+      correct that peer in `DBBASIC_REPLICATION_PEERS`, or to fence this box if
+      the peer is right.
+
+   **If `GET /admin/replication` shows a probe `problem` ending ""is the daemon
+   running?""**, the probe has stopped, so nothing is watching for a newer
+   primary. Start the daemon.
 
 7. **Release the held reactions** when you have checked them (below). Until
    then queued mail is not sent; `GET /admin/replication` shows
@@ -6216,6 +6266,7 @@ copies and rerun every reaction. A fenced box cannot `leave`.
 | Follower `state` is `unauthorized` | The key was revoked or is wrong. Issue a new one and write it to the key file. |
 | Follower `state` is `misconfigured` | The key file cannot be used (not a regular file, wrong owner, not mode `0600`, not a `drk_` key), or the box already held rows. The message names the file. |
 | Follower `diverged` / `schema_mismatch` | See [Monitoring](#monitoring). |
+| A write is refused `409 newer_primary_seen` | A peer answered that it is the primary of a higher epoch and could not fence this box. See the three steps under runbook step 6: find out which box is right, fence this one if the peer is, `confirm-primary` only if this one is. |
 | Two primaries of one epoch (`split_primary`) | Stop one, fence it by hand, rejoin it. |
 | A client gets `409 follower_read_only` | It is writing to a follower. Write to the primary named in the answer. |
 | A client gets `409 not_primary` from a fenced box | It is writing to the old primary. Point it at the new one. |
@@ -13350,12 +13401,13 @@ A collection named but not installed is only a warning, and replicates nothing.
    /data/state`) shows a `probe` block: `configured` (true once
    `DBBASIC_REPLICATION_PEERS` is set), `peers`, `last_run_at`, and `last_result`.
    Expect `last_result` to be `answered` within a minute of the daemon starting
-   and of `peer.key` existing; `key_unreadable`, `unreachable`, `auth_refused`
+   and of `peer.key` existing. `key_unreadable`, `unreachable`, `auth_refused`
    or `refused` (with `problem` naming the peer) mean the probe **cannot fence
-   this box right now**. A primary with followers and no peers shows
-   `no_peers_warning`. These are warnings: the box still takes writes, and the
-   probe is still only a second line of defence, because it fences only when the
-   peer answers.
+   this box right now**; a `problem` ending ""is the daemon running?"" means the
+   daemon (which runs the probe) is down. A primary with followers and no peers
+   shows `no_peers_warning`. These are warnings: the box still takes writes, and
+   the probe is still only a second line of defence, because it fences only when
+   the peer answers. The exception is `newer_primary`: see below.
 **Run the replication CLI inside a container**, as the server's user, never from
 the host against a bind mount (the locks may not be shared; see
 [durability-and-recovery.md](/docs/durability-and-recovery#keep-the-data-directory-on-a-local-disk)).
@@ -13433,6 +13485,23 @@ docker-compose.replication.yml stop primary-server primary-daemon`):
    Token $PRIMARY_ADMIN_TOKEN"" http://localhost:8001/admin/replication` shows
    `""role"": ""fenced""`, and a write to it answers `409` with `""code"":
    ""not_primary""`.
+
+   If instead it starts as a primary and a write answers `409` with `""code"":
+   ""newer_primary_seen""`, the probe reached the follower, which answered as the
+   primary of a newer epoch, but could not fence this box, so its replicated
+   writes are held. **Fence it by hand (steps 1 and 2 above); do not run
+   `confirm-primary`** unless you have checked that this box is the real
+   primary. If you have, in the `run` form:
+
+   ```bash
+   docker compose -f docker-compose.replication.yml run --rm --no-deps -T -u dbbasic \
+       --entrypoint python primary-server -m object_replication confirm-primary \
+       --base-dir /data/state --yes
+   ```
+
+   It prints `writes resume`, and holds again at the next probe while the
+   follower still answers as a newer primary: the lasting fix is to correct
+   `DBBASIC_REPLICATION_PEERS`, or to fence the box.
 4. Copy `/data/state/replication/set-aside/` off the volume (a backup does not
    include it) and re-enter what it holds through the new primary:
 

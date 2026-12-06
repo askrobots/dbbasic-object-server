@@ -665,12 +665,13 @@ A collection named but not installed is only a warning, and replicates nothing.
    /data/state`) shows a `probe` block: `configured` (true once
    `DBBASIC_REPLICATION_PEERS` is set), `peers`, `last_run_at`, and `last_result`.
    Expect `last_result` to be `answered` within a minute of the daemon starting
-   and of `peer.key` existing; `key_unreadable`, `unreachable`, `auth_refused`
+   and of `peer.key` existing. `key_unreadable`, `unreachable`, `auth_refused`
    or `refused` (with `problem` naming the peer) mean the probe **cannot fence
-   this box right now**. A primary with followers and no peers shows
-   `no_peers_warning`. These are warnings: the box still takes writes, and the
-   probe is still only a second line of defence, because it fences only when the
-   peer answers.
+   this box right now**; a `problem` ending "is the daemon running?" means the
+   daemon (which runs the probe) is down. A primary with followers and no peers
+   shows `no_peers_warning`. These are warnings: the box still takes writes, and
+   the probe is still only a second line of defence, because it fences only when
+   the peer answers. The exception is `newer_primary`: see below.
 **Run the replication CLI inside a container**, as the server's user, never from
 the host against a bind mount (the locks may not be shared; see
 [durability-and-recovery.md](durability-and-recovery.md#keep-the-data-directory-on-a-local-disk)).
@@ -748,6 +749,23 @@ docker-compose.replication.yml stop primary-server primary-daemon`):
    Token $PRIMARY_ADMIN_TOKEN" http://localhost:8001/admin/replication` shows
    `"role": "fenced"`, and a write to it answers `409` with `"code":
    "not_primary"`.
+
+   If instead it starts as a primary and a write answers `409` with `"code":
+   "newer_primary_seen"`, the probe reached the follower, which answered as the
+   primary of a newer epoch, but could not fence this box, so its replicated
+   writes are held. **Fence it by hand (steps 1 and 2 above); do not run
+   `confirm-primary`** unless you have checked that this box is the real
+   primary. If you have, in the `run` form:
+
+   ```bash
+   docker compose -f docker-compose.replication.yml run --rm --no-deps -T -u dbbasic \
+       --entrypoint python primary-server -m object_replication confirm-primary \
+       --base-dir /data/state --yes
+   ```
+
+   It prints `writes resume`, and holds again at the next probe while the
+   follower still answers as a newer primary: the lasting fix is to correct
+   `DBBASIC_REPLICATION_PEERS`, or to fence the box.
 4. Copy `/data/state/replication/set-aside/` off the volume (a backup does not
    include it) and re-enter what it holds through the new primary:
 
