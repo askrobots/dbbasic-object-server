@@ -48,3 +48,58 @@ def test_a_basic_credential_is_still_decoded_for_a_device_token():
     secret = "ddt_" + "a" * 32
     header = {"authorization": "Basic " + base64.b64encode(f"host:{secret}".encode()).decode()}
     assert object_server._authorization_mentions_device_token(header) is True
+
+
+# ---- a box secret wrapped in base64 is still caught, in any scheme -------------
+
+import itertools
+
+from test_device_tokens import RecordingSource, box, issued_token, probe, runs  # noqa: F401
+import object_identity_sources
+
+_CLIENTS = (f"203.0.113.{n}" for n in itertools.count(1))
+
+
+def _b64(text, urlsafe=False, pad=True):
+    raw = (base64.urlsafe_b64encode if urlsafe else base64.b64encode)(text.encode()).decode()
+    return raw if pad else raw.rstrip("=")
+
+
+def _forms(secret):
+    return {
+        "Bearer b64(x:secret)": f"Bearer {_b64('x:' + secret)}",
+        "Bearer b64(secret)": f"Bearer {_b64(secret)}",
+        "Token b64(x:secret)": f"Token {_b64('x:' + secret)}",
+        "Token urlsafe unpadded": f"Token {_b64('~~~:' + secret, True, False)}",
+        "schemeless b64": _b64("x:" + secret),
+        "Digest b64": f"Digest {_b64('x:' + secret)}",
+        "Foo Basic b64": f"Foo Basic {_b64('x:' + secret)}",
+    }
+
+
+@pytest.mark.parametrize("kind", ["device", "replication"])
+def test_a_wrapped_secret_is_401_charges_its_own_budget_and_never_reaches_a_source(
+        box, tmp_path, monkeypatch, kind):  # noqa: F811
+    monkeypatch.setenv(object_server.DEVICE_TOKEN_FAILURE_LIMIT_ENV, "1")
+    monkeypatch.setenv(object_server.REPLICATION_KEY_FAILURE_LIMIT_ENV, "1")
+    if kind == "device":
+        secret, invalid, limited = issued_token("den.example.net"), "device_token_invalid", "device_token_rate_limited"
+    else:
+        secret, invalid, limited = "drk_" + "a" * 32, "replication_key_invalid", "replication_key_rate_limited"
+    source = RecordingSource()
+    monkeypatch.setattr(object_identity_sources, "configured_sources", lambda: (source,))
+    for name, header in _forms(secret).items():
+        client = (next(_CLIENTS), 4000)
+        status, _, payload = probe([("authorization", header)], client=client)
+        assert (status, payload.get("code")) == (401, invalid), name
+        # The one failure spent that address's budget for this kind of secret.
+        status, _, payload = probe([("authorization", header)], client=client)
+        assert (status, payload.get("code")) == (429, limited), name
+    assert source.calls == []
+    assert runs(tmp_path) == 0
+
+
+def test_the_measured_false_positive_key_is_not_flagged():
+    header = {"authorization": "Bearer dbk_gM_OPME_CzY9wm5YktPxn0Ec69mHZHJrX5vxK5ed0Uw"}
+    assert object_server._authorization_mentions_device_token(header) is False
+    assert object_server._carries_own_secret(header) is False

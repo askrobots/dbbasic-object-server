@@ -106,8 +106,14 @@ checked before any route or object runs.
   be read from** (a tab after `Bearer`, space before it, Basic base64
   without padding or in the URL-safe alphabet): also 401. `ddt_` counts when
   it starts the header or a credential in it (after a space, `:`, `=` or
-  `,`), in any case, also inside Basic's base64. A token in a cookie or the
-  query string is ignored.
+  `,`), in any case, also inside Basic's base64. Every part of the header is
+  also read as base64 (any scheme or none, padded or not, either alphabet):
+  inside a Basic credential the same rule applies to the decoded
+  `name:password`, anywhere else (`Bearer`, `Token`, `Digest`, no scheme) a
+  decoded match counts only as a whole token, `ddt_` and its 32 characters.
+  So a random API key or session whose bytes happen to spell `ddt_` is not
+  refused, and a wrapped token still is. A token in a cookie or the query
+  string is ignored.
 - **The token store cannot be read: 503**, never anonymous.
 - **A device token never leaves the box.** It is never looked up as a
   session and never forwarded to a configured identity source

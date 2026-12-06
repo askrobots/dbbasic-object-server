@@ -18287,25 +18287,33 @@ def _authorization_mentions_device_token(headers: dict[str, str]) -> bool:
 
 
 def _authorization_mentions(headers: dict[str, str], mention: re.Pattern[str]) -> bool:
+    """True when the Authorization header mentions this secret: as written, or
+    in the base64 of any part of it (any scheme, padded or not, either
+    alphabet). Inside a Basic credential the decoded text is "name:password"
+    and the lenient mention applies. Anywhere else a decoded match counts only
+    as a WHOLE secret (prefix and 32 characters): an API key decodes to 36
+    bytes with its first 3 fixed by "dbk_", and a session token to 32, so
+    neither can hold one, while the prefix alone turns up in about one random
+    key in seven million."""
     authorization = headers.get("authorization", "")
     if not authorization:
         return False
     if mention.search(authorization):
         return True
-    parts = authorization.split()
-    if not parts or parts[0].lower() != "basic":
-        # Only a Basic credential is base64 of "name:password". A Bearer or Token value
-        # is read as it stands, and decoding it too refused about one random API key in
-        # seven million (its bytes happened to spell "drk_"), as a failed replication key.
+    whole = _WHOLE_SECRET_RES.get(mention)
+    if whole is None:
         return False
-    for part in parts[1:]:
+    parts = authorization.split()
+    is_basic = bool(parts) and parts[0].lower() == "basic"
+    for part in parts:
         padded = part + "=" * (-len(part) % 4)
         for altchars in (None, b"-_"):
             try:
                 decoded = base64.b64decode(padded, altchars=altchars, validate=True)
             except (ValueError, TypeError):
                 continue
-            if mention.search(decoded.decode("utf-8", "replace")):
+            text = decoded.decode("utf-8", "replace")
+            if (mention if is_basic else whole).search(text):
                 return True
     return False
 
@@ -18489,6 +18497,12 @@ _REPLICATION_NUMBER_RE = re.compile(r"[0-9]{1,18}")
 _REPLICATION_CHAIN_RE = re.compile(r"[0-9a-f]{64}")
 _REPLICATION_STREAM_RE = re.compile(r"@device_tokens|[A-Za-z0-9_]{1,64}")
 _REPLICATION_KEY_MENTION_RE = _own_secret_mention_re("drk_")
+
+# Per prefix, so each failure charges the right budget; built once.
+_WHOLE_SECRET_RES: dict[re.Pattern[str], re.Pattern[str]] = {
+    mention: re.compile(mention.pattern.split("|", 1)[1], re.IGNORECASE)
+    for mention in (_DEVICE_TOKEN_MENTION_RE, _REPLICATION_KEY_MENTION_RE)
+}
 
 
 class ReplicationKeyRefused(Exception):
