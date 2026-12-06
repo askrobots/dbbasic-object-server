@@ -33,6 +33,7 @@ import os
 import secrets
 
 import object_access
+import object_corrections
 import object_records
 
 ACTOR = "action_regenerate_portal_link"
@@ -68,10 +69,26 @@ def POST(request):
     # app-banking's resolve_bank_line: the object enforces this itself
     # (execute is granted broadly to "registered"; ownership is not a
     # row_filter concern for an action, it is this check).
-    if not is_admin and invoice.get("owner_id") != user_id:
+    # The staff member who raised a machine-raised invoice (raised_by,
+    # read only, app-invoices 0.25.0) may too: the invoice is the
+    # customer's since the owner's decision B3a, and the manager who sent
+    # it is the one who answers "the link does not work". Only while they
+    # still hold a staff ROLE that may update invoices (app-invoices
+    # 0.26.0, the B3 security review): raised_by is a record of who raised
+    # the bill, not a grant that outlives the job -- a manager who has
+    # since lost the role (left, moved to the till) no longer kills the
+    # customer's link. Asked of the role rules alone
+    # (object_corrections.role_grants), so owning some other invoice or a
+    # registered grant does not count.
+    raiser = (str(invoice.get("raised_by") or "") == user_id
+              and object_corrections.role_grants(access, "update", collection="invoices",
+                                                 record=invoice))
+    if not is_admin and invoice.get("owner_id") != user_id and not raiser:
         return {
             "status": 403,
-            "error": "Only the invoice's owner (or an admin) may regenerate its portal link.",
+            "error": ("Only the invoice's owner, the staff member who raised it while they "
+                      "still hold a role that may update invoices, or an admin may "
+                      "regenerate its portal link."),
         }
 
     token = secrets.token_urlsafe(32)

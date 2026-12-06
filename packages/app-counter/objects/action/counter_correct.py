@@ -38,6 +38,15 @@ to a trading partner later (when the invoice it credits was sent) carries
 its line with ref_line_id naming the credited line, and applies nothing
 twice: the exchange finds the row already written.
 
+**Who (app-counter 0.10.0, the owner's decision B3b of 2026-12-06).** A
+refund or a credit note is a manager's. With permission enforcement on,
+the caller's role must be one that may create every money row the
+correction writes -- invoice_credits, and refunds for settle=refund --
+which role:manager and role:owner hold and a cashier or shift lead does
+not; a cashier with a manager's approval is refused too, because the
+decision is who gives money back, not who carries it out. The threshold
+and approvals below are what an UNENFORCED box still uses, unchanged.
+
 **Approval.** A caller who may give approvals (the permission engine lets
 them create counter_approvals: shift lead, manager, owner) approves their
 own correction and is stamped approved_by. Anybody else (a cashier) may
@@ -114,6 +123,18 @@ def _post(request):
     settle = text(request.get("settle") or "refund")
     if settle not in ("refund", "credit_note"):
         return {"status": 400, "error": "settle is refund or credit_note."}
+    # Every correction after payment gives money or credit back, which is a
+    # manager's (the owner's decision B3b, 2026-12-06): the credit note is
+    # applied by an invoice_credits row and a refund is a refunds row, so
+    # the caller's ROLE must be one that may create each (role:manager,
+    # role:owner). Asked before anything is read, with enforcement on; off,
+    # the threshold and approvals below decide as before.
+    refusal = object_corrections.money_back_refusal(
+        access, ("invoice_credits", "refunds") if settle == "refund" else ("invoice_credits",),
+        enforced=object_access.enforcement_enabled(),
+        doing="gives a refund or a credit note")
+    if refusal:
+        return refusal
     line_id = text(request.get("order_line_id"))
     line = access.get("order_lines", line_id) if line_id else None
     if line is None:

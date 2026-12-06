@@ -7,11 +7,12 @@ wallet, a friend's, or a gift card, and an unknown id answered
 `no_such_wallet` where somebody else's wallet answered nothing of the
 kind, so the door also said which wallet ids exist.
 
-The rule now: the credit lands in a wallet of the ORDER's customer (the
-dispute's customer_email only when there is no order). A wallet_id picks
+The rule now: the credit lands in a wallet of the ORDER's customer; with
+no order, the account linked to the contact the named payment's bill is
+for, never the dispute's own customer_email (app-disputes 0.7.0). A wallet_id picks
 among that customer's active balance / store_credit wallets; anything
 else gets the same answer as a customer with no wallet, byte for byte,
-and writes nothing. Only an admin may name another wallet.
+and writes nothing, for an admin too (app-disputes 0.6.0).
 """
 
 import json
@@ -131,12 +132,18 @@ def test_an_unverified_or_ambiguous_email_resolves_to_nobody(tmp_path, monkeypat
     assert td.entries(data_dir) == []
 
 
-def test_an_admin_may_name_another_wallet(tmp_path, monkeypatch):
+def test_an_admin_may_not_name_another_customers_wallet_either(tmp_path, monkeypatch):
+    """app-disputes 0.6.0, the owner's decision B3 (2026-12-06): the wallet
+    must be the disputed customer's, for everybody. 0.5.x let an admin name
+    any existing wallet, so a mistyped id credited somebody else."""
     data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch)
+    td.wallet(data_dir)                                   # ada's own
     _wallet(data_dir, "wal-other", "someone@example.test")
     result = _credit(root, wallet_id="wal-other", _identity=ADMIN)
-    assert result["ok"] is True, result
-    assert [row["wallet_id"] for row in td.entries(data_dir)] == ["wal-other"]
+    assert result["status"] == 409, result
+    assert result["missing_wallet"] == "no_wallet_for_customer"
+    assert td.entries(data_dir) == []
+    assert _still_open(data_dir)
 
 
 def test_editing_the_disputes_email_does_not_redirect_when_there_is_an_order(
@@ -154,16 +161,48 @@ def test_editing_the_disputes_email_does_not_redirect_when_there_is_an_order(
     assert [row["wallet_id"] for row in td.entries(data_dir)] == ["wal-1"]
 
 
-def test_without_an_order_the_disputes_email_names_the_customer(tmp_path, monkeypatch):
+def test_without_an_order_the_disputes_email_names_nobody(tmp_path, monkeypatch):
+    """app-disputes 0.7.0 (the B3 security review): a dispute is its
+    opener's own row and its customer_email is text they typed. Whoever
+    opened one naming a shop payment (a cashier may, with
+    action_open_dispute) and their own sign-in's address had the manager's
+    credit land in their own wallet."""
+    data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch,
+                                            order_id="", payment_id="pay-1",
+                                            customer_email="EVE@staff.example",
+                                            owner_id="eve", opened_by="eve")
+    object_identity.create_user({"user_id": "eve", "email": "eve@staff.example",
+                                 "status": "active"}, base_dir=data_dir)
+    _wallet(data_dir, "wal-eve", "eve")
+    td.wallet(data_dir)                                    # ada's, by email
+    for wallet_id in ("", "wal-eve", "wal-1"):
+        refused = _credit(root, **({"wallet_id": wallet_id} if wallet_id else {}))
+        assert refused["missing_wallet"] == "no_wallet_for_customer", refused
+    assert td.entries(data_dir) == []
+    assert _still_open(data_dir)
+
+
+def test_without_an_order_the_bills_linked_contact_names_the_customer(tmp_path, monkeypatch):
+    """With no order the customer is the account linked (contacts.linked_user_id,
+    staff-set) to the contact the named payment's bill is for."""
     data_dir, root = td.shop_with_a_dispute(tmp_path, monkeypatch,
                                             order_id="", payment_id="pay-1")
-    td.wallet(data_dir)
+    stage_collection(data_dir, "app-contacts", "contacts")
+    object_records.create_collection_record(
+        "contacts", {"id": "c-ada", "first_name": "Ada", "email": "x@elsewhere.example",
+                     "linked_user_id": "ada", "owner_id": "shop"},
+        base_dir=data_dir, preserve_read_only=True)
+    object_records.update_collection_record("invoices", "inv-1", {"customer_id": "c-ada"},
+                                            base_dir=data_dir, actor="test")
+    object_identity.create_user({"user_id": "ada", "email": "ada@example.test",
+                                 "status": "active"}, base_dir=data_dir)
+    _wallet(data_dir, "wal-ada", "ada")
     _wallet(data_dir, "wal-clerk", "clerk@example.test")
     assert _credit(root, wallet_id="wal-clerk")["missing_wallet"] == \
         "no_wallet_for_customer"
     result = _credit(root)
     assert result["ok"] is True, result
-    assert [row["wallet_id"] for row in td.entries(data_dir)] == ["wal-1"]
+    assert [row["wallet_id"] for row in td.entries(data_dir)] == ["wal-ada"]
 
 
 def test_a_signed_in_customer_cannot_credit_themselves_from_their_own_payment(

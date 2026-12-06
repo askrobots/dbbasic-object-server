@@ -303,15 +303,25 @@ def _plant_blanket_approval(box, **row):
         path.write_text(shipped, encoding="utf-8")
 
 
-def test_an_approval_names_the_item_it_approves(cafe):
+def test_an_approval_names_the_item_it_approves():
     """0.8.0 accepted an approval with no item and a huge limit (201), and
     the action honoured it for any item. One is now refused at creation,
-    and one already on file is not honoured."""
+    and one already on file is not honoured.
+
+    Unenforced since app-counter 0.10.0: with enforcement on a cashier gives
+    no money back at all, approval or not (the owner's decision B3b), so the
+    approval path is what an unenforced box still runs, unchanged."""
+    with _cafe_box(enforce=False) as cafe:
+        _approval_names_the_item(cafe)
+
+
+def _approval_names_the_item(cafe):
     _setting(cafe, "counter.refund_approval_threshold_cents", "0")
     sale = _paid_sale(cafe, ("soup", "1"))
     soup = _line_of(cafe, sale, "soup")
+    # Unenforced, only the admin token writes through the records API.
     for kind in ("correction", "refund", "credit_note", "remake", "goodwill"):
-        status, body = cafe.call("lee", "POST", "/collections/counter_approvals/records",
+        status, body = cafe.call("admin", "POST", "/collections/counter_approvals/records",
                                  {"kind": kind, "max_amount_cents": "99999999"})
         assert status == 400 and "order_line_id" in str(body), (kind, body)
     assert _rows(cafe, "counter_approvals") == []
@@ -322,9 +332,9 @@ def test_an_approval_names_the_item_it_approves(cafe):
     assert _snapshot(cafe) == before
     assert not _get(cafe, "counter_approvals", planted["id"]).get("used_at")
     # One naming the item still works.
-    status, approval = cafe.call("lee", "POST", "/collections/counter_approvals/records",
+    status, approval = cafe.call("admin", "POST", "/collections/counter_approvals/records",
                                  {"kind": "refund", "order_line_id": soup["id"],
-                                  "max_amount_cents": "650"})
+                                  "max_amount_cents": "650", "owner_id": "lee"})
     assert status == 201, approval
     approval_id = approval["record"]["id"] if "record" in approval else approval["id"]
     status, body = _correct(cafe, soup["id"], approval_id=approval_id, reason_code="quality")

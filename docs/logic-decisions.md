@@ -335,6 +335,40 @@ code names the decision.
   contra-COGS pair), only where the key is unset.
 - **Applies to:** app-finance's site_setup_accounts.
 
+### 18. Money rules at the counter, on machine-raised invoices and on counts (B3, 2026-12-06)
+
+- **Decision (B3a):** A machine-raised time-and-materials invoice is owned
+  by the CUSTOMER it bills, as checkout's and the subscription biller's
+  are, so the customer sees it through own-row rules; the manager who
+  raised it is recorded in `raised_by`. The customer is the contact
+  `customer_id` names (one the caller may read), and their account is the
+  active user the contact is linked to by `contacts.linked_user_id`, a link only
+  staff set; never a user matched by the contact's email, which its owner
+  may edit (the B3 security review). With no linked active user the invoice
+  is nobody's (staff by role, the customer by the pay link). Its owner may
+  read it but not rewrite its number, notes, customer or pay link (staff
+  fields since invoices v16). Invoices stored before are not rewritten.
+- **Decision (B3b):** A cashier takes payments and SAME-SALE corrections
+  only: a void of an item on a sale with nothing received that was rung up
+  today -- by its server-set `created_at`, read in the server's local
+  date, not its editable `order_date`. Voids of any other sale, refunds
+  and credits need a role that may create the money row
+  (`invoice_credits`, `refunds`): role:manager, and role:owner above it.
+  A permission decision: with enforcement off the counter behaves as
+  before.
+- **Decision (B3c):** A cash count's `witnessed_by` is the user id of
+  another active user, never free text. A count stored before that keeps its
+  typed name and reads `unchecked`.
+- **Decision (dispute wallet):** A dispute's credit lands only in the
+  disputed customer's wallet, for an admin too. With no order the customer
+  is never the dispute's own `customer_email` (its opener typed it): it is
+  the account linked to the contact the named payment's bill is for, and
+  nobody without one.
+- **Applies to:** action_generate_tm_invoice, invoices.raised_by,
+  contacts.linked_user_id, action_regenerate_portal_link; action_counter_void, action_counter_correct
+  (`object_corrections.same_sale`, `money_back_refusal`); action_record_count,
+  action_confirm_count; action_resolve_dispute.
+
 ### Open: not settled by these decisions
 
 Written down rather than invented; each refuses (fails closed) today.

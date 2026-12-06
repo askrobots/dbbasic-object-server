@@ -25,8 +25,15 @@ The locked check settled_line accepts the order line's void while nothing
 has been paid, and nothing once money has arrived: a paid sale is corrected
 by action_counter_correct, citing the line.
 
-**Who.** A cashier may void an unpaid line (execute grant: cashier, shift
-lead, manager, owner). The caller must be able to read the order through
+**Who.** A cashier may void an unpaid line of the sale in hand -- a
+SAME-SALE correction: nothing received and the order rung up today, by
+its server-set created_at in the server's local date, never by the
+order_date its owner may edit (object_corrections.same_sale). Any other void (an unpaid sale of another
+day) is a manager's: with permission enforcement on, the caller's role
+must be one that may create invoice_credits, which is how its credit note
+is applied (the owner's decision B3b, 2026-12-06; app-counter 0.10.0).
+Before 0.10.0 any cashier voided any unpaid line, whatever its day. The
+execute grant is still cashier, shift lead, manager, owner. The caller must be able to read the order through
 the permission engine; the writes are this object's, made in process, and
 attributed to the caller (actor "action_counter_void:<user>").
 
@@ -47,7 +54,7 @@ exactly which documents were changed, rather than claiming success.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import object_access
 import object_collections
@@ -131,6 +138,19 @@ def _post(request):
                           "a line refund or credit note citing the item "
                           "(action_counter_correct)."),
                 "received_cents": received}
+    # A cashier corrects the sale in hand; any other void is a manager's
+    # (the owner's decision B3b, 2026-12-06). The same-sale test is
+    # object_corrections.same_sale: unpaid and rung up today. Outside it,
+    # the void's credit note is applied by an invoice_credits row, so the
+    # caller's role must be one that may create those (role:manager), with
+    # enforcement on; with it off, the counter behaves as before.
+    if not object_corrections.same_sale(order, today=date.today().isoformat(),
+                                        received=received):
+        refusal = object_corrections.money_back_refusal(
+            access, ("invoice_credits",), enforced=object_access.enforcement_enabled(),
+            doing="voids an item off a sale that is not the one in hand (not today's)")
+        if refusal:
+            return refusal
     issued = [inv for inv in invoices if object_corrections.issued(inv)]
     # An invoice already sent to a trading partner's box (app-exchange) is in
     # their books as it was signed; restating ours alone would make the two

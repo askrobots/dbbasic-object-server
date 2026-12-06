@@ -48,6 +48,16 @@ sent on its own, and never billed twice. The old order (invoice, lines,
 then stamps) could instead die after a line and before its stamp, and the
 re-run billed that line again.
 
+Whose invoice (app-invoices 0.25.0, the owner's decision B3a of
+2026-12-06). The invoice and its lines are OWNED BY THE CUSTOMER they
+bill -- the active user the contact customer_id names is linked to by
+its staff-set linked_user_id (app-invoices 0.26.0; never matched by email) --
+so the customer reads them through the same own-row rules as a checkout or subscription invoice, and the manager who
+raised it is stamped in raised_by (read only). See _ownership. Invoices
+raised before 0.25.0 are not rewritten: they keep the owner they were
+raised with and read raised_by empty (docs/permissions-model.md,
+"Who owns a machine-raised invoice").
+
 What it will not do: rate anything. Rates were stamped at approval, back
 when a human looked at the hours; re-deriving them here would let a rate
 card edited last week silently reprice work approved last month. This
@@ -59,6 +69,7 @@ from datetime import date, timedelta
 
 import object_access
 import object_collections
+import object_identity
 import object_ids
 import object_rates
 import object_records
@@ -280,39 +291,94 @@ def _lookup(base, collection, record_id, field, access):
     return _text((row or {}).get(field))
 
 
-def _owner(request, base):
-    """Whose invoice this is: (owner, refusal). None for an in-process
-    call, which names its owner itself (or takes the first entry's).
+def _linked_user(base, contact):
+    """The user id the contact's ``linked_user_id`` links it to, when that user
+    exists and is active, else "".
 
-    Over HTTP the server sets `_identity` (a client cannot), and the
-    invoice is the caller's, the rule the record API applies to a create:
-    an `owner_id` in the body naming somebody else is refused unless the
-    caller is an admin. It used to win outright, and with no owner_id the
-    first billed entry's owner (the person who logged the hours) owned the
-    client's invoice and its lines, so a manager's run handed somebody else
-    an invoice their own-rows grant lets them update.
+    ``contacts.linked_user_id`` (app-contacts 0.4.0) is set by staff alone
+    (role:manager, role:owner, admin), never by the contact's owner, so it
+    is the one link from a contact to an account that the person the
+    contact names cannot have written themselves. An EMAIL is never used:
+    a contact's email is unverified text its owner may edit, and matching
+    it to a sign-in let a plain project member own a client's invoice by
+    typing their own address on the contact (the B3 security review,
+    HIGH). A link to a user who is missing, suspended or deleted names
+    nobody, and the invoice is then nobody's rather than a guess."""
+    linked = _text((contact or {}).get("linked_user_id"))
+    if not linked:
+        return ""
+    try:
+        user = object_identity.get_user(linked, base_dir=base)
+    except Exception:
+        return ""
+    if _text(user.get("status")) != object_identity.ACTIVE_STATUS:
+        return ""
+    return _text(user.get("user_id")) or ""
+
+
+def _ownership(request, base, access):
+    """Who owns the invoice and who raised it: (owner, raised_by, customer_user,
+    refusal).
+
+    The owner's decision B3a (2026-12-06): a machine-raised time-and-materials
+    invoice is OWNED BY THE CUSTOMER it bills, as checkout's and the
+    subscription biller's are, because own-row rules are how a customer sees
+    their invoice; the manager who raised it is recorded in ``raised_by``.
+    0.24.1 made the raising manager the owner (commit 034e98a's choice, which
+    the owner decided against), and before that the body's owner_id won
+    outright or else whoever logged the first billed hour owned the client's
+    invoice.
+
+    The customer is the contact ``customer_id`` names -- asked first, as the
+    record API asks relation.requires read, so the caller names only a
+    contact they may read and that exists -- and the customer's account is
+    the active user the contact's ``linked_user_id`` links it to (_linked_user), a
+    link only staff may set. Never an email: a contact's email is
+    unverified and its owner may edit it (the B3 security review, HIGH).
+    A contact with no such link (most consultancy clients never sign in)
+    gives an invoice owned by nobody: staff reach it by role and the
+    customer by the /pay link. A contact that resolves to the CALLER is
+    refused: an invoice a manager raises is never their own.
+
+    An ``owner_id`` in the body: a non-admin may only repeat the customer's
+    own account (anything else is a 403 naming owner_id, nothing billed); an
+    admin, or an in-process caller (no ``_identity``), names the owner
+    outright, as before.
     """
     asked = _text(request.get("owner_id"))
-    if "_identity" not in request:
-        return None, None
+    in_process = "_identity" not in request
     identity = request.get("_identity") or {}
     caller = _text(identity.get("user_id"))
-    if not asked or asked == caller:
-        return caller, None
-    access = object_access.Access(identity, base_dir=base)
-    if identity.get("auth_method") == "admin_token" or access.is_admin:
-        return asked, None
-    return "", {"status": 403, "code": "forbidden", "field": "owner_id",
-                "error": ("owner_id names another user. An invoice you raise is "
-                          "yours: leave owner_id out (or send your own id). "
-                          "Nothing was billed.")}
+    raised_by = _text(request.get("raised_by")) if in_process else caller
+    customer_id = _text(request.get("customer_id"))
+    customer_user = ""
+    if customer_id:
+        contact = access.get("contacts", customer_id)
+        if contact is None and in_process:
+            try:
+                # access: in-process job, no request subject (the caller names the contact itself)
+                contact = object_records.get_collection_record("contacts", customer_id, base_dir=base)
+            except Exception:
+                contact = None
+        customer_user = _linked_user(base, contact)
+    privileged = in_process or identity.get("auth_method") == "admin_token" or access.is_admin
+    if asked and asked != customer_user and not privileged:
+        return "", raised_by, customer_user, {
+            "status": 403, "code": "forbidden", "field": "owner_id",
+            "error": ("owner_id names somebody other than the customer. A time-and-materials "
+                      "invoice is owned by the customer it bills (the account the contact's "
+                      "user_id links it to); leave owner_id out. Nothing was billed.")}
+    owner = asked if (asked and privileged) else customer_user
+    if owner and owner == caller and not privileged:
+        return "", raised_by, customer_user, {
+            "status": 403, "code": "forbidden", "field": "customer_id",
+            "error": ("That contact is linked to your own account. An invoice you raise is owned "
+                      "by the customer it bills, never by you. Nothing was billed.")}
+    return owner, raised_by, customer_user, None
 
 
 def POST(request):
     base = _base_dir()
-    owner, refusal = _owner(request, base)
-    if refusal:
-        return refusal
     # invoices.customer_id declares relation.requires read: the record API
     # lets a caller name only a contact they may read. Asked before
     # anything is read or written; a hidden contact and a missing one get
@@ -325,6 +391,9 @@ def POST(request):
     if refusal:
         status, answer = refusal
         return {**answer, "status": status}
+    owner, raised_by, _customer, refusal = _ownership(request, base, access)
+    if refusal:
+        return refusal
     project_id = _text(request.get("project_id"))
     through = _text(request.get("through_date"))[:10] or date.today().isoformat()
     dry_run = _truthy(request.get("dry_run"))
@@ -369,9 +438,6 @@ def POST(request):
                      or "Customer")
     due_days = _int(_setting(base, "billing.invoice_due_days", "14", access), 14)
     invoice_id = object_ids.new_uuid4()
-    if owner is None:
-        owner = (_text(request.get("owner_id"))
-                 or _text((entries or expenses)[0].get("owner_id")))
     marker = f"time_logs:{project_id or 'all'}:{through}"
 
     header = {
@@ -389,6 +455,7 @@ def POST(request):
                   "that raised this draft did not finish; check its lines "
                   "against the time entries that point at it"),
         "owner_id": owner,
+        "raised_by": raised_by,
     }
     # The header as created and as finished, and every line, as this run
     # plans them, must be inside the caller's require rules, asked before
@@ -450,7 +517,7 @@ def POST(request):
         row_check=access.row_check("update", "invoices"))
 
     result = {"ok": True, "invoiced": 1, "invoice_id": invoice_id,
-              "number": number,
+              "number": number, "owner_id": owner, "raised_by": raised_by,
               "entries_billed": len(claimed_entries),
               "expenses_billed": len(claimed_expenses),
               "lines": lines, "time_cents": time_cents,
@@ -458,6 +525,11 @@ def POST(request):
               "total_cents": total_cents, "through_date": through,
               "grouping": grouping}
     skipped = (len(entries) - len(claimed_entries)) + (len(expenses) - len(claimed_expenses))
+    if not owner:
+        result["owner_note"] = ("The customer contact is not linked to an active account "
+                                "(contacts.linked_user_id, set by staff), so no customer account "
+                                "owns this invoice: staff reach it by "
+                                "role and the customer by its pay link.")
     if claim_error:
         result["warning"] = (f"stopped claiming after an error ({claim_error}); "
                              "the entries not on this invoice are still unbilled "

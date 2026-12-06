@@ -10,6 +10,7 @@ import pytest
 from corner_cup_helpers import (  # noqa: F401
     books_cafe,
     cafe,
+    _cafe_box,
     _correct,
     _get,
     _line_of,
@@ -51,7 +52,7 @@ def test_a_paid_item_is_refunded_by_a_line_refund_that_cites_it(cafe):
     _setting(cafe, "counter.refund_approval_threshold_cents", "1000")
     sale = _paid_sale(cafe, ("soup", "1"), ("tea", "1"))
     soup = _line_of(cafe, sale, "soup")
-    status, body = _correct(cafe, soup["id"], note="made salad by mistake")
+    status, body = _correct(cafe, soup["id"], user="mo", note="made salad by mistake")
     assert status == 200, body
     refund = _get(cafe, "refunds", body["refund_id"])
     assert refund["order_line_id"] == soup["id"] and refund["quantity"] == "1"
@@ -62,9 +63,9 @@ def test_a_paid_item_is_refunded_by_a_line_refund_that_cites_it(cafe):
     assert _get(cafe, "order_lines", soup["id"])["unit_price_cents"] == "650"
     assert _get(cafe, "invoices", sale["invoice_id"])["total_cents"] == "950"
     # The same soup cannot be given back twice, by refund or credit note.
-    status, body = _correct(cafe, soup["id"])
+    status, body = _correct(cafe, soup["id"], user="mo")
     assert status == 409 and "already corrected" in body["error"], body
-    status, body = _correct(cafe, soup["id"], settle="credit_note")
+    status, body = _correct(cafe, soup["id"], user="mo", settle="credit_note")
     assert status == 409, body
 
 
@@ -157,13 +158,13 @@ def test_a_payment_cannot_pay_what_a_credit_note_already_cancelled(cafe):
     assert _get(cafe, "invoices", sale["invoice_id"])["balance_due_cents"] == "0"
 
 
-def test_a_cashier_needs_a_managers_approval_above_the_threshold(cafe):
+def test_a_cashier_with_a_managers_approval_still_gives_no_money_back(cafe):
+    """The owner's decision B3b (2026-12-06): refunds and credits are a
+    manager's. With enforcement on, a cashier holding a valid approval is
+    refused before anything is written, and the approval stays unspent."""
     _setting(cafe, "counter.refund_approval_threshold_cents", "500")
     sale = _paid_sale(cafe, ("soup", "1"))
     soup = _line_of(cafe, sale, "soup")
-    status, body = _correct(cafe, soup["id"])
-    assert status == 403 and body["approval_required"] is True, body
-    assert _rows(cafe, "refunds") == []
     # A cashier cannot approve themselves.
     status, body = cafe.call("cara", "POST", "/collections/counter_approvals/records",
                              {"kind": "refund", "order_line_id": soup["id"],
@@ -172,6 +173,34 @@ def test_a_cashier_needs_a_managers_approval_above_the_threshold(cafe):
     status, approval = cafe.call("lee", "POST", "/collections/counter_approvals/records",
                                  {"kind": "refund", "order_line_id": soup["id"],
                                   "max_amount_cents": "650", "reason_code": "quality"})
+    assert status == 201, approval
+    approval_id = approval["record"]["id"] if "record" in approval else approval["id"]
+    status, body = _correct(cafe, soup["id"], approval_id=approval_id, reason_code="quality")
+    assert status == 403 and body["manager_required"] is True, body
+    assert _rows(cafe, "refunds") == []
+    assert not _get(cafe, "counter_approvals", approval_id).get("used_at")
+
+
+def test_a_cashier_needs_a_managers_approval_above_the_threshold_when_unenforced():
+    """Unenforced, the counter behaves as before app-counter 0.10.0: a
+    cashier corrects up to the threshold, and above it with an approval."""
+    with _cafe_box(enforce=False) as cafe:
+        _cashier_needs_an_approval(cafe)
+
+
+def _cashier_needs_an_approval(cafe):
+    _setting(cafe, "counter.refund_approval_threshold_cents", "500")
+    sale = _paid_sale(cafe, ("soup", "1"))
+    soup = _line_of(cafe, sale, "soup")
+    status, body = _correct(cafe, soup["id"])
+    assert status == 403 and body["approval_required"] is True, body
+    assert _rows(cafe, "refunds") == []
+    # Unenforced, only the admin token writes through the records API; the
+    # approval is lee's (the shift lead's) as it would be over their sign-in.
+    status, approval = cafe.call("admin", "POST", "/collections/counter_approvals/records",
+                                 {"kind": "refund", "order_line_id": soup["id"],
+                                  "max_amount_cents": "650", "reason_code": "quality",
+                                  "owner_id": "lee"})
     assert status == 201, approval
     approval_id = approval["record"]["id"] if "record" in approval else approval["id"]
     status, body = _correct(cafe, soup["id"], approval_id=approval_id, reason_code="quality")

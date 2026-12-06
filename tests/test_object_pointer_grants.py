@@ -33,6 +33,7 @@ from __future__ import annotations
 import pytest
 from test_findings_access_control import _json, _text, make_site  # noqa: F401
 
+import object_identity
 import object_records
 import object_schemas
 
@@ -226,7 +227,13 @@ def _tm_box(make_site):
     users = _users(site, "dana", "eve")
     users["boss"] = site.user("boss", roles=["manager"])
     site.create("projects", {"id": "proj-acme", "name": "Acme", "owner_id": "boss"})
-    site.create("contacts", {"id": "c-boss", "first_name": "Acme", "owner_id": "boss"})
+    site.create("contacts", {"id": "c-boss", "first_name": "Acme", "owner_id": "boss",
+                             "email": "ap@acme.example", "linked_user_id": "acme"})
+    # The customer's own sign-in, the account the contact is linked to by its
+    # staff-set linked_user_id: who owns a T&M invoice since app-invoices 0.25.0
+    # (the owner's decision B3a; the link, not the email, since 0.26.0).
+    object_identity.create_user({"user_id": "acme", "email": "ap@acme.example",
+                                 "status": "active"}, base_dir=site.data)
     site.create("contacts", {"id": "c-eve", "first_name": "Friend", "owner_id": "eve"})
     site.create("time_logs", {"id": "t1", "project_id": "proj-acme",
                               "started_at": "2026-06-15T09:00:00Z",
@@ -244,18 +251,19 @@ def _bill(site, headers, **fields):
                         headers)
 
 
-def test_a_managers_tm_invoice_is_the_managers(make_site):
+def test_a_managers_tm_invoice_is_the_customers_and_records_the_manager(make_site):
     site, users = _tm_box(make_site)
     response = _bill(site, users["boss"], customer_id="c-boss")
     assert response.status == 200, _text(response)
     (invoice,) = site.rows("invoices")
-    assert (invoice["owner_id"], invoice["customer_id"]) == ("boss", "c-boss")
-    assert {line["owner_id"] for line in site.rows("invoice_lines")} == {"boss"}
+    assert (invoice["owner_id"], invoice["customer_id"], invoice["raised_by"]) == (
+        "acme", "c-boss", "boss")
+    assert {line["owner_id"] for line in site.rows("invoice_lines")} == {"acme"}
 
 
 def test_a_manager_cannot_hand_the_invoice_to_somebody_else(make_site):
     site, users = _tm_box(make_site)
-    response = _bill(site, users["boss"], owner_id="eve")
+    response = _bill(site, users["boss"], owner_id="eve", customer_id="c-boss")
     assert response.status == 403, _text(response)
     assert _json(response)["field"] == "owner_id"
     assert site.rows("invoices") == [] and site.rows("invoice_lines") == []
@@ -281,12 +289,13 @@ def test_an_admin_may_raise_the_invoice_for_anybody(make_site):
     assert (invoice["owner_id"], invoice["customer_id"]) == ("eve", "c-eve")
 
 
-# --- the rule: staff raise from hours belongs to the staff member who raised it --------------
+# --- the rule: an invoice raised from hours is the customer's; raised_by names the manager ----
 
 def _raised(make_site):
-    """boss (manager) bills dana's hour; dana is neither raiser nor manager."""
+    """boss (manager) bills dana's hour to Acme; dana is neither raiser,
+    customer nor manager."""
     site, users = _tm_box(make_site)
-    assert _bill(site, users["boss"]).status == 200
+    assert _bill(site, users["boss"], customer_id="c-boss").status == 200
     (invoice,) = site.rows("invoices")
     (line,) = site.rows("invoice_lines")
     return site, users, invoice, line
@@ -295,7 +304,7 @@ def _raised(make_site):
 def test_an_employee_whose_hours_were_billed_cannot_see_or_change_the_invoice(make_site):
     site, users, invoice, line = _raised(make_site)
     dana = users["dana"]
-    assert invoice["owner_id"] == "boss"
+    assert (invoice["owner_id"], invoice["raised_by"]) == ("acme", "boss")
     for path in (f"/collections/invoices/records/{invoice['id']}",
                  f"/collections/invoice_lines/records/{line['id']}"):
         assert site.call(path, headers=dana).status in (403, 404)
@@ -305,7 +314,7 @@ def test_an_employee_whose_hours_were_billed_cannot_see_or_change_the_invoice(ma
     if listing.status == 200:
         assert invoice["id"] not in listing.body.decode()
     assert site.row("invoices", invoice["id"])["notes"] == invoice["notes"]
-    assert site.row("invoice_lines", line["id"])["owner_id"] == "boss"
+    assert site.row("invoice_lines", line["id"])["owner_id"] == "acme"
 
 
 def test_an_admin_may_name_another_owner_for_the_invoice_and_its_lines(make_site):
@@ -395,4 +404,4 @@ def test_a_manager_may_put_the_whole_invoice_back_with_its_owner_unchanged(make_
     response = site.call(path, method="PUT", headers=users["boss"], payload=body)
     assert response.status == 200, _text(response)
     stored = site.row("invoices", ids["invoices"])
-    assert (stored["owner_id"], stored["notes"]) == ("boss", "corrected")
+    assert (stored["owner_id"], stored["notes"]) == ("acme", "corrected")
