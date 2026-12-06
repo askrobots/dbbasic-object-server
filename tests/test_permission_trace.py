@@ -99,6 +99,14 @@ def _same_fields(cls, value):
     return cls(**{f.name: getattr(value, f.name) for f in dataclasses.fields(value)})
 
 
+def _frozen_rule(rule):
+    # `broken` (a stored require read strictly) came after f88e2cc, and only
+    # a require carries it, which the frozen engine never judges.
+    values = {f.name: getattr(rule, f.name) for f in dataclasses.fields(rule)}
+    assert values.pop("broken") == frozenset(), "the frozen engine judges no broken require"
+    return frozen.PermissionRule(**values)
+
+
 _FROZEN_POLICIES: dict[int, tuple[Any, Any]] = {}
 
 
@@ -119,7 +127,7 @@ def _to_frozen_policy(policy: PermissionPolicy | None):
     # the frozen engine's to judge: absent is legacy, which is what the
     # frozen engine is. Anything else fails here, loudly, as a new field would.
     assert values.pop("combining") is None, "the frozen engine judges only policies without combining"
-    values["rules"] = tuple(_same_fields(frozen.PermissionRule, rule) for rule in policy.rules)
+    values["rules"] = tuple(_frozen_rule(rule) for rule in policy.rules)
     converted = frozen.PermissionPolicy(**values)
     _FROZEN_POLICIES[id(policy)] = (policy, converted)
     return converted

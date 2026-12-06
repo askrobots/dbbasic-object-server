@@ -193,6 +193,15 @@ class PermissionRule:
     # part of a rule's equality: the rule is still the rule the file holds.
     # Meaningless on a deny, which is applied whatever this says.
     not_applied: bool = field(default=False, compare=False)
+    # Set only when a stored REQUIRE is read with a serious finding
+    # (_mark_broken_requires, run by policy_from_dict): the keys the engine
+    # could not read as written. A broken fence must never become no fence,
+    # so the engine reads each of these keys the strict way: an unreadable
+    # row_filter is one no row meets, an unreadable window is always open,
+    # an unreadable principal is everybody, unreadable actions are every
+    # action, and an object_id is ignored (the rule fences its collection).
+    # Like not_applied: never in the file, not part of equality or the id.
+    broken: frozenset[str] = field(default=frozenset(), compare=False)
 
     def __post_init__(self) -> None:
         if self.on_behalf is not False:
@@ -1911,37 +1920,44 @@ def _explain_problem(problem: Mapping[str, Any], rule: Any) -> tuple[bool, str, 
 
 
 def _explain_require_problem(key: str, message: str) -> tuple[bool, str, str]:
-    """(serious, today, fix) for a stored require rule. Serious is "allows
-    more than written": a mistake that makes the require refuse LESS than
-    written -- it applies to nobody, never, or to no row. A mistake that
-    makes it refuse more (a dropped collection: every collection) is not."""
+    """(serious, today, fix) for a stored require rule. Serious is a mistake
+    that, read loosely, would make the require refuse LESS than written --
+    apply to nobody, never, or to no row. The engine does not read those
+    loosely: it marks the rule broken and reads the key the strict way
+    (_mark_broken_requires), so `today` says what it does instead, which is
+    refuse more. A mistake that already makes it refuse more (a dropped
+    collection: every collection) is not serious."""
     if key not in RULE_KEYS:
         match = difflib.get_close_matches(key, sorted(RULE_KEYS), n=1, cutoff=0.6)
         closest = match[0] if match else None
         fix = (f"rename it to {closest!r}" if closest else f"remove {key!r}") + " and save the policy"
         if closest == "row_filter":
-            return (True, "the engine ignores this key, so this require has no row filter and "
-                          "refuses nothing", fix)
+            return (True, "the engine cannot read this key as a row filter, so no row meets this "
+                          "require and it refuses every row it applies to", fix)
         return (False, "the engine ignores this key, so this require applies more widely than written", fix)
     if key == "row_filter":
         fix = ('give the require a row_filter naming what every row must match, such as '
                '{"account_id": "$account_id"} (docs/permissions-model.md)')
         if message == _REQUIRE_NEEDS_FILTER:
-            return (True, "this require has no row filter, so it holds for every row and refuses nothing", fix)
+            return (True, "this require has no row filter, so no row meets it and it refuses every "
+                          "row it applies to", fix)
         return (False, "as the engine reads it this filter matches no row, so this require refuses "
                        "every row it applies to", fix)
     if key == "object_id":
-        return (True, "this require names an object, so it never applies to a collection's rows",
+        return (True, "this require names an object, which has no rows; the engine ignores object_id "
+                      "and fences every row of the rule's collection",
                 "remove object_id and name the collection whose rows it fences")
     if key == "principal":
-        return (True, "this principal matches nobody, so this require never applies",
+        return (True, "this principal matches nobody as written, so the engine applies this require "
+                      "to everybody but an admin",
                 "write the principal as public, registered, owner, role:<name>, user:<id>, "
                 "account:<id> or subscription:<plan>")
     if key in ("valid_from", "expires_at"):
-        return (True, f"the engine cannot read this {key}, so this require never applies",
+        return (True, f"the engine cannot read this {key}, so it holds this require in force at all times",
                 f"write {key} as an ISO-8601 date or timestamp, such as 2027-01-31T00:00:00Z")
     if key == "actions":
-        return (True, "an action that is not one matches no request, so this require may never apply",
+        return (True, "an action that is not one cannot be matched, so the engine applies this require "
+                      "to every action",
                 "list each action once, from: " + ", ".join(sorted(RULE_ACTIONS)))
     if key in ("fields", "denied_fields"):
         return (False, f"the engine ignores {key} on a require and judges the whole row",
@@ -2108,7 +2124,7 @@ def policy_from_dict(payload: Mapping[str, Any]) -> PermissionPolicy:
     rules_payload = payload.get("rules", ())
     if not isinstance(rules_payload, (list, tuple)):
         raise ValueError("Permission policy rules must be a list")
-    rules = tuple(rule_from_dict(rule) for rule in rules_payload)
+    rules = _mark_broken_requires(tuple(rule_from_dict(rule) for rule in rules_payload), rules_payload)
 
     combining = payload.get("combining")
     if combining is not None and combining not in COMBINING_AVAILABLE:
@@ -2576,26 +2592,30 @@ def _failing_require(
     for rule in rules:
         if rule.effect != "require":
             continue
-        if not _rule_is_active(rule, now):
+        broken = rule.broken
+        if not (broken & _WINDOW_KEYS) and not _rule_is_active(rule, now):
             if misses is not None:
                 misses.append((rule, "inactive"))
             continue
-        if not _action_matches(rule, action):
+        if "actions" not in broken and not _action_matches(rule, action):
             if misses is not None:
                 misses.append((rule, "action"))
             continue
-        if not _resource_matches(rule, collection=collection, object_id=object_id):
+        if not _resource_matches(rule, collection=collection,
+                                 object_id=rule.object_id if "object_id" in broken else object_id):
             if misses is not None:
                 misses.append((rule, "resource"))
             continue
-        if not _principal_matches(rule.principal, subject, roles, record=record):
+        if "principal" not in broken and not _principal_matches(rule.principal, subject, roles, record=record):
             if misses is not None:
                 misses.append((rule, "principal"))
             continue
-        if rule.row_filter and record is None:
+        if (rule.row_filter or "row_filter" in broken) and record is None:
             if misses is not None:
                 misses.append((rule, "row_filter_needs_record"))
             continue
+        if "row_filter" in broken:
+            return rule  # a filter the engine cannot read: no row meets it
         if record is None or _require_holds(record, rule.row_filter, subject, collection=collection):
             if misses is not None:
                 misses.append((rule, "row_filter_holds"))
@@ -2620,9 +2640,97 @@ def _require_holds(
         for condition in _iter_conditions(expected):
             op, raw_value = _condition_op_value(condition)
             resolved = _resolve_filter_value(raw_value, subject, collection=collection)
+            if _unresolved_variable(raw_value, resolved):
+                return False
             if not _condition_matches(op, actual, resolved, unknown=False):
                 return False
     return True
+
+
+def _unresolved_variable(raw_value: Any, resolved: Any) -> bool:
+    """Is ``raw_value`` a $-variable that resolved to nothing for this
+    subject: None, blank, or left as written (not a variable the engine
+    knows)? A require condition on one holds for no row, whatever the
+    operator: `{"op": "ne", "value": "$account_id"}` must not let a user
+    with no account through. A set-valued variable that resolves to an
+    empty set is an answer ("none"), not nothing, and is judged as one."""
+    if not (isinstance(raw_value, str) and raw_value.startswith("$")):
+        return False
+    if resolved is None or resolved == raw_value:
+        return True
+    return isinstance(resolved, str) and not resolved.strip()
+
+
+_WINDOW_KEYS = frozenset({"valid_from", "expires_at"})
+# The rule keys whose serious mistake _mark_broken_requires records. An
+# unknown key that is a misspelling of row_filter counts as row_filter.
+_BROKEN_REQUIRE_KEYS = frozenset({"row_filter", "object_id", "principal", "actions"}) | _WINDOW_KEYS
+
+
+def _mark_broken_requires(rules: tuple[PermissionRule, ...], payloads: Any) -> tuple[PermissionRule, ...]:
+    """``rules`` with every require that has a serious finding marked
+    ``broken`` (see PermissionRule.broken). Always, not only under
+    DBBASIC_POLICY_FAIL_CLOSED_WIDENED_ALLOWS: that setting exists because
+    switching off a widened ALLOW takes something away from someone, while
+    reading a broken require strictly only refuses, and a fence that quietly
+    refuses nothing is the failure require exists to prevent. Admin roles
+    are decided before any require, so this can never lock an admin out.
+    Returns ``rules`` itself when no rule is a require (the common case)."""
+    if not any(rule.effect == "require" for rule in rules):
+        return rules
+    marked = []
+    for rule, payload in zip(rules, payloads):
+        if rule.effect != "require" or not isinstance(payload, Mapping):
+            marked.append(rule)
+            continue
+        broken = set()
+        for key, message in rule_declaration_problems({**payload, "effect": "require"}):
+            serious, _today, _fix = _explain_require_problem(key, message)
+            if not serious:
+                continue
+            if key not in RULE_KEYS:
+                key = "row_filter"  # the only unknown key _explain_require_problem calls serious
+            if key in _BROKEN_REQUIRE_KEYS:
+                broken.add(key)
+        marked.append(replace(rule, broken=frozenset(broken)) if broken else rule)
+    return tuple(marked)
+
+
+def failing_require(
+    subject: PermissionSubject | None,
+    action: str,
+    *,
+    policy: PermissionPolicy | None,
+    collection: str,
+    record: Mapping[str, Any],
+    now: datetime | None = None,
+) -> PermissionRule | None:
+    """The require rule ``record`` does not meet for ``subject`` doing
+    ``action`` on ``collection``, or None when it meets every one that
+    applies (or an admin role passes them all).
+
+    The engine's own require step, alone: for code that reads or writes
+    rows WITHOUT asking check_permission for each (an owner-scoped fold, an
+    object whose own check is stricter than the rules), so a fence holds
+    there too. It is not a grant: None says only that no require refuses
+    the row. A policy that is None fails closed with ValueError, as the
+    caller must refuse anyway."""
+    if policy is None:
+        raise ValueError("no permission policy, so whether a require refuses this row cannot be known")
+    rules = _require_rules(policy.rules)
+    if not rules:
+        return None
+    actor = subject or PermissionSubject.anonymous()
+    roles = _subject_roles(actor, policy)
+    if _has_admin_role(roles, policy):
+        return None
+    return _failing_require(rules, actor, roles, action.lower(), collection=collection, object_id=None,
+                            record=record, now=now or datetime.now(timezone.utc))
+
+
+def has_require_rules(policy: PermissionPolicy | None) -> bool:
+    """Does ``policy`` hold any require rule? (None: unknown, so True.)"""
+    return policy is None or bool(_require_rules(policy.rules))
 
 
 def _rule_is_active(rule: PermissionRule, now: datetime) -> bool:

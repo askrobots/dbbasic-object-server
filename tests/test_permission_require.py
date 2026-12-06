@@ -337,8 +337,9 @@ def test_saving_a_policy_holds_a_require_to_dron_like_any_rule(tmp_path):
 
 def test_a_stored_require_with_no_row_filter_is_a_serious_finding():
     """A file a hand edit left that way is still read (a box never stops
-    serving over its own file): the require refuses nothing, and the status
-    surfaces say so as serious, since it allows more than written."""
+    serving over its own file), strictly: no row meets the require
+    (tests/test_permission_require_strict.py), and the status surfaces
+    report it as serious."""
     stored = {"rules": [{k: v for k, v in GOOD.items() if k != "row_filter"}]}
     findings = permissions.stored_policy_findings(stored, fail_closed=False)
     assert [(f["key"], f["serious"]) for f in findings if f["key"] == "row_filter"] == [("row_filter", True)]
