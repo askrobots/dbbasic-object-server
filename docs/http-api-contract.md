@@ -1596,8 +1596,10 @@ Response (abridged):
   "status": "ok",
   "question": {"action": "read", "collection": "invoices", "id": "inv1", "fields": null, "now": null},
   "subject": {"user_id": "alice", "account_id": "acme", "roles": [], "subscriptions": [],
-              "authenticated": true, "from": "identity_store"},
+              "authenticated": true, "shared_records": {}, "from": "identity_store"},
   "identity": {"found": true, "usable": true, "refused_because": [], "identity_source": null},
+  "caveats": ["This answer uses all of the user's current roles and subscriptions. ...",
+              "An API key carries the user's own subscriptions, not their account's, ..."],
   "enforcement": {"mode": "enforced", "applied": true, "note": "..."},
   "decision": {"allowed": true, "reason": "...", "code": "allowed", "http_status": 200,
                "row_filter": {}, "fields": null, "denied_fields": ["internal_notes"]},
@@ -1619,6 +1621,11 @@ Response (abridged):
   "record": {"id": "inv1", "found": true, "field_names": ["account_id", "cost", "id", "internal_notes"]}
 }
 ```
+
+`caveats` comes with every `user` answer: a session created with an explicit
+roles or subscriptions list carries only that subset, and an API key carries
+the user's own subscriptions but not their account's, so either may be
+refused what the answer allows. It does not change the decision.
 
 `decision` is exactly what `check_permission` returns for that subject,
 action, collection and row; `trace` is `trace_to_dict`'s. The answer names a

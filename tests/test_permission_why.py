@@ -267,6 +267,74 @@ def test_an_unknown_user_is_404_and_a_disabled_one_is_explained_with_a_warning(b
     assert answer["identity"]["refused_because"]
 
 
+def test_a_user_resolves_to_the_subject_a_live_session_of_theirs_carries(box):
+    """`user` must be asked about as their own session would be decided:
+    their account's subscriptions merged with their own, their project
+    grants and their record shares. Leaving any out explains a different
+    person (a `subscription:` or `$shared_records` rule would read as
+    refused where the box allows)."""
+    object_identity.set_account_subscriptions("acme", ["pro"], actor="test", actor_method="test",
+                                              base_dir=box)
+    object_identity.create_user({"user_id": "cara", "email": "cara@example.org",
+                                 "account_id": "acme", "roles": ["support"],
+                                 "subscriptions": ["beta"]}, base_dir=box)
+    write_records(box, "projects", "id\towner_id\tname\np-own\tcara\tmine\n")
+    write_records(box, "project_access", "id\tproject_id\tuser_id\tpermission\n"
+                  "g1\tp-read\tcara\tread\ng2\tp-write\tcara\twrite\n")
+    write_records(box, "record_shares", "id\tcollection\trecord_id\tuser_id\tpermission\n"
+                  "s1\tinvoices\tinv2\tcara\tread\n")
+    token = _session(box, "cara")
+    live = object_server._permission_subject({"authorization": f"Bearer {token}"})
+    resolved, identity = object_server._why_subject_for_user("cara")
+    assert resolved == live
+    assert identity["usable"] is True
+    # and the answer shows it
+    status, answer = why({"user": "cara", "action": "read", "collection": "invoices"})
+    assert status == 200, answer
+    subject = answer["subject"]
+    assert sorted(subject["subscriptions"]) == ["beta", "pro"]
+    assert sorted(subject["project_ids"]) == ["p-read", "p-write"]
+    assert subject["owned_project_ids"] == ["p-own"]
+    assert subject["writable_project_ids"] == ["p-write"]
+    assert subject["shared_records"] == {"invoices": ["inv2"]}
+
+
+def test_a_user_answer_carries_the_credential_caveats_and_a_subject_answer_does_not(box):
+    status, answer = why({"user": "alice", "action": "read", "collection": "invoices"})
+    assert status == 200
+    caveats = " ".join(answer["caveats"])
+    assert "explicit roles or subscriptions" in caveats
+    assert "API key" in caveats and "subscription:" in caveats
+    status, answer = why({"subject": {"user_id": "alice"}, "action": "read", "collection": "invoices"})
+    assert status == 200 and "caveats" not in answer
+
+
+def test_set_on_create_lets_a_read_field_be_sent_on_create_only(box):
+    """A field at level `read` with `set_on_create: true` may be sent by whoever
+    may create the row, once; an update is held to `read` (denied_write_fields)."""
+    schema = json.loads((box / "schemas" / "invoices.json").read_text())
+    schema["fields"].append({"name": "number", "permissions": {"default": "read"},
+                             "set_on_create": True})
+    (box / "schemas" / "invoices.json").write_text(json.dumps(schema))
+    policy = json.loads(json.dumps(POLICY))
+    policy["rules"].append({"effect": "allow", "principal": "registered", "actions": ["create"],
+                            "collection": "invoices", "reason": "customers raise invoices"})
+    object_permission_store.replace_policy(policy, base_dir=box)
+    object_permission_store._POLICY_CACHE.clear()
+    status, answer = why({"user": "alice", "action": "create", "collection": "invoices",
+                          "fields": ["number", "status"]})
+    assert status == 200, answer
+    assert answer["decision"]["allowed"] is True
+    fields = {f["name"]: f for f in answer["fields"]}
+    assert fields["number"]["schema"]["set_on_create"] is True
+    assert fields["number"]["outcome"] == "may_send"
+    assert "set_on_create" in fields["number"]["because"]
+    assert fields["status"]["outcome"] == "refused"      # read, without the flag
+    status, answer = why({"user": "alice", "action": "update", "collection": "invoices", "id": "inv1",
+                          "fields": ["number"]})
+    assert answer["fields"][0]["outcome"] == "refused"
+
+
 def test_bad_requests_are_400(box):
     for body in (
         {"action": "read", "collection": "invoices"},                      # no subject
@@ -389,7 +457,10 @@ def _snapshot(*roots):
 
 
 def test_asking_writes_nothing_and_runs_no_hook(box, tmp_path):
-    # warm every cache first, so a first-read side effect is not mistaken for the route's
+    # Warm up first: a server's FIRST request of any kind writes
+    # metrics/history.tsv (the server-wide metrics sample), whatever the
+    # route; GET /permissions/policy does the same. That write is not this
+    # route's, so the snapshot is taken after one call.
     why({"user": "alice", "action": "read", "collection": "invoices", "id": "inv1"})
     before = _snapshot(box, tmp_path / "objects")
     for body in (

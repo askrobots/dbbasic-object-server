@@ -1835,6 +1835,15 @@ identity store, or `subject`, an explicit principal set.
   so `usable` is false and the decision is what the policy alone would say.
   A user linked to an identity source gets their roles from the source at
   sign-in; the answer uses the roles this box holds and says so.
+- The `user` answer can be wider than one of the person's own credentials,
+  and says so in `caveats` (the decision is not changed to match any one
+  credential). A session created with an explicit `roles` or
+  `subscriptions` list carries only that subset (capped by the user's
+  current roles), where the answer uses all of them. A request made with an
+  API key carries the user's own subscriptions but not their account's, so
+  it may be refused a `subscription:` rule the answer allows.
+- The answer's `subject` also lists `shared_records` (collection to record
+  ids), since a `$shared_records` row filter decides on them.
 - A `user` with no row is `404 user_not_found`, not an anonymous answer:
   explaining a typo as "anonymous is refused" would mislead. A person the
   box has no row for (one an identity source vouches for, one not yet

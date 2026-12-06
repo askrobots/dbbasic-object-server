@@ -6465,6 +6465,16 @@ async def _handle_permissions_check(
     )
 
 
+# Where the subject `user` resolves to can be wider than what one of the
+# person's own credentials carries. Fixed text, given with every `user`
+# answer; the decision is not changed to match any one credential.
+_WHY_USER_CAVEATS = (
+    "This answer uses all of the user's current roles and subscriptions. A session created "
+    "with an explicit roles or subscriptions list carries only that subset (capped by the "
+    "user's current roles), so such a session may be refused what this answer allows.",
+    "An API key carries the user's own subscriptions, not their account's, so a request made "
+    "with an API key may be refused a 'subscription:' rule that this answer allows.",
+)
 _WHY_KEYS = frozenset({"user", "subject", "action", "collection", "id", "fields", "now"})
 _WHY_ENFORCEMENT_NOTES = {
     "enforced": "Permissions are enforced: a request would get this decision.",
@@ -6615,7 +6625,13 @@ async def _handle_permissions_why(
             "fields": asked_fields,
             "now": checked_at.isoformat() if checked_at is not None else None,
         },
-        "subject": {**_permission_subject_payload(subject), "from": subject_from},
+        "subject": {
+            **_permission_subject_payload(subject),
+            # Record shares decide a `$shared_records` row filter; the ids
+            # are the operator's own grants, never record contents.
+            "shared_records": {name: list(ids) for name, ids in sorted(subject.shared_records.items())},
+            "from": subject_from,
+        },
         "enforcement": {
             "mode": mode,
             "applied": mode == "enforced",
@@ -6625,6 +6641,7 @@ async def _handle_permissions_why(
     }
     if identity is not None:
         answer["identity"] = identity
+        answer["caveats"] = list(_WHY_USER_CAVEATS)
     if record_id is not None:
         answer["record"] = {"id": record_id, "found": True, "field_names": sorted(record or {})}
     await _send_json(send, answer)
