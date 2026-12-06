@@ -263,6 +263,9 @@ USER_EXECUTION_RETRY_AFTER_SECONDS = 1
 DEFAULT_RATE_LIMIT_REQUESTS = 0
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
 DEFAULT_OBJECT_TIMEOUT_SECONDS = 0.0
+# ?logs=true&offset= bound. Retention keeps at most a few million entries
+# (33 files of 10 MB), so this only refuses numbers no log can reach.
+LOG_OFFSET_MAX = 10_000_000
 TRUE_VALUES = {"1", "true", "yes", "on"}
 SENSITIVE_GET_FLAGS = {
     "source",
@@ -7960,14 +7963,29 @@ async def _handle_object_logs_get(
     object_id: str,
     query: dict[str, str],
 ) -> None:
+    """Serve ``?logs=true``: oldest-first by default, newest with ``tail=N``.
+
+    The default (``limit``, now with ``offset``) is kept as it was for the
+    clients that read it: every retained file is read, in storage order.
+    ``tail`` is the read a log viewer wants -- the newest N, oldest to
+    newest within the page, with ``offset`` paging backwards -- and it reads
+    only as much of the history as the page needs, off the event loop.
+    No total is returned: counting would mean decompressing every rotated
+    file, which is the cost tail exists to avoid.
+    """
+    if query.get("tail") is not None:
+        await _handle_object_logs_tail_get(send, object_id, query)
+        return
     try:
         _ensure_object_source_exists(object_id)
         limit = _query_int(query, "limit", default=100, minimum=1, maximum=1000)
+        offset = _query_int(query, "offset", default=0, minimum=0, maximum=LOG_OFFSET_MAX)
         logs = object_logs.get_object_logs(
             object_id,
             base_dir=_data_dir(),
             level=query.get("level"),
             limit=limit,
+            offset=offset,
         )
     except ValueError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
@@ -7988,6 +8006,51 @@ async def _handle_object_logs_get(
             "count": len(logs),
         },
     )
+
+
+async def _handle_object_logs_tail_get(
+    send,
+    object_id: str,
+    query: dict[str, str],
+) -> None:
+    try:
+        _ensure_object_source_exists(object_id)
+        if query.get("limit") is not None:
+            raise ValueError("Query parameters 'tail' and 'limit' cannot be combined")
+        tail = _query_int(query, "tail", minimum=1, maximum=object_logs.TAIL_MAX)
+        offset = _query_int(query, "offset", default=0, minimum=0, maximum=LOG_OFFSET_MAX)
+        base_dir = _data_dir()
+        result = await asyncio.to_thread(
+            object_logs.tail_object_logs,
+            object_id,
+            base_dir=base_dir,
+            tail=tail,
+            offset=offset,
+            level=query.get("level"),
+        )
+    except (ValueError, InvalidObjectIdError) as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
+        return
+    except object_source.ObjectSourceNotFoundError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
+        return
+
+    payload = {
+        "status": "ok",
+        "object_id": object_id,
+        "logs": result.entries,
+        "count": len(result.entries),
+        "order": "oldest_first",
+        "tail": tail,
+        "offset": offset,
+        "has_more": result.has_more,
+        "next_offset": offset + tail if result.has_more else None,
+        "newest_entry_id": result.newest_entry_id,
+        "newest_timestamp": result.newest_timestamp,
+    }
+    if result.unreadable_files:
+        payload["unreadable_files"] = result.unreadable_files
+    await _send_json(send, payload)
 
 
 async def _handle_object_source_changes_get(

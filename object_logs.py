@@ -7,16 +7,26 @@ data/logs/{object_id}/log.tsv
 Rows are written with a header. The default fields are ``entry_id``,
 ``timestamp``, ``level``, and ``message``; object code may add extra columns.
 The active log stays plain TSV. Rotated logs are gzip-compressed by default.
+
+Two readers: get_object_logs reads every retained file and returns them in
+storage order (the active file, then rotated files oldest to newest);
+tail_object_logs returns the newest entries and opens only as many files as
+it needs.
 """
 
 from __future__ import annotations
 
 import csv
 import gzip
+import io
 import os
+import re
 import shutil
+import time
+import zlib
 from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -182,6 +192,371 @@ def get_object_logs(
     if limit is not None:
         entries = entries[:limit]
 
+    return entries
+
+
+# --- Reading the newest entries ---------------------------------------------
+#
+# get_object_logs above reads every retained file, gzip included, on every
+# call, and its order is the active file first and then the rotated files
+# oldest to newest. For an object that has run tens of thousands of times no
+# request could reach the newest entries (limit is capped at 1000 and the
+# route never passed offset), and each poll decompressed the whole history.
+# tail_object_logs reads newest-first and stops as soon as it has enough:
+# the active file is read backwards in growing blocks, and a rotated file is
+# opened only when the files newer than it did not hold enough entries.
+#
+# Records are CSV with quoting, so a message holding a newline spans several
+# physical lines. Reading backwards, a newline ends a record only when the
+# bytes after it hold an even number of quote characters (the writer's
+# QUOTE_MINIMAL output doubles a literal quote, so the count of `"` before any
+# point says whether that point is inside a quoted field). The parity is
+# counted from a known record end -- the end of the snapshot -- never from
+# the start of the file, which is what makes reading from the end possible.
+#
+# Every row the writer produces has exactly one value per header field, so a
+# row that does not is either a hand-edited line or a block boundary placed
+# wrongly (a torn write that ended inside a quoted field flips the parity).
+# Either way the reader stops guessing and reads that one file whole, as
+# get_object_logs does, so the answer is never worse than the old reader's;
+# only slower, for that file.
+
+TAIL_MAX = 1000
+_TAIL_FIRST_BLOCK = 64 * 1024
+_HEADER_MAX_BYTES = 64 * 1024
+_TAIL_LOCK_WAIT_SECONDS = 2.0
+_RECORD_BYTES = re.compile(rb'["\r\n]')
+
+
+@dataclass
+class LogTail:
+    """The newest entries of an object's log, and what a pager needs next.
+
+    ``entries`` is oldest to newest (chronological, the way ``tail -n``
+    prints), so a client appends a page below what it already shows.
+    ``newest_entry_id``/``newest_timestamp`` describe the newest entry that
+    matches the filters, whatever ``offset`` skipped: a poller compares the
+    id to learn that something new was written. ``has_more`` says whether an
+    older matching entry is still retained on disk. ``rotated_files_read``
+    and ``unreadable_files`` say how much of the history was touched.
+    """
+
+    entries: list[dict[str, Any]] = field(default_factory=list)
+    has_more: bool = False
+    newest_entry_id: str | None = None
+    newest_timestamp: str | None = None
+    rotated_files_read: int = 0
+    unreadable_files: list[str] = field(default_factory=list)
+
+
+class _NotTailable(Exception):
+    """This file cannot be split from the end with confidence."""
+
+
+def tail_object_logs(
+    object_id: str,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    *,
+    tail: int,
+    offset: int = 0,
+    level: str | Iterable[str] | None = None,
+    **filters: str,
+) -> LogTail:
+    """Return the newest ``tail`` matching entries, skipping the newest ``offset``.
+
+    ``offset`` pages backwards: ``offset=0`` is the newest page,
+    ``offset=tail`` the page before it. Filters (``level`` and exact field
+    matches) apply before counting, as in get_object_logs, so a rare level
+    can make the reader walk further back to fill a page.
+
+    Which files are read is fixed once, under the writer's lock (see
+    _snapshot_log_files), so a rotation during the read neither repeats nor
+    drops entries -- when the lock is obtained. If the wait for it runs out
+    (a rotation holding it longer than _TAIL_LOCK_WAIT_SECONDS), the read is
+    best-effort: the rotation in progress may already have written its
+    archive while log.tsv is still there, so the newest archive's rows whose
+    entry_id the active file already gave are dropped. Rows without an
+    entry_id cannot be matched that way and may then appear twice.
+
+    The newest row is served only once it ends in a line break. A row a
+    writer has not finished is left out; so is a complete last row with no
+    line ending, which only a hand edit produces (get_object_logs keeps it).
+
+    A rotated file that cannot be decompressed is skipped and
+    named in ``unreadable_files`` rather than failing the request: before
+    this, one damaged archive made every log read of the object an error.
+    """
+    if tail < 1:
+        raise ValueError("tail must be at least 1")
+    if offset < 0:
+        raise ValueError("offset must be at least 0")
+
+    log_dir = object_log_dir(object_id, base_dir)
+    result = LogTail()
+    want = offset + tail + 1  # one more than the page says whether older ones exist
+    seen = 0
+    page_newest_first: list[dict[str, Any]] = []
+
+    def matches(entry: dict[str, Any]) -> bool:
+        return bool(_filter_entries([entry], level=level, filters=filters))
+
+    active, active_size, rotated, locked = _snapshot_log_files(log_dir)
+    active_ids: set[str] = set()
+    try:
+        sources: list[tuple[str, Any]] = []
+        if active is not None:
+            sources.append(("active", active))
+        sources.extend(("rotated", path) for path in rotated)
+
+        for kind, source in sources:
+            if seen >= want:
+                break
+            if kind == "active":
+                found = _plain_newest_matching(source, active_size, want - seen, matches)
+                if not locked:
+                    # Fewer than wanted, or no archive is read: so these are
+                    # all of the active file's matching rows when it matters.
+                    active_ids = {e["entry_id"] for e in found if e.get("entry_id")}
+            else:
+                first_archive = result.rotated_files_read == 0
+                try:
+                    found = _rotated_newest_matching(
+                        source, want - seen + (len(active_ids) if first_archive else 0), matches
+                    )
+                    if first_archive and active_ids:
+                        found = [e for e in found if e.get("entry_id") not in active_ids]
+                        found = found[: want - seen]
+                except FileNotFoundError:
+                    # Removed by retention after the snapshot; everything
+                    # older went first, so the retained history ends here.
+                    break
+                except (OSError, EOFError, zlib.error, csv.Error, UnicodeDecodeError):
+                    result.unreadable_files.append(source.name)
+                    continue
+                finally:
+                    result.rotated_files_read += 1
+            for entry in found:
+                if seen == 0:
+                    result.newest_entry_id = entry.get("entry_id")
+                    result.newest_timestamp = entry.get("timestamp")
+                if offset <= seen < offset + tail:
+                    page_newest_first.append(entry)
+                seen += 1
+    finally:
+        if active is not None:
+            active.close()
+
+    result.entries = page_newest_first[::-1]
+    result.has_more = seen > offset + tail
+    return result
+
+
+def _snapshot_log_files(log_dir: Path):
+    """Open the active log and list the rotated ones as one consistent view.
+
+    Rotation runs inside the writer's exclusive lock (``_log_file_lock``):
+    it moves or compresses log.tsv and then unlinks it. Taking the same lock
+    shared while opening log.tsv and listing the rotated files means the view
+    is either wholly before a rotation or wholly after it; without it, a
+    rotation landing between the two steps either listed the active file's
+    entries twice (as log.tsv and as the new archive) or dropped the archive.
+    The size is read under the lock too, and an append also happens inside
+    it, so the snapshot never ends in a half-written row from this writer.
+
+    The lock is only waited on briefly (a rotation compresses at most one
+    file), and never created: a reader must not need write access, and a
+    directory without the lock file has never had a writer that rotates.
+    Once released, the open file keeps its contents even if it is rotated
+    away, and the files listed can only disappear oldest first.
+    """
+    active_path = log_dir / LOG_FILE
+    lock_path = active_path.with_name(f".{active_path.name}.lock")
+    with _shared_log_lock(lock_path) as locked:
+        try:
+            active = active_path.open("rb")
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            active = None
+        active_size = os.fstat(active.fileno()).st_size if active is not None else 0
+        rotated = _rotated_log_files(log_dir) if log_dir.is_dir() else []
+    return active, active_size, rotated[::-1], locked
+
+
+@contextmanager
+def _shared_log_lock(lock_path: Path):
+    try:
+        import fcntl
+    except ImportError:  # no flock: best effort, as the writer is
+        yield False
+        return
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        yield False
+        return
+    locked = False
+    try:
+        deadline = time.monotonic() + _TAIL_LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    # Read without it: a half-written row is still left
+                    # out, but a rotation in progress may show its rows in
+                    # both log.tsv and the new archive (see tail_object_logs).
+                    break
+                time.sleep(0.005)
+        yield locked
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _rotated_newest_matching(path: Path, want: int, matches) -> list[dict[str, Any]]:
+    if path.suffix == ".gz":
+        # A gzip stream cannot be read backwards; it is opened only when the
+        # newer files did not hold enough entries.
+        found = []
+        for entry in reversed(_read_log_file(path)):
+            if matches(entry):
+                found.append(entry)
+                if len(found) >= want:
+                    break
+        return found
+    with path.open("rb") as f:
+        return _plain_newest_matching(f, os.fstat(f.fileno()).st_size, want, matches)
+
+
+def _plain_newest_matching(f, size: int, want: int, matches) -> list[dict[str, Any]]:
+    """Up to ``want`` matching entries of an uncompressed log, newest first.
+
+    Tries the end of the file as a record end (quote state 0), then as the
+    inside of a quoted field a torn write left open (state 1), and falls back
+    to reading the file whole when neither splits it cleanly.
+    """
+    if size == 0:
+        return []
+    for quote_state_at_end in (0, 1):
+        try:
+            return _backward_matching(f, size, want, matches, quote_state_at_end)
+        except _NotTailable:
+            continue
+    f.seek(0)
+    text = io.TextIOWrapper(io.BytesIO(f.read(size)), newline="")
+    entries = [entry for entry in (_clean_entry(row) for row in csv.DictReader(text, delimiter="\t")) if entry]
+    found = []
+    for entry in reversed(entries):
+        if matches(entry):
+            found.append(entry)
+            if len(found) >= want:
+                break
+    return found
+
+
+def _backward_matching(f, size: int, want: int, matches, quote_state_at_end: int):
+    fieldnames, body_start = _read_header(f, size)
+    if fieldnames is None:
+        raise _NotTailable
+    found: list[dict[str, Any]] = []
+    if size <= body_start:
+        return found
+
+    block = _TAIL_FIRST_BLOCK
+    pos = size
+    carry = b""
+    end_known = False  # whether a record end has been found below the snapshot end
+    while True:
+        start = max(body_start, pos - block)
+        f.seek(start)
+        buf = f.read(pos - start) + carry
+        pos = start
+        if not end_known:
+            # Drop what follows the last record end: a row a writer has
+            # not finished (only possible when the lock was not held).
+            last = _record_end(buf, quote_state_at_end, last=True)
+            if last is None:
+                if pos == body_start:
+                    # No record end anywhere. Under state 0 that is one
+                    # unfinished row only if it holds no quote; a quote may
+                    # be an unfinished row's open quoted field, which flips
+                    # every boundary, so let state 1 (or the whole-file
+                    # read) decide rather than call the file empty.
+                    if quote_state_at_end or b'"' in buf:
+                        raise _NotTailable
+                    return found  # nothing but an unfinished row
+                carry = buf
+                block *= 2
+                continue
+            buf = buf[: last + 1]
+            end_known = True
+        if pos == body_start:
+            segment, carry = buf, b""
+        else:
+            first = _record_end(buf, 0)
+            if first is None:  # one record longer than the block
+                carry = buf
+                block *= 2
+                continue
+            segment, carry = buf[first + 1 :], buf[: first + 1]
+        for entry in reversed(_parse_segment(segment, fieldnames)):
+            if matches(entry):
+                found.append(entry)
+                if len(found) >= want:
+                    return found
+        if pos == body_start:
+            return found
+        block = min(block * 2, 8 * 1024 * 1024)
+
+
+def _record_end(buf: bytes, quote_state_at_end: int, *, last: bool = False) -> int | None:
+    """Index of the first (or last) line break in ``buf`` that is outside quotes.
+
+    ``quote_state_at_end`` is 1 when the end of ``buf`` is inside a quoted
+    field. A ``\\r`` and a ``\\n`` both count, so ``\\r\\n`` (the writer's),
+    ``\\n`` (a hand edit) and a lone ``\\r`` all end records; the empty line
+    between a ``\\r`` and its ``\\n`` is skipped by the parser.
+    """
+    quotes_after = buf.count(b'"') + quote_state_at_end
+    found = None
+    for match in _RECORD_BYTES.finditer(buf):
+        if buf[match.start()] == 0x22:
+            quotes_after -= 1
+        elif quotes_after % 2 == 0:
+            if not last:
+                return match.start()
+            found = match.start()
+    return found
+
+
+def _read_header(f, size: int) -> tuple[list[str] | None, int]:
+    f.seek(0)
+    head = f.read(min(size, _HEADER_MAX_BYTES))
+    newline = head.find(b"\n")
+    if newline < 0 or b'"' in head[:newline]:
+        return None, 0
+    rows = list(csv.reader(io.TextIOWrapper(io.BytesIO(head[: newline + 1]), newline=""), delimiter="\t"))
+    if len(rows) != 1 or not rows[0]:
+        return None, 0
+    return rows[0], newline + 1
+
+
+def _parse_segment(segment: bytes, fieldnames: list[str]) -> list[dict[str, Any]]:
+    """Whole records, oldest first, decoded the way the old reader decodes them."""
+    text = io.TextIOWrapper(io.BytesIO(segment), newline="")
+    try:
+        rows = list(csv.reader(text, delimiter="\t", strict=True))
+    except csv.Error as exc:
+        raise _NotTailable from exc
+    entries = []
+    for row in rows:
+        if not row:
+            continue
+        if len(row) != len(fieldnames):
+            raise _NotTailable
+        entries.append(dict(zip(fieldnames, row)))
     return entries
 
 
