@@ -2670,6 +2670,7 @@ def _package_permission_rules(
         rules, gone = _load_permission_fragment(package_dir, entry, package_id=package_id)
         shipped.extend(rules)
         retracted.extend(gone)
+    _refuse_require_without_dron_0_3(package_id, package_dir, shipped + retracted)
     shipped_keys = {_rule_merge_key(rule) for rule in shipped}
     for rule in retracted:
         if _rule_merge_key(rule) in shipped_keys:
@@ -2679,6 +2680,52 @@ def _package_permission_rules(
                 f"{rule.effect} {rule.principal} {sorted(rule.actions)} on {target}"
             )
     return shipped, retracted
+
+
+# The DRON minor that added `"effect": "require"` (docs/dron.md, "Versioning").
+_REQUIRE_SINCE = (0, 3)
+
+
+def _refuse_require_without_dron_0_3(
+    package_id: str,
+    package_dir: Path,
+    rules: list[object_permissions.PermissionRule],
+) -> None:
+    """A package that ships (or retracts) a require rule must say it was
+    written for DRON 0.3 or later.
+
+    WHY ENFORCE IT. A require only narrows, and no server drops one
+    silently: a server before 0.3 refuses the unknown effect at install (and
+    one older than the DRON checks fails to read the rule at all). What the
+    key buys is the reason. On an 0.2 server a package declaring "0.3" is
+    refused with "written for DRON 0.3 and this server reads DRON 0.2;
+    upgrade the server", the cause; one without the key gets "effect
+    'require' is not 'allow' or 'deny'", which reads as a typo in the
+    package. Insisting here costs an author one line, and every package that
+    ships a require then announces the version it needs, which is what the
+    `dron` key is for. A package declaring 0.2 or 0.1, or nothing, installs
+    exactly as before when it has no require rule.
+
+    The manifest was already read and its `dron` judged (_refuse_unreadable_
+    dron_version) by the time rules are loaded; it is read again here
+    rather than carried in the normalised manifest, whose shape GET
+    /packages/<id> serves."""
+    if not any(rule.effect == "require" for rule in rules):
+        return
+    try:
+        declared = json.loads((package_dir / MANIFEST_FILE).read_text()).get("dron")
+    except (OSError, ValueError, AttributeError):
+        declared = None
+    match = _DRON_VERSION_RE.fullmatch(declared) if isinstance(declared, str) else None
+    if match is not None and (int(match.group(1)), int(match.group(2))) >= _REQUIRE_SINCE:
+        return
+    said = f'declares "dron": {json.dumps(declared)}' if declared is not None else "declares no dron version"
+    raise PackageInstallError(
+        f"Package {package_id} ships a require rule (\"effect\": \"require\", DRON "
+        f"{_REQUIRE_SINCE[0]}.{_REQUIRE_SINCE[1]}) but its {MANIFEST_FILE} {said}; add "
+        f'"dron": "{DRON_VERSION}" so a server that cannot read require refuses the package by its '
+        "version instead of by the rule. Nothing was installed."
+    )
 
 
 def _rule_merge_key(rule: object_permissions.PermissionRule) -> str:

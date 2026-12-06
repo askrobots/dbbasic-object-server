@@ -69,7 +69,7 @@ ADMIN_ACTIONS = frozenset(
     {READ, CREATE, UPDATE, DELETE, EXECUTE, SOURCE, STATE, LOGS, FILES, VERSIONS, ADMIN, SHARE}
 )
 ACCESS_MODES = frozenset({"public", "password", "registered", "subscription", "role_based", "private"})
-RULE_EFFECTS = frozenset({"allow", "deny"})
+RULE_EFFECTS = frozenset({"allow", "deny", "require"})
 
 # How a policy's rules combine (DRON decision A1, AskRobots 7ff96d81): a
 # per-policy switch, `"combining": "legacy" | "dron-1"`. A policy without
@@ -254,6 +254,31 @@ class PermissionRule:
             reason=reason,
         )
 
+    @classmethod
+    def require(
+        cls,
+        principal: str,
+        actions: Iterable[str],
+        *,
+        collection: str,
+        row_filter: Mapping[str, Any],
+        valid_from: str | None = None,
+        expires_at: str | None = None,
+        reason: str = "",
+    ) -> "PermissionRule":
+        """A restrictive rule: a row its principal reaches must match
+        ``row_filter``, whatever grants it (see _failing_require)."""
+        return cls(
+            effect="require",
+            principal=principal,
+            actions=frozenset(actions),
+            collection=collection,
+            row_filter=dict(row_filter),
+            valid_from=valid_from,
+            expires_at=expires_at,
+            reason=reason,
+        )
+
 
 @dataclass(frozen=True)
 class PermissionPolicy:
@@ -360,7 +385,9 @@ class PermissionDecision:
 # path to a frozen copy of the old function over every shipped rule and a
 # grid of made-up policies.
 
-TRACE_STEPS = ("admin", "deny", "access_mode", "allow", "owner_fallback")
+# "require" is recorded only for a policy that holds a require rule, so the
+# trace of every policy without one is what it was before the effect existed.
+TRACE_STEPS = ("admin", "deny", "require", "access_mode", "allow", "owner_fallback")
 
 # Why a rule of the step's effect was passed over: the FIRST test it failed,
 # in _matching_rule's own order. "action" and "resource" misses are not
@@ -377,8 +404,9 @@ MISS_REASONS = (
     # consulted only at the owner fallback step. Listed under its own reason
     # so the deny step does not read as "this subject is not the principal".
     "owner_fallback_marker",
-    "row_filter_needs_record",  # a filtered deny, asked with no record
+    "row_filter_needs_record",  # a filtered deny or require, asked with no record
     "row_filter",               # the record does not satisfy the row filter
+    "row_filter_holds",         # a require whose filter the record satisfies
 )
 
 
@@ -598,6 +626,25 @@ def _evaluate(
         if decided is not None:
             decided.append(("deny", explicit_deny))
         return PermissionDecision.deny(explicit_deny.reason or "explicit deny")
+
+    require_rules = _require_rules(active_policy.rules)
+    if require_rules:
+        require_misses: list[tuple[PermissionRule, str]] | None = [] if steps is not None else None
+        unmet = _failing_require(
+            require_rules, actor, roles, normalized_action,
+            collection=collection, object_id=object_id, record=record,
+            now=checked_at, misses=require_misses,
+        )
+        if steps is not None:
+            steps.append(_rule_step(
+                "require", "refused" if unmet is not None else "passed",
+                unmet, require_misses, active_policy.rules,
+                normalized_action, collection, object_id,
+                detail=(_REQUIRE_UNMET if unmet is not None else "every require rule that applies holds")))
+        if unmet is not None:
+            if decided is not None:
+                decided.append(("require", unmet))
+            return PermissionDecision.deny(unmet.reason or _REQUIRE_UNMET)
 
     mode_decision = _access_mode_decision(
         actor,
@@ -897,7 +944,7 @@ def check_rule_declaration(payload: Any) -> None:
     effect = payload["effect"]
     if effect not in RULE_EFFECTS:
         hint = f" (DRON spells it {effect.lower()!r})" if isinstance(effect, str) and effect.lower() in RULE_EFFECTS else ""
-        raise ValueError(f"effect {effect!r} is not 'allow' or 'deny'{hint}")
+        raise ValueError(f"effect {effect!r} is not 'allow', 'deny' or 'require'{hint}")
 
     principal = payload["principal"]
     if not isinstance(principal, str) or not (
@@ -948,6 +995,49 @@ def check_rule_declaration(payload: Any) -> None:
         raise ValueError("on_behalf must be true or false")
     if "row_filter" in payload:
         check_row_filter_declaration(payload["row_filter"], where="row_filter")
+    if effect == "require":
+        _check_require_declaration(payload)
+
+
+_REQUIRE_NEEDS_FILTER = ("a require rule needs a row_filter naming what every row must match "
+                         "(without one it holds for every row and refuses nothing)")
+_REQUIRE_NEEDS_COLLECTION = "a require rule must name the collection whose rows it fences"
+
+
+def _check_require_declaration(payload: Mapping[str, Any]) -> None:
+    """A require rule in the one shape that means something.
+
+    - a row_filter that tests something: a require with none holds for
+      every row and refuses nothing, which reads as a fence and is not one;
+    - a collection, and no object_id: objects have no rows, and an object
+      check is asked with no record, so a filtered require on an object
+      would wait for a row that never comes -- a fence that never applies;
+    - no fields or denied_fields: a require never grants, so it has no
+      field list to give; a list would read as hiding fields and the engine
+      judges the whole row (the trap a deny with `fields` already is);
+    - no on_behalf (it is an allow's grant) and not the owner_fallback
+      marker (a deny's switch).
+
+    Time windows are allowed, as on a deny: "until the audit closes, staff
+    see only this quarter's rows" is a fence with an end."""
+    if payload.get("principal") == OWNER_FALLBACK:
+        raise ValueError("principal 'owner_fallback' is only valid on a deny rule, not on a require")
+    row_filter = payload.get("row_filter")
+    if not isinstance(row_filter, Mapping) or not row_filter:
+        raise ValueError(_REQUIRE_NEEDS_FILTER)
+    if "object_id" in payload:
+        raise ValueError(
+            "a require rule is about rows, so it names a collection, not an object_id "
+            "(an object has no row for its filter to judge, so it would never apply)")
+    if "collection" not in payload:
+        raise ValueError(_REQUIRE_NEEDS_COLLECTION)
+    for key in ("fields", "denied_fields"):
+        if key in payload:
+            raise ValueError(
+                f"'{key}' is not allowed on a require rule: a require never grants, so it has no "
+                "field list; the engine judges the whole row")
+    if payload.get("on_behalf"):
+        raise ValueError("on_behalf is only valid on an allow rule")
 
 
 def check_row_filter_declaration(row_filter: Any, *, where: str) -> None:
@@ -1058,6 +1148,9 @@ _NARROWING_RULE_KEYS = {
     "expires_at": "for ever, not until the date given",
 }
 _PROBE_RULE = {"effect": "allow", "principal": "public", "actions": ["read"]}
+# The minimal require rule DRON accepts, to probe a require rule's keys on.
+_PROBE_REQUIRE_RULE = {"effect": "require", "principal": "public", "actions": ["read"],
+                       "collection": "probe", "row_filter": {"id": "probe"}}
 _NAMES_ARE = "letters, digits and underscores"
 
 
@@ -1100,8 +1193,18 @@ def rule_declaration_problems(payload: Any) -> list[tuple[str, str]]:
     for key in ("effect", "principal", "actions"):
         if key not in payload:
             problems.append((key, f"'{key}' is required"))
+    base = _PROBE_RULE
+    if payload.get("effect") == "require":
+        # A require's keys are probed on a require, so a key that is wrong
+        # only on one ("fields") is named, and the two it cannot do without
+        # are named when they are missing.
+        base = _PROBE_REQUIRE_RULE
+        if "row_filter" not in payload:
+            problems.append(("row_filter", _REQUIRE_NEEDS_FILTER))
+        if "collection" not in payload:
+            problems.append(("collection", _REQUIRE_NEEDS_COLLECTION))
     for key, value in payload.items():
-        probe = {**_PROBE_RULE, key: value}
+        probe = {**base, key: value}
         try:
             check_rule_declaration(probe)
         except ValueError as exc:
@@ -1516,7 +1619,7 @@ def _warn_missing_collections(policy: _PolicyUnderCheck) -> list[dict[str, Any]]
             close = difflib.get_close_matches(rule.collection, sorted(policy.collections), n=1, cutoff=0.6)
             fix = ("check the spelling" + (f"; did you mean {close[0]!r}?" if close else "")
                    + " -- a collection created later is matched once it exists")
-            protects = "protects nothing" if rule.effect == "deny" else "grants nothing yet"
+            protects = "grants nothing yet" if rule.effect == "allow" else "protects nothing"
             out.append(policy.warn(
                 index, "collection",
                 f"collection {rule.collection!r} does not exist (no schema, no records, no object)",
@@ -1543,6 +1646,7 @@ def _warn_row_filter_fields(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
                 continue
             close = difflib.get_close_matches(str(name), sorted(known), n=1, cutoff=0.6)
             effect = ("so this allow matches no row a user could own" if rule.effect == "allow"
+                      else "so this require refuses every row it applies to" if rule.effect == "require"
                       else "so this deny matches no row it was meant for and protects nothing")
             out.append(policy.warn(
                 index, "row_filter",
@@ -1753,6 +1857,8 @@ def _explain_problem(problem: Mapping[str, Any], rule: Any) -> tuple[bool, str, 
     effect = str(rule.get("effect", "")).lower()
     deny = effect == "deny"
     value = rule.get(key)
+    if effect == "require":
+        return _explain_require_problem(key, message)
     if key not in RULE_KEYS:
         match = difflib.get_close_matches(key, sorted(RULE_KEYS), n=1, cutoff=0.6)
         closest = match[0] if match else None
@@ -1799,6 +1905,53 @@ def _explain_problem(problem: Mapping[str, Any], rule: Any) -> tuple[bool, str, 
     if key in ("fields", "denied_fields"):
         return (False, "each entry is read as text, matched exactly as written",
                 f"write {key} as a list of field names made of {_NAMES_ARE}")
+    if key in ("reason", "package"):
+        return (False, "read as text", f"write {key} as text")
+    return (False, "the engine reads this more loosely than DRON", "correct it as the message says")
+
+
+def _explain_require_problem(key: str, message: str) -> tuple[bool, str, str]:
+    """(serious, today, fix) for a stored require rule. Serious is "allows
+    more than written": a mistake that makes the require refuse LESS than
+    written -- it applies to nobody, never, or to no row. A mistake that
+    makes it refuse more (a dropped collection: every collection) is not."""
+    if key not in RULE_KEYS:
+        match = difflib.get_close_matches(key, sorted(RULE_KEYS), n=1, cutoff=0.6)
+        closest = match[0] if match else None
+        fix = (f"rename it to {closest!r}" if closest else f"remove {key!r}") + " and save the policy"
+        if closest == "row_filter":
+            return (True, "the engine ignores this key, so this require has no row filter and "
+                          "refuses nothing", fix)
+        return (False, "the engine ignores this key, so this require applies more widely than written", fix)
+    if key == "row_filter":
+        fix = ('give the require a row_filter naming what every row must match, such as '
+               '{"account_id": "$account_id"} (docs/permissions-model.md)')
+        if message == _REQUIRE_NEEDS_FILTER:
+            return (True, "this require has no row filter, so it holds for every row and refuses nothing", fix)
+        return (False, "as the engine reads it this filter matches no row, so this require refuses "
+                       "every row it applies to", fix)
+    if key == "object_id":
+        return (True, "this require names an object, so it never applies to a collection's rows",
+                "remove object_id and name the collection whose rows it fences")
+    if key == "principal":
+        return (True, "this principal matches nobody, so this require never applies",
+                "write the principal as public, registered, owner, role:<name>, user:<id>, "
+                "account:<id> or subscription:<plan>")
+    if key in ("valid_from", "expires_at"):
+        return (True, f"the engine cannot read this {key}, so this require never applies",
+                f"write {key} as an ISO-8601 date or timestamp, such as 2027-01-31T00:00:00Z")
+    if key == "actions":
+        return (True, "an action that is not one matches no request, so this require may never apply",
+                "list each action once, from: " + ", ".join(sorted(RULE_ACTIONS)))
+    if key in ("fields", "denied_fields"):
+        return (False, f"the engine ignores {key} on a require and judges the whole row",
+                f"remove {key} and save the policy")
+    if key == "collection" and message == _REQUIRE_NEEDS_COLLECTION:
+        return (False, "without a collection this require applies to every collection",
+                "name the collection whose rows it fences")
+    if key == "collection":
+        return (False, "read as the text given, matched exactly as written",
+                f"write collection as a name made of {_NAMES_ARE}")
     if key in ("reason", "package"):
         return (False, "read as text", f"write {key} as text")
     return (False, "the engine reads this more loosely than DRON", "correct it as the message says")
@@ -2318,6 +2471,148 @@ def _matching_rule(
             continue
         return rule
     return None
+
+
+# --- the restrictive effect: require ---------------------------------------
+#
+# THE PROBLEM (DRON decision A2, AskRobots 7ff96d81 and 56d98efe). DRON had
+# no way to say "this must hold for everyone". An author fencing tenants
+# wrote a deny:
+#
+#     {"effect": "deny", "principal": "registered", "actions": ["read"],
+#      "collection": "invoices",
+#      "row_filter": {"account_id": {"op": "ne", "value": "$account_id"}}}
+#
+# and a signed-in user with NO account read every invoice that has no
+# account_id: `ne` against a variable that resolved to nothing does not
+# hold for a blank or missing field, so the deny never applied to those
+# rows, and any allow (or the access mode, or the owner fallback) let them
+# through. A deny's filter names the rows to drop, so a gap in it is a
+# leak; a fence has to name the rows to KEEP.
+#
+# THE ANSWER. `"effect": "require"`: a row the rule's principal reaches
+# must match its row_filter, whoever grants the row. It never grants. It is
+# Postgres's restrictive row-level-security policy (ANDed over the
+# permissive ones) and Cedar's forbid-unless. In the engine's order it comes
+# right after the denies: admin roles bypass it (as they bypass every rule),
+# and it refuses before the access mode, any allow or the owner fallback is
+# asked.
+#
+#   - A missing field refuses: a field the row does not hold, holds as
+#     None, or holds blank fails every condition, whatever the operator --
+#     `ne` included, which is the operator the hole above came through.
+#     Blank counts as missing because a records file holds a column only
+#     once some record was written with it, so "missing" and "blank" are
+#     the same fact on disk at different times; a fence must not open when
+#     a column first appears.
+#   - An ordered condition that cannot be judged (a date bound against
+#     text) does not hold: it refuses (`unknown=False`, as for an allow).
+#   - With no record (the collection question: a list, a search, a /ws
+#     subscribe, a write's pre-lookup gate) a filtered require waits for
+#     the row, as a filtered deny does: the question is not about any row.
+#     Every such caller asks again per row before it shows or changes one
+#     (docs/permissions-model.md, "Require rules and lists"), and that is
+#     where this refuses. The planner (plan_row_filter) ignores require
+#     rules: ignoring a narrowing rule keeps its candidates a superset.
+#   - Writes need nothing of their own: a create is decided on the row as
+#     sent, an update on the stored row AND on the row as it would be, a
+#     delete on the stored row -- so a write can neither reach a row outside
+#     the fence nor move one out of it.
+#
+# The declaration (check_rule_declaration) holds a require to the shape
+# that means something: a non-empty row_filter, a collection, no object_id,
+# no fields / denied_fields / on_behalf, and not the owner_fallback marker.
+
+_REQUIRE_UNMET = "the row does not meet a required condition"
+
+# rules tuple id -> (that tuple, its require rules). A list of 10,000 rows
+# asks the engine 10,000 times with one policy; this saves scanning every
+# rule a third time per row for a policy that has no require rule at all.
+# Keyed by identity and checked with `is`, bounded, and only for tuples
+# (a tuple cannot change under the cache; a list could).
+_REQUIRE_RULES_CACHE: dict[int, tuple[tuple[PermissionRule, ...], tuple[PermissionRule, ...]]] = {}
+_REQUIRE_RULES_CACHE_MAX = 64
+
+
+def _require_rules(rules: Iterable[PermissionRule]) -> tuple[PermissionRule, ...]:
+    if not isinstance(rules, tuple):
+        return tuple(rule for rule in rules if rule.effect == "require")
+    hit = _REQUIRE_RULES_CACHE.get(id(rules))
+    if hit is not None and hit[0] is rules:
+        return hit[1]
+    found = tuple(rule for rule in rules if rule.effect == "require")
+    if len(_REQUIRE_RULES_CACHE) >= _REQUIRE_RULES_CACHE_MAX:
+        _REQUIRE_RULES_CACHE.clear()
+    _REQUIRE_RULES_CACHE[id(rules)] = (rules, found)
+    return found
+
+
+def _failing_require(
+    rules: Iterable[PermissionRule],
+    subject: PermissionSubject,
+    roles: frozenset[str],
+    action: str,
+    *,
+    collection: str | None,
+    object_id: str | None,
+    record: Mapping[str, Any] | None,
+    now: datetime,
+    misses: list[tuple[PermissionRule, str]] | None = None,
+) -> PermissionRule | None:
+    """The first require rule that applies and that the record does not
+    meet, or None. Applies: active now, the action, the resource and the
+    principal match (``_matching_rule``'s tests, in its order). ``misses``
+    gets each require rule passed over and why, as there."""
+    for rule in rules:
+        if rule.effect != "require":
+            continue
+        if not _rule_is_active(rule, now):
+            if misses is not None:
+                misses.append((rule, "inactive"))
+            continue
+        if not _action_matches(rule, action):
+            if misses is not None:
+                misses.append((rule, "action"))
+            continue
+        if not _resource_matches(rule, collection=collection, object_id=object_id):
+            if misses is not None:
+                misses.append((rule, "resource"))
+            continue
+        if not _principal_matches(rule.principal, subject, roles, record=record):
+            if misses is not None:
+                misses.append((rule, "principal"))
+            continue
+        if rule.row_filter and record is None:
+            if misses is not None:
+                misses.append((rule, "row_filter_needs_record"))
+            continue
+        if record is None or _require_holds(record, rule.row_filter, subject, collection=collection):
+            if misses is not None:
+                misses.append((rule, "row_filter_holds"))
+            continue
+        return rule
+    return None
+
+
+def _require_holds(
+    record: Mapping[str, Any],
+    row_filter: Mapping[str, Any],
+    subject: PermissionSubject,
+    *,
+    collection: str | None,
+) -> bool:
+    """Does ``record`` meet a require rule's filter? Every condition must
+    hold, and a missing, None or blank field holds none (see above)."""
+    for key, expected in row_filter.items():
+        actual = _string_value(record.get(key))
+        if actual is None or not actual.strip():
+            return False
+        for condition in _iter_conditions(expected):
+            op, raw_value = _condition_op_value(condition)
+            resolved = _resolve_filter_value(raw_value, subject, collection=collection)
+            if not _condition_matches(op, actual, resolved, unknown=False):
+                return False
+    return True
 
 
 def _rule_is_active(rule: PermissionRule, now: datetime) -> bool:

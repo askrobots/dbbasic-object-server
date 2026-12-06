@@ -30,7 +30,7 @@
   "$defs": {
     "rule": {
       "title": "DRON permission rule",
-      "description": "One allow or deny. A rule applies when the viewer matches principal, the request is one of actions, and it concerns the named collection or object (a rule naming neither applies to everything, which is almost never what you want). A rule with a row_filter applies only to rows matching it.",
+      "description": "One allow, deny or require. A rule applies when the viewer matches principal, the request is one of actions, and it concerns the named collection or object (a rule naming neither applies to everything, which is almost never what you want). A rule with a row_filter applies only to rows matching it.",
       "type": "object",
       "required": [
         "effect",
@@ -40,10 +40,11 @@
       "additionalProperties": false,
       "properties": {
         "effect": {
-          "description": "allow grants the actions; deny refuses them and beats any allow. Example: \"allow\".",
+          "description": "allow grants the actions; deny refuses them and beats any allow; require grants nothing and refuses every row its principal reaches that does not match its row_filter, whoever else allows the row (a field the row lacks or holds blank refuses). Only an admin role bypasses a require. A package that ships a require rule declares \"dron\": \"0.3\" or later in its manifest. Example: \"allow\".",
           "enum": [
             "allow",
-            "deny"
+            "deny",
+            "require"
           ]
         },
         "principal": {
@@ -83,7 +84,7 @@
           "$ref": "dron-common.schema.json#/$defs/collectionName"
         },
         "row_filter": {
-          "description": "Limits the rule to rows matching this filter. An allow with a filter grants only those rows; a deny with a filter hides only those rows (a list stays allowed, the matching rows vanish). Example: {\"owner_id\": \"$user_id\"} gives each viewer their own rows.",
+          "description": "Limits the rule to rows matching this filter. An allow with a filter grants only those rows; a deny with a filter hides only those rows (a list stays allowed, the matching rows vanish); a require refuses every row that does NOT match it (a list stays allowed, the other rows vanish), and a field the row lacks or holds blank never matches. Example: {\"owner_id\": \"$user_id\"} gives each viewer their own rows.",
           "$ref": "dron-common.schema.json#/$defs/rowFilter"
         },
         "fields": {
@@ -138,6 +139,57 @@
               "effect": {
                 "const": "deny"
               }
+            }
+          }
+        },
+        {
+          "description": "A require is about the rows of one collection: it needs a row_filter that tests something (without one it would refuse nothing) and a collection, and it may not name an object_id (an object has no row to judge), carry fields or denied_fields (it grants nothing, so it has no field list), set on_behalf, or use the owner_fallback marker.",
+          "if": {
+            "properties": {
+              "effect": {
+                "const": "require"
+              }
+            },
+            "required": [
+              "effect"
+            ]
+          },
+          "then": {
+            "required": [
+              "row_filter",
+              "collection"
+            ],
+            "properties": {
+              "row_filter": {
+                "minProperties": 1
+              },
+              "principal": {
+                "not": {
+                  "const": "owner_fallback"
+                }
+              },
+              "on_behalf": {
+                "const": false
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "object_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "fields"
+                  ]
+                },
+                {
+                  "required": [
+                    "denied_fields"
+                  ]
+                }
+              ]
             }
           }
         },

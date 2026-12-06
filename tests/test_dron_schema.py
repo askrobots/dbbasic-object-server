@@ -663,6 +663,9 @@ def several(*changes):
 
 # (id, kind, change, loader_accepts, schema_accepts)
 # Cases where both sides give the same answer.
+_REQUIRE = {"effect": "require", "principal": "registered", "actions": ["read", "update"], "collection": "widgets",
+            "row_filter": {"account_id": "$account_id"}, "reason": "own account only"}
+
 AGREE = [
     # --- accepted by both -------------------------------------------------
     ("collection: the base", "collection", lambda p: None, True, True),
@@ -729,6 +732,23 @@ AGREE = [
      put("rules", [{"effect": "allow", "principal": "user:42", "actions": ["*"], "object_id": "site_widgets", "reason": "x"}]), True, True),
     ("permissions: set-valued variables", "permissions",
      put("rules.0.row_filter", {"project_id": "$accessible_projects", "id": {"op": "in", "value": "$shared_records"}}), True, True),
+    # DRON 0.3: the restrictive effect (docs/dron.md, "Versioning").
+    ("permissions: a require rule", "permissions", put("rules", [_REQUIRE]), True, True),
+    ("permissions: a require rule with a window and on_behalf false", "permissions",
+     put("rules", [{**_REQUIRE, "expires_at": "2027-01-01", "on_behalf": False}]), True, True),
+    ("permissions: a require for the owner", "permissions", put("rules", [{**_REQUIRE, "principal": "owner"}]), True, True),
+    ("permissions: a require with no row_filter", "permissions",
+     put("rules", [{k: v for k, v in _REQUIRE.items() if k != "row_filter"}]), False, False),
+    ("permissions: a require with an empty row_filter", "permissions", put("rules", [{**_REQUIRE, "row_filter": {}}]), False, False),
+    ("permissions: a require with no collection", "permissions",
+     put("rules", [{k: v for k, v in _REQUIRE.items() if k != "collection"}]), False, False),
+    ("permissions: a require on an object", "permissions", put("rules", [{**_REQUIRE, "object_id": "site_widgets"}]), False, False),
+    ("permissions: a require with fields", "permissions", put("rules", [{**_REQUIRE, "fields": ["id"]}]), False, False),
+    ("permissions: a require with denied_fields", "permissions", put("rules", [{**_REQUIRE, "denied_fields": ["id"]}]), False, False),
+    ("permissions: a require on behalf of others", "permissions", put("rules", [{**_REQUIRE, "on_behalf": True}]), False, False),
+    ("permissions: a require for the owner_fallback marker", "permissions",
+     put("rules", [{**_REQUIRE, "principal": "owner_fallback"}]), False, False),
+    ("permissions: a require in capitals", "permissions", put("rules", [{**_REQUIRE, "effect": "REQUIRE"}]), False, False),
     # --- refused by both -------------------------------------------------
     ("collection: not an object", "collection", lambda p: [], False, False),
     ("collection: name does not match... a bad name", "collection", put("name", "bad name"), False, False),
@@ -1479,6 +1499,9 @@ POLICY_BOTH_REFUSE = [
     ("owner_fallback on an allow", _rule(principal="owner_fallback")),
     ("on_behalf for everyone signed in", _rule(principal="registered", actions=["create"], on_behalf=True)),
     ("on_behalf as text", _rule(on_behalf="yes")),
+    ("combining dron-1, which no server decides yet", _policy(combining="dron-1")),
+    ("combining that is not a mode", _policy(combining="strict")),
+    ("combining in capitals", _policy(combining="Legacy")),
 ]
 
 # (label, policy) that both accept, so the schema is not simply refusing everything.
@@ -1492,6 +1515,8 @@ POLICY_BOTH_ACCEPT = [
     ("roles and users", _policy(roles={"sales": {"label": "Sales"}}, user_roles={"7": ["sales"]},
                                 admin_roles=["admin"])),
     ("an on_behalf staff grant", _rule(principal="role:clerk", actions=["create"], on_behalf=True)),
+    ("combining legacy, written out", _policy(combining="legacy")),
+    ("a require rule", _policy(rules=[_REQUIRE])),
 ]
 
 # (label, policy, which side is right and why) where the engine's READING
@@ -1525,6 +1550,10 @@ POLICY_ENGINE_LAXER = [
     ("an expiry that is not a date", _rule(expires_at="tomorrow"),
      "schema right: the engine never applies the rule, so a deny with a bad expiry is silently off"),
     ("an unknown top-level key", _policy(rulez=[]), "schema right: a misspelt rules is a policy with no rules"),
+    ("a require with no row_filter", _policy(rules=[{k: v for k, v in _REQUIRE.items() if k != "row_filter"}]),
+     "schema right and UNSAFE in the engine: a require with no filter holds for every row and refuses nothing"),
+    ("a require with fields", _policy(rules=[{**_REQUIRE, "fields": ["id"]}]),
+     "schema right, harmless: the engine ignores the list and judges the whole row"),
 ]
 
 

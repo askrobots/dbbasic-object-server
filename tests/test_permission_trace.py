@@ -680,7 +680,8 @@ def test_admin_access_mode_and_owner_fallback_are_named_steps():
     refused = _trace(PermissionSubject(user_id="bob"), "update", _support_policy(),
                      collection="tickets", record=ANN_TICKET).trace
     assert refused.decided_by == "access_mode" and refused.effect == "deny"
-    assert [s.step for s in refused.steps] == list(permissions.TRACE_STEPS)
+    # Every step but "require", which a policy with no require rule does not record.
+    assert [s.step for s in refused.steps] == [s for s in permissions.TRACE_STEPS if s != "require"]
 
 
 def test_without_trace_no_trace_is_built():

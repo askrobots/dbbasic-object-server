@@ -330,8 +330,10 @@ def _rule_changes(current: list[dict[str, Any]], snapshot: list[dict[str, Any]])
                 before=before, after=after,
             ))
         else:
+            # Removing a deny or a require (a restrictive rule) can only
+            # let more through; removing an allow can only let less.
             changes.append(_change(
-                "rule_removed", LOOSENS if before["effect"] == "deny" else TIGHTENS,
+                "rule_removed", TIGHTENS if before["effect"] == "allow" else LOOSENS,
                 describe_rule(before), before=before,
             ))
     for j, after in enumerate(only_snapshot):
@@ -379,6 +381,10 @@ def _rule_change_effect(before: Mapping[str, Any], after: Mapping[str, Any]) -> 
             or not set(before.get("denied_fields", ())) <= set(after.get("denied_fields", ()))
         )
     else:
+        # A deny or a require: it refuses, so covering fewer actions, or any
+        # change to which rows it judges (a require's filter is what every
+        # row must match: widening it, or changing it at all, cannot be
+        # proven to narrow), or to when it applies, may let more through.
         loosens = (
             not _actions_within(actions_before, actions_after)
             or before.get("row_filter") != after.get("row_filter")
