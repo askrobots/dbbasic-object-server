@@ -228,9 +228,10 @@ def _tm_box(make_site):
     users["boss"] = site.user("boss", roles=["manager"])
     site.create("projects", {"id": "proj-acme", "name": "Acme", "owner_id": "boss"})
     site.create("contacts", {"id": "c-boss", "first_name": "Acme", "owner_id": "boss",
-                             "email": "ap@acme.example"})
-    # The customer's own sign-in, carrying the contact's email: who owns a
-    # T&M invoice since app-invoices 0.25.0 (the owner's decision B3a).
+                             "email": "ap@acme.example", "linked_user_id": "acme"})
+    # The customer's own sign-in, the account the contact is linked to by its
+    # staff-set linked_user_id: who owns a T&M invoice since app-invoices 0.25.0
+    # (the owner's decision B3a; the link, not the email, since 0.26.0).
     object_identity.create_user({"user_id": "acme", "email": "ap@acme.example",
                                  "status": "active"}, base_dir=site.data)
     site.create("contacts", {"id": "c-eve", "first_name": "Friend", "owner_id": "eve"})

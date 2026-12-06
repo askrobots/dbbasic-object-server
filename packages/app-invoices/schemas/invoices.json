@@ -1,8 +1,8 @@
 {
   "name": "invoices",
   "title": "Invoices",
-  "version": 15,
-  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice. v10: credit notes net. credits_invoice_id says which invoice a credit note credits; an applied credit is a row in invoice_credits, and two rollups read those rows: credited_cents (credits applied TO this invoice) and credit_applied_cents (how much of THIS credit note has been applied, to an invoice or on account). balance_due_cents is total less paid less both, so an invoice owes less once credited and an applied credit note owes nothing -- it used to read its own total as a balance due. amount_paid_cents and the status rules that follow it are untouched: a credit is not a payment. v11: exchange_status, stamped by app-exchange when the customer's box refuses the invoice or credit note (\"Refused by <partner>: <reason>\"); the invoice is otherwise unchanged -- whether a refused invoice is void is a person's decision. v12: a credit note also says why and who agreed -- reason_code (a correction_reasons code, app-counter) and approved_by -- and its lines cite what they correct (invoice_lines.order_line_id, and credits_line_id for the credited invoice's line), so a correction after payment is a new document pointing at the old one instead of an edit to it. One credit-note model, however it is issued: it is applied by an invoice_credits row, so the credited invoice's balance_due_cents falls by the credit and the credit note's own balance is 0. app-counter's action_counter_correct applies it in the act that issues it (source counter); one a person makes is applied when it is sent through the exchange (source exchange), or by hand; sending a counter credit note does not apply it twice. v13: status follows the money. An issued invoice's total never changes; a debt is cancelled only by a credit note, and the status is read off received, refunded and credited every time one moves (object_corrections.money_status): three new states, credit_owed (balance below zero, the shop owes the customer), refunded (credited away and the money given back: refunding a sale is a credit note plus a refund) and credited (credited away, nothing paid), and paid is no longer terminal -- a bounced or deleted payment, or a refund with no credit note, reopens the invoice and the aging pass duns it again. v14: tax is stamped per line at issue and computed once per rate group, half-up (decision 2); invoice_totals folds drafts only. v15: raised_by (read only), who raised a machine-raised invoice. A time-and-materials invoice is owned by the CUSTOMER it bills (the one active user carrying the customer contact's email; nobody when there is none) and the manager who raised it is raised_by (the owner's decision B3a, 2026-12-06). Invoices stored before v15 keep their owner and read raised_by empty.",
+  "version": 16,
+  "description": "Line-item invoices, quotes, and credit notes. Lines live in invoice_lines; subtotal/tax/total/balance are stamped by the invoice_totals handler, never typed by hand. See plan/vocabulary/20-invoice-spec.md. v8: customer_id declares relation.requires read. v9: the invoice's lifecycle and money are not its owner's to set. Machine-raised invoices (checkout, the subscription biller) are OWNED BY THE CUSTOMER they bill, so the owner is the payer, and an owner who could PUT status=paid stopped their own dunning, and a shop's fulfillment handler -- which trusts status=paid -- would ship. status, doc_type, currency, the dates, the stamped totals, the dunning stamps, paid_at, the tokens, the portal counters and source_order_id are now field permissions {edit: role:manager, role:admin; default: read}; reactions (invoice totals, payment status, aging, the portal) write in process and are untouched. The status transitions lost their owner_id guards: who may move the status is the field permission now, and a guard naming the owner would have refused the staff who must move a customer's invoice. v10: credit notes net. credits_invoice_id says which invoice a credit note credits; an applied credit is a row in invoice_credits, and two rollups read those rows: credited_cents (credits applied TO this invoice) and credit_applied_cents (how much of THIS credit note has been applied, to an invoice or on account). balance_due_cents is total less paid less both, so an invoice owes less once credited and an applied credit note owes nothing -- it used to read its own total as a balance due. amount_paid_cents and the status rules that follow it are untouched: a credit is not a payment. v11: exchange_status, stamped by app-exchange when the customer's box refuses the invoice or credit note (\"Refused by <partner>: <reason>\"); the invoice is otherwise unchanged -- whether a refused invoice is void is a person's decision. v12: a credit note also says why and who agreed -- reason_code (a correction_reasons code, app-counter) and approved_by -- and its lines cite what they correct (invoice_lines.order_line_id, and credits_line_id for the credited invoice's line), so a correction after payment is a new document pointing at the old one instead of an edit to it. One credit-note model, however it is issued: it is applied by an invoice_credits row, so the credited invoice's balance_due_cents falls by the credit and the credit note's own balance is 0. app-counter's action_counter_correct applies it in the act that issues it (source counter); one a person makes is applied when it is sent through the exchange (source exchange), or by hand; sending a counter credit note does not apply it twice. v13: status follows the money. An issued invoice's total never changes; a debt is cancelled only by a credit note, and the status is read off received, refunded and credited every time one moves (object_corrections.money_status): three new states, credit_owed (balance below zero, the shop owes the customer), refunded (credited away and the money given back: refunding a sale is a credit note plus a refund) and credited (credited away, nothing paid), and paid is no longer terminal -- a bounced or deleted payment, or a refund with no credit note, reopens the invoice and the aging pass duns it again. v14: tax is stamped per line at issue and computed once per rate group, half-up (decision 2); invoice_totals folds drafts only. v15: raised_by (read only), who raised a machine-raised invoice. A time-and-materials invoice is owned by the CUSTOMER it bills (the active user its contact is linked to by contacts.linked_user_id, never matched by email; nobody when there is none) and the manager who raised it is raised_by (the owner's decision B3a, 2026-12-06). Invoices stored before v15 keep their owner and read raised_by empty. v16: number, notes, customer_id, customer_name, customer_email, customer_address and payment_link are staff-edit (role:manager, role:owner, admin); whoever may create an invoice still fills them in on create (set_on_create), but its owner, who for a machine-raised invoice is the customer, can no longer rewrite what the bill says or where it is paid (the B3 security review).",
   "fields": [
     {
       "name": "id"
@@ -48,7 +48,16 @@
       "type": "text",
       "required": true,
       "label": "Number",
-      "help": "Human document number, e.g. INV-0001. v1 is typed by the owner, not auto-assigned -- a sequenced invoice_counters collection + closed create route is a later slice (plan/vocabulary/20-invoice-spec.md), not built here."
+      "help": "Human document number, e.g. INV-0001. v1 is typed by the owner, not auto-assigned -- a sequenced invoice_counters collection + closed create route is a later slice (plan/vocabulary/20-invoice-spec.md), not built here.",
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "customer_id",
@@ -59,7 +68,16 @@
         "display_field": "first_name",
         "requires": "read"
       },
-      "help": "Optional cross-reference only. The snapshot fields below are what every surface renders -- editing the contact later never rewrites an already-issued document."
+      "help": "Optional cross-reference only. The snapshot fields below are what every surface renders -- editing the contact later never rewrites an already-issued document.",
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "customer_name",
@@ -69,6 +87,15 @@
       "validation": {
         "min_length": 1,
         "max_length": 200
+      },
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
       }
     },
     {
@@ -78,12 +105,30 @@
       "label": "Customer Email",
       "validation": {
         "max_length": 254
+      },
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
       }
     },
     {
       "name": "customer_address",
       "type": "textarea",
-      "label": "Billing Address"
+      "label": "Billing Address",
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "currency",
@@ -352,12 +397,30 @@
     {
       "name": "notes",
       "type": "textarea",
-      "label": "Notes"
+      "label": "Notes",
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "payment_link",
       "type": "text",
-      "label": "Payment Link"
+      "label": "Payment Link",
+      "set_on_create": true,
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "paid_at",

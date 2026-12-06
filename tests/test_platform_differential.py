@@ -509,7 +509,11 @@ def _summaries_gain_require_fields(a: tuple, b: tuple) -> tuple | None:
 # session's packages declare, and so these answers, each intended:
 #   - invoices v15 gains raised_by (read only): an invoice row reads
 #     "raised_by": "" after its owner_id, and GET /schemas lists invoices at
-#     version 15 with 39 fields (was 14 and 38);
+#     version 16 (v16 makes seven fields staff-edit, no new field) with 39
+#     fields (was 14 and 38);
+#   - contacts v9 gains linked_user_id (the B3 security review): a contact
+#     row reads "linked_user_id": "" before its owner_id, and GET /schemas
+#     lists contacts at version 9 with 15 fields (was 8 and 14);
 #   - app-invoices and app-payments give role:owner create on
 #     invoice_credits and on refunds: the policy listing (GET and PUT
 #     /permissions/policy) holds those two rules, /permissions/status counts
@@ -523,9 +527,13 @@ def _summaries_gain_require_fields(a: tuple, b: tuple) -> tuple | None:
 #     nothing else about them.
 # Found against 9d619808 in 127 of 2,276 responses (31 policy, 30 schemas,
 # 30 status, 30 collections, 4 invoice reads, 2 policy saves), and the same
-# set against eaf4256 on top of the require fields above. The answer is
-# compared with those additions taken back out, once; everything else must
-# match.
+# set against eaf4256 on top of the require fields above. The B3 security
+# review's round adds 40 more against eaf4256 (8 contact record answers, 30
+# schema listings and 2 status answers whose policy names none of the roles
+# the new staff-edit fields give edit to: _is_b3_field_warning). The answer
+# is compared with those additions taken back out, once; everything else
+# must match. Each addition is matched exactly (LOW 4 of that review):
+# test_the_b3_additions_are_intended_only_exactly_as_shipped.
 _B3_RULE_COLLECTIONS = {"invoice_credits": "app-invoices", "refunds": "app-payments"}
 _B3_REASONS = {
     "taking an item off the sale in hand is till work: a cashier voids with a reason code, and the void changes the order and its invoice together. Only a SAME-SALE correction is a cashier's (nothing paid, rung up today); with enforcement on, a void of any other unpaid sale needs a role that may create invoice_credits, i.e. a manager (the owner's decision B3b, app-counter 0.10.0). After payment the action refuses and a correction is the only route":
@@ -535,17 +543,94 @@ _B3_REASONS = {
 }
 
 
+def _b3_owner_rule(collection: str, package: str, reason: str) -> dict:
+    return {"effect": "allow", "actions": ["create"], "principal": "role:owner",
+            "row_filter": {}, "denied_fields": [], "reason": reason,
+            "collection": collection, "package": package}
+
+
+# The two rules exactly as the policy listing shows them: the same keys, the
+# same values. A rule that differs in anything -- one more action, a
+# row_filter, another principal, a key more or less -- is not these.
+_B3_OWNER_RULES = (
+    _b3_owner_rule("invoice_credits", "app-invoices", "crediting a bill is a manager's (the owner's decision B3b, 2026-12-06), and the owner sits above the manager (decision 5): app-counter's voids outside the sale in hand and its corrections ask for a role that may create invoice_credits before they apply a credit note, so the owner holds that create as a manager does. Create only (app-invoices 0.25.0)"),
+    _b3_owner_rule("refunds", "app-payments", "giving money back is a manager's (the owner's decision B3b, 2026-12-06), and the owner sits above the manager (decision 5): app-counter's corrections ask for a role that may create refunds before they write one, so the owner holds that create as a manager does. Create only: what a manager may change on a refund stays the manager's (app-payments 0.16.0)"),
+)
+
+# The most rules the replay's session adds by hand at once (it holds 3 at
+# m09/m11/m12: rules_count 456 with findings at 453..455). A finding the
+# status answer shifts must be about one of those, at the tail of the policy.
+_OPERATOR_TAIL = 3
+
+
+# The fields the B3 security review made staff-edit (invoices v16) and the
+# new staff-edit link (contacts v9). Their permissions name role:manager,
+# role:owner and role:admin, so a status answer whose policy names none of
+# those roles (a broken or missing policy file) warns about each of them,
+# as it already warned about the fields that were staff-edit before.
+_B3_STAFF_FIELDS = {
+    "invoices": {"number", "notes", "customer_id", "customer_name", "customer_email",
+                 "customer_address", "payment_link"},
+    "contacts": {"linked_user_id"},
+}
+
+
+def _is_b3_field_warning(item, label: str) -> bool:
+    return (label.endswith(":: GET /permissions/status") and isinstance(item, dict)
+            and item.get("key") == "permissions"
+            and item.get("field") in _B3_STAFF_FIELDS.get(item.get("collection"), ())
+            and str(item.get("message") or "").startswith(f"field '{item.get('field')}' gives 'edit' to the role "))
+
+
 def _is_b3_owner_rule(rule) -> bool:
-    return (isinstance(rule, dict) and rule.get("effect") == "allow"
-            and rule.get("principal") == "role:owner" and rule.get("actions") == ["create"]
-            and rule.get("collection") in _B3_RULE_COLLECTIONS
-            and "the owner's decision B3b" in str(rule.get("reason") or ""))
+    return isinstance(rule, dict) and any(rule == wanted for wanted in _B3_OWNER_RULES)
 
 
-def _without_b3(value, label: str):
+def _b3_shift_for(new, label: str):
+    """(shift, counts): which findings name an index two further on because
+    the two B3 rules sit before them, and whether the status counts carry
+    them. Only for an answer that shows the B3 rules are there:
+
+    - PUT /permissions/policy lists the policy it saved: both rules must be
+      in it, exactly, and a shifted warning must be about a rule after both
+      of them that no package declared (an operator's rule);
+    - GET /permissions/status lists no rules, only counts and the collections
+      the policy names: both collections must be named, and a shifted
+      finding must be about one of the last _OPERATOR_TAIL rules, where the
+      rules added by hand sit.
+    """
+    policy = new.get("policy") if isinstance(new, dict) else None
+    if not isinstance(policy, dict):
+        return (lambda finding: False), False
+    if label.endswith(":: PUT /permissions/policy") and isinstance(policy.get("rules"), list):
+        rules = policy["rules"]
+        where = [index for index, rule in enumerate(rules) if _is_b3_owner_rule(rule)]
+        if sorted(rule["collection"] for rule in (rules[i] for i in where)) != \
+                ["invoice_credits", "refunds"]:
+            return (lambda finding: False), False
+        last = max(where)
+
+        def after_both(finding):
+            index = finding["index"]
+            return (last < index < len(rules) and isinstance(rules[index], dict)
+                    and rules[index].get("package") is None)
+        return after_both, False
+    if label.endswith(":: GET /permissions/status") and isinstance(policy.get("rules_count"), int) \
+            and isinstance(policy.get("allow_rules"), int) \
+            and {"invoice_credits", "refunds"} <= set(policy.get("collections") or ()):
+        count = policy["rules_count"]
+        return (lambda finding: count - _OPERATOR_TAIL <= finding["index"] < count), True
+    return (lambda finding: False), False
+
+
+def _without_b3(value, label: str, shift=None, counts: bool = False, top: bool = True):
     """value (a new answer) with the B3 additions taken back out."""
+    if top:
+        shift, counts = _b3_shift_for(value, label)
     if isinstance(value, list):
-        return [_without_b3(item, label) for item in value if not _is_b3_owner_rule(item)]
+        return [_without_b3(item, label, shift, False, False)
+                for item in value
+                if not _is_b3_owner_rule(item) and not _is_b3_field_warning(item, label)]
     if not isinstance(value, dict):
         return value
     out = {}
@@ -553,12 +638,18 @@ def _without_b3(value, label: str):
         if (key == "raised_by" and item == "" and "owner_id" in value
                 and "/collections/invoices/records" in label):
             continue
+        if (key == "linked_user_id" and item == "" and "owner_id" in value
+                and "/collections/contacts/records" in label):
+            continue
         if key == "reason" and item in _B3_REASONS and "/permissions/policy" in label:
             item = _B3_REASONS[item]
-        out[key] = _without_b3(item, label)
-    if (out.get("name") == "invoices" and out.get("version") == 15
+        out[key] = _without_b3(item, label, shift, counts and key == "policy", False)
+    if (out.get("name") == "invoices" and out.get("version") == 16
             and out.get("field_count") == 39 and ":: GET /schemas" in label):
         out["version"], out["field_count"] = 14, 38
+    if (out.get("name") == "contacts" and out.get("version") == 9
+            and out.get("field_count") == 15 and ":: GET /schemas" in label):
+        out["version"], out["field_count"] = 8, 14
     permission = out.get("permission")
     if out.get("name") in _B3_RULE_COLLECTIONS and isinstance(permission, dict) \
             and ":: GET /collections" in label:
@@ -568,13 +659,12 @@ def _without_b3(value, label: str):
                 permission[key] -= 1
         out["permission"] = permission
     # A finding about a rule the operator added names its index in the
-    # policy, which follows every package rule, so it sits two further on.
-    if ((label.endswith(":: GET /permissions/status") or label.endswith(":: PUT /permissions/policy"))
-            and isinstance(out.get("index"), int)
-            and out.get("package") is None and "message" in out):
+    # policy, which follows every package rule, so it sits two further on
+    # (_b3_shift_for says which findings that is).
+    if (isinstance(out.get("index"), int) and out.get("package") is None
+            and "message" in out and shift(out)):
         out["index"] -= 2
-    if label.endswith(":: GET /permissions/status") and isinstance(out.get("rules_count"), int) \
-            and isinstance(out.get("allow_rules"), int):
+    if counts and not top:      # the status answer's policy block, and only that
         out["rules_count"] -= 2
         out["allow_rules"] -= 2
     return out
@@ -723,3 +813,67 @@ def test_the_require_summary_fields_are_intended_only_as_no_require_rule_values(
     status_bad = (status_old[0], 200, (), json.dumps({"policy": {
         "access_mode": None, "combining": None, "rules_count": 0, "require_rules": 2}}))
     assert not _intended(status_old, status_bad)
+
+
+def test_the_b3_additions_are_intended_only_exactly_as_shipped():
+    """The B3 rule takes out the two owner rules exactly as listed, shifts
+    only the findings that sit after them, and lowers the status counts only
+    when the answer shows the two rules' collections (the B3 security
+    review, LOW 4). Every change below is a different policy and is caught."""
+    def entry(label, body):
+        return (label, 200, (), json.dumps(body))
+    b3 = [dict(rule) for rule in _B3_OWNER_RULES]
+    operator = {"effect": "allow", "actions": ["create"], "principal": "registered",
+                "row_filter": {}, "denied_fields": [], "reason": "", "collection": "loose_coll"}
+
+    def package(i):
+        return {"effect": "allow", "actions": ["read"], "principal": "role:x", "row_filter": {},
+                "denied_fields": [], "reason": f"r{i}", "collection": f"c{i}", "package": "p"}
+    old_rules = [package(i) for i in range(5)] + [operator]
+    new_rules = [package(0), b3[0], package(1), package(2), b3[1], package(3), package(4),
+                 operator]
+
+    def finding(index, message="registered may create in loose_coll"):
+        return {"index": index, "package": None, "key": "", "message": message}
+
+    listing = "s :: GET /permissions/policy"
+    assert _intended(entry(listing, {"policy": {"rules": old_rules}}),
+                     entry(listing, {"policy": {"rules": new_rules}}))
+    for changed in (dict(b3[0], actions=["create", "update"]),
+                    dict(b3[0], principal="role:cashier"),
+                    dict(b3[0], row_filter={"owner_id": "$user_id"}),
+                    dict(b3[0], when={"x": 1}),
+                    {key: value for key, value in b3[0].items() if key != "denied_fields"}):
+        rules = list(new_rules)
+        rules[1] = changed
+        assert not _intended(entry(listing, {"policy": {"rules": old_rules}}),
+                             entry(listing, {"policy": {"rules": rules}})), changed
+
+    status = "s :: GET /permissions/status"
+    named = ["c0", "invoice_credits", "refunds"]
+
+    def counts(rules, allows, findings, collections=named):
+        return {"policy": {"rules_count": rules, "allow_rules": allows,
+                           "collections": collections, "findings": findings}}
+    assert _intended(entry(status, counts(6, 6, [finding(5)])),
+                     entry(status, counts(8, 8, [finding(7)])))
+    assert not _intended(entry(status, counts(6, 6, [])), entry(status, counts(6, 6, [])))
+    assert not _intended(entry(status, counts(6, 6, [finding(5)], ["c0"])),
+                         entry(status, counts(8, 8, [finding(7)], ["c0"])))
+    assert not _intended(entry(status, counts(20, 20, [finding(2)])),
+                         entry(status, counts(22, 22, [finding(4)]))), "a package rule's finding"
+    assert not _intended(entry(status, {"findings": [finding(5, "rule 5")]}),
+                         entry(status, {"findings": [finding(7, "rule 5")]}))
+
+    save = "s :: PUT /permissions/policy"
+
+    def saved(rules, warnings):
+        return {"status": "ok", "policy": {"rules": rules}, "warnings": warnings}
+    assert _intended(entry(save, saved(old_rules, [finding(5)])),
+                     entry(save, saved(new_rules, [finding(7)])))
+    assert not _intended(entry(save, saved(old_rules, [finding(3)])),
+                         entry(save, saved(new_rules, [finding(5)]))), "onto a package rule"
+    filtered = list(new_rules)
+    filtered[1] = dict(b3[0], row_filter={"owner_id": "$user_id"})
+    assert not _intended(entry(save, saved(old_rules, [finding(5)])),
+                         entry(save, saved(filtered, [finding(7)])))

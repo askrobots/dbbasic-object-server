@@ -26,8 +26,9 @@ has been paid, and nothing once money has arrived: a paid sale is corrected
 by action_counter_correct, citing the line.
 
 **Who.** A cashier may void an unpaid line of the sale in hand -- a
-SAME-SALE correction: nothing received and the order rung up today
-(object_corrections.same_sale). Any other void (an unpaid sale of another
+SAME-SALE correction: nothing received and the order rung up today, by
+its server-set created_at in the server's local date, never by the
+order_date its owner may edit (object_corrections.same_sale). Any other void (an unpaid sale of another
 day) is a manager's: with permission enforcement on, the caller's role
 must be one that may create invoice_credits, which is how its credit note
 is applied (the owner's decision B3b, 2026-12-06; app-counter 0.10.0).

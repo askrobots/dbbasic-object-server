@@ -1,8 +1,8 @@
 {
   "name": "contacts",
   "title": "Contacts",
-  "version": 8,
-  "description": "People: the core CRM record. v8: relation.requires read on the organization and project a contact is filed under.",
+  "version": 9,
+  "description": "People: the core CRM record. v8: relation.requires read on the organization and project a contact is filed under. v9: linked_user_id links a contact to the account of the person it names; only staff (role:manager, role:owner, admin) set it, never the contact's owner, and it is the only way a contact names an account (a contact's email is unverified and never matched to a sign-in). It is not named user_id on purpose: user_id is an owner key (with owner_id and created_by), so a contact carrying the customer's id there would be the customer's own row by the owner fallback -- read, edit and delete.",
   "fields": [
     {
       "name": "id"
@@ -133,6 +133,20 @@
       "type": "datetime",
       "label": "Created",
       "read_only": true
+    },
+    {
+      "name": "linked_user_id",
+      "type": "text",
+      "label": "Linked account",
+      "description": "The id of the user account of the person this contact is, set by staff once they have checked who the person is. Read only to everyone else, the contact's owner included, on create and on update. A machine-raised time-and-materials invoice for this contact is owned by this user while they are active (app-invoices 0.26.0); the contact's email is never matched to an account.",
+      "permissions": {
+        "edit": [
+          "role:manager",
+          "role:owner",
+          "role:admin"
+        ],
+        "default": "read"
+      }
     },
     {
       "name": "owner_id",

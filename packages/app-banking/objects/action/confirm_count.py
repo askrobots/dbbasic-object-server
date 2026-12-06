@@ -124,11 +124,14 @@ def POST(request):
     if not access.within_requires("update", "value_account_counts", row):
         return {"status": 404, "error": NOT_YOURS}
     status = row.get("witness_status") or ""
-    if not status:
-        # A count recorded before witnesses were checked (value_account_counts
-        # v4): its witnessed_by was typed, not resolved, so a user whose id
-        # happens to match it is not the person it named. Kept as stored and
-        # read as unchecked; it stays self-certified.
+    if not status and str(row.get("witnessed_by") or "").strip():
+        # ONLY a count recorded before witnesses were checked
+        # (value_account_counts v4: a typed witnessed_by and no
+        # witness_status, what record_count.witness_status reads as
+        # "unchecked"): its witnessed_by was typed, not resolved, so a user
+        # whose id happens to match it is not the person it named. Kept as
+        # stored and read as unchecked; it stays self-certified. Every other
+        # row keeps the answer it always had, word for word, below.
         return {"status": 409, "witness_status": "unchecked",
                 "error": ("This count was recorded before witnesses were checked: its witness "
                           "name was typed, not chosen from the users, so it cannot be "

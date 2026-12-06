@@ -48,7 +48,7 @@ stock log, and nothing in either column needed server code to exist.
 | `app-projects` | projects, project_access | `/projects` | The hub other apps relate to; self-serve sharing grants |
 | `app-notes` | notes | `/notes` | Public/private per note; permalinks; quick capture |
 | `app-tasks` | tasks | `/tasks` | Status lifecycle enforced by a `transitions` map; assignee access |
-| `app-contacts` | contacts, organizations, interactions, tags | `/contacts` | CRM; interactions use the `feed` list mode |
+| `app-contacts` | contacts, organizations, interactions, tags | `/contacts` | CRM; interactions use the `feed` list mode. `contacts.linked_user_id` links a contact to its person's account and only staff set it; a machine-raised invoice is that account's, never one matched by email |
 | `app-articles` | articles | `/articles` | Publish flips one boolean; anonymous-readable blog |
 | `app-links` | links | `/links` | Bookmarks with tags |
 | `app-events` | events | `/calendar` | Calendar; purpose enum; project sharing |
@@ -63,7 +63,7 @@ stock log, and nothing in either column needed server code to exist.
 | Package | Collections | Page | Notable |
 |---|---|---|---|
 | `app-finance` | denominations, rates, fin_accounts, fin_journals, fin_journal_lines, fin_recurring, fin_closed_periods, expenses | `/accounts`, `/journals`, `/trial-balance`, `/statements`, `/expenses` | Double-entry: every other money app composes journals through one idempotent composer, provenance-stamped |
-| `app-invoices` | invoices, invoice_lines | `/invoices` | Line discounts and tax through the shared `object_lines` arithmetic |
+| `app-invoices` | invoices, invoice_lines | `/invoices` | Line discounts and tax through the shared `object_lines` arithmetic. An invoice's owner reads it; its number, notes, customer and pay link are staff-edit |
 | `app-payments` | payments, refunds | `/payments` | Cash/accrual basis is configuration; bounces reverse rather than delete |
 | `app-billing` | wallets, wallet_entries, billing_plans, subscriptions, usage_events, usage_summaries | `/customer-funds` | Prepaid balances as a LIABILITY: a top-up is not revenue until the work is done, and the reconciliation proves it |
 | `app-banking` | value_accounts, value_account_counts, bank_import_profiles, bank_statement_imports, bank_lines | `/reconcile` | Statement import and matching — the anti-fraud keystone; cash counts whose named witness must confirm from their own sign-in ([cash-counts.md](cash-counts.md)) |

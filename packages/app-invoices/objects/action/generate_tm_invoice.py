@@ -50,9 +50,9 @@ re-run billed that line again.
 
 Whose invoice (app-invoices 0.25.0, the owner's decision B3a of
 2026-12-06). The invoice and its lines are OWNED BY THE CUSTOMER they
-bill -- the one active user carrying the email of the contact
-customer_id names -- so the customer reads them through the same
-own-row rules as a checkout or subscription invoice, and the manager who
+bill -- the active user the contact customer_id names is linked to by
+its staff-set linked_user_id (app-invoices 0.26.0; never matched by email) --
+so the customer reads them through the same own-row rules as a checkout or subscription invoice, and the manager who
 raised it is stamped in raised_by (read only). See _ownership. Invoices
 raised before 0.25.0 are not rewritten: they keep the owner they were
 raised with and read raised_by empty (docs/permissions-model.md,
@@ -291,24 +291,29 @@ def _lookup(base, collection, record_id, field, access):
     return _text((row or {}).get(field))
 
 
-def _sole_active_user(base, email):
-    """The user id of the ONE active user whose sign-in address is ``email``
-    (ignoring case), or "" for none or more than one. The rule
-    action_resolve_dispute uses to find a customer's wallet: signup
-    verifies an address before its user is active, so an active user
-    carrying the contact's address is the customer; two carrying it name
+def _linked_user(base, contact):
+    """The user id the contact's ``linked_user_id`` links it to, when that user
+    exists and is active, else "".
+
+    ``contacts.linked_user_id`` (app-contacts 0.4.0) is set by staff alone
+    (role:manager, role:owner, admin), never by the contact's owner, so it
+    is the one link from a contact to an account that the person the
+    contact names cannot have written themselves. An EMAIL is never used:
+    a contact's email is unverified text its owner may edit, and matching
+    it to a sign-in let a plain project member own a client's invoice by
+    typing their own address on the contact (the B3 security review,
+    HIGH). A link to a user who is missing, suspended or deleted names
     nobody, and the invoice is then nobody's rather than a guess."""
-    email = _text(email)
-    if not email:
+    linked = _text((contact or {}).get("linked_user_id"))
+    if not linked:
         return ""
     try:
-        users = object_identity.find_users_by_email(email, base_dir=base)
-    except (OSError, ValueError):
+        user = object_identity.get_user(linked, base_dir=base)
+    except Exception:
         return ""
-    active = [_text(u.get("user_id")) for u in users
-              if _text(u.get("status")) == object_identity.ACTIVE_STATUS
-              and _text(u.get("user_id"))]
-    return active[0] if len(active) == 1 else ""
+    if _text(user.get("status")) != object_identity.ACTIVE_STATUS:
+        return ""
+    return _text(user.get("user_id")) or ""
 
 
 def _ownership(request, base, access):
@@ -327,8 +332,10 @@ def _ownership(request, base, access):
     The customer is the contact ``customer_id`` names -- asked first, as the
     record API asks relation.requires read, so the caller names only a
     contact they may read and that exists -- and the customer's account is
-    the one active user carrying that contact's email (_sole_active_user).
-    A contact with no such user (most consultancy clients never sign in)
+    the active user the contact's ``linked_user_id`` links it to (_linked_user), a
+    link only staff may set. Never an email: a contact's email is
+    unverified and its owner may edit it (the B3 security review, HIGH).
+    A contact with no such link (most consultancy clients never sign in)
     gives an invoice owned by nobody: staff reach it by role and the
     customer by the /pay link. A contact that resolves to the CALLER is
     refused: an invoice a manager raises is never their own.
@@ -353,19 +360,19 @@ def _ownership(request, base, access):
                 contact = object_records.get_collection_record("contacts", customer_id, base_dir=base)
             except Exception:
                 contact = None
-        customer_user = _sole_active_user(base, (contact or {}).get("email"))
+        customer_user = _linked_user(base, contact)
     privileged = in_process or identity.get("auth_method") == "admin_token" or access.is_admin
     if asked and asked != customer_user and not privileged:
         return "", raised_by, customer_user, {
             "status": 403, "code": "forbidden", "field": "owner_id",
             "error": ("owner_id names somebody other than the customer. A time-and-materials "
-                      "invoice is owned by the customer it bills (the account carrying the "
-                      "contact's email); leave owner_id out. Nothing was billed.")}
+                      "invoice is owned by the customer it bills (the account the contact's "
+                      "user_id links it to); leave owner_id out. Nothing was billed.")}
     owner = asked if (asked and privileged) else customer_user
     if owner and owner == caller and not privileged:
         return "", raised_by, customer_user, {
             "status": 403, "code": "forbidden", "field": "customer_id",
-            "error": ("That contact's email is your own sign-in's. An invoice you raise is owned "
+            "error": ("That contact is linked to your own account. An invoice you raise is owned "
                       "by the customer it bills, never by you. Nothing was billed.")}
     return owner, raised_by, customer_user, None
 
@@ -519,8 +526,9 @@ def POST(request):
               "grouping": grouping}
     skipped = (len(entries) - len(claimed_entries)) + (len(expenses) - len(claimed_expenses))
     if not owner:
-        result["owner_note"] = ("No single active user carries the customer contact's email, "
-                                "so no customer account owns this invoice: staff reach it by "
+        result["owner_note"] = ("The customer contact is not linked to an active account "
+                                "(contacts.linked_user_id, set by staff), so no customer account "
+                                "owns this invoice: staff reach it by "
                                 "role and the customer by its pay link.")
     if claim_error:
         result["warning"] = (f"stopped claiming after an error ({claim_error}); "

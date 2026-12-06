@@ -1894,7 +1894,8 @@ the relation check and the record API would otherwise have checked:
   (`object_corrections.money_back_refusal`), so a cashier's money writes
   are never inherited from their read of the bill. Only the same-sale
   correction (`object_corrections.same_sale`: nothing received, rung up
-  today) is the cashier's own. A permission decision like this one is
+  today by the order's server-set `created_at`, never its editable
+  `order_date`) is the cashier's own. A permission decision like this one is
   asked only with enforcement on; the staff check above holds either way.
 - **The record's state.** Only the states the action is for: a counter
   payment only for an issued invoice (not a draft, a void, a quote or a

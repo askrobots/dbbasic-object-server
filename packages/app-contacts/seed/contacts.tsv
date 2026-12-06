@@ -1,1 +1,1 @@
-id	first_name	last_name	full_name	email	phone	job_title	organization_id	project_id	lead_status	tags	notes	created_at	owner_id
+id	first_name	last_name	full_name	email	phone	job_title	organization_id	project_id	lead_status	tags	notes	created_at	linked_user_id	owner_id

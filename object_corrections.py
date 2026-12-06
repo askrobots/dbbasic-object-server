@@ -46,6 +46,7 @@ void_restatement).
 from __future__ import annotations
 
 import dataclasses
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Mapping
 
@@ -686,23 +687,54 @@ def same_sale(order: Mapping[str, Any] | None, *, today: str, received: int) -> 
     cashier makes alone?
 
     Defined as: the sale has taken no money (``received`` is 0 across its
-    bills) AND it was rung up today -- the order's ``order_date`` (or, when
-    that is blank, the date of its ``created_at``) is ``today``, the
-    server's date, the same clock checkout stamps ``order_date`` from. That
-    is the sale still in hand at the till: the customer changed their mind
-    or the cashier rang the wrong item before paying. Anything else is not
-    the same sale: an unpaid tab or pay-at-pickup order from another day,
-    and every sale once money has been received on it (a correction then is
-    a refund or a credit note, action_counter_correct).
+    bills) AND it was rung up today -- the order's ``created_at``, read in
+    the server's local date, is ``today``, the server's date (the same
+    clock checkout stamps ``order_date`` from, so a sale rung up late in
+    the evening is not "yesterday" in UTC). That is the sale still in hand
+    at the till: the customer changed their mind or the cashier rang the
+    wrong item before paying. Anything else is not the same sale: an unpaid
+    tab or pay-at-pickup order from another day, and every sale once money
+    has been received on it (a correction then is a refund or a credit
+    note, action_counter_correct).
 
-    An order with no date at all is not judged to be today's: the answer
-    must not lean towards the cashier when the sale cannot say when it was
-    made.
+    ``created_at`` and not ``order_date``: the server stamps ``created_at``
+    on create and the record API cannot write it (orders schema,
+    ``read_only``), while ``order_date`` is an ordinary field the order's
+    owner may edit -- a customer who moved an old tab's ``order_date`` to
+    today would have made it a sale a cashier may void alone (the B3
+    security review, LOW 1).
+
+    An order with no readable ``created_at`` is not judged to be today's:
+    the answer must not lean towards the cashier when the sale cannot say
+    when it was made.
     """
     if order is None or received > 0:
         return False
-    when = text(order.get("order_date"))[:10] or text(order.get("created_at"))[:10]
+    when = created_on(order.get("created_at"))
     return bool(when) and when == text(today)[:10]
+
+
+def created_on(value: Any) -> str:
+    """The server-local date (YYYY-MM-DD) of a stored ``created_at``, or ""
+    when it cannot be read. A full timestamp is stored in UTC
+    (object_records._apply_auto_created_at; one with no offset is read as
+    UTC) and is turned into the server's local date; a bare date is taken
+    as it is."""
+    raw = text(value)
+    if not raw:
+        return ""
+    if len(raw) == 10:
+        try:
+            return date.fromisoformat(raw).isoformat()
+        except ValueError:
+            return ""
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone().date().isoformat()
 
 
 def money_back_refusal(access: Any, collections: Iterable[str], *, enforced: bool,
