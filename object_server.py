@@ -91,6 +91,7 @@ import object_backup_schedule
 import object_realtime
 import object_schemas
 import object_search
+import object_secret_mentions
 import object_service_keys
 import object_stt
 import object_tts
@@ -18312,22 +18313,9 @@ def _device_token_credential(headers: dict[str, str]) -> str | None:
     return token
 
 
-def _own_secret_mention_re(prefix: str) -> re.Pattern[str]:
-    """Where a header or a bearer token carries one of this box's own
-    prefixed secrets (ddt_, drk_), in any case:
-
-      * the prefix at the start, or after any character a token cannot
-        hold: a space, ':', '=', ',', but also a quote, a bracket, ';'.
-        (It used to be only the first four, so `Bearer "ddt_..."` was read
-        as some other bearer token and sent to the identity source.)
-      * a WHOLE secret (the prefix and its 32 characters) anywhere at all,
-        so `xddt_...` does not carry one out either.
-
-    Not the bare prefix anywhere: sessions and API keys are random
-    URL-safe text, where "ddt_" turns up in the middle of about one in
-    50,000. Those must keep working, so inside a token only a whole secret
-    counts."""
-    return re.compile(rf"(?<![A-Za-z0-9_-]){prefix}|{prefix}[a-z2-7]{{32}}", re.IGNORECASE)
+# The pattern lives in object_secret_mentions, which the minting side also
+# imports, so a token is never minted that this check would refuse.
+_own_secret_mention_re = object_secret_mentions.own_secret_mention_re
 
 
 _DEVICE_TOKEN_MENTION_RE = _own_secret_mention_re("ddt_")

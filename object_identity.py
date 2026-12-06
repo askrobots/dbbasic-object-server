@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, NamedTuple
 
 import object_ids
 import object_permissions
+import object_secret_mentions
 from object_versions import DEFAULT_DATA_DIR
 
 _LOG = logging.getLogger("dbbasic.object_identity")
@@ -1243,7 +1244,7 @@ def create_session(
 ) -> dict[str, Any]:
     """Create a session and return its public payload plus the one-time token."""
     created_at = now or _now()
-    token = secrets.token_urlsafe(32)
+    token = object_secret_mentions.mint_bearer_token(lambda: secrets.token_urlsafe(32))
     user_id = _required_text(payload.get("user_id"), "user_id")
     user = _lookup_user(user_id, base_dir=base_dir)
 

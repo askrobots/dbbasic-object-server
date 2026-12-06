@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Iterable
 
 import object_identity
+import object_secret_mentions
 from object_versions import DEFAULT_DATA_DIR
 
 IDENTITY_DIR = "identity"
@@ -150,7 +151,8 @@ def create_api_key(
     )
     if account is not None and not account.active:
         raise InvalidApiKeyError(f"Account is not active: {record.account_id}")
-    raw_token = TOKEN_PREFIX + secrets.token_urlsafe(_TOKEN_BYTES)
+    raw_token = object_secret_mentions.mint_bearer_token(
+        lambda: TOKEN_PREFIX + secrets.token_urlsafe(_TOKEN_BYTES))
     key_id = secrets.token_hex(12)
     stamp = _format_timestamp(now or _now())
     entry = ApiKeyMeta(
