@@ -147,6 +147,19 @@ def test_preferences_answer_only_through_the_callers_fence(make_site):
     assert site.call("/prefs/theme", method="PUT", headers=zed, payload={"value": "w"}).status == 200
 
 
+def test_a_fenced_preference_is_refused_not_shadowed_by_a_new_row(make_site):
+    """A fence on reading and changing preferences but not on creating them:
+    the fenced row must still refuse the write, not be hidden and replaced
+    by a second row for the same key."""
+    site = make_site("app-settings")
+    zed = site.user("zed")
+    site.create("user_prefs", {"id": "u-fenced", "owner_id": "zed", "key": "secret", "value": "v"})
+    _add_rules(site, _require("registered", ["read", "update"], "user_prefs", {"key": "theme"}))
+    changed = site.call("/prefs/secret", method="PUT", headers=zed, payload={"value": "w"})
+    assert changed.status == 403, changed.body[:200]
+    assert [(r["key"], r["value"]) for r in site.rows("user_prefs")] == [("secret", "v")]
+
+
 @pytest.mark.parametrize("actions", [["read", "update"], ["update"]])
 def test_a_managers_role_only_invoice_run_bills_only_rows_inside_their_require(make_site, actions):
     site = _tm(make_site)
