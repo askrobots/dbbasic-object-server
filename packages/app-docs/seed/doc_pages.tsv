@@ -8285,15 +8285,25 @@ flowchart TD
 Every decision can also carry a trace of how it was reached:
 `evaluate_permission(...)` takes the same arguments as `check_permission`,
 returns the same decision (both run one engine), and with `trace=True` (its
-default) adds each step above that was consulted, the rule that decided, and
-for the rules of a step that did not, the first test each one failed. A rule
+default) adds each step above that was consulted and the rule that decided.
+For the rules a step passed over before it decided, it gives the first test
+each one failed; the engine stops at the first rule that matches, so later
+rules are not consulted, and rules for other actions or resources are only
+counted, not listed. When no step allows, the access mode's step reads
+`refused`. A rule
 is named by a stable id, `<source>:<12 hex digits>`: the source is the rule's
 package, or `policy` for a rule an operator wrote, and the digits are the
 start of a SHA-256 of the source and the rule's content without its `reason`
 (the content the installer compares when it skips a duplicate). Adding,
 removing or reordering other rules does not change a rule's id, rewording its
-reason does not either, and the id holds nothing from any record. Nothing
-serves the trace over HTTP yet; `check_permission` builds none.
+reason does not either, and the id holds nothing from any record. Whether
+the box skips a stored allow as wider than written (`not_applied`, see
+""Not applying an allow that is wider than written"") is not part of the id:
+that is the box's verdict on the rule, not the rule, so both forms have one
+id and the trace says the rule was skipped. Nothing serves the trace over
+HTTP yet; `check_permission` builds none. The trace names rules, their
+principals and whether a record matched a rule's filter, so anything that
+exposes it must be admin-only.
 
 ## Persistence And API
 
