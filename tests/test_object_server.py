@@ -9728,6 +9728,71 @@ def test_packages_api_requires_admin_token(tmp_path, monkeypatch):
     }
 
 
+def test_packages_listing_says_which_packages_are_installed_and_at_what_version(tmp_path, monkeypatch):
+    """`status` stays "available" (in the catalog); `installed` and
+    `installed_version` say what this box has, from the baseline an install
+    records. The version installed can be older than the catalog's."""
+    packages_root = tmp_path / "packages"
+    data_dir = tmp_path / "data"
+    object_root = tmp_path / "objects"
+    object_root.mkdir()
+    for package_id, module in (("hello-world", "world"), ("other-pack", "other")):
+        write_package(
+            packages_root,
+            package_id,
+            {
+                "id": package_id,
+                "name": package_id,
+                "version": "0.1.0",
+                "objects": [{"id": f"hello_{module}", "path": f"objects/hello/{module}.py"}],
+            },
+            files=((f"objects/hello/{module}.py", "def GET(request): return {}\n"),),
+        )
+    monkeypatch.setenv("DBBASIC_PACKAGES_DIR", str(packages_root))
+    monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DBBASIC_OBJECTS_DIR", str(object_root))
+    monkeypatch.setenv("DBBASIC_ENABLE_PACKAGE_INSTALLS", "true")
+    enable_admin_token(monkeypatch)
+
+    def listing():
+        status, _, payload = request("/packages", headers=auth_headers())
+        assert status == 200
+        return {entry["id"]: entry for entry in payload["packages"]}
+
+    before = listing()
+    for entry in before.values():
+        assert entry["installed"] is False
+        assert entry["installed_version"] is None
+        assert entry["status"] == "available"
+
+    status, _, _ = request(
+        "/packages/hello-world/install", method="POST", body=b"{}", headers=auth_headers())
+    assert status == 201
+
+    after = listing()
+    assert after["hello-world"]["installed"] is True
+    assert after["hello-world"]["installed_version"] == "0.1.0"
+    assert after["hello-world"]["status"] == "available"
+    assert after["other-pack"]["installed"] is False
+    assert after["other-pack"]["installed_version"] is None
+
+    # The catalog moves on; the box has not, and the listing says so.
+    manifest_path = packages_root / "hello-world" / "dbbasic-package.json"
+    body = json.loads(manifest_path.read_text())
+    body["version"] = "0.2.0"
+    manifest_path.write_text(json.dumps(body))
+    newer = listing()["hello-world"]
+    assert newer["version"] == "0.2.0"
+    assert newer["installed_version"] == "0.1.0"
+
+    status, _, detail = request("/packages/hello-world", headers=auth_headers())
+    assert detail["provenance"]["installed"] is True
+    assert detail["provenance"]["installed_version"] == "0.1.0"
+    status, _, detail = request("/packages/other-pack", headers=auth_headers())
+    assert detail["provenance"]["installed"] is False
+    assert detail["provenance"]["installed_version"] is None
+
+
 def test_packages_api_lists_package_detail_and_dry_run(tmp_path, monkeypatch):
     packages_root = tmp_path / "packages"
     data_dir = tmp_path / "data"

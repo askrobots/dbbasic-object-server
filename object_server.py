@@ -6812,7 +6812,8 @@ async def _handle_packages(
         return
 
     try:
-        packages = _list_all_packages()
+        packages = object_packages.with_install_state(
+            _list_all_packages(), base_dir=_data_dir())
     except object_packages.InvalidPackageManifestError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
         return

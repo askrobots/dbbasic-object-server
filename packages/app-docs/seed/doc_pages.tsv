@@ -18686,6 +18686,8 @@ Response:
       ""version"": ""0.1.0"",
       ""description"": ""Small package proving DBBASIC package discovery and dry-run planning."",
       ""status"": ""available"",
+      ""installed"": false,
+      ""installed_version"": null,
       ""object_count"": 1,
       ""schema_count"": 0,
       ""permission_count"": 0,
@@ -18697,6 +18699,15 @@ Response:
   ""count"": 1
 }
 ```
+
+`status` is always `""available""`: the package is in the catalog, which says
+nothing about this box. `installed` says whether this box has installed it (the
+package has a recorded install baseline, the same record `GET /packages/{id}`
+reports under `provenance` and `GET /admin/status` counts from), and
+`installed_version` is the version that install recorded, or `null`. It can
+differ from `version`, which is what the catalog offers now. One directory read
+answers for the whole listing. The `provenance` of `GET /packages/{id}` carries
+the same two fields.
 
 Read one manifest:
 

@@ -162,6 +162,33 @@ def list_packages(
     return packages
 
 
+def with_install_state(
+    packages: Iterable[Mapping[str, Any]],
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+) -> list[dict[str, Any]]:
+    """Package summaries with `installed` and `installed_version` added.
+
+    A summary's `status` is "available": the package is in the catalog, which
+    says nothing about this box (kept as it was, for clients that read it).
+    Whether it is installed is what package_status and /admin/status already
+    mean by it: the package has a recorded baseline under package_baselines,
+    the only record of an install, and the baseline names the version
+    installed (which can differ from the version the catalog now offers). One
+    directory read answers for every package; nothing per package is scanned.
+    """
+    baselines = object_package_baselines.list_baselines(base_dir=base_dir)
+    out = []
+    for package in packages:
+        baseline = baselines.get(str(package["id"]))
+        entry = dict(package)
+        entry["installed"] = baseline is not None
+        version = baseline.get("version") if baseline is not None else None
+        entry["installed_version"] = version if isinstance(version, str) else None
+        out.append(entry)
+    return out
+
+
 def get_package(
     package_id: str,
     *,
@@ -962,6 +989,7 @@ def package_status(
     baseline = object_package_baselines.load_baseline(package_id, base_dir=base)
     if baseline is None:
         summary["installed"] = False
+        summary["installed_version"] = None
         summary["customized"] = False
         summary["artifacts"] = []
         return summary
