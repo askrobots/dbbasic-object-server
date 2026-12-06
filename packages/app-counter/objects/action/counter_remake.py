@@ -49,10 +49,10 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def _rows(base, collection):
+def _rows(base, collection, *, access):
     try:
         # access: rows read here are filtered to the order and product the caller read through access.get above
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
 
@@ -79,7 +79,7 @@ def _post(request):
         return {"status": 409, "error": (f"A remake is of 1 to {text(line.get('quantity'))} of "
                                          f"this item.")}
     # access: reason codes are shop configuration every staff role reads
-    reasons = object_records.read_collection_records("correction_reasons", base_dir=base)
+    reasons = access.fenced("correction_reasons", object_records.read_collection_records("correction_reasons", base_dir=base))
     reason, why = object_corrections.find_reason(reasons, request.get("reason_code"), "remake")
     if reason is None:
         return {"status": 422, "error": why}
@@ -99,7 +99,7 @@ def _post(request):
     if product_id:
         try:
             # access: the product of an order line the caller read through access.get above; only whether it is stocked and its cost are used, and nothing of it is returned
-            product = object_records.get_collection_record("products", product_id, base_dir=base)
+            product = access.fenced_row("products", object_records.get_collection_record("products", product_id, base_dir=base))
         except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError,
                 object_records.InvalidRecordIdError):
             product = None
@@ -108,7 +108,7 @@ def _post(request):
     cost = None
     moved = {}
     if tracked:
-        from_location = next((text(r.get("value")) for r in _rows(base, "app_settings")
+        from_location = next((text(r.get("value")) for r in _rows(base, "app_settings", access=access)
                               if text(r.get("key")) == "shop.stock_location"), "")
         if not from_location:
             return {"status": 409, "error": ("shop.stock_location is not configured, so the waste "
@@ -116,8 +116,8 @@ def _post(request):
                                              "app_settings; nothing was recorded.")}
         try:
             cost = object_stock.average_cost_for_product(product_id, base_dir=base)
-            moved = object_reservations.moved_by_line(_rows(base, "stock_moves"),
-                                                      _rows(base, "shipment_lines"))
+            moved = object_reservations.moved_by_line(_rows(base, "stock_moves", access=access),
+                                                      _rows(base, "shipment_lines", access=access))
         except Exception as exc:  # noqa: BLE001
             return {"status": 503, "error": f"The stock log could not be read ({str(exc)[:120]}); "
                                             f"nothing was recorded."}
@@ -144,7 +144,7 @@ def _post(request):
             ticket["unit_code"] = text(line.get("unit_code"))
         # access: system write after access check above (access.get on the order and its line)
         object_records.create_collection_record("order_lines", ticket, base_dir=base, actor=actor,
-                                                preserve_read_only=True)
+                                                preserve_read_only=True, row_check=access.row_check("create", "order_lines"))
         done.append(f"order_lines/{new_line_id}")
         waste_id = ""
         if tracked:
@@ -157,7 +157,7 @@ def _post(request):
             if cost:
                 move["unit_cost_cents"] = str(cost)
             # access: system write after access check above (access.get on the product)
-            object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor)
+            object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor, row_check=access.row_check("create", "stock_moves"))
             waste_id = move["id"]
             done.append(f"stock_moves/{waste_id}")
         record = {"id": remake_id, "order_id": text(order.get("id")),
@@ -172,9 +172,9 @@ def _post(request):
             object_records.update_collection_record(
                 "counter_approvals", approval["id"], {"used_at": now, "used_for": f"remakes/{remake_id}"},
                 base_dir=base, actor=actor, preserve_read_only=True,
-                expected_rev=object_records.compute_record_rev(approval))
+                expected_rev=object_records.compute_record_rev(approval), row_check=access.row_check("update", "counter_approvals"))
         # access: system write after access check above (the remake of a line the caller read)
-        object_records.create_collection_record("remakes", record, base_dir=base, actor=actor)
+        object_records.create_collection_record("remakes", record, base_dir=base, actor=actor, row_check=access.row_check("create", "remakes"))
     except Exception as exc:  # noqa: BLE001
         return {"status": getattr(exc, "status", None) or 409,
                 "error": (f"The remake stopped part way: {str(exc)[:200]}. "

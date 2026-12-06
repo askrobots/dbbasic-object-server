@@ -69,6 +69,7 @@ import os
 from datetime import datetime
 
 import object_money
+import object_access
 import object_records
 
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -162,7 +163,7 @@ def _esc(value):
     return html.escape(_text(value))
 
 
-def _find_order_by_token(base, token):
+def _find_order_by_token(base, token, *, access):
     """The only lookup this page performs: a full scan matched with a
     constant-time comparison, never a keyed lookup by id.
 
@@ -176,7 +177,7 @@ def _find_order_by_token(base, token):
         return None
     try:
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
-        rows = object_records.read_collection_records("orders", base_dir=base)
+        rows = access.fenced("orders", object_records.read_collection_records("orders", base_dir=base))
     except Exception:
         return None
     for row in rows:
@@ -188,15 +189,15 @@ def _find_order_by_token(base, token):
     return None
 
 
-def _lines_for(base, order_id):
+def _lines_for(base, order_id, *, access):
     """The order's lines, or none at all if order_lines is somehow absent.
     A receipt with no itemisation is thin; a 500 on the page a customer is
     trying to read is worse.
     """
     try:
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
-        rows = object_records.read_collection_records("order_lines",
-                                                      base_dir=base)
+        rows = access.fenced("order_lines", object_records.read_collection_records("order_lines",
+                                                      base_dir=base))
     except Exception:
         return []
     lines = [row for row in rows if _text(row.get("order_id")) == order_id]
@@ -204,7 +205,7 @@ def _lines_for(base, order_id):
     return lines
 
 
-def _shipments_for(base, order_id):
+def _shipments_for(base, order_id, *, access):
     """Outbound parcels for this order, newest-looking last.
 
     Wrapped because app-shipping is a separate package and app-orders does
@@ -213,8 +214,8 @@ def _shipments_for(base, order_id):
     """
     try:
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
-        rows = object_records.read_collection_records("shipments",
-                                                      base_dir=base)
+        rows = access.fenced("shipments", object_records.read_collection_records("shipments",
+                                                      base_dir=base))
     except Exception:
         return []
     return [row for row in rows
@@ -222,7 +223,7 @@ def _shipments_for(base, order_id):
             and _text(row.get("direction")) != "inbound"]
 
 
-def _invoice_for(base, order):
+def _invoice_for(base, order, *, access):
     """The bill for this order, when there is one and it can be found.
 
     Same posture as the shipments read: app-invoices is another package,
@@ -239,8 +240,8 @@ def _invoice_for(base, order):
         return None
     try:
         # access: capability link: the order is found by its secret portal_token; its lines, parcels and invoice are the order's own
-        invoice = object_records.get_collection_record("invoices", invoice_id,
-                                                       base_dir=base)
+        invoice = access.fenced_row("invoices", object_records.get_collection_record("invoices", invoice_id,
+                                                       base_dir=base))
     except Exception:
         return None
     if _text(invoice.get("owner_id")) != _text(order.get("owner_id")):
@@ -460,16 +461,17 @@ def _doors_html(order, invoice, token):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     token = _text(request.get("token"))
-    order = _find_order_by_token(base, token)
+    order = _find_order_by_token(base, token, access=access)
     if order is None:
         return _not_found()
 
     number = _text(order.get("number")) or order["id"]
-    lines = _lines_for(base, order["id"])
-    shipments = _shipments_for(base, order["id"])
-    invoice = _invoice_for(base, order)
+    lines = _lines_for(base, order["id"], access=access)
+    shipments = _shipments_for(base, order["id"], access=access)
+    invoice = _invoice_for(base, order, access=access)
 
     ordered_on = _text(order.get("order_date"))
     body = f"""

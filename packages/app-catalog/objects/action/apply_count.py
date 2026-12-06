@@ -184,7 +184,7 @@ def POST(request):
     try:
         # access: system write after the access check above (update on the product, read on the location)
         object_records.create_collection_record("stock_moves", move, base_dir=base,
-                                                actor=ACTOR)
+                                                actor=ACTOR, row_check=access.row_check("create", "stock_moves"))
     except object_records.DuplicateRecordIdError:
         return {"status": 409, "move_id": move["id"],
                 "error": ("Another count of this shelf was just applied against "
@@ -201,7 +201,7 @@ def POST(request):
     if expected is not None:
         if expected["above_expected"]:
             expected["loss_event"] = _open_loss_event(base, product, move, on_hand, counted,
-                                                      expected, user_id)
+                                                      expected, user_id, access=access)
         answer["expected_loss"] = expected
     return answer
 
@@ -228,7 +228,7 @@ def _expected_loss(product, on_hand, variance):
             "above_expected": shortage * 10000 > on_hand * expected_bps}
 
 
-def _open_loss_event(base, product, move, on_hand, counted, expected, user_id):
+def _open_loss_event(base, product, move, on_hand, counted, expected, user_id, *, access):
     """A reported loss event for a shortage above normal, or why there is none.
 
     Soft dependency, the same posture as the journal: loss_events belongs to
@@ -269,7 +269,7 @@ def _open_loss_event(base, product, move, on_hand, counted, expected, user_id):
         event["entity_id"] = product["entity_id"]
     try:
         # access: system write of a reported (unapproved) loss for the count the caller just made
-        object_records.create_collection_record("loss_events", event, base_dir=base, actor=ACTOR)
+        object_records.create_collection_record("loss_events", event, base_dir=base, actor=ACTOR, row_check=access.row_check("create", "loss_events"))
     except object_collections.CollectionNotFoundError:
         return {"skipped": "loss events are not installed (app-assets)"}
     except object_records.DuplicateRecordIdError:

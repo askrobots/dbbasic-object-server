@@ -25,6 +25,7 @@ from pathlib import Path
 
 import http_api_contract
 import object_namespace
+import object_access
 import object_records
 
 
@@ -36,10 +37,10 @@ def _esc(value):
     return html.escape(str(value or ""))
 
 
-def _safe_records(collection):
+def _safe_records(collection, *, access):
     try:
         # access: URL map: route patterns only, no record content
-        return object_records.read_collection_records(collection, base_dir=_base_dir())
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=_base_dir()))
     except Exception:
         return []
 
@@ -78,6 +79,7 @@ def _core_api_rows():
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     if not identity.get("user_id"):
         body = ('<p class="hint"><a href="/login?next=/urls">Sign in</a> to see the map of '
@@ -85,10 +87,10 @@ def GET(request):
     else:
         rows = []
         rows += _convention_pages()
-        for r in _safe_records("site_routes"):
+        for r in _safe_records("site_routes", access=access):
             rows.append({"url": r.get("pattern", ""), "serves": r.get("object_id", ""),
                          "source": "route"})
-        for v in _safe_records("views"):
+        for v in _safe_records("views", access=access):
             if v.get("route"):
                 rows.append({"url": v["route"], "serves": f"view: {v.get('id')}",
                              "source": "view"})

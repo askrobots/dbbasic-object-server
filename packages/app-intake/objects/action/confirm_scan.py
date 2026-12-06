@@ -202,8 +202,8 @@ def POST(request):
         # for every writer), with the same function the hook uses.
         try:
             # access: categories are policy every signed-in user reads; read only to stamp its requirements
-            category = object_records.get_collection_record(
-                "expense_categories", expense["category_id"], base_dir=base)
+            category = access.fenced_row("expense_categories", object_records.get_collection_record(
+                "expense_categories", expense["category_id"], base_dir=base))
         except (object_records.RecordNotFoundError, object_collections.CollectionNotFoundError):
             return {"status": 400, "error": f"No expense category {expense['category_id']}."}
         except Exception:
@@ -266,7 +266,7 @@ def POST(request):
         # access: system write after the access check above (the scan was read for update through Access; the expense's pointers passed relation_refusal)
         object_records.create_collection_record(
             "expenses", expense, base_dir=base, actor=ACTOR,
-            preserve_read_only=True)
+            preserve_read_only=True, row_check=access.row_check("create", "expenses"))
     except object_records.UniqueConstraintError as exc:
         # An earlier attempt (or one running right now) created it. That
         # expense is this scan's record; booking ours too is the bug.

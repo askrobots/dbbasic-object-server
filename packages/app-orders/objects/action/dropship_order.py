@@ -131,10 +131,10 @@ def _number(value):
     return format(value.normalize(), "f")
 
 
-def _rows(collection, base):
+def _rows(collection, base, *, access):
     try:
         # access: history of the order read through Access above
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except Exception:
         return None
 
@@ -144,7 +144,7 @@ class HistoryUnreadable(Exception):
     its goods are still on our shelf is unknown."""
 
 
-def _history(collection, base):
+def _history(collection, base, *, access):
     """Every row of `collection` for a read the refusal decides from: []
     only when it is not installed (a fact -- no shipment, no move, no line
     exists), HistoryUnreadable for anything else (an unknown).
@@ -155,14 +155,14 @@ def _history(collection, base):
     the same units were bought a second time."""
     try:
         # access: history of the order read through Access above
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
     except Exception as exc:
         raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
 
 
-def _vendor_name(base, vendor_id, given):
+def _vendor_name(base, vendor_id, given, *, access):
     """A printable name for the vendor, asked of the places one might be
     filed and never invented.
 
@@ -173,7 +173,7 @@ def _vendor_name(base, vendor_id, given):
     """
     if given:
         return given
-    for row in _rows("contacts", base) or []:
+    for row in _rows("contacts", base, access=access) or []:
         if _text(row.get("id")) != vendor_id:
             continue
         full = _text(row.get("full_name"))
@@ -183,13 +183,13 @@ def _vendor_name(base, vendor_id, given):
         joined = " ".join(part for part in parts if part)
         if joined:
             return joined
-    for row in _rows("organizations", base) or []:
+    for row in _rows("organizations", base, access=access) or []:
         if _text(row.get("id")) == vendor_id and _text(row.get("name")):
             return _text(row["name"])
     return vendor_id
 
 
-def _moves_against(base, order_id):
+def _moves_against(base, order_id, *, access):
     """Stock moves already composed for this order's shipments.
 
     The marker system_order_fulfillment stamps is
@@ -198,11 +198,11 @@ def _moves_against(base, order_id):
     have typed: goods that left the shelf are the fact, and the order's
     status is only ever a read of it.
     """
-    ours = [_text(row.get("id")) for row in _history("shipments", base)
+    ours = [_text(row.get("id")) for row in _history("shipments", base, access=access)
             if _text(row.get("order_id")) == order_id]
     if not ours:
         return [], []
-    moves = _history("stock_moves", base)
+    moves = _history("stock_moves", base, access=access)
     hits = [row for row in moves
             if any(f"shipments/{shipment_id}:" in _text(row.get("reference"))
                    for shipment_id in ours)]
@@ -294,7 +294,7 @@ def _dropship(base, request, access, order, order_id):
             f"second would commit us to buying the same goods twice, from a "
             f"supplier who will happily send them.")
 
-    shipment_ids, moved = _moves_against(base, order_id)
+    shipment_ids, moved = _moves_against(base, order_id, access=access)
     if moved:
         blockers["stock_moved"] = [
             {"stock_move_id": _text(row.get("id")),
@@ -311,7 +311,7 @@ def _dropship(base, request, access, order, order_id):
             "is a commitment to buy from somebody, and 'a vendor' is not "
             "somebody anybody can send an order to.")
 
-    lines = [row for row in _history("order_lines", base)
+    lines = [row for row in _history("order_lines", base, access=access)
              if _text(row.get("order_id")) == order_id]
     if not lines:
         blockers["no_lines"] = (
@@ -332,7 +332,7 @@ def _dropship(base, request, access, order, order_id):
     number = (_text(request.get("number"))
               or f"PO-{_text(order.get('number'))}")
     vendor_name = _vendor_name(base, vendor_id,
-                               _text(request.get("vendor_name")))
+                               _text(request.get("vendor_name")), access=access)
 
     object_records.create_collection_record(
         "orders",
@@ -377,7 +377,7 @@ def _dropship(base, request, access, order, order_id):
     prices = request.get("prices")
     prices = prices if isinstance(prices, dict) else {}
     flat = _cents(request.get("vendor_price_cents"))
-    products = {_text(row.get("id")): row for row in _rows("products", base) or []}
+    products = {_text(row.get("id")): row for row in _rows("products", base, access=access) or []}
 
     created = []
     unpriced = []
@@ -414,7 +414,7 @@ def _dropship(base, request, access, order, order_id):
                 "line_tax_cents": "0",
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "order_lines"))
         created.append({"order_line_id": _text(line.get("id")),
                         "purchase_line_id": line_id,
                         "quantity": _number(quantity),

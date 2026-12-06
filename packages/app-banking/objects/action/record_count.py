@@ -105,16 +105,16 @@ def _setting(base, key, default=""):
     return default
 
 
-def _book_balance_minor(base, fin_account_id, as_of):
+def _book_balance_minor(base, fin_account_id, as_of, *, access):
     """What the ledger says this account holds, over POSTED journals only.
 
     Same fold and same posted-only rule the trial balance and the bank
     reconciliation use -- an asset account, so debits increase it.
     """
-    return _book_state(base, fin_account_id, as_of)[0]
+    return _book_state(base, fin_account_id, as_of, access=access)[0]
 
 
-def _book_state(base, fin_account_id, as_of):
+def _book_state(base, fin_account_id, as_of, *, access):
     """(balance, basis): the balance, and a fingerprint of exactly which
     posted lines it was folded from -- the claim key that stops two counts
     against the same books from both booking the variance."""
@@ -122,13 +122,13 @@ def _book_state(base, fin_account_id, as_of):
         return None, ""
     # access: folds the book account of the value account read through Access above
     posted = {j.get("id") for j in
-              object_records.read_collection_records("fin_journals", base_dir=base)
+              access.fenced("fin_journals", object_records.read_collection_records("fin_journals", base_dir=base))
               if j.get("status") == "posted"
               and (not as_of or (j.get("date") or "") <= as_of)}
     debits = credits = 0
     folded = []
     # access: folds the book account of the value account read through Access above
-    for line in object_records.read_collection_records("fin_journal_lines", base_dir=base):
+    for line in access.fenced("fin_journal_lines", object_records.read_collection_records("fin_journal_lines", base_dir=base)):
         if line.get("journal_id") not in posted or line.get("account_id") != fin_account_id:
             continue
         debits += int(line.get("debit_cents") or 0)
@@ -139,14 +139,14 @@ def _book_state(base, fin_account_id, as_of):
     return debits - credits, basis
 
 
-def _release_basis(base, count_id):
+def _release_basis(base, count_id, *, access):
     """A count whose variance was NOT booked gives up its claim on the
     books, so the recount that books it is not refused as a duplicate."""
     try:
         # access: system write for the account read through Access above
         object_records.update_collection_record(
             "value_account_counts", count_id, {"book_basis": ""},
-            base_dir=base, actor=ACTOR, preserve_read_only=True)
+            base_dir=base, actor=ACTOR, preserve_read_only=True, row_check=access.row_check("update", "value_account_counts"))
     except Exception:
         pass
 
@@ -219,6 +219,7 @@ def witness_summary(account, row):
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     user_id = identity.get("user_id") or ""
     if not user_id:
@@ -267,7 +268,7 @@ def POST(request):
 
     counted_on = str(request.get("counted_on") or "").strip() or date.today().isoformat()
     fin_account_id = account.get("fin_account_id") or ""
-    book_balance, book_basis = _book_state(base, fin_account_id, counted_on)
+    book_balance, book_basis = _book_state(base, fin_account_id, counted_on, access=access)
     variance = None if book_balance is None else counted - book_balance
 
     over_short = ""
@@ -306,7 +307,7 @@ def POST(request):
         # access: system write for the account read through Access above
         object_records.create_collection_record(
             "value_account_counts", record, base_dir=base, actor=ACTOR,
-            preserve_read_only=True)
+            preserve_read_only=True, row_check=access.row_check("create", "value_account_counts"))
     except object_records.UniqueConstraintError as exc:
         return {"status": 409, "count_id": exc.existing_id,
                 "error": ("Another count of this account was just recorded "
@@ -339,7 +340,7 @@ def POST(request):
                 actor=ACTOR,
             )
         except Exception as exc:
-            _release_basis(base, count_id)
+            _release_basis(base, count_id, access=access)
             return {"status": 500, "count_id": count_id,
                     "error": (f"The count was recorded ({count_id}) but its "
                               f"variance of {variance} was NOT booked: "
@@ -350,7 +351,7 @@ def POST(request):
         if not journal_id:
             # compose refused (unusable amounts) or skipped (books unreadable):
             # the variance is not in the books, and a 200 would say it was.
-            _release_basis(base, count_id)
+            _release_basis(base, count_id, access=access)
             return {"status": 409, "count_id": count_id, "journal": journal,
                     "error": (f"The count was recorded ({count_id}) but its "
                               f"variance of {variance} was NOT booked: "
@@ -360,7 +361,7 @@ def POST(request):
                 # access: system write for the account read through Access above
                 object_records.update_collection_record(
                     "value_account_counts", count_id, {"journal_id": journal_id},
-                    base_dir=base, actor=ACTOR)
+                    base_dir=base, actor=ACTOR, row_check=access.row_check("update", "value_account_counts"))
             except Exception as exc:
                 warning = (f"journal {journal_id} was booked, but linking it to "
                            f"the count failed ({str(exc)[:120]}); the journal's "

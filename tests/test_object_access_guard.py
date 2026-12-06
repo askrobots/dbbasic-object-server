@@ -178,13 +178,12 @@ RECORD_IO = READERS | WRITERS
 ASK = {"get": 0, "visible": 0, "reads_every_row": 0, "can": 1}
 
 EXEMPT_RE = re.compile(r"#\s*access:\s*(?P<reason>\S.*?)\s*$")
-# Reasons that claim the caller's own rows or a role: rule 3 above.
-SUBJECT_REASON = re.compile(
-    r"own rows?|caller's own|own (?:timer|scan|run|wallet|waste record)|role-only|keyed by identity"
-    r"|witness|the caller's|caller is the row", re.IGNORECASE)
+# The collections a "box configuration" exemption may read without a fence
+# (rule 3): the box's own settings, not a person's rows.
+BOX_CONFIGURATION = frozenset({"app_settings", "feature_flags"})
 # The Access methods that apply a caller's require rules to a collection,
 # and where the collection sits among their positional arguments.
-FENCE = {"fenced": 0, "within_requires": 1}
+FENCE = {"fenced": 0, "fenced_row": 0, "within_requires": 1}
 FENCED_WRITES = frozenset({"create_collection_record", "update_collection_record"})
 MIN_REASON_WORDS = 2
 
@@ -458,11 +457,25 @@ def _public_read_problem(site, rules: list[dict]) -> str | None:
     return f"no rule allows public to read {site['key']!r}"
 
 
+def _unfenced_exemption(reason: str, site) -> bool:
+    """Is this exemption on the short checked list that needs no fence?
+    admin-only (checked against the grants: an admin passes every require),
+    public (checked against the rules; reads only), and box configuration
+    naming a configuration collection (BOX_CONFIGURATION), read only."""
+    lowered = reason.lower()
+    if lowered.startswith("admin-only"):
+        return True
+    if site["writes"]:
+        return False
+    if lowered.startswith("public"):
+        return True
+    return lowered.startswith("box configuration") and site["key"] in BOX_CONFIGURATION
+
+
 def _fence_problem(site, scan: _Scan, *, exempt_reason: str | None) -> str | None:
     """Rules 3 and 4: None when the caller's require rules are applied to
     this site's collection, otherwise what is missing."""
-    claims_subject = exempt_reason is not None and SUBJECT_REASON.search(exempt_reason)
-    if exempt_reason is not None and not claims_subject:
+    if exempt_reason is not None and _unfenced_exemption(exempt_reason, site):
         return None
     if site["function"] in FENCED_WRITES:
         if site["row_check"] == site["key"]:
@@ -471,13 +484,18 @@ def _fence_problem(site, scan: _Scan, *, exempt_reason: str | None) -> str | Non
                 "require rule is judged on the row as stored")
     if exempt_reason is None:
         return None  # rule 1's ask decides a read or a delete, require included
-    if site["key"] in scan.fenced:
+    if site["key"] in scan.fenced or site["key"] in scan.asked:
         return None
+    if site["function"] == "delete_collection_record" and any(
+            other["function"] == "create_collection_record" and other["row_check"] == site["key"]
+            for other in scan.sites):
+        return None  # undoing a create of this request, which was itself judged (row_check)
     if site["writes"]:
-        return (f"'{exempt_reason}' is not tighter than a require rule: ask "
+        return (f"'{exempt_reason}' does not apply the caller's require rules: ask "
                 f"access.within_requires(<action>, {site['key']}, row) before this write")
-    return (f"'{exempt_reason}' is not tighter than a require rule: pass the rows through "
-            f"access.fenced({site['key']}, rows) (or ask access.within_requires) in this file")
+    return (f"'{exempt_reason}' does not apply the caller's require rules: pass the rows "
+            f"through access.fenced({site['key']}, rows) (or ask access.within_requires, or "
+            f"decide it through Access) in this file")
 
 
 def _check_reason(reason: str, site, scan: _Scan, objects, rules) -> str | None:
@@ -743,3 +761,70 @@ def test_other_exemptions_and_denied_by_rule_are_read_as_written(tmp_path):
         "    row = object_records.get_collection_record('shipments', 's', base_dir=base)\n"
         "    object_corrections.denied_by_rule(access, 'read', 'shipments', row)\n"))
     assert _fence_problems(scan) == []
+
+
+def test_any_exempted_write_but_an_admin_only_one_must_pass_a_row_check(tmp_path):
+    """Whatever the reason says: a write a person's request makes is judged
+    on the row as stored. Only admin-only needs none (an admin passes every
+    require)."""
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base, access):\n"
+        "    # access: system write after access check above (the order read through Access)\n"
+        "    object_records.update_collection_record('orders', 'o', {}, base_dir=base)\n"
+        "    # access: guest checkout: the basket is found by its session token\n"
+        "    object_records.create_collection_record('carts', {}, base_dir=base)\n"
+        "    # access: box configuration, an unset key written by the account setup\n"
+        "    object_records.create_collection_record('app_settings', {}, base_dir=base)\n"
+        "    # access: admin-only object (execute grant role:admin)\n"
+        "    object_records.create_collection_record('app_settings', {}, base_dir=base)\n"
+        "    # access: system write after access check above (the order read through Access)\n"
+        "    object_records.update_collection_record('orders', 'o', {}, base_dir=base,\n"
+        "        row_check=access.row_check('update', 'orders'))\n"))
+    assert _fence_problems(scan) == [(4, "orders"), (6, "carts"), (8, "app_settings")]
+
+
+def test_any_exempted_read_off_the_short_list_must_be_fenced_or_asked(tmp_path):
+    """The short list: admin-only, public (checked against the rules) and
+    box configuration of app_settings or feature_flags. Anything else, a
+    capability link, the children of a record read through Access, a guest
+    basket, needs the caller's require rules applied in the file."""
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base, access):\n"
+        "    # access: lines of the order read through Access above\n"
+        "    object_records.read_collection_records('order_lines', base_dir=base)\n"
+        "    # access: capability link: the invoice is found by its secret portal token\n"
+        "    object_records.get_collection_record('invoices', 'i', base_dir=base)\n"
+        "    # access: box configuration\n"
+        "    object_records.read_collection_records('products', base_dir=base)\n"
+        "    # access: box configuration\n"
+        "    object_records.read_collection_records('feature_flags', base_dir=base)\n"
+        "    # access: admin-only object (execute grant role:admin)\n"
+        "    object_records.read_collection_records('orders', base_dir=base)\n"
+        "    # access: public catalog\n"
+        "    object_records.read_collection_records('products', base_dir=base)\n"))
+    assert _fence_problems(scan) == [(4, "order_lines"), (6, "invoices"), (8, "products")]
+    fenced = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base, access):\n"
+        "    # access: lines of the order read through Access above\n"
+        "    access.fenced('order_lines', object_records.read_collection_records('order_lines', base_dir=base))\n"
+        "    # access: capability link: the invoice is found by its secret portal token\n"
+        "    access.fenced_row('invoices', object_records.get_collection_record('invoices', 'i', base_dir=base))\n"),
+        name="fenced.py")
+    assert _fence_problems(fenced) == []
+
+
+def test_a_delete_undoing_a_judged_create_of_the_same_collection_passes(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base, access):\n"
+        "    # access: guest checkout: the order is created for the basket\n"
+        "    object_records.create_collection_record('orders', {}, base_dir=base,\n"
+        "        row_check=access.row_check('create', 'orders'))\n"
+        "    # access: guest checkout: undoing the order above\n"
+        "    object_records.delete_collection_record('orders', 'o', base_dir=base)\n"
+        "    # access: guest checkout: something else\n"
+        "    object_records.delete_collection_record('carts', 'c', base_dir=base)\n"))
+    assert _fence_problems(scan) == [(9, "carts")]

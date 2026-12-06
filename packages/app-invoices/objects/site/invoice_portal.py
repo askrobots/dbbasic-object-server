@@ -67,6 +67,7 @@ from datetime import datetime, timezone
 import object_documents
 import object_money
 import object_stripe
+import object_access
 import object_records
 
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -118,7 +119,7 @@ def _settings(base) -> dict:
     return values
 
 
-def _find_invoice_by_token(base, token: str) -> dict | None:
+def _find_invoice_by_token(base, token: str, *, access) -> dict | None:
     """The only lookup this page performs: a full scan matched with a
     constant-time comparison, never a keyed/indexed lookup by id. A blank
     token matches nothing -- without this guard, an invoice that has never
@@ -131,7 +132,7 @@ def _find_invoice_by_token(base, token: str) -> dict | None:
         return None
     try:
         # access: capability link: the invoice is found by its secret portal_token, compared in constant time
-        rows = object_records.read_collection_records("invoices", base_dir=base)
+        rows = access.fenced("invoices", object_records.read_collection_records("invoices", base_dir=base))
     except Exception:
         return None
     for row in rows:
@@ -143,20 +144,20 @@ def _find_invoice_by_token(base, token: str) -> dict | None:
     return None
 
 
-def _invoice_lines_for(base, invoice_id: str) -> list[dict]:
+def _invoice_lines_for(base, invoice_id: str, *, access) -> list[dict]:
     """Line items, skipped gracefully when app-invoices' invoice_lines
     collection/schema is not installed -- this page must render a usable
     invoice even on a deployment that never adopted line-item detail.
     """
     try:
         # access: capability link: the invoice is found by its secret portal_token, compared in constant time
-        rows = object_records.read_collection_records("invoice_lines", base_dir=base)
+        rows = access.fenced("invoice_lines", object_records.read_collection_records("invoice_lines", base_dir=base))
     except Exception:
         return []
     return [r for r in rows if r.get("invoice_id") == invoice_id]
 
 
-def _stamp_view(base, invoice: dict) -> None:
+def _stamp_view(base, invoice: dict, *, access) -> None:
     """Best-effort view counter. Dunning intelligence downstream ("viewed
     3x, still unpaid" is a different follow-up than "never opened") depends
     on this, but no counter is worth breaking the page a customer is
@@ -181,7 +182,7 @@ def _stamp_view(base, invoice: dict) -> None:
             {"portal_views": str(views + 1), "last_viewed_at": now},
             base_dir=base,
             actor=ACTOR,
-        )
+         row_check=access.row_check("update", "invoices"))
     except Exception:
         pass
 
@@ -411,16 +412,17 @@ def _render_unpaid(invoice, currency, base, lines, settings) -> dict:
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     token = request.get("token")
     base = _base_dir()
-    invoice = _find_invoice_by_token(base, token)
+    invoice = _find_invoice_by_token(base, token, access=access)
     if invoice is None:
         return _not_found()
 
     settings = _settings(base)
     currency = str(invoice.get("currency") or "USD").strip() or "USD"
     status = str(invoice.get("status") or "")
-    lines = _invoice_lines_for(base, invoice["id"])
+    lines = _invoice_lines_for(base, invoice["id"], access=access)
 
     if status == STATUS_VOID:
         return _render_void(invoice, settings, base)
@@ -434,10 +436,11 @@ def GET(request):
 def POST(request):
     """The page's view beacon (object_documents.VIEW_BEACON): count one
     view and nothing else. Same token lookup and the same 404 as the GET."""
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
-    invoice = _find_invoice_by_token(base, request.get("token"))
+    invoice = _find_invoice_by_token(base, request.get("token"), access=access)
     if invoice is None:
         return _not_found()
-    _stamp_view(base, invoice)
+    _stamp_view(base, invoice, access=access)
     return {"status": 200, "content_type": "application/json",
             "body": '{"ok": true}'}

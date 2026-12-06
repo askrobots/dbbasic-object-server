@@ -24,6 +24,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+import object_access
 import object_records
 from conftest import stage_collection
 from test_findings_money_gates import run_object
@@ -113,5 +114,6 @@ def test_an_orders_tracking_page_does_not_show_somebody_elses_invoice(tmp_path, 
     _hijacked_invoice(data)
     status = _module(ROOT / "packages/app-orders/objects/site/order_status.py")
     orders = {row["id"]: row for row in object_records.read_collection_records("orders", base_dir=data)}
-    assert status._invoice_for(data, orders["om"]) is None
-    assert status._invoice_for(data, orders["o1"])["id"] == "inv1"
+    access = object_access.Access(None, base_dir=data)  # the tracking page's anonymous visitor
+    assert status._invoice_for(data, orders["om"], access=access) is None
+    assert status._invoice_for(data, orders["o1"], access=access)["id"] == "inv1"

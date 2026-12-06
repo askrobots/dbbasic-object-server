@@ -92,10 +92,10 @@ def _limit(settings):
     return value if value.is_finite() and value > 0 else Decimal("0")
 
 
-def _books_warning(base, settings, reason):
+def _books_warning(base, settings, reason, *, access):
     try:
         # access: only whether the books exist is read, nothing of them is returned
-        object_records.read_collection_records("fin_journals", base_dir=base)
+        access.fenced("fin_journals", object_records.read_collection_records("fin_journals", base_dir=base))
     except object_collections.CollectionNotFoundError:
         return ""
     except Exception:
@@ -134,7 +134,7 @@ def _post(request):
         return {"status": 400, "error": ("destination is one of "
                                          + ", ".join(object_corrections.WASTE_DESTINATIONS) + ".")}
     # access: reason codes are shop configuration every staff role reads
-    reasons = object_records.read_collection_records("correction_reasons", base_dir=base)
+    reasons = access.fenced("correction_reasons", object_records.read_collection_records("correction_reasons", base_dir=base))
     reason, why = object_corrections.find_reason(reasons, request.get("reason_code"), "waste")
     if reason is None:
         return {"status": 422, "error": why}
@@ -231,7 +231,7 @@ def _post(request):
                             f"cost; it is recorded by weight only.")
     if estimate is not None:
         row["estimated_cost_cents"] = str(estimate)
-    books_warning = _books_warning(base, settings, "waste") if move else ""
+    books_warning = _books_warning(base, settings, "waste", access=access) if move else ""
     actor = f"{ACTOR}:{access.user_id}"
     if approval is not None:
         row["approval_id"] = text(approval.get("id"))
@@ -241,7 +241,7 @@ def _post(request):
             object_records.update_collection_record(
                 "counter_approvals", approval["id"], {"used_at": now, "used_for": f"waste_logs/{log_id}"},
                 base_dir=base, actor=actor, preserve_read_only=True,
-                expected_rev=object_records.compute_record_rev(approval))
+                expected_rev=object_records.compute_record_rev(approval), row_check=access.row_check("update", "counter_approvals"))
         except Exception as exc:  # noqa: BLE001
             return {"status": 409, "error": f"That approval could not be spent ({str(exc)[:160]}); "
                                             f"it may have just been used. Nothing was recorded."}
@@ -249,7 +249,7 @@ def _post(request):
     try:
         if move:
             # access: system write after access check above (staff action; the waste of a stocked item)
-            object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor)
+            object_records.create_collection_record("stock_moves", move, base_dir=base, actor=actor, row_check=access.row_check("create", "stock_moves"))
             moved = True
         # access: system write after access check above (the caller's own waste record)
         object_records.create_collection_record("waste_logs", row, base_dir=base, actor=actor,
@@ -260,7 +260,7 @@ def _post(request):
                 # access: system write after access check above (giving back the approval this call spent)
                 object_records.update_collection_record(
                     "counter_approvals", approval["id"], {"used_at": "", "used_for": ""},
-                    base_dir=base, actor=actor, preserve_read_only=True)
+                    base_dir=base, actor=actor, preserve_read_only=True, row_check=access.row_check("update", "counter_approvals"))
             except Exception:  # noqa: BLE001
                 pass
         return {"status": getattr(exc, "status", None) or 409,

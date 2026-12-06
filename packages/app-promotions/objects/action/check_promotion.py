@@ -36,6 +36,7 @@ import os
 from datetime import date
 
 import object_promotions
+import object_access
 import object_records
 
 ACTOR = "action_check_promotion"
@@ -57,6 +58,7 @@ def _int(value, default=0):
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     code = object_promotions.normalize_code(request.get("code"))
     if not code:
@@ -64,8 +66,8 @@ def POST(request):
 
     try:
         # access: open by design: answers only for a code the caller supplies; the redemption log is counted, never shown
-        promotions = object_records.read_collection_records("promotions",
-                                                            base_dir=base)
+        promotions = access.fenced("promotions", object_records.read_collection_records("promotions",
+                                                            base_dir=base))
     except Exception:
         # No promotions app on this box. An honest "that code does not
         # work here" beats a 500, and beats pretending it did.
@@ -75,8 +77,8 @@ def POST(request):
 
     try:
         # access: open by design: answers only for a code the caller supplies; the redemption log is counted, never shown
-        redemptions = object_records.read_collection_records(
-            "promotion_redemptions", base_dir=base)
+        redemptions = access.fenced("promotion_redemptions", object_records.read_collection_records(
+            "promotion_redemptions", base_dir=base))
     except Exception:
         # Unreadable redemption log means the limits cannot be counted, and
         # a limit that cannot be counted has not been met -- refusing is the

@@ -59,6 +59,7 @@ means is the only way a service this simple can do harm.
 import os
 
 import object_notary
+import object_access
 import object_records
 
 ACTOR = "action_notarize"
@@ -99,6 +100,7 @@ def _public_submission_allowed(base):
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     request = request or {}
     base = _base_dir()
 
@@ -127,7 +129,7 @@ def POST(request):
 
     try:
         # access: open by design: an append-only digest ledger; the submission gate is in this object (the action_notarize grant reason)
-        rows = object_records.read_collection_records(COLLECTION, base_dir=base)
+        rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
     except Exception:
         # The log cannot be read, so a first-seen row cannot be found, so a
         # new row would be a SECOND stamp on a digest that may already have
@@ -167,7 +169,7 @@ def POST(request):
             },
             base_dir=base,
             actor=user_id or ACTOR,
-        )
+         row_check=access.row_check("create", COLLECTION))
     except Exception as error:
         return {"status": 500,
                 "error": f"The digest could not be recorded: {error}"}

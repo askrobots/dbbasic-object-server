@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import secrets
 
+import object_access
 import object_records
 
 ACTOR = "action_regenerate_portal_link"
@@ -43,6 +44,7 @@ def _base_dir() -> str:
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     user_id = identity.get("user_id") or ""
     is_admin = "admin" in (identity.get("roles") or [])
@@ -56,7 +58,7 @@ def POST(request):
     base = _base_dir()
     try:
         # access: owner-or-admin check on the invoice, on the next lines
-        invoice = object_records.get_collection_record("invoices", invoice_id, base_dir=base)
+        invoice = access.fenced_row("invoices", object_records.get_collection_record("invoices", invoice_id, base_dir=base))
     except Exception:
         return {"status": 404, "error": f"Invoice not found: {invoice_id}"}
 
@@ -79,5 +81,5 @@ def POST(request):
         base_dir=base,
         actor=ACTOR,
         preserve_read_only=True,
-    )
+     row_check=access.row_check("update", "invoices"))
     return {"status": 200, "ok": True, "invoice_id": invoice_id, "path": f"/pay/{token}"}

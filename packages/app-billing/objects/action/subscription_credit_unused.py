@@ -92,14 +92,14 @@ def POST(request):
 
     marker = f"subscriptions/{sub['id']}:"
     # access: the subscription was read through access.get above; these are the invoices its biller raised for it
-    invoices = {row["id"]: row for row in object_records.read_collection_records(
-        "invoices", base_dir=base)
+    invoices = {row["id"]: row for row in access.fenced("invoices", object_records.read_collection_records(
+        "invoices", base_dir=base))
         if (_text(row.get("generated_from")).startswith(marker)
             or f"[{marker}" in _text(row.get("notes")))
         and _text(row.get("status")) != "void"}
     # access: lines of the invoices above
-    billed = next((line for line in object_records.read_collection_records(
-        "invoice_lines", base_dir=base)
+    billed = next((line for line in access.fenced("invoice_lines", object_records.read_collection_records(
+        "invoice_lines", base_dir=base))
         if line.get("invoice_id") in invoices
         and _text(line.get("service_start"))[:10] == start), None)
     if billed is None:
@@ -127,22 +127,22 @@ def POST(request):
         "credits_invoice_id": bill["id"], "approved_by": who,
         "notes": (f"Unused {unused} of {period_days} days of {start} to {end}, ended early"
                   + (f": {reason}" if reason else "")),
-        "owner_id": _text(bill.get("owner_id"))}, base_dir=base, actor=actor)
+        "owner_id": _text(bill.get("owner_id"))}, base_dir=base, actor=actor, row_check=access.row_check("create", "invoices"))
     # access: system write after access check above (the credit note this call just raised)
     object_records.create_collection_record("invoice_lines", {
         "id": line_id, "invoice_id": note_id,
         "description": f"Credit: unused {as_of} to {end}", "quantity": "1",
         "unit_price_cents": str(amount), "line_total_cents": str(amount),
         "credits_line_id": billed["id"], "owner_id": _text(bill.get("owner_id"))},
-        base_dir=base, actor=actor, preserve_read_only=True)
+        base_dir=base, actor=actor, preserve_read_only=True, row_check=access.row_check("create", "invoice_lines"))
     # access: system write after access check above (applying the credit note this call just raised)
     object_records.create_collection_record("invoice_credits", {
         "id": credit_id, "credit_note_id": note_id, "invoice_id": bill["id"],
         "amount_cents": str(amount), "applied_on": as_of, "source": "manual",
-        "owner_id": _text(bill.get("owner_id"))}, base_dir=base, actor=actor)
+        "owner_id": _text(bill.get("owner_id"))}, base_dir=base, actor=actor, row_check=access.row_check("create", "invoice_credits"))
     # access: system write after access check above (staff may update this subscription)
     object_records.update_collection_record(
-        "subscriptions", sub["id"], {"status": "canceled"}, base_dir=base, actor=actor)
+        "subscriptions", sub["id"], {"status": "canceled"}, base_dir=base, actor=actor, row_check=access.row_check("update", "subscriptions"))
     return {"status": 200, "ok": True, "subscription_id": sub["id"], "credit_note_id": note_id,
             "number": number, "amount_cents": amount, "unused_days": unused,
             "period_days": period_days, "invoice_id": bill["id"]}

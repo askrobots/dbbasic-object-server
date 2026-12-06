@@ -26,6 +26,7 @@ import json
 import os
 
 import object_collections
+import object_access
 import object_records
 import object_stripe
 
@@ -47,10 +48,10 @@ def _setting(base, key, default=""):
     return default
 
 
-def _invoice_by_token(base, token):
+def _invoice_by_token(base, token, *, access):
     try:
         # access: capability link: the invoice is found by its secret portal_token, compared in constant time
-        rows = object_records.read_collection_records("invoices", base_dir=base)
+        rows = access.fenced("invoices", object_records.read_collection_records("invoices", base_dir=base))
     except Exception:
         return None
     for row in rows:
@@ -60,7 +61,7 @@ def _invoice_by_token(base, token):
     return None
 
 
-def _open_balance_cents(base, invoice):
+def _open_balance_cents(base, invoice, *, access):
     """total minus received-minus-refunded, summed from the records
     themselves -- a gate-adjacent amount must never trust a derived
     caption it could recompute (docs/business-logic-patterns.md)."""
@@ -73,10 +74,10 @@ def _open_balance_cents(base, invoice):
     total = cents(invoice.get("total_cents"))
     received = refunded = 0
     invoice_id = invoice.get("id")
-    for p in _history(base, "payments"):
+    for p in _history(base, "payments", access=access):
         if p.get("invoice_id") == invoice_id and (p.get("status") or "received") == "received":
             received += cents(p.get("amount_cents"))
-    for r in _history(base, "refunds"):
+    for r in _history(base, "refunds", access=access):
         if r.get("invoice_id") == invoice_id:
             refunded += cents(r.get("amount_cents"))
     return total - (received - refunded)
@@ -86,14 +87,14 @@ class Unreadable(Exception):
     """The money already received cannot be read."""
 
 
-def _history(base, collection):
+def _history(base, collection, *, access):
     """Rows of `collection`; [] only when it is not installed (no payments
     can exist), Unreadable for anything else. A read error used to fold to
     "nothing received", so an invoice paid in full with its payments
     unreadable was offered a checkout for the whole total again."""
     try:
         # access: payments and refunds of the invoice found by its secret portal token
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
     except Exception as exc:
@@ -118,6 +119,7 @@ def _idempotency_key(invoice, balance, params):
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     config = object_stripe.stripe_config_from_env()
     if not config.configured:
         return {"status": 409,
@@ -130,7 +132,7 @@ def POST(request):
         return {"status": 400, "error": "token is required"}
 
     base = _base_dir()
-    invoice = _invoice_by_token(base, token)
+    invoice = _invoice_by_token(base, token, access=access)
     if invoice is None:
         # Same posture as the portal: not-found, never "bad token" -- do
         # not confirm that a token space exists.
@@ -139,7 +141,7 @@ def POST(request):
         return {"status": 409, "error": "This invoice was cancelled."}
 
     try:
-        balance = _open_balance_cents(base, invoice)
+        balance = _open_balance_cents(base, invoice, access=access)
     except Unreadable:
         # Refused before Stripe is touched: the payer may already have paid,
         # and a checkout for an amount nobody could compute is an invitation

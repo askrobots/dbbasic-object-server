@@ -706,6 +706,7 @@ load();
 import os
 import re
 
+import object_access
 import object_records
 import object_site_routes
 
@@ -724,10 +725,10 @@ def _data_dir():
     return os.environ.get(_DATA_DIR_ENV, object_records.DEFAULT_DATA_DIR)
 
 
-def _views_records(base_dir):
+def _views_records(base_dir, *, access):
     try:
         # access: route resolution only: reads each view's route, never returns a view; the browser fetches it through the records API
-        return object_records.read_collection_records("views", base_dir=base_dir)
+        return access.fenced("views", object_records.read_collection_records("views", base_dir=base_dir))
     except (LookupError, OSError, ValueError):
         return []
 
@@ -783,7 +784,8 @@ def _resolve_view_and_record(request, base_dir):
         and value.strip()
     }
 
-    records = _views_records(base_dir)
+    records = _views_records(
+        base_dir, access=object_access.Access(request.get("_identity"), base_dir=base_dir))
     if view_id:
         record_id = ""
         for record in records:

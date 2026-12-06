@@ -94,7 +94,7 @@ _STYLE = """
 """
 
 
-def _totals(base, order):
+def _totals(base, order, *, access):
     """(amount_minor, source) for one order.
 
     The stamped total first -- it is the document's own number -- and the
@@ -106,8 +106,8 @@ def _totals(base, order):
         return stamped, "stamped"
     try:
         # access: lines of the order read through Access above
-        lines = object_records.read_collection_records("order_lines",
-                                                       base_dir=base)
+        lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
+                                                       base_dir=base))
     except Exception:
         return 0, "unknown"
     folded = 0
@@ -194,8 +194,8 @@ def GET(request):
         sale, purchase = order, linked
 
     currency = _text(sale.get("currency")) or "USD"
-    revenue, revenue_source = _totals(base, sale)
-    cost, cost_source = _totals(base, purchase)
+    revenue, revenue_source = _totals(base, sale, access=access)
+    cost, cost_source = _totals(base, purchase, access=access)
     figures = object_billing.margin(revenue, cost)
 
     pct = ("n/a" if figures["gross_pct"] is None

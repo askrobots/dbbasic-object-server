@@ -111,6 +111,7 @@ import secrets
 
 import object_cart
 import object_ids
+import object_access
 import object_records
 import object_reservations
 
@@ -176,7 +177,7 @@ def _options(product):
             if isinstance(parsed, dict) else {})
 
 
-def _variants_of(base, product_id):
+def _variants_of(base, product_id, *, access):
     """The variants that display under this product and are still on sale.
 
     Read fresh every time. This is the gate that decides whether a row is
@@ -185,7 +186,7 @@ def _variants_of(base, product_id):
     """
     try:
         # access: storefront catalog: the shop page shows live products to anyone, by design
-        rows = object_records.read_collection_records("products", base_dir=base)
+        rows = access.fenced("products", object_records.read_collection_records("products", base_dir=base))
     except Exception:
         return []
     return [row for row in rows
@@ -232,10 +233,10 @@ def _offered(product):
         f"{label} ({cents / 100:.2f})" for label, cents in declared.items())
 
 
-def _find_cart(base, token):
+def _find_cart(base, token, *, access):
     try:
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
-        rows = object_records.read_collection_records("carts", base_dir=base)
+        rows = access.fenced("carts", object_records.read_collection_records("carts", base_dir=base))
     except Exception:
         return None, "shop not installed (carts absent)"
     for row in rows:
@@ -244,7 +245,7 @@ def _find_cart(base, token):
     return None, ""
 
 
-def _token_known(base, token):
+def _token_known(base, token, *, access):
     """Has any basket, open or long since checked out, carried this token?
 
     The proof a token was minted here: this object is the only thing that
@@ -252,22 +253,22 @@ def _token_known(base, token):
     in-process caller named)."""
     try:
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
-        rows = object_records.read_collection_records("carts", base_dir=base)
+        rows = access.fenced("carts", object_records.read_collection_records("carts", base_dir=base))
     except Exception:
         return False
     return any(_text(row.get("session_token")) == token for row in rows)
 
 
-def _items_of(base, cart_id):
+def _items_of(base, cart_id, *, access):
     try:
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
-        rows = object_records.read_collection_records("cart_items", base_dir=base)
+        rows = access.fenced("cart_items", object_records.read_collection_records("cart_items", base_dir=base))
     except Exception:
         return []
     return [row for row in rows if _text(row.get("cart_id")) == cart_id]
 
 
-def _promised(base, product_ids):
+def _promised(base, product_ids, *, access):
     """{product_id: object_reservations.promise(...)} for the tracked
     products among these -- AVAILABLE (on hand less what live online orders
     hold), never on hand, and never anything about whose orders those are.
@@ -285,8 +286,8 @@ def _promised(base, product_ids):
     for product_id in product_ids:
         try:
             # access: storefront catalog: the shop page shows live products to anyone, by design
-            product = object_records.get_collection_record("products", product_id,
-                                                           base_dir=base)
+            product = access.fenced_row("products", object_records.get_collection_record("products", product_id,
+                                                           base_dir=base))
             if not object_reservations.tracked(product):
                 continue
             on_hand = object_stock.total_quantity(product_id, base_dir=base)
@@ -297,7 +298,7 @@ def _promised(base, product_ids):
     return out
 
 
-def _state(base, cart, items):
+def _state(base, cart, items, *, access):
     summary = object_cart.totals(items)
     # The extras each line carries, by name, beside the money they cost --
     # only on lines that have any, so a basket without extras reads exactly
@@ -309,7 +310,7 @@ def _state(base, cart, items):
             line["modifiers"] = extras[line["cart_item_id"]]
     # What the shelf can still promise for each line's product, so a basket
     # says "only 2 left" or "sold out" before checkout has to refuse it.
-    promised = _promised(base, {_text(item.get("product_id")) for item in items})
+    promised = _promised(base, {_text(item.get("product_id")) for item in items}, access=access)
     for line in summary["lines"]:
         if line.get("product_id") in promised:
             line["stock"] = promised[line["product_id"]]
@@ -319,6 +320,7 @@ def _state(base, cart, items):
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     token = _text(request.get("session_token"))
     action = _text(request.get("action")) or "get"
@@ -341,7 +343,7 @@ def POST(request):
             return {"status": 400, "error": refused,
                     "code": "unknown_session_token"}
 
-    cart, problem = _find_cart(base, token)
+    cart, problem = _find_cart(base, token, access=access)
     if problem:
         return {"ok": True, "skipped": problem}
 
@@ -351,7 +353,7 @@ def POST(request):
             # a perfectly good answer, not a 404.
             return {"ok": True, "cart_id": "", "session_token": token,
                     "status": "open", "lines": [], "subtotal_cents": 0, "count": "0"}
-        if over_http and not minted and not _token_known(base, token):
+        if over_http and not minted and not _token_known(base, token, access=access):
             # A token no basket has carried was chosen by the client, not
             # minted here -- see the module docstring.
             return {"status": 404,
@@ -362,19 +364,19 @@ def POST(request):
             "carts",
             {"id": object_ids.new_uuid4(), "session_token": token, "status": "open",
              "currency": "USD", "owner_id": _shop_owner(base)},
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "carts"))
 
-    items = _items_of(base, cart["id"])
+    items = _items_of(base, cart["id"], access=access)
 
     if action == "get":
-        return _state(base, cart, items)
+        return _state(base, cart, items, access=access)
 
     if action == "clear":
         for item in items:
             # access: guest basket: found by its unguessable session_token; its items are the basket's own
             object_records.delete_collection_record(
                 "cart_items", item["id"], base_dir=base, actor=ACTOR)
-        return _state(base, cart, [])
+        return _state(base, cart, [], access=access)
 
     product_id = _text(request.get("product_id"))
     cart_item_id = _text(request.get("cart_item_id"))
@@ -418,12 +420,12 @@ def POST(request):
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
             items = [i for i in items if i["id"] != existing["id"]]
-        return _state(base, cart, items)
+        return _state(base, cart, items, access=access)
 
     try:
         # access: storefront catalog: the shop page shows live products to anyone, by design
-        product = object_records.get_collection_record(
-            "products", product_id, base_dir=base)
+        product = access.fenced_row("products", object_records.get_collection_record(
+            "products", product_id, base_dir=base))
     except Exception:
         product = None
     if not product:
@@ -440,7 +442,7 @@ def POST(request):
         return {"status": 409, "code": "in_store_only",
                 "error": object_reservations.online_refusal(product, 1)}
 
-    variants = _variants_of(base, product_id)
+    variants = _variants_of(base, product_id, access=access)
     if variants and _price_cents(product) <= 0:
         name = _text(product.get("name")) or product_id
         # Name the options in the sentence AND hand back the ids: the
@@ -481,7 +483,7 @@ def POST(request):
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
             items = [i for i in items if i["id"] != existing["id"]]
-        return _state(base, cart, items)
+        return _state(base, cart, items, access=access)
 
     # THE EXTRAS, PRICED HERE. The request names them; what they cost is
     # what the product declares (see the module docstring). On `set` an
@@ -553,7 +555,7 @@ def POST(request):
             object_records.delete_collection_record(
                 "cart_items", existing["id"], base_dir=base, actor=ACTOR)
             items = [i for i in items if i["id"] != existing["id"]]
-        return _state(base, cart, items)
+        return _state(base, cart, items, access=access)
 
     if existing:
         changes = {"quantity": str(wanted)}
@@ -570,7 +572,7 @@ def POST(request):
         # access: guest basket: found by its unguessable session_token; its items are the basket's own
         object_records.update_collection_record(
             "cart_items", existing["id"], changes,
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("update", "cart_items"))
         for item in items:
             if item["id"] == existing["id"]:
                 item.update(changes)
@@ -591,7 +593,7 @@ def POST(request):
              # told what was paid for.
              "modifiers": json.dumps(labels) if labels else "",
              "owner_id": _text(cart.get("owner_id"))},
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "cart_items"))
         items.append(item)
 
-    return _state(base, cart, items)
+    return _state(base, cart, items, access=access)

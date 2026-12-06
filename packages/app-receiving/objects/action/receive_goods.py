@@ -112,29 +112,29 @@ class HistoryUnreadable(Exception):
     outstanding is unknown."""
 
 
-def _history(base, collection):
+def _history(base, collection, *, access):
     """Every row of `collection`; [] only when it is not installed (a fact),
     HistoryUnreadable for anything else (an unknown)."""
     try:
         # access: history and receipts of the purchase order read through Access above
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
     except Exception as exc:
         raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
 
 
-def _outstanding_by_line(base, order_lines):
+def _outstanding_by_line(base, order_lines, *, access):
     """How much of each PO line is still owed by the supplier: ordered minus
     everything already received on a receipt that was not cancelled.
 
     Raises HistoryUnreadable rather than folding an unreadable history to
     "nothing received yet" (see the module docstring).
     """
-    receipts = _history(base, "receipts")
+    receipts = _history(base, "receipts", access=access)
     counted = {row["id"] for row in receipts
                if _text(row.get("status")) not in NOT_RECEIVED_STATUSES}
-    lines = _history(base, "receipt_lines")
+    lines = _history(base, "receipt_lines", access=access)
 
     received = {}
     for line in lines:
@@ -226,8 +226,8 @@ def _receive(base, request, access, order, order_id):
 
     try:
         # access: history and receipts of the purchase order read through Access above
-        all_lines = object_records.read_collection_records("order_lines",
-                                                           base_dir=base)
+        all_lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
+                                                           base_dir=base))
     except Exception:
         return {"status": 503,
                 "error": ("The lines of this purchase order cannot be read "
@@ -242,7 +242,7 @@ def _receive(base, request, access, order, order_id):
 
     by_id = {line["id"]: line for line in order_lines}
     try:
-        outstanding = _outstanding_by_line(base, order_lines)
+        outstanding = _outstanding_by_line(base, order_lines, access=access)
     except HistoryUnreadable as exc:
         return {"status": 503,
                 "error": (f"What has already been received on this purchase "
@@ -354,7 +354,7 @@ def _receive(base, request, access, order, order_id):
             "owner_id": owner,
             "entity_id": _text(order.get("entity_id")),
         },
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR, row_check=access.row_check("create", "receipts"))
 
     created = []
     for order_line, received, rejected, note in wanted:
@@ -377,7 +377,7 @@ def _receive(base, request, access, order, order_id):
                 "discrepancy_note": note,
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "receipt_lines"))
         created.append({"id": line_id, "order_line_id": order_line["id"],
                         "description": _text(order_line.get("description")),
                         "quantity_expected": _number(expected),
@@ -390,7 +390,7 @@ def _receive(base, request, access, order, order_id):
     # access: history and receipts of the purchase order read through Access above
     object_records.update_collection_record(
         "receipts", receipt_id, {"status": "received"},
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR, row_check=access.row_check("update", "receipts"))
 
     still_owed = sum(
         (left for left in outstanding.values() if left > 0),

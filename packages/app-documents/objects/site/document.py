@@ -72,6 +72,7 @@ from datetime import datetime, timezone
 import object_documents
 import object_money
 import object_record_changes
+import object_access
 import object_records
 
 ACTOR = "site_document"
@@ -100,7 +101,7 @@ def _settings(base):
     return values
 
 
-def _find_by_token(base, token):
+def _find_by_token(base, token, *, access):
     """The only lookup this page performs: a full scan matched in constant
     time, never a keyed lookup by id. A blank token matches nothing."""
     token = _text(token)
@@ -108,7 +109,7 @@ def _find_by_token(base, token):
         return None
     try:
         # access: capability link: reached only through the sent document's secret token
-        rows = object_records.read_collection_records(COLLECTION, base_dir=base)
+        rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
     except Exception:
         return None
     for row in rows:
@@ -120,7 +121,7 @@ def _find_by_token(base, token):
     return None
 
 
-def _stamp_opened(base, row):
+def _stamp_opened(base, row, *, access):
     """Once, ever. Written only when opened_at is empty, so a reader who
     refreshes twenty times still opened it once -- and every failure is
     swallowed, because a read receipt is not worth a broken page."""
@@ -131,12 +132,12 @@ def _stamp_opened(base, row):
         # access: capability link: reached only through the sent document's secret token
         object_records.update_collection_record(
             COLLECTION, row["id"], {"opened_at": now},
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("update", COLLECTION))
     except Exception:
         pass
 
 
-def _source_record(base, source):
+def _source_record(base, source, *, access):
     """The live record behind a sent document, or None when it cannot be
     read at all -- which is 'cannot tell', not 'unchanged'."""
     source = _text(source)
@@ -147,9 +148,9 @@ def _source_record(base, source):
         return None
     try:
         # access: capability link: reached only through the sent document's secret token
-        record = object_records.get_collection_record(_text(collection),
+        record = access.fenced_row(_text(collection), object_records.get_collection_record(_text(collection),
                                                       _text(record_id),
-                                                      base_dir=base)
+                                                      base_dir=base))
     except Exception:
         return None
     return record or None
@@ -174,7 +175,7 @@ def _changed_on(base, source):
     return _text(changes[0].get("timestamp"))[:10]
 
 
-def _live_model(base, row, settings):
+def _live_model(base, row, settings, *, access):
     """Re-render the CURRENT version of the document from the live record.
 
     Only reached from ?v=current -- an explicit request for the other thing.
@@ -188,7 +189,7 @@ def _live_model(base, row, settings):
         return None
     if spec is None:
         return None
-    record = _source_record(base, row.get("source"))
+    record = _source_record(base, row.get("source"), access=access)
     if record is None:
         return None
 
@@ -197,8 +198,8 @@ def _live_model(base, row, settings):
     if spec.get("lines_collection"):
         try:
             # access: capability link: reached only through the sent document's secret token
-            rows = object_records.read_collection_records(
-                spec["lines_collection"], base_dir=base)
+            rows = access.fenced(spec["lines_collection"], object_records.read_collection_records(
+                spec["lines_collection"], base_dir=base))
             lines = [line for line in rows
                      if _text(line.get(spec["lines_fk"])) == record_id]
             lines.sort(key=lambda line: _text(line.get("description")))
@@ -275,8 +276,9 @@ def _current_banner(token, sent_on, changed_on):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
-    row = _find_by_token(base, request.get("token"))
+    row = _find_by_token(base, request.get("token"), access=access)
     if row is None:
         return _not_found()
 
@@ -297,7 +299,7 @@ def GET(request):
     # platform's own record fingerprint. Blank on either side means "cannot
     # tell", which shows no banner rather than a false one.
     stored_rev = _text(row.get("source_rev"))
-    live = _source_record(base, row.get("source")) if stored_rev else None
+    live = _source_record(base, row.get("source"), access=access) if stored_rev else None
     changed = False
     if live is not None:
         try:
@@ -316,7 +318,7 @@ def GET(request):
 
     want_current = _text(request.get("v")).lower() == "current"
     if want_current and changed:
-        model = _live_model(base, row, settings)
+        model = _live_model(base, row, settings, access=access)
         if model is not None:
             return object_documents.render_page(
                 model, banner=_current_banner(token, sent_on, changed_on),
@@ -335,10 +337,11 @@ def POST(request):
     """The page's own view beacon: stamp opened_at (once) and nothing else.
     Same token lookup and same 404 as the GET, so it answers no question
     about which tokens exist that the GET does not already answer."""
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
-    row = _find_by_token(base, request.get("token"))
+    row = _find_by_token(base, request.get("token"), access=access)
     if row is None:
         return _not_found()
-    _stamp_opened(base, row)
+    _stamp_opened(base, row, access=access)
     return {"status": 200, "content_type": "application/json",
             "body": '{"ok": true}'}

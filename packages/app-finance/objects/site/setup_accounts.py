@@ -155,7 +155,7 @@ def POST(request):
         )
         ids[name] = row["id"]
         created += 1
-    mapped = _map_settings(base_dir, ids)
+    mapped = _map_settings(base_dir, ids, access=access)
 
     _logger.info("setup_accounts", entity_id=entity_id, mode=mode, created=created, skipped=skipped)
     return {"content_type": "application/json",
@@ -164,7 +164,7 @@ def POST(request):
                                 "settings": mapped})}
 
 
-def _map_settings(base_dir, ids):
+def _map_settings(base_dir, ids, *, access):
     """Point each unset setting at the account that answers it, when this
     chart has one. Returns {key: account_id} for what was written. A box
     without app-settings is left alone: the keys are then the operator's."""
@@ -184,11 +184,11 @@ def _map_settings(base_dir, ids):
             # access: box configuration, an unset key written by the account setup the entity's owner asked for
             object_records.update_collection_record(
                 "app_settings", existing["id"], {"value": account_id},
-                base_dir=base_dir, actor="setup_accounts")
+                base_dir=base_dir, actor="setup_accounts", row_check=access.row_check("update", "app_settings"))
         else:
             # access: box configuration, an unset key written by the account setup the entity's owner asked for
             object_records.create_collection_record(
                 "app_settings", {"key": key, "value": account_id},
-                base_dir=base_dir, actor="setup_accounts")
+                base_dir=base_dir, actor="setup_accounts", row_check=access.row_check("create", "app_settings"))
         mapped[key] = account_id
     return mapped

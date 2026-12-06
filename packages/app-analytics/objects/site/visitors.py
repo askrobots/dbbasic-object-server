@@ -114,7 +114,7 @@ def _series_rows(series, *, label_slice=None, hide_empty=False):
 
 # --- goals, funnels and the returning visitor ---------------------------------
 
-def _rows(collection, base):
+def _rows(collection, base, *, access):
     """A collection's rows, or None when it cannot be read at all.
 
     None is not an empty list here. A missing `conversions` collection
@@ -125,7 +125,7 @@ def _rows(collection, base):
     """
     try:
         # access: the conversions caller filters the rows through Access.visible
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except Exception:
         return None
 
@@ -413,7 +413,7 @@ def GET(request):
     base = _data_dir()
     scoped = ([row for row in rows if str(row.get("host") or "") == host]
               if host else rows)
-    conversions = _rows(object_conversions.CONVERSIONS_COLLECTION, base)
+    conversions = _rows(object_conversions.CONVERSIONS_COLLECTION, base, access=access)
     if conversions is not None:      # None is "never installed", kept apart
         conversions = access.visible(
             object_conversions.CONVERSIONS_COLLECTION, conversions)

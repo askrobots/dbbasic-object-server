@@ -45,6 +45,7 @@ import json
 import os
 
 import object_notary
+import object_access
 import object_records
 
 COLLECTION = "notarizations"
@@ -84,10 +85,10 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def _rows(base):
+def _rows(base, *, access):
     try:
         # access: open by design: the lookup answers only for a digest the caller supplies (the site_notary grant reason)
-        return object_records.read_collection_records(COLLECTION, base_dir=base)
+        return access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
     except Exception:
         return []
 
@@ -106,7 +107,7 @@ def _public_submission_allowed(base):
     return False
 
 
-def lookup(digest, *, base=None, algorithm=None):
+def lookup(digest, *, base=None, algorithm=None, access):
     """The answer, as a plain dict. One fold, three surfaces.
 
     Tries every supported algorithm when none is named, because a checker
@@ -115,7 +116,7 @@ def lookup(digest, *, base=None, algorithm=None):
     standing between somebody and the fact they came for.
     """
     base = _base_dir() if base is None else base
-    rows = _rows(base)
+    rows = _rows(base, access=access)
     candidates = ([algorithm] if algorithm
                   else sorted(object_notary.ALGORITHMS))
     for name in candidates:
@@ -320,6 +321,7 @@ def _page(title, body):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     request = request or {}
     base = _base_dir()
     digest = str(request.get("digest") or "").strip()
@@ -329,9 +331,9 @@ def GET(request):
         digest = digest[:-len(".json")]
 
     if not digest:
-        return _page("Notary", _index_html(base, len(_rows(base))))
+        return _page("Notary", _index_html(base, len(_rows(base, access=access))))
 
-    answer = lookup(digest, base=base)
+    answer = lookup(digest, base=base, access=access)
     if wants_json:
         # 200 either way, including for a digest that is not here. "Not
         # recorded" is a complete and correct answer to the question asked,

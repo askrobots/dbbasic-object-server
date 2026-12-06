@@ -98,7 +98,7 @@ def _post(request):
             changes["collected_at"] = now
         # access: system write after access check above (access.get on the order)
         object_records.update_collection_record("orders", order["id"], changes,
-                                                base_dir=base, actor=actor)
+                                                base_dir=base, actor=actor, row_check=access.row_check("update", "orders"))
     return {"status": 200, "ok": True, "order_id": order["id"], "moved": moved.get("moved", []),
             "owed_cents": owed}
 

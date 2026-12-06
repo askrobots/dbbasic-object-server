@@ -41,6 +41,7 @@ import os
 
 import object_ledger_head
 import object_notary
+import object_access
 import object_records
 import object_schemas
 
@@ -109,7 +110,7 @@ def _anchor_to_spec(row):
     }
 
 
-def report(*, base=None):
+def report(*, base=None, access):
     """Every anchored ledger, its current head, and each anchor checked.
 
     One fold, two surfaces, so the page and the JSON cannot disagree.
@@ -124,8 +125,8 @@ def report(*, base=None):
 
     try:
         # access: chain verdicts and row counts only, no row is shown; registered-readable by design (the site_ledger_integrity grant reason)
-        anchor_rows = object_records.read_collection_records(ANCHORS,
-                                                             base_dir=base)
+        anchor_rows = access.fenced(ANCHORS, object_records.read_collection_records(ANCHORS,
+                                                             base_dir=base))
     except Exception:
         anchor_rows = []
 
@@ -147,7 +148,7 @@ def report(*, base=None):
             fields = []
         try:
             # access: chain verdicts and row counts only, no row is shown; registered-readable by design (the site_ledger_integrity grant reason)
-            live = object_records.read_collection_records(collection, base_dir=base)
+            live = access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
         except Exception:
             live = []
 
@@ -299,9 +300,10 @@ anchor itself is beyond reach of whoever would do the editing.</p>
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     request = request or {}
     path = _text(request.get("_path") or "/ledger-integrity").lower()
-    fold = report()
+    fold = report(access=access)
 
     if path.endswith(".json"):
         return {"status": 200,

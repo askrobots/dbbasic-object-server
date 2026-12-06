@@ -180,7 +180,7 @@ def _clock(when):
     return when.strftime("%H:%M") if when is not None else ""
 
 
-def _orders_for(base, identity):
+def _orders_for(base, identity, *, access):
     """Every pickup order still being made, soonest promise first, among
     the orders this caller may read.
 
@@ -209,8 +209,8 @@ def _orders_for(base, identity):
 
     try:
         # access: lines of the orders the caller may read (Access.visible above)
-        all_lines = object_records.read_collection_records("order_lines",
-                                                           base_dir=base)
+        all_lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
+                                                           base_dir=base))
     except Exception:
         all_lines = []
     lines = {}
@@ -308,6 +308,7 @@ def _ticket_html(order, lines, now):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     user_id = _text(identity.get("user_id"))
 
@@ -319,7 +320,7 @@ def GET(request):
     else:
         base = _base_dir()
         now = _now()
-        orders, lines, saw_method = _orders_for(base, identity)
+        orders, lines, saw_method = _orders_for(base, identity, access=access)
         if orders:
             queue = "".join(_ticket_html(order, lines.get(order["id"], []), now)
                             for order in orders)

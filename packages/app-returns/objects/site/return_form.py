@@ -173,13 +173,13 @@ def _call(object_id, payload, *, method="POST"):
     return outcome.result if isinstance(outcome.result, dict) else {}
 
 
-def _returnable(base, order_id, order_lines):
+def _returnable(base, order_id, order_lines, *, access):
     """Shipped minus already claimed, per order line -- the same fold
     action_authorize_return gates on."""
     try:
         # access: children of the order the caller was let into (Access.can above, or the order's portal token)
-        shipments = object_records.read_collection_records("shipments",
-                                                           base_dir=base)
+        shipments = access.fenced("shipments", object_records.read_collection_records("shipments",
+                                                           base_dir=base))
     except Exception:
         shipments = []
     outbound = {row["id"] for row in shipments
@@ -192,8 +192,8 @@ def _returnable(base, order_id, order_lines):
                and _text(row.get("status")) not in RELEASED_INBOUND_STATUSES}
     try:
         # access: children of the order the caller was let into (Access.can above, or the order's portal token)
-        lines = object_records.read_collection_records("shipment_lines",
-                                                       base_dir=base)
+        lines = access.fenced("shipment_lines", object_records.read_collection_records("shipment_lines",
+                                                       base_dir=base))
     except Exception:
         lines = []
 
@@ -212,11 +212,11 @@ def _returnable(base, order_id, order_lines):
             for line in order_lines}
 
 
-def _returns_for(base, order_id):
+def _returns_for(base, order_id, *, access):
     try:
         # access: children of the order the caller was let into (Access.can above, or the order's portal token)
-        rows = object_records.read_collection_records("return_authorizations",
-                                                      base_dir=base)
+        rows = access.fenced("return_authorizations", object_records.read_collection_records("return_authorizations",
+                                                      base_dir=base))
     except Exception:
         return []
     return [row for row in rows if _text(row.get("order_id")) == order_id]
@@ -297,19 +297,19 @@ def _token_matches(order, token):
     return hmac.compare_digest(stored, token)
 
 
-def _render(base, order, notice="", token=""):
+def _render(base, order, notice="", token="", *, access):
     order_id = order["id"]
     try:
         # access: children of the order the caller was let into (Access.can above, or the order's portal token)
-        order_lines = [row for row in object_records.read_collection_records(
-            "order_lines", base_dir=base)
+        order_lines = [row for row in access.fenced("order_lines", object_records.read_collection_records(
+            "order_lines", base_dir=base))
             if _text(row.get("order_id")) == order_id]
     except Exception:
         order_lines = []
     order_lines.sort(key=lambda row: _text(row.get("description")))
-    returnable = _returnable(base, order_id, order_lines)
+    returnable = _returnable(base, order_id, order_lines, access=access)
     table = _lines_html(order_lines, returnable)
-    returns = _returns_for(base, order_id)
+    returns = _returns_for(base, order_id, access=access)
 
     number = _text(order.get("number")) or order_id
     notice_html = f'<div class="notice">{notice}</div>' if notice else ""
@@ -457,14 +457,16 @@ def _way_in(base, request):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     order, token, refusal = _way_in(base, request)
     if refusal is not None:
         return refusal
-    return _render(base, order, token=token)
+    return _render(base, order, token=token, access=access)
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     order, token, refusal = _way_in(base, request)
     if refusal is not None:
@@ -491,4 +493,4 @@ def POST(request):
         # the token is the guest's credential there exactly as it is here.
         "token": token,
         "_identity": identity})
-    return _render(base, order, notice=_notice(result), token=token)
+    return _render(base, order, notice=_notice(result), token=token, access=access)

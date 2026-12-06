@@ -73,17 +73,17 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def _rows(base, collection):
+def _rows(base, collection, *, access):
     try:
         # access: every row read here is filtered to the order the caller read through access.get above, and each bill and line is asked about with access.can before it is used
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
 
 
-def _threshold(base):
+def _threshold(base, *, access):
     # access: box configuration
-    for row in _rows(base, "app_settings"):
+    for row in _rows(base, "app_settings", access=access):
         if object_corrections.text(row.get("key")) == THRESHOLD_KEY:
             try:
                 return max(0, int(object_corrections.text(row.get("value")) or "0"))
@@ -112,15 +112,15 @@ def _post(request):
     if order is None:
         return {"status": 404, "error": "No order for that line."}
     # access: reason codes are shop configuration every staff role reads
-    reasons = object_records.read_collection_records("correction_reasons", base_dir=base)
+    reasons = access.fenced("correction_reasons", object_records.read_collection_records("correction_reasons", base_dir=base))
     reason, why = object_corrections.find_reason(reasons, request.get("reason_code"), settle)
     if reason is None:
         return {"status": 422, "error": why}
     quantity = text(request.get("quantity") or "1")
 
-    bills = [b for b in object_corrections.bills_for_order(order, _rows(base, "invoices"))
+    bills = [b for b in object_corrections.bills_for_order(order, _rows(base, "invoices", access=access))
              if access.can("read", "invoices", b)]
-    payments = _rows(base, "payments")
+    payments = _rows(base, "payments", access=access)
     paid_bills = [b for b in bills
                   if object_corrections.received_cents([b.get("id")], payments) > 0]
     if not paid_bills:
@@ -128,13 +128,13 @@ def _post(request):
                 "error": ("Nothing has been paid on this sale, so there is nothing to correct "
                           "after payment: void the item instead (action_counter_void).")}
     bill = paid_bills[0]
-    invoice_lines = _rows(base, "invoice_lines")
+    invoice_lines = _rows(base, "invoice_lines", access=access)
     billing = next((row for row in invoice_lines
                     if text(row.get("order_line_id")) == line_id
                     and text(row.get("invoice_id")) == text(bill.get("id"))
                     and access.can("read", "invoice_lines", row)), None)
     already = object_corrections.corrected_quantity(
-        line_id, refunds=_rows(base, "refunds"), invoices=_rows(base, "invoices"),
+        line_id, refunds=_rows(base, "refunds", access=access), invoices=_rows(base, "invoices", access=access),
         invoice_lines=invoice_lines)
     refusal = object_corrections.ceiling_refusal(line, quantity, already)
     if refusal:
@@ -158,7 +158,7 @@ def _post(request):
     who = access.user_id
     approval = None
     may_approve = access.can("create", "counter_approvals", None)
-    needs = (not may_approve) and (amount > _threshold(base)
+    needs = (not may_approve) and (amount > _threshold(base, access=access)
                                    or object_corrections.truthy(reason.get("needs_manager")))
     approved_by = who if may_approve else ""
     if needs:
@@ -166,7 +166,7 @@ def _post(request):
         if not approval_id:
             return {"status": 403, "approval_required": True, "amount_cents": amount,
                     "error": (f"A correction of {amount} needs a manager's approval (the shop's "
-                              f"limit without one is {_threshold(base)}"
+                              f"limit without one is {_threshold(base, access=access)}"
                               + (", and this reason always needs one" if object_corrections.truthy(
                                   reason.get("needs_manager")) else "")
                               + "). Ask a manager to approve it and pass approval_id.")}
@@ -188,7 +188,7 @@ def _post(request):
     # not leave a credit note behind.
     payment = None
     if settle == "refund":
-        payment = _refundable_payment(base, bill, payments, amount)
+        payment = _refundable_payment(base, bill, payments, amount, access=access)
         if payment is None:
             return {"status": 409,
                     "error": (f"No single payment on this bill has {amount} left to give back; "
@@ -201,21 +201,21 @@ def _post(request):
             object_records.update_collection_record(
                 "counter_approvals", approval["id"], {"used_at": now, "used_for": used_for},
                 base_dir=base, actor=actor, preserve_read_only=True,
-                expected_rev=object_records.compute_record_rev(approval))
+                expected_rev=object_records.compute_record_rev(approval), row_check=access.row_check("update", "counter_approvals"))
         except Exception as exc:  # noqa: BLE001
             return {"status": 409, "error": f"That approval could not be spent ({str(exc)[:160]}); "
                                             f"it may have just been used. Nothing was recorded."}
 
     reason_text = f"{text(reason.get('label'))}" + (f": {note}" if note else "")
     try:
-        result = _credit_note(base, header, credit_line, credit, actor)
+        result = _credit_note(base, header, credit_line, credit, actor, access=access)
     except Exception as exc:  # noqa: BLE001
         if approval is not None:
             try:
                 # access: system write after access check above (giving back the approval this call spent)
                 object_records.update_collection_record(
                     "counter_approvals", approval["id"], {"used_at": "", "used_for": ""},
-                    base_dir=base, actor=actor, preserve_read_only=True)
+                    base_dir=base, actor=actor, preserve_read_only=True, row_check=access.row_check("update", "counter_approvals"))
             except Exception:
                 pass
         status = getattr(exc, "status", None)
@@ -225,7 +225,7 @@ def _post(request):
         try:
             result.update(_refund(base, record_id, bill, payment, line, billing, quantity,
                                   amount, reason, reason_text, approval, approved_by, today,
-                                  actor, credit_note_id))
+                                  actor, credit_note_id, access=access))
         except Exception as exc:  # noqa: BLE001
             # The credit note stands (the debt is cancelled) and the money did
             # not go back: the invoice reads credit_owed, which is true, and
@@ -245,9 +245,9 @@ def _post(request):
     return out
 
 
-def _refundable_payment(base, bill, payments, amount):
+def _refundable_payment(base, bill, payments, amount, *, access):
     text = object_corrections.text
-    refunds = _rows(base, "refunds")
+    refunds = _rows(base, "refunds", access=access)
     for payment in payments:
         if (text(payment.get("invoice_id")) != text(bill.get("id"))
                 or text(payment.get("status") or "received") != "received"):
@@ -260,7 +260,7 @@ def _refundable_payment(base, bill, payments, amount):
 
 
 def _refund(base, record_id, bill, payment, line, billing, quantity, amount, reason,
-            reason_text, approval, approved_by, today, actor, credit_note_id):
+            reason_text, approval, approved_by, today, actor, credit_note_id, *, access):
     """The money back for the credit note just issued: a refunds row citing
     the line (for the record) and the credit note (whose line is what
     counts against what was sold)."""
@@ -276,26 +276,26 @@ def _refund(base, record_id, bill, payment, line, billing, quantity, amount, rea
     if approval is not None:
         row["approval_id"] = text(approval.get("id"))
     # access: system write after access check above (the caller read the order and its bill)
-    stored = object_records.create_collection_record("refunds", row, base_dir=base, actor=actor)
+    stored = object_records.create_collection_record("refunds", row, base_dir=base, actor=actor, row_check=access.row_check("create", "refunds"))
     return {"refund_id": stored["id"], "payment_id": payment["id"]}
 
 
-def _credit_note(base, header, credit_line, credit, actor):
+def _credit_note(base, header, credit_line, credit, actor, *, access):
     """Issue the credit note and apply it, in that order. The rows are
     object_corrections.credit_note_documents', shared with the void."""
     record_id = header["id"]
     # access: system write after access check above (the caller read the order and its bill)
-    object_records.create_collection_record("invoices", header, base_dir=base, actor=actor)
+    object_records.create_collection_record("invoices", header, base_dir=base, actor=actor, row_check=access.row_check("create", "invoices"))
     try:
         # access: system write after access check above (the credit note this call just raised)
         object_records.create_collection_record("invoice_lines", credit_line, base_dir=base,
-                                                actor=actor, preserve_read_only=True)
+                                                actor=actor, preserve_read_only=True, row_check=access.row_check("create", "invoice_lines"))
     except Exception:
         # The ceiling refused inside the lock (a racing correction took the
         # last unit): the header must not stand alone as an empty credit.
         # access: system write after access check above (taking back the header this call wrote)
         object_records.update_collection_record("invoices", record_id, {"status": "void"},
-                                                base_dir=base, actor=actor)
+                                                base_dir=base, actor=actor, row_check=access.row_check("update", "invoices"))
         raise
     # Applied in the same act that issues it, as the exchange applies a
     # credit note it sends: the bill owes this much less, and the credit
@@ -303,13 +303,13 @@ def _credit_note(base, header, credit_line, credit, actor):
     try:
         # access: system write after access check above (applying the credit note this call just raised to the bill the caller read)
         object_records.create_collection_record("invoice_credits", credit, base_dir=base,
-                                                actor=actor)
+                                                actor=actor, row_check=access.row_check("create", "invoice_credits"))
     except Exception:
         # A credit note that reduces nothing is the bug this exists to stop:
         # take back the header (its line stays as the record, at a void note).
         # access: system write after access check above (taking back the header this call wrote)
         object_records.update_collection_record("invoices", record_id, {"status": "void"},
-                                                base_dir=base, actor=actor)
+                                                base_dir=base, actor=actor, row_check=access.row_check("update", "invoices"))
         raise
     return {"credit_note_id": record_id, "number": header["number"],
             "invoice_credit_id": credit["id"]}

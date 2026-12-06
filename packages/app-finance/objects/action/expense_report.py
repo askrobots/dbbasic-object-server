@@ -72,7 +72,7 @@ def GET(request):
     try:
         # access: categories are policy every signed-in user reads (app-finance rules); only names are shown
         categories = {row.get("id"): row for row in
-                      object_records.read_collection_records("expense_categories", base_dir=base)}
+                      access.fenced("expense_categories", object_records.read_collection_records("expense_categories", base_dir=base))}
     except object_collections.CollectionNotFoundError:
         categories = {}
     # Anything else raised above is an unreadable ledger: the platform

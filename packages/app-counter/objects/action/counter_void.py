@@ -72,10 +72,10 @@ def _fields(base, collection):
     return {f.get("name") for f in schema.get("fields") or []}
 
 
-def _rows(base, collection):
+def _rows(base, collection, *, access):
     try:
         # access: every caller reaches this only after access.get on the order above; rows are filtered to that order
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
 
@@ -104,14 +104,14 @@ def _post(request):
                 "void_reason_code": line.get("void_reason_code")}
 
     # access: reason codes are shop configuration every staff role reads
-    reasons = object_records.read_collection_records("correction_reasons", base_dir=base)
+    reasons = access.fenced("correction_reasons", object_records.read_collection_records("correction_reasons", base_dir=base))
     reason, why = object_corrections.find_reason(reasons, request.get("reason_code"), "void")
     if reason is None:
         return {"status": 422, "error": why}
 
-    invoices = [inv for inv in object_corrections.bills_for_order(order, _rows(base, "invoices"))
+    invoices = [inv for inv in object_corrections.bills_for_order(order, _rows(base, "invoices", access=access))
                 if access.can("read", "invoices", inv)]
-    payments = _rows(base, "payments")
+    payments = _rows(base, "payments", access=access)
     received = object_corrections.received_cents([i.get("id") for i in invoices], payments)
     if received > 0:
         return {"status": 409,
@@ -124,7 +124,7 @@ def _post(request):
     # their books as it was signed; restating ours alone would make the two
     # sets of books disagree. The exchange corrects a sent document with a
     # new one -- a credit note citing the line -- never a second copy.
-    sent = sorted({text(row.get("partner_domain")) for row in _rows(base, "exchange_outbox")
+    sent = sorted({text(row.get("partner_domain")) for row in _rows(base, "exchange_outbox", access=access)
                    if text(row.get("source_collection")) == "invoices"
                    and text(row.get("source_record_id")) in {text(i.get("id")) for i in issued}
                    and text(row.get("document_type")) == "invoice"})
@@ -134,7 +134,7 @@ def _post(request):
                           f"voiding a line here would leave their books billing it. Nothing was "
                           f"voided; issue a credit note citing the item instead."),
                 "sent_to": sent}
-    all_invoice_lines = _rows(base, "invoice_lines")
+    all_invoice_lines = _rows(base, "invoice_lines", access=access)
     billing = [row for row in all_invoice_lines
                if text(row.get("order_line_id")) == line_id
                and text(row.get("invoice_id")) in {text(i.get("id")) for i in issued}
@@ -154,7 +154,7 @@ def _post(request):
     # restated at all -- its total never changes (the owner's decision of
     # 2026-11-30) -- so each invoice line billing this item is credited by a
     # credit note applied at once, and the invoice owes that much less.
-    order_lines = [row for row in _rows(base, "order_lines")
+    order_lines = [row for row in _rows(base, "order_lines", access=access)
                    if text(row.get("order_id")) == text(order.get("id"))]
     billed = billing[0] if billing else None
     billed_siblings = [row for row in all_invoice_lines
@@ -186,15 +186,15 @@ def _post(request):
     try:
         for header, credit_line, credit in credits:
             # access: system write after access check above (the caller read the invoice this credits)
-            object_records.create_collection_record("invoices", header, base_dir=base, actor=actor)
+            object_records.create_collection_record("invoices", header, base_dir=base, actor=actor, row_check=access.row_check("create", "invoices"))
             done.append(f"invoices/{header['id']}")
             # access: system write after access check above (the credit note this call just raised)
             object_records.create_collection_record("invoice_lines", credit_line, base_dir=base,
-                                                    actor=actor, preserve_read_only=True)
+                                                    actor=actor, preserve_read_only=True, row_check=access.row_check("create", "invoice_lines"))
             done.append(f"invoice_lines/{credit_line['id']}")
             # access: system write after access check above (applying the credit note this call just raised)
             object_records.create_collection_record("invoice_credits", credit, base_dir=base,
-                                                    actor=actor)
+                                                    actor=actor, row_check=access.row_check("create", "invoice_credits"))
             done.append(f"invoice_credits/{credit['id']}")
         # access: system write after access check above (access.get on the order line)
         object_records.update_collection_record(
@@ -202,11 +202,11 @@ def _post(request):
             object_corrections.voided(line, when=when, reason_code=reason_code, by=who,
                                       fields=_fields(base, "order_lines")),
             base_dir=base, actor=actor, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(line))
+            expected_rev=object_records.compute_record_rev(line), row_check=access.row_check("update", "order_lines"))
         done.append(f"order_lines/{line_id}")
         # access: system write after access check above (access.get on the order)
         object_records.update_collection_record(
-            "orders", order["id"], order_changes, base_dir=base, actor=actor)
+            "orders", order["id"], order_changes, base_dir=base, actor=actor, row_check=access.row_check("update", "orders"))
         done.append(f"orders/{order['id']}")
     except Exception as exc:  # noqa: BLE001 -- say exactly what landed
         status = getattr(exc, "status", None) or 409

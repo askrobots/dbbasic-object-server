@@ -81,7 +81,7 @@ class HistoryUnreadable(Exception):
     unknown."""
 
 
-def _remaining_by_line(base, order_id, order_lines):
+def _remaining_by_line(base, order_id, order_lines, *, access):
     """How much of each order line is still owed: ordered minus everything
     already sitting on a shipment that has not been lost or bounced back.
 
@@ -93,11 +93,11 @@ def _remaining_by_line(base, order_id, order_lines):
     """
     try:
         # access: history of, and shipment for, the order read through Access above
-        shipments = object_records.read_collection_records("shipments",
-                                                           base_dir=base)
+        shipments = access.fenced("shipments", object_records.read_collection_records("shipments",
+                                                           base_dir=base))
         # access: history of, and shipment for, the order read through Access above
-        lines = object_records.read_collection_records("shipment_lines",
-                                                       base_dir=base)
+        lines = access.fenced("shipment_lines", object_records.read_collection_records("shipment_lines",
+                                                       base_dir=base))
     except Exception as exc:
         raise HistoryUnreadable(str(exc)[:160]) from exc
     counted = {row["id"] for row in shipments
@@ -218,8 +218,8 @@ def _compose(base, request, access, order, order_id):
 
     try:
         # access: history of, and shipment for, the order read through Access above
-        all_lines = object_records.read_collection_records("order_lines",
-                                                           base_dir=base)
+        all_lines = access.fenced("order_lines", object_records.read_collection_records("order_lines",
+                                                           base_dir=base))
     except Exception:
         all_lines = []
     order_lines = [line for line in all_lines
@@ -231,7 +231,7 @@ def _compose(base, request, access, order, order_id):
 
     by_id = {line["id"]: line for line in order_lines}
     try:
-        remaining = _remaining_by_line(base, order_id, order_lines)
+        remaining = _remaining_by_line(base, order_id, order_lines, access=access)
     except HistoryUnreadable as exc:
         return {"status": 503,
                 "error": (f"What has already shipped on this order cannot be "
@@ -327,7 +327,7 @@ def _compose(base, request, access, order, order_id):
             "owner_id": owner,
             "entity_id": _text(order.get("entity_id")),
         },
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR, row_check=access.row_check("create", "shipments"))
 
     created = []
     for order_line, quantity in wanted:
@@ -346,7 +346,7 @@ def _compose(base, request, access, order, order_id):
                 "quantity": _number(quantity),
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "shipment_lines"))
         created.append({"id": line_id, "order_line_id": order_line["id"],
                         "description": _text(order_line.get("description")),
                         "quantity": _number(quantity)})

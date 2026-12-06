@@ -134,20 +134,20 @@ class HistoryUnreadable(Exception):
     """What shipped, or what is already promised back, cannot be read."""
 
 
-def _history(base, collection):
+def _history(base, collection, *, access):
     """Every row of `collection`; [] only when it is not installed (a fact),
     HistoryUnreadable for anything else (an unknown). Read as empty, an
     unreadable history said the order shipped nothing."""
     try:
         # access: the order's own history and the return raised against it, after the Access.can / portal token check above
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
     except Exception as exc:
         raise HistoryUnreadable(f"{collection}: {str(exc)[:160]}") from exc
 
 
-def _returnable_by_line(base, order_id, order_lines):
+def _returnable_by_line(base, order_id, order_lines, *, access):
     """How much of each order line the customer may still send back.
 
     Shipped on a parcel that reached them, minus everything already
@@ -155,7 +155,7 @@ def _returnable_by_line(base, order_id, order_lines):
     folds over shipment_lines, because that is where the quantities are;
     nothing on the order itself is asked what it thinks.
     """
-    shipments = _history(base, "shipments")
+    shipments = _history(base, "shipments", access=access)
     outbound = {row["id"] for row in shipments
                 if _text(row.get("order_id")) == order_id
                 and _text(row.get("direction")) != "inbound"
@@ -165,7 +165,7 @@ def _returnable_by_line(base, order_id, order_lines):
                and _text(row.get("direction")) == "inbound"
                and _text(row.get("status")) not in RELEASED_INBOUND_STATUSES}
 
-    lines = _history(base, "shipment_lines")
+    lines = _history(base, "shipment_lines", access=access)
 
     shipped = {}
     authorized = {}
@@ -264,6 +264,7 @@ def POST(request):
 
 def _authorize(base, request, order, order_id):
     """Everything after the claim: read, decide, write."""
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     order_status = _text(order.get("status"))
     if order_status not in RETURNABLE_ORDER_STATUSES:
         return {"status": 409,
@@ -275,11 +276,11 @@ def _authorize(base, request, order, order_id):
 
     reason = _text(request.get("reason"))
     try:
-        all_lines = _history(base, "order_lines")
+        all_lines = _history(base, "order_lines", access=access)
         order_lines = [line for line in all_lines
                        if _text(line.get("order_id")) == order_id]
         returnable, shipped, _claimed = _returnable_by_line(base, order_id,
-                                                            order_lines)
+                                                            order_lines, access=access)
     except HistoryUnreadable as exc:
         return {"status": 503,
                 "error": (f"What this order shipped, or what is already "
@@ -406,7 +407,7 @@ def _authorize(base, request, order, order_id):
             "owner_id": owner,
             "entity_id": _text(order.get("entity_id")),
         },
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR, row_check=access.row_check("create", "shipments"))
 
     created = []
     for order_line, quantity in wanted:
@@ -426,7 +427,7 @@ def _authorize(base, request, order, order_id):
                 "quantity": _number(quantity),
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "shipment_lines"))
         created.append({"id": line_id, "order_line_id": order_line["id"],
                         "description": _text(order_line.get("description")),
                         "quantity": _number(quantity)})
@@ -450,7 +451,7 @@ def _authorize(base, request, order, order_id):
             "expires_on": expires_on,
             "owner_id": owner,
         },
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR, row_check=access.row_check("create", "return_authorizations"))
 
     return {"ok": True, "order_id": order_id, "return_id": rma_id,
             "shipment_id": shipment_id, "status_of_return": "authorized",

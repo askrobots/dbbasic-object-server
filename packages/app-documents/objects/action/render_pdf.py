@@ -75,13 +75,13 @@ def _settings(base):
     return values
 
 
-def _document_by_token(base, token):
+def _document_by_token(base, token, *, access):
     token = _text(token)
     if not token:
         return None
     try:
         # access: capability link: the sent document is found by its secret token
-        rows = object_records.read_collection_records(COLLECTION, base_dir=base)
+        rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
     except Exception:
         return None
     for row in rows:
@@ -154,6 +154,7 @@ def _model_from_source(base, kind, source, settings, access):
 
 
 def POST(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     if not _text(identity.get("user_id")):
         return {"status": 403, "error": "Sign in to render a PDF."}
@@ -172,7 +173,7 @@ def POST(request):
                          "{kind, source} for one that has not been sent"}
 
     if token:
-        row = _document_by_token(base, token)
+        row = _document_by_token(base, token, access=access)
         if row is None:
             return {"status": 404, "error": "No such document."}
         try:

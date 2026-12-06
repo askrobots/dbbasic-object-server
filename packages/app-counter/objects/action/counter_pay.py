@@ -89,7 +89,7 @@ def _post(request):
     try:
         # access: system write after access check above (access.get on the bill)
         stored = object_records.create_collection_record(
-            "payments", row, base_dir=base, actor=f"{ACTOR}:{access.user_id}")
+            "payments", row, base_dir=base, actor=f"{ACTOR}:{access.user_id}", row_check=access.row_check("create", "payments"))
     except object_records.CheckRefusedError as exc:
         return {"status": exc.status, "error": str(exc)}
     return {"status": 200, "ok": True, "payment_id": stored["id"],

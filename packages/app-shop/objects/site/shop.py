@@ -70,6 +70,7 @@ import os
 import urllib.parse
 
 import object_execution
+import object_access
 import object_records
 import object_reservations
 import python_object_runtime
@@ -183,10 +184,10 @@ def _token(request):
     return str(form.get("session_token") or "").strip(), False
 
 
-def _products(base):
+def _products(base, *, access):
     try:
         # access: storefront catalog: the shop page shows live products to anyone, by design
-        rows = object_records.read_collection_records("products", base_dir=base)
+        rows = access.fenced("products", object_records.read_collection_records("products", base_dir=base))
     except Exception:
         return []
     # An in-store-only product the shop chose not to show online
@@ -826,9 +827,10 @@ have a typo in it.</p>
 
 
 def _detail(request, product_id):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     token, fresh = _token(request)
-    products = _products(base)
+    products = _products(base, access=access)
     product = _find_product(products, product_id)
     if product is None:
         return _render_missing(token, fresh)
@@ -843,6 +845,7 @@ def _detail(request, product_id):
 
 
 def _handle(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     token, fresh = _token(request)
     form = request.get("_form") or request
@@ -898,7 +901,7 @@ def _handle(request):
     # Only ask what it costs when there is something to cost. A preview
     # of an empty basket is a 404 the page would only throw away.
     preview = _preview(token, request) if (cart.get("lines") or []) else None
-    return _render(token, cart, _products(base), notice, fresh, preview)
+    return _render(token, cart, _products(base, access=access), notice, fresh, preview)
 
 
 def GET(request):

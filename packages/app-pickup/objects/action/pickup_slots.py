@@ -48,6 +48,7 @@ from datetime import datetime, timedelta
 
 import object_collections
 import object_pickup
+import object_access
 import object_records
 
 ACTOR = "action_pickup_slots"
@@ -151,7 +152,7 @@ def is_bookable(slot, *, now, earliest):
     return _int(slot.get("orders_taken"), 0) < _int(slot.get("capacity"), 0)
 
 
-def _lapsed_holds(base, now, slots=()):
+def _lapsed_holds(base, now, slots=(), *, access):
     """{slot_id: bookings whose hold has lapsed} -- object_pickup decides;
     this only reads. Fails closed: orders, invoices or payments that cannot
     be read lapse nothing, so the window looks as full as its counter says.
@@ -160,7 +161,7 @@ def _lapsed_holds(base, now, slots=()):
     def rows(collection, *, absent):
         try:
             # access: pickup capacity: counts which bookings still hold a window; nothing is shown
-            return object_records.read_collection_records(collection, base_dir=base)
+            return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
         except object_collections.CollectionNotFoundError:
             return absent
         except Exception:
@@ -192,6 +193,7 @@ def _present(slot):
 
 
 def _bookable(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     base = _base_dir()
     # The server's clock: `now` is honoured only from an in-process caller
     # (no `_identity`, which the server sets on every HTTP execution).
@@ -205,8 +207,8 @@ def _bookable(request):
 
     try:
         # access: storefront catalog: bookable slots are shown to shoppers, by design
-        rows = object_records.read_collection_records("pickup_slots",
-                                                      base_dir=base)
+        rows = access.fenced("pickup_slots", object_records.read_collection_records("pickup_slots",
+                                                      base_dir=base))
     except Exception:
         # A box without this app installed has no slots, which is a real
         # answer to "what can I book?" and not an error page on somebody's
@@ -217,7 +219,7 @@ def _bookable(request):
 
     # The live count, the same one action_checkout's gate judges by:
     # a booking whose hold has lapsed (object_pickup) holds no place.
-    rows = object_pickup.with_live_count(rows, _lapsed_holds(base, now, rows))
+    rows = object_pickup.with_live_count(rows, _lapsed_holds(base, now, rows, access=access))
     slots = [row for row in rows
              if is_bookable(row, now=now, earliest=earliest)
              and (not location or _text(row.get("location_id")) == location)]

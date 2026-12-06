@@ -88,7 +88,7 @@ _STYLE = """
 """
 
 
-def _rows_for(base, identity):
+def _rows_for(base, identity, *, access):
     """Fold orders x order lines x shipment lines into one row per product.
 
     Full scans of four collections: the right cost at this scale (a shop
@@ -110,24 +110,24 @@ def _rows_for(base, identity):
 
     try:
         # access: lines of the orders the caller may read (Access.visible above)
-        order_lines = [line for line in object_records.read_collection_records(
-            "order_lines", base_dir=base)
+        order_lines = [line for line in access.fenced("order_lines", object_records.read_collection_records(
+            "order_lines", base_dir=base))
             if _text(line.get("order_id")) in open_orders]
     except Exception:
         return []
 
     try:
         # access: what has shipped, folded per line of the orders the caller may read; nothing else is shown
-        shipments = object_records.read_collection_records("shipments",
-                                                           base_dir=base)
+        shipments = access.fenced("shipments", object_records.read_collection_records("shipments",
+                                                           base_dir=base))
     except Exception:
         shipments = []
     counted = {row["id"] for row in shipments
                if _text(row.get("status")) not in NOT_DELIVERED_STATUSES}
     try:
         # access: what has shipped, folded per line of the orders the caller may read; nothing else is shown
-        shipment_lines = object_records.read_collection_records(
-            "shipment_lines", base_dir=base)
+        shipment_lines = access.fenced("shipment_lines", object_records.read_collection_records(
+            "shipment_lines", base_dir=base))
     except Exception:
         shipment_lines = []
 
@@ -141,8 +141,8 @@ def _rows_for(base, identity):
     try:
         # access: names the products on the lines of the orders the caller may read
         products = {row["id"]: row for row in
-                    object_records.read_collection_records("products",
-                                                           base_dir=base)}
+                    access.fenced("products", object_records.read_collection_records("products",
+                                                           base_dir=base))}
     except Exception:
         products = {}
 
@@ -183,6 +183,7 @@ def _rows_for(base, identity):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     user_id = _text(identity.get("user_id"))
 
@@ -191,7 +192,7 @@ def GET(request):
                 '<p class="hint"><a href="/login?next=/pick-list">Sign in</a> '
                 'to see what is waiting to be picked.</p>')
     else:
-        rows = _rows_for(_base_dir(), identity)
+        rows = _rows_for(_base_dir(), identity, access=access)
         table_rows = "".join(
             "<tr>"
             f"<td>{_esc(row['name'])}</td>"

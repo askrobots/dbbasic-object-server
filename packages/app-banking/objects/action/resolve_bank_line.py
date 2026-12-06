@@ -62,10 +62,10 @@ def _setting(base, key, default=""):
     return default
 
 
-def _get(base, collection, record_id):
+def _get(base, collection, record_id, *, access):
     try:
         # access: the bank line's own account, after the line was read through Access above
-        return object_records.get_collection_record(collection, record_id, base_dir=base)
+        return access.fenced_row(collection, object_records.get_collection_record(collection, record_id, base_dir=base))
     except Exception:
         return None
 
@@ -114,7 +114,7 @@ def POST(request):
     journal = None
 
     if kind in JOURNAL_KINDS:
-        account = _get(base, "value_accounts", line.get("bank_account_id", "")) or {}
+        account = _get(base, "value_accounts", line.get("bank_account_id", ""), access=access) or {}
         cash = account.get("fin_account_id") or ""
         entity_id = line.get("entity_id") or account.get("entity_id") or ""
         if not cash:

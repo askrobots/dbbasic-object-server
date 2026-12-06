@@ -136,11 +136,11 @@ def _lines_for(base, spec, record_id):
     return lines
 
 
-def _existing_document(base, source, to):
+def _existing_document(base, source, to, *, access):
     """The document already sent for this (source, recipient), or None."""
     try:
         # access: lines and sent-document rows of the record read through Access above
-        rows = object_records.read_collection_records(COLLECTION, base_dir=base)
+        rows = access.fenced(COLLECTION, object_records.read_collection_records(COLLECTION, base_dir=base))
     except Exception:
         return None
     for row in rows:
@@ -153,7 +153,7 @@ def _marker(source, to):
     return f"{ACTOR}:{source}:{to}"
 
 
-def _already_queued(base, marker):
+def _already_queued(base, marker, *, access):
     """Whether this exact message is already in the outbox, or None when the
     outbox cannot be read at all.
 
@@ -163,8 +163,8 @@ def _already_queued(base, marker):
     """
     try:
         # access: checks whether this document's email is already queued; the rows are never shown
-        rows = object_records.read_collection_records(
-            object_email.OUTBOX_COLLECTION, base_dir=base)
+        rows = access.fenced(object_email.OUTBOX_COLLECTION, object_records.read_collection_records(
+            object_email.OUTBOX_COLLECTION, base_dir=base))
     except Exception:
         return None
     return any(_text(row.get("source_object_id")) == marker for row in rows)
@@ -271,13 +271,13 @@ def POST(request):
         return {"status": 400, "error": str(exc)}
 
     marker = _marker(source, to)
-    queued_already = _already_queued(base, marker)
+    queued_already = _already_queued(base, marker, access=access)
     if queued_already is None:
         return {"status": 409,
                 "error": "The email outbox could not be read, so nothing was "
                          "sent -- app-email may not be installed."}
 
-    existing = _existing_document(base, source, to)
+    existing = _existing_document(base, source, to, access=access)
     if existing is not None:
         token = _text(existing.get("token"))
         row_id = _text(existing.get("id"))
@@ -297,7 +297,7 @@ def POST(request):
                      collection, record, base_dir=base),
                  "snapshot": object_documents.snapshot_json(model),
                  "owner_id": user_id},
-                base_dir=base, actor=ACTOR, preserve_read_only=True)
+                base_dir=base, actor=ACTOR, preserve_read_only=True, row_check=access.row_check("create", COLLECTION))
         except Exception as exc:
             return {"status": 500,
                     "error": f"Could not record the sent document: {exc}"}

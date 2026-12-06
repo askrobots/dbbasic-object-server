@@ -117,16 +117,16 @@ def _now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _rows(collection, base):
+def _rows(collection, base, *, access):
     try:
         # access: registry and settings rows are registered-readable by design; the wallet_entries caller filters through Access.visible
-        return object_records.read_collection_records(collection, base_dir=base)
+        return access.fenced(collection, object_records.read_collection_records(collection, base_dir=base))
     except Exception:
         return []
 
 
-def _setting(base, key, default):
-    for row in _rows(SETTINGS_COLLECTION, base):
+def _setting(base, key, default, *, access):
+    for row in _rows(SETTINGS_COLLECTION, base, access=access):
         if _text(row.get("key")) == key and _text(row.get("value")):
             try:
                 return int(_text(row.get("value")))
@@ -192,15 +192,15 @@ def report(*, base=None, now=None, access=None):
     base = _base_dir() if base is None else base
     now = now or _now()
 
-    entries = _rows("wallet_entries", base)
+    entries = _rows("wallet_entries", base, access=access)
     if access is not None:
         entries = access.visible("wallet_entries", entries)
     fold = object_agents.board(
-        _rows(REGISTRY, base), entries, now=now,
+        _rows(REGISTRY, base, access=access), entries, now=now,
         stale_seconds=_setting(base, STALE_KEY,
-                               object_agents.DEFAULT_STALE_SECONDS),
+                               object_agents.DEFAULT_STALE_SECONDS, access=access),
         lost_seconds=_setting(base, LOST_KEY,
-                              object_agents.DEFAULT_LOST_SECONDS))
+                              object_agents.DEFAULT_LOST_SECONDS, access=access))
     if access is not None:
         fold = _hide_spend_the_caller_cannot_read(fold, access)
 
@@ -215,13 +215,13 @@ def report(*, base=None, now=None, access=None):
     # fold over presences. That is the pass silently doing nothing since
     # the day it was added -- the failure most worth catching here.
     fold["workers"] = object_agents.worker_liveness(
-        _rows(SCHEDULER_RUNS, base), tasks=_scheduled_tasks(base), now=now,
+        _rows(SCHEDULER_RUNS, base, access=access), tasks=_scheduled_tasks(base), now=now,
         stale_seconds=_setting(base, STALE_KEY,
-                               object_agents.DEFAULT_STALE_SECONDS),
+                               object_agents.DEFAULT_STALE_SECONDS, access=access),
         lost_seconds=_setting(base, LOST_KEY,
-                              object_agents.DEFAULT_LOST_SECONDS))
+                              object_agents.DEFAULT_LOST_SECONDS, access=access))
 
-    posts = sorted(_rows(FEED, base),
+    posts = sorted(_rows(FEED, base, access=access),
                    key=lambda row: _text(row.get("created_at")), reverse=True)
     fold["feed"] = [{
         "kind": _text(post.get("kind")) or "status",
@@ -234,7 +234,7 @@ def report(*, base=None, now=None, access=None):
         "ago": (object_agents.relative_time(post.get("created_at"), now)
                 if _text(post.get("created_at")) else ""),
     } for post in posts[:FEED_LIMIT]]
-    fold["feed_installed"] = bool(posts) or _rows(FEED, base) != []
+    fold["feed_installed"] = bool(posts) or _rows(FEED, base, access=access) != []
     return fold
 
 

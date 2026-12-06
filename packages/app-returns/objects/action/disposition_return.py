@@ -188,7 +188,7 @@ def _unreadable(exc):
                       f"closed. Try again in a moment.")}
 
 
-def _rma_for(base, shipment_id):
+def _rma_for(base, shipment_id, *, access):
     """The RMA that points at this parcel, or None when there is none.
 
     An unreadable RMA collection raises rather than reading as "no RMA":
@@ -198,8 +198,8 @@ def _rma_for(base, shipment_id):
     """
     try:
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        rows = object_records.read_collection_records("return_authorizations",
-                                                      base_dir=base)
+        rows = access.fenced("return_authorizations", object_records.read_collection_records("return_authorizations",
+                                                      base_dir=base))
     except object_collections.CollectionNotFoundError:
         return None
     except Exception as exc:
@@ -210,13 +210,13 @@ def _rma_for(base, shipment_id):
     return None
 
 
-def _lines_of(base, shipment_id):
+def _lines_of(base, shipment_id, *, access):
     """What came back in this parcel. Unreadable raises: read as empty,
     every line the request named was refused as unknown."""
     try:
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        rows = object_records.read_collection_records("shipment_lines",
-                                                      base_dir=base)
+        rows = access.fenced("shipment_lines", object_records.read_collection_records("shipment_lines",
+                                                      base_dir=base))
     except object_collections.CollectionNotFoundError:
         return []
     except Exception as exc:
@@ -224,7 +224,7 @@ def _lines_of(base, shipment_id):
     return [row for row in rows if _text(row.get("shipment_id")) == shipment_id]
 
 
-def _order_line(base, order_line_id):
+def _order_line(base, order_line_id, *, access):
     """The sold line a returned line points at; raises Unreadable when it
     cannot be read, because pricing a refund off an empty line would
     quietly refund nothing for it."""
@@ -232,9 +232,9 @@ def _order_line(base, order_line_id):
         return {}
     try:
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        return object_records.get_collection_record("order_lines",
+        return access.fenced_row("order_lines", object_records.get_collection_record("order_lines",
                                                     order_line_id,
-                                                    base_dir=base)
+                                                    base_dir=base))
     except object_records.RecordNotFoundError:
         return {}
     except Exception as exc:
@@ -274,7 +274,7 @@ def _payment_for(base, order):
     return candidates[0] if candidates else None
 
 
-def _refundable_for_lines(base, wanted):
+def _refundable_for_lines(base, wanted, *, access):
     """What the customer actually paid for the units coming back.
 
     Line money plus the tax that was charged ON that line, computed by
@@ -307,7 +307,7 @@ def _refundable_for_lines(base, wanted):
     """
     total = 0
     for order_line_id, quantity in _quantity_by_order_line(wanted).items():
-        order_line = _order_line(base, order_line_id)
+        order_line = _order_line(base, order_line_id, access=access)
         amounts = object_lines.line_amounts({**order_line,
                                              "quantity": str(quantity)})
         total += amounts["line_total_cents"] + amounts["line_tax_cents"]
@@ -421,7 +421,7 @@ def _disposition(base, request, shipment, shipment_id, access):
     update on those pointers over the API, which does not reach rows
     written before it, or an order's invoice_id.)"""
     try:
-        rma = _rma_for(base, shipment_id)
+        rma = _rma_for(base, shipment_id, access=access)
     except Unreadable as exc:
         return {"status": 503,
                 "error": (f"The return authorization for this parcel cannot be "
@@ -468,7 +468,7 @@ def _disposition(base, request, shipment, shipment_id, access):
                           f"nobody has opened.")}
 
     try:
-        lines = {row["id"]: row for row in _lines_of(base, shipment_id)}
+        lines = {row["id"]: row for row in _lines_of(base, shipment_id, access=access)}
     except Unreadable as exc:
         return _unreadable(exc)
     requested = request.get("lines")
@@ -539,8 +539,8 @@ def _disposition(base, request, shipment, shipment_id, access):
     # refuse, because a dispositioned parcel never comes back.
     try:
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
-        moves = object_records.read_collection_records("stock_moves",
-                                                       base_dir=base)
+        moves = access.fenced("stock_moves", object_records.read_collection_records("stock_moves",
+                                                       base_dir=base))
         stock_installed = True
     except object_collections.CollectionNotFoundError:
         moves, stock_installed = [], False
@@ -597,7 +597,7 @@ def _disposition(base, request, shipment, shipment_id, access):
         unpriceable = ""
         if refund_mode == "full":
             try:
-                refund_amount = _refundable_for_lines(base, wanted)
+                refund_amount = _refundable_for_lines(base, wanted, access=access)
             except Unreadable as exc:
                 refund_amount, unpriceable = 0, str(exc)
         else:
@@ -719,7 +719,7 @@ def _disposition(base, request, shipment, shipment_id, access):
             move["reference"] = f"{move['reference']} {note}"[:300]
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         object_records.create_collection_record("stock_moves", move,
-                                                base_dir=base, actor=ACTOR)
+                                                base_dir=base, actor=ACTOR, row_check=access.row_check("create", "stock_moves"))
         existing.append(marker)
         moved += 1
         composed.append({"shipment_line_id": line["id"],
@@ -733,7 +733,7 @@ def _disposition(base, request, shipment, shipment_id, access):
     if refund_record is not None:
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         object_records.create_collection_record("refunds", refund_record,
-                                                base_dir=base, actor=ACTOR)
+                                                base_dir=base, actor=ACTOR, row_check=access.row_check("create", "refunds"))
         refund_id = _text(refund_record.get("id"))
         refund_ref = f"refunds/{refund_id}"
 
@@ -752,7 +752,7 @@ def _disposition(base, request, shipment, shipment_id, access):
         # access: the shipment's own return, lines, order and refund, after the shipment was read through Access above
         object_records.update_collection_record(
             "return_authorizations", return_id, patch,
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("update", "return_authorizations"))
 
     result = {"ok": True, "shipment_id": shipment_id, "return_id": return_id,
               "status_of_shipment": DONE_STATUS,

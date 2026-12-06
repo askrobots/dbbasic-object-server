@@ -130,14 +130,14 @@ def _not_found(message):
         title="Receiving sheet -- not found", status=404)
 
 
-def _received_by_line(base, order_id):
+def _received_by_line(base, order_id, *, access):
     """Cumulative received quantity per order line, plus the receipts and
     lines it was folded from -- one read of the collections, used by both
     tables on the page."""
     try:
         # access: children of the purchase order read through Access above
-        receipts = [row for row in object_records.read_collection_records(
-            "receipts", base_dir=base)
+        receipts = [row for row in access.fenced("receipts", object_records.read_collection_records(
+            "receipts", base_dir=base))
             if _text(row.get("order_id")) == order_id
             and _text(row.get("status")) not in NOT_RECEIVED_STATUSES]
     except Exception:
@@ -145,8 +145,8 @@ def _received_by_line(base, order_id):
     counted = {row["id"]: row for row in receipts}
     try:
         # access: children of the purchase order read through Access above
-        lines = [row for row in object_records.read_collection_records(
-            "receipt_lines", base_dir=base)
+        lines = [row for row in access.fenced("receipt_lines", object_records.read_collection_records(
+            "receipt_lines", base_dir=base))
             if _text(row.get("receipt_id")) in counted]
     except Exception:
         lines = []
@@ -217,6 +217,7 @@ def _prior_html(receipts, lines):
 
 
 def GET(request):
+    access = object_access.Access(request.get("_identity"), base_dir=_base_dir())
     identity = request.get("_identity") or {}
     user_id = _text(identity.get("user_id"))
     base = _base_dir()
@@ -248,14 +249,14 @@ def GET(request):
 
     try:
         # access: children of the purchase order read through Access above
-        order_lines = [row for row in object_records.read_collection_records(
-            "order_lines", base_dir=base)
+        order_lines = [row for row in access.fenced("order_lines", object_records.read_collection_records(
+            "order_lines", base_dir=base))
             if _text(row.get("order_id")) == order_id]
     except Exception:
         order_lines = []
     order_lines.sort(key=lambda row: _text(row.get("description")))
 
-    received, receipts, receipt_lines = _received_by_line(base, order_id)
+    received, receipts, receipt_lines = _received_by_line(base, order_id, access=access)
 
     number = _text(order.get("number")) or order_id
     supplier = _text(order.get("customer_name")) or "No supplier on this order"

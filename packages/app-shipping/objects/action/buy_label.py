@@ -166,7 +166,7 @@ def _carrier(base, entry):
     return function, provider, "", []
 
 
-def _store_label(base, shipment, outcome):
+def _store_label(base, shipment, outcome, *, access):
     """Bytes to disk, a `files` row so somebody can open them, and the id.
 
     Returns (file_id, url, error). The `files` row is best-effort: a
@@ -207,7 +207,7 @@ def _store_label(base, shipment, outcome):
                 "parent_id": shipment["id"],
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("create", "files"))
     except Exception as exc:                          # noqa: BLE001
         return file_id, "", (f"the label bytes were stored but no files record "
                              f"could be written ({str(exc)[:120]}), so it will "
@@ -290,7 +290,7 @@ def _claim_the_purchase(base, shipment, provider, *, replace, access):
     return claim, None
 
 
-def _settle_the_claim(base, shipment_id, claim, value):
+def _settle_the_claim(base, shipment_id, claim, value, *, access):
     """Replace our own claim with `value` ("" releases it). Only if the
     shipment still carries OUR claim; anything else is somebody else's
     attempt and is left alone."""
@@ -305,7 +305,7 @@ def _settle_the_claim(base, shipment_id, claim, value):
         object_records.update_collection_record(
             "shipments", shipment_id, {"label_purchase": value},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(current))
+            expected_rev=object_records.compute_record_rev(current), row_check=access.row_check("update", "shipments"))
     except Exception:                                  # noqa: BLE001
         pass
 
@@ -390,7 +390,7 @@ def POST(request):
             # checked with the carrier (AGENTS.md: never auto-retry a paid,
             # non-idempotent call -- a retry is a person's decision).
             _settle_the_claim(base, shipment_id, claim,
-                              f"{PURCHASE_UNKNOWN} {_claim_tail(claim)}")
+                              f"{PURCHASE_UNKNOWN} {_claim_tail(claim)}", access=access)
             return {"status": 502, "provider": provider,
                     "outcome": "unknown",
                     "error": (f"{unknown}. The label purchase may have gone "
@@ -402,7 +402,7 @@ def POST(request):
 
     if outcome.get("skip"):
         # The connector declined rather than failed -- the host is not ready.
-        _settle_the_claim(base, shipment_id, claim, "")
+        _settle_the_claim(base, shipment_id, claim, "", access=access)
         return {"status": 409, "provider": provider,
                 "error": _text(outcome.get("reason")) or
                          "the carrier connector declined to sell a label."}
@@ -413,14 +413,14 @@ def POST(request):
         # bad minute, which is 502 and worth retrying, the same split
         # action_stripe_checkout makes. Either way the CONNECTOR said no, so
         # nothing was bought and the claim is released.
-        _settle_the_claim(base, shipment_id, claim, "")
+        _settle_the_claim(base, shipment_id, claim, "", access=access)
         return {"status": 400 if outcome.get("permanent") else 502,
                 "provider": provider,
                 "error": _text(outcome.get("error")) or
                          "the carrier could not produce a label."}
 
     tracking_number = _text(outcome.get("tracking_number"))
-    file_id, url, file_error = _store_label(base, shipment, outcome)
+    file_id, url, file_error = _store_label(base, shipment, outcome, access=access)
 
     update = {}
     if tracking_number:
