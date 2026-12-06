@@ -1549,6 +1549,93 @@ When a paid entitlement is missing, the decision can include:
 }
 ```
 
+## Permissions Why
+
+The operator can ask why a person would be allowed or refused an action, and
+get the engine's own account of it (DRON owner decision A7). The design, and
+what each part of the answer means, is
+[permissions-model.md "Asking why"](permissions-model.md#asking-why-owner-decision-a7).
+
+```http
+POST /permissions/why
+Authorization: Token <token>
+Content-Type: application/json
+```
+
+```json
+{
+  "user": "alice",
+  "action": "read",
+  "collection": "invoices",
+  "id": "inv1",
+  "fields": ["total", "internal_notes"],
+  "now": null
+}
+```
+
+- Exactly one of `user` (a user id, read from this box's identity store as a
+  session of theirs would carry it: roles, account, subscriptions, project
+  grants and record shares) or `subject` (an explicit principal set, as for
+  `POST /permissions/check`: `user_id`, `account_id`, `roles`,
+  `subscriptions`, `project_ids`...; `{}` is an anonymous caller). A `user`
+  the store has no row for is `404` `"code": "user_not_found"`; name such a
+  person with `subject`.
+- `action` (required): one of the policy's actions (`read`, `create`,
+  `update`, `delete`, `execute`, ...). `collection` (required). `id`
+  (optional): a record, read from storage; one that does not exist is `404`.
+  `fields` (optional): the fields to report on; without it, every field the
+  schema declares and any the record holds. `now` (optional): an ISO time,
+  for rule windows.
+- Any other key is `400`, so a misspelt `id` is not silently a question
+  about the whole collection.
+
+Response (abridged):
+
+```json
+{
+  "status": "ok",
+  "question": {"action": "read", "collection": "invoices", "id": "inv1", "fields": null, "now": null},
+  "subject": {"user_id": "alice", "account_id": "acme", "roles": [], "subscriptions": [],
+              "authenticated": true, "from": "identity_store"},
+  "identity": {"found": true, "usable": true, "refused_because": [], "identity_source": null},
+  "enforcement": {"mode": "enforced", "applied": true, "note": "..."},
+  "decision": {"allowed": true, "reason": "...", "code": "allowed", "http_status": 200,
+               "row_filter": {}, "fields": null, "denied_fields": ["internal_notes"]},
+  "decided_by": "allow",
+  "rule": {"id": "policy:3f9c0a1b2c4d", "index": 2, "step": "allow", "rule": {"effect": "allow", "...": "..."}},
+  "combining": "legacy",
+  "misses": [{"step": "deny", "rule_id": "policy:...", "rule_index": 1, "why": "principal"}],
+  "require": {"consulted": true, "outcome": "passed",
+              "fences": [{"rule_id": "policy:...", "rule_index": 0, "outcome": "met", "why": "row_filter_holds"}]},
+  "fields": [
+    {"name": "internal_notes", "rule_lists": "withheld_by_name", "schema": null,
+     "outcome": "hidden", "because": "rule field lists: withheld_by_name"},
+    {"name": "cost", "rule_lists": "allowed",
+     "schema": {"level": "hidden", "matched": [], "default": "hidden", "combined_by": "default",
+                "set_on_create": false},
+     "outcome": "hidden", "because": "schema level: hidden"}
+  ],
+  "trace": {"effect": "allow", "decided_by": "allow", "steps": ["..."]},
+  "record": {"id": "inv1", "found": true, "field_names": ["account_id", "cost", "id", "internal_notes"]}
+}
+```
+
+`decision` is exactly what `check_permission` returns for that subject,
+action, collection and row; `trace` is `trace_to_dict`'s. The answer names a
+row's fields, never their values.
+
+Only the operator may ask: the admin token, or, with
+`DBBASIC_ENABLE_SESSION_ADMIN_GATES=true`, a session holding one of the
+policy's admin roles, the same gate as `/permissions/policy`. Every other
+caller, asking about anyone including themselves, gets the gate's `401`
+(`403` when no admin token is configured). The route writes nothing and runs
+no hook or handler. It answers with enforcement off too, and `enforcement`
+says the decision is what the policy would decide. A policy that cannot be
+read, or a stored `"combining": "dron-1"` policy, is `503`
+`permission_policy_unavailable` with `error_detail`, as other admin reads that
+need the policy answer. `GET` is `405`. There is no MCP tool for it: the MCP
+catalog has no permission tools.
+
 ## Permission Route Enforcement
 
 Permission policy checks can be applied to object and collection-record routes
