@@ -1433,6 +1433,7 @@ Response:
     "rules_count": 4,
     "allow_rules": 3,
     "deny_rules": 1,
+    "require_rules": 0,
     "findings": []
   },
   "readiness": {
@@ -3688,6 +3689,7 @@ Response:
         "rule_count": 1,
         "allow_count": 1,
         "deny_count": 0,
+        "require_count": 0,
         "actions": ["execute", "read"],
         "principals": ["role:admin"]
       }
@@ -3759,6 +3761,7 @@ Response:
       "rule_count": 0,
       "allow_count": 0,
       "deny_count": 0,
+      "require_count": 0,
       "actions": [],
       "principals": []
     },

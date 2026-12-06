@@ -125,6 +125,18 @@ def test_the_status_reports_each_as_serious_and_says_what_the_engine_does(label,
     assert not any("refuses nothing" in f["today"] or "never applies" in f["today"] for f in serious)
 
 
+def test_the_status_counts_require_rules_beside_allows_and_denies(tmp_path):
+    import object_collections
+    import object_permission_status
+    stored = {"access_mode": "role_based", "rules": [ALLOW, GOOD, {**GOOD, "principal": "admin"}]}
+    (tmp_path / "permissions").mkdir()
+    object_permission_store.policy_path(tmp_path).write_text(json.dumps(stored))
+    status = object_permission_status.policy_status(base_dir=tmp_path)
+    assert (status["allow_rules"], status["deny_rules"], status["require_rules"]) == (1, 0, 2)
+    summary = object_collections._permission_summary("t", object_permission_store.load_policy(tmp_path))
+    assert (summary["allow_count"], summary["deny_count"], summary["require_count"]) == (1, 0, 2)
+
+
 # --- L1: a $-variable that resolved to nothing -------------------------------------
 
 OPS = sorted(permissions.FILTER_OPERATORS)
@@ -174,3 +186,37 @@ def test_failing_require_is_the_engines_require_step_alone():
     assert permissions.failing_require(ZED, "update", policy=policy, collection="t", record=ROW) is None
     with pytest.raises(ValueError):
         permissions.failing_require(ZED, "read", policy=None, collection="t", record=ROW)
+
+
+# --- helpers that ask whether a require could refuse a row --------------------
+
+@pytest.mark.parametrize("label,rule,subject,row", BROKEN, ids=[c[0] for c in BROKEN])
+def test_a_broken_require_is_never_skipped_by_the_every_row_question(label, rule, subject, row):
+    """subject_reads_every_row gates numbers folded over every row (code
+    attention counts, the fringe-benefit export). It must read a broken
+    require's reach as the engine does: where the engine refuses a row, the
+    subject does not read every row."""
+    policy = permissions.policy_from_dict({"access_mode": "role_based", "rules": [ALLOW, rule]})
+    assert not _allowed(policy, subject, row)
+    assert not permissions.subject_reads_every_row(subject, "t", policy=policy), label
+    assert permissions.subject_reads_every_row(ROOT, "t", policy=policy)
+
+
+def test_a_broken_require_on_another_collection_does_not_fence_this_one():
+    policy = permissions.policy_from_dict({"access_mode": "role_based", "rules": [
+        {**ALLOW, "collection": "u"}, {**GOOD, "principal": "admin"}]})
+    assert permissions.subject_reads_every_row(ZED, "u", policy=policy)
+
+
+def test_role_grants_and_denied_by_rule_read_a_broken_require_as_the_engine_does(tmp_path):
+    import object_access
+    import object_corrections
+    stored = {"access_mode": "role_based",
+              "rules": [{**ALLOW, "principal": "role:clerk"}, {**GOOD, "actions": ["raed"]}]}
+    (tmp_path / "permissions").mkdir()
+    object_permission_store.policy_path(tmp_path).write_text(json.dumps(stored))
+    access = object_access.Access({"user_id": "cy", "roles": ["clerk"]}, base_dir=tmp_path)
+    assert not object_corrections.role_grants(access, "update", collection="t", record=ROW)
+    assert object_corrections.role_grants(access, "update", collection="t", record=MEETS)
+    assert object_corrections.denied_by_rule(access, "read", "t", ROW)
+    assert not object_corrections.denied_by_rule(access, "read", "t", MEETS)

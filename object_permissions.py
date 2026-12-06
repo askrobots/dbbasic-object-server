@@ -2284,7 +2284,14 @@ def subject_reads_every_row(
         # A require that applies to the subject may refuse a row as surely
         # as a filtered deny: whatever its filter, some row can fail it (a
         # blank field always does), so a number over all rows is not theirs.
-        if rule.effect in ("deny", "require") and applies(rule) and (
+        # Its reach is the engine's own (_require_miss), broken keys read
+        # strictly: a require the engine applies here is never skipped.
+        if rule.effect == "require":
+            if _require_miss(rule, actor, roles, READ, collection=collection, object_id=None,
+                             record=None, now=checked_at, owner_reaches=True) is None:
+                return False
+            continue
+        if rule.effect == "deny" and applies(rule) and (
                 rule.principal == "owner"
                 or _principal_matches(rule.principal, actor, roles, record=None)):
             return False
@@ -2598,22 +2605,11 @@ def _failing_require(
         if rule.effect != "require":
             continue
         broken = rule.broken
-        if not (broken & _WINDOW_KEYS) and not _rule_is_active(rule, now):
+        miss = _require_miss(rule, subject, roles, action, collection=collection,
+                             object_id=object_id, record=record, now=now)
+        if miss is not None:
             if misses is not None:
-                misses.append((rule, "inactive"))
-            continue
-        if "actions" not in broken and not _action_matches(rule, action):
-            if misses is not None:
-                misses.append((rule, "action"))
-            continue
-        if not _resource_matches(rule, collection=collection,
-                                 object_id=rule.object_id if "object_id" in broken else object_id):
-            if misses is not None:
-                misses.append((rule, "resource"))
-            continue
-        if "principal" not in broken and not _principal_matches(rule.principal, subject, roles, record=record):
-            if misses is not None:
-                misses.append((rule, "principal"))
+                misses.append((rule, miss))
             continue
         if (rule.row_filter or "row_filter" in broken) and record is None:
             if misses is not None:
@@ -2626,6 +2622,40 @@ def _failing_require(
                 misses.append((rule, "row_filter_holds"))
             continue
         return rule
+    return None
+
+
+def _require_miss(
+    rule: PermissionRule,
+    subject: PermissionSubject,
+    roles: frozenset[str],
+    action: str,
+    *,
+    collection: str | None,
+    object_id: str | None,
+    record: Mapping[str, Any] | None,
+    now: datetime,
+    owner_reaches: bool = False,
+) -> str | None:
+    """Why the require ``rule`` does not reach this subject, action and
+    resource ("inactive", "action", "resource", "principal"), or None when it
+    does. The one reading of a require's reach, broken keys read the strict
+    way (PermissionRule.broken): the engine's require step and every helper
+    that asks whether a require could refuse a row (subject_reads_every_row)
+    call this, so they cannot disagree. ``owner_reaches``: count an `owner`
+    principal as reaching the subject when there is no row to test it on."""
+    broken = rule.broken
+    if not (broken & _WINDOW_KEYS) and not _rule_is_active(rule, now):
+        return "inactive"
+    if "actions" not in broken and not _action_matches(rule, action):
+        return "action"
+    if not _resource_matches(rule, collection=collection,
+                             object_id=rule.object_id if "object_id" in broken else object_id):
+        return "resource"
+    if "principal" in broken or (owner_reaches and rule.principal == "owner"):
+        return None
+    if not _principal_matches(rule.principal, subject, roles, record=record):
+        return "principal"
     return None
 
 

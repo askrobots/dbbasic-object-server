@@ -111,6 +111,7 @@ def policy_status(*, base_dir: Path | str, with_findings: bool = False) -> dict[
         "rules_count": len(rules),
         "allow_rules": sum(1 for rule in rules if rule.effect == "allow"),
         "deny_rules": sum(1 for rule in rules if rule.effect == "deny"),
+        "require_rules": sum(1 for rule in rules if rule.effect == "require"),
         "roles_count": len(policy.roles),
         "user_roles_count": len(policy.user_roles),
         "admin_roles": list(policy.admin_roles),
