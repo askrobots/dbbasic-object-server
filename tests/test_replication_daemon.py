@@ -453,3 +453,43 @@ def test_the_attention_item_is_shown_to_admins_only(with_attention):
                                            base_dir=follower.data)
     assert [r["id"] for r in admin] == [replication.ATTENTION_ITEM_ID]
     assert member == []
+
+
+# --- the boot banner names held reactions -----------------------------------------------------
+
+
+def test_the_boot_banner_says_held_reactions_after_a_promotion_until_released(boxes, tmp_path):
+    """After a promotion the mail, connector and timed-transition passes
+    wait for release-reactions. An operator who reads only the boot banner
+    would otherwise see a daemon that looks healthy and sends nothing."""
+    from test_replication_promotion import as_primary, caught_up, promote
+
+    primary, follower = boxes
+    with primary.active():
+        assert object_daemon.held_reactions_banner(primary.data) == "Held reactions: none"
+    assert object_daemon.held_reactions_banner(tmp_path / "no-replication") == "Held reactions: none"
+    caught_up(primary, follower, "a1")
+    promote(follower)
+    as_primary(follower)
+    with follower.active():
+        banner = object_daemon.held_reactions_banner(follower.data)
+        assert banner.startswith("Held reactions: 3 passes held")
+        for named in ("mail", "connectors", "timed transitions", "/admin/replication",
+                      "release-reactions"):
+            assert named in banner
+        replication.release_row_reactions(follower.data)
+        assert object_daemon.held_reactions_banner(follower.data) == "Held reactions: none"
+
+
+def test_the_banner_line_on_held_reactions_never_stops_the_daemon(tmp_path, monkeypatch):
+    def broken(_base_dir):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(journal, "read_state", broken)
+    assert "unreadable (disk gone)" in object_daemon.held_reactions_banner(tmp_path)
+
+
+def test_main_prints_the_held_reactions_line():
+    import inspect
+
+    assert "print(held_reactions_banner(base_dir))" in inspect.getsource(object_daemon.main)
