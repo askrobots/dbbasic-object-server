@@ -1541,16 +1541,59 @@ Covered:
   every line it mirrors must be readable to the caller, and
   `object_finance.compose_posted_journal`, given the caller's `Access`, asks
   the reversal's header, each line and the posted header before it books
-  anything, and checks each write's final row.
+  anything, and checks each write's final row;
+- **a gate sums the evidence.** A read whose rows decide something rather than
+  being shown (a ceiling or limit, an "already refunded / shipped / credited"
+  check, a capacity or a count of places taken, a number allocation, a
+  balance) is NOT fenced: a require that hid a sibling dispute's credit
+  raised the credit ceiling, one that hid a refund made a retry refund
+  twice, one that hid a payment freed a paid booking's place. Such a read
+  takes every row, and when a require hides any row that matters to the
+  decision from the caller the object refuses with
+  `object_access.EvidenceFencedError` (`Access.refuse_if_fenced(collection,
+  rows, action)`), which the server answers 403 (`forbidden`) with nothing
+  written, as `action_reverse_journal` does. Fencing is only for rows shown
+  to the caller or copied into what they get; where a copy cut down by a
+  fence would misstate the whole (a replacement order's lines, a document's
+  lines, a kitchen ticket, a packing slip) or a count on a page would be
+  wrong (pick list, receiving sheet, return form, dropship margin, ledger
+  integrity), the object refuses instead. The guard holds this mechanically:
+  a gate read carries `# access: gate evidence (unfenced; refuses if any row
+  is fenced)`, may not be wrapped in `fenced` / `fenced_row`, and its
+  function must call `refuse_if_fenced` on the same collection (rule 5);
+  `GATE_FUNCTIONS` lists the gates named in review and fails if any of them,
+  or a function of its file it calls, fences a read. The cost: under a
+  require rule a shopper can be refused a pickup slot, a promotion or a
+  checkout because a row they cannot see decides it. Promotions and gift
+  cards looked up by their code stay fenced (an unreadable one answers as
+  missing), so a refusal never says a code exists;
+- **refusals are never swallowed.** `object_access.MUST_ESCAPE`
+  (`PolicyUnreadableError`, `EvidenceFencedError`, `RowRefusedError`) is
+  re-raised ahead of every broad `except` around a fence, a require check or
+  a row check, or by the handler after it has undone what it wrote; the
+  guard (rule 8) fails a broad handler that would turn one into "not found",
+  "not installed" or a silent pass. A write that only clears or settles the
+  claim this same request made on the same row and field (`# access: claim
+  clear (same row and field this request claimed)`) carries no row check,
+  so a refusal cannot leave a claim stuck; the guard checks the file writes
+  that field with a row check. A delete passes only as `# access: rollback:
+  <id> was created by this request` (the id written by a judged create in
+  the file) or after the function asks `refuse_if_fenced(..., "delete")`.
 
 With permissions not enforced, the server's own folds (`/api/stock`,
 `/api/finance/summary`, `/api/share`, `/prefs`, `/api/flags`) apply no
 require rule, as they did before require existed, and the admin token
-never is fenced. Package objects asking `Access` apply the policy whether or
-not it is enforced, as `can` always has. A policy that cannot be read is
-never read as "no rows": a server fold answers the usual 503
-(`permission_policy_unavailable`) when enforcement is on, and `Access.fenced`,
-`fenced_row`, `within_requires` and `row_check` raise
+never is fenced. Package objects do the same: with enforcement off,
+`Access.fenced`, `fenced_row`, `within_requires`, `row_check` and
+`refuse_if_fenced` are no-ops that never read the policy, so an object
+answers exactly as it did before require existed, whatever the policy file
+holds (`can` still asks the policy, as it always has). A probe compared 19
+answers of the shop, basket, checkout, pickup, promotion, timer, notary and
+shipping objects with the policy readable and with it unreadable against the
+release before require: all identical. A policy that cannot be read is never
+read as "no rows": with enforcement on, a server fold answers the usual 503
+(`permission_policy_unavailable`), and `Access.fenced`, `fenced_row`,
+`within_requires`, `row_check` and `refuse_if_fenced` raise
 `object_access.PolicyUnreadableError`, which the server answers with the same
 503 for any object that ends in it.
 
@@ -1567,7 +1610,13 @@ Not covered, and why:
   a public read is checked against a rule letting `public` read it.
 - **A delete that undoes a create of the same request** (a checkout that
   takes back an order whose hold was refused): the create was judged, and the
-  rollback must not be refused.
+  rollback must not be refused. It carries `# access: rollback: <id> was
+  created by this request`; the guard checks the id is the one the file's
+  judged create wrote, not merely that the file creates that collection.
+- **Clearing a claim this request made** (a dispute's resolution claim, a
+  label purchase's claim, a till approval given back): the write restores the
+  same field on the same row the request claimed under a row check, and a
+  refusal there would leave the row claimed for good.
 - **Helper modules a package object calls without a fence**, for example
   `object_banking.reconciliation`, the unattended `compose_posted_journal`
   callers (payments, expenses, stock: they book for the box, not for a
@@ -1576,7 +1625,19 @@ Not covered, and why:
   guard test does not scan helper calls.
 - **The guard's granularity.** It checks that a file fences each collection
   it reads under an exemption, not that every read in the file is fenced; a
-  second, unfenced read of the same collection in that file passes it.
+  second, unfenced read of the same collection in that file passes it. A
+  read that feeds a gate is held to the gate-evidence pattern only when it
+  carries the marker or its function is in `GATE_FUNCTIONS`; an unmarked gate
+  read that is fenced is not found mechanically. Every fenced read in the
+  require change was classified by hand (shown or gate evidence), but a new
+  one relies on review.
+- **Scope-wide reports.** The trial balance, profit and loss and balance
+  sheet stay fenced (a report of the rows the caller may read, not a
+  decision); with a require on journals they can disagree with the books.
+  The kitchen board stays fenced likewise.
+- **Availability.** Gates that refuse rather than decide on part of their
+  evidence refuse shoppers too: under a require on payments, orders or
+  redemptions, a pickup slot, a promotion or a checkout can answer 403.
 - The change history routes (admin token only), and anything with permissions
   not enforced: like every rule, a require applies to the record API only
   when enforcement is on (objects asking `Access` always apply the policy).
