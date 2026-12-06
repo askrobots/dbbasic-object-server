@@ -13,6 +13,8 @@ read) costs at most speed, never a wrong page.
 """
 
 import gzip
+import random
+import shutil
 import threading
 
 import pytest
@@ -245,6 +247,64 @@ def test_a_row_cut_inside_a_quoted_newline_is_left_out(tmp_path, small_blocks):
     assert result.entries[0]["message"] == "a\nb"
 
 
+@pytest.mark.parametrize("with_archive", [False, True])
+def test_a_row_cut_inside_a_quoted_field_with_no_line_break_after_it_is_left_out(
+        tmp_path, small_blocks, with_archive):
+    """The cut lands after a quoted field opened and before any line break,
+    so no line break in the file has an even number of quotes after it.
+    That once read as "the whole file is one unfinished row": the page came
+    back empty, or the archive's rows were served as the newest and the
+    active file's complete rows vanished."""
+    directory = log_dir(tmp_path)
+    if with_archive:
+        with gzip.open(directory / "log-20260101-000000.tsv.gz", "wt", newline="") as f:
+            f.write(HEADER + rows(0, 3))
+    (directory / "log.tsv").write_text(
+        HEADER + rows(3, 6) + 'e6\tt6\tINFO\t"he said ', newline=""
+    )
+
+    result = tail(tmp_path, tail=3)
+
+    assert ids(result) == ["e3", "e4", "e5"]
+    assert result.newest_entry_id == "e5"
+    assert result.has_more is with_archive
+
+
+ADVERSARIAL = ['"', '""', "a\tb", "x\ny", '"\n"', '\t"\r\n9\tt\tINFO\tFAKE\r\n"', 'q"\n', "\r\n", "plain"]
+
+
+def test_any_cut_through_the_last_row_serves_exactly_the_complete_rows(tmp_path, small_blocks):
+    """Property: wherever a crash or an unlocked read cuts the row being
+    appended, the tail is the complete rows before it, as the oldest-first
+    reader reads them -- never an empty page, never an invented row."""
+    rnd = random.Random(20261206)
+    for trial in range(300):
+        data = tmp_path / f"t{trial}"
+        for i in range(rnd.randint(1, 6)):
+            message = "".join(rnd.choice(ADVERSARIAL) for _ in range(rnd.randint(0, 4))) + f"#{i}"
+            object_logs.append_object_log(OBJECT, "INFO", message, base_dir=data, max_log_bytes=0)
+        complete = object_logs.get_object_logs(OBJECT, base_dir=data)
+        path = data / "logs" / OBJECT / "log.tsv"
+        before = path.stat().st_size
+        message = "".join(rnd.choice(ADVERSARIAL) for _ in range(rnd.randint(1, 5)))
+        object_logs.append_object_log(OBJECT, "INFO", message, base_dir=data, max_log_bytes=0)
+        written = path.read_bytes()
+        # At least its \r\n goes: a cut leaving only the \r is a whole row.
+        path.write_bytes(written[: rnd.randint(before, len(written) - 2)])
+
+        result = object_logs.tail_object_logs(OBJECT, base_dir=data, tail=10)
+
+        assert result.entries == complete[-10:], (trial, written[before:])
+
+
+def test_a_complete_last_row_without_a_line_break_waits_for_one(tmp_path):
+    """Only a hand edit leaves this; the reader cannot tell it from a row
+    still being written, so it is left out (get_object_logs keeps it)."""
+    (log_dir(tmp_path) / "log.tsv").write_text(HEADER + rows(0, 2) + "e2\tt2\tINFO\tm2", newline="")
+
+    assert ids(tail(tmp_path, tail=5)) == ["e0", "e1"]
+
+
 def test_a_hand_edited_row_falls_back_to_reading_that_file_whole(tmp_path, small_blocks):
     """A row with the wrong number of fields is something the writer never
     produces. The reader stops splitting from the end and reads the file the
@@ -348,6 +408,31 @@ def test_a_lock_held_forever_delays_the_read_but_does_not_stop_it(tmp_path, monk
             fcntl.flock(holder, fcntl.LOCK_UN)
 
     assert ids(result) == ["e11", "e12"]
+
+
+def test_when_the_lock_wait_runs_out_mid_rotation_rows_are_not_served_twice(tmp_path, monkeypatch):
+    """A rotation holding the lock past the wait: its archive is written and
+    log.tsv not yet unlinked, so the reader, going on without the lock, sees
+    the same rows in both. The newest archive's rows the active file already
+    gave are dropped by entry_id."""
+    fcntl = pytest.importorskip("fcntl")
+    data = tmp_path / "data"
+    for i in range(3):
+        object_logs.append_object_log(OBJECT, "INFO", f"m{i}", base_dir=data)
+    active = log_dir(tmp_path) / "log.tsv"
+    with active.open("rb") as source, gzip.open(active.with_name("log-20261206-000000-000000.tsv.gz"), "wb") as target:
+        shutil.copyfileobj(source, target)
+    monkeypatch.setattr(object_logs, "_TAIL_LOCK_WAIT_SECONDS", 0.05)
+
+    with active.with_name(".log.tsv.lock").open("a") as rotating_writer:
+        fcntl.flock(rotating_writer, fcntl.LOCK_EX)
+        try:
+            result = tail(tmp_path, tail=10)
+        finally:
+            fcntl.flock(rotating_writer, fcntl.LOCK_UN)
+
+    assert [entry["message"] for entry in result.entries] == ["m0", "m1", "m2"]
+    assert result.has_more is False
 
 
 @pytest.mark.parametrize("kwargs", [{"tail": 0}, {"tail": 1, "offset": -1}])

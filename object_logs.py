@@ -271,7 +271,18 @@ def tail_object_logs(
 
     Which files are read is fixed once, under the writer's lock (see
     _snapshot_log_files), so a rotation during the read neither repeats nor
-    drops entries. A rotated file that cannot be decompressed is skipped and
+    drops entries -- when the lock is obtained. If the wait for it runs out
+    (a rotation holding it longer than _TAIL_LOCK_WAIT_SECONDS), the read is
+    best-effort: the rotation in progress may already have written its
+    archive while log.tsv is still there, so the newest archive's rows whose
+    entry_id the active file already gave are dropped. Rows without an
+    entry_id cannot be matched that way and may then appear twice.
+
+    The newest row is served only once it ends in a line break. A row a
+    writer has not finished is left out; so is a complete last row with no
+    line ending, which only a hand edit produces (get_object_logs keeps it).
+
+    A rotated file that cannot be decompressed is skipped and
     named in ``unreadable_files`` rather than failing the request: before
     this, one damaged archive made every log read of the object an error.
     """
@@ -289,7 +300,8 @@ def tail_object_logs(
     def matches(entry: dict[str, Any]) -> bool:
         return bool(_filter_entries([entry], level=level, filters=filters))
 
-    active, active_size, rotated = _snapshot_log_files(log_dir)
+    active, active_size, rotated, locked = _snapshot_log_files(log_dir)
+    active_ids: set[str] = set()
     try:
         sources: list[tuple[str, Any]] = []
         if active is not None:
@@ -301,9 +313,19 @@ def tail_object_logs(
                 break
             if kind == "active":
                 found = _plain_newest_matching(source, active_size, want - seen, matches)
+                if not locked:
+                    # Fewer than wanted, or no archive is read: so these are
+                    # all of the active file's matching rows when it matters.
+                    active_ids = {e["entry_id"] for e in found if e.get("entry_id")}
             else:
+                first_archive = result.rotated_files_read == 0
                 try:
-                    found = _rotated_newest_matching(source, want - seen, matches)
+                    found = _rotated_newest_matching(
+                        source, want - seen + (len(active_ids) if first_archive else 0), matches
+                    )
+                    if first_archive and active_ids:
+                        found = [e for e in found if e.get("entry_id") not in active_ids]
+                        found = found[: want - seen]
                 except FileNotFoundError:
                     # Removed by retention after the snapshot; everything
                     # older went first, so the retained history ends here.
@@ -349,14 +371,14 @@ def _snapshot_log_files(log_dir: Path):
     """
     active_path = log_dir / LOG_FILE
     lock_path = active_path.with_name(f".{active_path.name}.lock")
-    with _shared_log_lock(lock_path):
+    with _shared_log_lock(lock_path) as locked:
         try:
             active = active_path.open("rb")
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             active = None
         active_size = os.fstat(active.fileno()).st_size if active is not None else 0
         rotated = _rotated_log_files(log_dir) if log_dir.is_dir() else []
-    return active, active_size, rotated[::-1]
+    return active, active_size, rotated[::-1], locked
 
 
 @contextmanager
@@ -364,12 +386,12 @@ def _shared_log_lock(lock_path: Path):
     try:
         import fcntl
     except ImportError:  # no flock: best effort, as the writer is
-        yield
+        yield False
         return
     try:
         fd = os.open(lock_path, os.O_RDONLY)
     except OSError:
-        yield
+        yield False
         return
     locked = False
     try:
@@ -381,9 +403,12 @@ def _shared_log_lock(lock_path: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    break  # read without it; the parity checks still hold
+                    # Read without it: a half-written row is still left
+                    # out, but a rotation in progress may show its rows in
+                    # both log.tsv and the new archive (see tail_object_logs).
+                    break
                 time.sleep(0.005)
-        yield
+        yield locked
     finally:
         if locked:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -454,7 +479,12 @@ def _backward_matching(f, size: int, want: int, matches, quote_state_at_end: int
             last = _record_end(buf, quote_state_at_end, last=True)
             if last is None:
                 if pos == body_start:
-                    if quote_state_at_end:
+                    # No record end anywhere. Under state 0 that is one
+                    # unfinished row only if it holds no quote; a quote may
+                    # be an unfinished row's open quoted field, which flips
+                    # every boundary, so let state 1 (or the whole-file
+                    # read) decide rather than call the file empty.
+                    if quote_state_at_end or b'"' in buf:
                         raise _NotTailable
                     return found  # nothing but an unfinished row
                 carry = buf

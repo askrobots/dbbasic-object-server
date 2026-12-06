@@ -19887,11 +19887,16 @@ before it. `tail` cannot be combined with `limit` (`400`).
 
 `tail` reads the active file from its end and opens a rotated file, newest
 first, only when the newer files did not hold enough entries, so a small tail
-on a long log costs about the same as on a short one. A row a writer is still
-appending is left out until it is complete. The set of files is fixed under the
-log writer's lock when the read starts, so a rotation during the read neither
-repeats nor drops entries. A `level` that matches rarely can make a tail read
-further back.
+on a long log costs about the same as on a short one. The newest row is served
+once it ends in a line break: a row a writer is still appending is left out
+until it is complete (so is a last row a hand edit left without a line break,
+which the default read includes). The set of files is fixed under the log
+writer's lock when the read starts, so a rotation during the read neither
+repeats nor drops entries. If the lock is not free within 2 seconds (a long
+rotation), the read goes ahead without it and is best-effort: rows of the
+rotation in progress that are in both `log.tsv` and the new archive are shown
+once when they have an `entry_id`, as every row the server writes does. A
+`level` that matches rarely can make a tail read further back.
 
 Logs are currently read from:
 
