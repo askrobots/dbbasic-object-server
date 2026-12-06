@@ -126,6 +126,7 @@ py-modules = [
     "object_records",
     "object_schema_versions",
     "object_schemas",
+    "object_secret_mentions",
     "object_server",
     "object_source",
     "object_source_changes",

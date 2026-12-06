@@ -137,6 +137,7 @@ METADATA_QUERY = {"metadata": "true"}
 FILES_QUERY = {"files": "true"}
 FILE_QUERY = {"file": "name"}
 LOGS_QUERY = {"logs": "true", "format": "json", "limit": "100"}
+LOGS_TAIL_QUERY = {"logs": "true", "tail": "100"}
 SOURCE_CHANGES_QUERY = {"source_changes": "true", "limit": "100"}
 CHANGES_QUERY = {"changes": "true", "limit": "100"}
 VERSIONS_QUERY = {"versions": "true", "limit": "10"}
@@ -247,6 +248,10 @@ RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "files": frozenset({"status", "object_id", "files", "count"}),
     "file_list": frozenset({"status", "files", "count", "total"}),
     "logs": frozenset({"status", "object_id", "logs", "count"}),
+    "logs_tail": frozenset(
+        {"status", "object_id", "logs", "count", "order", "tail", "offset", "has_more",
+         "next_offset", "newest_entry_id", "newest_timestamp"}
+    ),
     "source_changes": frozenset({"status", "object_id", "changes", "count", "total"}),
     "object_changes": frozenset({"status", "object_id", "changes", "count", "total"}),
     "versions": frozenset({"status", "object_id", "versions", "count"}),

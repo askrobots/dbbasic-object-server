@@ -16183,6 +16183,7 @@ PUT /admin/objects/{object_id}?source=true
 POST /admin/objects/{object_id}/execute
 GET /admin/objects/{object_id}?state=true
 GET /admin/objects/{object_id}?logs=true&format=json&limit=100
+GET /admin/objects/{object_id}?logs=true&tail=100
 GET /admin/objects/{object_id}?versions=true&limit=10
 GET /admin/objects/{object_id}?version=1
 GET /admin/objects/{object_id}?source_changes=true&limit=100
@@ -19903,8 +19904,15 @@ separately gated admin write workflow.
 
 ```http
 GET /objects/{object_id}?logs=true&format=json&limit=100
+GET /objects/{object_id}?logs=true&tail=100
 Authorization: Token <token>
 ```
+
+The admin form, `GET /admin/objects/{object_id}?logs=true`, takes the same
+parameters and answers the same way. The two differ only in who may ask: the
+admin form needs the admin token; the `/objects` form needs the `logs`
+permission on the object, which for a user object means its owner (or the
+admin token). A share never grants it. `tail` and `offset` change neither.
 
 Response:
 
@@ -19930,7 +19938,72 @@ Response:
 Optional query parameters:
 
 - `level` filters by exact log level, such as `INFO` or `ERROR`.
-- `limit` defaults to `100` in the public ASGI server.
+- `limit` defaults to `100` in the public ASGI server (`1` to `1000`).
+- `offset` (`0` to `10000000`, default `0`) skips that many entries first.
+
+Without `tail`, entries come in storage order: the active `log.tsv` first,
+then the rotated files from oldest to newest, and every retained file is read
+on each request. That is the order earlier clients have always had; it is not
+time order once the log has rotated, and it never reaches the newest entries
+of a log longer than `offset + limit`. Use `tail` to follow a log.
+
+### Newest entries: `tail`
+
+```http
+GET /objects/{object_id}?logs=true&tail=50
+GET /objects/{object_id}?logs=true&tail=50&offset=50
+```
+
+`tail=N` (`1` to `1000`) returns the newest `N` entries that match `level`.
+Within the page they are **oldest to newest**, as `tail -n` prints them, so a
+viewer appends the page below what it shows. `offset=K` skips the newest `K`
+matching entries first: `offset=0` is the newest page and `offset=N` the one
+before it. `tail` cannot be combined with `limit` (`400`).
+
+```json
+{
+  ""status"": ""ok"",
+  ""object_id"": ""basics_counter"",
+  ""logs"": [
+    {""entry_id"": ""8ef7fbe419ca4cf0"", ""timestamp"": ""2026-12-06T19:49:36.956Z"", ""level"": ""DEBUG"", ""message"": ""GET completed successfully""}
+  ],
+  ""count"": 1,
+  ""order"": ""oldest_first"",
+  ""tail"": 1,
+  ""offset"": 0,
+  ""has_more"": true,
+  ""next_offset"": 1,
+  ""newest_entry_id"": ""8ef7fbe419ca4cf0"",
+  ""newest_timestamp"": ""2026-12-06T19:49:36.956Z""
+}
+```
+
+- `has_more` is `true` when an older matching entry is still on disk;
+  `next_offset` is then the `offset` of the next older page, otherwise `null`.
+- `newest_entry_id` and `newest_timestamp` describe the newest matching entry
+  of the whole log, whatever `offset` skipped (`null` when there is none). A
+  poller compares `newest_entry_id` with the one it last saw: equal means
+  nothing new was written. Entry ids are random, not ordered; to fetch only
+  the new entries, ask for a tail and drop the entries up to the last id seen.
+- There is no total. Counting would mean decompressing every rotated file,
+  which is the cost `tail` avoids. (`?metadata=true` reports `log_count`,
+  which does read every retained file.)
+- `unreadable_files` appears only when a rotated file could not be read (a
+  damaged `.gz`). Its entries are skipped and the rest of the page is still
+  served; without `tail`, such a file fails the whole request.
+
+`tail` reads the active file from its end and opens a rotated file, newest
+first, only when the newer files did not hold enough entries, so a small tail
+on a long log costs about the same as on a short one. The newest row is served
+once it ends in a line break: a row a writer is still appending is left out
+until it is complete (so is a last row a hand edit left without a line break,
+which the default read includes). The set of files is fixed under the log
+writer's lock when the read starts, so a rotation during the read neither
+repeats nor drops entries. If the lock is not free within 2 seconds (a long
+rotation), the read goes ahead without it and is best-effort: rows of the
+rotation in progress that are in both `log.tsv` and the new archive are shown
+once when they have an `entry_id`, as every row the server writes does. A
+`level` that matches rarely can make a tail read further back.
 
 Logs are currently read from:
 
