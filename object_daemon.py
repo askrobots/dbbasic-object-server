@@ -2411,6 +2411,31 @@ def follower_banner(primary: str) -> str:
             "after catching up) and the rate-limit cleanup")
 
 
+# The mail, connector and timed-transition passes: the three a promotion
+# holds (see _primary_passes; they are the row_state=True ones). Held is one
+# flag on the promoted box, not a queue of items, so what can be counted
+# honestly is the passes waiting, not the messages behind them.
+HELD_REACTION_PASSES = ("mail", "connectors", "timed transitions")
+
+
+def held_reactions_banner(base_dir) -> str:
+    """The boot-banner line on held reactions: how many passes a promotion
+    holds and where to see and release them, or that none are held. Never
+    raises: a state file it cannot read is said, not guessed at."""
+    try:
+        state = object_replication_journal.read_state(base_dir) or {}
+        held = (state.get("role") == object_replication_journal.ROLE_PRIMARY
+                and object_replication_journal.row_reactions_held(state))
+    except Exception as exc:  # noqa: BLE001 -- a banner line never stops the daemon
+        return f"Held reactions: replication state unreadable ({exc})"
+    if not held:
+        return "Held reactions: none"
+    return (f"Held reactions: {len(HELD_REACTION_PASSES)} passes held after promotion to epoch "
+            f"{state.get('epoch')} ({', '.join(HELD_REACTION_PASSES)}); see GET /admin/replication "
+            "or the attention item, then run `python -m object_replication release-reactions "
+            "--base-dir <data dir> --set-aside-checked`")
+
+
 def _digest_interval() -> int:
     return max(1, _env_int(REPLICATION_DIGEST_INTERVAL_ENV, _DEFAULT_REPLICATION_DIGEST_INTERVAL))
 
@@ -2756,6 +2781,7 @@ def main():
     )
     print(f"Notify: {'enabled' if object_notify.notify_pass_enabled(base_dir=base_dir) else 'disabled (notify_enabled flag off)'} (every poll)")
     print(f"Change dispatch: {'enabled' if object_change_dispatch.change_dispatch_enabled(base_dir=base_dir) else 'disabled (DBBASIC_ENABLE_CHANGE_DISPATCH unset)'}")
+    print(held_reactions_banner(base_dir))
     _clp = object_record_changes.retention_policy()
     if _clp["days"] or _clp["max_entries"]:
         _bounds = " and ".join(

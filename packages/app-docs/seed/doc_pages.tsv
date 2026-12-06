@@ -18927,6 +18927,8 @@ Response:
       ""version"": ""0.1.0"",
       ""description"": ""Small package proving DBBASIC package discovery and dry-run planning."",
       ""status"": ""available"",
+      ""installed"": false,
+      ""installed_version"": null,
       ""object_count"": 1,
       ""schema_count"": 0,
       ""permission_count"": 0,
@@ -18938,6 +18940,15 @@ Response:
   ""count"": 1
 }
 ```
+
+`status` is always `""available""`: the package is in the catalog, which says
+nothing about this box. `installed` says whether this box has installed it (the
+package has a recorded install baseline, the same record `GET /packages/{id}`
+reports under `provenance` and `GET /admin/status` counts from), and
+`installed_version` is the version that install recorded, or `null`. It can
+differ from `version`, which is what the catalog offers now. One directory read
+answers for the whole listing. The `provenance` of `GET /packages/{id}` carries
+the same two fields.
 
 Read one manifest:
 
@@ -20192,11 +20203,21 @@ Optional query parameters:
 - `limit` defaults to `100` in the public ASGI server (`1` to `1000`).
 - `offset` (`0` to `10000000`, default `0`) skips that many entries first.
 
-Without `tail`, entries come in storage order: the active `log.tsv` first,
-then the rotated files from oldest to newest, and every retained file is read
-on each request. That is the order earlier clients have always had; it is not
-time order once the log has rotated, and it never reaches the newest entries
-of a log longer than `offset + limit`. Use `tail` to follow a log.
+Without `tail`, entries come in time order, **oldest first**: the rotated
+files from oldest to newest, then the active `log.tsv`. `offset` and `limit`
+are a slice of that order, so `offset=0` starts at the oldest retained entry.
+Reading stops once the page is full, so a first page opens only the oldest
+archive; a page near the end reads most of the history. Use `tail` to follow
+a log. (Until this release the order was storage order -- `log.tsv` first,
+then the archives -- which after a rotation was neither the oldest nor the
+newest entries.)
+
+The default read handles damage the same way `tail` does (below): a damaged
+rotated file is skipped and named in `unreadable_files` (the key appears only
+then), and a row a writer is still appending is left out until it is
+complete. `?metadata=true` counts the readable entries in `log_count` and
+names skipped files in `unreadable_log_files`; it still reads every retained
+file to count them.
 
 ### Newest entries: `tail`
 
@@ -20241,20 +20262,23 @@ before it. `tail` cannot be combined with `limit` (`400`).
   which does read every retained file.)
 - `unreadable_files` appears only when a rotated file could not be read (a
   damaged `.gz`). Its entries are skipped and the rest of the page is still
-  served; without `tail`, such a file fails the whole request.
+  served.
 
 `tail` reads the active file from its end and opens a rotated file, newest
 first, only when the newer files did not hold enough entries, so a small tail
 on a long log costs about the same as on a short one. The newest row is served
 once it ends in a line break: a row a writer is still appending is left out
-until it is complete (so is a last row a hand edit left without a line break,
-which the default read includes). The set of files is fixed under the log
+until it is complete (so is a last row a hand edit left without a line break).
+The set of files is fixed under the log
 writer's lock when the read starts, so a rotation during the read neither
 repeats nor drops entries. If the lock is not free within 2 seconds (a long
 rotation), the read goes ahead without it and is best-effort: rows of the
 rotation in progress that are in both `log.tsv` and the new archive are shown
-once when they have an `entry_id`, as every row the server writes does. A
-`level` that matches rarely can make a tail read further back.
+once, matched by `entry_id` alone. The server gives every row a random
+`entry_id`, but object code may set its own (`_logger.info(..., entry_id=...)`):
+rows without one may then be shown twice, and distinct rows sharing one may be
+shown once. This applies to the default read too. A `level` that matches
+rarely can make a read go further back.
 
 Logs are currently read from:
 

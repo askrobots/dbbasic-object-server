@@ -8,10 +8,10 @@ Rows are written with a header. The default fields are ``entry_id``,
 ``timestamp``, ``level``, and ``message``; object code may add extra columns.
 The active log stays plain TSV. Rotated logs are gzip-compressed by default.
 
-Two readers: get_object_logs reads every retained file and returns them in
-storage order (the active file, then rotated files oldest to newest);
-tail_object_logs returns the newest entries and opens only as many files as
-it needs.
+Two readers, both in time order: read_object_logs (and get_object_logs,
+its list-only form) pages from the oldest entry, rotated files oldest to
+newest and then the active file; tail_object_logs pages from the newest.
+Each opens only as many files as its page needs.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import io
 import os
 import re
 import shutil
+import sys
 import time
 import zlib
 from collections.abc import Iterable
@@ -174,35 +175,175 @@ def get_object_logs(
     offset: int = 0,
     **filters: str,
 ) -> list[dict[str, Any]]:
-    """Return object logs from ``data/logs/{object_id}``."""
+    """Return object logs from ``data/logs/{object_id}``, oldest first.
+
+    The entries of read_object_logs; a damaged archive is skipped silently
+    here, so callers that must say so use read_object_logs.
+    """
+    return read_object_logs(
+        object_id, base_dir, level=level, limit=limit, offset=offset, **filters
+    ).entries
+
+
+@dataclass
+class LogPage:
+    """A page of an object's log in time order, oldest first.
+
+    ``has_more`` says whether a newer matching entry follows the page (only
+    known when a ``limit`` was given). ``unreadable_files`` names rotated
+    files that could not be read and were skipped.
+    """
+
+    entries: list[dict[str, Any]] = field(default_factory=list)
+    has_more: bool = False
+    rotated_files_read: int = 0
+    unreadable_files: list[str] = field(default_factory=list)
+
+
+def read_object_logs(
+    object_id: str,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    *,
+    level: str | Iterable[str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    **filters: str,
+) -> LogPage:
+    """Matching entries in time order: skip ``offset``, return up to ``limit``.
+
+    Before this, the order was storage order -- log.tsv first, then the
+    archives oldest to newest -- so once a log had rotated, ``limit=N``
+    returned the oldest rows of the newest file, not the oldest rows; one
+    damaged archive failed every read (and the metadata count); and a row a
+    writer had not finished came back as an entry with null fields.
+
+    Now the archives are read oldest to newest and then the active file,
+    stopping once ``offset + limit`` (plus one, for ``has_more``) matching
+    entries have been seen, so a first page opens only the oldest archive.
+    The files are fixed by the same snapshot as tail_object_logs (under the
+    writer's lock), the active file is split the same way (an unfinished
+    last row is left out), and a damaged archive is skipped and named.
+    An archive deleted by retention after the snapshot is skipped: its rows
+    are gone, and the rest are still in order.
+    """
+    if offset < 0:
+        raise ValueError("offset must be at least 0")
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be at least 0")
+
     log_dir = object_log_dir(object_id, base_dir)
-    log_files = _log_files(log_dir)
-    if not log_files:
-        return []
+    result = LogPage()
+    want = None if limit is None else offset + limit + 1
+    seen = 0
+    page: list[dict[str, Any]] = []
 
-    entries: list[dict[str, Any]] = []
-    for log_file in log_files:
-        entries.extend(_read_log_file(log_file))
+    matches = _entry_matcher(level, filters)
 
-    entries = _filter_entries(entries, level=level, filters=filters)
+    active, active_size, rotated_newest_first, locked = _snapshot_log_files(log_dir)
+    newest_archive = rotated_newest_first[0] if rotated_newest_first else None
+    archive_ids: set[str] = set()
+    try:
+        sources: list[tuple[str, Any]] = [("rotated", path) for path in reversed(rotated_newest_first)]
+        if active is not None:
+            sources.append(("active", active))
 
-    if offset > 0:
-        entries = entries[offset:]
+        for kind, source in sources:
+            if want is not None and seen >= want:
+                break
+            if kind == "active":
+                found = _plain_all(source, active_size)
+                if matches is not None:
+                    found = [e for e in found if matches(e)]
+                if archive_ids:
+                    # Lock wait ran out: a rotation in progress may have
+                    # copied these rows into the newest archive already.
+                    found = [e for e in found if e.get("entry_id") not in archive_ids]
+            else:
+                try:
+                    found = _read_rotated(source)
+                    if matches is not None:
+                        found = [e for e in found if matches(e)]
+                except FileNotFoundError:
+                    continue
+                except (OSError, EOFError, zlib.error, csv.Error, UnicodeDecodeError):
+                    result.unreadable_files.append(source.name)
+                    continue
+                finally:
+                    result.rotated_files_read += 1
+                if not locked and source == newest_archive:
+                    archive_ids = {e["entry_id"] for e in found if e.get("entry_id")}
+            for entry in found:
+                if seen >= offset and (limit is None or len(page) < limit):
+                    page.append(entry)
+                seen += 1
+                if want is not None and seen >= want:
+                    break
+    finally:
+        if active is not None:
+            active.close()
 
-    if limit is not None:
-        entries = entries[:limit]
+    result.entries = page
+    result.has_more = limit is not None and seen > offset + limit
+    return result
 
-    return entries
+
+def _entry_matcher(level, filters: dict[str, str]):
+    """The filters of _filter_entries as one test per entry."""
+    levels = None if level is None else ({level} if isinstance(level, str) else set(level))
+    pairs = list(filters.items())
+    if levels is None and not pairs:
+        return None
+
+    def matches(entry: dict[str, Any]) -> bool:
+        if levels is not None and entry.get("level") not in levels:
+            return False
+        return all(entry.get(key) == value for key, value in pairs)
+
+    return matches
+
+
+def _read_rotated(path: Path) -> list[dict[str, Any]]:
+    """Every entry of one archive, oldest first."""
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as f:
+            data = f.read()
+        return _plain_all(io.BytesIO(data), len(data))
+    with path.open("rb") as f:
+        return _plain_all(f, os.fstat(f.fileno()).st_size)
+
+
+def _plain_all(f, size: int) -> list[dict[str, Any]]:
+    """Every whole entry of an uncompressed log, oldest first.
+
+    One forward parse when the end is clean: the last record end is found
+    in the final block (quote parity from the end, as tail does) and
+    everything before it is parsed at once. Anything that does not split
+    cleanly goes the tail reader's careful way, which also handles a torn
+    quoted row and a hand-edited file.
+    """
+    fieldnames, body_start = _read_header(f, size)
+    if fieldnames is not None and size > body_start:
+        start = max(body_start, size - _TAIL_FIRST_BLOCK)
+        f.seek(start)
+        suffix = f.read(size - start)
+        last = _record_end(suffix, 0, last=True)
+        if last is not None:
+            f.seek(body_start)
+            body = f.read(start + last + 1 - body_start)
+            try:
+                return _parse_segment(body, fieldnames)
+            except _NotTailable:
+                pass
+    return _plain_newest_matching(f, size, sys.maxsize, lambda e: True)[::-1]
 
 
 # --- Reading the newest entries ---------------------------------------------
 #
-# get_object_logs above reads every retained file, gzip included, on every
-# call, and its order is the active file first and then the rotated files
-# oldest to newest. For an object that has run tens of thousands of times no
-# request could reach the newest entries (limit is capped at 1000 and the
-# route never passed offset), and each poll decompressed the whole history.
-# tail_object_logs reads newest-first and stops as soon as it has enough:
+# The oldest-first reader used to read every retained file, gzip included,
+# on every call, in storage order (log.tsv first). For an object that had
+# run tens of thousands of times no request could reach the newest entries
+# (limit is capped at 1000 and the route never passed offset), and each poll
+# decompressed the whole history. tail_object_logs reads newest-first and stops as soon as it has enough:
 # the active file is read backwards in growing blocks, and a rotated file is
 # opened only when the files newer than it did not hold enough entries.
 #
@@ -217,9 +358,9 @@ def get_object_logs(
 # Every row the writer produces has exactly one value per header field, so a
 # row that does not is either a hand-edited line or a block boundary placed
 # wrongly (a torn write that ended inside a quoted field flips the parity).
-# Either way the reader stops guessing and reads that one file whole, as
-# get_object_logs does, so the answer is never worse than the old reader's;
-# only slower, for that file.
+# Either way the reader stops guessing and reads that one file whole with
+# csv.DictReader, as the reader always did, so the answer is never worse
+# than that; only slower, for that file. Both readers below use this split.
 
 TAIL_MAX = 1000
 _TAIL_FIRST_BLOCK = 64 * 1024
@@ -275,12 +416,15 @@ def tail_object_logs(
     (a rotation holding it longer than _TAIL_LOCK_WAIT_SECONDS), the read is
     best-effort: the rotation in progress may already have written its
     archive while log.tsv is still there, so the newest archive's rows whose
-    entry_id the active file already gave are dropped. Rows without an
-    entry_id cannot be matched that way and may then appear twice.
+    entry_id the active file already gave are dropped. The match is by
+    entry_id alone, and object code may set its own (append_object_log takes
+    it as a field): rows without one may then appear twice, and distinct rows
+    sharing one may appear once. read_object_logs does the same.
 
     The newest row is served only once it ends in a line break. A row a
     writer has not finished is left out; so is a complete last row with no
-    line ending, which only a hand edit produces (get_object_logs keeps it).
+    line ending, which only a hand edit produces (read_object_logs leaves it
+    out too).
 
     A rotated file that cannot be decompressed is skipped and
     named in ``unreadable_files`` rather than failing the request: before
@@ -297,8 +441,7 @@ def tail_object_logs(
     seen = 0
     page_newest_first: list[dict[str, Any]] = []
 
-    def matches(entry: dict[str, Any]) -> bool:
-        return bool(_filter_entries([entry], level=level, filters=filters))
+    matches = _entry_matcher(level, filters) or (lambda entry: True)
 
     active, active_size, rotated, locked = _snapshot_log_files(log_dir)
     active_ids: set[str] = set()
@@ -320,6 +463,9 @@ def tail_object_logs(
             else:
                 first_archive = result.rotated_files_read == 0
                 try:
+                    # After a lock timeout the newest archive may repeat the
+                    # active file's rows; they are dropped below, so ask for
+                    # that many more or the page comes up short.
                     found = _rotated_newest_matching(
                         source, want - seen + (len(active_ids) if first_archive else 0), matches
                     )
@@ -445,8 +591,13 @@ def _plain_newest_matching(f, size: int, want: int, matches) -> list[dict[str, A
         except _NotTailable:
             continue
     f.seek(0)
-    text = io.TextIOWrapper(io.BytesIO(f.read(size)), newline="")
+    data = f.read(size)
+    text = io.TextIOWrapper(io.BytesIO(data), newline="")
     entries = [entry for entry in (_clean_entry(row) for row in csv.DictReader(text, delimiter="\t")) if entry]
+    if entries and (not data.endswith((b"\n", b"\r")) or None in entries[-1].values()):
+        # The last row is unfinished (no line break, or fewer fields than the
+        # header): a writer is still on it. It used to come back with nulls.
+        entries.pop()
     found = []
     for entry in reversed(entries):
         if matches(entry):
@@ -576,16 +727,6 @@ def object_log_dir(object_id: str, base_dir: Path | str = DEFAULT_DATA_DIR) -> P
         raise InvalidObjectIdError(f"Object ID escapes logs directory: {object_id}") from exc
 
     return log_dir
-
-
-def _log_files(log_dir: Path) -> list[Path]:
-    current_log = log_dir / LOG_FILE
-    files = []
-    if current_log.exists() and current_log.is_file():
-        files.append(current_log)
-
-    files.extend(_rotated_log_files(log_dir))
-    return files
 
 
 def _read_log_file(log_file: Path) -> list[dict[str, Any]]:

@@ -7052,7 +7052,8 @@ async def _handle_packages(
         return
 
     try:
-        packages = _list_all_packages()
+        packages = object_packages.with_install_state(
+            _list_all_packages(), base_dir=_data_dir())
     except object_packages.InvalidPackageManifestError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=500)
         return
@@ -7335,7 +7336,7 @@ async def _handle_package_restore(
     if _replication_not_primary_here():
         # A fenced box (state.json is not the primary's): the same, before anything is read.
         await _send_json(send, _not_primary_refusal(_held_or_not_primary(
-            "This box is not the primary; restore on the primary"))[1], status=409)
+            object_replication_journal.RESTORE_NOT_PRIMARY_MESSAGE))[1], status=409)
         return
 
     from_change: dict[str, Any] | None = None
@@ -8180,8 +8181,14 @@ async def _handle_object_schedules_get(send, object_id: str) -> None:
 
 
 async def _handle_object_metadata_get(send, object_id: str) -> None:
+    # Off the event loop: the summary reads every retained log file to count
+    # it, and that read waits (up to 2 s) for the log writer's lock while a
+    # rotation holds it. On the loop, that stalled every other request.
+    base_dir = _data_dir()
     try:
-        metadata = object_metadata.get_object_metadata(object_id, base_dir=_data_dir())
+        metadata = await asyncio.to_thread(
+            object_metadata.get_object_metadata, object_id, base_dir=base_dir
+        )
     except InvalidObjectIdError as exc:
         await _send_json(send, {"status": "error", "error": str(exc)}, status=400)
         return
@@ -8204,11 +8211,13 @@ async def _handle_object_logs_get(
     object_id: str,
     query: dict[str, str],
 ) -> None:
-    """Serve ``?logs=true``: oldest-first by default, newest with ``tail=N``.
+    """Serve ``?logs=true``: oldest first by default, newest with ``tail=N``.
 
-    The default (``limit``, now with ``offset``) is kept as it was for the
-    clients that read it: every retained file is read, in storage order.
-    ``tail`` is the read a log viewer wants -- the newest N, oldest to
+    The default (``limit`` and ``offset``) pages through the log in time
+    order from the oldest retained entry. It used to be storage order (the
+    active file first), so after a rotation ``limit=N`` was neither the
+    oldest nor the newest rows; one damaged archive failed it; and a row
+    being written came back with null fields. ``tail`` is the read a log viewer wants -- the newest N, oldest to
     newest within the page, with ``offset`` paging backwards -- and it reads
     only as much of the history as the page needs, off the event loop.
     No total is returned: counting would mean decompressing every rotated
@@ -8221,9 +8230,11 @@ async def _handle_object_logs_get(
         _ensure_object_source_exists(object_id)
         limit = _query_int(query, "limit", default=100, minimum=1, maximum=1000)
         offset = _query_int(query, "offset", default=0, minimum=0, maximum=LOG_OFFSET_MAX)
-        logs = object_logs.get_object_logs(
+        base_dir = _data_dir()
+        page = await asyncio.to_thread(
+            object_logs.read_object_logs,
             object_id,
-            base_dir=_data_dir(),
+            base_dir=base_dir,
             level=query.get("level"),
             limit=limit,
             offset=offset,
@@ -8238,15 +8249,15 @@ async def _handle_object_logs_get(
         await _send_json(send, {"status": "error", "error": str(exc)}, status=404)
         return
 
-    await _send_json(
-        send,
-        {
-            "status": "ok",
-            "object_id": object_id,
-            "logs": logs,
-            "count": len(logs),
-        },
-    )
+    payload = {
+        "status": "ok",
+        "object_id": object_id,
+        "logs": page.entries,
+        "count": len(page.entries),
+    }
+    if page.unreadable_files:
+        payload["unreadable_files"] = page.unreadable_files
+    await _send_json(send, payload)
 
 
 async def _handle_object_logs_tail_get(
@@ -13204,8 +13215,7 @@ def _replication_not_primary_here() -> bool:
     (fenced, or a follower whose environment does not say so)."""
     if not object_replication_journal.enabled():
         return False
-    return (object_replication.stored_role(_data_dir()) not in (None, "primary")
-            or object_replication.held_for_newer_primary(_data_dir()))
+    return object_replication.not_primary_here(_data_dir()) is not None
 
 
 def _follower_refusal(what: str) -> dict[str, Any]:

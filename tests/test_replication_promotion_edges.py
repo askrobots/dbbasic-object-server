@@ -692,3 +692,85 @@ def test_a_refused_restore_changes_nothing_first(boxes, tmp_path):
                                              overwrite=True, prune_extra=True)
     assert (objects / "added_since.py").exists()
     assert files_of(primary) == before
+
+
+def _tree(*roots):
+    return {str(p): p.read_bytes() for root in roots for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_the_command_line_restore_refuses_whole_on_a_fenced_box(boxes, tmp_path, capsys):
+    """A fenced box's writes belong on the new primary. The command-line
+    restore used to refuse only what changed a replicated records file, so
+    one that changed none pruned the box's other files all the same (repl-25).
+    It now refuses whole, with the HTTP route's words, before touching a file."""
+    import object_backup
+
+    primary, follower = boxes
+    objects = tmp_path / "restore-objects"
+    objects.mkdir()
+    (objects / "kept.py").write_text("# in the backup\n")
+    archive = tmp_path / "before.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=objects, data_dir=primary.data)
+    (objects / "added_since.py").write_text("# not in the backup\n")
+    (objects / "kept.py").write_text("# edited since\n")
+    (primary.data / "plain.txt").write_text("a file no replicated stream owns\n")
+    failover(primary, follower)
+    fence_from(primary, follower)
+    before = _tree(objects, primary.data)
+    argv = ["restore", str(archive), "--objects-dir", str(objects), "--data-dir", str(primary.data),
+            "--overwrite", "--prune-extra", "--yes"]
+    with primary.active():
+        code = object_backup.main(argv)
+    assert code != 0
+    assert journal.RESTORE_NOT_PRIMARY_MESSAGE in capsys.readouterr().out
+    assert _tree(objects, primary.data) == before
+
+
+def test_the_command_line_restore_is_unchanged_with_replication_off(tmp_path):
+    import object_backup
+
+    objects, data = tmp_path / "objects", tmp_path / "data"
+    objects.mkdir()
+    data.mkdir()
+    (objects / "kept.py").write_text("# in the backup\n")
+    archive = tmp_path / "b.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=objects, data_dir=data)
+    (objects / "added_since.py").write_text("# not in the backup\n")
+    assert not (data / "replication" / "state.json").exists()
+    code = object_backup.main(["restore", str(archive), "--objects-dir", str(objects),
+                               "--data-dir", str(data), "--overwrite", "--prune-extra", "--yes"])
+    assert code == 0
+    assert not (objects / "added_since.py").exists()
+
+
+@pytest.mark.parametrize("state_text, why", [
+    ('{"role": "follower", "epoch": 2}', "a follower"),
+    ('{garbage', "an unreadable state"),
+    ('{"role": "primary", "epoch": 3, "newer_primary_seen": {"primary": "https://new.example", "epoch": 4}}',
+     "a primary held by a newer one"),
+])
+def test_the_command_line_restore_refuses_whole_on_any_box_the_http_route_refuses(
+        tmp_path, capsys, state_text, why):
+    """The HTTP route and the command line share one predicate
+    (object_replication.not_primary_here). The command line once refused only
+    the fenced role, so a follower or an unreadable state still pruned files."""
+    import object_backup
+
+    objects, data = tmp_path / "objects", tmp_path / "data"
+    objects.mkdir()
+    data.mkdir()
+    (objects / "kept.py").write_text("# in the backup\n")
+    archive = tmp_path / "b.tar.gz"
+    object_backup.create_runtime_backup(archive, objects_dir=objects, data_dir=data)
+    (objects / "extra.py").write_text("# not in the backup\n")
+    (objects / "kept.py").write_text("# edited since\n")
+    state = data / "replication" / "state.json"
+    state.parent.mkdir()
+    state.write_text(state_text)
+    before = _tree(objects, data)
+    code = object_backup.main(["restore", str(archive), "--objects-dir", str(objects),
+                               "--data-dir", str(data), "--overwrite", "--prune-extra", "--yes"])
+    out = capsys.readouterr().out
+    assert code != 0, why
+    assert journal.RESTORE_NOT_PRIMARY_MESSAGE in out, why
+    assert _tree(objects, data) == before, why

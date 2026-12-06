@@ -2087,6 +2087,29 @@ def held_for_newer_primary(base_dir: Path | str) -> bool:
         return True
 
 
+def not_primary_here(base_dir: Path | str) -> str | None:
+    """Why state.json says this box is not the primary, or None when it is
+    (or never replicated): "role:<role>" for a follower or fenced box,
+    "unreadable" for a state file that cannot be read, "newer_primary" for a
+    primary held by a newer one.
+
+    One predicate for the HTTP restore route and the command-line restore, so
+    the two cannot drift again (the command line once refused only the fenced
+    role and a follower or an unreadable state still pruned files). It only
+    reads: no lock, no lock file, no ops event, so a refused restore leaves
+    every file as it was. It does not ask whether replication is switched on:
+    each caller says that itself."""
+    try:
+        state = journal.peek_state(base_dir)
+    except journal.JournalCorruptError:
+        return "unreadable"
+    if state is None:
+        return None
+    if state["role"] != journal.ROLE_PRIMARY:
+        return f"role:{state['role']}"
+    return "newer_primary" if journal.held_for_newer_primary(state) else None
+
+
 def stored_role(base_dir: Path | str) -> str | None:
     """The role replication/state.json names, None when there is no state
     file (a primary that has written nothing), or ROLE_UNREADABLE. One stat
