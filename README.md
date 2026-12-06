@@ -1,7 +1,7 @@
 # DBBASIC Object Server
 
 DBBASIC Object Server is business software for small businesses, run on one
-small VM. It ships a working suite of 58 apps -- books, invoices, payments,
+small VM. It ships a working suite of 59 apps -- books, invoices, payments,
 bank reconciliation, a shop with stock and pickup slots, expenses, fixed
 assets, projects, notes, a forum and a shell you can talk to -- each one a
 package of a schema, permission rules and, at most, one page object. Changes
@@ -94,8 +94,8 @@ when it cannot be declared: [`docs/business-logic-patterns.md`](docs/business-lo
 
 ## The App Suite
 
-58 `app-*` packages (plus three small example/probe packages and
-`system-triggers`; 120 collections in all), grouped by what they are for. The
+59 `app-*` packages (plus three small example/probe packages and
+`system-triggers`; 129 collections in all), grouped by what they are for. The
 money apps share one ledger and one composer, the commerce apps one catalogue
 and one stock log. The per-package table is
 [`docs/app-packages.md`](docs/app-packages.md).
@@ -236,7 +236,8 @@ between *detectable by us* and *provable to you*.
 
 ## Requirements and Quick Start
 
-- **Python 3.12 or newer.** CI runs 3.12, 3.14 and the free-threaded
+- **Python 3.12 or newer** (3.12 is the floor and is tested; 3.13 is not in
+  the test matrix). CI runs 3.12, 3.14 and the free-threaded
   3.14t build (more than 9,000 tests), plus a Docker Compose build-and-health-check, on every push.
 - The core has **no dependencies**. Optional extras (`pyproject.toml`):
   `server` (uvicorn, websockets), `scheduler` (croniter, needed for any cron
@@ -264,7 +265,8 @@ First admin user, login, reverse proxy and HTTPS:
 [`docs/quickstart.md`](docs/quickstart.md). Writing a package:
 [`docs/package-authoring.md`](docs/package-authoring.md). Deploying:
 [`docs/single-vm-deployment.md`](docs/single-vm-deployment.md) or
-[`docs/docker-deployment.md`](docs/docker-deployment.md). The HTTP surface:
+[`docs/docker-deployment.md`](docs/docker-deployment.md); a second box that
+can take over: [`docs/replication.md`](docs/replication.md). The HTTP surface:
 [`docs/http-api-contract.md`](docs/http-api-contract.md). Permissions:
 [`docs/permissions-model.md`](docs/permissions-model.md). The companion app
 [DBBASIC Scroll](https://github.com/askrobots/dbbasic-scroll) is optional;
@@ -290,7 +292,14 @@ What it does **not** claim yet:
   [dbbasic.com](https://dbbasic.com) instance; there is no claim of a wider
   base of businesses running on it
 
-Also open: warm-standby replication, per-tenant collection roots
+Warm-standby replication exists (off by default): one primary takes the
+writes, read-only followers pull from it, and a person promotes a follower
+when the primary is lost. Nothing fails over automatically, and an epoch
+fences the old primary so it cannot take writes once it has been replaced. It
+is not a cluster. Operator's guide:
+[`docs/replication.md`](docs/replication.md).
+
+Also open: per-tenant collection roots
 ([`docs/per-tenant-storage-direction.md`](docs/per-tenant-storage-direction.md))
 and compaction scheduling. Performance is measured, not asserted (indexed point
 reads at a million rows ~0.3 ms; details in

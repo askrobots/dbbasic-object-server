@@ -19762,7 +19762,7 @@ else. See [design-system](/docs/design-system) and the
 
 ## The Suite
 
-Fifty-eight packages. They are grouped here by what they are FOR rather than
+Fifty-nine packages. They are grouped here by what they are FOR rather than
 alphabetically, because the grouping is the argument: the money apps share
 one ledger and one composer, the commerce apps share one catalogue and one
 stock log, and nothing in either column needed server code to exist.
@@ -19814,6 +19814,7 @@ stock log, and nothing in either column needed server code to exist.
 | `app-kitchen` | — | `/kitchen` | The make-line view of open orders |
 | `app-exchange` | exchange_identity, exchange_keys, trading_partners, exchange_inbox, exchange_outbox | `/exchange` | Signed business documents between companies' boxes: mutual partners, a verified and frozen inbox, receipts, delivery with backoff (`box-to-box-exchange.md`) |
 | `app-bills` | supplier_bills, supplier_bill_lines | `/bills` | What suppliers bill us; approved and paid by people only; an exchanged bill is the supplier's document, frozen |
+| `app-counter` | correction_reasons, counter_approvals, goodwill, remakes, waste_logs | — | The counter after the sale: voids, corrections after payment, goodwill, remakes, a waste log and hand-over that moves stock; an issued or paid line is corrected by a new record citing it, never edited in place, and larger refunds and waste need an approval spent once |
 
 ### AI, agents and jobs
 
@@ -19846,6 +19847,9 @@ stock log, and nothing in either column needed server code to exist.
 | `app-email` | email_outbox | — | Outbound mail as records, sent by a pass |
 | `app-analytics` | page_views, conversions | `/analytics`, `/visitors` | Visitors, bots and us, counted apart |
 | `app-privacy` | — | `/privacy` | What is collected and why, as a page |
+| `app-docs` | doc_pages | `/docs` | The public documentation site, generated from this `docs/` folder by `scripts/sync_app_docs.py` |
+| `app-sites` | site_pages | `/s/{site}` | Sites made elsewhere, published as one record per page and served sandboxed so their scripts cannot reach the session |
+| `app-mail-sync` | mail_accounts, mail_sync_state, mail_synced_messages | `/mail/accounts` | Copies new mail from a person's own IMAP mailboxes into their inbox; read-only on the server, off unless `DBBASIC_ENABLE_MAIL_SYNC=true` |
 
 Packages without a page are managed entirely through generated UIs,
 the shell, and MCP — proof that the schema contract carries a whole

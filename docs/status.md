@@ -75,10 +75,11 @@ untrusted public users.
 - Schema-driven global search (`GET /api/search` + the `global_search` MCP
   tool): collections opt in with `search.fields`, and results respect
   permission row filters and field redaction per caller
-- A twelve-package application suite (projects with self-serve sharing
+- A 59-package application suite, money, commerce, AI and platform apps
+  among them. The original slice: projects with self-serve sharing
   grants, notes, tasks with an enforced status lifecycle, contacts,
   articles, links, events, files, templates, timers, the shell, and the
-  collaboration layer of comments/feed/notifications) — every app is
+  collaboration layer of comments/feed/notifications. Every app is
   schema + permission rules + at most one page object, with no
   app-specific server code (see [`app-packages.md`](app-packages.md))
 - Per-user AI: write-only provider key storage, model choice per request,
@@ -97,6 +98,10 @@ untrusted public users.
 - A themeable design system delivered as objects: semantic token roles,
   swappable themes (`/appearance`), a shared component vocabulary, and a
   persistent app-shell nav (`/nav`) contributed to every page by a package
+- Warm-standby replication (off by default, `DBBASIC_ENABLE_REPLICATION`): one
+  primary, read-only followers that pull a hash-chained journal of the named
+  collections, promotion by a person with epoch fencing of the old primary
+  (no automatic failover); see [`replication.md`](replication.md)
 - Runtime backups, restore helpers, deployment checks, GitHub Actions tests, and
   a working public staging deployment shape
 
@@ -133,7 +138,8 @@ untrusted public users.
   path for jobs that outlive a pass), and scheduled AI text runs through
   it in production. What it has no handler for yet is image/video
   generation, transcodes, PDF text extraction and thumbnails.
-- Cluster correctness claims
+- Cluster correctness claims (warm-standby replication is one primary and
+  followers promoted by hand, not a cluster)
 - **No lot or serial tracking on stock.** Inventory is valued at a moving
   weighted average (`object_stock.weighted_average_cost_cents`), which is
   accepted under GAAP and IFRS and needs nothing the append log does not
@@ -149,7 +155,7 @@ and realtime push over websockets is live (`/ws`, permission-filtered —
 see [`http-api-contract.md`](http-api-contract.md) and [`asgi-realtime-direction.md`](asgi-realtime-direction.md); the nav's
 notification bell already updates on push).
 
-Four items that were on this list have since shipped and are recorded here
+Five items that were on this list have since shipped and are recorded here
 rather than deleted, because a plan that only ever grows is one nobody
 trusts: the **generative renderer** (schema → list/detail/form, now the
 default surface for most collections rather than a per-app page), the
@@ -157,7 +163,9 @@ default surface for most collections rather than a per-app page), the
 result, with holds and settlement, and asynchronous submit/poll for jobs
 that outlive a pass), **metered billing** (`app-billing` wallets and usage),
 and the **remaining q9 apps** (messaging, email, finance, catalog, billing
-all exist).
+all exist), and **warm-standby replication** (one primary, pulling
+followers, promotion by a person, epoch fencing; see
+[`replication.md`](replication.md)).
 
 The remaining work is platform capability, in rough priority order:
 
