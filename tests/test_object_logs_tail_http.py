@@ -128,19 +128,21 @@ def test_offset_now_reaches_the_oldest_first_reader_on_both_routes(box, route):
         "logs": payload["logs"],
         "count": 2,
     }
-    # Storage order, as before: the active file, then the archive.
-    assert ids(payload) == ["e6", "e7"]
+    # Time order: the archive (e0..e4), then the active file (e5..e7).
+    assert ids(payload) == ["e1", "e2"]
 
 
 @pytest.mark.parametrize("route", ROUTES)
-def test_the_default_answer_is_unchanged_on_both_routes(box, route):
-    """No tail, no offset: same keys, same entries, same order, so the
-    clients that read this today see nothing different."""
+def test_the_default_answer_is_in_time_order_with_the_same_keys_on_both_routes(box, route):
+    """No tail, no offset: the same keys as always, and the entries in time
+    order -- the archive before the active file. It used to be storage
+    order (e5, e6, e7, e0, ...), which after a rotation was neither the
+    oldest nor the newest rows."""
     status, payload = call(route, "logs=true&limit=100", ADMIN)
 
     assert status == 200
     assert set(payload) == {"status", "object_id", "logs", "count"}
-    assert ids(payload) == ["e5", "e6", "e7", "e0", "e1", "e2", "e3", "e4"]
+    assert ids(payload) == ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"]
 
 
 @pytest.mark.parametrize("route", ROUTES)

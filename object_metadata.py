@@ -27,11 +27,13 @@ def get_object_metadata(
     """Return a conservative metadata summary for an existing object."""
     source = _find_object_source(object_id, roots=roots)
     state = object_state.get_object_state(object_id, base_dir=base_dir)
-    logs = object_logs.get_object_logs(object_id, base_dir=base_dir)
+    # Every retained file is read to count it, as before; a damaged archive
+    # is now skipped (and named) instead of failing the whole summary.
+    logs = object_logs.read_object_logs(object_id, base_dir=base_dir)
     files = object_files.list_object_files(object_id, base_dir=base_dir)
     versions = object_versions.VersionManager(base_dir).get_history(object_id)
 
-    return {
+    metadata = {
         "object_id": object_id,
         "source_path": source.relative_path.as_posix(),
         "owner": _object_owner(object_id),
@@ -39,10 +41,13 @@ def get_object_metadata(
         "last_modified": source.path.stat().st_mtime,
         "state_count": len(state),
         "state_keys": list(state.keys()),
-        "log_count": len(logs),
+        "log_count": len(logs.entries),
         "file_count": len(files),
         "version_count": len(versions),
     }
+    if logs.unreadable_files:
+        metadata["unreadable_log_files"] = logs.unreadable_files
+    return metadata
 
 
 def _find_object_source(object_id: str, roots: Iterable[Path] | None = None) -> ObjectSource:

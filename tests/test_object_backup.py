@@ -204,7 +204,7 @@ def test_restore_runtime_backup_restores_objects_state_logs_versions_and_files(t
     assert (restored_data / "schema_versions" / "contacts" / "v1.json").exists()
 
     logs = object_logs.get_object_logs("site_home", base_dir=restored_data)
-    assert [entry["message"] for entry in logs] == ["current served", "rotated served"]
+    assert [entry["message"] for entry in logs] == ["rotated served", "current served"]
 
     assert (restored_data / "versions" / "site_home" / "metadata.tsv").exists()
     assert (restored_data / "source_changes" / "site_home" / "changes.jsonl").exists()

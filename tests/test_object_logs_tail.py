@@ -295,6 +295,8 @@ def test_any_cut_through_the_last_row_serves_exactly_the_complete_rows(tmp_path,
         result = object_logs.tail_object_logs(OBJECT, base_dir=data, tail=10)
 
         assert result.entries == complete[-10:], (trial, written[before:])
+        # The oldest-first read splits the same way: no half row, no nulls.
+        assert object_logs.get_object_logs(OBJECT, base_dir=data) == complete, (trial, written[before:])
 
 
 def test_a_complete_last_row_without_a_line_break_waits_for_one(tmp_path):
@@ -440,6 +442,29 @@ def test_when_the_lock_wait_runs_out_mid_rotation_rows_are_not_served_twice(tmp_
 
     assert [entry["message"] for entry in result.entries] == ["m0", "m1", "m2"]
     assert result.has_more is False
+
+
+def test_after_a_lock_timeout_the_repeated_rows_do_not_shorten_the_page(tmp_path, monkeypatch):
+    """The newest archive repeats the active file's rows mid-rotation and
+    they are dropped; the reader asks that archive for that many more rows,
+    or a page reaching past them comes back short and says nothing older."""
+    fcntl = pytest.importorskip("fcntl")
+    directory = log_dir(tmp_path)
+    with gzip.open(directory / "log-20260101-000000.tsv.gz", "wt", newline="") as f:
+        f.write(HEADER + rows(0, 6))  # e0..e2 older, e3..e5 the rotation in progress
+    (directory / "log.tsv").write_text(HEADER + rows(3, 6), newline="")
+    (directory / ".log.tsv.lock").touch()
+    monkeypatch.setattr(object_logs, "_TAIL_LOCK_WAIT_SECONDS", 0.05)
+
+    with (directory / ".log.tsv.lock").open("a") as rotating_writer:
+        fcntl.flock(rotating_writer, fcntl.LOCK_EX)
+        try:
+            result = tail(tmp_path, tail=5)
+        finally:
+            fcntl.flock(rotating_writer, fcntl.LOCK_UN)
+
+    assert ids(result) == ["e1", "e2", "e3", "e4", "e5"]
+    assert result.has_more is True
 
 
 @pytest.mark.parametrize("kwargs", [{"tail": 0}, {"tail": 1, "offset": -1}])
