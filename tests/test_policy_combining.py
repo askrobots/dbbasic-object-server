@@ -1,4 +1,4 @@
-"""The policy's `combining` switch (DRON decision A1, AskRobots 7ff96d81).
+"""The policy's `combining` switch (DRON decision A1).
 
 A policy says how its rules combine: `"combining": "legacy" | "dron-1"`.
 Absent means legacy, so no box changes on upgrade; an operator switches

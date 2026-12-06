@@ -1,4 +1,4 @@
-"""`"effect": "require"`: a restrictive rule (DRON decision A2, AskRobots 7ff96d81).
+"""`"effect": "require"`: a restrictive rule (DRON decision A2).
 
 A row the rule's principal reaches must match the rule's row_filter,
 whoever grants the row -- an allow, the access mode, the owner fallback. A

@@ -71,13 +71,13 @@ ADMIN_ACTIONS = frozenset(
 ACCESS_MODES = frozenset({"public", "password", "registered", "subscription", "role_based", "private"})
 RULE_EFFECTS = frozenset({"allow", "deny", "require"})
 
-# How a policy's rules combine (DRON decision A1, AskRobots 7ff96d81): a
+# How a policy's rules combine (DRON decision A1): a
 # per-policy switch, `"combining": "legacy" | "dron-1"`. A policy without
 # the key is `legacy` -- every box that existed before the switch -- so an
 # upgrade changes nothing, and an operator switches deliberately.
 #
 # `legacy` is the engine as it stands. `dron-1` will be the combining rule
-# of AskRobots 56d98efe (field lists combine by union, the highest schema
+# planned for DRON (field lists combine by union, the highest schema
 # field level wins unless one says hidden, no implicit owner fallback); it
 # is NOT built. So `dron-1` is refused at save and makes a stored policy
 # unreadable (fail closed: 503, as for any policy the engine cannot read),
@@ -2485,7 +2485,7 @@ def _matching_rule(
 
 # --- the restrictive effect: require ---------------------------------------
 #
-# THE PROBLEM (DRON decision A2, AskRobots 7ff96d81 and 56d98efe). DRON had
+# THE PROBLEM (DRON decision A2). DRON had
 # no way to say "this must hold for everyone". An author fencing tenants
 # wrote a deny:
 #
