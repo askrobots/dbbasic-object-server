@@ -15,6 +15,9 @@
 # --- everything: the gate itself, CI, packaging, the shared runners, the image
 scripts/gate.sh	all	the gate itself
 scripts/gate_rules.tsv	all	the gate's rules
+scripts/gate_runner.sh	all	the runner side of the gate's remote lanes
+scripts/gate_take_logs.py	all	the gate's check of a runner's log archive
+tests/test_gate_remote.py	all	the test of the remote lanes
 tests/test_gate_rules.py	all	the test of the gate's rules
 .github/workflows/tests.yml	all	the CI workflow
 pyproject.toml	all	packaging, pytest settings

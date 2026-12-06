@@ -50,7 +50,10 @@ on_signal() {
   exit "$2"
 }
 trap release EXIT
-trap 'on_signal -INT 130' INT
+# INT is passed on as TERM: the command runs in the background (`"$@" &`), and
+# a non-interactive bash starts background commands with INT ignored, so an INT
+# never reached it; Ctrl-C waited for the whole command to finish.
+trap 'on_signal -TERM 130' INT
 trap 'on_signal -TERM 143' TERM
 trap 'on_signal -HUP 129' HUP
 

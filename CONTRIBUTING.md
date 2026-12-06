@@ -162,7 +162,7 @@ scripts/gate.sh --all            # every lane: before a release tag
 ```
 
 It prints the plan first, every lane with `RUN` or `SKIP` and the reason (a skip is never silent),
-runs the lanes one after another, and ends with a table (result, exit status, time and log for each
+runs the lanes (one after another, unless remote runners are configured: see below), and ends with a table (result, exit status, time and log for each
 lane) and one line: `GATE: PASS <sha>` or `GATE: FAIL <sha> (lanes: ...)`. It exits 0 only if every
 lane it set out to run passed.
 
@@ -204,13 +204,76 @@ CI does not run the `linux`, `replication` or `release` lanes; only the gate doe
 | `--allow-dirty` | run with uncommitted changes in the working tree; without it the gate refuses. The summary says so |
 | `--dry-run` | print the plan and stop |
 | `--paths-from FILE` | plan for the paths listed in a file (`-` for stdin) instead of a git diff, and stop |
+| `--local` | run every lane here, ignoring the runner config |
 
 `preflight`, `fast`, `replay` and `release` test a working tree: this one when the commit is `HEAD`, otherwise a
 clean clone of the commit. The container lanes always make their own clean checkout of the commit.
-Set `PYTHON=` to choose the interpreter for `fast` and `replay`. Lanes run one after another: the
-suite lanes each use every CPU and the Docker lanes share a build cache, so running them side by
-side would make the timings and the flaky-test picture worse for little gain. It works with the
-bash 3.2 that macOS ships.
+Set `PYTHON=` to choose the interpreter for `fast` and `replay`. The lanes that run here run one
+after another: the suite lanes each use every CPU and the Docker lanes share a build cache, so
+running them side by side on one machine would make the timings and the flaky-test picture worse
+for little gain. It works with the bash 3.2 that macOS ships.
+
+**Remote runners.** The container lanes (`3.12`, `3.14t`, `linux`, `replication`) can run on Linux
+machines reached over ssh, beside each other and beside the lanes here, so the gate takes about as
+long as its slowest lane instead of the sum. The runners are named in a file outside the repository,
+`~/.config/dbbasic/gate-runners` (or the path in `GATE_RUNNERS`); without it every lane runs here,
+exactly as above. One line each, `#` for comments:
+
+```
+# runner NAME DESTINATION [SSH OPTIONS...]   (NAME: letters, digits, _; options are split on spaces; a leading ~/ is expanded)
+runner big   ci@runner-a.example -p 2222 -i ~/.ssh/ci_key -o IdentitiesOnly=yes
+runner small ci@runner-b.example -p 2222 -i ~/.ssh/ci_key -o IdentitiesOnly=yes
+# lane LANE RUNNER
+lane 3.12        big
+lane 3.14t       big
+lane linux       small
+lane replication small
+# tmpdir RUNNER DIR: per-lane temp files on that runner (default /dev/shm, a RAM disk)
+tmpdir small /dev/shm
+# shards RUNNER N: pytest processes per Python-version lane there (default: test_versions.sh's own, at most 12)
+shards big 24
+```
+
+A runner needs a key that logs in without a prompt (ssh runs with `BatchMode=yes`), and git,
+python3 and Docker for that user; `linux` also needs a kernel whose Landlock has every right the
+sandbox tests check (the lane fails on a skip). Before the lanes start, the gate copies
+`scripts/gate_runner.sh` to each runner, checks git and Docker there, and pushes the commit under
+test, and `HEAD` (whose lane scripts drive it, as when the lane runs here), into
+`~/gate-runs/repo.git`; so an unpushed commit works. On the runner each lane checks out that commit
+and refuses to run unless the checkout's `HEAD` is exactly the full sha. Temp files go to RAM
+(`/dev/shm`, and a RAM-disk `/tmp` in the containers): the suite is fsync-heavy, and a runner's disk
+may not be.
+
+What the gate guarantees about a remote lane:
+
+- **The result is the runner's.** A lane passes only if ssh exits 0 *and* the runner's last line is
+  `gate-runner: <lane> exit 0 at <full sha>`. Any other exit status is the lane's (a test failure
+  keeps its code); a lost connection (ssh exit 255, `ServerAliveInterval` notices a dead runner
+  within a minute) or a log without that last line fails the lane. Nothing is retried.
+- **Never a silent skip.** A runner that cannot be reached, fails the git/Docker check or refuses
+  the push, and a config line the gate cannot use (an unknown runner, a lane that cannot run
+  remotely, a broken file), send the lane here instead; the plan says so before the lanes start and
+  the summary repeats it on a `FALLBACK:` line with the reason.
+- **Same logs.** The lane's log streams into `<lane>.log` as it runs; afterwards its own log
+  directories (`versions/`, `linux/`, `replication/`) are copied back into the same layout, with the
+  runner's paths in the log rewritten to the local ones. The summary row says `(runner NAME)`.
+- **The runner is not trusted with this machine.** The log archive is checked whole before anything
+  is written (`scripts/gate_take_logs.py`, run with this machine's `python3`): only directories and
+  regular files within what the lane writes; a symlink, hard link, device, `..` or any other path
+  refuses the archive and fails the lane. What a runner sends is printed without control
+  characters. The destination may not start with `-` and is passed after `--`.
+- **Stopping.** preflight runs first, alone; the remote lanes start when it is done. Without
+  `--keep-going`, the first failure stops the remote lanes still running (`STOPPED` in the summary)
+  and starts nothing new; a lane already running here finishes. Stopping the gate (Ctrl-C) stops
+  every lane: the runner notices its ssh session went away and stops the lane's process group, whose
+  own cleanup removes its containers. `GATE: PASS` and the marker still need every planned lane to
+  have passed.
+- **Clean runners.** Each run works in `~/gate-runs/run-<id>/` and removes it at the end; a run
+  that was killed before it could is pruned by the next one after 12 hours. Only the mirror
+  (`~/gate-runs/repo.git`) and Docker's image cache stay.
+
+`--local` ignores the config for one run. `--dry-run` shows where each lane would run without
+contacting any runner.
 
 **Pass marker.** When the gate ends with `GATE: PASS <sha>` for a real commit (not `--paths-from`,
 and not `--allow-dirty` with a dirty tree) it writes a file named by the full sha, holding the

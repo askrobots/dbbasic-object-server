@@ -32,6 +32,8 @@
 #   LINUX_SANDBOX_ALLOW_SKIPS=1  let a sandbox test skip (a kernel without a
 #                          Landlock feature); the skips are still listed
 #   LINUX_SANDBOX_KEEP=1   keep the two images afterwards (faster next run)
+#   LINUX_SANDBOX_TMPFS=1  the container's /tmp is a RAM disk (a host whose disk
+#                          is slow at fsync; the gate's remote runners set it)
 #   DOCKER                 the docker command (default: docker)
 set -u
 cd "$(dirname "$0")/.."
@@ -61,6 +63,10 @@ SHORT="$(git rev-parse --short=12 "$COMMIT")"
 GIT_COMMON="$(git rev-parse --path-format=absolute --git-common-dir)"
 LOGS="${LINUX_SANDBOX_LOGS:-build/test-linux-sandbox}"
 rm -rf "$LOGS"; mkdir -p "$LOGS"; LOGS="$(cd "$LOGS" && pwd)"
+# The tests run as the image's server user, not as whoever runs this: on a
+# Linux host (unlike Docker Desktop's file sharing) the bind-mounted log
+# directory keeps its owner and mode, so it must be writable by anyone.
+chmod 777 "$LOGS"
 BASE_IMAGE="dbbasic-linux-sandbox:base-$SHORT"
 TEST_IMAGE="dbbasic-linux-sandbox:test-$SHORT"
 NAME="dbbasic-linux-sandbox-$SHORT-$$"
@@ -96,7 +102,9 @@ printf '/gitobjects\n' > "$WORK/src/.git/objects/info/alternates"
 
 in_container() {   # in_container <log> <command...>: the image's real entrypoint runs the command
   local log="$1"; shift
-  "$DOCKER" run --rm --name "$NAME" -e TZ=UTC \
+  local tmpfs=()
+  [ "${LINUX_SANDBOX_TMPFS:-0}" = 1 ] && tmpfs=(--tmpfs /tmp:rw,exec,nosuid)
+  "$DOCKER" run --rm --name "$NAME" -e TZ=UTC ${tmpfs[@]+"${tmpfs[@]}"} \
     -v "$WORK/src":/src:ro -v "$GIT_COMMON/objects":/gitobjects:ro -v "$LOGS":/logs \
     -w /src "$TEST_IMAGE" "$@" > "$log" 2>&1
 }
@@ -144,6 +152,10 @@ run_full() {
   in_container "$LOGS/full.log" sh -c \
     "TEST_FAST_LOGS=/logs/test-fast PYTHON=python bash scripts/test_fast.sh $SHARDS"
   rc=$?
+  # The shard logs belong to the container's user: on a Linux host whoever
+  # runs this could not remove them afterwards. Hand them over (as root, in
+  # the same image, bypassing its launcher entrypoint).
+  "$DOCKER" run --rm --user 0 --entrypoint chmod -v "$LOGS":/logs "$TEST_IMAGE" -R a+rwX /logs >/dev/null 2>&1
   line="$(grep -E '^(OK|FAIL): [0-9]+ passed' "$LOGS/full.log" | tail -1)"
   if [ -z "$line" ]; then
     echo "FAIL: whole suite at $SHORT: no summary line (exit $rc); see $LOGS/full.log"

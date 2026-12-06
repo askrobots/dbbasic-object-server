@@ -26,6 +26,13 @@ EVERYTHING = ALWAYS | OPTIONAL
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 
 
+@pytest.fixture(autouse=True)
+def no_runners(monkeypatch):
+    """The machine's own runner config (~/.config/dbbasic/gate-runners) must
+    not send these stub runs over ssh: every lane runs here."""
+    monkeypatch.setenv("GATE_RUNNERS", "")
+
+
 def plan(paths, *args):
     """The gate's plan for these changed paths: {lane: (RUN|SKIP, reason)}."""
     done = subprocess.run(
@@ -214,6 +221,7 @@ def test_a_special_path_turns_on_its_lanes(path, extra):
 
 @pytest.mark.parametrize("path", [
     "scripts/gate.sh", "scripts/gate_rules.tsv", "tests/test_gate_rules.py", ".github/workflows/tests.yml",
+    "scripts/gate_runner.sh", "scripts/gate_take_logs.py", "tests/test_gate_remote.py",
     "pyproject.toml", "scripts/test_fast.sh", "scripts/test_versions.sh", "scripts/ci-image/Dockerfile",
     "Dockerfile", "tests/conftest.py",
 ])
@@ -276,7 +284,7 @@ def repo(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(GATE, repo / "scripts" / "gate.sh")
     shutil.copy(RULES, repo / "scripts" / "gate_rules.tsv")
-    for name in ("heavy_lock.sh", "gate_passed.sh"):
+    for name in ("heavy_lock.sh", "gate_passed.sh", "gate_runner.sh", "gate_take_logs.py"):
         shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
     for name in ("test_fast.sh", "release_gate.sh", "test_versions.sh", "test_linux_sandbox.sh",
                  "test_replication.sh", "python-stub"):
@@ -499,9 +507,17 @@ def test_paths_from_and_a_dirty_allowed_run_write_no_marker(repo):
 
 # ---- the heavy-job lock -----------------------------------------------------
 
+def default_sigint():
+    """As a terminal starts a command: INT not ignored. Under the gate this
+    test runs in a background job, which inherits INT ignored, and bash cannot
+    trap a signal that was ignored when it started."""
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def heavy(repo, *cmd, timeout=60, **env):
     return subprocess.Popen(["bash", str(repo / "scripts" / "heavy_lock.sh"), *cmd],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=default_sigint,
                             env={**os.environ, "HEAVY_LOCK_POLL": "0.1", "HEAVY_LOCK_REPORT": "1", **env})
 
 
@@ -595,6 +611,25 @@ def test_the_gate_holds_the_lock_while_it_runs_and_a_dry_run_does_not(repo, tmp_
     done = subprocess.run(["bash", str(repo / "scripts" / "gate.sh"), "--base", first],
                           capture_output=True, text=True, timeout=60, env={**env, "HEAVY_LOCK_HELD": str(lock_dir(repo))})
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_an_interrupt_stops_the_command_instead_of_waiting_for_it(repo, tmp_path):
+    # The command runs in the background of a non-interactive bash, which
+    # ignores INT there: passing the INT on did nothing and Ctrl-C waited for
+    # the whole gate. It is passed on as TERM.
+    import signal
+    import time
+    started = tmp_path / "started"
+    proc = heavy(repo, "bash", "-c", f"trap 'echo got-term; exit 4' TERM; touch {started}; "
+                 "for i in $(seq 100); do sleep 0.2; done; echo finished")
+    assert wait_for(started)
+    t = time.time()
+    proc.send_signal(signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+    assert time.time() - t < 5
+    assert "got-term" in out and "finished" not in out
+    assert proc.returncode == 130
+    assert not lock_dir(repo).exists()
 
 
 def test_an_old_lock_with_no_pid_file_is_taken_over_and_a_fresh_one_is_waited_on(repo):

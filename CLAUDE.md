@@ -22,7 +22,10 @@ The doctrine stays in AGENTS.md; this is the routine.
    (the oldest supported version, which catches newer syntax; skipped when only
    documentation changed). It adds the free-threaded 3.14t, Linux sandbox and replication
    harness lanes when the change touches their files (`scripts/gate_rules.tsv`).
-   `--all` runs everything; use it before a release tag. Push only on
+   `--all` runs everything; use it before a release tag. With runners named in
+   `~/.config/dbbasic/gate-runners`, the container lanes run on Linux machines over ssh, side by
+   side (CONTRIBUTING.md, "Remote runners"); a runner it cannot use is never skipped: its lanes
+   run here and the summary says why. `--local` runs everything here. Push only on
    `GATE: PASS <sha>` (it also leaves a marker that `scripts/gate_passed.sh <sha>` checks, and
    holds `scripts/heavy_lock.sh`; run your own whole suite as
    `scripts/heavy_lock.sh scripts/test_fast.sh`). Never chain a push after the tail of a log. Set `PYTHON`
