@@ -91,6 +91,7 @@ def test_contract_keeps_objects_paths_as_public_surface():
     assert http_api_contract.PERMISSIONS_CHECK_PATH == "/permissions/check"
     assert http_api_contract.PERMISSIONS_AUDIT_PATH == "/permissions/audit"
     assert http_api_contract.PERMISSIONS_UNSHIPPED_PATH == "/permissions/unshipped"
+    assert http_api_contract.PERMISSIONS_WHY_PATH == "/permissions/why"
 
 
 def test_contract_keeps_existing_introspection_query_flags():
@@ -534,6 +535,7 @@ def test_http_contract_doc_mentions_required_compatibility_surface():
         "POST /permissions/check",
         "GET /permissions/audit",
         "GET /permissions/unshipped",
+        "POST /permissions/why",
         "source=true",
         "state=true",
         "metadata=true",

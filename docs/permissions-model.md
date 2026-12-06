@@ -108,10 +108,10 @@ reason does not either, and the id holds nothing from any record. Whether
 the box skips a stored allow as wider than written (`not_applied`, see
 "Not applying an allow that is wider than written") is not part of the id:
 that is the box's verdict on the rule, not the rule, so both forms have one
-id and the trace says the rule was skipped. Nothing serves the trace over
-HTTP yet; `check_permission` builds none. The trace names rules, their
-principals and whether a record matched a rule's filter, so anything that
-exposes it must be admin-only. A trace also says how the policy's rules
+id and the trace says the rule was skipped. `check_permission` builds no
+trace. The trace names rules, their principals and whether a record matched
+a rule's filter, so only the operator may see it: `POST /permissions/why`
+serves it behind the admin gate (see "Asking why (owner decision A7)"). A trace also says how the policy's rules
 combined (`combining`, today always `legacy`), and it has a `require` step
 only when the policy holds a require rule: a refusal by one names that rule as
 the one deciding step, and a require the row meets is listed as passed over
@@ -1800,6 +1800,116 @@ past the file check cannot be applied in one place and refused in another.
 policy order (the first is the deciding rule), and the allow step's detail
 says how many rules' lists were combined; a `legacy` trace is unchanged.
 Schema levels are decided outside the engine and are not in the trace.
+
+## Asking why (owner decision A7)
+
+`POST /permissions/why` answers the operator's question "would this person
+be allowed this action on this collection (this row, these fields), and
+why?". The request and response are in
+[http-api-contract.md "Permissions Why"](http-api-contract.md#permissions-why);
+this is the design.
+
+**Who may ask: the operator only.** The owner's decision: a non-admin can
+never ask why something was allowed or refused, for anyone, themselves
+included. The answer names rules, the principals they are written for,
+other people's roles and whether a row matched a filter. The gate is the one
+every `/permissions/*` route uses (`_permissions_gate_error`): the admin
+token, or with `DBBASIC_ENABLE_SESSION_ADMIN_GATES` a session whose subject
+holds one of the policy's `admin_roles`. Nothing else gets in: not a user
+session or cookie, an API key, a device token, a trusted-header identity
+(even one claiming `admin`), an admin-role session while session admin gates
+are off, or any other role. There is no lesser "policy reader" role. A
+refusal is the gate's `401` (or `403` when no admin token is configured) and
+says nothing about the policy.
+
+**Who is asked about.** Either `user`, a user id read from this box's
+identity store, or `subject`, an explicit principal set.
+
+- `user` builds the subject a session of theirs would carry now: their roles
+  from `users.tsv`, their account, their own subscriptions plus an active
+  account's, and their project grants and record shares. It is read through
+  the same stat-cached reads a request uses, never through a session lookup
+  (which can end a disabled user's sessions, a write). `identity` says
+  whether that person could act at all: a disabled user, or an account that
+  is disabled, missing or conflicting, is refused before the policy is read,
+  so `usable` is false and the decision is what the policy alone would say.
+  A user linked to an identity source gets their roles from the source at
+  sign-in; the answer uses the roles this box holds and says so.
+- The `user` answer can be wider than one of the person's own credentials,
+  and says so in `caveats` (the decision is not changed to match any one
+  credential). A session created with an explicit `roles` or
+  `subscriptions` list carries only that subset (capped by the user's
+  current roles), where the answer uses all of them. A request made with an
+  API key carries the user's own subscriptions but not their account's, so
+  it may be refused a `subscription:` rule the answer allows.
+- The answer's `subject` also lists `shared_records` (collection to record
+  ids), since a `$shared_records` row filter decides on them.
+- A `user` with no row is `404 user_not_found`, not an anonymous answer:
+  explaining a typo as "anonymous is refused" would mislead. A person the
+  box has no row for (one an identity source vouches for, one not yet
+  created) is asked about with `subject`.
+- `subject` is decided as given, like `POST /permissions/check`: no grants
+  or shares are added; `{}` is an anonymous caller.
+
+**What is asked.** `action` and `collection`, and optionally `id`. With an id
+the row is read and the decision is made on it, as the record API decides a
+single row (`collection` and `record`, no `object_id`); without one it is
+the collection-level question a list asks first, whose row filter is handed
+back (a require rule then says `waits_for_record`). User objects
+(`u_<id>_<name>`) and object ids are not asked here; `POST /permissions/check`
+with `object_id` answers those with the object gate's own function.
+
+**The answer.**
+
+- `decision`: `evaluate_permission`'s, the same `_evaluate` that
+  `check_permission` runs, so it cannot differ from what the box decides
+  (`tests/test_permission_why.py` holds that as a property over random
+  policies, subjects, actions and rows, through HTTP and on the engine).
+- `decided_by` and `rule`: the deciding step and, when a rule decided, its
+  id, position and the rule as the policy holds it (the operator can read
+  the whole policy anyway). An admin role, the access mode and the owner
+  fallback decide with no rule.
+- `misses`: every rule a step consulted and passed over, with the first
+  test it failed (the trace's `MISS_REASONS`), in the engine's order. Rules
+  about other actions or collections are counted in the trace's
+  `unrelated`, not listed. Rules after the deciding one were not consulted
+  and are not listed.
+- `require`: whether the require step was reached (`consulted` is false
+  when an admin role or a deny decided first, or the policy has no require
+  rule), and each fence it looked at: `refused` (the one that decided),
+  `met` (the row is inside it), `waits_for_record`, or `not_applicable`
+  with the reason (another principal, outside its window).
+- `fields`: for each field, what the decision's rule lists say
+  (`rule_allows_field`: `allowed`, `withheld_by_name`, `not_listed`), the
+  schema level for this subject (`field_access`, the level every read and
+  write uses) with the entries that matched and how they were combined
+  (`legacy: the most restrictive`; `dron-1: hidden wins, else the highest`;
+  `default`; `unconstrained`), and the outcome: `shown`/`hidden` for a read,
+  `may_send`/`refused` for a create or update (under `legacy` the rule lists
+  do not bound writes; under `dron-1` they do), `refused` for every field of
+  a refused row. Field values are never in the answer; nor is the row. An
+  update is judged here on the stored row only, where the write path also
+  judges the row as it would be stored.
+- `trace`: `trace_to_dict`, including `field_rules` under `dron-1`.
+- `enforcement`: `enforced`, `audit` or `off`. The answer is the same with
+  enforcement off; the note then says it is what the policy would decide,
+  and that requests are being served without asking it.
+
+**What it never does.** It writes nothing (no audit entry, no ops row, no
+session or token touched) and runs no hook or handler: it does not enter the
+write path. `tests/test_permission_why.py` snapshots the data and objects
+directories around a run of questions, with reactions switched on and a
+hook declared on the collection.
+
+**A policy it cannot read.** Like other admin reads that need the policy, an
+unreadable or invalid policy file answers the operator `503
+permission_policy_unavailable` with `error_detail`; there is nothing to
+explain, and it is not decided against the default policy. A stored
+`"combining": "dron-1"` policy is refused the same way, as everywhere.
+
+**MCP.** The MCP catalog (`object_mcp.TOOLS`) has no permission tools, so
+none was added. A tool would be routed through this endpoint with the
+caller's own credentials and get the same gate.
 
 ## Pointing at a record you may not act on
 
