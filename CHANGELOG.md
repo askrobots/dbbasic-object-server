@@ -145,6 +145,49 @@ from the set-aside keeps a copy of the collections it is about to replace.
 Installing a package on a fenced box is refused before anything is written.
 (5f671c2, 5b975bb, 38984e8, 3b0f778, 92b42f1, 4ebaeaa)
 
+### An old primary that cannot be fenced says so
+
+A primary with followers (active replication keys) but no
+`DBBASIC_REPLICATION_PEERS` has nothing that can fence it: brought back
+after a promotion with its old settings, it would take writes as a second
+primary. It now warns at every start with a banner naming the risk and the
+settings to add, shows `no_peers_warning` on `GET /admin/replication`, raises
+an attention item and logs an ops event. It still takes writes, because a
+healthy restart looks the same. Set `DBBASIC_REPLICATION_NO_PEERS_OK=true` on
+a box you fence by hand; revoked keys do not count. (95687b1, fbe3db2,
+41d08f2)
+
+The same warning now covers peers that are configured but cannot be asked:
+a key file that cannot be read, a peer that cannot be reached, a `401` or an
+answer that is not a status. The box still does not fence itself on that
+(it cannot tell a dead peer from a partition), but it names the peer and
+what failed until a probe works again. (1df7e10, 05b3a64, f38d682, c2f8838)
+
+`GET /admin/replication` and `python -m object_replication status` now show
+the peer probe: whether it is configured, its peers, when it last ran (in
+the daemon or the server) and what it found (`answered`, `fenced`,
+`unreachable`, `key_unreadable`, `auth_refused`, `refused`). The daemon
+prints the warning as a banner each time it changes. (55a5315, f189591,
+a17e2db)
+
+A peer that answers as the primary of a newer epoch but cannot fence the
+box (no starting seq, or a refused fence) used to leave it taking writes in
+silence. Now that box refuses replicated writes (`409 newer_primary_seen`,
+naming the peer and epoch), stops reactions and raises an urgent item,
+until it is fenced or a person runs `python -m object_replication
+confirm-primary --base-dir <data dir> --yes`. Only that answer holds
+writes: an unreachable peer, a refused key or an equal or lower epoch never
+does. A probe that has stopped running (its record is too old, missing or
+unreadable) now warns too: the daemon may be down. (c00ae03, 1493e86,
+062697e, 7708657)
+
+While that hold lasts, nothing can move the box's epoch or its replicated
+data: a restore is refused before it changes a file (it used to go through,
+remove rows and move the epoch past the new primary's, whose probe then
+fenced itself), and so are epoch markers and leaving replication.
+`confirm-primary` now says the lasting fix is the peer setting, since the
+next probe holds again. (ff24a00, f1a919a, 8f507f4, 4517a0b)
+
 ### Large seeds copy at full speed, and wrong floors can no longer hide a set-aside
 
 A follower copying one large write (a 50,000-row seed is one write) slowed

@@ -3479,6 +3479,12 @@ server keeps to as it does this:
   `release-reactions --set-aside-checked` (CLI only; there is no route). The
   item goes when the hold does: on release, or when the box is fenced or
   rejoins.
+- Before the old primary is started again, give it `DBBASIC_REPLICATION_PEERS`
+  naming the new primary (and `DBBASIC_REPLICATION_PEER_KEY_FILE`), or fence it
+  by hand first: started with its old environment, nothing asks it to stand
+  down and it takes writes as a second primary. It says so at start (a
+  `replication WARNING` banner), on `GET /admin/replication`
+  (`no_peers_warning`) and with an attention item.
 
 Promotion sets the reaction cursors (change dispatch, notify) past every
 change the box copied, and moves scheduled tasks on from now (an overdue
@@ -3562,10 +3568,75 @@ then every interval), whether one is the primary of a higher epoch:
 | `DBBASIC_REPLICATION_PROBE_SECONDS` | seconds between the daemon's probes (default 15) |
 
 A peer that cannot be reached is the partition case: the box goes on as
-primary. Every outcome is an ops event under `replication`; a fenced box
+primary (a probe cannot fence what it cannot ask). It is not silent: a
+primary with active replication keys whose probe cannot run (key file
+unreadable or not owner-only, a peer unreachable, `401`, an answer that is
+not a status) gives the same warning as one with no peers (below), naming
+the peer and what failed, until a probe works again. So does a probe that
+has stopped: no record newer than three probe intervals (or none at all
+once the process has run that long), or a record that cannot be read; the
+daemon may be down.
+
+**A newer primary that cannot fence this box holds its writes.** A
+configured peer that answers (`200`, over the URL and TLS identity the
+operator configured, to this box's key) that it is the primary of a higher
+epoch, but gives no `epoch_started_after_seq`, or whose fence is refused, is
+certain evidence of a second primary. This is the one probe outcome that
+fails closed: `replication/state.json` records `newer_primary_seen`, every
+journalled write is refused with `409` (`code: "newer_primary_seen"`,
+`primary` and `epoch` naming the peer), reactions stop, and the warning and
+attention item say why. Nothing else may move the box's epoch or its
+replicated data either: a restore (refused before it changes a file, the
+HTTP route with `409 newer_primary_seen`), an epoch marker, or leaving
+replication. It ends when the box is fenced (by hand, or by a
+later probe that can fence it) or when a person who knows this box is the
+primary runs `python -m object_replication confirm-primary --base-dir <data
+dir> --yes`. That lasts only until the next probe while the peer
+still answers as a newer primary: the lasting fix is to remove or correct it
+in `DBBASIC_REPLICATION_PEERS` (or to fence this box, if the peer is right). A peer at the same or a lower epoch, one that cannot be reached,
+and one that refuses the key never hold writes. The answer is trusted as far
+as a fence is: anyone who could forge it could already fence the box.
+
+The probe runs in the daemon; each run is recorded in
+`replication/probe.json`, so the server shows it too. `GET
+/admin/replication` on a primary or fenced box, and `python -m
+object_replication status --base-dir <data dir>`, include:
+
+```json
+"probe": {"configured": true, "peers": ["https://new.example"],
+          "interval_seconds": 15, "last_run_at": "2026-12-05T22:06:05Z",
+          "last_result": "unreachable",
+          "last_peers": {"https://new.example": {"outcome": "unreachable",
+                         "role": null, "epoch": null, "detail": "..."}},
+          "problem": "https://new.example: unreachable (...)"}
+```
+
+`last_result` is the worst of the peers' outcomes: `fenced`,
+`newer_primary` (writes held, above), `key_unreadable`, `auth_refused`
+(`401`/`403`), `unreachable`, `refused` (an answer that is not a status),
+`split_primary` (a primary of the same epoch) or `answered`; `null` when no
+probe has run. A peer's `role` is shown only when it is a known role and its
+`epoch` only when it is a whole number; `problem` also says when the probe
+has stopped running.
+`configured: false` means no `DBBASIC_REPLICATION_PEERS`. `status` also
+prints `unfenceable_warning`. The daemon prints the warning as a banner on
+stderr each time it changes. Every outcome is an ops event under `replication`; a fenced box
 holds an urgent attention item until it rejoins. A fenced box also refuses package
 installs, and so does a box whose `replication/state.json` cannot be read
 (whether it is fenced cannot be told).
+
+**A primary with followers and no peers.** A primary that has active
+replication keys but no `DBBASIC_REPLICATION_PEERS` cannot be fenced by
+anything, so it warns: a banner at every start naming the risk and the
+settings, `no_peers_warning` on `GET /admin/replication` (null when it does
+not hold), an urgent attention item (`replication_no_peers`, kept by the
+daemon) and one `no_peers` ops event per process. It still takes writes: it
+cannot tell a restart after a promotion from a healthy restart with a
+follower that is down, and refusing every such start would be an outage.
+Revoked keys do not count, so a box that once tried replication is quiet. A
+box that is fenced by hand on purpose sets
+`DBBASIC_REPLICATION_NO_PEERS_OK=true`. That setting does not silence a probe that
+is configured but cannot run.
 
 Answers (admin token, `POST`, same-origin only; any other method is `405`):
 
@@ -3587,6 +3658,7 @@ the follower was storing when it stopped cannot be checked; `force` promotes
 anyway), `primary_elsewhere`, `split_batch` (a write the follower stored
 only part of could not be undone), `busy`, `set_aside_not_exact`,
 `not_fenced`, `floors_differ`, `replication_state`; a malformed body is `400`.
+A write to a box holding for a newer primary is `409` `newer_primary_seen`.
 
 ## Collections
 

@@ -152,6 +152,21 @@ class NotPrimaryError(ReplicationError):
     """The box is not the primary (fenced or a follower): no write is taken."""
 
 
+class NewerPrimarySeenError(NotPrimaryError):
+    """A configured peer answered that it is the primary of a higher epoch,
+    but could not fence this box: no journalled write until a person fences
+    it or confirms it is the primary (state.json ``newer_primary_seen``)."""
+
+    def __init__(self, seen: Mapping[str, Any]) -> None:
+        self.peer = str(seen.get("peer") or "")
+        self.epoch = seen.get("epoch")
+        super().__init__(
+            f"{self.peer} answered that it is the primary of epoch {self.epoch}, above this "
+            "box's: no write until this box is fenced (python -m object_replication fence) or "
+            "a person confirms it is the primary (python -m object_replication confirm-primary "
+            "--yes)")
+
+
 class JournalCorruptError(ReplicationError):
     """The journal or its state file does not say what it must. Writes to a
     replicated collection are refused until a person looks (fail closed)."""
@@ -1187,6 +1202,7 @@ def _append_locked(base_dir: Path | str, view: _View,
             f"this box is {state['role']} (epoch {state['epoch']}); it takes no writes to "
             "replicated collections"
         )
+    _refuse_if_held(state)  # entries and markers alike
     if items and promotion_incomplete(state):
         # A promotion that stopped before its reaction cursors were set: no
         # write until `promote`, run again, finishes it (the marker alone,
@@ -1317,6 +1333,7 @@ def bump_epoch(base_dir: Path | str, reason: str, *,
         assert state is not None
         if state["role"] != ROLE_PRIMARY:
             raise NotPrimaryError(f"this box is {state['role']}; it does not start epochs")
+        _refuse_if_held(state)
         # A marker an earlier bump lost goes in first.
         _append_locked(base_dir, view, [])
         new_state = dict(state)
@@ -1346,6 +1363,7 @@ def leave_to_primary(base_dir: Path | str) -> dict[str, Any]:
         state = _load_state(base_dir, view, create=False)
         if state is None:
             raise ReplicationError("there is no replication state to leave")
+        _refuse_if_held(state)
         new_state = {key: value for key, value in state.items()
                      if key not in ("primary", "fenced_by")}
         new_state.update(role=ROLE_PRIMARY, primary=None)
@@ -1560,9 +1578,69 @@ def fence_state(base_dir: Path | str, fenced_by: Mapping[str, Any]) -> tuple[dic
         new_state = {**state, "role": ROLE_FENCED, "fenced_by": dict(fenced_by),
                      "set_aside": {"pending": True}}
         new_state.pop("promotion", None)
+        new_state.pop("newer_primary_seen", None)  # the fence is what it waited for
         _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
         view.state_sig = None
         return dict(new_state), True
+
+
+def _refuse_if_held(state: Mapping[str, Any]) -> None:
+    """While a newer primary's answer holds this box (newer_primary_seen),
+    nothing may move its epoch or its replicated data: an entry, a marker,
+    an epoch bump (a restore's, any caller's), leaving replication. Otherwise
+    its epoch could pass the new primary's, whose probe would then fence
+    itself. Every journal writer that can do either calls this under the
+    journal lock."""
+    seen = state.get("newer_primary_seen")
+    if isinstance(seen, dict):
+        raise NewerPrimarySeenError(seen)
+
+
+def held_for_newer_primary(state: Mapping[str, Any] | None) -> bool:
+    return bool(state) and isinstance(state.get("newer_primary_seen"), dict)
+
+
+def hold_for_newer_primary(base_dir: Path | str, seen: Mapping[str, Any]) -> bool:
+    """A primary hears from a configured peer that it is the primary of a
+    higher epoch, and cannot be fenced by it: state.json records it
+    (``newer_primary_seen``) and append() refuses every journalled write
+    (NewerPrimarySeenError) until fence_state or clear_newer_primary. True
+    when it was recorded now. Only on a primary, only for a higher epoch."""
+    epoch = seen.get("epoch")
+    if isinstance(epoch, bool) or not isinstance(epoch, int):
+        raise ValueError("a newer primary needs its epoch")
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=True)
+        assert state is not None
+        if state["role"] != ROLE_PRIMARY or epoch <= int(state["epoch"]):
+            return False
+        known = state.get("newer_primary_seen")
+        if isinstance(known, dict) and int(known.get("epoch") or 0) >= epoch:
+            return False
+        new_state = {**state, "newer_primary_seen": dict(seen)}
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return True
+
+
+def clear_newer_primary(base_dir: Path | str) -> dict[str, Any] | None:
+    """A person confirms this box is the primary: the hold is dropped.
+    Returns what was recorded (None when nothing was)."""
+    view = _view(base_dir)
+    with _reporting(base_dir), _journal_lock(base_dir):
+        _sync(base_dir, view)
+        state = _load_state(base_dir, view, create=True)
+        assert state is not None
+        seen = state.get("newer_primary_seen")
+        if seen is None:
+            return None
+        new_state = dict(state)
+        new_state.pop("newer_primary_seen", None)
+        _write_json_atomic(replication_dir(base_dir) / STATE_FILE, new_state)
+        view.state_sig = None
+        return seen if isinstance(seen, dict) else {}
 
 
 def fenced_tail(base_dir: Path | str, after_seq: int) -> dict[str, Any]:

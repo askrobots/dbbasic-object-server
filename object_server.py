@@ -7090,7 +7090,7 @@ async def _handle_package_restore(
         return
     if _replication_not_primary_here():
         # A fenced box (state.json is not the primary's): the same, before anything is read.
-        await _send_json(send, _not_primary_refusal(object_replication_journal.NotPrimaryError(
+        await _send_json(send, _not_primary_refusal(_held_or_not_primary(
             "This box is not the primary; restore on the primary"))[1], status=409)
         return
 
@@ -12841,6 +12841,9 @@ def _not_primary_refusal(exc: Exception) -> tuple[int, dict[str, Any]]:
     if isinstance(exc, object_replication.FollowerReadOnlyError):
         return 409, {"status": "error", "error": str(exc), "code": "follower_read_only",
                      "collection": exc.stream, "primary": exc.primary}
+    if isinstance(exc, object_replication_journal.NewerPrimarySeenError):
+        return 409, {"status": "error", "error": str(exc), "code": "newer_primary_seen",
+                     "primary": exc.peer, "epoch": exc.epoch}
     primary = None
     role = None
     try:
@@ -12855,12 +12858,25 @@ def _not_primary_refusal(exc: Exception) -> tuple[int, dict[str, Any]]:
                  "role": role, "primary": primary}
 
 
+def _held_or_not_primary(message: str) -> Exception:
+    """The refusal for a box that is not the primary here: the newer
+    primary's hold when that is why (409 newer_primary_seen)."""
+    try:
+        state = object_replication_journal.read_state(_data_dir()) or {}
+        if object_replication_journal.held_for_newer_primary(state):
+            return object_replication_journal.NewerPrimarySeenError(state["newer_primary_seen"])
+    except Exception:  # noqa: BLE001 - the plain refusal stands
+        pass
+    return object_replication_journal.NotPrimaryError(message)
+
+
 def _replication_not_primary_here() -> bool:
     """Replication is on and state.json says this box is not the primary
     (fenced, or a follower whose environment does not say so)."""
     if not object_replication_journal.enabled():
         return False
-    return object_replication.stored_role(_data_dir()) not in (None, "primary")
+    return (object_replication.stored_role(_data_dir()) not in (None, "primary")
+            or object_replication.held_for_newer_primary(_data_dir()))
 
 
 def _follower_refusal(what: str) -> dict[str, Any]:
@@ -20577,12 +20593,14 @@ def _check_replication_peers() -> str | None:
         print(f"[dbbasic] ERROR: {refusal}", file=sys.stderr)
         return refusal
     if peers is None:
+        _warn_if_unfenceable()
         return None
     try:
         result = object_replication.probe_peers(_data_dir())
     except Exception as exc:  # noqa: BLE001 - a probe that fails is the partition case
         print(f"[dbbasic] replication: the startup peer probe failed ({exc})", file=sys.stderr)
         return None
+    _warn_if_unfenceable()
     if result.get("fenced"):
         print(f"[dbbasic] replication: FENCED at startup by {result['fenced_by'].get('primary')} "
               f"(epoch {result['fenced_by'].get('epoch')}); this box takes no writes",
@@ -20590,6 +20608,16 @@ def _check_replication_peers() -> str | None:
     elif result.get("probed"):
         print(f"[dbbasic] replication: peer probe: {result.get('peers')}", file=sys.stderr)
     return None
+
+
+def _warn_if_unfenceable() -> None:
+    """A primary with followers that nothing can fence (no peers, or a peer
+    probe that cannot run): a banner, an attention item, an ops event."""
+    warning = object_replication.sync_no_peers_attention(_data_dir(), log=True)
+    if warning is not None:
+        _LOG.warning(warning)
+        print(f"[dbbasic] {'!' * 72}\n[dbbasic] replication WARNING: {warning}\n"
+              f"[dbbasic] {'!' * 72}", file=sys.stderr)
 
 
 def _replication_settle_at_startup() -> None:
