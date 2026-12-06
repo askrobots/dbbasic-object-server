@@ -64,7 +64,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_object_logs",
-        "description": "Read one object's recent log entries",
+        "description": "Read one object's most recent log entries (the newest `limit`, oldest to newest)",
         "inputSchema": {
             "type": "object",
             "properties": {"object_id": _OBJECT_ID_ARG, "limit": _LIMIT_ARG},
@@ -450,7 +450,9 @@ def tool_route(name: str, arguments: Mapping[str, Any]) -> tuple[str, str, str, 
     if name == "get_object_state":
         return ("GET", _object_path(args), "state=true", b"")
     if name == "get_object_logs":
-        return ("GET", _object_path(args), f"logs=true&limit={_limit(args)}", b"")
+        # Recent entries: the newest `limit`, oldest to newest. The default
+        # oldest-first read would show the start of a long log, not its end.
+        return ("GET", _object_path(args), f"logs=true&tail={_limit(args)}", b"")
     if name == "get_object_metadata":
         return ("GET", _object_path(args), "metadata=true", b"")
     if name == "get_object_changes":

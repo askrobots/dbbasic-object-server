@@ -73,7 +73,7 @@ def test_get_object_logs_filters_by_level_and_limit(tmp_path):
     ]
 
 
-def test_get_object_logs_reads_current_then_rotated_files(tmp_path):
+def test_get_object_logs_reads_rotated_files_oldest_first_then_current(tmp_path):
     log_dir = tmp_path / "data" / "logs" / "basics_counter"
     write_log(
         log_dir / "log.tsv",
@@ -93,7 +93,7 @@ def test_get_object_logs_reads_current_then_rotated_files(tmp_path):
 
     logs = object_logs.get_object_logs("basics_counter", base_dir=tmp_path / "data")
 
-    assert [entry["entry_id"] for entry in logs] == ["current", "old1", "old2"]
+    assert [entry["entry_id"] for entry in logs] == ["old1", "old2", "current"]
 
 
 def test_get_object_logs_reads_compressed_rotated_files(tmp_path):
@@ -112,7 +112,7 @@ def test_get_object_logs_reads_compressed_rotated_files(tmp_path):
 
     logs = object_logs.get_object_logs("basics_counter", base_dir=tmp_path / "data")
 
-    assert [entry["entry_id"] for entry in logs] == ["current", "old1"]
+    assert [entry["entry_id"] for entry in logs] == ["old1", "current"]
 
 
 def test_append_object_log_creates_tsv_entry(tmp_path):
@@ -213,8 +213,8 @@ def test_append_object_log_rotates_and_compresses_large_current_log(tmp_path):
     assert "old message" in compressed_text
 
     logs = object_logs.get_object_logs("basics_counter", base_dir=tmp_path / "data")
-    assert [row["entry_id"] for row in logs] == [entry["entry_id"], "old"]
-    assert logs[0]["message"] == "new message"
+    assert [row["entry_id"] for row in logs] == ["old", entry["entry_id"]]
+    assert logs[1]["message"] == "new message"
 
 
 def test_append_object_log_can_rotate_without_compression(tmp_path):
