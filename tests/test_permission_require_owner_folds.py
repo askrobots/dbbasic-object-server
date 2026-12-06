@@ -138,6 +138,8 @@ def test_a_managers_role_only_invoice_run_bills_only_rows_inside_their_require(m
     assert response.status == 200, response.body[:300]
     body = _json(response)
     assert (body["invoiced"], body["entries_billed"], body["time_cents"]) == (1, 1, 15000)
+    # left out before claiming, not refused mid-claim (which stops the run)
+    assert "warning" not in body, body
     assert site.row("time_logs", "t-ok")["status"] == "billed"
     fenced = site.row("time_logs", "t-fenced")
     assert (fenced["status"], fenced.get("invoice_id") or "") == ("approved", "")
