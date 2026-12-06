@@ -102,9 +102,22 @@ checked here mechanically, whatever the reason's wording:
    ``access.refuse_if_fenced`` on that collection. ``GATE_FUNCTIONS`` names
    the gates found in review; none of them, nor a function of its file it
    calls, may fence a read, and each must refuse.
+5b. SHARED COUNT. A read whose rows only decide a yes/no about a shared
+   resource (a promotion's use cap, a pickup window's places) carries
+   ``# access: shared count (unfenced; never refuses; none of its rows is
+   returned)``: not fenced, no ``refuse_if_fenced`` on it in its function,
+   and (best effort) no name holding its rows in what that function
+   returns. ``SHARED_COUNT_FUNCTIONS`` names them; none of them, nor a
+   function of its file it calls, refuses.
 6. CLAIM CLEAR. An update under ``# access: claim clear (same row and field
    this request claimed)`` writes literal fields that the same file writes
    to that collection with a row check (the claim it undoes or settles).
+6b. ROLLBACK OF THIS REQUEST'S OWN WRITE. A create or update under ``#
+   access: rollback of this request's own write: <name>`` needs no row
+   check. It is made in an ``except`` handler; its row (an update's id, a
+   create's data) is made from <name>; and before that ``try`` its function
+   wrote <name>: the data of a create/update of the same collection with a
+   row check, or the result of such a write or of ``append_debit``.
 7. (rule 3's delete clause, above).
 8. NO SWALLOWING. A fence, require check or row check (directly, or through
    a function of the same file that makes one) inside a ``try`` whose broad
@@ -213,6 +226,20 @@ MIN_REASON_WORDS = 2
 # this reason, reads every row, and refuses when the caller's require rules
 # hide a relevant one (Access.refuse_if_fenced in the same function).
 GATE_EVIDENCE = "gate evidence (unfenced; refuses if any row is fenced)"
+# Rule 5b: a read whose rows only decide a yes/no about a SHARED resource
+# (a promotion's use cap, a pickup window's places) for the caller: nothing
+# of it is shown, copied or credited. It reads every row and never refuses:
+# refusing would hand any "own rows" require a storefront-wide denial of
+# service (third closing check, 2026-12-06). The guard checks it is not
+# fenced, its function does not refuse on it, and its rows are not returned.
+SHARED_COUNT = "shared count (unfenced; never refuses; none of its rows is returned)"
+# Rule 6b: a compensating write that undoes this request's own earlier write
+# (the void of a header it created, the reversal of a debit it made) needs no
+# row check: a refusal would leave the forward write standing. It names the
+# forward write's row: "# access: rollback of this request's own write: <name>".
+ROLLBACK_OWN_RE = re.compile(r"^rollback of this request's own write:\s*(?P<name>[A-Za-z_]\w*)\s*$")
+ROLLBACK_FORWARD = frozenset({"create_collection_record", "update_collection_record",
+                              "append_debit"})
 # Rule 6: a system write that undoes or settles the very row and field this
 # request claimed (a claim marker, a spent approval) needs no row check of
 # its own; the guard checks the claim it undoes.
@@ -555,6 +582,116 @@ def _gate_evidence_problem(site, scan: _Scan) -> str | None:
     return None
 
 
+def _names_outside_calls(node: ast.AST) -> set[str]:
+    """Names a return expression hands back as they are: inside a literal, a
+    comprehension or a subscript, but not as the argument of a call (a call
+    makes something else of them, e.g. a count). Best effort."""
+    found: set[str] = set()
+    todo = [node]
+    while todo:
+        current = todo.pop()
+        if isinstance(current, ast.Call):
+            continue
+        if isinstance(current, ast.Name):
+            found.add(current.id)
+        todo.extend(ast.iter_child_nodes(current))
+    return found
+
+
+def _shared_count_problem(site, scan: _Scan) -> str | None:
+    """Rule 5b: a shared count reads every row (no fence), never refuses on
+    the collection, and its rows do not flow into what its function returns."""
+    if site["writes"]:
+        return "a shared count is a read; a write needs its own reason"
+    wrapped = site["wrapped_in"]
+    if (isinstance(wrapped, ast.Call) and isinstance(wrapped.func, ast.Attribute)
+            and wrapped.func.attr in ("fenced", "fenced_row") and scan._is_access(wrapped.func.value)):
+        return ("a shared count is read whole: a fenced read lets a require rule shrink the "
+                "count and hand a capped resource out twice")
+    if not site["enclosing"]:
+        return "a shared count must be read inside a function"
+    top = site["enclosing"][-1]
+    for call in _access_calls(scan, top, {"refuse_if_fenced"}):
+        key, literal = _collection_key(call.args[0] if call.args else None, scan.constants)
+        if not literal or key == site["key"]:
+            return (f"{top.name} refuses on {site['key']!r}: a shared count never refuses (a "
+                    f"refusal lets any 'own rows' require close the resource to everyone)")
+    # Which names in the top-level function hold the read's rows: assigned
+    # from an expression containing the read, or from a call to a nested
+    # function that makes it.
+    holders = {node.name for node in ast.walk(top)
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not top
+               and any(inner is site["call"] for inner in ast.walk(node))}
+    tainted: set[str] = set()
+    for node in ast.walk(top):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            continue
+        carries = any(inner is site["call"] or (
+            isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+            and inner.func.id in holders) for inner in ast.walk(node.value))
+        if carries:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            tainted |= {name.id for target in targets for name in ast.walk(target)
+                        if isinstance(name, ast.Name)}
+    returns = [node for node in ast.walk(top) if isinstance(node, ast.Return)
+               and node.value is not None
+               and not any(node in ast.walk(inner) for inner in ast.walk(top)
+                           if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                 ast.Lambda)) and inner is not top)]
+    for node in returns:
+        if any(inner is site["call"] for inner in ast.walk(node.value)):
+            return f"{top.name} returns the rows of its shared count"
+        leaked = _names_outside_calls(node.value) & tainted
+        if leaked:
+            return (f"{top.name} returns {sorted(leaked)} (line {node.lineno}), the rows of its "
+                    f"shared count: only a yes/no or a count may leave it")
+    return None
+
+
+def _rollback_own_problem(site, scan: _Scan, name: str) -> str | None:
+    """Rule 6b: a write that undoes this request's own earlier write, made in
+    an ``except`` of its function, naming the forward write's row: the data
+    a judged create/update of the same collection wrote, or the result of a
+    forward write (append_debit) the rollback's own data is made from."""
+    call = site["call"]
+    if site["function"] not in FENCED_WRITES or call is None or len(call.args) < 2:
+        return "a rollback of this request's own write is a create or update call"
+    if not site["enclosing"]:
+        return "a rollback must be inside the function that made the forward write"
+    function = site["enclosing"][0]
+    handler_try = next((node for node in ast.walk(function) if isinstance(node, ast.Try)
+                        and any(call in ast.walk(handler) for handler in node.handlers)), None)
+    if handler_try is None:
+        return "a rollback undoes a write that failed after it: make it in an except handler"
+    named_in = call.args[1] if site["function"] == "update_collection_record" else (
+        call.args[1] if len(call.args) > 1 else None)
+    if not any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(named_in)):
+        what = "row id" if site["function"] == "update_collection_record" else "row"
+        return f"the rollback's {what} is not made from {name!r}"
+    for node in ast.walk(function):
+        if getattr(node, "lineno", handler_try.lineno) >= handler_try.lineno:
+            continue
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in FENCED_WRITES and len(node.args) > 1
+                and isinstance(node.args[1], ast.Name) and node.args[1].id == name
+                and _collection_key(node.args[0], scan.constants)[0] == site["key"]
+                and scan._row_check_key(node) == site["key"]):
+            return None
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr in ROLLBACK_FORWARD
+                and (node.value.func.attr != "append_debit" or site["key"] == "wallet_entries")
+                and (node.value.func.attr == "append_debit" or (
+                    node.value.args and _collection_key(node.value.args[0], scan.constants)[0]
+                    == site["key"] and scan._row_check_key(node.value) == site["key"]))
+                and any(isinstance(target, ast.Name) and target.id == name
+                        for target in node.targets)):
+            return None
+    return (f"no forward write of {name!r} before this try in {function.name}: a rollback "
+            f"undoes a write this request made (a judged write of the same collection, or the "
+            f"result of {sorted(ROLLBACK_FORWARD)})")
+
+
 def _claim_clear_problem(site, scan: _Scan) -> str | None:
     """Rule 6: an update of a literal collection, with a literal set of
     fields, that this file also writes WITH a row check (the claim)."""
@@ -632,6 +769,10 @@ def _fence_problem(site, scan: _Scan, *, exempt_reason: str | None) -> str | Non
         return None
     if exempt_reason is not None and exempt_reason.startswith(GATE_EVIDENCE):
         return _gate_evidence_problem(site, scan)
+    if exempt_reason is not None and exempt_reason.startswith(SHARED_COUNT):
+        return _shared_count_problem(site, scan)
+    if exempt_reason is not None and ROLLBACK_OWN_RE.match(exempt_reason):
+        return _rollback_own_problem(site, scan, ROLLBACK_OWN_RE.match(exempt_reason).group("name"))
     if exempt_reason is not None and exempt_reason.startswith(CLAIM_CLEAR):
         if site["function"] == "get_collection_record":
             return None   # the claim's own row, read to clear it; nothing of it is used
@@ -789,9 +930,8 @@ GATE_FUNCTIONS = {
         "_credit_ceiling", "_already_refunded", "_already_replaced", "_already_credited",
         "_dispute_currency"),
     "packages/app-shipping/objects/action/create_shipment.py": ("_remaining_by_line",),
-    "packages/app-shop/objects/action/checkout.py": ("_lapsed_holds", "_count_the_slot",
+    "packages/app-shop/objects/action/checkout.py": ("_count_the_slot",
                                                      "_record_notify_interest"),
-    "packages/app-pickup/objects/action/pickup_slots.py": ("_lapsed_holds",),
     "packages/app-counter/objects/action/counter_correct.py": ("_evidence",),
     "packages/app-counter/objects/action/counter_void.py": ("_evidence",),
     "packages/app-counter/objects/action/counter_remake.py": ("_moved_for",),
@@ -800,6 +940,18 @@ GATE_FUNCTIONS = {
     "packages/app-orders/objects/action/dropship_order.py": ("_moves_against",),
     "packages/app-payments/objects/action/stripe_checkout.py": ("_open_balance_cents",),
     "packages/app-banking/objects/action/record_count.py": ("_book_state",),
+    "packages/app-invoices/objects/action/generate_tm_invoice.py": ("_claim_number",),
+    "packages/app-runner/objects/action/run_template.py": ("_wallet_for",),
+}
+
+# Functions whose only answer about their evidence is a yes/no on a SHARED
+# resource (rule 5b; decided in the third closing check, 2026-12-06): each
+# makes a shared-count read, and neither it nor a function of its file it
+# calls refuses on fenced rows.
+SHARED_COUNT_FUNCTIONS = {
+    "packages/app-promotions/objects/action/check_promotion.py": ("POST",),
+    "packages/app-shop/objects/action/checkout.py": ("_promotion_gate", "_lapsed_holds"),
+    "packages/app-pickup/objects/action/pickup_slots.py": ("_lapsed_holds",),
 }
 
 
@@ -833,6 +985,41 @@ def _gate_function_problems(path: Path, names) -> list[str]:
 def test_gates_read_their_evidence_whole_and_refuse_when_it_is_fenced():
     problems = [problem for rel, names in GATE_FUNCTIONS.items()
                 for problem in _gate_function_problems(ROOT / rel, names)]
+    assert not problems, "\n".join(problems)
+
+
+def _shared_count_function_problems(path: Path, names) -> list[str]:
+    scan = _Scan(path)
+    functions = {node.name: node for node in ast.walk(scan.tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    problems = []
+    for name in names:
+        if name not in functions:
+            problems.append(f"{_rel(path)}: no function {name}")
+            continue
+        reach, todo = set(), [name]
+        while todo:
+            current = todo.pop()
+            if current in reach or current not in functions:
+                continue
+            reach.add(current)
+            todo += [call.func.id for call in ast.walk(functions[current])
+                     if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)]
+        refusing = [call for current in sorted(reach)
+                    for call in _access_calls(scan, functions[current], {"refuse_if_fenced"})]
+        if refusing:
+            problems.append(f"{_rel(path)}:{refusing[0].lineno} {name} refuses on fenced rows: "
+                            f"a shared count never refuses")
+        marked = [site for site in scan.sites if functions[name] in site["enclosing"]
+                  and (scan.exemption(site) or "").startswith(SHARED_COUNT)]
+        if not marked:
+            problems.append(f"{_rel(path)}: {name} makes no shared-count read")
+    return problems
+
+
+def test_shared_counts_read_whole_and_never_refuse():
+    problems = [problem for rel, names in SHARED_COUNT_FUNCTIONS.items()
+                for problem in _shared_count_function_problems(ROOT / rel, names)]
     assert not problems, "\n".join(problems)
 
 
@@ -1160,6 +1347,73 @@ def test_gate_evidence_is_read_whole_and_its_function_refuses(tmp_path):
         "    rows = object_records.read_collection_records('orders', base_dir=base)\n"
         "    access.refuse_if_fenced('invoices', rows)\n"))
     assert _fence_problems(scan) == [(9, "refunds"), (13, "payments"), (16, "orders")]
+
+
+def test_a_shared_count_is_read_whole_never_refuses_and_is_not_returned(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def capped(base, access, promo):\n"
+        "    # access: shared count (unfenced; never refuses; none of its rows is returned)\n"
+        "    used = object_records.read_collection_records('promotion_redemptions', base_dir=base)\n"
+        "    return {'ok': len(used) < 3}\n"
+        "def nested(base, access):\n"
+        "    def rows(c):\n"
+        "        # access: shared count (unfenced; never refuses; none of its rows is returned)\n"
+        "        return object_records.read_collection_records(c, base_dir=base)\n"
+        "    orders = rows('orders')\n"
+        "    return count(orders)\n"
+        "def fenced(base, access):\n"
+        "    # access: shared count (unfenced; never refuses; none of its rows is returned)\n"
+        "    return len(access.fenced('orders', object_records.read_collection_records('orders', base_dir=base)))\n"
+        "def refusing(base, access):\n"
+        "    # access: shared count (unfenced; never refuses; none of its rows is returned)\n"
+        "    used = object_records.read_collection_records('payments', base_dir=base)\n"
+        "    access.refuse_if_fenced('payments', used)\n"
+        "    return len(used)\n"
+        "def leaking(base, access):\n"
+        "    # access: shared count (unfenced; never refuses; none of its rows is returned)\n"
+        "    used = object_records.read_collection_records('invoices', base_dir=base)\n"
+        "    return {'ok': True, 'used': [row['id'] for row in used]}\n"
+        "def leaking_through_a_helper(base, access):\n"
+        "    def rows(c):\n"
+        "        # access: shared count (unfenced; never refuses; none of its rows is returned)\n"
+        "        return object_records.read_collection_records(c, base_dir=base)\n"
+        "    held = rows('pickup_slots')\n"
+        "    return held\n"))
+    assert _fence_problems(scan) == [(14, "orders"), (17, "payments"), (22, "invoices"),
+                                     (27, "c")]
+
+
+def test_a_rollback_of_this_requests_own_write_names_the_row_it_undoes(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records, object_wallet\n"
+        "def credit_note(base, access, header, line):\n"
+        "    # access: system write after access check above (the bill read through Access)\n"
+        "    object_records.create_collection_record('invoices', header, base_dir=base,\n"
+        "        row_check=access.row_check('create', 'invoices'))\n"
+        "    try:\n"
+        "        add(line)\n"
+        "    except Exception:\n"
+        "        # access: rollback of this request's own write: header\n"
+        "        object_records.update_collection_record('invoices', header['id'], {'status': 'void'}, base_dir=base)\n"
+        "        # access: rollback of this request's own write: other\n"
+        "        object_records.update_collection_record('invoices', other['id'], {'status': 'void'}, base_dir=base)\n"
+        "        # access: rollback of this request's own write: header\n"
+        "        object_records.update_collection_record('orders', header['id'], {'status': 'void'}, base_dir=base)\n"
+        "        raise\n"
+        "    # access: rollback of this request's own write: header\n"
+        "    object_records.update_collection_record('invoices', header['id'], {'status': 'void'}, base_dir=base)\n"
+        "def spend(base, access, wallet_id):\n"
+        "    stored = object_wallet.append_debit(wallet_id, None, base_dir=base)\n"
+        "    try:\n"
+        "        pay()\n"
+        "    except Exception:\n"
+        "        # access: rollback of this request's own write: stored\n"
+        "        object_records.create_collection_record('wallet_entries', {'amount_minor': -stored['amount_minor']}, base_dir=base)\n"
+        "        # access: rollback of this request's own write: stored\n"
+        "        object_records.create_collection_record('payments', {'amount_minor': -stored['amount_minor']}, base_dir=base)\n"))
+    assert _fence_problems(scan) == [(12, "invoices"), (14, "orders"), (17, "invoices"),
+                                     (26, "payments")]
 
 
 def test_a_claim_clear_must_undo_a_claim_this_file_writes_with_a_row_check(tmp_path):
