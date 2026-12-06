@@ -145,6 +145,13 @@ from the set-aside keeps a copy of the collections it is about to replace.
 Installing a package on a fenced box is refused before anything is written.
 (5f671c2, 5b975bb, 38984e8, 3b0f778, 92b42f1, 4ebaeaa)
 
+The replication guide and its Docker walk-through now cover the old-primary
+guard below: how to read the probe's outcomes, what a held `newer_primary_seen`
+box refuses and the three steps that end it (find out which box is right; fence
+it if the peer is; `confirm-primary` only if this box is), and what a stopped
+probe means. The guard's branch and the gate-on-runners work are merged here.
+(522ff54, 67ae377, dc2b11a)
+
 ### An old primary that cannot be fenced says so
 
 A primary with followers (active replication keys) but no
