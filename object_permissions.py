@@ -335,6 +335,11 @@ MISS_REASONS = (
     "action",
     "resource",
     "principal",                # the subject is not the rule's principal
+    # A deny naming the `owner_fallback` marker is not about any subject, so
+    # the deny step never applies it (_principal_matches says no); it is
+    # consulted only at the owner fallback step. Listed under its own reason
+    # so the deny step does not read as "this subject is not the principal".
+    "owner_fallback_marker",
     "row_filter_needs_record",  # a filtered deny, asked with no record
     "row_filter",               # the record does not satisfy the row filter
 )
@@ -353,8 +358,15 @@ class PermissionTraceStep:
     """One step the engine consulted, in order.
 
     ``outcome`` is ``allowed`` or ``refused`` when this step decided, and
-    ``passed`` when it did not (the engine went on to the next step).
+    ``passed`` when it did not (the engine went on to the next step). Exactly
+    one step of a trace decides, and it is the trace's ``decided_by``. When no
+    step allows, the access mode's refusal stands, so its step reads
+    ``refused`` although later steps were consulted after it.
     ``rule_id``/``rule_index`` name the rule that decided, when a rule did.
+    ``misses`` lists the rules of this step's effect, for this action and
+    resource, that were passed over BEFORE the step decided (the engine stops
+    at the first match, so later rules are not consulted); rules for other
+    actions or resources are counted in ``unrelated``, not listed.
     ``detail`` is a fixed phrase from the engine (never record data).
     """
 
@@ -410,7 +422,14 @@ def rule_id(rule: PermissionRule) -> str:
     - identical rules from one source share an id, because they decide
       identically (the duplicate is already a policy warning);
     - only the rule goes in, never a subject or a record, so an id cannot
-      carry record data. A rule's own literals are hashed, not shown.
+      carry record data. A rule's own literals are hashed, not shown;
+    - ``not_applied`` is not part of the id, so a stored allow that is
+      skipped for a widened finding (apply_fail_closed) and the same rule
+      applied have one id. That flag is the box's verdict on the rule, set
+      at load and never written to the file; it is not part of the rule
+      (it is excluded from equality for the same reason). The id names the
+      rule the file holds, and the trace says it was skipped (miss reason
+      ``not_applied``).
     """
     content = rule_to_dict(rule)
     content.pop("reason", None)
@@ -614,6 +633,13 @@ def _evaluate(
 
     if steps is not None:
         steps.append(PermissionTraceStep("owner_fallback", "passed", detail=fallback.reason))
+        # No later step allowed, so the access mode's refusal is the answer:
+        # its step says so, and every trace has exactly one deciding step.
+        for position, step in enumerate(steps):
+            if step.step == "access_mode":
+                steps[position] = replace(
+                    step, outcome="refused",
+                    detail=f"{step.detail} (no later step allowed, so this refusal stands)")
         decided.append(("access_mode", None))
     return mode_decision
 
@@ -647,6 +673,8 @@ def _rule_step(
                 and _resource_matches(missed, collection=collection, object_id=object_id)):
             unrelated += 1
             continue
+        if why == "principal" and missed.principal == OWNER_FALLBACK:
+            why = "owner_fallback_marker"
         listed.append(RuleMiss(rule_id(missed), _rule_index(rules, missed), why))
     if rule is None and not detail:
         detail = f"no {step} rule matched"

@@ -1,31 +1,36 @@
 """evaluate_permission: the same decisions as before, now with a trace.
 
 Step 1 of the DRON combining work (AskRobots 56d98efe) promises NO behaviour
-change: `check_permission` became `evaluate_permission(..., trace=False)
-.decision`, and the trace is recorded at the branches that already decide.
-These tests hold that promise in two ways.
+change. `check_permission` and `evaluate_permission` both call the one
+engine, `_evaluate`: check_permission hands it no lists, so no trace is
+built; evaluate_permission(trace=True) hands it lists to record into, at
+the branches that already decide. These tests hold that promise in two ways.
 
-1. EQUIVALENCE. `_frozen_check_permission` below is `check_permission` as
-   it stood at f88e2cc, copied verbatim and calling the same matching
-   helpers. Every case compares its whole decision (allowed, reason, code,
-   status, row filter, fields, denied fields) -- or the exception it raised
-   -- with `check_permission` and with `evaluate_permission(trace=True)`.
+1. EQUIVALENCE. tests/frozen/object_permissions_f88e2cc.py is the whole
+   engine module as it stood at f88e2cc, loaded here as a SEPARATE module
+   with its own matcher and helpers (an earlier version of this test copied
+   only check_permission and called the live helpers, so a regression
+   inside the live matcher would have changed both sides and passed). Every
+   case compares its whole decision (allowed, reason, code, status, row
+   filter, fields, denied fields) -- or the exception it raised -- with
+   `check_permission` and with `evaluate_permission(trace=True)`.
    The cases: every rule shipped in packages/*/permissions/, in shipped
    order, for a grid of subjects, actions and records under each access
    mode; hand-written policies for the corners (deny, row filters, field
    lists, owner fallback and its opt-out, time windows, not_applied allows,
    admin roles, every principal); and seeded random policies over all of
-   it. If someone changes the engine on purpose, this reference is what
-   they are changing it FROM: update it in the same commit, and say so.
+   it. If someone changes the engine on purpose, the frozen module is what
+   they are changing it FROM: replace it in the same commit, and say so.
 
 2. TRACE. The trace names the deciding rule by a stable id that survives
-   reordering and additions elsewhere in the policy, lists why the other
-   rules of a step were passed over, and carries no record data.
+   reordering and additions elsewhere in the policy, lists why the rules a
+   step passed over did not apply, and carries no record data.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import json
 import random
 from datetime import datetime, timedelta, timezone
@@ -46,95 +51,65 @@ ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
 
 
-# --- the frozen reference: check_permission at f88e2cc ------------------------
+# --- the frozen reference: the engine module at f88e2cc --------------------------
 
-def _frozen_check_permission(
-    subject: PermissionSubject | None,
-    action: str,
-    *,
-    policy: PermissionPolicy | None = None,
-    collection: str | None = None,
-    object_id: str | None = None,
-    record: Mapping[str, Any] | None = None,
-    now: datetime | None = None,
-) -> PermissionDecision:
-    actor = subject or PermissionSubject.anonymous()
-    normalized_action = action.lower()
-    explicit_policy = policy is not None
-    active_policy = policy or PermissionPolicy(access_mode="public")
-    roles = permissions._subject_roles(actor, active_policy)
-    checked_at = now or datetime.now(timezone.utc)
+FROZEN_PATH = Path(__file__).resolve().parent / "frozen" / "object_permissions_f88e2cc.py"
 
-    if permissions._has_admin_role(roles, active_policy):
-        return PermissionDecision.allow("admin role")
 
-    explicit_deny = permissions._matching_rule(
-        active_policy.rules,
-        actor,
-        roles,
-        normalized_action,
-        collection=collection,
-        object_id=object_id,
-        record=record,
-        effect="deny",
-        now=checked_at,
+def _load_frozen():
+    spec = importlib.util.spec_from_file_location("object_permissions_f88e2cc", FROZEN_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+frozen = _load_frozen()
+
+
+def _same_fields(cls, value):
+    return cls(**{f.name: getattr(value, f.name) for f in dataclasses.fields(value)})
+
+
+_FROZEN_POLICIES: dict[int, tuple[Any, Any]] = {}
+
+
+def _to_frozen_policy(policy: PermissionPolicy | None):
+    """The same policy as the frozen module's own objects (not_applied
+    included, which the policy file never carries). Cached per policy object:
+    the grids reuse one policy for thousands of cases."""
+    if policy is None:
+        return None
+    hit = _FROZEN_POLICIES.get(id(policy))
+    if hit is not None and hit[0] is policy:
+        return hit[1]
+    converted = frozen.PermissionPolicy(
+        access_mode=policy.access_mode,
+        roles=policy.roles,
+        user_roles=policy.user_roles,
+        rules=tuple(_same_fields(frozen.PermissionRule, rule) for rule in policy.rules),
+        admin_roles=policy.admin_roles,
     )
-    if explicit_deny is not None:
-        return PermissionDecision.deny(explicit_deny.reason or "explicit deny")
+    _FROZEN_POLICIES[id(policy)] = (policy, converted)
+    return converted
 
-    mode_decision = permissions._access_mode_decision(
-        actor,
-        active_policy.access_mode,
-        normalized_action,
-        collection=collection,
-        object_id=object_id,
-    )
-    if mode_decision.allowed:
-        return mode_decision
 
-    allow_rule = permissions._matching_rule(
-        active_policy.rules,
-        actor,
-        roles,
-        normalized_action,
-        collection=collection,
-        object_id=object_id,
-        record=record,
-        effect="allow",
-        now=checked_at,
-    )
-    if allow_rule is not None:
-        return PermissionDecision.allow(
-            allow_rule.reason or f"{allow_rule.principal} rule",
-            row_filter=allow_rule.row_filter,
-            fields=allow_rule.fields,
-            denied_fields=allow_rule.denied_fields,
-        )
+def _frozen_check_permission(subject, action, *, policy=None, collection=None, object_id=None,
+                             record=None, now=None) -> PermissionDecision:
+    """check_permission at f88e2cc, through its own module; the answer is
+    converted back to today's PermissionDecision so the two compare whole."""
+    decision = frozen.check_permission(
+        _same_fields(frozen.PermissionSubject, subject) if subject is not None else None,
+        action, policy=_to_frozen_policy(policy), collection=collection, object_id=object_id,
+        record=record, now=now)
+    return _same_fields(PermissionDecision, decision)
 
-    fallback = permissions._owner_fallback(
-        actor,
-        normalized_action,
-        object_id=object_id,
-        record=record,
-        allow_system_public=not explicit_policy or active_policy.access_mode == "public",
-    )
-    if fallback.allowed:
-        opt_out = permissions._owner_fallback_opt_out(
-            active_policy.rules,
-            actor,
-            normalized_action,
-            collection=collection,
-            object_id=object_id,
-            record=record,
-            now=checked_at,
-        )
-        if opt_out is None:
-            return fallback
-        return PermissionDecision.deny(
-            opt_out.reason or "the owner fallback is switched off for this resource"
-        )
 
-    return mode_decision
+def test_the_reference_is_a_separate_module_from_the_live_engine():
+    """If it were the live module, a matcher regression would change both
+    sides of every comparison and pass."""
+    assert frozen is not permissions
+    assert frozen._matching_rule is not permissions._matching_rule
+    assert not hasattr(frozen, "evaluate_permission")
 
 
 # --- the comparison -------------------------------------------------------------
@@ -175,7 +150,10 @@ class Tally:
                     and trace.http_status == decision.http_status
                     and trace.fields == (tuple(sorted(decision.fields)) if decision.fields is not None else None)
                     and trace.denied_fields == tuple(sorted(decision.denied_fields))
-                    and trace.steps[-1].outcome in ("allowed", "refused", "passed")
+                    # Exactly one step decided, and it is the one named.
+                    and [step.step for step in trace.steps if step.outcome != "passed"] == [trace.decided_by]
+                    and {step.outcome for step in trace.steps if step.outcome != "passed"}
+                    == {"allowed" if decision.allowed else "refused"}
                 )
         if not same and len(self.mismatches) < 5:
             self.mismatches.append(
@@ -699,3 +677,41 @@ def test_the_trace_dict_is_json():
     payload = json.loads(json.dumps(permissions.trace_to_dict(evaluation.trace)))
     assert payload["rule_id"] == evaluation.trace.rule_id
     assert payload["steps"][-1]["misses"][0]["why"] == "row_filter"
+
+
+def test_when_the_access_mode_refusal_stands_its_step_says_refused():
+    """Review finding L2: with no step allowing, decided_by was access_mode
+    while every step said "passed", so nothing in the steps said which one
+    refused. u2 reading u1's note under role_based, with an owner_fallback
+    marker on the collection."""
+    marker = PermissionRule(effect="deny", principal="owner_fallback", actions=frozenset({"update"}),
+                            collection="notes")
+    policy = PermissionPolicy(access_mode="role_based", rules=(marker,))
+    trace = _trace(PermissionSubject(user_id="u2"), "read", policy, collection="notes",
+                   record={"id": "n1", "owner_id": "u1"}).trace
+    assert trace.effect == "deny" and trace.decided_by == "access_mode"
+    outcomes = {step.step: step.outcome for step in trace.steps}
+    assert outcomes == {"admin": "passed", "deny": "passed", "access_mode": "refused",
+                        "allow": "passed", "owner_fallback": "passed"}
+    assert "this refusal stands" in [s for s in trace.steps if s.step == "access_mode"][0].detail
+
+
+def test_an_owner_fallback_marker_is_not_reported_as_a_principal_miss():
+    """Review finding L3: the marker is not about any subject; the deny step
+    passes it for that reason, and it decides only at the owner fallback."""
+    marker = PermissionRule(effect="deny", principal="owner_fallback", actions=frozenset({"update"}),
+                            collection="notes")
+    policy = PermissionPolicy(access_mode="role_based", rules=(marker,))
+    trace = _trace(PermissionSubject(user_id="u1"), "update", policy, collection="notes",
+                   record={"id": "n1", "owner_id": "u1"}).trace
+    deny_step = [s for s in trace.steps if s.step == "deny"][0]
+    assert deny_step.misses == (permissions.RuleMiss(permissions.rule_id(marker), 0, "owner_fallback_marker"),)
+    assert trace.decided_by == "owner_fallback" and trace.rule_id == permissions.rule_id(marker)
+    assert "owner_fallback_marker" in permissions.MISS_REASONS
+
+
+def test_a_widened_rule_and_its_applied_form_share_an_id():
+    """not_applied is the box's verdict at load, not part of the rule (see
+    rule_id's docstring); the trace says it was skipped instead."""
+    rule = PermissionRule.allow("registered", ["read"], collection="notes", reason="wide")
+    assert permissions.rule_id(dataclasses.replace(rule, not_applied=True)) == permissions.rule_id(rule)
