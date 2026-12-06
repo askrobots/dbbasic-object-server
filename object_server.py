@@ -18292,7 +18292,13 @@ def _authorization_mentions(headers: dict[str, str], mention: re.Pattern[str]) -
         return False
     if mention.search(authorization):
         return True
-    for part in authorization.split():
+    parts = authorization.split()
+    if not parts or parts[0].lower() != "basic":
+        # Only a Basic credential is base64 of "name:password". A Bearer or Token value
+        # is read as it stands, and decoding it too refused about one random API key in
+        # seven million (its bytes happened to spell "drk_"), as a failed replication key.
+        return False
+    for part in parts[1:]:
         padded = part + "=" * (-len(part) % 4)
         for altchars in (None, b"-_"):
             try:
