@@ -292,6 +292,21 @@ yet, and a stored file naming it cannot be read, so the box fails closed
 (503) rather than deciding it as `legacy`. A restore whose policy changes the
 key in either direction reports it as a loosening that needs confirming.
 
+0.3 also adds a third rule effect, `require` (owner decision A2): a row the
+rule's principal reaches must match its `row_filter`, whatever allows the row,
+and a field the row lacks or holds blank never matches. It grants nothing and
+only an admin role bypasses it ([permissions-model.md](permissions-model.md),
+"Require rules"). A require must have a non-empty `row_filter` and a
+`collection`, and may not have `object_id`, `fields`, `denied_fields`,
+`on_behalf` or the `owner_fallback` principal. It applies under every
+`combining` mode. No rule shipped here uses it, so every existing policy
+decides exactly as before. A package that ships a require rule (or retracts
+one) must declare `"dron": "0.3"` or later: the install is refused otherwise,
+because a server that reads only 0.2 would refuse such a package for its
+unknown effect, a message that reads like a typo, where the declared version
+gives it the real reason ("written for DRON 0.3 ... upgrade the server").
+A package declaring 0.2 or 0.1, or nothing, installs as before.
+
 ## Known gaps in 0.3
 
 Where the Python loaders are laxer than the schema, the schema is the intended

@@ -181,8 +181,11 @@ Installs are deliberately conservative:
   applies to rows written from then on, not to old ones.)
 - `permissions` entries MERGE: each fragment file is
   `{"rules": [ ... ]}` using the same rule shape as the policy document
-  (`effect`, `principal`, `actions`, optional `collection`/`object_id`,
-  row filters, field lists). On install the rules are validated, stamped
+  (`effect` -- `allow`, `deny`, or `require` for a fence every row must be
+  inside, which needs `"dron": "0.3"` in the manifest -- `principal`,
+  `actions`, optional `collection`/`object_id`, row filters, field lists;
+  see [permissions-model.md](permissions-model.md#require-rules-a-fence-every-row-must-be-inside)).
+  On install the rules are validated, stamped
   with `"package": "<package_id>"` provenance, and appended to the
   deployment policy — skipping any rule that already exists, so reinstalls
   are idempotent. This is how a site package makes its own pages public:

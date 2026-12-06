@@ -1039,7 +1039,7 @@ invoices. Small enough to review, complete enough to install and use.
 
 ```json
 {
-  ""dron"": ""0.2"",
+  ""dron"": ""0.3"",
   ""id"": ""contacts"",
   ""name"": ""Contacts"",
   ""version"": ""0.1.0"",
@@ -1083,7 +1083,7 @@ Rules the server enforces:
   that is not `""MAJOR.MINOR""` text refuses the install (and the dry run)
   before anything is written, naming the version asked for and the version
   the server reads: `Package app-tickets dbbasic-package.json: the package
-  was written for DRON 0.3 and this server reads DRON 0.2, ...; upgrade the
+  was written for DRON 0.4 and this server reads DRON 0.3, ...; upgrade the
   server ...`. Leave it out and the package installs as it always did. The
   scaffold writes the server's version. See dron.md.
 - **A key DRON does not define refuses the install.** A misspelt section
@@ -1158,8 +1158,11 @@ Installs are deliberately conservative:
   applies to rows written from then on, not to old ones.)
 - `permissions` entries MERGE: each fragment file is
   `{""rules"": [ ... ]}` using the same rule shape as the policy document
-  (`effect`, `principal`, `actions`, optional `collection`/`object_id`,
-  row filters, field lists). On install the rules are validated, stamped
+  (`effect` -- `allow`, `deny`, or `require` for a fence every row must be
+  inside, which needs `""dron"": ""0.3""` in the manifest -- `principal`,
+  `actions`, optional `collection`/`object_id`, row filters, field lists;
+  see [permissions-model.md](/docs/permissions-model#require-rules-a-fence-every-row-must-be-inside)).
+  On install the rules are validated, stamped
   with `""package"": ""<package_id>""` provenance, and appended to the
   deployment policy — skipping any rule that already exists, so reinstalls
   are idempotent. This is how a site package makes its own pages public:
@@ -8260,8 +8263,10 @@ deny; the code tells you whether to look at the policy or at the credential.
 Neither was loosened to produce this.
 
 When a list/query request has a row filter but no specific record, the decision
-can return `allowed=True` with the row filter attached. The caller then applies
-that filter before returning rows.
+can return `allowed=True` with the row filter attached. No caller applies that
+filter itself: every route that returns rows asks the engine again for each row
+before it returns it (see ""Require rules and reads"" below for the list), so a
+filtered allow, a filtered deny and a require rule are all judged on the row.
 
 ```mermaid
 flowchart TD
@@ -8271,7 +8276,9 @@ flowchart TD
     D -- yes --> Z[""allow""]
     D -- no --> E{""explicit deny matches?""}
     E -- yes --> Y[""deny with reason""]
-    E -- no --> F{""access mode allows?""}
+    E -- no --> R{""a require rule the row does not meet?""}
+    R -- yes --> Y
+    R -- no --> F{""access mode allows?""}
     F -- yes --> Z
     F -- no --> G{""allow rule matches?""}
     G -- yes --> H[""allow with optional row/field filters""]
@@ -8303,7 +8310,12 @@ that is the box's verdict on the rule, not the rule, so both forms have one
 id and the trace says the rule was skipped. Nothing serves the trace over
 HTTP yet; `check_permission` builds none. The trace names rules, their
 principals and whether a record matched a rule's filter, so anything that
-exposes it must be admin-only.
+exposes it must be admin-only. A trace also says how the policy's rules
+combined (`combining`, today always `legacy`), and it has a `require` step
+only when the policy holds a require rule: a refusal by one names that rule as
+the one deciding step, and a require the row meets is listed as passed over
+(`row_filter_holds`), or as waiting for a row (`row_filter_needs_record`) when
+the question has no record.
 
 ## Persistence And API
 
@@ -9577,6 +9589,116 @@ collection-level question (a list, a search, a `/ws` subscribe, asked with
 no record): the list is allowed and the deny hides exactly the rows its
 filter names, per record. Before 2026-11-28 such a deny refused the whole
 list with 403 for every principal except `owner`.
+
+### Require rules: a fence every row must be inside
+
+`""effect"": ""require""` (DRON 0.3) is a restrictive rule: a row its principal
+reaches must match its `row_filter`, whoever allows the row: an allow rule,
+the access mode or the owner fallback. It never grants anything. It is
+PostgreSQL's restrictive row-level-security policy, ANDed over the permissive
+ones. Only an admin role bypasses it, as an admin role bypasses every rule.
+
+```json
+{""effect"": ""require"", ""principal"": ""registered"", ""actions"": [""read"", ""create"", ""update"", ""delete""],
+ ""collection"": ""invoices"", ""row_filter"": {""account_id"": ""$account_id""},
+ ""reason"": ""every signed-in user works inside their own account""}
+```
+
+Why it exists. A tenant fence used to be written as a deny:
+`{""effect"": ""deny"", ..., ""row_filter"": {""account_id"": {""op"": ""ne"", ""value"": ""$account_id""}}}`.
+A deny's filter names the rows to drop, and `ne` against a variable that
+resolved to nothing does not hold for a row without the field. So a
+signed-in user with no account read every invoice that had no `account_id`
+(for as long as the records file had no `account_id` column, which is how
+every new collection starts). A require names the rows to keep.
+
+How it is judged:
+
+- **Order.** After the deny rules, before the access mode. A matching deny
+  still refuses first and names itself.
+- **A missing field refuses.** A field the row does not hold, holds as
+  `null` or holds blank (or only spaces) fails every condition, whatever the
+  operator, `ne` included. Blank counts as missing because a records file has
+  a column only once some row was written with it: ""missing"" and ""blank"" are
+  the same fact at different times, and a fence must not change when a column
+  appears. An ordered condition that cannot be judged (a date bound against
+  text) also refuses.
+- **Who and what.** It applies to the subjects its principal matches, for its
+  actions, on its collection, inside its time window. An `owner` require
+  fences only the rows the subject owns.
+- **No record.** The collection question (a list, a search, a `/ws`
+  subscribe, a write's first gate) is not about a row, so a require waits for
+  the row there, as a filtered deny does, and the row question refuses.
+- **Writes.** A create is judged on the row as sent (owner stamped), an update
+  on the stored row and on the row as it would be after the change, a delete
+  on the stored row. So a write can neither reach a row outside the fence nor
+  move a row out of it, nor leave a fenced field blank.
+- **Refusal.** A 403 with the rule's `reason`; a single-row GET answers 404,
+  as for a missing row.
+
+What a require may say. A save and a package install refuse a require that
+has no `row_filter` (or an empty one: it would refuse nothing), names no
+collection, names an `object_id` (an object has no row, so it would never
+apply), carries `fields` or `denied_fields` (it grants nothing, so it has no
+field list; the whole row is judged), sets `on_behalf`, or uses the
+`owner_fallback` marker. Time windows are allowed, as on a deny. A package
+that ships a require must declare `""dron"": ""0.3""` or later in its manifest,
+so a server that cannot read require refuses the package by its version
+rather than by the rule. A stored require with no row filter (a hand edit) is
+still read, refuses nothing, and is reported as a serious finding.
+
+A restore's policy difference counts removing a require, changing its row
+filter in any way, dropping one of its actions or moving its window as a
+loosening; adding one tightens.
+
+### Require rules and reads
+
+Every path that reads rows under a permission filter asks the engine about
+each row before it shows it, so a require (and a filtered deny or allow)
+holds on all of them. Each was checked for require; the tests are in
+`tests/test_permission_require_reads.py`, through the app where there is a
+route, and the two marked *(read)* were checked by reading the code:
+
+- the record list `GET /collections/{c}/records`, with the row-filter index
+  off, on and in shadow mode (the index's plan ignores require rules, which
+  keeps its candidates a superset; the engine decides every row), with a
+  field filter (`?field=`, matched only on rows already allowed), paging, and
+  the `total` / `has_more` counts, which are taken over the allowed rows;
+- a single record `GET` (404); the answer to a write, which goes through the
+  same read decision as a GET by the writer *(read)*;
+- `GET /api/search` (per collection, the same per-row filter);
+- realtime pushes to `/ws` subscribers (per subscriber, per row);
+- create, update and delete (the write gates above);
+- objects that read storage directly through `object_access` (`can`,
+  `readable`, `visible`, `get`), which is what pages, actions, declared
+  attention counts and notifications use;
+- numbers computed over every row (a code attention provider's count, the
+  fringe-benefit export): `subject_reads_every_row` is no longer true for a
+  subject a require applies to;
+- `object_corrections.role_grants` and `denied_by_rule`, which ask a policy
+  cut down to some of its rules, keep require rules beside the denies;
+- on-behalf creation (`check_create_on_behalf`);
+- WebDAV listings of a user's files, which run the same per-row check *(read)*.
+
+Not a permission-filtered read, and unchanged: the change history routes
+(admin token only), and stored folds that are written by the server rather
+than read by a caller (rollup and materialized fields hold whatever they
+summed, as they do under an allow's row filter).
+
+### How the rules combine: `combining`
+
+A policy may say how its rules combine, `""combining"": ""legacy""`. `legacy` is
+the order above, and a policy without the key is `legacy`, so a box changes
+nothing on upgrade. `dron-1` (field lists combined by union, the highest
+schema field level unless one says `hidden`, no implicit owner fallback) is
+the planned alternative and is not built: saving it is refused with a 400
+that names the key and says so, and a stored file that says it cannot be read
+(non-admin requests get 503) rather than being decided as `legacy`, which
+would tell the operator they had switched when nothing had changed. The mode
+is reported by `GET /permissions/status` (`policy.combining`), in each
+collection's permission summary and in the trace. A package install or
+upgrade keeps the key, and a restore that changes it, either way, is flagged
+as a loosening that needs confirming. Require rules apply under every mode.
 
 ## Pointing at a record you may not act on
 
@@ -15281,6 +15403,7 @@ Response:
     ""valid"": true,
     ""policy_file_exists"": true,
     ""access_mode"": ""role_based"",
+    ""combining"": ""legacy"",
     ""rules_count"": 4,
     ""allow_rules"": 3,
     ""deny_rules"": 1,

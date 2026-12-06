@@ -1429,6 +1429,7 @@ Response:
     "valid": true,
     "policy_file_exists": true,
     "access_mode": "role_based",
+    "combining": "legacy",
     "rules_count": 4,
     "allow_rules": 3,
     "deny_rules": 1,
