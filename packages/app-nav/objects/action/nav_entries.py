@@ -48,6 +48,7 @@ news, and a surface that is handed zeros will eventually render them.
 
 import os
 
+import object_access
 import object_attention
 import object_records
 
@@ -196,7 +197,7 @@ def _entries(request):
         return []
 
     visible = []
-    for row in rows:
+    for row in object_access.Access(identity, base_dir=_base_dir()).fenced("nav_entries", rows):
         if _text(row.get("operator_hidden")).lower() in _TRUE:
             continue
         surface = _text(row.get("surface")).lower() or "member"

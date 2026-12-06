@@ -9271,6 +9271,12 @@ async def _execute_object_method(
             return
 
     _append_ops_execution_error(object_id, method, result, headers)
+    if _object_row_refused(result.error):
+        # The same 403 the record API gives a write outside a require rule.
+        # A fixed text: the exception's message is not passed on.
+        await _send_json(send, {"status": "error", "error": _ROW_REFUSED_ANSWER, "code": "forbidden"},
+                         status=403)
+        return
     if _follower_write_refused(result.error) and (
             object_replication.configured() or _replication_not_primary_here()):
         # The object (in any worker or process) tried to write a collection
@@ -9789,6 +9795,8 @@ async def _handle_share(send, method: str, query, body: bytes, headers: dict[str
             await _send_json(send, {"status": "error", "error": "collection and record_id are required."}, status=400)
             return
         target = _share_target_record(collection, record_id)
+        if target is not None and not is_admin and not _caller_fence(headers)(collection, [target]):
+            target = None  # a row a require fences the owner out of is not theirs to share
         if target is None:
             await _send_json(send, {"status": "error", "error": "Record not found."}, status=404)
             return
@@ -9819,6 +9827,8 @@ async def _handle_share(send, method: str, query, body: bytes, headers: dict[str
         await _send_json(send, {"status": "error", "error": "collection, record_id and user_id are required."}, status=400)
         return
     target = _share_target_record(collection, record_id)
+    if target is not None and not is_admin and not _caller_fence(headers)(collection, [target]):
+        target = None  # a row a require fences the owner out of is not theirs to share
     if target is None:
         await _send_json(send, {"status": "error", "error": "Record not found."}, status=404)
         return
@@ -12891,6 +12901,23 @@ _FOLLOWER_REFUSED_RE = re.compile(
     + "|" + object_replication_journal.NotPrimaryError.__name__ + "): ")
 
 
+_ROW_REFUSED_RE = re.compile(
+    r"^\S+ failed for object [^:\s]+: " + object_records.RowRefusedError.__name__ + ": ")
+_ROW_REFUSED_ANSWER = ("A required condition refuses the row this would write, so nothing "
+                       "was written.")
+
+
+def _object_row_refused(error) -> bool:
+    """The object's run ended in object_records.RowRefusedError: a write it
+    made passed ``row_check=access.row_check(...)`` and the row as stored
+    would be outside a require rule (raised directly, or wrapped by the
+    runtime as for _follower_write_refused)."""
+    if error is None:
+        return False
+    return (error.type == object_records.RowRefusedError.__name__
+            or bool(_ROW_REFUSED_RE.match(error.message or "")))
+
+
 def _follower_write_refused(error) -> bool:
     """The object's run ended in FollowerReadOnlyError: raised directly, or
     wrapped by the runtime (in process, pool or sandbox) as
@@ -13765,29 +13792,43 @@ def _read_feature_flags_or_empty() -> list[dict[str, str]]:
         return []
 
 
-def _user_prefs_map(user_id: str) -> dict[str, str]:
+def _own_user_prefs(fence) -> list[dict[str, str]]:
+    """The user_prefs rows, through the caller's require fence when given
+    (_caller_fence): owner_id == caller is stricter than the allow rules,
+    not than a require."""
+    rows = _read_user_prefs_or_empty()
+    return rows if fence is None else fence(USER_PREFS_COLLECTION, rows)
+
+
+def _user_prefs_map(user_id: str, fence=None) -> dict[str, str]:
     """Collapse one user's own user_prefs rows to a key -> value map."""
     prefs: dict[str, str] = {}
-    for row in _read_user_prefs_or_empty():
+    for row in _own_user_prefs(fence):
         if row.get("owner_id") == user_id and row.get("key"):
             prefs[row["key"]] = row.get("value", "")
     return prefs
 
 
-def _find_user_pref(user_id: str, key: str) -> dict[str, str] | None:
-    for row in _read_user_prefs_or_empty():
+def _find_user_pref(user_id: str, key: str, fence=None) -> dict[str, str] | None:
+    for row in _own_user_prefs(fence):
         if row.get("owner_id") == user_id and row.get("key") == key:
             return row
     return None
 
 
-def _upsert_user_pref(user_id: str, key: str, value: str) -> dict[str, str]:
+def _upsert_user_pref(user_id: str, key: str, value: str, fence=None) -> dict[str, str]:
     """Create or update the caller's own user_prefs row for ``key``.
 
     ``user_id`` must come from the session-derived subject, never from
     client input -- this is the only thing that keeps prefs owner-scoped.
     """
-    existing = _find_user_pref(user_id, key)
+    existing = _find_user_pref(user_id, key, fence)
+    # The row as it would be stored, through the same fence: a require the
+    # caller's own preference row does not meet refuses the write
+    # (object_records.RowRefusedError, answered 403), and nothing is written.
+    row_check = None if fence is None else (
+        lambda row: None if fence(USER_PREFS_COLLECTION, [row]) else
+        "A required condition refuses this preference row. Nothing was written.")
     if existing is not None:
         # write-path: the caller's own preference row, keyed by the session's identity
         return object_records.update_collection_record(
@@ -13797,6 +13838,7 @@ def _upsert_user_pref(user_id: str, key: str, value: str) -> dict[str, str]:
             base_dir=_data_dir(),
             roots=get_object_roots(),
             actor=user_id,
+            row_check=row_check,
         )
     # write-path: the caller's own preference row, keyed by the session's identity
     return object_records.create_collection_record(
@@ -13810,10 +13852,11 @@ def _upsert_user_pref(user_id: str, key: str, value: str) -> dict[str, str]:
         base_dir=_data_dir(),
         roots=get_object_roots(),
         actor=user_id,
+        row_check=row_check,
     )
 
 
-def _resolve_flags(user_id: str | None) -> dict[str, str]:
+def _resolve_flags(user_id: str | None, fence=None) -> dict[str, str]:
     """Effective flag values: instance feature_flags overlaid by the
     caller's own ``flag:<name>`` user_prefs entries.
 
@@ -13827,7 +13870,7 @@ def _resolve_flags(user_id: str | None) -> dict[str, str]:
         if flag:
             flags[flag] = row.get("value", "")
     if user_id is not None:
-        for row in _read_user_prefs_or_empty():
+        for row in _own_user_prefs(fence):
             if row.get("owner_id") != user_id:
                 continue
             key = row.get("key") or ""
@@ -13848,7 +13891,7 @@ async def _handle_prefs(send, method: str, headers: dict[str, str]) -> None:
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
         return
     subject = _permission_subject(headers)
-    prefs = _user_prefs_map(subject.user_id) if subject.user_id is not None else {}
+    prefs = _user_prefs_map(subject.user_id, _caller_fence(headers)) if subject.user_id is not None else {}
     await _send_json(send, {"status": "ok", "prefs": prefs})
 
 
@@ -13874,7 +13917,7 @@ async def _handle_pref(
     subject = _permission_subject(headers)
 
     if method == "GET":
-        row = _find_user_pref(subject.user_id, key) if subject.user_id is not None else None
+        row = _find_user_pref(subject.user_id, key, _caller_fence(headers)) if subject.user_id is not None else None
         if row is None:
             await _send_json(send, {"status": "error", "error": "Preference not found"}, status=404)
             return
@@ -13905,7 +13948,10 @@ async def _handle_pref(
         return
 
     try:
-        _upsert_user_pref(subject.user_id, key, value)
+        _upsert_user_pref(subject.user_id, key, value, _caller_fence(headers))
+    except object_records.RowRefusedError as exc:
+        await _send_json(send, {"status": "error", "error": str(exc), "code": "forbidden"}, status=403)
+        return
     except (
         object_collections.InvalidCollectionNameError,
         object_records.InvalidRecordIdError,
@@ -13939,7 +13985,7 @@ async def _handle_flags(send, method: str, headers: dict[str, str]) -> None:
         await _send_json(send, {"status": "error", "error": "Method not allowed"}, status=405)
         return
     subject = _permission_subject(headers)
-    flags = _resolve_flags(subject.user_id)
+    flags = _resolve_flags(subject.user_id, _caller_fence(headers) if subject.user_id is not None else None)
     await _send_json(send, {"status": "ok", "flags": flags})
 
 
@@ -13995,6 +14041,22 @@ async def _handle_activity(
     await _send_json(send, {"status": "ok", "activity": entries})
 
 
+def _caller_fence(headers: dict[str, str]):
+    """The caller's require rules as a fence for a fold this server reads
+    from storage itself (object_access.Access.fenced): an owner-scoped
+    fold's owner_id == caller is stricter than the allow rules, never than
+    a require, which may fence a caller out of some of their own rows.
+    Applied whether or not permissions are enforced, as Access is in the
+    pages these routes mirror. An unreadable policy fences out every row."""
+    subject = _permission_subject(headers)
+    access = object_access.Access(
+        {"user_id": subject.user_id, "account_id": subject.account_id,
+         "roles": list(subject.roles), "subscriptions": list(subject.subscriptions)},
+        base_dir=_data_dir(),
+    )
+    return access.fenced
+
+
 async def _handle_stock_levels(send, method: str, headers: dict[str, str]) -> None:
     """GET /api/stock -> Stage-7 get_stock_levels: the caller's on-hand stock,
     folded from stock_moves (object_stock.stock_levels). Owner-scoped -- the
@@ -14010,7 +14072,8 @@ async def _handle_stock_levels(send, method: str, headers: dict[str, str]) -> No
         await _send_json(send, {"status": "ok", "levels": [], "totals": [], "authenticated": False})
         return
     try:
-        levels = object_stock.stock_levels(base_dir=_data_dir(), owner=subject.user_id)
+        levels = object_stock.stock_levels(base_dir=_data_dir(), owner=subject.user_id,
+                                           fence=_caller_fence(headers))
     except (object_collections.CollectionNotFoundError, object_collections.InvalidCollectionNameError):
         levels = {"levels": [], "totals": []}
     except (OSError, ValueError) as exc:
@@ -14034,7 +14097,8 @@ async def _handle_finance_summary(send, method: str, headers: dict[str, str]) ->
         await _send_json(send, {"status": "ok", "rows": [], "authenticated": False})
         return
     try:
-        rows = object_finance.trial_balance(base_dir=_data_dir(), owner=subject.user_id)
+        rows = object_finance.trial_balance(base_dir=_data_dir(), owner=subject.user_id,
+                                            fence=_caller_fence(headers))
     except (object_collections.CollectionNotFoundError, object_collections.InvalidCollectionNameError):
         rows = []
     except (OSError, ValueError) as exc:

@@ -1,0 +1,239 @@
+"""A require rule holds where code reads storage without asking the engine.
+
+Found in review: an owner-scoped fold (GET /api/stock, GET /api/finance/
+summary, the pages they mirror) filtered rows on owner_id == the caller and
+nothing else, and package objects exempted from the access guard as "the
+caller's own rows" or "role-only" read and wrote rows the same way. Both
+claims were "strictly tighter than the engine" until require: a require can
+fence a person out of some of their OWN rows, or a manager out of some rows
+their role reads. Each now passes what it reads through the caller's
+require rules (object_access.Access.fenced / within_requires) and every
+write it makes for a person through ``row_check=access.row_check(...)``,
+which storage asks of the final row under its lock.
+tests/test_object_access_guard.py holds every such object to that
+mechanically.
+
+Everything here goes through the real HTTP app (object_server.app over
+ASGI) with permissions enforced.
+"""
+
+from __future__ import annotations
+
+import json
+
+import object_permission_store
+import test_findings_access_control as fac
+
+make_site = fac.make_site   # the fixture
+
+
+def _json(response):
+    return json.loads(response.body.decode("utf-8"))
+
+
+def _add_rules(site, *rules):
+    policy = object_permission_store.read_stored_payload(site.data)
+    policy["rules"].extend(rules)
+    response = site.call("/permissions/policy", method="PUT", payload={"policy": policy},
+                         headers=site.admin)
+    assert response.status == 200, response.body[:300]
+
+
+def _require(principal, actions, collection, row_filter):
+    return {"effect": "require", "principal": principal, "actions": actions,
+            "collection": collection, "row_filter": row_filter, "reason": "fenced in review"}
+
+
+# --- server folds -------------------------------------------------------------------
+
+def _stock(make_site, *more):
+    site = make_site("app-catalog", *more)
+    zed = site.user("zed")
+    for pid in ("p-ok", "p-fenced"):
+        site.create("products", {"id": pid, "name": pid, "owner_id": "zed"})
+    site.create("locations", {"id": "loc1", "name": "shelf", "owner_id": "zed"})
+    for mid, pid in (("m1", "p-ok"), ("m2", "p-fenced")):
+        site.create("stock_moves", {"id": mid, "product_id": pid, "to_location_id": "loc1",
+                                    "quantity": "5", "reason": "purchase", "owner_id": "zed"})
+    return site, zed
+
+
+def test_api_stock_folds_only_the_moves_the_callers_require_rules_let_through(make_site):
+    site, zed = _stock(make_site)
+    before = _json(site.call("/api/stock", headers=zed))
+    assert sorted(t["product_id"] for t in before["totals"]) == ["p-fenced", "p-ok"]
+    _add_rules(site, _require("registered", ["read"], "stock_moves", {"product_id": "p-ok"}))
+    listed = _json(site.call("/collections/stock_moves/records", headers=zed))
+    assert [r["id"] for r in listed["records"]] == ["m1"]
+    after = _json(site.call("/api/stock", headers=zed))
+    assert [t["product_id"] for t in after["totals"]] == ["p-ok"], "the fold agrees with the list"
+    assert [lv["product_id"] for lv in after["levels"]] == ["p-ok"]
+    every = _json(site.call("/api/stock", headers=site.user("root", roles=["admin"])))
+    assert every["totals"] == [], "an admin owns no moves: owner scoping is unchanged"
+
+
+def test_the_stock_page_shows_only_the_fenced_levels(make_site):
+    site, zed = _stock(make_site)
+    _add_rules(site, _require("registered", ["read"], "stock_moves", {"product_id": "p-ok"}))
+    page = site.call("/objects/site_stock", headers=zed, html=True).body.decode("utf-8")
+    assert "p-ok" in page and "p-fenced" not in page
+
+
+def test_api_finance_summary_folds_only_journals_the_require_lets_through(make_site):
+    site = make_site("app-finance")
+    zed = site.user("zed")
+    for entity in ("e1", "e2"):
+        site.create("entities", {"id": entity, "name": entity, "owner_id": "zed"})
+    site.create("fin_accounts", {"id": "a-cash", "name": "Cash", "code": "1000",
+                                 "account_type": "asset", "owner_id": "zed"})
+    for jid, entity, cents in (("j-ok", "e1", "100"), ("j-fenced", "e2", "500")):
+        site.create("fin_journals", {"id": jid, "status": "posted", "date": "2026-11-01",
+                                     "entity_id": entity, "owner_id": "zed"})
+        site.create("fin_journal_lines", {"id": f"{jid}-l", "journal_id": jid, "account_id": "a-cash",
+                                          "debit_cents": cents, "credit_cents": "0", "owner_id": "zed"})
+    before = _json(site.call("/api/finance/summary", headers=zed))["rows"]
+    assert [r["debit_total_cents"] for r in before] == [600]
+    _add_rules(site, _require("registered", ["read"], "fin_journals", {"entity_id": "e1"}))
+    after = _json(site.call("/api/finance/summary", headers=zed))["rows"]
+    assert [r["debit_total_cents"] for r in after] == [100]
+    page = site.call("/objects/site_trial_balance", headers=zed, html=True).body.decode("utf-8")
+    assert "1.00" in page and "6.00" not in page and "5.00" not in page
+
+
+def test_a_share_of_an_own_row_outside_a_require_is_refused_like_a_missing_one(make_site):
+    site, zed = _stock(make_site, "app-share")
+    site.user("amy")
+    _add_rules(site, _require("registered", ["read"], "stock_moves", {"product_id": "p-ok"}))
+    fenced = site.call("/api/share", method="POST", headers=zed,
+                       payload={"collection": "stock_moves", "record_id": "m2", "user_id": "amy"})
+    assert fenced.status == 404, fenced.body[:200]
+    inside = site.call("/api/share", method="POST", headers=zed,
+                       payload={"collection": "stock_moves", "record_id": "m1", "user_id": "amy"})
+    assert inside.status in (200, 201), inside.body[:200]
+
+
+# --- exempt package objects -------------------------------------------------------------
+
+def _tm(make_site):
+    site = make_site("app-invoices", "app-timers", "app-projects")
+    site.create("projects", {"id": "proj-acme", "name": "Acme", "owner_id": "boss"})
+    for log_id, notes in (("t-ok", "ok"), ("t-fenced", "fenced")):
+        site.create("time_logs", {"id": log_id, "project_id": "proj-acme", "notes": notes,
+                                  "started_at": "2026-06-15T09:00:00Z", "ended_at": "2026-06-15T10:00:00Z",
+                                  "is_running": "false", "billable": "true", "status": "approved",
+                                  "duration_seconds": "3600", "hourly_rate_cents": "15000",
+                                  "amount_cents": "15000", "owner_id": "dana"})
+    return site
+
+
+def test_a_managers_role_only_invoice_run_bills_only_rows_inside_their_require(make_site):
+    site = _tm(make_site)
+    boss = site.user("boss", roles=["manager"])
+    _add_rules(site, _require("role:manager", ["read", "update"], "time_logs", {"notes": "ok"}))
+    response = site.execute("action_generate_tm_invoice",
+                            {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
+    assert response.status == 200, response.body[:300]
+    body = _json(response)
+    assert (body["invoiced"], body["entries_billed"], body["time_cents"]) == (1, 1, 15000)
+    assert site.row("time_logs", "t-ok")["status"] == "billed"
+    fenced = site.row("time_logs", "t-fenced")
+    assert (fenced["status"], fenced.get("invoice_id") or "") == ("approved", "")
+
+
+def test_without_the_require_the_same_run_bills_both(make_site):
+    site = _tm(make_site)
+    boss = site.user("boss", roles=["manager"])
+    body = _json(site.execute("action_generate_tm_invoice",
+                              {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss))
+    assert body["entries_billed"] == 2
+
+
+def test_a_require_on_the_invoice_itself_stops_the_run_before_anything_is_claimed(make_site):
+    site = _tm(make_site)
+    boss = site.user("boss", roles=["manager"])
+    _add_rules(site, _require("role:manager", ["create", "update"], "invoices",
+                              {"customer_name": "Somebody else"}))
+    response = site.execute("action_generate_tm_invoice",
+                            {"project_id": "proj-acme", "through_date": "2026-06-30"}, boss)
+    assert response.status == 403, response.body[:300]
+    assert site.rows("invoices") == []
+    assert {r["status"] for r in site.rows("time_logs")} == {"approved"}
+
+
+def test_an_own_rows_timer_outside_a_require_cannot_be_seen_or_stopped(make_site):
+    site = make_site("app-timers")
+    zed = site.user("zed")
+    site.create("time_logs", {"id": "run-1", "notes": "fenced", "started_at": "2026-12-06T09:00:00Z",
+                              "is_running": "true", "owner_id": "zed"})
+    _add_rules(site, _require("registered", ["read", "update"], "time_logs", {"notes": "ok"}))
+    stop = site.execute("site_timer_actions", {"action": "stop"}, zed)
+    assert stop.status == 409, stop.body[:200]
+    by_id = site.execute("site_timer_actions", {"action": "stop", "time_log_id": "run-1"}, zed)
+    assert by_id.status == 404, by_id.body[:200]
+    assert site.row("time_logs", "run-1")["is_running"] == "true"
+
+
+def test_a_timer_start_outside_the_fence_is_refused_by_the_storage_row_check(make_site):
+    site = make_site("app-timers")
+    zed = site.user("zed")
+    _add_rules(site, _require("registered", ["create"], "time_logs", {"notes": "ok"}))
+    started = site.execute("site_timer_actions", {"action": "start", "notes": "not ok"}, zed)
+    assert started.status == 403, started.body[:200]
+    assert _json(started)["code"] == "forbidden"
+    assert site.rows("time_logs") == []
+
+
+# --- an object that asked can() of the row before its change ---------------------------
+
+def test_confirming_a_scan_is_refused_when_the_confirmed_row_would_leave_the_fence(make_site):
+    site = make_site("app-intake", "app-finance")
+    alice = site.user("alice")
+    site.create("scans", {
+        "id": "scan-a", "filename": "a.jpg", "status": "extracted",
+        "extracted": json.dumps({"vendor": "V", "total_cents": 4200, "date": "2026-11-01"}),
+        "ocr_engine": "test", "owner_id": "alice"})
+    _add_rules(site, _require("registered", ["update"], "scans",
+                              {"status": {"op": "ne", "value": "confirmed"}}))
+    done = site.execute("action_confirm_scan", {"scan_id": "scan-a", "amount_cents": "4200"}, alice)
+    assert done.status == 403, done.body[:300]
+    assert site.rows("expenses") == [], "refused before the expense was written"
+    assert site.row("scans", "scan-a")["status"] == "extracted"
+
+
+# --- the choke point itself ------------------------------------------------------------
+
+def _access(tmp_path, identity, rules):
+    import object_access
+    (tmp_path / "permissions").mkdir(exist_ok=True)
+    object_permission_store.policy_path(tmp_path).write_text(json.dumps({"rules": rules}))
+    return object_access.Access(identity, base_dir=tmp_path)
+
+
+ROWS = [{"id": "1", "k": "ok"}, {"id": "2", "k": "no"}, {"id": "3"}]
+
+
+def test_fenced_within_requires_and_row_check_answer_the_engines_require_step(tmp_path):
+    fence = _require("registered", ["read", "update"], "c", {"k": "ok"})
+    zed = _access(tmp_path, {"user_id": "zed"}, [fence])
+    assert [r["id"] for r in zed.fenced("c", ROWS)] == ["1"]
+    assert zed.fenced("other", ROWS) == ROWS
+    assert zed.within_requires("update", "c", ROWS[0]) and not zed.within_requires("update", "c", ROWS[2])
+    check = zed.row_check("update", "c")
+    assert check(ROWS[0]) is None and "Nothing was written" in check(ROWS[1])
+    root = _access(tmp_path, {"user_id": "root", "roles": ["admin"]}, [fence])
+    assert root.fenced("c", ROWS) == ROWS and root.row_check("update", "c") is None
+
+
+def test_without_a_require_rule_nothing_is_asked(tmp_path):
+    zed = _access(tmp_path, {"user_id": "zed"}, [])
+    assert zed.fenced("c", ROWS) == ROWS
+    assert zed.row_check("create", "c") is None
+
+
+def test_an_unreadable_policy_fences_out_every_row_and_refuses_every_write(tmp_path):
+    import object_access
+    (tmp_path / "permissions").mkdir(exist_ok=True)
+    object_permission_store.policy_path(tmp_path).write_text("{not json")
+    zed = object_access.Access({"user_id": "zed"}, base_dir=tmp_path)
+    assert zed.fenced("c", ROWS) == [] and not zed.within_requires("read", "c", ROWS[0])
+    assert zed.row_check("create", "c")(ROWS[0]) is not None

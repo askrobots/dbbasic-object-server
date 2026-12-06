@@ -741,7 +741,7 @@ def _disposition(base, request, shipment, shipment_id, access):
     # The claim is cleared by the same write that closes the parcel.
     object_records.update_collection_record(
         "shipments", shipment_id, {"status": DONE_STATUS, "action_claim": ""},
-        base_dir=base, actor=ACTOR, preserve_read_only=True)
+        base_dir=base, actor=ACTOR, preserve_read_only=True, row_check=access.row_check("update", "shipments"))
 
     return_id = ""
     if rma:

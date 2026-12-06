@@ -31,6 +31,7 @@ import html
 import json
 import os
 
+import object_access
 import object_banking
 import object_books_status
 import object_records
@@ -75,7 +76,7 @@ def _assurance_badge(assurance) -> str:
     return f'<span class="badge {tone}">{_esc(label)}</span>'
 
 
-def _currency_for(base, account):
+def _currency_for(base, account, access):
     """The denomination code an account is kept in.
 
     value_accounts names a denomination record rather than carrying a
@@ -92,19 +93,23 @@ def _currency_for(base, account):
             "denominations", denomination_id, base_dir=base)
     except Exception:
         return "USD"
+    if not access.within_requires("read", "denominations", row):
+        return "USD"
     return str(row.get("code") or "USD")
 
 
-def _my_accounts(base, user_id):
+def _my_accounts(base, user_id, access):
     # access: own rows only: kept to owner_id == the caller's user_id in this expression
-    return [a for a in object_records.read_collection_records("value_accounts", base_dir=base)
-            if a.get("owner_id") == user_id]
+    return access.fenced("value_accounts", [
+        a for a in object_records.read_collection_records("value_accounts", base_dir=base)
+        if a.get("owner_id") == user_id])
 
 
-def _my_lines(base, user_id, bank_account_id):
+def _my_lines(base, user_id, bank_account_id, access):
     # access: own rows only: kept to owner_id == the caller's user_id in this expression
-    return [l for l in object_records.read_collection_records("bank_lines", base_dir=base)
-            if l.get("bank_account_id") == bank_account_id and l.get("owner_id") == user_id]
+    return access.fenced("bank_lines", [
+        l for l in object_records.read_collection_records("bank_lines", base_dir=base)
+        if l.get("bank_account_id") == bank_account_id and l.get("owner_id") == user_id])
 
 
 def _suggestion_summary(row) -> str:
@@ -295,7 +300,8 @@ def GET(request):
                      "your bank accounts and their reconciliation statements.</p>")
 
     base = _base_dir()
-    accounts = _my_accounts(base, user_id)
+    access = object_access.Access(identity, base_dir=base)
+    accounts = _my_accounts(base, user_id, access)
     requested_id = str(request.get("account") or "").strip()
     # Owner scoping happens right here: an id the caller does not own is
     # simply not in `accounts`, so it is silently treated as no selection
@@ -308,7 +314,7 @@ def GET(request):
     if selected is not None:
         as_of = str(request.get("as_of") or "").strip()
         result = object_banking.reconciliation(selected["id"], base_dir=base, as_of=as_of)
-        lines = _my_lines(base, user_id, selected["id"])
+        lines = _my_lines(base, user_id, selected["id"], access)
         open_lines = sorted(
             (l for l in lines if (l.get("match_status") or "unmatched") in ("unmatched", "suggested")),
             key=lambda l: l.get("posted_on") or "")
@@ -317,7 +323,7 @@ def GET(request):
              and (l.get("resolved_as") or "") == "timing"),
             key=lambda l: l.get("posted_on") or "")
         body += _statement_html(selected, result, open_lines, timing_lines,
-                                _currency_for(base, selected))
+                                _currency_for(base, selected, access))
     elif requested_id:
         body += '<p class="hint">That account was not found among yours.</p>'
 

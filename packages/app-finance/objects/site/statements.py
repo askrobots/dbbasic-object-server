@@ -242,8 +242,12 @@ def GET(request):
     base = _base_dir()
 
     owner = _books_owner(identity, user_id)
-    pl = object_finance.profit_and_loss(base_dir=base, owner=owner, start=start, end=end)
-    bs = object_finance.balance_sheet(base_dir=base, owner=owner, as_of=as_of)
+    # Whose books (owner) is stricter than the allow rules, not than a
+    # require: the rows folded go through the caller's fences too.
+    import object_access
+    fence = object_access.Access(identity, base_dir=base).fenced
+    pl = object_finance.profit_and_loss(base_dir=base, owner=owner, start=start, end=end, fence=fence)
+    bs = object_finance.balance_sheet(base_dir=base, owner=owner, as_of=as_of, fence=fence)
 
     body = (
         '<div class="breadcrumb"><a href="/">Home</a> / Statements</div>'

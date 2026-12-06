@@ -44,6 +44,7 @@ _STYLE = """
 
 import os
 
+import object_access
 import object_records
 import object_stock
 
@@ -56,7 +57,7 @@ def _data_dir() -> str:
     return os.environ.get(DATA_DIR_ENV, object_records.DEFAULT_DATA_DIR)
 
 
-def _name_lookup(collection: str, owner: str, base_dir: str) -> dict[str, str]:
+def _name_lookup(collection: str, owner: str, base_dir: str, access) -> dict[str, str]:
     """Return {id: name} for one owner's records in a collection, or {}
     when the read fails for any reason (e.g. no rows yet) -- a display
     fallback (the raw id) always covers a lookup miss, so this never needs
@@ -69,7 +70,7 @@ def _name_lookup(collection: str, owner: str, base_dir: str) -> dict[str, str]:
         return {}
     return {
         record["id"]: (record.get("name") or record["id"])
-        for record in records
+        for record in access.fenced(collection, records)
         if record.get("id") and record.get("owner_id") == owner
     }
 
@@ -92,9 +93,10 @@ def GET(request):
         script = ""
     else:
         base_dir = _data_dir()
-        summary = object_stock.stock_levels(base_dir=base_dir, owner=user_id)
-        product_names = _name_lookup("products", user_id, base_dir)
-        location_names = _name_lookup("locations", user_id, base_dir)
+        access = object_access.Access(identity, base_dir=base_dir)
+        summary = object_stock.stock_levels(base_dir=base_dir, owner=user_id, fence=access.fenced)
+        product_names = _name_lookup("products", user_id, base_dir, access)
+        location_names = _name_lookup("locations", user_id, base_dir, access)
 
         level_rows = "".join(
             "<tr><td>{product}</td><td>{location}</td><td class=\"num\">{quantity}</td></tr>".format(

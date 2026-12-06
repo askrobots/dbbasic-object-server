@@ -28,6 +28,7 @@ import html as html_lib
 import os
 import re
 
+import object_access
 import object_records
 
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -85,6 +86,9 @@ def GET(request):
         rows = object_records.read_collection_records(COLLECTION, base_dir=_data_dir())
     except Exception:   # the collection is not installed yet: nothing is published
         return _not_found()
+    # A public page or the caller's own is stricter than the allow rules,
+    # not than a require the reader is held to.
+    rows = object_access.Access(identity, base_dir=_data_dir()).fenced(COLLECTION, rows)
     row = find_page(site, page, identity.get("user_id"), rows)
     if row is None:
         return _not_found()

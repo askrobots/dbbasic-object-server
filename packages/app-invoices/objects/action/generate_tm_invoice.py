@@ -72,10 +72,11 @@ def _base_dir():
     return os.environ.get("DBBASIC_DATA_DIR", "data")
 
 
-def _setting(base, key, default):
+def _setting(base, key, default, access):
     try:
         # access: role-only object (execute grant role:manager)
-        for row in object_records.read_collection_records("app_settings", base_dir=base):
+        for row in access.fenced("app_settings",
+                                 object_records.read_collection_records("app_settings", base_dir=base)):
             if row.get("key") == key and str(row.get("value") or "").strip():
                 return row["value"].strip()
     except Exception:
@@ -98,7 +99,7 @@ def _text(value):
     return str(value if value is not None else "").strip()
 
 
-def _billable_entries(base, project_id, through):
+def _billable_entries(base, project_id, through, access):
     """Approved, unbilled hours for this project up to a date.
 
     An entry with an invoice_id is skipped no matter what its status says:
@@ -113,7 +114,7 @@ def _billable_entries(base, project_id, through):
     except Exception as exc:
         raise Unreadable(f"time_logs: {str(exc)[:160]}") from exc
     out = []
-    for row in rows:
+    for row in _billable_by(access, "time_logs", access.fenced("time_logs", rows)):
         if _text(row.get("status")) != "approved":
             continue
         if _text(row.get("invoice_id")):
@@ -129,11 +130,27 @@ def _billable_entries(base, project_id, through):
     return out
 
 
+def _billable_by(access, collection, rows):
+    """Of ``rows`` (already fenced for read), the ones a role-only run may
+    bill for this caller: a manager's role is stricter than the allow
+    rules, not than a require. A row is billed by marking it billed, so it
+    must also be inside the caller's require rules for update as it is and
+    as it will be (status billed, on an invoice). A row outside is not this
+    caller's to bill and is left for someone it is not fenced from."""
+    out = []
+    for row in rows:
+        billed = {**row, "status": "billed", "invoice_id": "pending"}
+        if (access.within_requires("update", collection, row)
+                and access.within_requires("update", collection, billed)):
+            out.append(row)
+    return out
+
+
 class Unreadable(Exception):
     """What is billable could not be read: an unknown, not "nothing"."""
 
 
-def _billable_expenses(base, project_id, through):
+def _billable_expenses(base, project_id, through, access):
     """Approved, unbilled, billable costs for this project up to a date.
 
     Unbillable expenses are skipped here and only here: they still posted
@@ -150,7 +167,7 @@ def _billable_expenses(base, project_id, through):
         # and the costs silently waited for a later one.
         raise Unreadable(f"expenses: {str(exc)[:160]}") from exc
     out = []
-    for row in rows:
+    for row in _billable_by(access, "expenses", access.fenced("expenses", rows)):
         if _text(row.get("status")) != "approved":
             continue
         if _text(row.get("invoice_id")):
@@ -185,7 +202,7 @@ def _group_key(entry, grouping):
     return _text(entry.get("id"))
 
 
-def _describe(entries, grouping, base):
+def _describe(entries, grouping, base, access):
     """One line's worth of English.
 
     A T&M line names the work, the hours and the rate, because the hours
@@ -205,21 +222,23 @@ def _describe(entries, grouping, base):
         return f"{who}: {worked_hours} hours{rate_note}"
     if grouping == "by_task":
         task = _text(first.get("task_id")) or "Unassigned"
-        title = _lookup(base, "tasks", task, "title") or task or "Work"
+        title = _lookup(base, "tasks", task, "title", access) or task or "Work"
         return f"{title}: {worked_hours} hours{rate_note}"
     notes = _text(first.get("notes"))
     worked_on = _text(first.get("started_at"))[:10]
-    label = notes or _lookup(base, "tasks", _text(first.get("task_id")), "title") or "Work"
+    label = notes or _lookup(base, "tasks", _text(first.get("task_id")), "title", access) or "Work"
     return f"{worked_on} {label}: {worked_hours} hours{rate_note}"
 
 
-def _lookup(base, collection, record_id, field):
+def _lookup(base, collection, record_id, field, access):
     if not record_id:
         return ""
     try:
         # access: role-only object (execute grant role:manager)
         row = object_records.get_collection_record(collection, record_id, base_dir=base)
     except Exception:
+        return ""
+    if not access.within_requires("read", collection, row or {}):
         return ""
     return _text((row or {}).get(field))
 
@@ -261,7 +280,10 @@ def POST(request):
     # lets a caller name only a contact they may read. Asked before
     # anything is read or written; a hidden contact and a missing one get
     # its one 400.
-    refusal = object_access.Access(request.get("_identity"), base_dir=base).relation_refusal(
+    # Over HTTP the caller; in process (no _identity) anonymous, which only a
+    # require for `public` could fence.
+    access = object_access.Access(request.get("_identity"), base_dir=base)
+    refusal = access.relation_refusal(
         "invoices", {"customer_id": _text(request.get("customer_id"))})
     if refusal:
         status, answer = refusal
@@ -270,16 +292,16 @@ def POST(request):
     through = _text(request.get("through_date"))[:10] or date.today().isoformat()
     dry_run = _truthy(request.get("dry_run"))
     grouping = _text(request.get("grouping")) or _setting(
-        base, "billing.tm_line_grouping", "detail")
+        base, "billing.tm_line_grouping", "detail", access)
     if grouping not in GROUPINGS:
         return {"status": 400,
                 "error": f"grouping must be one of {', '.join(GROUPINGS)}"}
 
     try:
-        entries = _billable_entries(base, project_id, through)
+        entries = _billable_entries(base, project_id, through, access)
         if entries is None:
             return {"ok": True, "skipped": "time tracking not installed (time_logs absent)"}
-        expenses = _billable_expenses(base, project_id, through)
+        expenses = _billable_expenses(base, project_id, through, access)
     except Unreadable as exc:
         return {"status": 503,
                 "error": (f"What is billable could not be read ({exc}), so no "
@@ -306,9 +328,9 @@ def POST(request):
                 "grouping": grouping}
 
     customer_name = (_text(request.get("customer_name"))
-                     or _lookup(base, "projects", project_id, "name")
+                     or _lookup(base, "projects", project_id, "name", access)
                      or "Customer")
-    due_days = _int(_setting(base, "billing.invoice_due_days", "14"), 14)
+    due_days = _int(_setting(base, "billing.invoice_due_days", "14", access), 14)
     invoice_id = object_ids.new_uuid4()
     if owner is None:
         owner = (_text(request.get("owner_id"))
@@ -331,15 +353,24 @@ def POST(request):
                   "against the time entries that point at it"),
         "owner_id": owner,
     }
-    number = _claim_number(base, header, f"TM-{(project_id or 'ALL')[:8]}-{through}")
+    # The header as created and as finished must be inside the caller's
+    # require rules, asked before anything is claimed or written; each write
+    # below checks its own final row again (row_check).
+    finished = {**header, "subtotal_cents": "0", "total_cents": "0",
+                "notes": f"Generated by {ACTOR} [{marker}]"}
+    if not (access.within_requires("create", "invoices", header)
+            and access.within_requires("update", "invoices", finished)):
+        return {"status": 403, "error": ("A required condition refuses this invoice for you. "
+                                         "Nothing was billed.")}
+    number = _claim_number(base, header, f"TM-{(project_id or 'ALL')[:8]}-{through}", access)
     if number is None:
         return {"status": 409,
                 "error": ("Could not find a free invoice number for this run; "
                           "nothing was billed.")}
 
-    claimed_entries, claim_error = _claim_all(base, "time_logs", entries, invoice_id)
+    claimed_entries, claim_error = _claim_all(base, "time_logs", entries, invoice_id, access)
     claimed_expenses, expense_error = (
-        _claim_all(base, "expenses", expenses, invoice_id)
+        _claim_all(base, "expenses", expenses, invoice_id, access)
         if claim_error is None else ([], None))
     claim_error = claim_error or expense_error
     if not claimed_entries and not claimed_expenses:
@@ -374,13 +405,14 @@ def POST(request):
             {
                 "id": object_ids.new_uuid4(),
                 "invoice_id": invoice_id,
-                "description": _describe(group, grouping, base),
+                "description": _describe(group, grouping, base, access),
                 "quantity": object_rates.hours(seconds),
                 "unit_price_cents": str(_int(group[0].get("hourly_rate_cents"))),
                 "line_total_cents": str(amount),
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR,
+            row_check=access.row_check("create", "invoice_lines"))
         lines += 1
 
     # Expenses are never grouped: one receipt, one line. Collapsing them
@@ -401,7 +433,8 @@ def POST(request):
                 "line_total_cents": str(amount),
                 "owner_id": owner,
             },
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR,
+            row_check=access.row_check("create", "invoice_lines"))
         lines += 1
 
     # access: role-only object (execute grant role:manager)
@@ -409,7 +442,8 @@ def POST(request):
         "invoices", invoice_id,
         {"subtotal_cents": str(total_cents), "total_cents": str(total_cents),
          "notes": f"Generated by {ACTOR} [{marker}]"},
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR,
+        row_check=access.row_check("update", "invoices"))
 
     result = {"ok": True, "invoiced": 1, "invoice_id": invoice_id,
               "number": number,
@@ -433,7 +467,7 @@ def POST(request):
 MAX_NUMBER_SUFFIX = 99
 
 
-def _claim_number(base, header, base_number):
+def _claim_number(base, header, base_number, access):
     """Write the header under the first free number: base, base-2, ...
 
     The unique key on number_key makes the write itself the claim. A number
@@ -444,8 +478,8 @@ def _claim_number(base, header, base_number):
     """
     try:
         # access: role-only object (execute grant role:manager)
-        taken = {_text(r.get("number")) for r in
-                 object_records.read_collection_records("invoices", base_dir=base)}
+        taken = {_text(r.get("number")) for r in access.fenced(
+                 "invoices", object_records.read_collection_records("invoices", base_dir=base))}
     except Exception:
         taken = set()
     for n in range(1, MAX_NUMBER_SUFFIX + 1):
@@ -456,14 +490,15 @@ def _claim_number(base, header, base_number):
             # access: role-only object (execute grant role:manager)
             object_records.create_collection_record(
                 "invoices", {**header, "number": number, "number_key": number},
-                base_dir=base, actor=ACTOR, preserve_read_only=True)
+                base_dir=base, actor=ACTOR, preserve_read_only=True,
+                row_check=access.row_check("create", "invoices"))
         except object_records.UniqueConstraintError:
             continue
         return number
     return None
 
 
-def _claim_all(base, collection, rows, invoice_id):
+def _claim_all(base, collection, rows, invoice_id, access):
     """Compare-and-set each row to billed on this invoice. Returns the rows
     this run won, and the first unexpected error (claiming stops there)."""
     won = []
@@ -474,7 +509,8 @@ def _claim_all(base, collection, rows, invoice_id):
                 collection, row["id"],
                 {"status": "billed", "invoice_id": invoice_id},
                 base_dir=base, actor=ACTOR,
-                expected_rev=object_records.compute_record_rev(row))
+                expected_rev=object_records.compute_record_rev(row),
+                row_check=access.row_check("update", collection))
         except (object_records.VersionConflictError,
                 object_records.RecordNotFoundError):
             continue            # another run (or an edit) got there first

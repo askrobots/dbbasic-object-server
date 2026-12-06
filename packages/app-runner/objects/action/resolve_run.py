@@ -146,12 +146,12 @@ def POST(request):
                           f"({str(exc)[:120]}), so nothing was decided. Try "
                           f"again in a moment.")}
     try:
-        return _resolve(request, base, run, run_id, decision, user_id)
+        return _resolve(request, base, run, run_id, decision, user_id, access)
     finally:
         object_claims.release(RUNS, run_id, claim, base_dir=base, actor=ACTOR)
 
 
-def _resolve(request, base, run, run_id, decision, user_id):
+def _resolve(request, base, run, run_id, decision, user_id, access):
     """Everything after the claim: read, decide, write."""
     status = _text(run.get("status"))
     if status != object_template_runs.NEEDS_REVIEW_STATUS:
@@ -165,6 +165,20 @@ def _resolve(request, base, run, run_id, decision, user_id):
                           f"guess.")}
 
     succeeded = decision == "charge"
+    note = _text(request.get("note"))
+    resolution = (f"Resolved by {user_id} as {decision} on {_now()}."
+                  + (f" {note}" if note else ""))
+    changes = {"status": "succeeded" if succeeded else "failed",
+               "error": (_text(run.get("error")) + "\n\n" + resolution)[:2000],
+               "finished_at": _now(), "action_claim": ""}
+    # The run before and after the decision must both be inside every
+    # require rule the caller is held to, asked BEFORE any money moves: the
+    # status write below checks the final row again (row_check), but a
+    # refusal there would come after the ledger was written.
+    if not (access.within_requires("update", RUNS, run)
+            and access.within_requires("update", RUNS, {**run, **changes})):
+        return {"status": 403, "error": ("A required condition keeps you from deciding this run. "
+                                         "Nothing was written.")}
 
     # Money first, then status -- the same ordering the runner uses, and
     # for the same reason: a crash between them leaves money correct and
@@ -201,15 +215,10 @@ def _resolve(request, base, run, run_id, decision, user_id):
         object_wallet.write_each_once(written, base_dir=base, actor=user_id)
         settled = "settled" if written else "nothing to settle (free run)"
 
-    note = _text(request.get("note"))
-    resolution = (f"Resolved by {user_id} as {decision} on {_now()}."
-                  + (f" {note}" if note else ""))
     object_records.update_collection_record(
-        RUNS, run_id,
-        {"status": "succeeded" if succeeded else "failed",
-         "error": (_text(run.get("error")) + "\n\n" + resolution)[:2000],
-         "finished_at": _now(), "action_claim": ""},
-        base_dir=base, actor=user_id, preserve_read_only=True)
+        RUNS, run_id, changes,
+        base_dir=base, actor=user_id, preserve_read_only=True,
+        row_check=access.row_check("update", RUNS))
 
     return {"status": 200, "ok": True, "run_id": run_id,
             "decision": decision, "settlement": settled,

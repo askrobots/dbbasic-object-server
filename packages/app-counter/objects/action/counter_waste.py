@@ -253,7 +253,7 @@ def _post(request):
             moved = True
         # access: system write after access check above (the caller's own waste record)
         object_records.create_collection_record("waste_logs", row, base_dir=base, actor=actor,
-                                                preserve_read_only=True)
+                                                preserve_read_only=True, row_check=access.row_check("create", "waste_logs"))
     except Exception as exc:  # noqa: BLE001
         if approval is not None and not moved:
             try:

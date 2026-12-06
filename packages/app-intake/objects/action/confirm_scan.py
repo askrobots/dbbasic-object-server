@@ -253,6 +253,14 @@ def POST(request):
     # The claim: one expense per scan, enforced by expenses.json's unique
     # key on generated_from inside the write lock.
     expense["generated_from"] = f"scans/{scan_id}"
+    # access.get above judged the scan BEFORE the change; the scan as it
+    # will be (confirmed, pointing at its expense) must be inside every
+    # require rule the caller is held to as well, asked before the expense
+    # is written. The write below checks the final row again (row_check).
+    if not access.within_requires("update", "scans", {**scan, "status": "confirmed",
+                                                      "confirmed_record": "expenses/pending"}):
+        return {"status": 403, "error": ("A required condition keeps you from confirming this "
+                                         "scan. Nothing was written.")}
     linked_existing = False
     try:
         # access: system write after the access check above (the scan was read for update through Access; the expense's pointers passed relation_refusal)
@@ -273,7 +281,7 @@ def POST(request):
         object_records.update_collection_record(
             "scans", scan_id,
             {"status": "confirmed", "confirmed_record": reference},
-            base_dir=base, actor=ACTOR)
+            base_dir=base, actor=ACTOR, row_check=access.row_check("update", "scans"))
     except Exception as exc:
         return {"status": 409,
                 "error": (f"The draft expense {expense['id']} exists, but the "

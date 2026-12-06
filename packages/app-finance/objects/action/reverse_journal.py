@@ -44,6 +44,7 @@ to refuse, answers that as a refusal rather than moving the date.
 import os
 import re
 
+import object_access
 import object_finance
 import object_records
 
@@ -67,6 +68,10 @@ def POST(request):
         # access: the journal must be the caller's own, or the caller an admin: checked on the next lines
         journal = object_records.get_collection_record("fin_journals", journal_id, base_dir=base)
     except Exception:
+        return {"status": 404, "error": f"Journal not found: {journal_id}"}
+    # A keeper's role or owning the journal is stricter than the allow rules,
+    # not than a require: a journal outside one reads as missing.
+    if not object_access.Access(identity, base_dir=base).within_requires("read", "fin_journals", journal):
         return {"status": 404, "error": f"Journal not found: {journal_id}"}
 
     # The books are kept by the bookkeeper and the owner (decision 5,

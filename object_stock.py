@@ -69,7 +69,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import object_collections
 import object_records
@@ -82,6 +82,11 @@ LOCATIONS_COLLECTION = "locations"
 # excluded from total_quantity's on-hand figure. Matches locations.json's
 # location_type enum tail (customer, supplier, virtual).
 VIRTUAL_LOCATION_TYPES = frozenset({"customer", "supplier", "virtual"})
+
+# A caller's require rules, applied to the rows a fold reads
+# (object_access.Access.fenced): (collection, rows) -> the rows the caller's
+# fences let through. None: no caller (a system fold).
+Fence = Callable[[str, list], list]
 
 
 def _decimal(value: Any) -> Decimal:
@@ -100,12 +105,15 @@ def _stock_moves(
     base_dir: Path | str,
     owner: str | None = None,
     roots: Iterable[Path] | None = None,
+    fence: Fence | None = None,
 ) -> list[dict[str, str]]:
     moves = object_records.read_collection_records(
         STOCK_MOVES_COLLECTION, base_dir=base_dir, roots=roots
     )
     if owner is not None:
         moves = [move for move in moves if move.get("owner_id") == owner]
+    if fence is not None:
+        moves = fence(STOCK_MOVES_COLLECTION, moves)
     return moves
 
 
@@ -114,6 +122,7 @@ def _locations(
     base_dir: Path | str,
     owner: str | None = None,
     roots: Iterable[Path] | None = None,
+    fence: Fence | None = None,
 ) -> list[dict[str, str]]:
     """Return locations records, or [] when the collection isn't known yet.
 
@@ -131,6 +140,8 @@ def _locations(
         return []
     if owner is not None:
         locations = [loc for loc in locations if loc.get("owner_id") == owner]
+    if fence is not None:
+        locations = fence(LOCATIONS_COLLECTION, locations)
     return locations
 
 
@@ -139,13 +150,14 @@ def virtual_location_ids(
     base_dir: Path | str,
     owner: str | None = None,
     roots: Iterable[Path] | None = None,
+    fence: Fence | None = None,
 ) -> set[str]:
     """Return the set of location ids whose location_type is virtual
     (customer, supplier, or virtual) -- the ids total_quantity excludes.
     """
     return {
         loc["id"]
-        for loc in _locations(base_dir=base_dir, owner=owner, roots=roots)
+        for loc in _locations(base_dir=base_dir, owner=owner, roots=roots, fence=fence)
         if loc.get("id") and loc.get("location_type") in VIRTUAL_LOCATION_TYPES
     }
 
@@ -260,6 +272,7 @@ def stock_levels(
     base_dir: Path | str,
     owner: str | None = None,
     roots: Iterable[Path] | None = None,
+    fence: Fence | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Return a page-ready summary: per-(product, location) net quantity,
     and per-product on-hand totals (virtual locations excluded).
@@ -268,9 +281,18 @@ def stock_levels(
     is cheaper than calling quantity_at_location/total_quantity in a loop
     per product. Quantities are returned as strings (str(Decimal(...))) --
     JSON- and TSV-safe, exact, never a float.
+
+    ``fence``: the caller's require rules (Access.fenced). An owner-scoped
+    fold for a person must pass one: owner_id == the caller is stricter than
+    the allow rules but not than a require, which may fence the caller out
+    of some of their own rows.
     """
-    moves = _stock_moves(base_dir=base_dir, owner=owner, roots=roots)
+    moves = _stock_moves(base_dir=base_dir, owner=owner, roots=roots, fence=fence)
     levels = _fold_levels(moves)
+    # Not fenced: which locations are outside the shop only classifies the
+    # moves already fenced above (nothing of a location is shown), and a
+    # fenced-out customer location read as a shelf would count sold goods
+    # as on hand.
     virtual_ids = virtual_location_ids(base_dir=base_dir, owner=owner, roots=roots)
 
     totals: dict[str, Decimal] = {}

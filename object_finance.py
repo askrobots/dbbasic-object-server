@@ -65,7 +65,7 @@ from __future__ import annotations
 import datetime as _dt
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import object_collections
 import object_ids
@@ -86,6 +86,17 @@ _ACCOUNT_TYPE_ORDER = {
 }
 
 _STATUS_POSTED = "posted"
+
+
+# A caller's require rules, applied to the rows a report folds
+# (object_access.Access.fenced): (collection, rows) -> the rows the caller's
+# fences let through. None: no caller (the daemon, an admin-level report).
+Fence = Callable[[str, list], list]
+
+
+def _read(collection: str, *, base_dir, roots, fence: Fence | None) -> list[dict[str, Any]]:
+    rows = object_records.read_collection_records(collection, base_dir=base_dir, roots=roots)
+    return rows if fence is None else fence(collection, rows)
 
 
 def to_cents(value: Any) -> int:
@@ -158,6 +169,7 @@ def trial_balance(
     base_dir: Path | str = DEFAULT_DATA_DIR,
     roots: Iterable[Path] | None = None,
     owner: str | None = None,
+    fence: Fence | None = None,
 ) -> list[dict[str, Any]]:
     """Per-account debit/credit totals over POSTED journals only.
 
@@ -188,7 +200,7 @@ def trial_balance(
     Sorted in conventional statement order (asset, liability, equity,
     income, expense), then by account code/name within each type.
     """
-    journals = object_records.read_collection_records("fin_journals", base_dir=base_dir, roots=roots)
+    journals = _read("fin_journals", base_dir=base_dir, roots=roots, fence=fence)
     posted_journal_ids = {
         journal.get("id")
         for journal in journals
@@ -198,7 +210,7 @@ def trial_balance(
     if not posted_journal_ids:
         return []
 
-    lines = object_records.read_collection_records("fin_journal_lines", base_dir=base_dir, roots=roots)
+    lines = _read("fin_journal_lines", base_dir=base_dir, roots=roots, fence=fence)
     totals_by_account: dict[str, list[int]] = {}
     for line in lines:
         if line.get("journal_id") not in posted_journal_ids:
@@ -215,7 +227,7 @@ def trial_balance(
 
     accounts_by_id = {
         account.get("id"): account
-        for account in object_records.read_collection_records("fin_accounts", base_dir=base_dir, roots=roots)
+        for account in _read("fin_accounts", base_dir=base_dir, roots=roots, fence=fence)
     }
 
     rows = []
@@ -594,7 +606,7 @@ def _posted_journal_ids(
 
 
 def _fold_account_totals(
-    posted_journal_ids: set[str], *, base_dir, roots,
+    posted_journal_ids: set[str], *, base_dir, roots, fence: Fence | None = None,
 ) -> dict[str, list[int]]:
     """Fold fin_journal_lines into {account_id: [debit_cents, credit_cents]}
     for exactly the given set of already-filtered posted journal ids.
@@ -607,7 +619,7 @@ def _fold_account_totals(
     totals_by_account: dict[str, list[int]] = {}
     if not posted_journal_ids:
         return totals_by_account
-    lines = object_records.read_collection_records("fin_journal_lines", base_dir=base_dir, roots=roots)
+    lines = _read("fin_journal_lines", base_dir=base_dir, roots=roots, fence=fence)
     for line in lines:
         if line.get("journal_id") not in posted_journal_ids:
             continue
@@ -628,6 +640,7 @@ def profit_and_loss(
     start: str = "",
     end: str = "",
     entity_id: str = "",
+    fence: Fence | None = None,
 ) -> dict[str, Any]:
     """Income statement: income and expense accounts, folded over POSTED
     journals dated within [start, end] (either bound blank = unbounded).
@@ -669,7 +682,7 @@ def profit_and_loss(
     empty or nonexistent ledger returns all-zero totals and empty row
     lists rather than raising.
     """
-    journals = object_records.read_collection_records("fin_journals", base_dir=base_dir, roots=roots)
+    journals = _read("fin_journals", base_dir=base_dir, roots=roots, fence=fence)
     posted_journal_ids = _posted_journal_ids(
         journals, owner=owner, entity_id=entity_id, start=start, end=end)
 
@@ -685,13 +698,13 @@ def profit_and_loss(
     if not posted_journal_ids:
         return empty
 
-    totals_by_account = _fold_account_totals(posted_journal_ids, base_dir=base_dir, roots=roots)
+    totals_by_account = _fold_account_totals(posted_journal_ids, base_dir=base_dir, roots=roots, fence=fence)
     if not totals_by_account:
         return empty
 
     accounts_by_id = {
         account.get("id"): account
-        for account in object_records.read_collection_records("fin_accounts", base_dir=base_dir, roots=roots)
+        for account in _read("fin_accounts", base_dir=base_dir, roots=roots, fence=fence)
     }
 
     income_rows: list[dict[str, Any]] = []
@@ -740,6 +753,7 @@ def balance_sheet(
     roots: Iterable[Path] | None = None,
     as_of: str = "",
     entity_id: str = "",
+    fence: Fence | None = None,
 ) -> dict[str, Any]:
     """Balance sheet: assets, liabilities, and equity as of a date (blank
     as_of = every posted journal, no upper bound).
@@ -797,15 +811,15 @@ def balance_sheet(
     if everything is fine -- silence here is the failure mode this
     function exists to prevent.
     """
-    journals = object_records.read_collection_records("fin_journals", base_dir=base_dir, roots=roots)
+    journals = _read("fin_journals", base_dir=base_dir, roots=roots, fence=fence)
     posted_journal_ids = _posted_journal_ids(
         journals, owner=owner, entity_id=entity_id, start="", end=as_of)
 
-    totals_by_account = _fold_account_totals(posted_journal_ids, base_dir=base_dir, roots=roots)
+    totals_by_account = _fold_account_totals(posted_journal_ids, base_dir=base_dir, roots=roots, fence=fence)
 
     accounts_by_id = {
         account.get("id"): account
-        for account in object_records.read_collection_records("fin_accounts", base_dir=base_dir, roots=roots)
+        for account in _read("fin_accounts", base_dir=base_dir, roots=roots, fence=fence)
     }
 
     assets: list[dict[str, Any]] = []
@@ -845,7 +859,8 @@ def balance_sheet(
     liabilities.sort(key=_sort_key)
     equity.sort(key=_sort_key)
 
-    pl = profit_and_loss(base_dir=base_dir, owner=owner, roots=roots, start="", end=as_of, entity_id=entity_id)
+    pl = profit_and_loss(base_dir=base_dir, owner=owner, roots=roots, start="", end=as_of, entity_id=entity_id,
+                         fence=fence)
     net_income_cents = pl["net_income_cents"]
     equity.append({
         "account_id": "",

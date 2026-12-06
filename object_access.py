@@ -393,6 +393,64 @@ class Access:
             return list(rows)
         return [row for row in rows if self.can(action, collection, row)]
 
+    def within_requires(self, action: str, collection: str, record: Mapping[str, Any] | None) -> bool:
+        """Does ``record`` meet every require rule that fences this subject
+        doing ``action`` on ``collection``? The engine's require step alone
+        (object_permissions.failing_require), for the one shape ``can`` does
+        not cover: code whose own check is stricter than the rules (the
+        caller's own rows, a role-only object) and so never asks ``can``,
+        and a write that must hold the fence on the row AFTER its change.
+        Not a grant: True says only that no require refuses the row. False
+        when the policy cannot be read; an admin role is always True."""
+        if self.policy is None or not isinstance(record, Mapping):
+            return False
+        try:
+            return object_permissions.failing_require(
+                self.subject, action, policy=self.policy, collection=collection, record=record) is None
+        except (TypeError, ValueError):
+            return False
+
+    def fenced(self, collection: str, rows: Iterable[Mapping[str, Any]], action: str = READ) -> list:
+        """The rows that meet every require rule fencing this subject (see
+        ``within_requires``), in their order: what an owner-scoped fold or
+        a role-only object must pass the rows it read through before using
+        them. Every row when the policy holds no require (the common case,
+        asked once, not per row); none when the policy cannot be read."""
+        if self.policy is None:
+            return []
+        rows = list(rows)
+        if not object_permissions.has_require_rules(self.policy) or self.is_admin:
+            return rows
+        return [row for row in rows if self.within_requires(action, collection, row)]
+
+    def row_check(self, action: str, collection: str):
+        """A ``row_check`` for object_records.create_collection_record /
+        update_collection_record: the require rules, asked of the row
+        exactly as storage would write it (after defaults and computed
+        fields), under the write lock. A row they refuse raises
+        object_records.RowRefusedError and nothing is written. None (nothing
+        to ask) when the policy holds no require or the subject is an
+        admin; a check that refuses every row when the policy cannot be
+        read. Pass it on every write an object makes for a person, so a
+        write cannot move a row out of a fence its gate checked it was in::
+
+            object_records.update_collection_record(
+                "scans", scan_id, changes, base_dir=base,
+                row_check=access.row_check("update", "scans"))
+        """
+        if self.policy is None:
+            return lambda row: ("The permission policy cannot be read, so this write cannot be "
+                                "checked. Nothing was written.")
+        if not object_permissions.has_require_rules(self.policy) or self.is_admin:
+            return None
+
+        def check(row: Mapping[str, Any]) -> str | None:
+            if self.within_requires(action, collection, row):
+                return None
+            return (f"This {collection} row would be outside a required condition for you, "
+                    "so it cannot be written. Nothing was written.")
+        return check
+
     def relation_refusal(self, collection: str, record: Mapping[str, Any],
                          existing: Mapping[str, Any] | None = None):
         """The record API's answer to a write of ``record`` that points a

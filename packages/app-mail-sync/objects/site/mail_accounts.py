@@ -23,6 +23,7 @@ import html
 import json
 import os
 
+import object_access
 import object_feature_flags
 import object_mail
 import object_records
@@ -130,7 +131,9 @@ def GET(request):
             body = '<p class="hint">Mail sync is not installed on this server.</p>'
             script = ""
         else:
-            accounts = [row for row in rows if _text(row.get("owner_id")) == str(user_id)]
+            # Owning a row is stricter than the allow rules, not than a require.
+            accounts = [row for row in object_access.Access(identity, base_dir=base).fenced("mail_accounts", rows)
+                        if _text(row.get("owner_id")) == str(user_id)]
             try:
                 services = {entry["service"] for entry in
                             object_service_keys.list_service_key_status(str(user_id), base_dir=base)}

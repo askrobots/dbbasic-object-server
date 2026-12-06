@@ -193,7 +193,7 @@ def POST(request):
                 try:
                     object_records.update_collection_record(
                         "payments", payment_id, {"status": "bounced"},
-                        base_dir=base, actor=ACTOR)
+                        base_dir=base, actor=ACTOR, row_check=access.row_check("update", "payments"))
                 except Exception as exc:
                     return {"status": 409,
                             "error": f"Could not bounce payment {payment_id}: {str(exc)[:160]}"}
@@ -215,7 +215,7 @@ def POST(request):
     # stays readable after a human decided otherwise.
     try:
         object_records.update_collection_record(
-            "bank_lines", line_id, changes, base_dir=base, actor=ACTOR)
+            "bank_lines", line_id, changes, base_dir=base, actor=ACTOR, row_check=access.row_check("update", "bank_lines"))
     except Exception as exc:
         return {"status": 409, "error": f"Could not update the line: {str(exc)[:160]}"}
 

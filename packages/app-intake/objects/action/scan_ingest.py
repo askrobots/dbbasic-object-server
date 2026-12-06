@@ -81,6 +81,7 @@ def POST(request):
     owner, refusal = _owner(request, base)
     if refusal:
         return refusal
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     if not owner:
         return {"status": 401,
                 "error": "Ingest needs an owner: a scan belongs to somebody."}
@@ -117,7 +118,7 @@ def POST(request):
     # written a second time before the create is refused.
     try:
         # access: the caller's own scan: owner_id is the caller's user_id
-        for row in object_records.read_collection_records("scans", base_dir=base):
+        for row in access.fenced("scans", object_records.read_collection_records("scans", base_dir=base)):
             if (row.get("content_sha256") == digest
                     and _text(row.get("owner_id")) == owner):
                 return {"ok": True, "scan_id": row["id"], "duplicate": True,
@@ -155,11 +156,16 @@ def POST(request):
     # pointed at somebody else's books was confirmed into an expense, and
     # then a journal, in those books. A missing entity and one the caller
     # may not see get the record API's one answer.
-    refusal = object_access.Access(request.get("_identity"), base_dir=base).relation_refusal(
-        "scans", record)
+    refusal = access.relation_refusal("scans", record)
     if refusal:
         status, answer = refusal
         return {**answer, "status": status}
+    # The caller's own scan is stricter than the allow rules, not than a
+    # require: asked before any bytes are stored, and again of the stored
+    # row (row_check below).
+    if not access.within_requires("create", "scans", record):
+        return {"status": 403, "error": ("A required condition refuses this scan. "
+                                         "Nothing was stored.")}
 
     try:
         size = object_user_files.save_file(owner, file_id, body, base_dir=base)
@@ -172,7 +178,8 @@ def POST(request):
         "scans", record,
         # file_id is read-only in the schema: only this action names the
         # bytes a scan stands for, and the processor reads nothing else.
-        base_dir=base, actor=ACTOR, preserve_read_only=True)
+        base_dir=base, actor=ACTOR, preserve_read_only=True,
+        row_check=access.row_check("create", "scans"))
 
     return {"ok": True, "scan_id": scan_id, "size": size, "status_of_scan": "pending",
             "note": "stored; reading happens on the next intake pass"}

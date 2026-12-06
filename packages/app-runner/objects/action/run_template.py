@@ -138,7 +138,7 @@ def _call(object_id, payload, *, method="POST"):
     return outcome.result, ""
 
 
-def _wallet_for(base, owner_id):
+def _wallet_for(base, owner_id, access):
     """The owner's spending wallet: active, kind balance (or legacy blank).
 
     Gift cards and store credit are deliberately not reached from here in
@@ -151,7 +151,7 @@ def _wallet_for(base, owner_id):
         rows = object_records.read_collection_records("wallets", base_dir=base)
     except Exception:
         return None
-    candidates = [row for row in rows
+    candidates = [row for row in access.fenced("wallets", rows, "update")
                   if _text(row.get("owner_id")) == owner_id
                   and _text(row.get("kind")) in ("", "balance")
                   and _text(row.get("is_active")).lower() != "false"]
@@ -262,7 +262,7 @@ def POST(request):
     # --- the hold, through the gate, before the run --------------------------
     wallet_id = ""
     if price > 0:
-        wallet = _wallet_for(base, user_id)
+        wallet = _wallet_for(base, user_id, access)
         if wallet is None:
             return {"status": 409,
                     "error": (f"This template costs {price} cents to run and "
@@ -327,7 +327,8 @@ def POST(request):
     try:
         # access: the caller's own run: owner_id is the caller; template and task were read through Access above
         stored = object_records.create_collection_record(
-            RUNS, record, base_dir=base, actor=user_id)
+            RUNS, record, base_dir=base, actor=user_id,
+            row_check=access.row_check("create", RUNS))
     except Exception as exc:
         # The one wrong this ordering can leave is a hold with no run; give
         # the money back now rather than leaving it to be noticed.

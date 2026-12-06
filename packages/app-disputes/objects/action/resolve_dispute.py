@@ -602,13 +602,23 @@ def POST(request):
         if refusal:
             return refusal
 
+    # Every require rule the caller is held to, on the dispute as it is and
+    # as it will close, asked before anything is composed: the closing
+    # write checks the final row again (row_check), but a refusal there
+    # would come after the refund, replacement or credit was written.
+    closing = {**dispute, "status": RESOLVED, "resolution_kind": kind, "resolution_note": note}
+    if not (access.within_requires("update", "disputes", dispute)
+            and access.within_requires("update", "disputes", closing)):
+        return {"status": 403, "error": ("A required condition keeps you from resolving this "
+                                         "dispute. Nothing was written.")}
+
     # THE CLAIM, before anything is composed. Without it two overlapping
     # resolutions (a double click) both found no refund marker and both
     # refunded, each inside the payment's ceiling, so the ceiling passed
     # both. Only the request whose compare-and-set lands composes anything;
     # it is released whenever this request ends without closing the
     # dispute, so a refused amount can simply be tried again.
-    claim, answer = _claim_the_dispute(base, dispute)
+    claim, answer = _claim_the_dispute(base, dispute, access)
     if answer is not None:
         return answer
     try:
@@ -658,7 +668,7 @@ def _in_progress(dispute_id):
                       f"written by this one.")}
 
 
-def _claim_the_dispute(base, dispute):
+def _claim_the_dispute(base, dispute, access):
     """Returns (claim, None) or ("", answer)."""
     dispute_id = _text(dispute.get("id"))
     held = _text(dispute.get("resolution_claim"))
@@ -670,7 +680,8 @@ def _claim_the_dispute(base, dispute):
         object_records.update_collection_record(
             "disputes", dispute_id, {"resolution_claim": claim},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(dispute))
+            expected_rev=object_records.compute_record_rev(dispute),
+            row_check=access.row_check("update", "disputes"))
     except object_records.VersionConflictError:
         try:
             fresh = object_records.get_collection_record("disputes", dispute_id,
@@ -691,6 +702,7 @@ def _release_the_claim(base, dispute_id, claim):
                                                        base_dir=base)
         if _text(current.get("resolution_claim")) != claim:
             return
+        # access: system write after access check above (clearing this request's claim marker, which must never stick)
         object_records.update_collection_record(
             "disputes", dispute_id, {"resolution_claim": ""},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
@@ -1000,7 +1012,8 @@ def _compose_and_close(base, request, access, dispute, kind, note, claim):
     patch["resolution_claim"] = ""
     object_records.update_collection_record("disputes", dispute_id, patch,
                                             base_dir=base, actor=ACTOR,
-                                            preserve_read_only=True)
+                                            preserve_read_only=True,
+                                            row_check=access.row_check("update", "disputes"))
 
     return {"ok": True, "dispute_id": dispute_id, "resolution_kind": kind,
             "resolution_ref": resolution_ref, "refund_id": refund_id,

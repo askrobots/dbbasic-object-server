@@ -372,7 +372,7 @@ def _dropship(base, request, access, order, order_id):
                       f"to the customer; goods never touch our shelf"),
             "owner_id": owner,
         },
-        base_dir=base, actor=ACTOR)
+        base_dir=base, actor=ACTOR, row_check=access.row_check("create", "orders"))
 
     prices = request.get("prices")
     prices = prices if isinstance(prices, dict) else {}
@@ -428,7 +428,7 @@ def _dropship(base, request, access, order, order_id):
         "orders", order_id,
         {"fulfillment_source": DROPSHIP, "linked_order_id": purchase_id,
          "vendor_id": vendor_id, "action_claim": ""},
-        base_dir=base, actor=ACTOR, preserve_read_only=True)
+        base_dir=base, actor=ACTOR, preserve_read_only=True, row_check=access.row_check("update", "orders"))
 
     result = {"ok": True, "order_id": order_id,
               "purchase_order_id": purchase_id, "number": number,

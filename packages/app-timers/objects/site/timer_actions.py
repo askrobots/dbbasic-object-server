@@ -79,7 +79,7 @@ def timers_enabled(base_dir) -> bool:
     resolve to "on"; only an explicit off/false/0/no value turns it off.
     """
     try:
-        # access: the caller's own timer: owner_id is the caller's user_id, filtered or checked here
+        # access: box configuration (the timers kill switch)
         rows = object_records.read_collection_records(FEATURE_FLAGS_COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         return True
@@ -106,7 +106,7 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
-def _find_running(owner_id: str, base_dir: str) -> dict | None:
+def _find_running(owner_id: str, base_dir: str, access, action: str = "update") -> dict | None:
     """Return one owner's running row, or None.
 
     Expected scale is trivially small (a handful of rows per user per
@@ -121,7 +121,7 @@ def _find_running(owner_id: str, base_dir: str) -> dict | None:
     except (LookupError, OSError, ValueError):
         return None
     running = [
-        row for row in rows
+        row for row in access.fenced(COLLECTION, rows, action)
         if row.get("owner_id") == owner_id
         and (row.get("is_running") or "").strip().lower() == "true"
     ]
@@ -131,7 +131,7 @@ def _find_running(owner_id: str, base_dir: str) -> dict | None:
     return running[0]
 
 
-def _stop_row(row: dict, *, base_dir: str) -> dict:
+def _stop_row(row: dict, *, base_dir: str, access) -> dict:
     """Stop one already-fetched running row: stamp ended_at/duration_seconds,
     compare-and-set against the row's own rev (63) so a concurrent stop of
     the same row raises VersionConflictError instead of double-stopping.
@@ -153,6 +153,7 @@ def _stop_row(row: dict, *, base_dir: str) -> dict:
         base_dir=base_dir,
         actor=ACTOR,
         expected_rev=object_records.compute_record_rev(row),
+        row_check=access.row_check("update", COLLECTION),
     )
 
 
@@ -165,13 +166,13 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
     # writes below that API, so it asks the same question first, before
     # anything (the auto-stop included) is written. Another user's task and
     # a missing one get the record API's one 400.
-    refusal = object_access.Access(request.get("_identity"), base_dir=base_dir).relation_refusal(
-        COLLECTION, {"task_id": task_id})
+    access = object_access.Access(request.get("_identity"), base_dir=base_dir)
+    refusal = access.relation_refusal(COLLECTION, {"task_id": task_id})
     if refusal is not None:
         status, body = refusal
         return {"content_type": "application/json", "status": status, "body": json.dumps(body)}
 
-    running = _find_running(user_id, base_dir)
+    running = _find_running(user_id, base_dir, access)
     if running is not None:
         # Open Question resolved per the task brief: starting auto-stops
         # the caller's existing timer rather than refusing. Swallow a
@@ -181,7 +182,7 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
         # something that will resolve it; either way it must not block
         # the new timer from starting.
         try:
-            _stop_row(running, base_dir=base_dir)
+            _stop_row(running, base_dir=base_dir, access=access)
         except object_records.VersionConflictError:
             pass
 
@@ -198,6 +199,7 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
         },
         base_dir=base_dir,
         actor=ACTOR,
+        row_check=access.row_check("create", COLLECTION),
     )
     _logger.info("timer started", owner_id=user_id, time_log_id=record.get("id", ""))
     return _ok({"time_log": record})
@@ -205,6 +207,7 @@ def _start(request: dict, user_id: str, base_dir: str) -> dict:
 
 def _stop(request: dict, user_id: str, base_dir: str) -> dict:
     time_log_id = str(request.get("time_log_id") or "").strip()
+    access = object_access.Access(request.get("_identity"), base_dir=base_dir)
 
     if time_log_id:
         try:
@@ -214,15 +217,18 @@ def _stop(request: dict, user_id: str, base_dir: str) -> dict:
             return _error(404, f"Time log not found: {time_log_id}")
         if row.get("owner_id") != user_id:
             return _error(403, "That timer belongs to another owner.")
+        # Owning the row is stricter than the allow rules, not than a require.
+        if not access.within_requires("update", COLLECTION, row):
+            return _error(404, f"Time log not found: {time_log_id}")
         if (row.get("is_running") or "").strip().lower() != "true":
             return _error(409, "That timer is not running.")
     else:
-        row = _find_running(user_id, base_dir)
+        row = _find_running(user_id, base_dir, access)
         if row is None:
             return _error(409, "No running timer to stop.")
 
     try:
-        updated = _stop_row(row, base_dir=base_dir)
+        updated = _stop_row(row, base_dir=base_dir, access=access)
     except object_records.VersionConflictError:
         return _error(409, "Timer changed before it could be stopped; try again.")
 
@@ -257,7 +263,8 @@ def GET(request):
     if action != "running":
         return _error(404, f"Unknown timer route: /timers/{action or ''}")
 
-    return _ok({"time_log": _find_running(user_id, base_dir)})
+    access = object_access.Access(identity, base_dir=base_dir)
+    return _ok({"time_log": _find_running(user_id, base_dir, access, "read")})
 
 
 def POST(request):

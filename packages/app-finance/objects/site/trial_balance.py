@@ -107,10 +107,13 @@ def GET(request):
     if not user_id:
         body = '<p class="hint"><a href="/login?next=/trial-balance">Sign in</a> to see your trial balance.</p>'
     else:
+        import object_access
         import object_finance
 
+        # Whose books is stricter than the allow rules, not than a require.
         rows = object_finance.trial_balance(base_dir=_data_dir(),
-                                            owner=_books_owner(identity, user_id))
+                                            owner=_books_owner(identity, user_id),
+                                            fence=object_access.Access(identity, base_dir=_data_dir()).fenced)
         total_debits_cents = sum(row["debit_total_cents"] for row in rows)
         total_credits_cents = sum(row["credit_total_cents"] for row in rows)
 

@@ -138,5 +138,5 @@ def POST(request):
          "opened_by": who, "customer_email": email, "summary": summary,
          "detail": _text(request.get("detail")), "status": "open",
          "owner_id": who},
-        base_dir=base, actor=f"{ACTOR}:{who}")
+        base_dir=base, actor=f"{ACTOR}:{who}", row_check=access.row_check("create", "disputes"))
     return {"ok": True, "dispute_id": dispute_id, "status": "open"}

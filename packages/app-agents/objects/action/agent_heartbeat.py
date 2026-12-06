@@ -41,6 +41,7 @@ import os
 from datetime import datetime, timezone
 
 import object_agents
+import object_access
 import object_ids
 import object_records
 
@@ -93,12 +94,19 @@ def POST(request):
         if field in request:
             beat[field] = _text(request.get(field))
 
+    access = object_access.Access(identity, base_dir=base)
     existing = _existing(base, agent_id)
+    if existing is not None and not access.within_requires("update", COLLECTION, existing):
+        # The caller's own row, but outside a require rule they are held to:
+        # registering a second row beside it would dodge the fence.
+        return {"status": 403,
+                "error": "A required condition keeps you from updating your agent row."}
     if existing is not None:
         try:
             # access: the caller's own row: agent_id comes from _identity, never from the body
             stored = object_records.update_collection_record(
-                COLLECTION, existing["id"], beat, base_dir=base, actor=agent_id)
+                COLLECTION, existing["id"], beat, base_dir=base, actor=agent_id,
+                row_check=access.row_check("update", COLLECTION))
         except Exception as exc:
             return {"status": 500,
                     "error": f"The heartbeat could not be recorded: {str(exc)[:160]}"}
@@ -115,7 +123,8 @@ def POST(request):
         try:
             # access: the caller's own row: agent_id comes from _identity, never from the body
             stored = object_records.create_collection_record(
-                COLLECTION, record, base_dir=base, actor=agent_id)
+                COLLECTION, record, base_dir=base, actor=agent_id,
+                row_check=access.row_check("create", COLLECTION))
         except Exception as exc:
             return {"status": 500,
                     "error": f"The agent could not be registered: {str(exc)[:160]}"}

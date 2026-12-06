@@ -33,6 +33,7 @@ when the count was recorded and is not touched.
 import os
 from datetime import datetime, timezone
 
+import object_access
 import object_money
 import object_records
 
@@ -64,15 +65,17 @@ def GET(request):
     if refused:
         return refused
     base = _base_dir()
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     # access: only rows naming the caller as their pending witness are kept, keyed by identity
-    pending = [r for r in object_records.read_collection_records("value_account_counts",
-                                                                 base_dir=base)
+    pending = [r for r in access.fenced("value_account_counts", object_records.read_collection_records(
+                   "value_account_counts", base_dir=base))
                if r.get("witnessed_by") == user_id and r.get("witness_status") == "named"]
     names = {}
     if pending:
         wanted = {r.get("value_account_id") for r in pending}
         # access: the names of only the accounts the caller was named to witness a count of
-        for account in object_records.read_collection_records("value_accounts", base_dir=base):
+        for account in access.fenced("value_accounts", object_records.read_collection_records(
+                "value_accounts", base_dir=base)):
             if account.get("id") in wanted:
                 names[account["id"]] = account.get("name") or account["id"]
     return {
@@ -114,7 +117,11 @@ def POST(request):
         return {"status": 403,
                 "error": ("You recorded this count. It is confirmed by the witness you "
                           "named, from their own sign-in, not by the person counting.")}
+    access = object_access.Access(request.get("_identity"), base_dir=base)
     if row is None or not row.get("witnessed_by") or row.get("witnessed_by") != user_id:
+        return {"status": 404, "error": NOT_YOURS}
+    # Being the named witness is stricter than the allow rules, not than a require.
+    if not access.within_requires("update", "value_account_counts", row):
         return {"status": 404, "error": NOT_YOURS}
     status = row.get("witness_status") or ""
     if status != "named":
@@ -134,7 +141,8 @@ def POST(request):
             {"witness_status": answer, "witness_stated_minor": str(stated),
              "witness_answered_at": datetime.now(timezone.utc).isoformat()},
             base_dir=base, actor=f"{ACTOR}:{user_id}", preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(row))
+            expected_rev=object_records.compute_record_rev(row),
+            row_check=access.row_check("update", "value_account_counts"))
     except object_records.VersionConflictError:
         return {"status": 409,
                 "error": "This count changed while you were answering. Look again and retry."}

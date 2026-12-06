@@ -18,6 +18,7 @@ up accounts for their own set of books.
 import json
 import os
 
+import object_access
 import object_records
 
 DATA_DIR_ENV = "DBBASIC_DATA_DIR"
@@ -106,6 +107,7 @@ def POST(request):
         return _error(400, "entity_id is required.")
 
     base_dir = _data_dir()
+    access = object_access.Access(identity, base_dir=base_dir)
     try:
         # access: the entity must be the caller's own: owner_id == user_id is checked on the next lines
         entity = object_records.get_collection_record(ENTITIES_COLLECTION, entity_id, base_dir=base_dir)
@@ -113,6 +115,9 @@ def POST(request):
         return _error(404, f"Entity not found: {entity_id}")
     if entity.get("owner_id") != user_id:
         return _error(403, "That entity belongs to another owner.")
+    # Owning a row is stricter than the allow rules, not than a require.
+    if not access.within_requires("read", ENTITIES_COLLECTION, entity):
+        return _error(404, f"Entity not found: {entity_id}")
 
     mode = (entity.get("mode") or "simple").strip()
     chart = CHART_BY_MODE.get(mode)
@@ -126,6 +131,12 @@ def POST(request):
         all_accounts = object_records.read_collection_records(ACCOUNTS_COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         all_accounts = []
+    mine = [a for a in all_accounts if a.get("entity_id") == entity_id]
+    if len(access.fenced(ACCOUNTS_COLLECTION, mine)) != len(mine):
+        # Some of this entity's accounts are outside a fence the caller is
+        # held to: matching names against only the rest would add duplicates.
+        return _error(403, "A required condition keeps you from some of this entity's accounts; "
+                           "nothing was set up.")
     have = {a.get("name") for a in all_accounts if a.get("entity_id") == entity_id}
 
     created, skipped = 0, 0
@@ -140,6 +151,7 @@ def POST(request):
             {"name": name, "code": code, "account_type": account_type,
              "entity_id": entity_id, "owner_id": user_id, "is_active": "true"},
             base_dir=base_dir, actor="setup_accounts",
+            row_check=access.row_check("create", ACCOUNTS_COLLECTION),
         )
         ids[name] = row["id"]
         created += 1

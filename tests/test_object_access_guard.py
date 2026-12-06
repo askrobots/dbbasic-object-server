@@ -72,6 +72,26 @@ object_wallet, object_cart ...). A helper that takes the request's caller is
 the helper's contract to document; an object that calls one still needs to
 decide access for the collection it passes.
 
+REQUIRE RULES (DRON 0.3) make two of those exemptions untrue as written. A
+require may fence a person out of some of their OWN rows, and out of rows a
+role reads, so "the caller's own rows" and "role-only object" are no longer
+"strictly tighter than the engine". So, checked here mechanically:
+
+3. An exemption whose reason claims the caller's own rows or a role
+   (SUBJECT_REASON: "own rows", "caller's own", "role-only", "keyed by
+   identity", "witness" ...) must still apply the caller's require
+   rules to that collection: a READ must be fenced in the same file
+   (``access.fenced(collection, rows)``, ``access.within_requires(action,
+   collection, row)`` or ``object_corrections.denied_by_rule(access, action,
+   collection, row)``, which keeps every deny and require); a create or update must pass ``row_check=
+   access.row_check(action, collection)`` on THAT call, which storage asks
+   of the final row under its lock; a delete must ask ``within_requires``
+   about the collection in the same file.
+4. A create or update decided through object_access (rule 1) must pass the
+   same ``row_check=``: its ``can("update", collection, stored_row)`` judged
+   the row BEFORE the change, and the row after it must still be inside
+   every fence.
+
 ``test_every_public_record_function_is_classified`` fails when somebody adds
 a public function to ``object_records`` without saying whether it reads rows,
 writes rows or does neither, so the list this guard polices cannot go stale.
@@ -158,6 +178,14 @@ RECORD_IO = READERS | WRITERS
 ASK = {"get": 0, "visible": 0, "reads_every_row": 0, "can": 1}
 
 EXEMPT_RE = re.compile(r"#\s*access:\s*(?P<reason>\S.*?)\s*$")
+# Reasons that claim the caller's own rows or a role: rule 3 above.
+SUBJECT_REASON = re.compile(
+    r"own rows?|caller's own|own (?:timer|scan|run|wallet|waste record)|role-only|keyed by identity"
+    r"|witness|the caller's|caller is the row", re.IGNORECASE)
+# The Access methods that apply a caller's require rules to a collection,
+# and where the collection sits among their positional arguments.
+FENCE = {"fenced": 0, "within_requires": 1}
+FENCED_WRITES = frozenset({"create_collection_record", "update_collection_record"})
 MIN_REASON_WORDS = 2
 
 HOW_TO_FIX = (
@@ -226,6 +254,7 @@ class _Scan:
         self.access_module_names: set[str] = set()
         self.access_names: set[str] = set()       # names holding an Access
         self.asked: set[str] = set()              # collection keys asked of Access
+        self.fenced: set[str] = set()             # collection keys fenced through Access
         self.sites: list[dict] = []
         self._imports()
         self._access_values()
@@ -283,13 +312,32 @@ class _Scan:
 
     def _asked(self):
         for node in ast.walk(self.tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "denied_by_rule" and node.args
+                    # object_corrections.denied_by_rule(access, action, collection, row)
+                    # keeps every deny and require rule: a fence for that collection.
+                    and self._is_access(node.args[0]) and len(node.args) > 2):
+                self.fenced.add(_collection_key(node.args[2], self.constants)[0])
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ASK and self._is_access(node.func.value)):
+                    and self._is_access(node.func.value)):
                 continue
-            index = ASK[node.func.attr]
-            if len(node.args) > index:
-                key, _literal = _collection_key(node.args[index], self.constants)
-                self.asked.add(key)
+            for methods, found in ((ASK, self.asked), (FENCE, self.fenced)):
+                index = methods.get(node.func.attr)
+                if index is not None and len(node.args) > index:
+                    found.add(_collection_key(node.args[index], self.constants)[0])
+
+    def _row_check_key(self, call: ast.Call | None) -> str | None:
+        """The collection a write's ``row_check=access.row_check(action,
+        collection)`` names, or None when the call passes none."""
+        if call is None:
+            return None
+        for keyword in call.keywords:
+            value = keyword.value
+            if (keyword.arg == "row_check" and isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Attribute) and value.func.attr == "row_check"
+                    and self._is_access(value.func.value) and len(value.args) > 1):
+                return _collection_key(value.args[1], self.constants)[0]
+        return None
 
     def _is_record_io(self, node: ast.AST) -> str | None:
         if (isinstance(node, ast.Attribute) and node.attr in RECORD_IO
@@ -327,6 +375,7 @@ class _Scan:
                 "function": function, "line": node.lineno, "key": key, "literal": literal,
                 "writes": function in WRITERS,
                 "window": (top, node.lineno, end),
+                "row_check": self._row_check_key(call),
             })
 
     def exemption(self, site) -> str | None:
@@ -409,6 +458,28 @@ def _public_read_problem(site, rules: list[dict]) -> str | None:
     return f"no rule allows public to read {site['key']!r}"
 
 
+def _fence_problem(site, scan: _Scan, *, exempt_reason: str | None) -> str | None:
+    """Rules 3 and 4: None when the caller's require rules are applied to
+    this site's collection, otherwise what is missing."""
+    claims_subject = exempt_reason is not None and SUBJECT_REASON.search(exempt_reason)
+    if exempt_reason is not None and not claims_subject:
+        return None
+    if site["function"] in FENCED_WRITES:
+        if site["row_check"] == site["key"]:
+            return None
+        return (f"pass row_check=access.row_check(<action>, {site['key']}) on this write, so a "
+                "require rule is judged on the row as stored")
+    if exempt_reason is None:
+        return None  # rule 1's ask decides a read or a delete, require included
+    if site["key"] in scan.fenced:
+        return None
+    if site["writes"]:
+        return (f"'{exempt_reason}' is not tighter than a require rule: ask "
+                f"access.within_requires(<action>, {site['key']}, row) before this write")
+    return (f"'{exempt_reason}' is not tighter than a require rule: pass the rows through "
+            f"access.fenced({site['key']}, rows) (or ask access.within_requires) in this file")
+
+
 def _check_reason(reason: str, site, scan: _Scan, objects, rules) -> str | None:
     """None when the exemption stands, otherwise why it does not."""
     lowered = reason.lower()
@@ -435,6 +506,9 @@ def _violations() -> list[str]:
             reason = scan.exemption(site)
             where = f"{_rel(path)}:{site['line']}"
             what = f"object_records.{site['function']}({site['key']})"
+            fence = _fence_problem(site, scan, exempt_reason=reason)
+            if fence:
+                problems.append(f"{where}  {what}\n    {fence}")
             if reason is not None:
                 bad = _check_reason(reason, site, scan, objects, rules)
                 if bad:
@@ -604,3 +678,68 @@ def test_admin_only_and_public_reasons_are_checked_against_the_rules(tmp_path):
 
 def test_the_failure_message_says_what_to_do():
     assert "object_access.Access" in HOW_TO_FIX and "# access: <reason" in HOW_TO_FIX
+
+
+# Rules 3 and 4: require rules on exemptions that claim the caller's rows or
+# a role, and on writes decided through Access.
+
+def _fence_problems(scan: _Scan) -> list[tuple[int, str]]:
+    return [(site["line"], site["key"]) for site in scan.sites
+            if _fence_problem(site, scan, exempt_reason=scan.exemption(site))]
+
+
+def test_an_own_rows_read_must_pass_through_the_callers_fence(tmp_path):
+    unfenced = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base, user):\n"
+        "    # access: own rows only: kept to owner_id == the caller's user_id here\n"
+        "    return [r for r in object_records.read_collection_records('wallets', base_dir=base)\n"
+        "            if r.get('owner_id') == user]\n"))
+    assert _fence_problems(unfenced) == [(4, "wallets")]
+    fenced = _scan_source(tmp_path, (
+        "import object_access, object_records\n"
+        "def run(base, user, access):\n"
+        "    # access: own rows only: kept to owner_id == the caller's user_id here\n"
+        "    rows = object_records.read_collection_records('wallets', base_dir=base)\n"
+        "    return access.fenced('wallets', rows)\n"), name="fenced.py")
+    assert _fence_problems(fenced) == []
+
+
+def test_a_role_only_write_must_pass_a_row_check_for_its_own_collection(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_records\n"
+        "def run(base, access):\n"
+        "    # access: role-only object (execute grant role:manager)\n"
+        "    object_records.create_collection_record('invoices', {}, base_dir=base)\n"
+        "    # access: role-only object (execute grant role:manager)\n"
+        "    object_records.create_collection_record('invoices', {}, base_dir=base,\n"
+        "        row_check=access.row_check('create', 'invoice_lines'))\n"
+        "    # access: role-only object (execute grant role:manager)\n"
+        "    object_records.create_collection_record('invoices', {}, base_dir=base,\n"
+        "        row_check=access.row_check('create', 'invoices'))\n"))
+    assert _fence_problems(scan) == [(4, "invoices"), (6, "invoices")]
+
+
+def test_a_write_decided_through_access_must_still_check_the_row_after_it(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_access, object_records\n"
+        "def run(base, access, scan):\n"
+        "    if not access.can('update', 'scans', scan):\n"
+        "        return\n"
+        "    object_records.update_collection_record('scans', 's', {}, base_dir=base)\n"
+        "    object_records.update_collection_record('scans', 's', {}, base_dir=base,\n"
+        "        row_check=access.row_check('update', 'scans'))\n"
+        "    object_records.delete_collection_record('scans', 's', base_dir=base)\n"))
+    assert _fence_problems(scan) == [(5, "scans")]
+
+
+def test_other_exemptions_and_denied_by_rule_are_read_as_written(tmp_path):
+    scan = _scan_source(tmp_path, (
+        "import object_corrections, object_records\n"
+        "def run(base, access):\n"
+        "    # access: box configuration\n"
+        "    object_records.read_collection_records('app_settings', base_dir=base)\n"
+        "    # access: role-only object (execute grant role:clerk)\n"
+        "    row = object_records.get_collection_record('shipments', 's', base_dir=base)\n"
+        "    object_corrections.denied_by_rule(access, 'read', 'shipments', row)\n"))
+    assert _fence_problems(scan) == []

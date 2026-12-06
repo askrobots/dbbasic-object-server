@@ -229,7 +229,7 @@ def _claim_tail(claim):
     return claim.split(" ", 1)[1] if " " in claim else claim
 
 
-def _claim_the_purchase(base, shipment, provider, *, replace):
+def _claim_the_purchase(base, shipment, provider, *, replace, access):
     """Before a PAID carrier is called: refuse a shipment that already has a
     label, or whose last purchase is pending or of unknown outcome, unless
     the caller says `replace`; then claim the purchase on the shipment as a
@@ -280,7 +280,8 @@ def _claim_the_purchase(base, shipment, provider, *, replace):
         object_records.update_collection_record(
             "shipments", shipment_id, {"label_purchase": claim},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
-            expected_rev=object_records.compute_record_rev(shipment))
+            expected_rev=object_records.compute_record_rev(shipment),
+            row_check=access.row_check("update", "shipments"))
     except object_records.VersionConflictError:
         return "", {"status": 409, "provider": provider,
                     "error": ("This shipment changed while the label was being "
@@ -300,6 +301,7 @@ def _settle_the_claim(base, shipment_id, claim, value):
                                                        base_dir=base)
         if _text(current.get("label_purchase")) != claim:
             return
+        # access: system write after access check above (settling this request's claim marker, which must never stick)
         object_records.update_collection_record(
             "shipments", shipment_id, {"label_purchase": value},
             base_dir=base, actor=ACTOR, preserve_read_only=True,
@@ -362,7 +364,7 @@ def POST(request):
     claim = ""
     if paid:
         claim, refusal = _claim_the_purchase(base, shipment, provider,
-                                             replace=_truthy(request.get("replace")))
+                                             replace=_truthy(request.get("replace")), access=access)
         if refusal:
             return refusal
 
@@ -435,7 +437,7 @@ def POST(request):
     if update:
         object_records.update_collection_record(
             "shipments", shipment_id, update, base_dir=base, actor=ACTOR,
-            preserve_read_only=True)
+            preserve_read_only=True, row_check=access.row_check("update", "shipments"))
 
     return {
         "ok": True,
