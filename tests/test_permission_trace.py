@@ -82,13 +82,12 @@ def _to_frozen_policy(policy: PermissionPolicy | None):
     hit = _FROZEN_POLICIES.get(id(policy))
     if hit is not None and hit[0] is policy:
         return hit[1]
-    converted = frozen.PermissionPolicy(
-        access_mode=policy.access_mode,
-        roles=policy.roles,
-        user_roles=policy.user_roles,
-        rules=tuple(_same_fields(frozen.PermissionRule, rule) for rule in policy.rules),
-        admin_roles=policy.admin_roles,
-    )
+    # Every field is copied, so a field added to PermissionPolicy later cannot
+    # be left at its default on the frozen side and hide a difference; the
+    # frozen class must have the same fields, or construction fails loudly.
+    values = {f.name: getattr(policy, f.name) for f in dataclasses.fields(policy)}
+    values["rules"] = tuple(_same_fields(frozen.PermissionRule, rule) for rule in policy.rules)
+    converted = frozen.PermissionPolicy(**values)
     _FROZEN_POLICIES[id(policy)] = (policy, converted)
     return converted
 
