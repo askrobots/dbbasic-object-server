@@ -41,7 +41,7 @@ cannot exceed its invoice", "only the owner moves a draft to submitted",
 true for every writer (web form, API, agent, import, the daemon), not just the
 one that has a form.
 
-It has **no loops, no functions and no expressions**. That is deliberate:
+It has **no loops, no functions and no expressions** (one exception, below). That is deliberate:
 a declaration that cannot compute cannot hide a bug, can be read by a person
 or a small model, and can be re-implemented by an engine in any language. When
 a rule needs arithmetic across rows or another collection's state, the
@@ -63,10 +63,348 @@ how the daemon is run) is the engine's, not DRON's.
 One exception is carried in 0.1 and is flagged here so nobody mistakes it for
 the pattern: a `type: computed` field may declare a `formula`, a small
 arithmetic and text-join expression over the record's own fields, evaluated
-by a fixed grammar (no functions, no conditions, never `eval`). Money is not
-derived this way, and a broken formula stores a blank rather than failing the
-write. Rollups (`sum`, `count`, `min`, `max`, `avg` over a child collection,
+by a fixed grammar (two functions, `round` and `floor`, no conditions, never
+`eval`), written out with a conformance table under "Formula grammar" below.
+Money is not derived this way, and a broken formula stores a blank rather than
+failing the write. Rollups (`sum`, `count`, `min`, `max`, `avg` over a child collection,
 optional equality `where`) are declarations, not expressions.
+
+## Formula grammar
+
+A `type: computed` field may carry a `formula`. This section is the whole
+language, as the engine (`object_computed.py`) reads it today, written so a
+second engine (a browser one, say) can be held to it. The table at the end is
+the contract: `tests/test_formula_conformance.py` reads it out of this file
+and runs every row through the real evaluator, so the two cannot drift.
+Nothing here is new behaviour; where today's behaviour looks like a mistake it
+is described as it is and listed under "Known quirks".
+
+A formula is a small expression over the record's **own** fields: numbers,
+text, field names, `+ - * /`, parentheses, unary minus and two functions,
+`round` and `floor`. It has no conditions, no comparison operators, no booleans
+and no way to reach another record (a rollup does that, below). It is read by a
+hand-written recursive-descent parser and is never handed to `eval`.
+
+```ebnf
+formula  = expr ;
+expr     = term , { ( "+" | "-" ) , term } ;          (* left to right *)
+term     = factor , { ( "*" | "/" ) , factor } ;      (* left to right *)
+factor   = number | string | call | field
+         | "(" , expr , ")" | "-" , factor ;          (* unary minus binds tightest *)
+call     = ( "round" | "floor" ) , "(" , expr , { "," , expr } , ")" ;
+number   = ( digit | "." , digit ) , { digit | "." } ;
+string   = '"' , { any character but '"' } , '"' ;
+field    = ( letter | "_" ) , { letter | digit | "_" } ;
+(* white space between tokens is skipped; letter and digit are any
+   Unicode letter and digit (Python str.isalpha, isdigit) *)
+```
+
+`call` is only a call when the name is exactly `round` or `floor` (lower case)
+and the next token is `(`. Any other name followed by `(` parses as a field
+followed by a stray `(` and is a broken formula. A bare `round` is a field
+named `round`. The arity (`round` one or two arguments, `floor` one) is
+checked after the arguments are read, not by the grammar.
+
+**Precedence, highest first:** unary `-`; `*` and `/`; `+` and `-`. All binary
+operators associate to the left. There is no unary `+`.
+
+### Values
+
+A value is **text** or a **number**. A number is a whole number (exact at any
+size) or a decimal (a fraction, never a binary float).
+
+- A string literal is text. It runs to the next `"`; there are no escapes, so
+  a string cannot contain `"`, and a backslash is a backslash. `'x'` is not a
+  string.
+- A number literal is digits with an optional `.`; there is no exponent, sign
+  or `_` in a literal (a leading `-` is the operator). `1.50` is 1.5 and `007`
+  is 7.
+- A field reference takes the record's text for that field. A field the record
+  does not have reads as the empty string. `true`, `false` and `null` are not
+  keywords; they are field names, and blank.
+- **Reading text as a number.** Where an operator wants a number, a text is
+  read as one when, after trimming white space, it is a whole number or a
+  decimal Python's `Decimal` accepts (`1_000` and `1e3` included, `NaN`,
+  `Infinity`, `0x10`, `1,5` and the empty string excluded). A text that is a
+  whole number or a decimal with no fraction (`2.0`) is a **whole** number.
+- A date or a time is text. `2026-12-06 + 1` is `2026-12-061`.
+
+### Operators
+
+| Operator | Number and number | Anything else |
+| --- | --- | --- |
+| `+` | the sum | **if either side does not read as a number**, both are written as text and joined (the empty string joins as nothing) |
+| `-` `*` `/` | the result | a broken formula |
+| unary `-` | the negation | a broken formula |
+
+`+` decides per pair, left to right: `1 + 2 + t` is `3` then `3t`, and
+`t + 1 + 2` is `t1` then `t12`. Blank (a missing or empty field) is text, so
+`blank + 1` is `1` but `blank * 1` is broken: only `+` falls back to joining.
+There are no comparison operators; `<`, `==` and the like are an unexpected
+character. There is no way to compare a number with a text.
+
+### Division, whole-number formulas and rounding
+
+Whole numbers add, subtract and multiply exactly, at any size (a wei balance
+is fine). `/` divides as a decimal to 60 digits. After that:
+
+- A formula whose literals and fields are **all whole numbers** (a literal such
+  as `1.0` counts as whole) is an *integer formula*: its final value, if it is
+  not whole, is rounded **half away from zero** once, at the very end, so
+  `7 / 2 * 2` is `7` and `7 / 2` is `4`, `-7 / 2` is `-4`, `1234 * 825 / 10000`
+  (101.805) is `102`. Only the end result is rounded, never an intermediate
+  division. This is Python's `ROUND_HALF_UP` (ties go away from zero), not the
+  banker's rounding of Python's built-in `round()` (which would give 2 for 2.5).
+- A formula with any **fractional** literal or field value keeps its fraction:
+  `f / 2` with f `1.5` is `0.75`. A formula is judged fractional by its
+  leaves (literals and field values), not by an intermediate result.
+- A result prints without trailing zeros and never with an exponent
+  (`0.000000001 * 0.000000001` is `0.000000000000000001`), except that a text
+  join prints a number with Python's `str` (quirk 2). A decimal result is
+  held to 28 significant digits (quirk 5).
+- Division by zero (`/ 0`, `/ 0.0`, `/ field` that is 0 or reads as 0) is a
+  broken formula.
+
+### Functions
+
+| Call | Meaning |
+| --- | --- |
+| `round(x)` | `x` to a whole number, half away from zero: `round(2.5)` is 3, `round(-2.5)` is -3 |
+| `round(x, n)` | `x` to `n` places, half away from zero, on the exact decimal: `round(1.005, 2)` is `1.01`. The result is a decimal by request and prints without trailing zeros. `n` must read as a whole number of 0 or more |
+| `floor(x)` | `x` to a whole number toward minus infinity: `floor(-2.5)` is -3 |
+
+`x` is any expression that reads as a number (a text such as `"2.5"` or a field
+holding `2.5` does). A text that does not is a broken formula. Because the
+arguments are read first, `round()` with no argument is reported as an
+unexpected `)`, not as an arity error. A function call is a whole number
+result or, for `round(x, n)` with `n` above 0, a decimal. Neither function is
+affected by the integer-formula rounding above.
+
+### When a formula runs, and what a broken one does
+
+- A formula is recomputed on every write of its own record (create, update,
+  the backfill helper) and stored as text, so lists, filters, sort and search
+  see it. A rollup on the same record is recomputed first, so a formula may
+  read it. A client cannot write a computed field.
+- Formulas run in the order the fields are declared, and each reads the record
+  as it stands at that point: an earlier formula that reads a later computed
+  field sees that field's previous stored value, and a formula that names its
+  own field sees its previous value.
+- A **broken formula stores the empty string and the write succeeds**. Broken
+  means the evaluator raised `FormulaError`: an unexpected character,
+  unterminated string, unexpected or missing token, missing `)`, leftover
+  tokens, a non-number where a number is required, division by zero, a bad
+  `round`/`floor` call. The table gives each message. Messages are for
+  tests and logs; the stored value is just blank.
+- A `formula` that is empty or only white space, or not a string, is not a
+  formula: the field is left as it is.
+- A broken formula is **not** told apart from a formula whose answer is the
+  empty string (`""`): both store a blank.
+
+### What is refused when the schema is saved
+
+Save and install check where a formula may sit, not what it says:
+
+- `formula` on a field whose `type` is not `computed`: `field 'note': formula
+  is only evaluated on a field with "type": "computed", and this one is type
+  'integer'` (or `type 'text' (the default)` when no type is written).
+- `formula` and `rollup` on the same field: `has both a formula and a
+  rollup; a computed field has one or the other (the formula's result would
+  replace the rollup's)`.
+
+A formula that does not parse, names a field that does not exist, or is not a
+string is **accepted**, and stores a blank on every write. The JSON Schema in
+`dron/` says a formula is a non-blank string; the loader does not check it.
+
+### Limits
+
+There is no limit on a formula's length, on the number of tokens, or on the
+depth of its parentheses, and no timeout. What the host language adds is
+listed under quirk 6 and quirk 7: three ways to raise something other than
+`FormulaError` (the write then fails instead of storing a blank), and one
+field value that takes a minute to read.
+
+### Rollups and the grammar
+
+A rollup does not use this grammar. It is a declaration (`collection`,
+`fk_field`, `op`, `field`, optional equality `where`), evaluated by
+`compute_rollup` in the same module. It shares two things with formulas: how a
+text is read as a number (above) and how a number is written. Its rules:
+
+- `where` keeps the child rows whose field, as text, equals the value, as text.
+- `count` is the number of rows kept, whether or not `field` holds a number.
+- The others read `field` of each kept row as a number and **skip the ones that
+  do not read as one** (blank, text). `sum` of nothing is `0`; `min`, `max` and
+  `avg` of nothing are the empty string.
+- `avg` divides to 60 digits and prints all of them (a formula's decimal stops
+  at 28); the average of 1, 2, 2 is `1.666...67`. It is not rounded to a whole
+  number, however whole the inputs.
+- Nothing a rollup does can break: there is no error path.
+
+Rollup conformance (the rollup `where` is shown only when a row uses it; the
+child rows are the collection's rows after the `fk_field` match):
+
+<!-- rollup-conformance:start -->
+| rollup | children | result | note |
+| --- | --- | --- | --- |
+| `{"op": "sum", "field": "v"}` | `[{"v": "1.5"}, {"v": "2"}, {"v": "x"}, {"v": ""}]` | `"3.5"` | text and blank children are skipped |
+| `{"op": "sum", "field": "v"}` | `[]` | `"0"` | sum of nothing is 0 |
+| `{"op": "count"}` | `[{"v": "x"}, {"v": ""}]` | `"2"` | count ignores field |
+| `{"op": "avg", "field": "v"}` | `[{"v": "1"}, {"v": "2"}]` | `"1.5"` |  |
+| `{"op": "avg", "field": "v"}` | `[{"v": "1"}, {"v": "2"}, {"v": "2"}]` | `"1.66666666666666666666666666666666666666666666666666666666667"` | 60 digits, not rounded |
+| `{"op": "avg", "field": "v"}` | `[{"v": "x"}]` | `""` | no number to average |
+| `{"op": "min", "field": "v"}` | `[{"v": "3"}, {"v": "-1.5"}]` | `"-1.5"` |  |
+| `{"op": "max", "field": "v"}` | `[]` | `""` | min, max of nothing are blank |
+| `{"op": "sum", "field": "v", "where": {"s": "paid"}}` | `[{"v": "1", "s": "paid"}, {"v": "2", "s": "open"}]` | `"1"` | where compares as text |
+| `{"op": "count", "where": {"s": 1}}` | `[{"s": "1.0"}, {"s": "1"}]` | `"1"` | 1.0 and 1 differ as text |
+<!-- rollup-conformance:end -->
+
+### Conformance table
+
+Each row is a formula, the record it runs against (every value is text), and
+what a conforming engine stores. A result in backticks is a JSON string; the
+stored value is that string. `ERROR` is a broken formula: the engine must
+refuse it (store a blank); the last column then gives the message the
+reference engine raises, which a second engine does not have to match
+word for word. The table is parsed by the test; keep each row on one line and
+do not use `|` in a cell.
+
+<!-- formula-conformance:start -->
+| formula | row | result | note |
+| --- | --- | --- | --- |
+| **Literals** | | | |
+| `1 + 2` | `{}` | `"3"` | integers add |
+| `007` | `{}` | `"7"` | leading zeros are dropped |
+| `1.50` | `{}` | `"1.5"` | a fraction prints without trailing zeros |
+| `.5 + .5` | `{}` | `"1"` | a literal may start with a dot |
+| `1.0 + 1` | `{}` | `"2"` | 1.0 is a whole number |
+| `"x" + "y"` | `{}` | `"xy"` | strings join |
+| `""` | `{}` | `""` | an empty string is a value, not an error |
+| `"a\n"` | `{}` | `"a\\n"` | no escapes: the backslash stays |
+| `'x'` | `{}` | `ERROR` | `Unexpected character in formula: "'"` |
+| `1e3` | `{}` | `ERROR` | `Trailing tokens in formula` |
+| `1.2.3` | `{}` | `"None"` | quirk 1: a malformed number is not an error |
+| `true` | `{}` | `""` | no boolean or null literals; this is a field named true |
+| **Field references** | | | |
+| `name` | `{"name": "Ada"}` | `"Ada"` | a field's text |
+| `missing` | `{}` | `""` | an absent field is blank |
+| `missing + 1` | `{}` | `"1"` | blank in + is the empty string or 0 |
+| `missing * 2` | `{}` | `ERROR` | `Non-numeric operand for '*'` |
+| `x` | `{"x": " 7 "}` | `" 7 "` | a bare field keeps its text as it is |
+| `x + 1` | `{"x": " 7 "}` | `"8"` | numbers are read after trimming |
+| `x + 1` | `{"x": "1e3"}` | `"1001"` | a field value may carry an exponent |
+| `x + 1` | `{"x": "1_000"}` | `"1001"` | and underscores |
+| `x + 1` | `{"x": "9007199254740993"}` | `"9007199254740994"` | integers are exact above 2**53 |
+| `d + 1` | `{"d": "2026-12-06"}` | `"2026-12-061"` | a date is text: joined, not added |
+| **Operators and precedence** | | | |
+| `2 + 3 * 4` | `{}` | `"14"` | * before + |
+| `(2 + 3) * 4` | `{}` | `"20"` | parentheses |
+| `10 - 4 - 3` | `{}` | `"3"` | left to right |
+| `-a` | `{"a": "6"}` | `"-6"` | unary minus |
+| `--a` | `{"a": "6"}` | `"6"` | twice |
+| `-a / 4` | `{"a": "6"}` | `"-2"` | unary binds tighter than / |
+| `-t` | `{"t": "hello"}` | `ERROR` | `Cannot negate a non-number` |
+| `+1` | `{}` | `ERROR` | `Unexpected token: '+'` |
+| `t - 1` | `{"t": "hello"}` | `ERROR` | `Non-numeric operand for '-'` |
+| `t + 1 + 2` | `{"t": "hello"}` | `"hello12"` | once text, always text, left to right |
+| `1 + 2 + t` | `{"t": "hello"}` | `"3hello"` | 1 + 2 adds first |
+| `a + b` | `{"a": "1.5", "b": "2.5"}` | `"4"` | decimals add; 4.0 prints as 4 |
+| `0.1 + 0.2` | `{}` | `"0.3"` | decimal, never binary float |
+| **Division and rounding of whole-number formulas** | | | |
+| `7 / 2` | `{}` | `"4"` | the one result is rounded half away from zero |
+| `-7 / 2` | `{}` | `"-4"` | so -3.5 is -4 |
+| `1 / 3` | `{}` | `"0"` |  |
+| `1234 * 825 / 10000` | `{}` | `"102"` | 101.805 is stored as 102 |
+| `7 / 2 * 2` | `{}` | `"7"` | rounded once at the end: 7, not 8 |
+| `1 / 3 + 1 / 3 + 1 / 3` | `{}` | `"1"` | 1, not 0 |
+| `1.0 / 3` | `{}` | `"0"` | 1.0 is whole, so this is an integer formula |
+| `f / 2` | `{"f": "1.5"}` | `"0.75"` | a fractional operand keeps the fraction |
+| `f / 3` | `{"f": "1.5"}` | `"0.5"` |  |
+| `0.1 / 3` | `{}` | `"0.03333333333333333333333333333"` | 28 significant digits |
+| `a / z` | `{"a": "6", "z": "0"}` | `ERROR` | `Division by zero` |
+| **round** | | | |
+| `round(2.5)` | `{}` | `"3"` | half away from zero, not banker's |
+| `round(-2.5)` | `{}` | `"-3"` |  |
+| `round(0.5)` | `{}` | `"1"` |  |
+| `round(7 / 2)` | `{}` | `"4"` | 7 / 2 is 3.5 inside round |
+| `round(1.005, 2)` | `{}` | `"1.01"` | exact decimal: 1.01 (binary float gives 1.0) |
+| `round(-2.555, 2)` | `{}` | `"-2.56"` |  |
+| `round(5, 2)` | `{}` | `"5"` | trailing zeros are not printed |
+| `round(1 / 3, 5)` | `{}` | `"0.33333"` |  |
+| `round("2.5")` | `{}` | `"3"` | numeric-looking text |
+| `round(round(2.5) + 0.4)` | `{}` | `"3"` | nests |
+| `round(1, 2, 3)` | `{}` | `ERROR` | `round() takes one or two arguments` |
+| `round()` | `{}` | `ERROR` | `Unexpected token: ')'` |
+| `round(1, -1)` | `{}` | `ERROR` | `round()'s places is a whole number, 0 or more` |
+| `round(t)` | `{"t": "hello"}` | `ERROR` | `Non-numeric argument to round()` |
+| **floor** | | | |
+| `floor(2.5)` | `{}` | `"2"` |  |
+| `floor(-2.5)` | `{}` | `"-3"` | toward minus infinity |
+| `floor(-7 / 2)` | `{}` | `"-4"` | -3.5 is -4 |
+| `floor(n)` | `{"n": "9007199254740993"}` | `"9007199254740993"` | exact |
+| `floor(1, 2)` | `{}` | `ERROR` | `floor() takes one argument` |
+| **Names, calls and syntax** | | | |
+| `Floor(2.5)` | `{}` | `ERROR` | `Trailing tokens in formula` |
+| `round (2.5)` | `{}` | `"3"` | space before ( is fine |
+| `foo(1)` | `{}` | `ERROR` | `Trailing tokens in formula` |
+| `round + 1` | `{}` | `"1"` | round alone is a field |
+| `(1` | `{}` | `ERROR` | `Missing closing parenthesis` |
+| `1 +` | `{}` | `ERROR` | `Unexpected token: None` |
+| `1 2` | `{}` | `ERROR` | `Trailing tokens in formula` |
+| `"abc` | `{}` | `ERROR` | `Unterminated string literal` |
+| `1 < 2` | `{}` | `ERROR` | `Unexpected character in formula: '<'` |
+| `a == b` | `{"a": "1", "b": "1"}` | `ERROR` | `Unexpected character in formula: '='` |
+| **Size and precision** | | | |
+| `99999999999999999999 * 99999999999999999999` | `{}` | `"9999999999999999999800000000000000000001"` | integers are exact at any size |
+| `0.000000001 * 0.000000001` | `{}` | `"0.000000000000000001"` | never in exponent form |
+| `0.0000001 + "x"` | `{}` | `"1E-7x"` | quirk 2: text joins print a small fraction as an exponent |
+| `7 / 2 + "x"` | `{}` | `"3.5x"` | quirk 3: a join does not round |
+<!-- formula-conformance:end -->
+
+### Known quirks
+
+Found while writing this section. They are documented as they behave, not
+fixed, and `tests/test_formula_conformance.py` pins each one, so fixing one
+means changing this list on purpose.
+
+1. **A malformed number is not an error.** `1.2.3`, `1..2` and a digit such
+   as `²` pass the tokenizer and read as nothing: alone or in a `+` join it
+   becomes the text `None` (`1..2 + 1` is `None1`); in `- * /` it is a broken
+   formula.
+2. **A text join prints a small number in exponent form.** `0.0000001 + "x"` is
+   `1E-7x`, though `0.0000001 + 0` is `0.0000001`.
+3. **A join does not round an integer formula.** `7 / 2 + "x"` is `3.5x`; the
+   half-away rounding only happens when the final value is a number.
+4. **An unknown field is blank, silently.** A mistyped field name stores a
+   blank, or a `+` that joins nothing, with no error at save or at write.
+   `+` and `* - /` treat blank differently (see Operators).
+5. **A decimal result is held to 28 significant digits** (the Python default
+   context), though division itself works to 60: `0.1 / 3` is
+   `0.03333333333333333333333333333`. A whole-number division of integers of
+   more than 60 digits loses its low digits to zeros. A rollup `avg` keeps 60.
+6. **Three failures are not blank.** The evaluator lets the host's own errors
+   through instead of raising `FormulaError`, so the write fails and the caller
+   sees an exception: nesting deeper than the recursion limit (5000 `(` gives
+   `RecursionError`; a few hundred are fine), a whole number of more than 4300
+   digits in a literal or a result (`ValueError`, Python's integer-to-text
+   limit), and `round(x, n)` when the whole-number digits of `x` plus `n`
+   exceed 28 (`decimal.InvalidOperation`: `round(2.5, 30)`).
+7. **A field value can be expensive to read.** Text such as `1e1000000` is a
+   number (see Values), and turning it into a whole number takes about a
+   minute of CPU (`1e100000` about half a second, then fails as in quirk 6).
+   A formula that reads a text field a user can fill is exposed to this.
+8. **`1.0` is a whole number.** `1.0 / 3` is an integer formula and gives `0`;
+   `1.5 / 3` gives `0.5`.
+9. **Computed fields see stale values.** Declaration order matters (see "When a
+   formula runs").
+10. **The JSON Schema description is behind the engine.** `dron/dron-collection.schema.json`
+    still says a formula has "no functions" and that on a field that is not
+    computed it is "silently ignored"; the engine has `round` and `floor`, and a
+    save refuses the second case.
+11. **Money.** The text above says money is not derived by formula; the
+    shipped invoice and payment packages derive cents balances with whole-number
+    `+ - *` formulas, which is exact (no float, no rounding unless a `/` is
+    present).
 
 ## The row-filter language
 
