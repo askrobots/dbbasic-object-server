@@ -178,7 +178,7 @@ answer. Storage writers never run hooks.
 | U11 | Under the lock: `If-Match` / `expected_rev` against that row; then that row against the row U4-U8 judged (S52) | `409 conflict` |
 | U12 | Under the lock: merge the changes, recompute rollups and formulas, validate the whole row (S17, S80) | `400` |
 | U13 | Under the lock: storable | `400` |
-| U14 | Under the lock: `transitions` (S27) | `400`, or `403 forbidden` for a guard |
+| U14 | Under the lock: `transitions` (S27) | `400`, or `403 forbidden` for a guard (a create is judged the same way, for anyone but the admin token, before step 9) |
 | U15 | Under the lock: `locked_when` | `409 record_locked`, `"fields"` |
 | U16 | Under the lock: `unique` | `409 unique_violation` |
 | U17 | Under the lock: `locked_checks` | as create step 11 |
@@ -199,8 +199,28 @@ U1, so on update and delete they get `404` for an id that does not exist and
 **S22.** An update that sends `{}` is `400 Record payload must not be empty`.
 An `id` equal to the URL's is accepted and ignored.
 
-**S27.** `transitions` are checked on update only; a create may start in any
-value the field's `enum` allows. On update, a value that does not change is no
+**S27.** `transitions` are checked on update, and on a create by anyone but the
+admin token or a trusted writer. A create sent through the record API (`POST`
+on `/collections/{c}/records` and `/admin/collections/{c}/records`, so the
+MCP `create_record` tool and a file upload too) is judged as the move from
+the field's default to the value sent: a value equal to the default, or a
+field not sent, is no move; any other is listed under the default or is `400`
+(unlisted), and a guard on it (`when` against the incoming row with the state
+field at its default, `principal` against the caller) that is not met is
+`403 forbidden`. `owner` on a create matches only when the new row would be the
+caller's: some owner key (`owner_id`, `user_id`, `created_by`) names them and
+none names anyone else; otherwise nobody owns it yet. A field with no default
+starts blank, judged as a move out of blank: the map's `""` key lists those
+moves if it has one; without one any value may be started except one that only
+guarded moves lead to (`403`: list it under `""` to allow it). The check runs
+after the schema checks and before the `require` row check, `unique` and
+`locked_checks`, as an update orders it, so a state the map refuses is the
+map's `400` even when a `locked_check` would also refuse it. The admin token
+(`_request_is_operator`, the exemption U5 uses) is not judged: back-office
+entry may start a row in any value the `enum` allows. A trusted storage
+create (package objects, hooks, the daemon, import, seeds) passes no subject
+and may start in any value the `enum` allows; one that passes
+`**access.transition_guards()` is judged as the record API is. On update, a value that does not change is no
 move, and a blank stored value may move anywhere. States are compared in their
 stored form, so a boolean's `"yes"` is the move to `"true"`. Otherwise the new value must
 be listed under the stored one: an unlisted move is `400 Record field '<f>'
@@ -535,16 +555,15 @@ fix shows up as a test to update together with this page.
     (`20260101`, `2026-W01-1`) as well as the usual one. A client may store
     a date its own tools do not read. In a filter, a stored compact date is a
     date.
-13. **A lifecycle does not bind a create (S27).** The create path
-    (`object_records.create_collection_record`) never calls
-    `_validate_field_transitions`, in which a blank stored state may move
-    anywhere: a client may create a row directly in its
-    final state unless a field permission or a hook says otherwise. With a
-    principal guard this steps round the guard (DRON A6 review, MED-3).
-    Judging a create as the move from the default was built and withdrawn:
-    shipped flows create rows off the default over the record API (an
-    order entered `confirmed`, a subscription `past_due`, an asset refused
-    `disposed` by its check), so it waits on a decision.
+13. **The admin token and trusted writers are not bound by a lifecycle on
+    create (S27).** A create through the record API is judged as the move from
+    the field's default, so a caller who may create cannot start a row in a
+    guarded final state. The admin token is exempt (as in U5): back-office
+    entry creates an order `confirmed` or a subscription `past_due`. A trusted
+    in-process create passes no subject and is not judged. A blank stored value
+    still moves anywhere on update: a row created blank in a field with no
+    default and no `""` key can then be moved into a guarded state by an
+    update; give the field a default, or list the start under `""`.
 14. **Rule comparisons are floating point, formulas are exact (S71, S94).**
     `object_permissions._filter_number` uses `float`.
 15. **The hook runs before validation (S16, S60).** It is handed unvalidated
@@ -581,7 +600,8 @@ fix shows up as a test to update together with this page.
 | S27 | `tests/test_dron_guard_principal.py::test_a_move_listed_twice_with_a_principal_is_refused` | refused at save |
 | S13 | `tests/test_dron_a6_review.py::test_taking_a_row_by_another_owner_key_is_refused` | U5 covers `user_id` and `created_by` |
 | S27 | `tests/test_dron_a6_review.py::test_an_alias_cannot_dodge_the_guard` | states compared in stored form |
-| S27 | `tests/test_dron_a6_review.py::test_known_issue_13_a_create_is_not_judged_against_the_map` | known issue 13 |
+| S27 | `tests/test_dron_a6_review.py::test_a_create_into_a_guarded_state_meets_the_principal` | a create is the move from the default |
+| S27 | `tests/test_dron_a6_review.py::test_the_admin_token_may_create_in_any_state` | the admin token is exempt (known issue 13) |
 | S15 | `tests/test_relation_requires.py::test_the_refusal_is_the_same_answer_a_missing_payment_gets` | no oracle |
 | S16 | `tests/test_pre_write_hooks.py::test_denied_write_never_reaches_the_hook` | a refused write never reaches the hook |
 | S19 | `tests/test_pre_write_hooks.py::test_hook_reject_status_is_a_4xx_or_503` | relayed or clamped status |

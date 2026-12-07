@@ -157,19 +157,147 @@ def test_an_owner_key_sent_back_unchanged_or_by_the_admin_token_is_no_refusal(tm
         assert box.call("admin", "PUT", f"{CLAIMS}/c1", {"created_by": "bob"})[0] == 200
 
 
-# --- MED-3: withdrawn; the known issue is pinned ------------------------------
+# --- MED-3: a create off the default is the move from the default -------------
+#
+# A create through the record API by anyone but the admin token is judged: a
+# state field sent with a value other than its default is the move
+# default -> value (the map, `when` against the incoming row, the principal).
+# The admin token is exempt (back-office entry), like U5; trusted in-process
+# creates pass no subject and are not judged. docs/dron-write-semantics.md S27.
+
+LEVELS = {
+    "name": "status", "type": "enum", "default": "draft",
+    "enum": ["draft", "submitted", "approved", "escalated"],
+    "transitions": {
+        "draft": [{"to": "submitted", "when": {"lvl": "low"}},
+                  {"to": "escalated", "when": {"lvl": "high"}},
+                  {"to": "approved", "principal": "role:manager"}],
+        "submitted": [], "approved": [], "escalated": [],
+    },
+}
+LEVEL_FIELDS = [{"name": "id"}, {"name": "title", "type": "text"}, {"name": "owner_id", "type": "text"},
+                {"name": "created_by", "type": "text"}, {"name": "lvl", "type": "text", "default": "low"},
+                LEVELS]
 
 
-def test_known_issue_13_a_create_is_not_judged_against_the_map(tmp_path):
-    """Judging an API create as the move from the default broke shipped flows
-    (an order entered `confirmed`, a subscription `past_due`), so it was
-    withdrawn pending a decision. Until then this is what happens: ann, with
-    no manager role, creates her claim already approved."""
+def create(box, who, **row):
+    return box.call(who, "POST", CLAIMS, {"id": "n1", "title": "t", **row})
+
+
+def test_a_create_into_a_state_the_map_does_not_list_is_refused(tmp_path):
+    """The failure: ann POSTed her claim as already "approved"."""
     with Box(tmp_path) as box:
         people(box)
-        status, body = box.call("ann", "POST", CLAIMS, {"id": "x1", "title": "t", "status": "approved"})
+        status, body = create(box, "ann", status="approved")
+        assert status == 400 and "cannot move from 'draft' to 'approved'" in body["error"], body
+        assert box.call("mia", "GET", f"{CLAIMS}/n1")[0] == 404
+
+
+def test_a_create_into_a_guarded_state_meets_the_principal(tmp_path):
+    with Box(tmp_path, fields=LEVEL_FIELDS) as box:
+        people(box)
+        assert_refused(create(box, "ann", status="approved"))
+        assert box.call("ann", "GET", f"{CLAIMS}/n1")[0] == 404
+        status, body = create(box, "mia", status="approved")
         assert status == 201, body
-        assert stored_status(box, "x1") == "approved"
+        assert stored_status(box, "n1") == "approved"
+
+
+def test_a_create_into_a_guarded_state_meets_the_when_on_the_incoming_row(tmp_path):
+    with Box(tmp_path, fields=LEVEL_FIELDS) as box:
+        people(box)
+        assert_refused(create(box, "ann", status="escalated"))                    # lvl is the default "low"
+        assert_refused(create(box, "ann", status="submitted", lvl="high"))
+        assert create(box, "ann", status="submitted")[0] == 201                     # lvl low
+        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "title": "t", "status": "escalated",
+                                                 "lvl": "high"})[0] == 201
+
+
+def test_the_default_and_an_omitted_field_are_no_move(tmp_path):
+    with Box(tmp_path) as box:
+        people(box)
+        assert create(box, "ann", status="draft")[0] == 201
+        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "title": "t"})[0] == 201
+        assert stored_status(box, "n2") == "draft"
+
+
+def test_the_admin_token_may_create_in_any_state(tmp_path):
+    """Back-office entry (an order entered `confirmed`): exempt, as U5 is."""
+    with Box(tmp_path) as box:
+        people(box)
+        status, body = create(box, "admin", status="approved")
+        assert status == 201, body
+        assert stored_status(box, "n1") == "approved"
+
+
+def test_a_trusted_create_may_start_in_any_state(tmp_path):
+    with Box(tmp_path) as box:
+        object_records.create_collection_record(
+            "claims", {"id": "t1", "title": "t", "owner_id": "ann", "status": "approved"}, base_dir=box.data_dir)
+        assert stored_status(box, "t1") == "approved"
+        # the same library create, told whom it acts for, is judged
+        with pytest.raises(object_records.InvalidRecordPayloadError):
+            object_records.create_collection_record(
+                "claims", {"id": "t2", "title": "t", "owner_id": "ann", "status": "approved"},
+                base_dir=box.data_dir, transition_subject=object_permissions.PermissionSubject(user_id="ann"))
+
+
+def test_owner_on_create_is_the_caller_when_the_row_would_name_them(tmp_path):
+    fields = [*LEVEL_FIELDS[:-1], {**LEVELS, "transitions": {
+        **LEVELS["transitions"], "draft": [{"to": "submitted", "principal": "owner"}]}}]
+    with Box(tmp_path, fields=fields) as box:
+        people(box)
+        assert create(box, "ann", status="submitted")[0] == 201                       # owner_id stamped ann
+        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "title": "t", "status": "submitted",
+                                                 "owner_id": "ann", "created_by": "ann"})[0] == 201
+        # a row some key of which names someone else is nobody's, to this caller
+        assert_refused(box.call("ann", "POST", CLAIMS, {"id": "n3", "title": "t", "status": "submitted",
+                                                         "created_by": "bob"}))
+        assert box.call("ann", "GET", f"{CLAIMS}/n3")[0] == 404
+        assert_refused(box.call("anon", "POST", CLAIMS, {"id": "n4", "title": "t", "status": "submitted"}))
+
+
+NO_DEFAULT = {"name": "stage", "type": "enum", "enum": ["a", "b", "c"],
+              "transitions": {"a": ["b"], "b": [], "c": []}}
+
+
+def test_a_field_with_no_default_starts_blank_and_is_judged_out_of_blank(tmp_path):
+    guarded = {**NO_DEFAULT, "transitions": {**NO_DEFAULT["transitions"],
+                                             "b": [{"to": "c", "principal": "role:manager"}]}}
+    fields = [{"name": "id"}, {"name": "owner_id", "type": "text"}, guarded]
+    with Box(tmp_path, fields=fields) as box:
+        people(box)
+        # not sent: no move
+        assert box.call("ann", "POST", CLAIMS, {"id": "n1"})[0] == 201
+        # "a" and "b" are reached by plain moves (or none): any may be started
+        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "stage": "b"})[0] == 201
+        # "c" is reached only by a guarded move: a start there steps round it
+        assert_refused(box.call("ann", "POST", CLAIMS, {"id": "n3", "stage": "c"}))
+        assert box.call("mia", "POST", CLAIMS, {"id": "n3", "stage": "c"})[0] == 403  # a manager too: list it under ""
+        assert box.call("admin", "POST", CLAIMS, {"id": "n4", "stage": "c"})[0] == 201
+
+
+def test_a_blank_key_in_the_map_lists_the_moves_out_of_blank(tmp_path):
+    listed = {**NO_DEFAULT, "transitions": {**NO_DEFAULT["transitions"],
+                                            "": [{"to": "c", "principal": "role:manager"}, "a"]}}
+    fields = [{"name": "id"}, {"name": "owner_id", "type": "text"}, listed]
+    with Box(tmp_path, fields=fields) as box:
+        people(box)
+        assert box.call("ann", "POST", CLAIMS, {"id": "n1", "stage": "a"})[0] == 201
+        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "stage": "b"})[0] == 400   # not listed
+        assert_refused(box.call("ann", "POST", CLAIMS, {"id": "n3", "stage": "c"}))
+        assert box.call("mia", "POST", CLAIMS, {"id": "n3", "stage": "c"})[0] == 201
+
+
+def test_the_mcp_create_record_is_the_same_post_and_meets_the_same_guard(tmp_path):
+    import object_mcp
+    with Box(tmp_path, fields=LEVEL_FIELDS) as box:
+        people(box)
+        method, path, _query, body = object_mcp.tool_route("create_record", {
+            "collection": "claims", "record": {"id": "m1", "title": "t", "status": "approved"}})
+        assert (method, path) == ("POST", "/admin/collections/claims/records")
+        assert_refused(box.call("ann", method, path, json.loads(body)))
+        assert box.call("mia", method, path, json.loads(body))[0] == 201
 
 
 # --- MED-2: the gap is visible ---------------------------------------------------

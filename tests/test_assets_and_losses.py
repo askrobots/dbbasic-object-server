@@ -303,8 +303,11 @@ def test_an_in_service_asset_is_frozen_and_only_a_posted_disposal_disposes_it(bo
     assert books.box.call("dan", "DELETE", f"/collections/fixed_assets/records/{van}")[0] == 409
     refused = books.create("fixed_assets", {"name": "x", "cost_cents": 5, "status": "disposed",
                                             "placed_in_service_on": "2025-01-01", "book_life_months": 12},
-                           expect=409)
-    assert refused["code"] == "check_refused"
+                           expect=400)
+    # A create off the default is judged as the move draft -> disposed, and the
+    # map says no (as an update orders it: the map, then the checks), so the
+    # answer is the map's 400, not the check's 409. Still a refusal.
+    assert "cannot move from 'draft' to 'disposed'" in refused["error"]
 
 
 # --- disposals --------------------------------------------------------------

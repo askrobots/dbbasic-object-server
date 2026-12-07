@@ -1200,8 +1200,16 @@ def create_collection_record(
     allow_computed_submission: bool = False,
     record_changes: bool = True,
     row_check: Callable[[Mapping[str, Any]], str | None] | None = None,
+    transition_subject: object_permissions.PermissionSubject | None = None,
+    transition_policy: object_permissions.PermissionPolicy | None = None,
 ) -> dict[str, str]:
     """Append one record to a collection TSV and return the stored row.
+
+    ``transition_subject`` / ``transition_policy``: as on update. With a
+    subject, a state field created anywhere but its default is judged as
+    the move default -> value (_validate_create_transitions); without one
+    (a trusted, storage-level create) it may start in any value its enum
+    allows.
 
     `record_changes=False` skips the change-log entry, and exists for
     exactly one caller shape: a full recompute writing DERIVED rows. A
@@ -1267,6 +1275,10 @@ def create_collection_record(
         allow_computed_submission=allow_computed_submission,
     )
     clean = _canonicalize_schema_values(collection, clean, base_dir=base_dir, roots=roots)
+    # Before the locked checks, as an update orders it (map, then row_check,
+    # then locked_checks): a refused move is the map's answer.
+    _validate_create_transitions(collection, clean, base_dir=base_dir, roots=roots,
+                                subject=transition_subject, policy=transition_policy)
     final_row = dict(clean)  # as row_check judges it: before extra fields go to the blob
     clean = _route_extra(clean, existing_blob={}, extra_names=extra_names)
 
@@ -6112,6 +6124,77 @@ def recompute_computed_fields(
 _NO_POLICY = object_permissions.PermissionPolicy()
 
 
+def _only_guarded_moves_reach(transitions: Mapping[str, Any], value: str) -> bool:
+    """True when at least one entry of the map leads to ``value`` and every
+    such entry carries a guard (a ``when`` or a ``principal``)."""
+    reached = False
+    for entries in transitions.values():
+        for entry in entries if isinstance(entries, list) else ():
+            if isinstance(entry, str):
+                if entry == value:
+                    return False
+            elif isinstance(entry, Mapping) and str(entry.get("to", "")) == value:
+                if not entry.get("when") and not entry.get("principal"):
+                    return False
+                reached = True
+    return reached
+
+
+def _validate_create_transitions(
+    collection: str,
+    record: Mapping[str, str],
+    *,
+    base_dir: Path | str,
+    roots: Iterable[Path] | None,
+    subject: object_permissions.PermissionSubject | None,
+    policy: object_permissions.PermissionPolicy | None = None,
+) -> None:
+    """Judge a create that starts a state field off its default as the move
+    default -> value (docs/dron-write-semantics.md, S27).
+
+    Without this a guard was stepped round by creating the row already in
+    the guarded state. For a caller with a ``subject`` (the record API's
+    POST for anyone but the admin token; a package object passing
+    ``**access.transition_guards()``), each state field (one with
+    ``transitions``) whose value is neither blank nor its default must be a
+    move the map lists from the default, with its ``when`` met against the
+    incoming row (the state field at its default) and its ``principal``
+    met by the caller. ``owner`` matches only when the new row would be the
+    caller's: some owner key (owner_id, user_id, created_by) names them and
+    none names anyone else; otherwise nobody owns it yet. A value equal to
+    the default, or not sent, is no move. A field with NO default starts
+    blank and is judged as a move out of blank: the map's ``""`` key lists
+    those moves if it has one; without one any value may be started
+    except one that only guarded moves lead to (refused for a subject: it
+    would step round every guard on the way). With no subject (trusted
+    creates) nothing is judged.
+    """
+    if subject is None:
+        return
+    fields = _schema_fields(collection, base_dir=base_dir, roots=roots)
+    start = dict(record)
+    mapped = False
+    for field in fields:
+        if not isinstance(field.get("transitions"), dict):
+            continue
+        mapped = True
+        default = field.get("default")
+        start[field["name"]] = ("" if default is None or _is_empty(str(default))
+                                else object_schemas._canonical_state(
+                                    str(default), str(field.get("type") or "text")))
+    if not mapped:
+        return
+    named = [str(record.get(key) or "").strip() for key in object_permissions.OWNER_KEYS]
+    named = [owner for owner in named if owner]
+    owner_record = dict(start)
+    if not named or any(owner != subject.user_id for owner in named):
+        for key in object_permissions.OWNER_KEYS:
+            owner_record[key] = ""
+    _validate_field_transitions(
+        collection, start, dict(record), base_dir=base_dir, roots=roots,
+        subject=subject, policy=policy, owner_record=owner_record, creating=True)
+
+
 def _validate_field_transitions(
     collection: str,
     existing: dict[str, str],
@@ -6121,8 +6204,16 @@ def _validate_field_transitions(
     roots: Iterable[Path] | None,
     subject: object_permissions.PermissionSubject | None = None,
     policy: object_permissions.PermissionPolicy | None = None,
+    owner_record: Mapping[str, Any] | None = None,
+    creating: bool = False,
 ) -> None:
     """Enforce declared value transitions on update.
+
+    ``creating`` / ``owner_record`` are for _validate_create_transitions:
+    ``existing`` is then the row at its defaults, a blank start is judged
+    (the map's ``""`` key, else "not a value only guarded moves lead to"),
+    and an ``owner`` principal reads ``owner_record`` (the row as it would
+    be owned) instead of ``existing``.
 
     A field may declare which values each current value can move to. Each
     list entry is either a plain string, allowed for any caller who may
@@ -6176,8 +6267,20 @@ def _validate_field_transitions(
         name = field["name"]
         old_value = existing.get(name, "")
         new_value = updated.get(name, "")
-        if old_value == new_value or _is_empty(old_value):
+        if old_value == new_value:
             continue
+        if _is_empty(old_value):
+            if not creating or _is_empty(new_value):
+                continue
+            if "" not in transitions:
+                if subject is not None and _only_guarded_moves_reach(transitions, new_value):
+                    raise TransitionNotAllowedError(
+                        f"Record field '{name}' cannot start at '{new_value}' for this "
+                        "subject: only guarded moves lead there (list the move under "
+                        "\"\" in the transitions map to allow it)"
+                    )
+                continue
+            old_value = ""
 
         entries = transitions.get(old_value)
         entries = entries if isinstance(entries, list) else []
@@ -6202,7 +6305,8 @@ def _validate_field_transitions(
             if subject is None or (when is None and principal is None):
                 move_is_valid = True
             elif (principal is None or object_permissions.principal_matches(
-                    principal, subject, policy or _NO_POLICY, record=existing)) and (
+                    principal, subject, policy or _NO_POLICY,
+                    record=existing if owner_record is None else owner_record)) and (
                     not when or object_permissions.record_matches_filter(existing, when, subject)):
                 move_is_valid = True
             else:

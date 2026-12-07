@@ -10370,7 +10370,7 @@ has one judges them:
 
 | Writer | Guards (`when` and `principal`) |
 |---|---|
-| `PUT /collections/{c}/records/{id}` (and `/admin/collections/...`, the MCP `update_record` tool, a board drag, a generated form: all this one route) | judged for the request's subject, in every enforcement mode; the policy's `user_roles` count (with enforcement off, the box's policy, not the admin gate's stand-in) |
+| `PUT /collections/{c}/records/{id}` (and `/admin/collections/...`, the MCP `update_record` tool, a board drag, a generated form: all this one route), and `POST` on `/collections/{c}/records` (and `/admin/collections/...`, the MCP `create_record` tool, an upload) as the move from the field's default, for anyone but the admin token | judged for the request's subject, in every enforcement mode; the policy's `user_roles` count (with enforcement off, the box's policy, not the admin gate's stand-in) |
 | A package object writing for a person through `object_records.update_collection_record(..., **access.transition_guards())` | judged for `Access`'s subject (no `_identity` is anonymous, as everywhere in `Access`) |
 | A package object, hook or action that passes no subject (every stock one today) | not judged: a trusted storage writer; the map still is |
 | The daemon (scheduled passes, auto-transitions), the CLI, seeds | not judged; the map still is |
@@ -10378,13 +10378,21 @@ has one judges them:
 | Backup and package restore | not judged and not mapped: a restore puts files back, it makes no moves |
 | Replication apply (`object_records.apply_replicated_record`) | never: a follower stores what the primary decided, and has no caller to judge |
 
-**A create is not a move.** A create is not judged against the map, so a
-caller allowed to create can start a row in a guarded state (DRON A6 review,
-MED-3; known issue 13 in `dron-write-semantics.md`).
-Judging a create as the move from the default was built and withdrawn because
-shipped flows create rows off the default over the record API. Until that is
-decided, keep a guarded state out of creates with a field permission or a
-hook.
+**A create is the move from the default.** A create through the record API
+by anyone but the admin token is judged: a state field sent with a value
+other than its default is the move default -> value, so the map, the guard's
+`when` (against the incoming row) and its `principal` all apply, and a
+caller allowed to create cannot start a row in a guarded state (DRON A6
+review, MED-3). A value equal to the default, or a field not sent, is no
+move. `owner` matches only when the new row would be the caller's (an owner
+key names them and none names anyone else). A field with no default starts
+blank: the map's `""""` key lists the moves out of blank, and without one any
+value may be started except one only guarded moves lead to. A refused
+unlisted move is `400`; an unmet guard is `403`. The admin token is exempt,
+the same exemption an owner change has, so back-office entry may create an
+order `confirmed` or a subscription `past_due`; a trusted package object
+or hook that passes no subject is not judged either (known issue 13 in
+`dron-write-semantics.md`).
 
 **Seeing who skips the guards.** Opting in stays the object's choice, so the
 gap is reported instead: saving a schema (`PUT /admin/schemas/...`, in

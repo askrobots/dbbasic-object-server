@@ -13360,6 +13360,8 @@ _CREATE_STORAGE_ANSWERS: tuple = (
     (object_records.DuplicateRecordIdError, _plain_refusal(409)),
     (object_records.UniqueConstraintError, _unique_refusal),
     (object_records.CheckRefusedError, _check_refusal),
+    (object_records.TransitionNotAllowedError,
+     lambda exc: (403, {"status": "error", "error": str(exc), "code": "forbidden"})),
     ((object_records.InvalidRecordIdError, object_records.InvalidRecordPayloadError), _plain_refusal(400)),
     (ValueError, _plain_refusal(400)),
     (OSError, _storage_failure("save")),
@@ -13651,6 +13653,11 @@ async def _gated_create(
             actor=_record_change_actor(headers),
             row_check=_final_row_require_check(permission_check, object_permissions.CREATE,
                                                collection=collection, now=now),
+            # A state field created off its default is judged as the move
+            # from the default (S27); the admin token is exempt, as in U5.
+            transition_subject=(None if _request_is_operator(headers)
+                                else permission_check["subject"]),
+            transition_policy=_transition_policy(permission_check),
         ),
     )
     if record is None:
