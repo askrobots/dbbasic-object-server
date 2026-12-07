@@ -378,7 +378,10 @@ def test_a_request_has_one_deadline_however_slowly_bytes_come(monkeypatch, tmp_p
     finally:
         server.close()
     assert "longer than" in str(caught.value)
-    assert took < 2.0, took
+    # Without a deadline the 40 gaps of 0.1 s take at least 4 s (sleeps never
+    # run short), so anything under that shows the deadline ended it; the
+    # slack over 0.5 s is for a loaded machine.
+    assert took < 3.5, took
 
 
 # --- the key file ------------------------------------------------------------------------------
@@ -571,34 +574,68 @@ def _unclosed(size):
     return b'{"status":"ok","entries":["' + b'\\"' * (size // 2)
 
 
-def _timed_refusal(body, max_bytes, max_tokens):
-    started = time.perf_counter()
-    with pytest.raises(replication._Rejected) as caught:
-        replication._prescan(body, max_bytes, max_tokens)
-    return time.perf_counter() - started, str(caught.value)
+def _refusal_time(body, max_bytes, max_tokens, runs=5):
+    """The best of a few runs (the least disturbed by a loaded machine),
+    and why the last one was refused."""
+    best, why = None, ""
+    for _ in range(runs):
+        started = time.perf_counter()
+        with pytest.raises(replication._Rejected) as caught:
+            replication._prescan(body, max_bytes, max_tokens)
+        took = time.perf_counter() - started
+        best = took if best is None else min(best, took)
+        why = str(caught.value)
+    return best, why
 
 
 def test_an_unclosed_string_is_refused_in_linear_time():
-    small, _ = _timed_refusal(_unclosed(256 * 1024), 1 << 30, 1 << 30)
-    large, why = _timed_refusal(_unclosed(1024 * 1024), 1 << 30, 1 << 30)
-    assert small < 2.0 and large < 2.0, (small, large)
-    assert large < 8 * small + 0.05, (small, large)
+    """No wall-clock bound: a loaded machine slows both sizes alike, so
+    only the growth is measured. The large body is 8x the small one;
+    linear work costs about 8x, the quadratic scan about 64x. The floor
+    on ``small`` keeps timer noise on a very fast run from inflating
+    the ratio. The sizes are small because the quadratic scan this
+    guards against takes about a minute on 64 KiB; the largest
+    permitted body is refused only after the ratio has held."""
+    small, _ = _refusal_time(_unclosed(8 * 1024), 1 << 30, 1 << 30)
+    large, why = _refusal_time(_unclosed(64 * 1024), 1 << 30, 1 << 30, runs=2)
     assert "never closes" in why
-    whole, why = _timed_refusal(_unclosed(replication.CHANGES_MAX_BYTES - 64),
-                                replication.CHANGES_MAX_BYTES, replication.PAGE_MAX_TOKENS)
-    assert whole < 2.0 and "never closes" in why, whole
+    assert large < 24 * max(small, 0.0005), (small, large)
+    _whole, why = _refusal_time(_unclosed(replication.CHANGES_MAX_BYTES - 64),
+                                replication.CHANGES_MAX_BYTES, replication.PAGE_MAX_TOKENS,
+                                runs=1)
+    assert "never closes" in why
 
 
-def test_an_unclosed_string_in_a_page_or_an_error_body_ends_the_pull_quickly(boxes):
+def test_an_unclosed_string_in_a_page_or_an_error_body_ends_the_pull_quickly(boxes, monkeypatch):
+    """Quickly is shown by the mechanism, not a clock: the pre-scan refuses
+    the body, so json.loads is never given it, and the pull asks the
+    primary for it once and stops (no retry, no second page)."""
     primary, follower = boxes
     pull(primary, follower)
     write_note(primary, "n1")
+    parsed, asked = [], []
+
+    real_loads = replication.json.loads
+
+    def watching_loads(text, *args, **kwargs):
+        if '\\"\\"' in text:  # the hostile body; the state files are not it
+            parsed.append(len(text))
+        return real_loads(text, *args, **kwargs)
+
     for status, body in ((200, _unclosed(replication.CHANGES_MAX_BYTES - 64)),
                          (500, _unclosed(replication.ERROR_BODY_MAX_BYTES))):
-        started = time.perf_counter()
-        result = pull(primary, follower,
-                      transport=_answering(primary, follower, body, status=status))
-        assert time.perf_counter() - started < 2.0
+        inner = _answering(primary, follower, body, status=status)
+        asked.clear()
+
+        def counting(name, query, max_bytes, inner=inner):
+            asked.append(name)
+            return inner(name, query, max_bytes)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(replication.json, "loads", watching_loads)
+            result = pull(primary, follower, transport=counting)
+        assert not parsed, "json.loads was given a body the pre-scan should have refused"
+        assert asked.count("changes") == 1, asked
         assert result["state"] == "rejected", follower_state(follower)
 
 
