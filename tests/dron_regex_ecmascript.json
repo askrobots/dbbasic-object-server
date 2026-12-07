@@ -2589,6 +2589,10 @@
    130
   ],
   "^([gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]|[cC][oO][uU][nN][tT]|[bB][eE][fF][oO][rR][eE]_[wW][rR][iI][tT][eE])$": [],
+  "^(public|registered|owner|(role|user|account|subscription):.+)$": [
+   124,
+   126
+  ],
   "^(public|registered|owner|owner_fallback|(role|user|account|subscription):.+)$": [
    124,
    126
