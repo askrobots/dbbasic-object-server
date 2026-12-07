@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # no fcntl (Windows): the in-process lock still serialises this process
+    fcntl = None  # type: ignore[assignment]
 
 import object_permissions
 from object_versions import DEFAULT_DATA_DIR
@@ -44,6 +52,105 @@ def policy_path(base_dir: Path | str = DEFAULT_DATA_DIR) -> Path:
         raise ValueError("Permission policy path escapes permissions directory") from exc
 
     return path
+
+
+# ---------------------------------------------------------------------------
+# One writer at a time (security review of A5: concurrent saves corrupted
+# policy.json, reproduced).
+#
+# THE PROBLEM. save_policy wrote a fixed temp name (.policy.json.tmp) and
+# renamed it into place with no lock. Two saves at once -- PUT /permissions/
+# policy runs replace_policy in a worker thread since the combining switch
+# report, and the package installer, a restore or the CLI may write from
+# another process at any time -- truncated and renamed each other's temp
+# file: one save failed with FileNotFoundError (a 500) and the file left
+# behind could hold two payloads ("Extra data"), so every non-admin request
+# got 503. The check-then-save was racy too: replace_policy's checks of the
+# stored file (a widened rule kept, the combining report) could read a file
+# another save was replacing, and an installer's load-modify-save could
+# drop a rule a PUT had just saved.
+#
+# THE ANSWER. policy_write_lock: a process-wide lock (one per process,
+# re-entrant for the thread holding it) and, where fcntl exists, an
+# exclusive flock on .policy.json.lock beside the file, which serialises
+# writers across processes. Every writer holds it across its whole
+# read-check-write: replace_policy, save_policy, the installer's
+# retractions and merge (object_packages), a restore that writes or prunes
+# the file and the restore routes' diff-check-apply (object_backup,
+# object_server). save_policy also writes a unique temp file (mkstemp in the
+# same directory), fsyncs it and renames it, so even a writer that bypasses
+# the lock cannot tear another's file. Readers take no lock: a rename is
+# atomic, so a reader sees one whole file or the other.
+
+_POLICY_WRITE_LOCK = threading.RLock()
+_POLICY_LOCKS_HELD = threading.local()
+POLICY_LOCK_FILE = ".policy.json.lock"
+
+
+@contextmanager
+def policy_write_lock(base_dir: Path | str = DEFAULT_DATA_DIR) -> Iterator[None]:
+    """Hold the policy writers' lock for ``base_dir`` (see above).
+
+    Re-entrant within one thread, so a writer that holds it may call
+    another (replace_policy -> save_policy, a restore route -> the restore).
+    Not re-entrant across processes: the flock is taken once, by the
+    outermost holder in this process."""
+    lock_path = policy_path(base_dir).with_name(POLICY_LOCK_FILE)
+    key = str(lock_path.resolve(strict=False))
+    with _POLICY_WRITE_LOCK:
+        held: dict[str, int] = getattr(_POLICY_LOCKS_HELD, "depth", None) or {}
+        _POLICY_LOCKS_HELD.depth = held
+        if held.get(key):
+            held[key] += 1
+            try:
+                yield
+            finally:
+                held[key] -= 1
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def holds_policy_write_lock(base_dir: Path | str = DEFAULT_DATA_DIR) -> bool:
+    """Does the calling thread hold policy_write_lock for ``base_dir``?"""
+    key = str(policy_path(base_dir).with_name(POLICY_LOCK_FILE).resolve(strict=False))
+    return bool((getattr(_POLICY_LOCKS_HELD, "depth", None) or {}).get(key))
+
+
+def _write_policy_file(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` through a unique temp file in the same
+    directory, fsynced before the rename, so no other writer's temp file is
+    ever this one's."""
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:  # the file keeps its mode; a new one gets what write_text gave it
+            mode = os.stat(path).st_mode & 0o7777
+        except OSError:
+            mode = 0o644
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_policy(base_dir: Path | str = DEFAULT_DATA_DIR) -> object_permissions.PermissionPolicy:
@@ -197,7 +304,17 @@ def save_policy(
     """
     path = policy_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(f".{path.name}.tmp")
+    with policy_write_lock(base_dir):
+        return _save_policy_locked(policy, base_dir, path, keep_stored_mistakes=keep_stored_mistakes)
+
+
+def _save_policy_locked(
+    policy: object_permissions.PermissionPolicy,
+    base_dir: Path | str,
+    path: Path,
+    *,
+    keep_stored_mistakes: bool,
+) -> Path:
     payload = object_permissions.policy_to_dict(policy)
     if keep_stored_mistakes:
         as_stored, ignored_keys = _serious_mistakes_as_stored(base_dir)
@@ -221,8 +338,7 @@ def save_policy(
         for key, value in ignored_keys.items():
             payload.setdefault(key, value)
 
-    temp_path.write_text(_json_dump(payload))
-    temp_path.replace(path)
+    _write_policy_file(path, _json_dump(payload))
     return path
 
 
@@ -313,7 +429,21 @@ def replace_policy(
     (object_policy_diff.combining_switch_report: for a switch to dron-1,
     what each owner loses, per collection and action, on the box's rows),
     until ``confirm_combining`` is that report's hash for this policy.
+
+    The whole read-check-write runs under policy_write_lock, so no other
+    writer (another save, an install, a restore) changes the file between
+    the checks and the write.
     """
+    with policy_write_lock(base_dir):
+        return _replace_policy_locked(payload, base_dir, confirm_combining=confirm_combining)
+
+
+def _replace_policy_locked(
+    payload: dict[str, Any],
+    base_dir: Path | str,
+    *,
+    confirm_combining: str | None,
+) -> object_permissions.PermissionPolicy:
     stored = read_stored_payload(base_dir)
     stored_rules = stored.get("rules") if isinstance(stored, dict) else None
     object_permissions.check_policy_declaration(

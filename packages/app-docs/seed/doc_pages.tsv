@@ -16073,7 +16073,16 @@ stored (rules, access mode, combining, roles), so a hash shown for one
 policy never saves another, even one whose report reads the same. A hash
 that is not the current one (rows or the policy changed since, or a typo)
 is refused with the same `409` and a fresh report. The report is built off
-the request loop. A save that keeps the
+the request loop.
+
+Saves are serialised: every writer of `policy.json` (this route, a package
+install or upgrade, a package or backup restore, the CLI) holds one lock
+across its read-check-write, in the process and, through
+`data/permissions/.policy.json.lock`, across processes, and writes through
+a unique temp file it fsyncs and renames. Two saves at once both succeed,
+one after the other; the file is always one whole policy. A package
+restore checks its confirmed policy difference again under that lock and
+answers `409` when a save landed in between. A save that keeps the
 mode asks nothing. Editing the file by hand skips the question: a stored
 `dron-1` file is read as written.
 

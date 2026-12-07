@@ -7434,8 +7434,25 @@ async def _handle_package_restore(
                 policy_fields,
             )
 
+        def still_the_previewed_difference() -> None:
+            # Under the policy writers' lock, held until the restore's last
+            # write: a policy saved since the difference above was computed
+            # (another worker's PUT, an install) refuses the restore rather
+            # than being overwritten by one confirmed against another file.
+            again = object_policy_diff.restore_policy_diff(
+                restore_point["path"], _data_dir(), prune=True)
+            if object_policy_diff.policy_diff_hash(
+                    again, package_id=package_id, change_id=change_id) != policy_diff_hash:
+                raise _PackageRestoreRefused(
+                    "Package restore refused: the permission policy changed while it was being "
+                    "restored; preview it again",
+                    policy_fields,
+                )
+
         restored_files: list[tuple[str, bytes | None, bytes | None]] = []
-        restore_summary = object_backup.restore_runtime_backup(
+        # Off the event loop: it waits for the policy writers' lock.
+        restore_summary = await asyncio.to_thread(
+            object_backup.restore_runtime_backup,
             restore_point["path"],
             objects_dir=_primary_objects_dir(),
             data_dir=_data_dir(),
@@ -7446,6 +7463,7 @@ async def _handle_package_restore(
             # to them below instead.
             preserve=object_backup.is_package_restore_preserved,
             on_change=lambda name, before, after: restored_files.append((name, before, after)),
+            policy_check=still_the_previewed_difference,
         )
         history = _record_package_restore_history(
             restored_files,

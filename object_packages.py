@@ -2978,7 +2978,24 @@ def _apply_permission_retractions(
     """Retire this package's withdrawn rules from the policy; return the
     report entries with a `status`. Runs BEFORE the merge appends this
     version's rules, so a tightened rule is never in force beside the wide
-    one it replaces, not even between the two writes."""
+    one it replaces, not even between the two writes.
+
+    The load-plan-save runs under the policy writers' lock
+    (object_permission_store.policy_write_lock), so a save made meanwhile
+    by an operator, another install or a restore is neither lost nor torn."""
+    with object_permission_store.policy_write_lock(base_dir):
+        return _apply_permission_retractions_locked(
+            package_id, shipped=shipped, retracted=retracted, baseline=baseline, base_dir=base_dir)
+
+
+def _apply_permission_retractions_locked(
+    package_id: str,
+    *,
+    shipped: list[object_permissions.PermissionRule],
+    retracted: list[object_permissions.PermissionRule],
+    baseline: Mapping[str, Any] | None,
+    base_dir: Path,
+) -> list[dict[str, Any]]:
     try:
         policy = object_permission_store.load_policy(base_dir)
     except ValueError:
@@ -3130,7 +3147,17 @@ def _merge_permission_rules(
     """Append new package rules to the policy; return (total, newly added).
 
     Append-only on purpose: what a package no longer ships is retired
-    separately and first, by _apply_permission_retractions."""
+    separately and first, by _apply_permission_retractions. The
+    load-merge-save runs under the policy writers' lock."""
+    with object_permission_store.policy_write_lock(base_dir):
+        return _merge_permission_rules_locked(rules, base_dir=base_dir)
+
+
+def _merge_permission_rules_locked(
+    rules: list[object_permissions.PermissionRule],
+    *,
+    base_dir: Path,
+) -> tuple[int, int]:
     policy = object_permission_store.load_policy(base_dir)
     existing_keys = {_rule_merge_key(rule) for rule in policy.rules}
 

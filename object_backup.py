@@ -513,6 +513,7 @@ def restore_runtime_backup(
     select: Sequence[str] | None = None,
     preserve: Callable[[str], bool] | None = None,
     on_change: Callable[[str, bytes | None, bytes | None], None] | None = None,
+    policy_check: Callable[[], None] | None = None,
 ) -> RestoreSummary:
     """Restore a runtime backup into explicit object and data directories.
 
@@ -531,6 +532,11 @@ def restore_runtime_backup(
     on disk (None when nothing is) and ``after`` the archive's copy (None
     when the file is pruned). Files rewritten with identical bytes are not
     reported. Callers use it to add the restore to the histories.
+
+    ``policy_check``, when provided, is called under the policy writers'
+    lock before anything is changed, and the lock is held until the last
+    file is written: a caller that confirmed a policy difference re-checks
+    it there (raising refuses the restore), so no save lands in between.
     """
     if prune_extra and not overwrite:
         raise BackupRestoreError("prune_extra requires overwrite=True")
@@ -572,49 +578,58 @@ def restore_runtime_backup(
                 f"no files in the backup match the selection: {', '.join(selectors)}"
             )
 
-        guard = _ReplicationRestoreGuard(data_path)
-        keep_paths = {destination.resolve(strict=False) for _, destination in planned}
-        # What replication would refuse is refused before any file changes:
-        # pruning goes deepest first in directory-listing order, so a refusal
-        # met part way would come after other files were already deleted.
-        guard.preflight(_replicated_changes(archive, planned, data_path, keep_paths,
-                                            prune_extra=prune_extra, preserve=preserve))
-        try:
-            pruned_files = 0
-            pruned_dirs = 0
-            if prune_extra:
-                pruned_files, pruned_dirs = _prune_extra_runtime_paths(
-                    objects_path,
-                    data_path,
-                    keep_paths,
-                    preserve=preserve,
-                    on_change=on_change,
-                    guard=guard,
-                )
+        # Under the policy writers' lock (object_permission_store.
+        # policy_write_lock): a restore may write or prune policy.json, and
+        # no other writer may save it between ``policy_check`` (the caller's
+        # re-check of the policy difference it confirmed) and the writes.
+        import object_permission_store  # here: object_permission_store is not needed to read a backup
 
-            restored_files = 0
-            restored_bytes = 0
-            for member, destination in planned:
-                if member.isdir():
-                    destination.mkdir(parents=True, exist_ok=True)
-                    _chmod_from_member(destination, member)
-                    continue
+        with object_permission_store.policy_write_lock(data_path):
+            if policy_check is not None:
+                policy_check()
+            guard = _ReplicationRestoreGuard(data_path)
+            keep_paths = {destination.resolve(strict=False) for _, destination in planned}
+            # What replication would refuse is refused before any file changes:
+            # pruning goes deepest first in directory-listing order, so a refusal
+            # met part way would come after other files were already deleted.
+            guard.preflight(_replicated_changes(archive, planned, data_path, keep_paths,
+                                                prune_extra=prune_extra, preserve=preserve))
+            try:
+                pruned_files = 0
+                pruned_dirs = 0
+                if prune_extra:
+                    pruned_files, pruned_dirs = _prune_extra_runtime_paths(
+                        objects_path,
+                        data_path,
+                        keep_paths,
+                        preserve=preserve,
+                        on_change=on_change,
+                        guard=guard,
+                    )
 
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    raise BackupRestoreError(f"cannot read archive member: {member.name}")
-                payload = extracted.read()
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with guard.changing(member.name, destination, payload):
-                    if on_change is not None:
-                        before = _current_bytes(destination)
-                        if before != payload:
-                            on_change(member.name, before, payload)
-                    _write_restored_file(destination, payload, member)
-                restored_files += 1
-                restored_bytes += member.size
-        finally:
-            guard.finish()
+                restored_files = 0
+                restored_bytes = 0
+                for member, destination in planned:
+                    if member.isdir():
+                        destination.mkdir(parents=True, exist_ok=True)
+                        _chmod_from_member(destination, member)
+                        continue
+
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise BackupRestoreError(f"cannot read archive member: {member.name}")
+                    payload = extracted.read()
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with guard.changing(member.name, destination, payload):
+                        if on_change is not None:
+                            before = _current_bytes(destination)
+                            if before != payload:
+                                on_change(member.name, before, payload)
+                        _write_restored_file(destination, payload, member)
+                    restored_files += 1
+                    restored_bytes += member.size
+            finally:
+                guard.finish()
 
     return RestoreSummary(
         backup_path=str(backup),
@@ -701,6 +716,12 @@ def _prune_extra_runtime_paths(
         paths = sorted(root.rglob("*"), key=lambda path: len(path.parts), reverse=True)
         for path in paths:
             if path.resolve(strict=False) in keep_paths:
+                continue
+            if path.name.startswith(".") and path.suffix == ".lock" and not path.is_symlink():
+                # A writers' lock file (the policy's is held by this very
+                # restore): never data, never in a backup (_should_skip), and
+                # deleting one while held would let a second writer lock a
+                # new file beside the old.
                 continue
             if (
                 preserve is not None
@@ -1061,6 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
             if refused is not None:
                 return refused
             policy_diff: dict[str, Any] | None = None
+            policy_check = None
             if args.overwrite:
                 # Only an overwrite can replace a live policy: show what it
                 # changes in who may do what, and apply it only when
@@ -1071,6 +1093,16 @@ def main(argv: list[str] | None = None) -> int:
                         _print_policy_diff(policy_diff, diff_hash, json_output=False)
                     if not args.yes and not _confirmed_interactively(args):
                         raise _PolicyNotConfirmed(policy_diff, diff_hash)
+
+                confirmed_hash = diff_hash
+
+                def policy_check() -> None:
+                    # Under the policy writers' lock, held until the last
+                    # write: a policy saved since the difference was shown
+                    # (and confirmed) refuses the restore.
+                    again, again_hash = _restore_policy_diff(args, select=select or None)
+                    if again_hash != confirmed_hash:
+                        raise _PolicyNotConfirmed(again, again_hash)
             result = restore_runtime_backup(
                 args.backup,
                 objects_dir=args.objects_dir,
@@ -1078,6 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
                 overwrite=args.overwrite,
                 prune_extra=args.prune_extra,
                 select=select or None,
+                policy_check=policy_check,
             )
             output = result.to_dict()
             if policy_diff is not None and args.json:
