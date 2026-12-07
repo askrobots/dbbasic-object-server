@@ -434,27 +434,52 @@ def test_pool_unencodable_payload_errors_and_keeps_the_worker(tmp_path):
     assert recovered.result == {"fine": True}
 
 
+# An object that stays busy until the test releases it (or 60 s pass: only a
+# failing run waits that long). The test, not a fixed sleep, decides how
+# long the worker is busy, so a slow start on a loaded machine cannot make
+# the busy call finish or time out first.
+_HELD_OBJECT = """
+import os
+import time
+
+
+def GET(request):
+    release = request["release"]
+    deadline = time.time() + 60
+    while not os.path.exists(release) and time.time() < deadline:
+        time.sleep(0.01)
+    return {'slow': True}
+"""
+
+
 def test_pool_waiting_for_a_busy_worker_times_out(tmp_path):
     root = tmp_path / "objects"
-    write_object(
-        root / "basics" / "slow.py",
-        "import time\n\ndef GET(request):\n    time.sleep(3.0)\n    return {'slow': True}\n",
-    )
+    release = tmp_path / "release"
+    write_object(root / "basics" / "slow.py", _HELD_OBJECT)
 
     async def scenario():
         pool = object_worker_pool.WorkerPool(size=1)
         try:
             slow = asyncio.ensure_future(
-                pool.execute(ObjectExecutionRequest("basics_slow"), timeout_seconds=5, roots=[root])
+                pool.execute(
+                    ObjectExecutionRequest("basics_slow", payload={"release": str(release)}),
+                    timeout_seconds=120,
+                    roots=[root],
+                )
             )
             await asyncio.sleep(0.2)
             started = time.perf_counter()
             waited = await pool.execute(
-                ObjectExecutionRequest("basics_slow"), timeout_seconds=0.3, roots=[root]
+                ObjectExecutionRequest("basics_slow", payload={"release": str(release)}),
+                timeout_seconds=0.3,
+                roots=[root],
             )
             elapsed = time.perf_counter() - started
+            # Only now let the busy call finish; it was busy for the whole wait.
+            release.touch()
             return await slow, waited, elapsed
         finally:
+            release.touch()
             await pool.shutdown()
 
     slow, waited, elapsed = asyncio.run(scenario())
@@ -463,21 +488,17 @@ def test_pool_waiting_for_a_busy_worker_times_out(tmp_path):
     assert not waited.ok
     assert waited.error.type == object_execution.TIMEOUT_ERROR_TYPE
     assert "No object worker came free" in waited.error.message
-    # The waiter gives up at its own 0.3 s, not when the busy worker frees
-    # (2.8 s or more after it started waiting). The busy request used to
-    # sleep 1.0 s against a bound of 0.9 s: a margin of 0.1 s between the two
-    # outcomes, which a slower or loaded machine eats. Now the bound sits far
-    # from both: 2.0 s is over six times the timeout and still 0.8 s short of
-    # the earliest the worker could free.
-    assert elapsed < 2.0
+    # The waiter gives up at its own 0.3 s. The busy worker is held until the
+    # test releases it, after this call returned, so it cannot free sooner;
+    # the bound only has to catch a waiter that waits on the busy request
+    # (here: until the 60 s release deadline), and is generous for load.
+    assert elapsed < 20.0
 
 
 def test_pool_cancelled_request_gives_the_slot_back(tmp_path):
     root = tmp_path / "objects"
-    write_object(
-        root / "basics" / "slow.py",
-        "import time\n\ndef GET(request):\n    time.sleep(2.0)\n    return {'slow': True}\n",
-    )
+    release = tmp_path / "release"
+    write_object(root / "basics" / "slow.py", _HELD_OBJECT)
     write_object(
         root / "basics" / "fine.py",
         "def GET(request):\n    return {'fine': True}\n",
@@ -487,7 +508,11 @@ def test_pool_cancelled_request_gives_the_slot_back(tmp_path):
         pool = object_worker_pool.WorkerPool(size=1)
         try:
             slow = asyncio.ensure_future(
-                pool.execute(ObjectExecutionRequest("basics_slow"), timeout_seconds=5, roots=[root])
+                pool.execute(
+                    ObjectExecutionRequest("basics_slow", payload={"release": str(release)}),
+                    timeout_seconds=120,
+                    roots=[root],
+                )
             )
             await asyncio.sleep(0.3)
             slow.cancel()
@@ -498,6 +523,7 @@ def test_pool_cancelled_request_gives_the_slot_back(tmp_path):
                 timeout=10,
             )
         finally:
+            release.touch()
             await pool.shutdown()
 
     recovered = asyncio.run(scenario())
