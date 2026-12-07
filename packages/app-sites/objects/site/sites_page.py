@@ -57,14 +57,19 @@ def _not_found():
     return (404, _headers(), body)
 
 
-def find_page(site, slug, user_id, rows):
-    """The record for site/slug if the visitor may see it, else None."""
+def find_page(site, slug, user_id, rows, can_read=None):
+    """The record for site/slug if the visitor may see it, else None.
+
+    ``can_read(row)``: the permission engine's answer for a page that is
+    not public. Owning the page narrows the engine, never replaces it:
+    under legacy its owner fallback lets the owner read their draft, under
+    dron-1 only a rule does. None (no engine to ask) shows nobody a draft."""
     for row in rows:
         if row.get("site") != site or row.get("slug") != slug:
             continue
         if str(row.get("is_public") or "").lower() == "true":
             return row
-        if user_id and row.get("owner_id") == user_id:
+        if user_id and row.get("owner_id") == user_id and can_read is not None and can_read(row):
             return row
         return None
     return None
@@ -82,14 +87,16 @@ def GET(request):
         return _not_found()
     identity = request.get("_identity") or {}
     try:
-        # access: public pages (is_public) or the caller's own, kept by find_page
+        # access: public pages (is_public) or the caller's own that Access.can reads, kept by find_page
         rows = object_records.read_collection_records(COLLECTION, base_dir=_data_dir())
     except Exception:   # the collection is not installed yet: nothing is published
         return _not_found()
     # A public page or the caller's own is stricter than the allow rules,
     # not than a require the reader is held to.
-    rows = object_access.Access(identity, base_dir=_data_dir()).fenced(COLLECTION, rows)
-    row = find_page(site, page, identity.get("user_id"), rows)
+    access = object_access.Access(identity, base_dir=_data_dir())
+    rows = access.fenced(COLLECTION, rows)
+    row = find_page(site, page, identity.get("user_id"), rows,
+                    can_read=lambda found: access.can("read", COLLECTION, found))
     if row is None:
         return _not_found()
     body = row.get("html") or ""

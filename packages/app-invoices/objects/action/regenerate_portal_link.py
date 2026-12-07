@@ -83,7 +83,11 @@ def POST(request):
     raiser = (str(invoice.get("raised_by") or "") == user_id
               and object_corrections.role_grants(access, "update", collection="invoices",
                                                  record=invoice))
-    if not is_admin and invoice.get("owner_id") != user_id and not raiser:
+    # Owning the invoice narrows the permission engine, never replaces it:
+    # the owner's path needs the engine's update too (legacy's owner
+    # fallback or a rule; under dron-1 only a rule).
+    owner = invoice.get("owner_id") == user_id and access.can("update", "invoices", invoice)
+    if not is_admin and not owner and not raiser:
         return {
             "status": 403,
             "error": ("Only the invoice's owner, the staff member who raised it while they "

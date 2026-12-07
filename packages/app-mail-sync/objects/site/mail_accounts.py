@@ -132,8 +132,11 @@ def GET(request):
             script = ""
         else:
             # Owning a row is stricter than the allow rules, not than a require.
-            accounts = [row for row in object_access.Access(identity, base_dir=base).fenced("mail_accounts", rows)
-                        if _text(row.get("owner_id")) == str(user_id)]
+            # Owning a row narrows the permission engine, never replaces it.
+            access = object_access.Access(identity, base_dir=base)
+            accounts = access.visible("mail_accounts", [
+                row for row in access.fenced("mail_accounts", rows)
+                if _text(row.get("owner_id")) == str(user_id)])
             try:
                 services = {entry["service"] for entry in
                             object_service_keys.list_service_key_status(str(user_id), base_dir=base)}

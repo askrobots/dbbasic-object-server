@@ -155,6 +155,13 @@ def _wallet_for(base, owner_id, access):
                   if _text(row.get("owner_id")) == owner_id
                   and _text(row.get("kind")) in ("", "balance")
                   and _text(row.get("is_active")).lower() != "false"]
+    # Owning the wallet narrows the permission engine, never replaces it: a
+    # wallet of theirs the engine does not let them spend (update) refuses
+    # the run, as a fenced one does, rather than holding the money in the
+    # next one.
+    if any(not access.can("update", "wallets", row) for row in candidates):
+        raise object_access.EvidenceFencedError(
+            "No permission rule lets you spend one of your wallets; nothing was held.")
     # Which wallet is first decides where the hold lands: one of the
     # caller's wallets that a require rule keeps them from spending refuses
     # the run rather than holding the money in the next one.

@@ -99,17 +99,19 @@ def _currency_for(base, account, access):
 
 
 def _my_accounts(base, user_id, access):
-    # access: own rows only: kept to owner_id == the caller's user_id in this expression
-    return access.fenced("value_accounts", [
+    # Owning the row narrows the permission engine, never replaces it:
+    # visible() asks it of each row (legacy's owner fallback included).
+    # access: own rows only: kept to owner_id == the caller's user_id, then Access.visible
+    return access.visible("value_accounts", access.fenced("value_accounts", [
         a for a in object_records.read_collection_records("value_accounts", base_dir=base)
-        if a.get("owner_id") == user_id])
+        if a.get("owner_id") == user_id]))
 
 
 def _my_lines(base, user_id, bank_account_id, access):
-    # access: own rows only: kept to owner_id == the caller's user_id in this expression
-    return access.fenced("bank_lines", [
+    # access: own rows only: kept to owner_id == the caller's user_id, then Access.visible
+    return access.visible("bank_lines", access.fenced("bank_lines", [
         l for l in object_records.read_collection_records("bank_lines", base_dir=base)
-        if l.get("bank_account_id") == bank_account_id and l.get("owner_id") == user_id])
+        if l.get("bank_account_id") == bank_account_id and l.get("owner_id") == user_id]))
 
 
 def _suggestion_summary(row) -> str:

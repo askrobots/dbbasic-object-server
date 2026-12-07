@@ -154,6 +154,7 @@ READERS = frozenset({
     "list_collection_records",
     "read_collection_records",
     "read_collection_records_where",
+    "read_collection_records_head",
     "read_collection_records_for_plan",
     "read_collection_records_and_candidates",
     "collection_records_payload",
@@ -1473,3 +1474,117 @@ def test_the_guard_flags_a_check_inside_a_broad_except_that_swallows(tmp_path):
         "    except LookupError:\n"
         "        return []\n"))
     assert _swallow_problems(scan) == [(6, "access.fenced"), (11, "helper")]
+
+
+# --- owning a row is not a grant by itself (DRON A5, security review MED-2) -----------
+#
+# A package object that compares a row's owner key with the caller and acts
+# on that alone is a second ownership path beside the engine: under
+# "combining": "dron-1" (no implicit owner fallback) the engine refuses the
+# owner and the object still lets them in. Every comparison of an owner key
+# (owner_id, user_id, created_by) with something that is not a constant and
+# not another row's owner key must sit in a function that also asks the
+# engine (Access.can / visible / readable, or a `can_read` callable it was
+# handed: owning the row narrows the engine's answer, never replaces it), or
+# be classified here as not a grant to a caller, with the reason.
+
+_OWNER_KEYS = frozenset({"owner_id", "user_id", "created_by"})
+OWNER_COMPARISONS_NOT_GRANTS = {
+    "app-banking/objects/system/bank_matcher.py::_candidates":
+        "system object, no caller: keeps a match inside one owner's books",
+    "app-banking/objects/system/bank_matcher.py::POST":
+        "system object, no caller: keeps a match inside one owner's books",
+    "app-billing/objects/system/gift_card_issue.py::_order_for_invoice":
+        "system object, no caller: the order is the invoice's owner's",
+    "app-disputes/objects/action/resolve_dispute.py::on_the_bill":
+        "consistency: a payment belongs to the account that owns the dispute's order, which was read "
+        "through Access.get; each payment is then asked Access.can",
+    "app-mail-sync/objects/system/mail_sync.py::_prepare":
+        "system object, no caller: rows of the mailbox's own owner",
+    "app-shop/objects/system/shop_fulfillment.py::_order_for_invoice":
+        "system object, no caller: the order is the invoice's owner's",
+}
+
+
+def _owner_key(node):
+    """The owner key a ROW's value is read from, else None. The caller's
+    own id (``identity["user_id"]``, ``request["_identity"].get(...)``) is
+    the other side of a grant, not a row's key."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value in _OWNER_KEYS):
+        return None if "identity" in ast.unparse(node.func.value) else node.args[0].value
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) \
+            and node.slice.value in _OWNER_KEYS:
+        return None if "identity" in ast.unparse(node.value) else node.slice.value
+    if isinstance(node, ast.Call) and len(node.args) == 1 and isinstance(node.func, ast.Name) \
+            and node.func.id in ("_text", "str", "text"):
+        return _owner_key(node.args[0])
+    return None
+
+
+def _asks_the_engine(function) -> bool:
+    for node in ast.walk(function):
+        if isinstance(node, ast.Attribute) and node.attr in ("can", "visible", "readable"):
+            return True
+        if isinstance(node, ast.Name) and node.id == "can_read":
+            return True
+    return False
+
+
+def owner_comparisons(source: str) -> list[tuple[int, str, bool]]:
+    """(line, enclosing function, whether that function asks the engine)
+    for each owner-key comparison with a non-constant that is not another
+    owner key (comparing two rows' owners is a consistency check)."""
+    found: list[tuple[int, str, bool]] = []
+
+    def visit(node, function):
+        for child in ast.iter_child_nodes(node):
+            inner = child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            if isinstance(child, ast.Compare) and any(isinstance(op, (ast.Eq, ast.NotEq)) for op in child.ops):
+                sides = [child.left, *child.comparators]
+                keys = [_owner_key(side) for side in sides]
+                others = [side for side, key in zip(sides, keys) if not key]
+                if any(keys) and others and not all(isinstance(side, ast.Constant) for side in others):
+                    found.append((child.lineno, inner.name if inner else "<module>",
+                                  bool(inner) and _asks_the_engine(inner)))
+            visit(child, inner)
+
+    visit(ast.parse(source), None)
+    return found
+
+
+def test_no_package_object_grants_by_owner_id_alone():
+    problems, classified_seen = [], set()
+    for path in sorted(PACKAGES.glob("*/objects/**/*.py")):
+        relative = path.relative_to(PACKAGES).as_posix()
+        for line, function, asks in owner_comparisons(path.read_text()):
+            key = f"{relative}::{function}"
+            if key in OWNER_COMPARISONS_NOT_GRANTS:
+                classified_seen.add(key)
+            elif not asks:
+                problems.append(f"{relative}:{line} ({function})")
+    assert not problems, (
+        "a package object compares a row's owner key with the caller and does not ask the "
+        "permission engine in the same function, so owning the row grants by itself (under "
+        "dron-1 the engine would refuse): AND it with Access.can / visible / readable, or "
+        "classify it in OWNER_COMPARISONS_NOT_GRANTS with the reason it is no grant: "
+        + ", ".join(problems))
+    assert classified_seen == set(OWNER_COMPARISONS_NOT_GRANTS), (
+        "classified but no longer found (remove the entry): "
+        + ", ".join(sorted(set(OWNER_COMPARISONS_NOT_GRANTS) - classified_seen)))
+
+
+def test_the_owner_comparison_scan_sees_a_bare_grant_and_a_narrowed_one():
+    bare = ("def POST(request):\n"
+            "    row = load()\n"
+            "    if row.get('owner_id') != request['_identity']['user_id']:\n"
+            "        return 403\n")
+    narrowed = ("def POST(request, access):\n"
+                "    row = load()\n"
+                "    if _text(row.get('owner_id')) == user_id and access.can('update', 'x', row):\n"
+                "        return 200\n")
+    consistency = ("def check(order, invoice):\n"
+                   "    return _text(invoice.get('owner_id')) != _text(order.get('owner_id'))\n")
+    assert owner_comparisons(bare) == [(3, "POST", False)]
+    assert owner_comparisons(narrowed) == [(3, "POST", True)]
+    assert owner_comparisons(consistency) == []

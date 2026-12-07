@@ -78,7 +78,13 @@ def POST(request):
     # The books are kept by the bookkeeper and the owner (decision 5,
     # 2026-11-30): either may reverse any posted journal, as may an admin.
     keeper = {str(r).split(":", 1)[-1] for r in roles} & {"admin", "finance", "owner"}
-    if not keeper and (not user_id or journal.get("owner_id") != user_id):
+    # Owning the journal narrows the permission engine, never replaces it:
+    # the journal's owner reverses it only where the engine lets them
+    # update it. app-finance switches the owner fallback off for
+    # fin_journals (read, update, delete), so that is a rule's grant.
+    owns = bool(user_id) and journal.get("owner_id") == user_id and access.can(
+        "update", "fin_journals", journal)
+    if not keeper and not owns:
         return {"status": 403, "error": ("Only the bookkeeper, the owner or an admin "
                                           "may reverse a journal.")}
     if journal.get("status") != "posted":

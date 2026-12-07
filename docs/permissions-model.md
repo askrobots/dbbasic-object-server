@@ -1909,6 +1909,30 @@ Each of these asks the engine (`object_permissions._evaluate`), which is the
 one place the step is skipped. The row-filter planner still proposes an
 owner's rows (a superset; the engine decides each).
 
+**Package objects too.** An object that compared a row's `owner_id` with
+the caller and acted on that alone was a second ownership path the engine
+never saw (security review of A5, MED-2). Each such grant now also asks
+the engine (`Access.can`, or `Access.visible` for a list): owning the row
+narrows the engine's answer, never replaces it. Under `legacy` the
+fallback grants the owner what it did; under `dron-1` only a rule does.
+The objects: app-finance `reverse_journal` (the journal's owner; the
+package switches the fallback off for `fin_journals`, so under both modes
+only a rule lets an owner who is not a keeper reverse one, and only the
+keepers may run the action on a stock install) and `setup_accounts` (the
+entity), app-invoices `regenerate_portal_link`, app-timers
+`timer_actions` (start, stop, running; a running timer its owner may not
+stop refuses a new start), app-sites `sites_page` (an unpublished page),
+app-banking `reconcile`, app-catalog `stock`, app-intake `scan_ingest`
+(an earlier scan of the same document), app-mail-sync `mail_accounts` and
+app-runner `run_template` (the wallet it holds money in). Pinned in
+`tests/test_package_owner_paths.py`; `tests/test_object_access_guard.py`
+fails on a new owner comparison in a package object that does not ask the
+engine. Not owner grants, and unchanged: system objects with no caller,
+consistency checks between two rows' owners, capability links (a portal
+or basket token), and the in-process writes a package reserves to one
+door keyed by the caller's identity, such as an agent's heartbeat and a
+shopper's cart, whose rules switch the fallback off on purpose.
+
 **The 18 owner writes nobody had decided.** Under `legacy` these were the
 collections where the fallback alone gave the owner update or delete, and
 the package did not say whether that was meant

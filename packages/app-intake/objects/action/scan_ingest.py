@@ -124,6 +124,14 @@ def POST(request):
         # A duplicate hidden from the caller refuses the ingest rather than
         # storing the same receipt twice.
         access.refuse_if_fenced("scans", earlier)
+        # Owning the row narrows the permission engine, never replaces it: an earlier scan of theirs the engine does not let them read
+        # is not answered with its id; the ingest is refused instead of
+        # storing the same receipt twice. (An in-process call, with no
+        # _identity, is the system naming the owner itself: no caller to ask.)
+        if "_identity" in request and any(not access.can("read", "scans", row) for row in earlier):
+            return {"status": 403,
+                    "error": ("This document was already received, and no permission rule lets "
+                              "you read that scan. Nothing was stored.")}
         for row in earlier:
             return {"ok": True, "scan_id": row["id"], "duplicate": True,
                     "status_of_scan": row.get("status"),

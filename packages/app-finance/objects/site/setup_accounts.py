@@ -115,6 +115,9 @@ def POST(request):
         return _error(404, f"Entity not found: {entity_id}")
     if entity.get("owner_id") != user_id:
         return _error(403, "That entity belongs to another owner.")
+    # Owning the entity narrows the permission engine, never replaces it.
+    if not access.can("update", ENTITIES_COLLECTION, entity):
+        return _error(403, "No permission rule lets you change this entity.")
     # Owning a row is stricter than the allow rules, not than a require.
     if not access.within_requires("read", ENTITIES_COLLECTION, entity):
         return _error(404, f"Entity not found: {entity_id}")

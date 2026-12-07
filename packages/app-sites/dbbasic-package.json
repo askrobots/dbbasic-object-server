@@ -1,8 +1,8 @@
 {
   "id": "app-sites",
   "name": "Sites",
-  "version": "0.1.0",
-  "description": "Websites made elsewhere (Webmaster, any static site builder) published as records: one site_pages record per page (site, slug, title, html), owned by whoever published it, served at /s/{site} and /s/{site}/{page}. The HTML is the author's, so every page is served sandboxed (Content-Security-Policy: sandbox without allow-same-origin): its scripts run in an opaque origin and can never read this server's session cookie or call its API as the visitor. A page shows when it is public or the visitor owns it; nothing else is rendered. No front door in the nav (nav_optional): each published site is its own place, reached at /s/{site}.",
+  "version": "0.1.1",
+  "description": "Websites made elsewhere (Webmaster, any static site builder) published as records: one site_pages record per page (site, slug, title, html), owned by whoever published it, served at /s/{site} and /s/{site}/{page}. The HTML is the author's, so every page is served sandboxed (Content-Security-Policy: sandbox without allow-same-origin): its scripts run in an opaque origin and can never read this server's session cookie or call its API as the visitor. A page shows when it is public or the visitor owns it; nothing else is rendered. No front door in the nav (nav_optional): each published site is its own place, reached at /s/{site}. 0.1.1: owning a row no longer grants anything by itself here: an unpublished page is shown to its owner only where the permission engine lets them read it. Under legacy the engine's owner fallback still grants the owner what it did; under \"combining\": \"dron-1\" only a rule does (DRON A5, security review MED-2).",
   "compatibility": {
     "dbbasic_object_server": ">=0.1.0"
   },

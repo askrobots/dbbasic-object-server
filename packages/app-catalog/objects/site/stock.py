@@ -64,14 +64,16 @@ def _name_lookup(collection: str, owner: str, base_dir: str, access) -> dict[str
     to raise.
     """
     try:
-        # access: own rows only: kept to owner_id == the caller's user_id in this expression
+        # access: own rows only: kept to owner_id == the caller's user_id and Access.can in this expression
         records = object_records.read_collection_records(collection, base_dir=base_dir)
     except (LookupError, OSError):
         return {}
+    # Owning the row narrows the permission engine, never replaces it.
     return {
         record["id"]: (record.get("name") or record["id"])
         for record in access.fenced(collection, records)
         if record.get("id") and record.get("owner_id") == owner
+        and access.can("read", collection, record)
     }
 
 
@@ -94,7 +96,11 @@ def GET(request):
     else:
         base_dir = _data_dir()
         access = object_access.Access(identity, base_dir=base_dir)
-        summary = object_stock.stock_levels(base_dir=base_dir, owner=user_id, fence=access.fenced)
+        # The owner's moves, as the engine lets them read each (owning a
+        # move narrows it, never replaces it), inside their require fences.
+        summary = object_stock.stock_levels(
+            base_dir=base_dir, owner=user_id,
+            fence=lambda collection, rows: access.visible(collection, access.fenced(collection, rows)))
         product_names = _name_lookup("products", user_id, base_dir, access)
         location_names = _name_lookup("locations", user_id, base_dir, access)
 

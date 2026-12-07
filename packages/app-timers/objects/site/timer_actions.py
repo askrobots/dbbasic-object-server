@@ -121,10 +121,14 @@ def _find_running(owner_id: str, base_dir: str, access, action: str = "update") 
         rows = object_records.read_collection_records(COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         return None
+    # Owning the row narrows the engine, never replaces it: the permission
+    # engine decides each row too (under legacy its owner fallback grants
+    # the owner; under dron-1 only a rule does).
     running = [
         row for row in access.fenced(COLLECTION, rows, action)
         if row.get("owner_id") == owner_id
         and (row.get("is_running") or "").strip().lower() == "true"
+        and access.can(action, COLLECTION, row)
     ]
     if not running:
         return None
@@ -160,16 +164,19 @@ def _stop_row(row: dict, *, base_dir: str, access) -> dict:
 
 def _refuses_a_running_timer(owner_id: str, base_dir: str, access) -> bool:
     """EvidenceFencedError when a require rule keeps the caller from
-    changing any of their running timers; False otherwise."""
+    changing any of their running timers; True when the permission engine
+    does not let them update one; False otherwise."""
     try:
         # access: gate evidence (unfenced; refuses if any row is fenced)
         rows = object_records.read_collection_records(COLLECTION, base_dir=base_dir)
     except (LookupError, OSError, ValueError):
         return False
-    access.refuse_if_fenced(COLLECTION, [
-        row for row in rows if row.get("owner_id") == owner_id
-        and (row.get("is_running") or "").strip().lower() == "true"], "update")
-    return False
+    mine = [row for row in rows if row.get("owner_id") == owner_id
+            and (row.get("is_running") or "").strip().lower() == "true"]
+    access.refuse_if_fenced(COLLECTION, mine, "update")
+    # A running timer of theirs the engine does not let them stop refuses
+    # the start too: it would otherwise stay running beside the new one.
+    return any(not access.can("update", COLLECTION, row) for row in mine)
 
 
 def _start(request: dict, user_id: str, base_dir: str) -> dict:
@@ -246,6 +253,9 @@ def _stop(request: dict, user_id: str, base_dir: str) -> dict:
         # Owning the row is stricter than the allow rules, not than a require.
         if not access.within_requires("update", COLLECTION, row):
             return _error(404, f"Time log not found: {time_log_id}")
+        # Owning the row narrows the engine, never replaces it.
+        if not access.can("update", COLLECTION, row):
+            return _error(403, "No permission rule lets you change this timer.")
         if (row.get("is_running") or "").strip().lower() != "true":
             return _error(409, "That timer is not running.")
     else:
