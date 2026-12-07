@@ -494,9 +494,10 @@
           "type": "object"
         },
         "formula": {
-          "description": "For type computed: a small arithmetic expression over this record's other fields, stored on every write of the record. Grammar: numbers, \"strings\", field names, + - * / and parentheses; + adds two numbers or joins text. A broken formula stores blank and never fails the write. This is DRON 0.3's single expression form; money must not be derived by formula (a fold must not replace a value it cannot reproduce). Example: \"first_name + \\\" \\\" + last_name\".",
+          "description": "For type computed: a small arithmetic expression over this record's other fields, stored on every write of the record. Grammar: numbers, \"strings\", field names, + - * / and parentheses, unary minus, and two functions: round(x) or round(x, places) (half away from zero) and floor(x); + adds two numbers or joins text. No conditions or comparisons. At most 1000 characters and 50 nested parentheses (a save refuses more); a package's formula must parse. A broken formula, or a value or result past the number limits, stores blank and never fails the write. The full grammar and its conformance table are in docs/dron.md, \"Formula grammar\". This is DRON 0.3's single expression form; money must not be derived by formula (a fold must not replace a value it cannot reproduce). Example: \"first_name + \\\" \\\" + last_name\".",
           "type": "string",
-          "pattern": "\\S"
+          "pattern": "\\S",
+          "maxLength": 1000
         },
         "rollup": {
           "description": "For type computed: a number summarising child records, stored on the parent and refreshed whenever a child is created, changed or deleted. Example: {\"collection\": \"fin_journal_lines\", \"fk_field\": \"journal_id\", \"op\": \"sum\", \"field\": \"debit_cents\"}.",
@@ -563,7 +564,7 @@
       },
       "allOf": [
         {
-          "description": "formula and rollup only act on a computed field; on any other type they are silently ignored.",
+          "description": "formula and rollup only act on a computed field; a save refuses either on any other type (field 'note': formula is only evaluated on a field with \"type\": \"computed\", and this one is type 'integer').",
           "if": {
             "anyOf": [
               {

@@ -76,8 +76,11 @@ language, as the engine (`object_computed.py`) reads it today, written so a
 second engine (a browser one, say) can be held to it. The table at the end is
 the contract: `tests/test_formula_conformance.py` reads it out of this file
 and runs every row through the real evaluator, so the two cannot drift.
-Nothing here is new behaviour; where today's behaviour looks like a mistake it
-is described as it is and listed under "Known quirks".
+Where today's behaviour looks like a mistake it is described as it is and
+listed under "Known quirks". The limits (see "Limits") were added after this
+section was first written, because writing it found that one field value could
+stall a write for a minute and that three host errors failed the write instead
+of storing a blank.
 
 A formula is a small expression over the record's **own** fields: numbers,
 text, field names, `+ - * /`, parentheses, unary minus and two functions,
@@ -110,23 +113,31 @@ operators associate to the left. There is no unary `+`.
 
 ### Values
 
-A value is **text** or a **number**. A number is a whole number (exact at any
-size) or a decimal (a fraction, never a binary float).
+A value is **text** or a **number**. A number is a whole number (exact, up to
+1001 digits) or a decimal (a fraction, never a binary float). Every number is
+zero or between 1e-1000 and 1e1001 in size (see "Limits").
 
 - A string literal is text. It runs to the next `"`; there are no escapes, so
   a string cannot contain `"`, and a backslash is a backslash. `'x'` is not a
   string.
 - A number literal is digits with an optional `.`; there is no exponent, sign
   or `_` in a literal (a leading `-` is the operator). `1.50` is 1.5 and `007`
-  is 7.
+  is 7. A literal past the limits for reading a number (more than 100
+  significant digits, or a fraction below 1e-1000) is a broken formula
+  (`Number out of range`), not text: the formula's author wrote it.
 - A field reference takes the record's text for that field. A field the record
   does not have reads as the empty string. `true`, `false` and `null` are not
   keywords; they are field names, and blank.
 - **Reading text as a number.** Where an operator wants a number, a text is
   read as one when, after trimming white space, it is a whole number or a
   decimal Python's `Decimal` accepts (`1_000` and `1e3` included, `NaN`,
-  `Infinity`, `0x10`, `1,5` and the empty string excluded). A text that is a
-  whole number or a decimal with no fraction (`2.0`) is a **whole** number.
+  `Infinity`, `0x10`, `1,5` and the empty string excluded) **and** that is
+  within the limits: at most 2048 characters before trimming, at most 100
+  significant digits, and zero or at least 1e-1000 and below 1e1001 in size (written
+  `1e1000` is a number, `1e1001` and `1e-1001` are not). A text past the limits
+  is text, exactly like `abc`: `+` joins it and `- * /` are a broken formula.
+  A text that is a whole number or a decimal with no fraction (`2.0`) is a
+  **whole** number.
 - A date or a time is text. `2026-12-06 + 1` is `2026-12-061`.
 
 ### Operators
@@ -145,8 +156,10 @@ character. There is no way to compare a number with a text.
 
 ### Division, whole-number formulas and rounding
 
-Whole numbers add, subtract and multiply exactly, at any size (a wei balance
-is fine). `/` divides as a decimal to 60 digits. After that:
+Whole numbers add, subtract and multiply exactly up to 1001 digits (a wei
+balance is fine); a result of 1e1001 or more, or a fraction below 1e-1000, is a
+broken formula (`Number out of range`). `/` divides as a decimal to 60 digits.
+After that:
 
 - A formula whose literals and fields are **all whole numbers** (a literal such
   as `1.0` counts as whole) is an *integer formula*: its final value, if it is
@@ -170,7 +183,7 @@ is fine). `/` divides as a decimal to 60 digits. After that:
 | Call | Meaning |
 | --- | --- |
 | `round(x)` | `x` to a whole number, half away from zero: `round(2.5)` is 3, `round(-2.5)` is -3 |
-| `round(x, n)` | `x` to `n` places, half away from zero, on the exact decimal: `round(1.005, 2)` is `1.01`. The result is a decimal by request and prints without trailing zeros. `n` must read as a whole number of 0 or more |
+| `round(x, n)` | `x` to `n` places, half away from zero, on the exact decimal: `round(1.005, 2)` is `1.01`. The result is a decimal by request and prints without trailing zeros. `n` must read as a whole number of 0 or more; when `x` already has no more than `n` places it is returned as it is (`round(2.5, 30)` is `2.5`) |
 | `floor(x)` | `x` to a whole number toward minus infinity: `floor(-2.5)` is -3 |
 
 `x` is any expression that reads as a number (a text such as `"2.5"` or a field
@@ -194,8 +207,14 @@ affected by the integer-formula rounding above.
   means the evaluator raised `FormulaError`: an unexpected character,
   unterminated string, unexpected or missing token, missing `)`, leftover
   tokens, a non-number where a number is required, division by zero, a bad
-  `round`/`floor` call. The table gives each message. Messages are for
-  tests and logs; the stored value is just blank.
+  `round`/`floor` call, a number out of range, a text join over the limit, a
+  formula over the length or nesting limit. The table gives each message.
+  Any other error the host language raises while evaluating (an
+  `Exception`, not an interrupt) is turned into `FormulaError` too, so no
+  formula can fail the write. Messages are for tests and logs; the stored
+  value is just blank. When a formula is broken twice over, a syntax error is
+  reported before an evaluation error, because the whole formula is parsed
+  before any of it runs.
 - A `formula` that is empty or only white space, or not a string, is not a
   formula: the field is left as it is.
 - A broken formula is **not** told apart from a formula whose answer is the
@@ -203,7 +222,7 @@ affected by the integer-formula rounding above.
 
 ### What is refused when the schema is saved
 
-Save and install check where a formula may sit, not what it says:
+A package's schema (install and update) is held to DRON:
 
 - `formula` on a field whose `type` is not `computed`: `field 'note': formula
   is only evaluated on a field with "type": "computed", and this one is type
@@ -211,18 +230,54 @@ Save and install check where a formula may sit, not what it says:
 - `formula` and `rollup` on the same field: `has both a formula and a
   rollup; a computed field has one or the other (the formula's result would
   replace the rollup's)`.
+- A formula that does not parse, over a limit included: `field 't': formula
+  '1 +' does not run: Unexpected token: None`. Every formula a shipped package
+  declares parses (`tests/test_formula_bounds.py` checks them all).
 
-A formula that does not parse, names a field that does not exist, or is not a
-string is **accepted**, and stores a blank on every write. The JSON Schema in
-`dron/` says a formula is a non-blank string; the loader does not check it.
+Every save (the schema API, and every other write of a schema file, a package
+install included) refuses a formula on a computed field that is over the
+length or nesting limit: `widgets: field 't': formula refused: Formula is 1001
+characters long; the most is 1000`, or `... Formula nests parentheses more
+than 50 deep`. A save through the schema API does **not** parse the formula:
+a schema already on a box may hold one that does not, and it keeps storing a
+blank rather than blocking the save (or a package update merged with the
+operator's copy). Reading a stored schema checks nothing here, so a box never
+stops reading its own file over a formula.
+
+A formula that names a field that does not exist, or is not a string, is
+**accepted**, and stores a blank (or is skipped) on every write. The JSON
+Schema in `dron/` says a formula is a non-blank string; the loader does not
+check it.
 
 ### Limits
 
-There is no limit on a formula's length, on the number of tokens, or on the
-depth of its parentheses, and no timeout. What the host language adds is
-listed under quirk 6 and quirk 7: three ways to raise something other than
-`FormulaError` (the write then fails instead of storing a blank), and one
-field value that takes a minute to read.
+A formula is evaluated during the write, in the request (the HTTP server
+does not hand the write to a thread), so its cost is a limit on the whole
+server, not only on that write. The limits make every formula finish in well
+under a millisecond or two on ordinary hardware, whatever the record holds:
+
+| Limit | Value | Over it |
+| --- | --- | --- |
+| Formula length | 1000 characters | broken (blank); refused at save |
+| Nesting of parentheses (a group or a call) | 50 deep | broken (blank); refused at save |
+| A run of unary `-` | no limit (it does not nest) | |
+| Reading a text as a number | 2048 characters, 100 significant digits, zero or at least 1e-1000 and below 1e1001 | the text is text |
+| A number literal | 100 significant digits, zero or at least 1e-1000 | broken (`Number out of range`) |
+| A number the formula makes | zero or 1e-1000 up to (not including) 1e1001 | broken (`Number out of range`) |
+| A text a `+` join makes | 100000 characters | broken (`Text result longer than 100000 characters`) |
+
+Why these: 100 digits is three times a wei balance (about 30 digits) and far
+beyond any amount or quantity; 1e1000 is far beyond any physical or monetary
+size, and keeps every whole number under the host's 4300-digit limit for
+printing one, with room for one multiplication. 1000 characters is fourteen
+times the longest shipped formula. 50 levels is more than any readable
+formula and far inside the host's recursion limit. The join ceiling keeps a
+computed text well below the 16 MiB a stored field may hold.
+
+Arithmetic runs in its own decimal context (28 significant digits, as Python's
+default gives, and division at 60), so a caller's settings cannot change a
+result. Nothing else changed: the 28-digit decimal result (quirk 5) and the
+60-digit division are as they were.
 
 ### Rollups and the grammar
 
@@ -236,10 +291,14 @@ text is read as a number (above) and how a number is written. Its rules:
 - The others read `field` of each kept row as a number and **skip the ones that
   do not read as one** (blank, text). `sum` of nothing is `0`; `min`, `max` and
   `avg` of nothing are the empty string.
+- A child value is read as a number with a formula's limits, so a value past
+  them (`1e1000000`, a 101-digit number) is skipped like any other text.
 - `avg` divides to 60 digits and prints all of them (a formula's decimal stops
   at 28); the average of 1, 2, 2 is `1.666...67`. It is not rounded to a whole
   number, however whole the inputs.
-- Nothing a rollup does can break: there is no error path.
+- Nothing a rollup does can break: no error is expected, and if the host
+  raises one anyway the rollup stores the empty string rather than failing
+  the child's write.
 
 Rollup conformance (the rollup `where` is shown only when a row uses it; the
 child rows are the collection's rows after the `fk_field` match):
@@ -257,6 +316,7 @@ child rows are the collection's rows after the `fk_field` match):
 | `{"op": "max", "field": "v"}` | `[]` | `""` | min, max of nothing are blank |
 | `{"op": "sum", "field": "v", "where": {"s": "paid"}}` | `[{"v": "1", "s": "paid"}, {"v": "2", "s": "open"}]` | `"1"` | where compares as text |
 | `{"op": "count", "where": {"s": 1}}` | `[{"s": "1.0"}, {"s": "1"}]` | `"1"` | 1.0 and 1 differ as text |
+| `{"op": "sum", "field": "v"}` | `[{"v": "1e1000000"}, {"v": "2"}]` | `"2"` | a value past the limits is text, skipped |
 <!-- rollup-conformance:end -->
 
 ### Conformance table
@@ -355,17 +415,30 @@ do not use `|` in a cell.
 | `1 < 2` | `{}` | `ERROR` | `Unexpected character in formula: '<'` |
 | `a == b` | `{"a": "1", "b": "1"}` | `ERROR` | `Unexpected character in formula: '='` |
 | **Size and precision** | | | |
-| `99999999999999999999 * 99999999999999999999` | `{}` | `"9999999999999999999800000000000000000001"` | integers are exact at any size |
+| `99999999999999999999 * 99999999999999999999` | `{}` | `"9999999999999999999800000000000000000001"` | whole numbers are exact (up to 1001 digits) |
 | `0.000000001 * 0.000000001` | `{}` | `"0.000000000000000001"` | never in exponent form |
 | `0.0000001 + "x"` | `{}` | `"1E-7x"` | quirk 2: text joins print a small fraction as an exponent |
 | `7 / 2 + "x"` | `{}` | `"3.5x"` | quirk 3: a join does not round |
+| **Limits** | | | |
+| `x + 1` | `{"x": "1e1000000"}` | `"1e10000001"` | past the limits a value is text, so + joins it |
+| `x * 2` | `{"x": "1e1000000"}` | `ERROR` | `Non-numeric operand for '*'` |
+| `x + 1` | `{"x": "1e1001"}` | `"1e10011"` | 9e1000 still reads as a number, 1e1001 does not |
+| `x + 1` | `{"x": "1e-1001"}` | `"1e-10011"` | and 1e-1000 the smallest fraction |
+| `x * x` | `{"x": "1e600"}` | `ERROR` | `Number out of range` |
+| `x * x` | `{"x": "1e-600"}` | `ERROR` | `Number out of range` |
+| `round(2.5, 30)` | `{}` | `"2.5"` | nothing to round: returned as it is |
+| `round(x, 1000)` | `{"x": "0.125"}` | `"0.125"` |  |
+| `-----1` | `{}` | `"-1"` | a run of unary minus is counted, not nested |
 <!-- formula-conformance:end -->
 
 ### Known quirks
 
 Found while writing this section. They are documented as they behave, not
 fixed, and `tests/test_formula_conformance.py` pins each one, so fixing one
-means changing this list on purpose.
+means changing this list on purpose. (Three found then are fixed: host errors
+that failed the write, a field value that took a minute to read, and the JSON
+Schema's stale description. See "Limits" and "What is refused when the schema
+is saved".)
 
 1. **A malformed number is not an error.** `1.2.3`, `1..2` and a digit such
    as `²` pass the tokenizer and read as nothing: alone or in a `+` join it
@@ -378,33 +451,23 @@ means changing this list on purpose.
 4. **An unknown field is blank, silently.** A mistyped field name stores a
    blank, or a `+` that joins nothing, with no error at save or at write.
    `+` and `* - /` treat blank differently (see Operators).
-5. **A decimal result is held to 28 significant digits** (the Python default
-   context), though division itself works to 60: `0.1 / 3` is
+5. **A decimal result is held to 28 significant digits** (the precision of
+   Python's default context, which the evaluator's own context keeps), though
+   division itself works to 60: `0.1 / 3` is
    `0.03333333333333333333333333333`. A whole-number division of integers of
    more than 60 digits loses its low digits to zeros. A rollup `avg` keeps 60.
-6. **Three failures are not blank.** The evaluator lets the host's own errors
-   through instead of raising `FormulaError`, so the write fails and the caller
-   sees an exception: nesting deeper than the recursion limit (5000 `(` gives
-   `RecursionError`; a few hundred are fine), a whole number of more than 4300
-   digits in a literal or a result (`ValueError`, Python's integer-to-text
-   limit), and `round(x, n)` when the whole-number digits of `x` plus `n`
-   exceed 28 (`decimal.InvalidOperation`: `round(2.5, 30)`).
-7. **A field value can be expensive to read.** Text such as `1e1000000` is a
-   number (see Values), and turning it into a whole number takes about a
-   minute of CPU (`1e100000` about half a second, then fails as in quirk 6).
-   A formula that reads a text field a user can fill is exposed to this.
-8. **`1.0` is a whole number.** `1.0 / 3` is an integer formula and gives `0`;
+6. **`1.0` is a whole number.** `1.0 / 3` is an integer formula and gives `0`;
    `1.5 / 3` gives `0.5`.
-9. **Computed fields see stale values.** Declaration order matters (see "When a
+7. **Computed fields see stale values.** Declaration order matters (see "When a
    formula runs").
-10. **The JSON Schema description is behind the engine.** `dron/dron-collection.schema.json`
-    still says a formula has "no functions" and that on a field that is not
-    computed it is "silently ignored"; the engine has `round` and `floor`, and a
-    save refuses the second case.
-11. **Money.** The text above says money is not derived by formula; the
-    shipped invoice and payment packages derive cents balances with whole-number
-    `+ - *` formulas, which is exact (no float, no rounding unless a `/` is
-    present).
+8. **Money.** The text above says money is not derived by formula; the
+   shipped invoice and payment packages derive cents balances with whole-number
+   `+ - *` formulas, which is exact (no float, no rounding unless a `/` is
+   present).
+9. **A whole number written with more than 100 digits is text.** A formula can
+   make a whole number of up to 1001 digits, but stored and read back by
+   another formula (or a rollup) one of more than 100 digits is text, not a
+   number.
 
 ## The row-filter language
 

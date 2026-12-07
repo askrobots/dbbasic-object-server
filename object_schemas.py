@@ -329,10 +329,31 @@ def normalize_schema(
     *,
     source: str = "manual",
 ) -> dict[str, Any]:
-    """Validate schema metadata and return canonical JSON-compatible data."""
+    """Validate schema metadata and return canonical JSON-compatible data.
+
+    This is the save path (the schema API, replace_schema, package installs
+    after check_declaration); reading a stored file goes to _normalize_schema
+    directly, so the formula caps below refuse a save but never stop a box
+    reading a schema it already holds."""
     if not validate_schema_name(schema):
         raise InvalidSchemaNameError(f"Invalid schema name: {schema}")
-    return _normalize_schema(schema, payload, source=source)
+    normalized = _normalize_schema(schema, payload, source=source)
+    _check_formula_limits(normalized["fields"], schema=schema)
+    return normalized
+
+
+def _check_formula_limits(fields: list[dict[str, Any]], *, schema: str) -> None:
+    """A formula over the length or nesting cap stores a blank on every
+    write (object_computed, "Bounds"); refuse it when it is saved. Only the
+    caps: a schema saved through the API, or merged with an operator's
+    copy, may hold a formula that does not parse, and that stays a blank
+    rather than blocking the save (docs/dron.md "What is refused when the
+    schema is saved"). Package declarations are also parsed (_check_computed)."""
+    for field in object_computed.formula_fields(fields):
+        try:
+            object_computed.check_formula_limits(field["formula"])
+        except object_computed.FormulaError as exc:
+            raise ValueError(f"{schema}: field {field.get('name')!r}: formula refused: {exc}") from None
 
 
 def _iter_manual_schema_names(base_dir: Path) -> list[str]:
@@ -1348,6 +1369,15 @@ def _check_computed(field: Mapping[str, Any], *, where: str) -> None:
             raise ValueError(
                 f'{where}: {key} is only evaluated on a field with "type": "computed", '
                 f'and this one is {shown}')
+    formula = field.get("formula")
+    if isinstance(formula, str) and formula.strip() and "rollup" not in field:
+        # A package's formula is held to the grammar: one that cannot run
+        # would store a blank on every write. (A schema already on a box is
+        # not: normalize_schema checks only the caps.)
+        try:
+            object_computed.check_formula(formula)
+        except object_computed.FormulaError as exc:
+            raise ValueError(f"{where}: formula {formula[:80]!r} does not run: {exc}") from None
     if "rollup" not in field:
         return
     if "formula" in field:

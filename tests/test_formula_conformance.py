@@ -70,40 +70,18 @@ def test_rollup_row(match):
 
 # -- Known quirks (docs/dron.md): pinned as they behave today ------------------
 
-def _escapes(formula, exc):
-    assert not issubclass(exc, object_computed.FormulaError)
-    with pytest.raises(exc):
-        object_computed.evaluate_formula(formula, {})
-    field = {"name": "out", "type": "computed", "formula": formula}
-    with pytest.raises(exc):  # apply_formulas only catches FormulaError
-        object_computed.apply_formulas([field], {})
-
-
-def test_quirk_6_host_errors_are_not_blank():
-    import decimal
-
-    _escapes("(" * 5000 + "1" + ")" * 5000, RecursionError)
-    _escapes("1" * 4301, ValueError)
-    _escapes("round(2.5, 30)", decimal.InvalidOperation)
-    # the edge: 25 whole digits + 2 places is within 28
-    assert object_computed.evaluate_formula("round(1234567890123456789012345, 2)", {}) \
-        == "1234567890123456789012345"
-    # a few hundred parentheses are fine
-    assert object_computed.evaluate_formula("(" * 300 + "1" + ")" * 300, {}) == "1"
-
-
 def test_quirk_5_whole_division_of_huge_integers_loses_digits():
     out = object_computed.evaluate_formula("1" + "2345678901" * 8 + " / 7", {})
     assert out.endswith("000000000") and len(out) == 80
 
 
-def test_quirk_1_and_8_number_spelling():
+def test_quirk_1_and_6_number_spelling():
     assert object_computed.evaluate_formula("1..2 + 1", {}) == "None1"
     assert object_computed.evaluate_formula("1.0 / 3", {}) == "0"
     assert object_computed.evaluate_formula("1.5 / 3", {}) == "0.5"
 
 
-def test_quirk_9_formulas_run_in_declared_order_on_the_record_so_far():
+def test_quirk_7_formulas_run_in_declared_order_on_the_record_so_far():
     fields = [
         {"name": "p", "type": "computed", "formula": "q + 1"},
         {"name": "q", "type": "computed", "formula": "a + 1"},
@@ -111,6 +89,12 @@ def test_quirk_9_formulas_run_in_declared_order_on_the_record_so_far():
     ]
     out = object_computed.apply_formulas(fields, {"a": "1", "p": "", "q": "7", "s": "1"})
     assert (out["p"], out["q"], out["s"]) == ("8", "2", "2")
+
+
+def test_quirk_9_a_whole_number_over_100_digits_is_text_when_read_back():
+    made = object_computed.evaluate_formula("x * x", {"x": "9" * 60})
+    assert len(made) == 120
+    assert object_computed.evaluate_formula("y + 1", {"y": made}) == made + "1"
 
 
 def test_a_blank_or_non_string_formula_leaves_the_field_alone():
@@ -127,10 +111,20 @@ def _schema(**field):
         {"name": "t", **field}]}
 
 
-@pytest.mark.parametrize("formula", ["1 +", "a $ b", "nosuchfield + 1", "x" * 10000, 5, "   "])
+@pytest.mark.parametrize("formula", ["nosuchfield + 1", 5, "   "])
 def test_save_accepts_a_formula_it_does_not_read(formula):
     object_schemas.normalize_declaration(
         "widgets", _schema(type="computed", formula=formula))
+
+
+@pytest.mark.parametrize("formula", ["1 +", "a $ b"])
+def test_a_schema_on_the_box_may_hold_a_formula_that_does_not_parse(formula):
+    # Only a package is held to the grammar; a save through the schema API
+    # checks the caps (tests/test_formula_bounds.py), not the syntax.
+    object_schemas.normalize_schema("widgets", _schema(type="computed", formula=formula))
+    with pytest.raises(ValueError, match="does not run"):
+        object_schemas.normalize_declaration(
+            "widgets", _schema(type="computed", formula=formula))
 
 
 def test_save_refuses_a_formula_on_a_field_that_is_not_computed():
