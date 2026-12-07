@@ -16,6 +16,8 @@ from __future__ import annotations
 import decimal
 import json
 import random
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -47,13 +49,31 @@ def _schema(formula):
 
 # -- dron-c4: a field value with a huge exponent --------------------------
 
+_HUGE_EXPONENT_PROBE = """
+import json, sys, time
+sys.path.insert(0, sys.argv[1])
+from object_computed import apply_formulas
+out = {}
+for formula in ("x + 1", "x * 2"):
+    field = {"name": "out", "type": "computed", "formula": formula}
+    started = time.process_time()
+    value = apply_formulas([field], {"x": "1e1000000"})["out"]
+    out[formula] = [value, time.process_time() - started]
+print(json.dumps(out))
+"""
+
+
 def test_a_field_holding_1e1000000_is_text_and_costs_nothing():
-    value, spent = _stored("x + 1", {"x": "1e1000000"})
-    assert value == "1e10000001"  # not a number, so + joins it, as with "abc"
-    assert spent < CPU_BOUND
-    value, spent = _stored("x * 2", {"x": "1e1000000"})
-    assert value == ""  # and - * / are broken, a blank
-    assert spent < CPU_BOUND
+    # In a child process with a hard timeout: the regression this guards is
+    # a C-level int conversion that no signal interrupts (about 74 s), so an
+    # in-process alarm would not fail fast.
+    done = subprocess.run(
+        [sys.executable, "-c", _HUGE_EXPONENT_PROBE, str(ROOT)],
+        capture_output=True, text=True, timeout=20, check=True)
+    out = json.loads(done.stdout)
+    assert out["x + 1"][0] == "1e10000001"  # not a number, so + joins it, as with "abc"
+    assert out["x * 2"][0] == ""  # and - * / are broken, a blank
+    assert out["x + 1"][1] < CPU_BOUND and out["x * 2"][1] < CPU_BOUND
 
 
 @pytest.mark.parametrize("text, number", [
@@ -120,16 +140,29 @@ def test_round_to_more_places_than_the_context_holds():
     assert evaluate_formula("round(2.5, 100000)", {}) == "2.5"
     assert evaluate_formula("round(1234567890123456789012345, 2)", {}) \
         == "1234567890123456789012345"
-    assert evaluate_formula("round(x, 40)", {"x": "0." + "1" * 50}) \
-        == "0.1111111111111111111111111111"  # printed at 28 digits, as every decimal
-    # rounded at 45 places, then printed at 28 significant digits (quirk 5)
+    # What round returns prints exactly as rounded, not cut to 28 digits
+    # (review MED-2: the cut silently rounded a second time).
+    assert evaluate_formula("round(x, 40)", {"x": "0." + "1" * 50}) == "0." + "1" * 40
     assert evaluate_formula("round(x, 45)", {"x": "1" * 30 + "." + "5" * 50}) \
-        == "1" * 28 + "00"
+        == "1" * 30 + "." + "5" * 44 + "6"
+    assert evaluate_formula("round(x, 60)", {"x": "1" * 30 + "." + "5" * 50}) \
+        == "1" * 30 + "." + "5" * 50
+    assert evaluate_formula("-round(x, 18)", {"x": "123456789012.123456789012345678"}) \
+        == "-123456789012.123456789012345678"
+    # 99.99... (100 digits) to 98 places carries to 100.00..., still 100 digits
+    assert evaluate_formula("round(x, 97)", {"x": "99." + "9" * 98}) == "100"
+
+
+def test_a_round_result_past_the_digit_limit_is_out_of_range_not_text():
+    # A decimal the evaluator makes with more digits than a read number may
+    # have is a blank, never silently text.
+    with pytest.raises(FormulaError, match="Number out of range"):
+        object_computed._checked(decimal.Decimal("1." + "1" * 100))
 
 
 @pytest.mark.parametrize("exc", [
     RecursionError, ValueError, decimal.InvalidOperation, ArithmeticError,
-    OverflowError, TypeError, MemoryError,
+    OverflowError, TypeError,
 ])
 def test_any_exception_inside_evaluation_is_a_formula_error(monkeypatch, exc):
     def boom(self, *args):
@@ -138,6 +171,32 @@ def test_any_exception_inside_evaluation_is_a_formula_error(monkeypatch, exc):
     with pytest.raises(FormulaError):
         evaluate_formula("1 * 2", {})
     assert _stored("1 * 2", {})[0] == ""
+
+
+def test_memory_error_fails_the_write_rather_than_storing_a_blank(monkeypatch):
+    # A full machine is not the formula's fault; a blank would hide it.
+    def boom(self, *args):
+        raise MemoryError
+    monkeypatch.setattr(object_computed._Evaluator, "_arith", boom)
+    with pytest.raises(MemoryError):
+        evaluate_formula("1 * 2", {})
+    with pytest.raises(MemoryError):
+        apply_formulas([{"name": "out", "type": "computed", "formula": "1 * 2"}], {})
+
+    def rollup_boom(rollup, children):
+        raise MemoryError
+    monkeypatch.setattr(object_computed, "_compute_rollup", rollup_boom)
+    with pytest.raises(MemoryError):
+        compute_rollup({"collection": "c", "fk_field": "k", "op": "sum", "field": "v"}, [])
+
+
+@pytest.mark.parametrize("exc", [ValueError, decimal.InvalidOperation, KeyError, RecursionError])
+def test_a_rollup_that_raises_stores_a_blank(monkeypatch, exc):
+    def boom(rollup, children):
+        raise exc("injected")
+    monkeypatch.setattr(object_computed, "_compute_rollup", boom)
+    spec = {"collection": "c", "fk_field": "k", "op": "sum", "field": "v"}
+    assert compute_rollup(spec, [{"v": "1"}]) == ""
 
 
 def test_keyboard_interrupt_is_not_swallowed(monkeypatch):
@@ -150,10 +209,13 @@ def test_keyboard_interrupt_is_not_swallowed(monkeypatch):
 
 def test_the_callers_decimal_context_does_not_change_a_result():
     results = {}
+    before = decimal.getcontext().copy()
 
     def run():
-        decimal.getcontext().prec = 3
-        decimal.getcontext().traps[decimal.Inexact] = True
+        # A context of the thread's own: on a free-threaded build a new thread
+        # inherits the caller's context (sys.flags.thread_inherit_context),
+        # so changing getcontext() in place here changed the main thread's.
+        decimal.setcontext(decimal.Context(prec=3, traps=[decimal.Inexact]))
         results["v"] = evaluate_formula("0.1 / 3", {})
         results["r"] = compute_rollup(
             {"collection": "c", "fk_field": "k", "op": "avg", "field": "v"},
@@ -164,6 +226,8 @@ def test_the_callers_decimal_context_does_not_change_a_result():
     thread.join()
     assert results["v"] == "0.03333333333333333333333333333"
     assert results["r"] == "1." + "6" * 58 + "7"
+    assert decimal.getcontext().prec == before.prec
+    assert decimal.getcontext().traps[decimal.Inexact] == before.traps[decimal.Inexact]
 
 
 def test_a_text_join_has_a_ceiling():

@@ -174,7 +174,8 @@ After that:
 - A result prints without trailing zeros and never with an exponent
   (`0.000000001 * 0.000000001` is `0.000000000000000001`), except that a text
   join prints a number with Python's `str` (quirk 2). A decimal result is
-  held to 28 significant digits (quirk 5).
+  held to 28 significant digits (quirk 5), except what `round(x, n)` returns,
+  which prints exactly as rounded.
 - Division by zero (`/ 0`, `/ 0.0`, `/ field` that is 0 or reads as 0) is a
   broken formula.
 
@@ -183,7 +184,7 @@ After that:
 | Call | Meaning |
 | --- | --- |
 | `round(x)` | `x` to a whole number, half away from zero: `round(2.5)` is 3, `round(-2.5)` is -3 |
-| `round(x, n)` | `x` to `n` places, half away from zero, on the exact decimal: `round(1.005, 2)` is `1.01`. The result is a decimal by request and prints without trailing zeros. `n` must read as a whole number of 0 or more; when `x` already has no more than `n` places it is returned as it is (`round(2.5, 30)` is `2.5`) |
+| `round(x, n)` | `x` to `n` places, half away from zero, on the exact decimal: `round(1.005, 2)` is `1.01`. The result is a decimal by request and prints without trailing zeros. `n` must read as a whole number of 0 or more; when `x` already has no more than `n` places it is returned as it is (`round(2.5, 30)` is `2.5`). The result prints exactly as rounded, every digit, not cut to the 28 digits of other decimal results: `round(x, 18)` on an 18-decimal coin amount keeps all 18 places. Arithmetic on it (`round(x, 2) + 1`) is ordinary arithmetic again, at 28 digits (quirk 5) |
 | `floor(x)` | `x` to a whole number toward minus infinity: `floor(-2.5)` is -3 |
 
 `x` is any expression that reads as a number (a text such as `"2.5"` or a field
@@ -211,7 +212,9 @@ affected by the integer-formula rounding above.
   formula over the length or nesting limit. The table gives each message.
   Any other error the host language raises while evaluating (an
   `Exception`, not an interrupt) is turned into `FormulaError` too, so no
-  formula can fail the write. Messages are for tests and logs; the stored
+  formula can fail the write. The one exception is running out of memory
+  (`MemoryError`): that is the machine's state, not the formula's, and the
+  write fails rather than hiding it as a blank. Messages are for tests and logs; the stored
   value is just blank. When a formula is broken twice over, a syntax error is
   reported before an evaluation error, because the whole formula is parsed
   before any of it runs.
@@ -298,7 +301,10 @@ text is read as a number (above) and how a number is written. Its rules:
   number, however whole the inputs.
 - Nothing a rollup does can break: no error is expected, and if the host
   raises one anyway the rollup stores the empty string rather than failing
-  the child's write.
+  the child's write (running out of memory excepted, as for formulas).
+- A child write computes each of the parent's rollups once; the parent's own
+  update then uses those values (its formulas see them) rather than reading
+  the children again.
 
 Rollup conformance (the rollup `where` is shown only when a row uses it; the
 child rows are the collection's rows after the `fk_field` match):
@@ -397,6 +403,12 @@ do not use `|` in a cell.
 | `round()` | `{}` | `ERROR` | `Unexpected token: ')'` |
 | `round(1, -1)` | `{}` | `ERROR` | `round()'s places is a whole number, 0 or more` |
 | `round(t)` | `{"t": "hello"}` | `ERROR` | `Non-numeric argument to round()` |
+| `round(123456789012.123456789012345678, 18)` | `{}` | `"123456789012.123456789012345678"` | what round returns prints exactly: 30 digits, not 28 |
+| `round(1234567890123456789012345678.99, 2)` | `{}` | `"1234567890123456789012345678.99"` | the cents are kept |
+| `round(1234567890123456789012345678.995, 2)` | `{}` | `"1234567890123456789012345679"` | rounded once, half away from zero |
+| `round(x, 18)` | `{"x": "123456789012.1234567890123456789"}` | `"123456789012.123456789012345679"` | an 18-decimal coin amount, rounded to its 18 places |
+| `-round(x, 18)` | `{"x": "123456789012.123456789012345678"}` | `"-123456789012.123456789012345678"` | negation keeps it exact |
+| `round(x, 2) + 1` | `{"x": "1234567890123456789012345678.99"}` | `"1234567890123456789012345680"` | quirk 5: arithmetic on it is at 28 digits again |
 | **floor** | | | |
 | `floor(2.5)` | `{}` | `"2"` |  |
 | `floor(-2.5)` | `{}` | `"-3"` | toward minus infinity |
@@ -418,6 +430,10 @@ do not use `|` in a cell.
 | `99999999999999999999 * 99999999999999999999` | `{}` | `"9999999999999999999800000000000000000001"` | whole numbers are exact (up to 1001 digits) |
 | `0.000000001 * 0.000000001` | `{}` | `"0.000000000000000001"` | never in exponent form |
 | `0.0000001 + "x"` | `{}` | `"1E-7x"` | quirk 2: text joins print a small fraction as an exponent |
+| `"s" + 2.5 * 100` | `{}` | `"s250"` | quirk 2: a whole result joins as a whole number |
+| `round(0.5, 5) + ""` | `{}` | `"0.5"` | quirk 2: no trailing zeros, as the stored number |
+| `round(x, 2) + " EUR"` | `{"x": "1.5"}` | `"1.5 EUR"` | a join cannot pad the cents |
+| `x * -1 + "a"` | `{"x": "0.0"}` | `"0a"` | no negative zero |
 | `7 / 2 + "x"` | `{}` | `"3.5x"` | quirk 3: a join does not round |
 | **Limits** | | | |
 | `x + 1` | `{"x": "1e1000000"}` | `"1e10000001"` | past the limits a value is text, so + joins it |
@@ -444,8 +460,16 @@ is saved".)
    as `²` pass the tokenizer and read as nothing: alone or in a `+` join it
    becomes the text `None` (`1..2 + 1` is `None1`); in `- * /` it is a broken
    formula.
-2. **A text join prints a small number in exponent form.** `0.0000001 + "x"` is
-   `1E-7x`, though `0.0000001 + 0` is `0.0000001`.
+2. **A text join prints a number its own way.** A number joined to text is
+   written with Python's `str` of the value as computed: a whole result as a
+   whole number (`"s" + 2.5 * 100` is `s250`, and zero is never `-0`), a
+   fraction without trailing zeros (`round(0.5, 5) + ""` is `0.5`, so a join
+   cannot pad cents: `round(1.5, 2) + " EUR"` is `1.5 EUR`), and a small
+   fraction in exponent form (`0.0000001 + "x"` is `1E-7x`, though
+   `0.0000001 + 0` is `0.0000001`). Before the limits a join could show
+   trailing zeros by accident of which operator made the number (`s250.0`,
+   `0.50000`, but `round(5, 2) + ""` was `5`); it now agrees with how the
+   stored number prints, apart from the exponent.
 3. **A join does not round an integer formula.** `7 / 2 + "x"` is `3.5x`; the
    half-away rounding only happens when the final value is a number.
 4. **An unknown field is blank, silently.** A mistyped field name stores a
@@ -456,6 +480,10 @@ is saved".)
    division itself works to 60: `0.1 / 3` is
    `0.03333333333333333333333333333`. A whole-number division of integers of
    more than 60 digits loses its low digits to zeros. A rollup `avg` keeps 60.
+   What `round(x, n)` returns is printed exactly, but `+ - * /` on it, or on
+   any decimal of more than 28 digits, rounds to 28 (half to even) without a
+   word: `round(x, 2) + 1` with x `1234567890123456789012345678.99` is
+   `1234567890123456789012345680`.
 6. **`1.0` is a whole number.** `1.0 / 3` is an integer formula and gives `0`;
    `1.5 / 3` gives `0.5`.
 7. **Computed fields see stale values.** Declaration order matters (see "When a

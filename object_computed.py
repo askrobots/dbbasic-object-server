@@ -102,10 +102,14 @@ So, all in the evaluator and all as FormulaError (a blank), never a hang:
   (check_formula).
 - Evaluation runs in its own decimal context (_CONTEXT: precision 28 as
   before, exponents bounded, Overflow trapped) so a caller's thread context
-  cannot change a result, and ANY Exception raised inside it becomes a
-  FormulaError. BaseException (KeyboardInterrupt, SystemExit) passes.
+  cannot change a result, and any Exception raised inside it becomes a
+  FormulaError, except MemoryError, which fails the write (a full machine is
+  not the formula's fault and must not be hidden as a blank).
+  BaseException (KeyboardInterrupt, SystemExit) passes.
 - round(x, n) quantizes in a 128-digit context, and when x already has no
-  more than n places it is returned as it is: round(2.5, 30) is 2.5.
+  more than n places it is returned as it is: round(2.5, 30) is 2.5. What
+  round(x, n) returns prints exactly as rounded (_Exact), not cut to 28
+  digits; arithmetic on it is ordinary 28-digit arithmetic again.
 
 The formula is parsed into a small tree first and then evaluated, so the
 caps and the syntax can be checked without evaluating (at save). The
@@ -116,7 +120,7 @@ non-number) the syntax error is now the one reported.
 
 from __future__ import annotations
 
-import re
+import functools
 from decimal import (
     ROUND_FLOOR,
     ROUND_HALF_EVEN,
@@ -227,7 +231,24 @@ def _tokenize(text: str) -> list[tuple[str, str]]:
 
 
 _FUNCTIONS = ("round", "floor")
-_INT_RE = re.compile(r"^[+-]?\d+$")
+@functools.lru_cache(maxsize=256)
+def _power_of_ten(exponent: int) -> int:
+    return 10 ** exponent
+
+
+# Wide enough to hold any coefficient _to_number accepts (_MAX_DIGITS) exactly.
+_COEFFICIENT_CONTEXT = Context(prec=2 * _MAX_DIGITS)
+
+
+def _whole_to_int(number: Decimal) -> int:
+    """int(number) for a whole Decimal, without int()'s cost on a large
+    exponent: int(Decimal('9e1000')) builds the int digit by digit (about
+    24 us), coefficient * a cached power of ten is about 3 us. A rollup reads
+    every child on every child write (review of fix/formula-bounds, MED-1)."""
+    exponent = number.as_tuple().exponent
+    if exponent <= 0:
+        return int(number)
+    return int(number.scaleb(-exponent, _COEFFICIENT_CONTEXT)) * _power_of_ten(exponent)
 
 
 def _to_number(value: Any):
@@ -252,10 +273,18 @@ def _to_number(value: Any):
         text = text.strip()
         if not text:
             return None
-        if _INT_RE.match(text):
-            if len(text.lstrip("+-").lstrip("0")) > _MAX_DIGITS:
+        signed = text[0] in "+-"
+        body = text[1:] if signed else text
+        if body.isdecimal():
+            # What the regex ^[+-]?\d+$ matched (an optional sign, then decimal
+            # digits), without a regex scan of up to 2048 characters, and
+            # int() of the significant digits only: a long run of leading
+            # zeros cost a rollup's every child read (review MED-1).
+            digits = body.lstrip("0")
+            if len(digits) > _MAX_DIGITS:
                 return None
-            return int(text)
+            number = int(digits) if digits else 0
+            return -number if text[0] == "-" else number
         try:
             number = Decimal(text)
         except (InvalidOperation, ValueError):
@@ -268,14 +297,37 @@ def _to_number(value: Any):
             or abs(number.adjusted()) > _MAX_EXPONENT):
         return None
     if number == number.to_integral_value():
-        return int(number)
+        return _whole_to_int(number)
     return number
+
+
+class _Exact(Decimal):
+    """A decimal round(x, n) returned: printed exactly as rounded.
+
+    Every other decimal result prints at the context's 28 significant digits
+    (docs/dron.md quirk 5). A rounded one must not: round(x, 18) on a
+    30-digit coin amount printed its last digits rounded half-even a second
+    time, and round(1234567890123456789012345678.99, 2) lost its cents
+    (review of fix/formula-bounds, MED-2; before the bounds both were a
+    blank). Arithmetic on it gives a plain Decimal again, so `round(x, 2) +
+    1` is ordinary arithmetic; negation keeps it exact."""
+
+    __slots__ = ()
+
+
+# Prints an _Exact without rounding: wider than any value _to_number keeps.
+_EXACT_CONTEXT = Context(prec=_ROUND_PRECISION, rounding=ROUND_HALF_UP)
+
+
+def _exact(value):
+    return _Exact(value) if isinstance(value, Decimal) else value
 
 
 def _checked(value):
     """A number the evaluator made, held to the same size; past it the
     formula is broken (it is the formula's own arithmetic, not a value
-    someone typed)."""
+    someone typed). A decimal with more significant digits than a read
+    number may have is out of range too, never silently text."""
     if isinstance(value, int):
         if -_INT_LIMIT < value < _INT_LIMIT:
             return value
@@ -283,6 +335,8 @@ def _checked(value):
     if not value.is_finite():
         raise FormulaError("Number out of range")
     if not value.is_zero() and abs(value.adjusted()) > _MAX_EXPONENT:
+        raise FormulaError("Number out of range")
+    if len(value.as_tuple().digits) > _MAX_DIGITS:
         raise FormulaError("Number out of range")
     return _to_number(value)
 
@@ -329,7 +383,6 @@ class _Parser:
     def __init__(self, tokens: list[tuple[str, str]]):
         self.tokens = tokens
         self.pos = 0
-        self.depth = 0
 
     def _peek(self):
         return self.tokens[self.pos] if self.pos < len(self.tokens) else (None, None)
@@ -338,11 +391,6 @@ class _Parser:
         token = self._peek()
         self.pos += 1
         return token
-
-    def _open(self):
-        self.depth += 1
-        if self.depth > MAX_FORMULA_DEPTH:
-            raise FormulaError(f"Formula nests parentheses more than {MAX_FORMULA_DEPTH} deep")
 
     def expr(self):
         first = self.term()
@@ -377,25 +425,24 @@ class _Parser:
             else:
                 node = ("field", text)
         elif (kind, text) == ("op", "("):
-            self._open()
+            # No depth count here: parse_formula ran check_formula_limits
+            # first, which counts every "(" not in a string, so the parser
+            # never nests deeper than MAX_FORMULA_DEPTH.
             node = self.expr()
             if self._next() != ("op", ")"):
                 raise FormulaError("Missing closing parenthesis")
-            self.depth -= 1
         else:
             raise FormulaError(f"Unexpected token: {text!r}")
         return ("neg", minus, node) if minus else node
 
     def _call(self, name):
         self._next()  # "("
-        self._open()
         args = [self.expr()]
         while self._peek() == ("op", ","):
             self._next()
             args.append(self.expr())
         if self._next() != ("op", ")"):
             raise FormulaError("Missing closing parenthesis")
-        self.depth -= 1
         if name == "floor" and len(args) != 1:
             raise FormulaError("floor() takes one argument")
         if len(args) > 2:
@@ -472,7 +519,7 @@ class _Evaluator:
                 inner = _to_number(value)
                 if inner is None:
                     raise FormulaError("Cannot negate a non-number")
-                value = -inner
+                value = _Exact(inner.copy_negate()) if isinstance(inner, _Exact) else -inner
             return value
         if kind == "call":
             return self._call(node[1], [self.eval(arg) for arg in node[2]])
@@ -511,11 +558,11 @@ class _Evaluator:
         if -exact.as_tuple().exponent <= places:
             # Already no more places than asked for: nothing to round. (A
             # quantize to 30 places needed 31 digits, past the context's 28.)
-            return number
+            return _exact(number)
         with localcontext() as ctx:
             ctx.prec = _ROUND_PRECISION
             rounded = exact.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
-        return _checked(rounded)
+        return _exact(_checked(rounded))
 
     def _arith(self, left, right, op):
         left_n, right_n = _to_number(left), _to_number(right)
@@ -545,6 +592,8 @@ def _result_to_string(value: Any) -> str:
         return str(value)
     if isinstance(number, int):
         return str(number)
+    if isinstance(number, _Exact):
+        return format(number.normalize(_EXACT_CONTEXT), "f")
     return format(number.normalize(), "f")
 
 
@@ -554,7 +603,8 @@ def evaluate_formula(formula: str, record: Mapping[str, Any]) -> str:
     A formula over whole numbers only is an integer formula and its result
     is rounded half-up once (see the module docstring). Whatever goes wrong
     inside is a FormulaError (an Exception, not a BaseException: Ctrl-C
-    still stops it), so the caller stores a blank rather than failing."""
+    still stops it), so the caller stores a blank rather than failing.
+    MemoryError is the exception: it propagates."""
     try:
         with localcontext(_CONTEXT):
             evaluator = _Evaluator(record)
@@ -563,7 +613,9 @@ def evaluate_formula(formula: str, record: Mapping[str, Any]) -> str:
                     and not evaluator.explicit):
                 value = int(value.to_integral_value(rounding=ROUND_HALF_UP))
             return _result_to_string(value)
-    except FormulaError:
+    except (FormulaError, MemoryError):
+        # MemoryError is the machine's state, not the formula's: the write
+        # fails rather than storing a blank that hides it.
         raise
     except Exception as exc:
         raise FormulaError(f"Formula failed: {type(exc).__name__}") from exc
@@ -622,6 +674,8 @@ def compute_rollup(rollup: Mapping[str, Any], children: list[Mapping[str, Any]])
     try:
         with localcontext(_CONTEXT):
             return _compute_rollup(rollup, children)
+    except MemoryError:
+        raise
     except Exception:
         return ""
 

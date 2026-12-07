@@ -5731,7 +5731,18 @@ def _apply_computed_fields(
     if not rollups and not formulas:
         return record
     out = dict(record)
+    # The rollup pass below (_recompute_rollups_for_source) has just computed
+    # these rollups for this very parent and is writing them in this update:
+    # reading every child again to compute the same values a second time
+    # doubled the cost of each child write (review of fix/formula-bounds,
+    # MED-1). The values are already in `record`; formulas still see them.
+    fresh = getattr(_ROLLUP_LOCAL, "fresh", None)
+    skip: frozenset[str] = frozenset()
+    if fresh is not None and fresh[0] == (collection, str(out.get("id", ""))):
+        skip = fresh[1]
     for field in rollups:
+        if field["name"] in skip:
+            continue
         spec = field["rollup"]
         try:
             children = [
@@ -6034,6 +6045,9 @@ def _recompute_rollups_for_source(
                     changes[field["name"]] = object_computed.compute_rollup(spec, children)
                 if all(str(parent.get(k, "")) == v for k, v in changes.items()):
                     continue
+                # Tell this update's _apply_computed_fields that these
+                # rollups are already current (it would read every child again).
+                _ROLLUP_LOCAL.fresh = ((parent_collection, parent_id), frozenset(changes))
                 try:
                     update_collection_record(
                         parent_collection,
@@ -6046,8 +6060,11 @@ def _recompute_rollups_for_source(
                     )
                 except Exception:
                     continue
+                finally:
+                    _ROLLUP_LOCAL.fresh = None
     finally:
         _ROLLUP_LOCAL.active = False
+        _ROLLUP_LOCAL.fresh = None
 
 
 def recompute_computed_fields(

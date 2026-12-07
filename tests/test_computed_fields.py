@@ -183,6 +183,38 @@ def test_parent_formula_sees_fresh_rollup_value(tmp_path):
     assert _invoice(data_dir)["display"] == "Acme: 700"
 
 
+def test_a_child_write_computes_each_parent_rollup_once(tmp_path, monkeypatch):
+    """The rollup pass computed the parent's rollups, then the parent's own
+    update read every child again and computed them a second time: twice the
+    cost of each child write, and a rollup reads the whole source collection
+    (review of fix/formula-bounds, MED-1). Once, with the same values, and the
+    parent's formula still sees them."""
+    data_dir = _invoice_env(tmp_path)
+    calls = []
+    real = object_computed.compute_rollup
+
+    def counting(spec, children):
+        calls.append(spec.get("op"))
+        return real(spec, children)
+
+    monkeypatch.setattr(object_computed, "compute_rollup", counting)
+    for n, cents in enumerate(("700", "250", "50"), start=1):
+        calls.clear()
+        object_records.create_collection_record(
+            "inv_lines", {"id": f"l{n}", "invoice_id": "i1", "amount_cents": cents},
+            base_dir=data_dir)
+        assert sorted(calls) == ["count", "sum"]
+    invoice = _invoice(data_dir)
+    assert (invoice["total_cents"], invoice["line_count"], invoice["display"]) \
+        == ("1000", "3", "Acme: 1000")
+    # A write of the parent itself still computes its rollups (nothing fresh).
+    calls.clear()
+    object_records.update_collection_record("invs", "i1", {"customer": "Acme Ltd"},
+                                            base_dir=data_dir)
+    assert sorted(calls) == ["count", "sum"]
+    assert _invoice(data_dir)["display"] == "Acme Ltd: 1000"
+
+
 def test_only_the_affected_parent_recomputes(tmp_path):
     data_dir = _invoice_env(tmp_path)
     object_records.create_collection_record(
