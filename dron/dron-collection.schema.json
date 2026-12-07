@@ -373,9 +373,9 @@
                       "$ref": "dron-common.schema.json#/$defs/guard"
                     },
                     "principal": {
-                      "description": "Who may make the move, in the permission rules' grammar: public, registered, owner (whoever the STORED row's owner_id, user_id or created_by names), role:<name>, user:<id>, account:<id> or subscription:<plan>. ANDed with when. A guard, not a grant: an admin role matches only a guard naming it, and there is no owner fallback. Not owner_fallback. Example: \"role:manager\".",
+                      "description": "Who may make the move, in the permission rules' grammar: public, registered, owner (whoever the STORED row's owner_id, user_id or created_by names), role:<name>, user:<id>, account:<id> or subscription:<plan>. ANDed with when. A guard, not a grant: an admin role matches only a guard naming it, and there is no owner fallback. Not owner_fallback, and no white space or control character in the name. Example: \"role:manager\".",
                       "type": "string",
-                      "pattern": "^(public|registered|owner|(role|user|account|subscription):.+)$"
+                      "pattern": "^(public|registered|owner|(role|user|account|subscription):[^\\s\\x00-\\x1f\\x7f]+)$"
                     }
                   }
                 }

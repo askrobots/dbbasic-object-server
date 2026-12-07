@@ -1482,7 +1482,10 @@ listed twice where one entry names a principal is refused. A package that uses
 one declares `"dron": "0.3"` in its manifest. A package object that changes
 the status for a person passes `**access.transition_guards()` to
 `update_collection_record` to be judged the same way; without it the write is
-a trusted storage write that the map binds and the guard does not.
+a trusted storage write that the map binds and the guard does not, and the
+install's warnings name the object. A create is not judged
+against the map: use a field permission or a hook to keep a new row out of a
+guarded state.
 ([permissions-model.md](permissions-model.md), "Transition guards that name a
 principal".)
 

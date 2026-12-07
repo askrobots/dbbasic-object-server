@@ -1517,6 +1517,12 @@ def update_collection_record(
             existing=existing,
         )
         _check_field_storable(updated)
+        # Canonical first (DRON A6 review, LOW-1): a move is judged on the
+        # value it will store, so "yes" on a boolean is the move to "true"
+        # and meets that move's guard, not an unguarded "yes" entry.
+        updated = _canonicalize_schema_values(
+            collection, updated, base_dir=base_dir, roots=roots
+        )
         _validate_field_transitions(
             collection,
             existing,
@@ -1525,9 +1531,6 @@ def update_collection_record(
             roots=roots,
             subject=transition_subject,
             policy=transition_policy,
-        )
-        updated = _canonicalize_schema_values(
-            collection, updated, base_dir=base_dir, roots=roots
         )
         _run_row_check(row_check, updated)
         # Schema `locked_when`: judged here, against the row just read under

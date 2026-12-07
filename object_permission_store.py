@@ -580,8 +580,15 @@ def schema_warnings(schema: Any, base_dir: Path | str = DEFAULT_DATA_DIR) -> lis
             stored = object_records.stored_field_names(str(schema.get("name")), base_dir=base_dir)
         except Exception:  # noqa: BLE001
             stored = None
-        return object_schemas.schema_warnings(
+        warnings = object_schemas.schema_warnings(
             schema, known_roles=known_roles(base_dir), stored_fields=stored)
+        try:
+            import object_governance  # DRON A6 review (MED-2)
+
+            warnings.extend(object_governance.guard_bypass_warnings(schema))
+        except Exception:  # noqa: BLE001 -- a report must never take a route down
+            pass
+        return warnings
     except Exception:  # noqa: BLE001 -- a report must never take a route down
         return []
 

@@ -97,9 +97,12 @@ rule allows; the checks after step 3 still apply to it except where S13 says.
 **S13.** Ownership: a signed-in create that leaves `owner_id` blank is owned by
 the caller (step 2). An `owner_id` naming someone else is refused, not
 rewritten (step 4), unless the caller holds an admin role or an allow with
-`"on_behalf": true` covers this create. On update, sending an `owner_id` that
-differs from the stored one needs the same (step U5 below); the admin token
-and a value sent back unchanged are exempt.
+`"on_behalf": true` covers this create. On update, sending an `owner_id`,
+`user_id` or `created_by` that differs from the stored one needs the same (step
+U5 below), whether or not the schema declares the field: each names an owner to
+the owner rules, the owner fallback and an `owner` transition guard. The admin
+token and a value sent back unchanged are exempt. On create only `owner_id` is
+checked (step 4).
 
 **S14.** Field permissions are asked of the keys a write sends, even unchanged
 or blank, and only under enforcement. Under enforcement they bind the admin
@@ -166,7 +169,7 @@ answer. Storage writers never run hooks.
 | U2 | Parse the body (S1) | `400` |
 | U3 | Look the record up | `404 Record not found: <c>/<id>`, no `code` |
 | U4 | Permission to `update` the stored row; under enforcement, also the row as it would be (stored row plus changes) | `403 forbidden` |
-| U5 | A changed `owner_id` (S13) | `403 forbidden`, `"field": "owner_id"` |
+| U5 | A changed `owner_id`, `user_id` or `created_by` (S13) | `403 forbidden`, `"field"` naming it |
 | U6 | Field permissions on every key sent | `403 forbidden`, `"denied_fields"` |
 | U7 | `relation.requires` on every pointer whose value changes | as create step 6 |
 | U8 | `hooks.before_write` (action `update`, with `existing` and `changes`) | as create step 7 |
@@ -198,7 +201,8 @@ An `id` equal to the URL's is accepted and ignored.
 
 **S27.** `transitions` are checked on update only; a create may start in any
 value the field's `enum` allows. On update, a value that does not change is no
-move, and a blank stored value may move anywhere. Otherwise the new value must
+move, and a blank stored value may move anywhere. States are compared in their
+stored form, so a boolean's `"yes"` is the move to `"true"`. Otherwise the new value must
 be listed under the stored one: an unlisted move is `400 Record field '<f>'
 cannot move from '<a>' to '<b>' (allowed: <list or none>)`. A guarded entry
 `{"to", "when"}` is allowed only when `when` matches the STORED row for the
@@ -214,7 +218,9 @@ a guard that does not match it refuses it, and an admin role matches only a
 guard that names it. Storage writers are not asked guards, only the map; a
 package object asks them by passing `object_access.Access.transition_guards()`.
 A move listed more than once where any of its entries names a principal is
-refused when the schema is saved or installed.
+refused when the schema is saved or installed, as is a principal holding white
+space or a control character; a boolean's map is stored canonical, so `"yes"`
+and `"true"` are one move there.
 
 ## 4. A delete, in order
 
@@ -533,7 +539,12 @@ fix shows up as a test to update together with this page.
     (`object_records.create_collection_record`) never calls
     `_validate_field_transitions`, in which a blank stored state may move
     anywhere: a client may create a row directly in its
-    final state unless a field permission or a hook says otherwise.
+    final state unless a field permission or a hook says otherwise. With a
+    principal guard this steps round the guard (DRON A6 review, MED-3).
+    Judging a create as the move from the default was built and withdrawn:
+    shipped flows create rows off the default over the record API (an
+    order entered `confirmed`, a subscription `past_due`, an asset refused
+    `disposed` by its check), so it waits on a decision.
 14. **Rule comparisons are floating point, formulas are exact (S71, S94).**
     `object_permissions._filter_number` uses `float`.
 15. **The hook runs before validation (S16, S60).** It is handed unvalidated
@@ -568,6 +579,9 @@ fix shows up as a test to update together with this page.
 | S27 | `tests/test_dron_guard_principal.py::test_an_admin_role_is_held_to_a_guard_like_anyone` | no admin bypass |
 | S27 | `tests/test_dron_guard_principal.py::test_an_anonymous_caller_meets_only_public_guards` | anonymous meets `public` only |
 | S27 | `tests/test_dron_guard_principal.py::test_a_move_listed_twice_with_a_principal_is_refused` | refused at save |
+| S13 | `tests/test_dron_a6_review.py::test_taking_a_row_by_another_owner_key_is_refused` | U5 covers `user_id` and `created_by` |
+| S27 | `tests/test_dron_a6_review.py::test_an_alias_cannot_dodge_the_guard` | states compared in stored form |
+| S27 | `tests/test_dron_a6_review.py::test_known_issue_13_a_create_is_not_judged_against_the_map` | known issue 13 |
 | S15 | `tests/test_relation_requires.py::test_the_refusal_is_the_same_answer_a_missing_payment_gets` | no oracle |
 | S16 | `tests/test_pre_write_hooks.py::test_denied_write_never_reaches_the_hook` | a refused write never reaches the hook |
 | S19 | `tests/test_pre_write_hooks.py::test_hook_reject_status_is_a_4xx_or_503` | relayed or clamped status |

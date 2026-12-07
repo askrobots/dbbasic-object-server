@@ -347,9 +347,17 @@ matches only a guard that names it, and an anonymous caller matches only
 `public`. A move listed more than once where any of its entries names a
 principal is refused, because whether several guards on one move mean "any"
 or "all" is not decided; a move listed twice with no principal means what it
-always did. Writers that are not asked guards (storage writers, imports,
-replication) are listed in [permissions-model.md](permissions-model.md),
-"Transition guards that name a principal". The version stays 0.3, for the
+always did. A principal holds no white space or control character. A create
+is not judged against the map, so it can start a row in a guarded state
+(known issue 13 in dron-write-semantics.md). **A package object's write is not asked the
+guards unless it passes the caller's subject** (`**access.transition_guards()`):
+the key binds the record API and objects that opt in, not every writer. Saving
+or installing a schema whose principal-guarded field package objects write
+without opting in names those objects in a warning (a static scan; refuses
+nothing), and the governance view lists them. Writers that are not asked guards
+(storage writers, imports, replication) are listed in
+[permissions-model.md](permissions-model.md), "Transition guards that name a
+principal". The version stays 0.3, for the
 reason 0.2 took its later additions without a bump: 0.3 has not been released
 (no tag carries `DRON_VERSION`), so this is part of it. That differs from
 `dron-1` in `combining` (A5), which stayed at 0.3 because 0.3 had introduced

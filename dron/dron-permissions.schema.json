@@ -48,9 +48,9 @@
           ]
         },
         "principal": {
-          "description": "Who the rule is about: public (anyone, signed in or not), registered (any signed-in user), owner (whoever the row's owner_id, user_id or created_by names), role:<name> (holders of a role), user:<id>, account:<id>, subscription:<plan>, or owner_fallback (a DENY-only marker that switches the owner fallback off for these actions and resource, so owners cannot update or delete rows the rules leave unmentioned). Example: \"role:manager\".",
+          "description": "Who the rule is about: public (anyone, signed in or not), registered (any signed-in user), owner (whoever the row's owner_id, user_id or created_by names), role:<name> (holders of a role), user:<id>, account:<id>, subscription:<plan>, or owner_fallback (a DENY-only marker that switches the owner fallback off for these actions and resource, so owners cannot update or delete rows the rules leave unmentioned). A name holds no white space or control character. Example: \"role:manager\".",
           "type": "string",
-          "pattern": "^(public|registered|owner|owner_fallback|(role|user|account|subscription):.+)$"
+          "pattern": "^(public|registered|owner|owner_fallback|(role|user|account|subscription):[^\\s\\x00-\\x1f\\x7f]+)$"
         },
         "actions": {
           "description": "What the rule covers. read, create, update, delete: records. execute: run an object or page. source, state, logs, files, versions: an object's internals. share: share a record. admin: administer. \"*\": every action. Example: [\"read\", \"update\"].",

@@ -2034,7 +2034,8 @@ def _normalize_field(payload: Any, *, schema: str) -> dict[str, Any]:
             field[key] = _json_compatible(payload[key], field_name=f"{schema}.{name}.{key}")
     if "transitions" in payload:
         field["transitions"] = _normalize_transitions(
-            payload["transitions"], field_name=f"{schema}.{name}.transitions"
+            payload["transitions"], field_name=f"{schema}.{name}.transitions",
+            field_type=field["type"],
         )
     if isinstance(field.get("validation"), dict):
         field["validation"] = _normalize_validation_declarations(
@@ -2371,7 +2372,23 @@ def _check_required_when_fields(fields: list[dict[str, Any]], *, schema: str) ->
                 )
 
 
-def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any]]:
+def _canonical_state(value: str, field_type: str) -> str:
+    """A state as storage keeps it (object_records._canonicalize_schema_values):
+    a boolean field stores "true"/"false" whatever spelling was written, so
+    its transitions map is read in that form too. Otherwise the text as is."""
+    if str(field_type).lower() in ("bool", "boolean"):
+        import object_records  # it imports this module, so not at the top
+
+        lowered = value.lower()
+        if lowered in object_records._TRUE_VALUES:
+            return "true"
+        if lowered in object_records._FALSE_VALUES:
+            return "false"
+    return value
+
+
+def _normalize_transitions(value: Any, *, field_name: str,
+                           field_type: str = "text") -> dict[str, list[Any]]:
     """Normalize a field's ``transitions`` map, validating the new guarded shape.
 
     Each current-value key maps to a list where an entry is either a plain
@@ -2394,11 +2411,20 @@ def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any
             raise ValueError(f"Schema field '{field_name}' keys must be strings")
         if not isinstance(entries, list):
             raise ValueError(f"Schema field '{field_name}[{from_value!r}]' must be a list")
+        # DRON A6 review (LOW-1): states in their stored form, so "yes" and
+        # "true" on a boolean are one move -- caught by the duplicate check
+        # below -- and a write is matched against what it will store.
+        written_key = from_value
+        from_value = _canonical_state(from_value, field_type)
+        if from_value in normalized:
+            raise ValueError(
+                f"Schema field '{field_name}' lists the state {from_value!r} twice "
+                f"(as {written_key!r} and another spelling of the same stored value)")
 
         normalized_entries: list[Any] = []
         for entry in entries:
             if isinstance(entry, str):
-                normalized_entries.append(entry)
+                normalized_entries.append(_canonical_state(entry, field_type))
                 continue
             if isinstance(entry, Mapping):
                 to_value = entry.get("to")
@@ -2407,6 +2433,7 @@ def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any
                         f"Schema field '{field_name}[{from_value!r}]' entry is missing a "
                         "string 'to' value"
                     )
+                to_value = _canonical_state(to_value, field_type)
                 normalized_entry: dict[str, Any] = {"to": to_value}
                 if "when" in entry:
                     when = entry["when"]

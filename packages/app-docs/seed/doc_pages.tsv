@@ -2459,7 +2459,10 @@ listed twice where one entry names a principal is refused. A package that uses
 one declares `""dron"": ""0.3""` in its manifest. A package object that changes
 the status for a person passes `**access.transition_guards()` to
 `update_collection_record` to be judged the same way; without it the write is
-a trusted storage write that the map binds and the guard does not.
+a trusted storage write that the map binds and the guard does not, and the
+install's warnings name the object. A create is not judged
+against the map: use a field permission or a hook to keep a new row out of a
+guarded state.
 ([permissions-model.md](/docs/permissions-model), ""Transition guards that name a
 principal"".)
 
@@ -10367,13 +10370,36 @@ has one judges them:
 
 | Writer | Guards (`when` and `principal`) |
 |---|---|
-| `PUT /collections/{c}/records/{id}` (and `/admin/collections/...`, the MCP `update_record` tool, a board drag, a generated form: all this one route) | judged for the request's subject, in every enforcement mode; the policy is handed down for `user_roles` |
+| `PUT /collections/{c}/records/{id}` (and `/admin/collections/...`, the MCP `update_record` tool, a board drag, a generated form: all this one route) | judged for the request's subject, in every enforcement mode; the policy's `user_roles` count (with enforcement off, the box's policy, not the admin gate's stand-in) |
 | A package object writing for a person through `object_records.update_collection_record(..., **access.transition_guards())` | judged for `Access`'s subject (no `_identity` is anonymous, as everywhere in `Access`) |
 | A package object, hook or action that passes no subject (every stock one today) | not judged: a trusted storage writer; the map still is |
 | The daemon (scheduled passes, auto-transitions), the CLI, seeds | not judged; the map still is |
 | `object_import` (`--update-existing`, the only bulk update) | not judged: run by the operator from the box's shell; the map still is |
 | Backup and package restore | not judged and not mapped: a restore puts files back, it makes no moves |
 | Replication apply (`object_records.apply_replicated_record`) | never: a follower stores what the primary decided, and has no caller to judge |
+
+**A create is not a move.** A create is not judged against the map, so a
+caller allowed to create can start a row in a guarded state (DRON A6 review,
+MED-3; known issue 13 in `dron-write-semantics.md`).
+Judging a create as the move from the default was built and withdrawn because
+shipped flows create rows off the default over the record API. Until that is
+decided, keep a guarded state out of creates with a field permission or a
+hook.
+
+**Seeing who skips the guards.** Opting in stays the object's choice, so the
+gap is reported instead: saving a schema (`PUT /admin/schemas/...`, in
+`warnings`), installing a package (in its `warnings`), and the governance view
+(`declarations.guard_bypass_writers`) name every package object that writes a
+collection with a principal-guarded state field without passing a subject. It
+is a static scan (`object_governance.guard_bypass_writers`): a call of
+`update_collection_record` whose collection is that literal name and that passes neither `transition_subject=` nor a `**`
+mapping. A collection named by a variable is not attributed, so the list can
+miss a writer; it never names one that passes a subject.
+
+**Owner keys.** `owner` reads `owner_id`, `user_id` and `created_by`, so a
+change to any of them on update is a change of owner (""Changing who owns a
+record""); until the review only `owner_id` was asked, and a caller with update
+could set `created_by` to themselves and pass an `owner` guard next.
 
 There is no bulk record route: a client changes many rows by many PUTs, each
 judged. An in-process caller with no subject is trusted for guards exactly as
@@ -10871,12 +10897,19 @@ money and lifecycle fields staff-only by field permission.
 
 ### Changing who owns a record
 
-On `PUT /collections/<name>/records/<id>` under enforcement, an `owner_id`
-that differs from the stored one is a change of owner, and it needs exactly
-what creating the row with that `owner_id` needs: an admin role, or an allow
-rule with `""on_behalf"": true` covering `create` on the collection whose row
-filter matches the record as it would be. Anything else is
-`403 {""code"": ""forbidden"", ""field"": ""owner_id""}` and nothing is written.
+On `PUT /collections/<name>/records/<id>` under enforcement, an `owner_id`,
+`user_id` or `created_by` that differs from the stored one is a change of
+owner (each of the three names an owner to every `owner` rule, the owner
+fallback and an `owner` transition guard), and it needs exactly what creating
+the row with that `owner_id` needs: an admin role, or an allow rule with
+`""on_behalf"": true` covering `create` on the collection whose row filter
+matches the record as it would be. Anything else is
+`403 {""code"": ""forbidden"", ""field"": ""<the key>""}` and nothing is written. The
+three are checked whether or not the schema declares them: a schema that
+allows additional fields stores them, and the engine reads the stored value.
+Until the DRON A6 review only `owner_id` was checked, so a caller with update
+could set `user_id` or `created_by` to themselves and own the row from the
+next request on.
 
 - An `owner_id` sent unchanged is no change: clients that PUT back the whole
   record they read are not refused.

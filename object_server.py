@@ -12586,7 +12586,8 @@ async def _refuse_owner_change(
     owner's own row-filtered grant was never the hole: the rule is judged
     on the record as it would be, so it already refuses giving a row away.
 
-    Changing owner_id now needs exactly what creating the row with the new
+    Changing owner_id (or user_id or created_by: see below) now needs
+    exactly what creating the row with the new
     owner_id needs, asked of the record as it would be: an admin role, or
     an allow with `on_behalf: true` covering create on this collection whose
     row filter matches. Taking a row for yourself is a change of owner too
@@ -12597,10 +12598,21 @@ async def _refuse_owner_change(
     Asked whether or not the schema declares owner_id: the owner rules read
     the stored value either way.
     """
-    if not permission_check.get("enforced") or "owner_id" not in changes:
+    if not permission_check.get("enforced"):
         return False
-    if _owner_value(changes.get("owner_id")) == _owner_value(existing.get("owner_id")):
+    # Every owner key, not only owner_id (DRON A6 review, MED-1): the owner
+    # rules, the owner fallback and an `owner` transition guard all read
+    # owner_id, user_id AND created_by (object_permissions.OWNER_KEYS), so
+    # a caller with update who set user_id or created_by to themselves in
+    # one PUT was the row's owner in the next -- past an `owner` guard and
+    # every `owner` rule. Undeclared keys of those names count too: a
+    # schema that allows additional fields stores them, and the engine
+    # reads the stored value whatever the schema declares.
+    changed = [key for key in object_permissions.OWNER_KEYS
+               if key in changes and _owner_value(changes.get(key)) != _owner_value(existing.get(key))]
+    if not changed:
         return False
+    key = changed[0]
     if _request_is_operator(headers):
         return False
     try:
@@ -12625,12 +12637,13 @@ async def _refuse_owner_change(
         {
             "status": "error",
             "error": (
-                "owner_id would move this record to another owner. Only an admin, or a "
+                f"{key} would move this record to another owner. Only an admin, or a "
                 "role granted create with \"on_behalf\": true on this collection, may "
-                "change who owns a record. Nothing was written."
+                "change who owns a record (owner_id, user_id and created_by all name "
+                "an owner). Nothing was written."
             ),
             "code": "forbidden",
-            "field": "owner_id",
+            "field": key,
         },
         status=403,
     )
@@ -13454,6 +13467,24 @@ def _final_row_require_check(permission_check: dict[str, Any], action: str, *,
     return check
 
 
+def _transition_policy(permission_check: dict[str, Any]) -> object_permissions.PermissionPolicy:
+    """The policy a transition guard's principal reads `user_roles` from.
+
+    Under enforcement, the one the decision was made with. Otherwise the
+    write was let through by the admin token gate, whose check carries a
+    stand-in public policy with no `user_roles`; guards are judged in every
+    mode, so they get the box's real policy, as Access.transition_guards()
+    gives a package object (DRON A6 review, LOW-3). A policy that cannot be
+    read leaves the stand-in: the subject's own roles only, fewer, never
+    more."""
+    if permission_check.get("enforced"):
+        return permission_check["policy"]
+    try:
+        return object_permission_store.load_policy(_data_dir())
+    except (OSError, ValueError, TypeError):
+        return permission_check["policy"]
+
+
 async def _gated_create(
     headers: dict[str, str],
     *,
@@ -13789,7 +13820,7 @@ async def _gated_update(
         actor=_record_change_actor(headers),
         transition_subject=permission_check["subject"],
         # DRON A6: a guard's principal reads policy-assigned roles from it.
-        transition_policy=permission_check["policy"],
+        transition_policy=_transition_policy(permission_check),
         # A client's If-Match is compared against the keyed client rev,
         # never the unkeyed fingerprint (object_records.client_record_rev).
         expected_client_rev=client_rev,

@@ -1086,6 +1086,12 @@ FILTER_VARIABLES = frozenset({
     "$writable_projects", "$shared_records", "$writable_shared_records",
 })
 _STATIC_PRINCIPALS = ("public", "registered", "owner", OWNER_FALLBACK)
+# What a declared principal may not hold: ECMAScript's WhiteSpace and
+# LineTerminator (the DRON regex dialect's \s, object_schemas._PATTERN_SPACE),
+# the C0 controls and DEL -- exactly what the DRON schemas' principal pattern
+# `[^\s\x00-\x1f\x7f]+` leaves out.
+_PRINCIPAL_REFUSED_CHARACTER = re.compile(
+    r"[\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff\x00-\x1f\x7f]")
 _PRINCIPAL_PREFIXES = ("role:", "user:", "account:", "subscription:")
 _DECLARED_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _DECLARED_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -1113,7 +1119,19 @@ def check_principal_declaration(principal: Any, *, owner_fallback: bool = True) 
         principal in static
         or any(principal.startswith(prefix) and len(principal) > len(prefix) for prefix in _PRINCIPAL_PREFIXES)
     ):
-        return
+        bad = _PRINCIPAL_REFUSED_CHARACTER.search(principal)
+        if bad is None:
+            return
+        # "role:manager " named a role nobody holds and so matched nobody
+        # (an allow granted nothing, a guard refused everyone), silently.
+        # The JSON Schema refuses it too (dron-permissions.schema.json,
+        # dron-collection.schema.json); tests/test_dron_guard_principal.py
+        # holds the two to the same answers.
+        raise ValueError(
+            f"principal {principal!r} holds white space or a control character "
+            f"({bad.group()!r} at position {bad.start()}); a name is matched exactly, so "
+            "this one would match nobody")
+        
     if principal == OWNER_FALLBACK:
         raise ValueError(
             "principal 'owner_fallback' is a deny-only marker that names nobody; a guard "

@@ -920,6 +920,13 @@ def install_package(
         roots=roots,
     )
     seed_warnings.extend(declaration_warnings)
+    # DRON A6 review (MED-2): a principal-guarded state field that package
+    # objects write without asking its guards. A notice, never a refusal.
+    import object_governance  # it imports object_records; kept local like the others
+
+    for _entry, _planned, normalized_schema in schema_writes:
+        for warning in object_governance.guard_bypass_warnings(normalized_schema, roots):
+            seed_warnings.append(f"{warning['message']}: {warning['today']}; {warning['fix']}")
     skipped_nav = [item for item in installed_nav if item.get("status") == "skipped"]
     skipped_attention = [item for item in installed_attention if item.get("status") == "skipped"]
     deferred_attention = [item for item in skipped_attention if item.get("stale_schema_owner")]
