@@ -76,40 +76,31 @@ RULE_EFFECTS = frozenset({"allow", "deny", "require"})
 # the key is `legacy` -- every box that existed before the switch -- so an
 # upgrade changes nothing, and an operator switches deliberately.
 #
-# `legacy` is the engine as it stands. `dron-1` will be the combining rule
-# planned for DRON (field lists combine by union, the highest schema
-# field level wins unless one says hidden, no implicit owner fallback); its
-# field half is built (_COMBINING_PREVIEW, below) and the owner-fallback
-# half is not, so the mode is NOT available. So `dron-1` is refused at
-# save and makes a stored policy unreadable (fail closed: 503, as for any
-# policy the engine cannot read), rather than being accepted and quietly decided as `legacy`, which would
-# tell an operator they had switched when nothing had changed -- and since
-# dron-1 also takes the owner fallback away, deciding a dron-1 policy as
-# legacy would grant owners what the operator meant to remove.
+# `legacy` is the engine as it stands. `dron-1` is the combining rule
+# DRON decided (AskRobots 7ff96d81): field lists combine by union and a
+# deny-list vetoes (A3, _combined_field_lists), the highest schema field
+# level wins unless one says hidden (A4, object_field_permissions), and
+# there is no implicit owner fallback (A5, _evaluate): an owner gets what a
+# rule grants, which is what an `owner` rule is for. Until A5 was built the
+# mode was refused at save and a stored dron-1 file was unreadable (503),
+# because deciding it with the fallback would have granted owners what the
+# operator meant to take away. Switching is deliberate: PUT
+# /permissions/policy refuses a change of mode until the operator sends
+# back the hash of the report that names what owners lose
+# (object_policy_diff.combining_switch_report), and a restore that changes
+# the mode is a loosening that needs confirming.
+#
+# A mode this server does not know is refused at save and makes a stored
+# policy unreadable (fail closed), and a policy built in code that names
+# one raises wherever it is decided: it is never decided as another mode.
 COMBINING_LEGACY = "legacy"
 COMBINING_DRON_1 = "dron-1"
 COMBINING_MODES = (COMBINING_LEGACY, COMBINING_DRON_1)
-COMBINING_AVAILABLE = (COMBINING_LEGACY,)
-_COMBINING_NOT_BUILT = (
-    "combining 'dron-1' is not available on this server yet: its rules (field lists combined "
-    "by union, schema field levels, no implicit owner fallback) are not built, and a policy "
-    "that says dron-1 must not be decided as legacy; leave the key out or write 'legacy'"
-)
-# The field half of dron-1 (decisions A3 and A4: field lists combine by
-# union, a deny-list vetoes, schema levels take the highest unless one says
-# hidden) IS built: _evaluate, check_create_on_behalf, rule_allows_field and
-# object_field_permissions._resolve_access decide it. The mode as a whole is
-# not (A5, no implicit owner fallback, is still to come), so it stays out of
-# COMBINING_AVAILABLE: refused at save, unreadable from a file (503).
-#
-# Tests decide a dron-1 policy they build in code by adding the mode here
-# (monkeypatch). It is deliberately a module attribute and nothing else: no
-# environment variable, policy key or route reads or sets it, and
-# policy_from_dict / the save check consult COMBINING_AVAILABLE only, so a
-# file or a PUT naming dron-1 is refused whatever this holds
-# (tests/test_dron_field_combining.py pins both). A policy decided under the
-# preview still gets the legacy owner fallback, because A5 is not built.
-_COMBINING_PREVIEW: frozenset[str] = frozenset()
+COMBINING_AVAILABLE = COMBINING_MODES
+
+# The owner_fallback step's detail under dron-1 (A5): the step is consulted
+# only to say it grants nothing.
+_NO_OWNER_FALLBACK = "dron-1: no implicit owner fallback"
 
 
 @dataclass(frozen=True)
@@ -339,19 +330,17 @@ def decides_dron_1(policy: PermissionPolicy | None) -> bool:
     subject_reads_every_row, object_field_permissions' levels and write
     check), so a dron-1 policy object can never be half-applied.
 
-    False for legacy (or no policy). True for dron-1 only while a test has
-    put it in _COMBINING_PREVIEW. Anything else raises ValueError, as the
-    engine always did: a policy built in code that names a mode this server
-    does not decide must not be read as legacy by one caller and as dron-1
-    by another. policy_from_dict never builds one, so on a box this is
-    always False. (combining_mode is for reporting the mode as written.)"""
+    False for legacy (or no policy), True for dron-1. Anything else raises
+    ValueError, as the engine always did: a policy built in code that names
+    a mode this server does not decide must not be read as legacy by one
+    caller and as dron-1 by another. policy_from_dict never builds one.
+    (combining_mode is for reporting the mode as written.)"""
     mode = combining_mode(policy)
     if mode == COMBINING_LEGACY:
         return False
-    if mode in COMBINING_AVAILABLE or mode in _COMBINING_PREVIEW:
-        return mode == COMBINING_DRON_1
-    raise ValueError(_COMBINING_NOT_BUILT if mode == COMBINING_DRON_1
-                     else f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
+    if mode == COMBINING_DRON_1:
+        return True
+    raise ValueError(f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
 
 
 @dataclass(frozen=True)
@@ -505,8 +494,8 @@ class PermissionTrace:
     http_status: int
     fields: tuple[str, ...] | None
     denied_fields: tuple[str, ...]
-    # How the policy's rules combined (combining_mode): "legacy" on every
-    # box; "dron-1" only for a policy a test decides under _COMBINING_PREVIEW.
+    # How the policy's rules combined (combining_mode): "legacy" unless the
+    # policy says "dron-1".
     combining: str = COMBINING_LEGACY
     # dron-1 only: the ids of the allow rules whose field lists were
     # combined into ``fields``/``denied_fields``, in policy order (the first
@@ -602,9 +591,10 @@ def evaluate_permission(
     owner fallback may grant unless an ``owner_fallback`` deny switches it
     off; otherwise the access mode's refusal stands. Whether a row is
     allowed does not depend on rule order; under legacy, which allow's
-    fields and reason come back does. Under dron-1 (decided only under
-    _COMBINING_PREVIEW) the field lists are those of every granting allow,
-    combined (_combined_field_lists), and the trace names those rules.
+    fields and reason come back does. Under dron-1 the field lists are
+    those of every granting allow, combined (_combined_field_lists), and
+    the trace names those rules; and there is no owner fallback step that
+    grants (A5): its trace step says what legacy would have done.
     """
     if not trace:
         return PermissionEvaluation(
@@ -676,6 +666,7 @@ def _evaluate(
         effect="deny",
         now=checked_at,
         misses=deny_misses,
+        owner_objects=dron_1,
     )
     if steps is not None:
         steps.append(_rule_step("deny", "refused" if explicit_deny is not None else "passed",
@@ -737,12 +728,13 @@ def _evaluate(
         effect="allow",
         now=checked_at,
         misses=allow_misses,
+        owner_objects=dron_1,
     )
     granting: tuple[PermissionRule, ...] = ()
     if allow_rule is not None and dron_1:
         granting = _granting_allows(allow_rule, allow_pool, actor, roles, normalized_action,
                                     collection=collection, object_id=object_id, record=record,
-                                    now=checked_at)
+                                    now=checked_at, owner_objects=True)
     if steps is not None:
         detail = ("row filter handed back: no record to judge it on"
                   if allow_rule is not None and record is None and allow_rule.row_filter else "")
@@ -781,7 +773,19 @@ def _evaluate(
         record=record,
         allow_system_public=not explicit_policy or active_policy.access_mode == "public",
     )
-    if fallback.allowed:
+    if dron_1:
+        # No implicit owner fallback (owner decision A5): an owner gets what
+        # a rule grants and nothing else, so the access mode's refusal
+        # stands. The trace says what legacy would have done, for the
+        # operator asking why (a fixed phrase, never record data).
+        if steps is not None:
+            would = fallback.allowed and _owner_fallback_opt_out(
+                active_policy.rules, actor, normalized_action, collection=collection,
+                object_id=object_id, record=record, now=checked_at) is None
+            fallback = replace(fallback, reason=(
+                f"{_NO_OWNER_FALLBACK}; legacy would have allowed it ({fallback.reason}), "
+                "and no rule here grants it" if would else _NO_OWNER_FALLBACK))
+    elif fallback.allowed:
         opt_out = _owner_fallback_opt_out(
             active_policy.rules,
             actor,
@@ -850,13 +854,14 @@ def _granting_allows(
     object_id: str | None,
     record: Mapping[str, Any] | None,
     now: datetime,
+    owner_objects: bool = False,
 ) -> tuple[PermissionRule, ...]:
     """``first`` and every later allow in ``rest`` (an iterator positioned
     just past ``first``) that grants ``action`` here, in policy order."""
     found = [first]
     while (rule := _matching_rule(rest, subject, roles, action, collection=collection,
                                   object_id=object_id, record=record, effect="allow",
-                                  now=now)) is not None:
+                                  now=now, owner_objects=owner_objects)) is not None:
         found.append(rule)
     return tuple(found)
 
@@ -1402,9 +1407,7 @@ def _policy_key_problems(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
                                         f"{', '.join(sorted(ACCESS_MODES))}{hint}"))
     if "combining" in payload:
         combining = payload["combining"]
-        if combining == COMBINING_DRON_1:
-            problems.append(("combining", _COMBINING_NOT_BUILT))
-        elif combining not in COMBINING_AVAILABLE:
+        if combining not in COMBINING_AVAILABLE:
             hint = did_you_mean(combining, COMBINING_MODES) if isinstance(combining, str) and combining else ""
             problems.append(("combining", f"combining {combining!r} is not one of "
                                           f"{', '.join(COMBINING_MODES)}{hint}"))
@@ -2305,8 +2308,7 @@ def policy_from_dict(payload: Mapping[str, Any]) -> PermissionPolicy:
         # does not decide cannot be decided as another one (see
         # COMBINING_LEGACY). Raising makes the policy invalid: callers fail
         # closed (503), as for an unknown access_mode.
-        raise ValueError(_COMBINING_NOT_BUILT if combining == COMBINING_DRON_1
-                         else f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
+        raise ValueError(f"Permission combining must be one of: {', '.join(COMBINING_MODES)}")
 
     return PermissionPolicy(
         access_mode=access_mode,
@@ -2628,8 +2630,12 @@ def _matching_rule(
     effect: str,
     now: datetime,
     misses: list[tuple[PermissionRule, str]] | None = None,
+    owner_objects: bool = False,
 ) -> PermissionRule | None:
     """The first rule of ``effect`` that applies, or None.
+
+    ``owner_objects`` (dron-1 only, see _subject_owns_object): an `owner`
+    rule also matches the owner of the user object asked about.
 
     ``misses``, when given (evaluate_permission's trace), receives
     ``(rule, why)`` for each rule of ``effect`` passed over before the
@@ -2657,6 +2663,8 @@ def _matching_rule(
                 misses.append((rule, "resource"))
             continue
         if not _principal_matches(rule.principal, subject, roles, record=record) and not (
+                owner_objects and rule.principal == "owner"
+                and _subject_owns_object(subject, object_id)) and not (
                 effect == "allow" and _owner_rule_waits_for_row(rule, subject, action, collection,
                                                                 object_id, record)):
             if misses is not None:
@@ -3473,9 +3481,11 @@ def _owner_fallback_opt_out(
         flowchart and Ownership) and tested as applying after rules
         (tests/test_object_access.py, test_permission_missing_column.py),
         and it is today the only thing granting an owner update or delete
-        on the collections tests/test_owner_fallback_opt_out.py lists as
-        UNDECIDED. Changing what every owner may do is the project owner's
-        call to make, not a side effect of fixing template_runs.
+        on the collections tests/test_owner_fallback_opt_out.py lists in
+        FALLBACK_ONLY. Changing what every owner may do was the project
+        owner's call to make, not a side effect of fixing template_runs --
+        and they made it for dron-1 only (A5: no implicit owner fallback,
+        _evaluate), where this opt-out has nothing left to switch off.
       - An ordinary `deny registered update`. Deny runs first and beats
         every allow, so it would also silence a role grant an operator adds
         later, or an owner grant another package version adds -- the
@@ -3512,6 +3522,22 @@ def _owner_fallback_opt_out(
             continue
         return rule
     return None
+
+
+def _subject_owns_object(subject: PermissionSubject, object_id: str | None) -> bool:
+    """Is ``object_id`` one of the subject's user objects (``u_<id>_...``)?
+
+    Under dron-1 only (``owner_objects`` in _matching_rule), an `owner`
+    rule matches this as well as a row the subject owns. The fallback
+    treated both as ownership; with the fallback gone (A5) a rule must be
+    able to give either back, and without this nothing an operator could
+    write would let a person run or read their own user objects except a
+    rule per user per object. Under legacy `owner` keeps meaning the row
+    only (the fallback grants the object), so no legacy decision moves."""
+    if not object_id or subject.user_id is None:
+        return False
+    parsed = parse_user_object_id(object_id)
+    return parsed is not None and str(parsed[0]) == subject.user_id
 
 
 def _subject_owns(

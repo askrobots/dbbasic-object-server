@@ -6335,8 +6335,23 @@ async def _handle_permissions_policy(
         try:
             payload = _parse_json_body(body)
             policy_payload = _policy_payload_from_request(payload)
-            policy = object_permission_store.replace_policy(policy_payload, _data_dir())
+            # Beside "policy", never inside it: a policy has no such key.
+            confirm = payload.get("confirm_combining") if "policy" in payload else None
+            policy = object_permission_store.replace_policy(
+                policy_payload, _data_dir(),
+                confirm_combining=confirm if isinstance(confirm, str) else None)
             warnings = object_permission_store.policy_warnings(policy_payload, _data_dir())
+        except object_permission_store.CombiningSwitchUnconfirmed as exc:
+            # DRON A1: a change of combining mode is confirmed against the
+            # report of what it changes (for dron-1, what owners lose).
+            # Nothing was written; the report is the preview.
+            await _send_json(
+                send,
+                {"status": "error", "error": str(exc), "code": "combining_switch_unconfirmed",
+                 "combining_report": exc.report, "combining_report_hash": exc.report_hash},
+                status=409,
+            )
+            return
         except object_permissions.PolicyDeclarationError as exc:
             # Held to DRON at save: each mistake by rule index, package tag
             # and key, so a console can point at it. Nothing was written.
@@ -6558,7 +6573,8 @@ async def _handle_permissions_why(
     except (OSError, ValueError) as exc:
         # Nothing to explain: answered as every admin route that needs the
         # policy answers a broken one (503, the detail for the operator).
-        # A stored dron-1 policy is refused here, as everywhere.
+        # A stored policy naming a combining mode this server does not
+        # know is refused here, as everywhere.
         await _send_policy_unavailable(send, headers, _policy_unavailable_error(exc))
         return
 

@@ -72,7 +72,7 @@ def explain(
     that decided, every rule passed over with its reason, the require
     fences, and each of ``field_names``' outcome. JSON-compatible.
 
-    Raises what the engine raises (a ``dron-1`` policy the server may not
+    Raises what the engine raises (a policy naming a combining mode the server does not
     decide raises ValueError, as it does for every caller)."""
     evaluation = object_permissions.evaluate_permission(
         subject, action, policy=policy, collection=collection, record=record, now=now)

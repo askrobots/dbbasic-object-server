@@ -286,23 +286,27 @@ schema file says "DRON 0.3" in its description; raise it there, in
 change to the files in `dron/`, and say here what the change means.
 
 0.3 adds to the deployment policy the key `combining`, how its rules combine
-(owner decision A1). `legacy` is the only value 0.3 defines, and leaving the
-key out means the same, so every policy written before 0.3 means what it
-meant. `dron-1` (field lists combined by union, the highest schema field level
-unless one says `hidden`, no implicit owner fallback) is reserved for a later
-version: a save naming it is refused with a 400 that says it is not available
-yet, and a stored file naming it cannot be read, so the box fails closed
-(503) rather than deciding it as `legacy`. A restore whose policy changes the
-key in either direction reports it as a loosening that needs confirming.
-The field half of `dron-1` (owner decisions A3 and A4) is now decided by the
-engine, still behind that refusal until the owner-fallback half (A5) is
-built: field lists combine by union over every allow rule that grants the
-action, a field any of them names in `denied_fields` stays withheld, a
-create or update decision's lists also bound the keys the write sends, and
-a schema field's level is `hidden` if any matching entry says so, else the
-highest. The full statement, with the cases the decisions left open, is in
-[permissions-model.md](permissions-model.md), "`dron-1`: field lists and
-field levels". Nothing a box decides changes.
+(owner decision A1). `legacy`, or leaving the key out, means what every
+policy written before 0.3 meant. `dron-1` is the other value: field lists
+combine by union over every allow rule that grants the action, a field any of
+them names in `denied_fields` stays withheld, a create or update decision's
+lists also bound the keys the write sends, a schema field's level is `hidden`
+if any matching entry says so, else the highest (owner decisions A3, A4), and
+there is no implicit owner fallback (A5): an owner gets only what a rule
+grants, which is what an `owner` rule is for (under `dron-1` it also names
+the owner of a `u_<id>_...` object), and the `owner_fallback` opt-out has
+nothing left to switch off. Until A5 was built a save naming `dron-1` was
+refused and a stored file naming it could not be read; both work now. A save
+that changes the key is held until the operator confirms a report of what
+owners lose, per collection and action, measured on the box's rows
+([http-api-contract.md](http-api-contract.md), "Permissions Policy"), and a
+restore whose policy changes it in either direction reports it as a
+loosening that needs confirming, with the same losses. Any other value is
+refused at save, and a stored file naming one cannot be read (503). The full
+statement, with the cases the decisions left open and the 18 owner writes A5
+decided, is in [permissions-model.md](permissions-model.md), "`dron-1`: field
+lists and field levels" and "`dron-1`: no implicit owner fallback". A box
+that never names `dron-1` decides nothing differently.
 
 0.3 also adds a third rule effect, `require` (owner decision A2): a row the
 rule's principal reaches must match its `row_filter`, whatever allows the row,

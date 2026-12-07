@@ -10,11 +10,10 @@ decision text was silent on (a deny-list vetoes; `default` is not one more
 matching level; write decisions bound the keys a write sends), is
 docs/permissions-model.md, "dron-1: field lists and field levels".
 
-dron-1 as a whole is not built (A5, no implicit owner fallback, is still to
-come), so it stays refused at save and unreadable on disk. These tests
-decide it through the engine's test-only switch,
-`object_permissions._COMBINING_PREVIEW`, on policies built in code; the
-guard tests at the end prove the switch reaches neither a save nor a file.
+These tests decide it on policies built in code (`combining: dron-1`),
+and through the real paths on a box whose policy is handed back as a
+dron-1 policy object. A5 (no implicit owner fallback), the unlock and the
+switch report are tests/test_dron_owner_fallback.py.
 """
 
 from __future__ import annotations
@@ -47,9 +46,10 @@ DRON_1 = object_permissions.COMBINING_DRON_1
 
 
 @pytest.fixture
-def dron1(monkeypatch):
-    """Let the engine decide a dron-1 policy built in code."""
-    monkeypatch.setattr(object_permissions, "_COMBINING_PREVIEW", frozenset({DRON_1}))
+def dron1():
+    """Marks a test that decides a dron-1 policy. Until A5 was built this
+    turned on a test-only switch (_COMBINING_PREVIEW); dron-1 is decided
+    everywhere now, so there is nothing left to switch."""
 
 
 def _policy(*rules, combining=DRON_1, access_mode="role_based"):
@@ -140,14 +140,16 @@ def test_require_rules_do_not_touch_the_fields_of_a_row_they_let_through(dron1):
                      record={**ROW, "status": "closed"}).allowed
 
 
-def test_admin_access_mode_and_owner_fallback_still_grant_every_field(dron1):
+def test_admin_and_access_mode_still_grant_every_field_and_the_owner_fallback_is_gone(dron1):
     admin = PermissionSubject(user_id="ada", roles=("admin",))
     assert _read(_policy(EVERYONE_TITLE), admin, record=ROW).fields is None
     assert _read(_policy(EVERYONE_TITLE, access_mode="public"), SUPPORT, record=ROW).fields is None
-    # A5 is not built: the owner fallback still grants when no rule does.
+    # A5: no implicit owner fallback under dron-1. An owner rule grants
+    # instead, with its own lists (tests/test_dron_owner_fallback.py).
     owner = PermissionSubject(user_id="olga")
-    decision = _read(_policy(SUPPORT_NOTES), owner, record=ROW)
-    assert decision.allowed and decision.fields is None
+    assert not _read(_policy(SUPPORT_NOTES), owner, record=ROW).allowed
+    own = PermissionRule.allow("owner", ["read"], collection="tickets", fields=["id", "title"])
+    assert _read(_policy(SUPPORT_NOTES, own), owner, record=ROW).fields == frozenset({"id", "title"})
 
 
 # --- A3: a deny-list against an allow-list ----------------------------------------------
@@ -312,7 +314,6 @@ SCHEMA = {
 
 
 def _load_as_dron_1(monkeypatch):
-    monkeypatch.setattr(object_permissions, "_COMBINING_PREVIEW", frozenset({DRON_1}))
     stored = object_permission_store.load_policy
 
     def as_dron_1(*args, **kwargs):
@@ -323,9 +324,9 @@ def _load_as_dron_1(monkeypatch):
 
 @pytest.fixture(params=["legacy", DRON_1])
 def box(request, tmp_path, monkeypatch):
-    """A box whose stored policy is legacy (a dron-1 file cannot be saved or
-    read); for the dron-1 run each load is handed back as a dron-1 policy
-    object, which only the preview lets the engine decide."""
+    """A box whose stored policy is legacy; for the dron-1 run each load is
+    handed back as a dron-1 policy object (one stored policy, both modes;
+    a stored dron-1 file is tests/test_dron_owner_fallback.py)."""
     data_dir = tmp_path / "data"
     write_records(data_dir, "tickets",
                   "id\towner_id\ttitle\tstatus\tnotes\tcost\tlevel\n"
@@ -559,46 +560,27 @@ def test_legacy_write_check_does_not_read_the_decisions(tmp_path):
         decisions=(decision,), base_dir=tmp_path) == []
 
 
-# --- dron-1 stays refused from a save and from a file ------------------------------------
+# --- dron-1 saves and loads (A5 built) -------------------------------------------------
 
-def test_the_preview_is_off_unless_a_test_turns_it_on():
-    assert object_permissions._COMBINING_PREVIEW == frozenset()
-    assert DRON_1 not in object_permissions.COMBINING_AVAILABLE
-    with pytest.raises(ValueError, match="not available on this server yet"):
-        _read(_policy(EVERYONE_TITLE), SUPPORT, record=ROW)
-
-
-def test_only_the_engine_reads_the_preview_switch():
-    """No route, setting or loader may turn dron-1 on: the switch is named
-    nowhere outside object_permissions (and tests)."""
-    readers = sorted(
-        str(path.relative_to(ROOT)) for path in ROOT.rglob("*.py")
-        if "_COMBINING_PREVIEW" in path.read_text(encoding="utf-8", errors="replace")
-        and path.relative_to(ROOT).parts[0] not in ("tests", ".git")
-        and not path.relative_to(ROOT).parts[0].startswith(".venv"))
-    assert readers == ["object_permissions.py"]
+def test_dron_1_is_decided_without_a_switch_and_the_preview_switch_is_gone():
+    assert DRON_1 in object_permissions.COMBINING_AVAILABLE
+    assert not hasattr(object_permissions, "_COMBINING_PREVIEW")
+    assert _read(_policy(EVERYONE_TITLE), SUPPORT, record=ROW).fields == frozenset({"id", "title"})
 
 
-def test_with_the_preview_on_a_save_naming_dron_1_is_still_refused(dron1, tmp_path):
-    with pytest.raises(object_permissions.PolicyDeclarationError, match="not available on this server yet"):
-        object_permission_store.replace_policy({**POLICY, "combining": DRON_1}, tmp_path)
-    assert not object_permission_store.policy_path(tmp_path).exists()
-
-
-def test_with_the_preview_on_a_stored_dron_1_file_still_fails_closed(dron1, tmp_path, monkeypatch):
+def test_a_stored_dron_1_file_loads_and_is_decided_as_dron_1(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
-    write_records(data_dir, "tickets", "id\towner_id\ttitle\nt1\tolga\tPrinter\n")
+    write_records(data_dir, "tickets", "id\towner_id\ttitle\tstatus\tnotes\nt1\tolga\tPrinter\topen\tN\n")
     path = object_permission_store.policy_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({**POLICY, "combining": DRON_1}))
-    with pytest.raises(ValueError, match="not available on this server yet"):
-        object_permission_store.load_policy(data_dir)
+    assert object_permission_store.load_policy(data_dir).combining == DRON_1
     monkeypatch.setenv("DBBASIC_DATA_DIR", str(data_dir))
     monkeypatch.setenv(object_server.PERMISSION_ENFORCEMENT_ENV, "true")
     monkeypatch.setenv(object_server.PERMISSION_TRUST_HEADERS_ENV, "true")
     enable_admin_token(monkeypatch)
-    status, _, body = request("/collections/tickets/records", headers=_as("sam", "support"))
-    assert (status, body.get("code")) == (503, "permission_policy_unavailable")
+    status, _, body = request("/collections/tickets/records/t1", headers=_as("sam", "support"))
+    assert status == 200 and set(body["record"]) == {"id", "title", "status", "notes"}
 
 
 # --- a field granted only on some rows (the review's cross-rule probe) -------------------
@@ -681,30 +663,31 @@ def test_search_does_not_match_a_field_hidden_on_that_row(probe, term, dron_1_id
 
 _ADMIN = PermissionSubject(user_id="ada", roles=("admin",))
 MODE_READERS = {
-    "schema level (a field with permissions)": lambda tmp: object_field_permissions.field_access(
-        {"name": "f", "permissions": {"owner": "edit"}}, subject=SUPPORT, policy=_policy(SUPPORT_NOTES),
-        record=ROW),
-    "schema level (a field without)": lambda tmp: object_field_permissions.field_access(
-        {"name": "f"}, subject=SUPPORT, policy=_policy(SUPPORT_NOTES), record=ROW),
-    "write check": lambda tmp: object_field_permissions.denied_write_fields(
-        "tickets", ["title"], subject=SUPPORT, policy=_policy(SUPPORT_NOTES), base_dir=tmp),
-    "on_behalf, even for an admin": lambda tmp: object_permissions.check_create_on_behalf(
-        _ADMIN, policy=_policy(SUPPORT_NOTES), collection="tickets", record=ROW),
-    "every row whole, even for an admin": lambda tmp: object_permissions.subject_reads_every_row(
-        _ADMIN, "tickets", policy=_policy(SUPPORT_NOTES)),
-    "the engine, even for an admin": lambda tmp: object_permissions.check_permission(
-        _ADMIN, "read", policy=_policy(SUPPORT_NOTES), collection="tickets"),
+    "schema level (a field with permissions)": lambda tmp, mode: object_field_permissions.field_access(
+        {"name": "f", "permissions": {"owner": "edit"}}, subject=SUPPORT,
+        policy=_policy(SUPPORT_NOTES, combining=mode), record=ROW),
+    "schema level (a field without)": lambda tmp, mode: object_field_permissions.field_access(
+        {"name": "f"}, subject=SUPPORT, policy=_policy(SUPPORT_NOTES, combining=mode), record=ROW),
+    "write check": lambda tmp, mode: object_field_permissions.denied_write_fields(
+        "tickets", ["title"], subject=SUPPORT, policy=_policy(SUPPORT_NOTES, combining=mode), base_dir=tmp),
+    "on_behalf, even for an admin": lambda tmp, mode: object_permissions.check_create_on_behalf(
+        _ADMIN, policy=_policy(SUPPORT_NOTES, combining=mode), collection="tickets", record=ROW),
+    "every row whole, even for an admin": lambda tmp, mode: object_permissions.subject_reads_every_row(
+        _ADMIN, "tickets", policy=_policy(SUPPORT_NOTES, combining=mode)),
+    "the engine, even for an admin": lambda tmp, mode: object_permissions.check_permission(
+        _ADMIN, "read", policy=_policy(SUPPORT_NOTES, combining=mode), collection="tickets"),
 }
 
 
 @pytest.mark.parametrize("reader", MODE_READERS.values(), ids=MODE_READERS.keys())
-def test_each_place_that_acts_on_the_mode_refuses_dron_1_without_the_preview(reader, tmp_path):
+def test_each_place_that_acts_on_the_mode_refuses_a_mode_it_does_not_know(reader, tmp_path):
     """Defence in depth: only policy_from_dict stands between a file and the
-    engine, so a dron-1 policy object built some other way must be refused
-    by every reader of the mode, not decided by some and refused by others
-    (object_permissions.decides_dron_1)."""
-    with pytest.raises(ValueError, match="not available on this server yet"):
-        reader(tmp_path)
+    engine, so a policy object naming a mode this server does not decide,
+    built some other way, must be refused by every reader of the mode, not
+    decided by some and refused by others (object_permissions.decides_dron_1)."""
+    with pytest.raises(ValueError, match="must be one of"):
+        reader(tmp_path, "dron-2")
+    reader(tmp_path, DRON_1)                       # dron-1 is decided by each of them
 
 
 def test_decides_dron_1_is_false_for_legacy_and_refuses_an_unknown_mode():
@@ -740,6 +723,7 @@ def test_a_restore_switching_to_dron_1_names_the_rules_whose_lists_start_limitin
     diff = object_policy_diff.compute_policy_diff(as_dict(rules), as_dict(rules, DRON_1))
     [change] = diff["changes"]
     assert (change["kind"], change["effect"]) == ("combining", "loosens")
+    assert "the owner fallback is removed" in change["text"]
     assert "2 allow rules with a field list will also refuse a create or update" in change["text"]
     assert len(change["write_limiting_rules"]) == 2
     assert all("registered" not in line for line in change["write_limiting_rules"])

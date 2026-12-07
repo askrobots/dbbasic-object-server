@@ -1368,6 +1368,59 @@ stored file, with `today` and `fix`), until the same save fixes or removes the
 rule. Non-serious findings never block a save. A policy the engine itself cannot read is refused with `400`
 and `error` only, as before.
 
+A save that changes how the rules combine (`"combining"`, `legacy` to
+`dron-1` or back; a policy without the key is `legacy`) is held until the
+operator confirms a report of what the switch changes (DRON decision A1). The
+first `PUT` writes nothing and answers `409`:
+
+```json
+{
+  "status": "error",
+  "code": "combining_switch_unconfirmed",
+  "error": "Saving this policy switches rule combining from legacy to dron-1: read the report and send it back confirmed (confirm_combining: combining_report_hash). ...",
+  "combining_report": {
+    "from": "legacy",
+    "to": "dron-1",
+    "owner_fallback": "removed",
+    "text": "Switching to dron-1: the owner fallback is removed, ...",
+    "losses": [
+      {"collection": "notes", "action": "update", "rows": 41, "owners": 9}
+    ],
+    "suggested_rules": [
+      {"effect": "allow", "principal": "owner", "actions": ["update"], "collection": "notes",
+       "reason": "owners keep what the legacy owner fallback gave them on their own rows"}
+    ],
+    "truncated": [],
+    "checks": 1230,
+    "judged_with": "Each owner is judged with the roles the policy file gives them, ...",
+    "write_limiting_rules": ["allow role:support read,update on collection tickets (fields status)"]
+  },
+  "combining_report_hash": "sha256:..."
+}
+```
+
+`losses` lists, per collection and action (`read`, `update`, `delete`), the
+rows on the box whose owner may do it today and may not under `dron-1` with
+the rules being saved, and how many owners that is: every grant the owner
+fallback makes that no rule replaces. `suggested_rules` proposes the `owner`
+rule per collection that would give them back (a package that refuses its
+owners on purpose wants none). A collection is read up to 2,000 rows
+(`truncated` names any cut short). `write_limiting_rules` names the allow
+rules whose field lists start bounding writes (docs/permissions-model.md).
+For a switch back to `legacy` the report says `"owner_fallback": "restored"`
+and carries only `from`, `to` and `text`.
+
+To switch, send the same policy again with the hash beside it, not inside it:
+
+```json
+{"policy": {"...": "...", "combining": "dron-1"}, "confirm_combining": "sha256:..."}
+```
+
+A hash that is not the current report's (rows or rules changed since, or a
+typo) is refused with the same `409` and a fresh report. A save that keeps the
+mode asks nothing. Editing the file by hand skips the question: a stored
+`dron-1` file is read as written.
+
 The stored file is read as it always was, mistakes included; they are
 reported, not refused: `policy.findings` in `GET /permissions/status`,
 `findings` in `GET /permissions/unshipped`, and an `/admin/status` alert. A
@@ -1638,7 +1691,7 @@ caller, asking about anyone including themselves, gets the gate's `401`
 (`403` when no admin token is configured). The route writes nothing and runs
 no hook or handler. It answers with enforcement off too, and `enforcement`
 says the decision is what the policy would decide. A policy that cannot be
-read, or a stored `"combining": "dron-1"` policy, is `503`
+read (one naming a `combining` mode the server does not know included) is `503`
 `permission_policy_unavailable` with `error_detail`, as other admin reads that
 need the policy answer. `GET` is `405`. There is no MCP tool for it: the MCP
 catalog has no permission tools.
@@ -5370,7 +5423,9 @@ audit rows for this object (of the 1000 kept per owner) (`timestamp`, `event` of
 `operator`.
 
 With permission enforcement on, each of the three also passes the policy
-under the action `share` (the owner fallback allows the owner).
+under the action `share` (the owner fallback allows the owner; under
+`"combining": "dron-1"` there is no fallback, and an `owner` rule naming no
+resource, or one naming the object, is what allows them).
 
 What a share opens: `GET` / `POST` / `PUT` / `DELETE /objects/{object_id}`
 for the methods it names, with no `?source` / `?state` / `?logs` /

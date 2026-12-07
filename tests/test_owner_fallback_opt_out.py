@@ -38,6 +38,7 @@ in-process writers never ask.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -298,29 +299,79 @@ OPTED_OUT = {
     "wallets": ("app-billing", {"delete"}),
 }
 
-# Collections where the fallback is still the only thing granting an owner
-# update or delete, and the package's text does not say whether that is
-# meant. Left as they are, listed so that the list is a decision somebody
-# made rather than an accident: (collection, action, owner key).
-UNDECIDED = {
-    # Role-managed registries: the "owner" is whichever manager created the row.
-    ("attention_sources", "update", "owner_id"), ("attention_sources", "delete", "owner_id"),
-    ("billing_plans", "update", "owner_id"), ("billing_plans", "delete", "owner_id"),
-    ("nav_entries", "update", "owner_id"), ("nav_entries", "delete", "owner_id"),
-    ("rate_cards", "update", "owner_id"), ("rate_cards", "delete", "owner_id"),
-    # No rules shipped at all; app-shop writes these through its own actions.
-    ("cart_items", "update", "owner_id"), ("cart_items", "delete", "owner_id"),
-    ("carts", "update", "owner_id"), ("carts", "delete", "owner_id"),
-    # The rule grants create/read/update and is silent about delete.
-    ("expenses", "delete", "owner_id"), ("scans", "delete", "owner_id"),
-    # A post may be created and read; whether its author may edit or retract it is unsaid.
-    ("feed_posts", "update", "owner_id"), ("feed_posts", "delete", "owner_id"),
-    ("shell_commands", "update", "owner_id"),
-    # A grantee removing their own grant (leaving a project). The one case the
-    # record API serves on a stock install: the delete rule for project owners
-    # lets every signed-in user past the collection-level question.
-    ("project_access", "delete", "user_id"),
+# Collections where, under legacy, the fallback is still the only thing
+# granting an owner update or delete, and the package's text does not say
+# whether that is meant: (collection, action, owner key). These were the 18
+# UNDECIDED pairs. DRON A5 (owner decision, 2026-12-06: "under dron-1, no
+# implicit owner fallback ... decide the 18 UNDECIDED pairs") decides them
+# for dron-1, each the way that gives less access unless that breaks a
+# stock package's working flow; none does, so every answer is REFUSED
+# under dron-1, with the reason. Legacy is unchanged: the fallback still
+# grants every one of them there (the tripwire below), and adding an
+# opt-out for them would change a stock box's answers, which A5 is not.
+# A package that wants its owners to keep one ships an `owner` rule for it.
+REFUSED = "refused under dron-1"
+FALLBACK_ONLY = {
+    # Role-managed registries: the "owner" is whichever manager (or the
+    # installer) created the row. role:manager's update rule is what lets an
+    # operator mute or hide an entry; a former manager keeping edit and
+    # delete on the rows they happened to create is the fallback, not a
+    # decision. Nothing in app-nav, app-billing or app-timers writes these
+    # through the engine: the installer and the role rules do.
+    ("attention_sources", "update", "owner_id"):
+        (REFUSED, "role:manager's update rule decides; the creator is not special"),
+    ("attention_sources", "delete", "owner_id"):
+        (REFUSED, "the installer registers and retires sources; no rule deletes one"),
+    ("billing_plans", "update", "owner_id"):
+        (REFUSED, "the price book is role:admin's (its rule); the creator is not special"),
+    ("billing_plans", "delete", "owner_id"):
+        (REFUSED, "plans are cited by subscriptions; only role:admin deletes"),
+    ("nav_entries", "update", "owner_id"):
+        (REFUSED, "role:manager's update rule decides; the creator is not special"),
+    ("nav_entries", "delete", "owner_id"):
+        (REFUSED, "the installer registers and retires entries; no rule deletes one"),
+    ("rate_cards", "update", "owner_id"):
+        (REFUSED, "setting a price is role:manager's (its rule); a former manager keeps nothing"),
+    ("rate_cards", "delete", "owner_id"):
+        (REFUSED, "rates are cited by time logs; no rule deletes one"),
+    # No rules shipped at all: app-shop changes carts and their items in its
+    # own actions (cart.py, checkout.py), which write in process and ask only
+    # the require fences (Access.fenced / row_check), never the fallback, and
+    # the record API never served them (no rule, so the collection-level 403).
+    ("cart_items", "update", "owner_id"):
+        (REFUSED, "app-shop's cart action changes items in process; nothing else should"),
+    ("cart_items", "delete", "owner_id"):
+        (REFUSED, "app-shop's cart action removes items in process; nothing else should"),
+    ("carts", "update", "owner_id"):
+        (REFUSED, "app-shop's actions change a cart (with expected_rev); nothing else should"),
+    ("carts", "delete", "owner_id"):
+        (REFUSED, "a cart is checked out or abandoned through app-shop, never deleted by its owner"),
+    # The rule grants create/read/update and is silent about delete. A
+    # submitted expense and the scan it cites are the evidence finance and
+    # the year-end file trace back to; no flow deletes either.
+    ("expenses", "delete", "owner_id"):
+        (REFUSED, "spending is evidence once recorded; no stock flow deletes an expense"),
+    ("scans", "delete", "owner_id"):
+        (REFUSED, "a scan is the receipt an expense cites; no stock flow deletes one"),
+    # A post may be created and read; the feed is the record of who said
+    # what (claims and releases are new posts, not edits).
+    ("feed_posts", "update", "owner_id"):
+        (REFUSED, "the coordination feed is append-only: a correction is a new post"),
+    ("feed_posts", "delete", "owner_id"):
+        (REFUSED, "the coordination feed is append-only: a retraction is a new post"),
+    ("shell_commands", "update", "owner_id"):
+        (REFUSED, "a history entry records what was run; its owner may delete it (its rule), not rewrite it"),
+    # A grantee removing their own grant (leaving a project). The one case
+    # the record API served on a stock install, through the project owners'
+    # delete rule letting every signed-in user past the collection-level
+    # question; no package offers it as a flow. Revoking is the project
+    # owner's (their rule).
+    ("project_access", "delete", "user_id"):
+        (REFUSED, "a grant is revoked by its project's owner; no stock flow lets a grantee leave"),
 }
+# The 18 pairs as they were listed before A5, so the decision above is seen
+# to cover exactly them and nothing else.
+UNDECIDED = set(FALLBACK_ONLY)
 
 
 def _fallback_only_owner_writes(rules, schemas):
@@ -384,9 +435,35 @@ def test_every_owner_write_the_fallback_alone_grants_is_a_recorded_decision():
     checks through object_access see it; so does the record API once any
     other rule for the action exists). Decide: ship an `owner_fallback`
     deny for it (and add it to OPTED_OUT), grant it explicitly, or add it to
-    UNDECIDED with a reason."""
+    FALLBACK_ONLY with its dron-1 answer and the reason."""
     rules, schemas = _shipped()
     assert _fallback_only_owner_writes(rules, schemas) == UNDECIDED
+    assert len(UNDECIDED) == 18
+
+
+@pytest.mark.parametrize("pair", sorted(FALLBACK_ONLY), ids=lambda p: f"{p[0]}-{p[1]}")
+def test_each_decided_pair_is_refused_to_the_owner_under_dron_1_and_unchanged_under_legacy(pair):
+    """DRON A5, one test per pair: on a full install decided under dron-1,
+    the owner of the row may not do it; under legacy the fallback still
+    lets them (legacy is byte-for-byte what it was)."""
+    collection, action, key = pair
+    answer, why = FALLBACK_ONLY[pair]
+    assert answer == REFUSED and why
+    rules, schemas = _shipped()
+    fields = [field.get("name") for field in schemas[collection][1].get("fields", [])]
+    row = {name: "__matches_no_filter__" for name in fields}
+    row.update({k: "someone-else" for k in permissions.OWNER_KEYS if k in fields})
+    row[key] = "u1"
+    me = permissions.PermissionSubject(user_id="u1")
+    legacy = _full_policy(rules)
+    assert permissions.check_permission(me, action, policy=legacy, collection=collection,
+                                        record=row).reason == "record owner"
+    dron_1 = dataclasses.replace(legacy, combining=permissions.COMBINING_DRON_1)
+    evaluation = permissions.evaluate_permission(me, action, policy=dron_1, collection=collection, record=row)
+    assert not evaluation.decision.allowed
+    assert evaluation.trace.decided_by == "access_mode"
+    fallback = next(step for step in evaluation.trace.steps if step.step == "owner_fallback")
+    assert "legacy would have allowed it (record owner)" in fallback.detail
 
 
 @pytest.mark.parametrize("collection", sorted(OPTED_OUT))

@@ -263,9 +263,36 @@ def _serious_mistakes_as_stored(
     return found, ignored_keys
 
 
+class CombiningSwitchUnconfirmed(ValueError):
+    """A save would change how the policy's rules combine and does not carry
+    the hash of the report that says what changes (DRON A1: "the operator
+    confirms a report before switching"). Nothing was written.
+
+    ``report`` is object_policy_diff.combining_switch_report's, ``report_hash``
+    the digest to send back (``confirm_combining``), ``presented`` what the
+    save sent, if anything."""
+
+    def __init__(self, report: dict[str, Any], report_hash: str, presented: Any) -> None:
+        import object_policy_diff
+
+        self.report = report
+        self.report_hash = report_hash
+        self.presented = presented
+        if presented is None:
+            lead = (f"Saving this policy switches rule combining from {report['from']} to "
+                    f"{report['to']}: read the report and send it back confirmed "
+                    "(confirm_combining: combining_report_hash)")
+        else:
+            lead = ("The combining switch was not confirmed: the report changed since it was shown "
+                    "(other rows, another policy) or the hash is not its hash; read it again")
+        super().__init__(f"{lead}. {object_policy_diff.format_combining_report(report)}")
+
+
 def replace_policy(
     payload: dict[str, Any],
     base_dir: Path | str = DEFAULT_DATA_DIR,
+    *,
+    confirm_combining: str | None = None,
 ) -> object_permissions.PermissionPolicy:
     """Validate and persist a policy an operator wrote (PUT /permissions/
     policy, the starter policy).
@@ -280,6 +307,12 @@ def replace_policy(
     than written) and the save would write that rule back in its widened
     form: then it raises WidenedRuleKeptError (also a ValueError, 400) until
     the same save fixes or removes it (object_permissions.widened_findings_kept).
+
+    A save that changes the policy's ``combining`` mode (either way) raises
+    CombiningSwitchUnconfirmed, with the report of what changes
+    (object_policy_diff.combining_switch_report: for a switch to dron-1,
+    what each owner loses, per collection and action, on the box's rows),
+    until ``confirm_combining`` is that report's hash.
     """
     stored = read_stored_payload(base_dir)
     stored_rules = stored.get("rules") if isinstance(stored, dict) else None
@@ -292,6 +325,13 @@ def replace_policy(
     kept = object_permissions.widened_findings_kept(stored, payload) if stored is not None else []
     if kept:
         raise object_permissions.WidenedRuleKeptError(kept)
+    import object_policy_diff  # here: object_policy_diff imports this module
+
+    report = object_policy_diff.combining_switch_report(stored, policy, base_dir)
+    if report is not None:
+        report_hash = object_policy_diff.combining_report_hash(report)
+        if confirm_combining != report_hash:
+            raise CombiningSwitchUnconfirmed(report, report_hash, confirm_combining)
     save_policy(policy, base_dir=base_dir, keep_stored_mistakes=False)
     return policy
 

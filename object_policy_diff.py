@@ -30,6 +30,8 @@ from __future__ import annotations
 import hashlib
 import json
 import tarfile
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -100,6 +102,13 @@ def restore_policy_diff(
     current_fields = _field_permissions(live_schemas_raw, where="live")
     snapshot_fields = _field_permissions(snapshot_schemas_raw, where="snapshot")
     diff = compute_policy_diff(current, snapshot, current_fields, snapshot_fields)
+    for change in diff["changes"]:
+        if change["kind"] == "combining" and change["after"] == object_permissions.COMBINING_DRON_1:
+            # What owners lose (combining_switch_report), measured on the
+            # live rows with the snapshot's rules: the same report a PUT
+            # switching the mode is confirmed against.
+            change["owners_lose"] = owner_fallback_losses(
+                object_permissions.policy_from_dict(snapshot), data_dir)
     # A restore puts a stored file back; it is not refused for DRON mistakes
     # (a box reads its own files as it always did), but the preview says
     # which the restored file holds and what the engine will do with each,
@@ -234,12 +243,16 @@ def compute_policy_diff(
 
     # How the rules combine (object_permissions.combining_mode). Every change
     # of mode counts as loosening, whichever way it goes: a mode decides how
-    # every rule is read, so no direction can be proven only to narrow (the
-    # planned dron-1 both widens field lists and removes the owner fallback).
+    # every rule is read, so no direction can be proven only to narrow
+    # (dron-1 both widens field lists and removes the owner fallback, and
+    # going back to legacy gives the fallback back).
     before_mode = current.get("combining") or object_permissions.COMBINING_LEGACY
     after_mode = snapshot.get("combining") or object_permissions.COMBINING_LEGACY
     if before_mode != after_mode:
         text = f"rule combining {before_mode} -> {after_mode} (changes how every rule is read)"
+        text += ("; the owner fallback is removed: owners keep only what a rule grants"
+                 if after_mode == object_permissions.COMBINING_DRON_1
+                 else "; the owner fallback returns")
         extra: dict[str, Any] = {}
         if after_mode == object_permissions.COMBINING_DRON_1:
             # Under dron-1 an allow's field lists also bound the keys a
@@ -564,3 +577,183 @@ def _format_findings(findings: Sequence[Mapping[str, Any]]) -> list[str]:
         mark = "!" if finding.get("serious") else "*"
         lines.append(f"  {mark} {object_permissions.finding_text(finding)}")
     return lines
+
+
+# --- switching how the rules combine (DRON A1 + A5) ------------------------------
+#
+# THE PROBLEM. dron-1 takes the owner fallback away (A5): whoever a row's
+# owner_id, user_id or created_by names stops getting read, update and
+# delete from the engine's last step, and keeps only what a rule grants.
+# The owner's decision A1 is that "the operator confirms a report before
+# switching". A restore that changes the mode was already a loosening that
+# needs a confirmed hash (compute_policy_diff, "combining"); a PUT of the
+# policy could switch with nothing shown at all.
+#
+# THE ANSWER. combining_switch_report says, for a switch either way, what
+# changes; for a switch to dron-1 it names what each owner LOSES, per
+# collection and action, measured on the box's own rows: a row is counted
+# when its owner may do the action under legacy and may not under dron-1
+# with the same rules. Nothing else differs between the two for a row
+# (field lists change what is shown, not whether), so every such row is a
+# grant the fallback made and no rule replaces. object_permission_store.
+# replace_policy refuses the switch until the save carries this report's
+# hash (combining_report_hash), as a restore carries its diff's.
+#
+# WHAT IT CANNOT SEE, said in the report: each owner is judged with the
+# roles the policy file gives them, not roles a sign-in adds (which could
+# only grant or deny the same either way, so a loss may be over-counted,
+# never missed, on the rows read); a collection is read up to
+# COMBINING_REPORT_ROW_LIMIT rows; and user objects (u_<id>_...) are not
+# counted -- their owners lose the fallback's grant on them too, which an
+# `owner` rule naming no resource, for the object-only actions, gives back
+# (docs/permissions-model.md, "no implicit owner fallback").
+
+COMBINING_REPORT_ROW_LIMIT = 2000
+_LOSS_ACTIONS = (object_permissions.READ, object_permissions.UPDATE, object_permissions.DELETE)
+
+
+def owner_fallback_losses(
+    policy: object_permissions.PermissionPolicy,
+    data_dir: Path | str,
+    *,
+    row_limit: int = COMBINING_REPORT_ROW_LIMIT,
+) -> dict[str, Any]:
+    """What owners lose if ``policy``'s rules are decided under dron-1
+    rather than legacy, on the rows ``data_dir`` holds now.
+
+    ``losses``: one entry per (collection, action) with the number of rows
+    and of distinct owners losing it. ``suggested_rules``: per collection,
+    the `owner` rule that would give the lost actions back (a proposal: a
+    package that refuses its owners on purpose wants none). ``truncated``:
+    collections read only up to ``row_limit`` rows."""
+    import object_records  # here, not at import: object_records is heavy, and only this reads rows
+
+    legacy = replace(policy, combining=None)
+    dron_1 = replace(policy, combining=object_permissions.COMBINING_DRON_1)
+    now = datetime.now(timezone.utc)
+    losses: list[dict[str, Any]] = []
+    truncated: list[str] = []
+    checked = 0
+    schemas_dir = Path(data_dir) / "schemas"
+    names = sorted(path.stem for path in schemas_dir.glob("*.json")) if schemas_dir.is_dir() else []
+    for name in names:
+        try:
+            schema = json.loads((schemas_dir / f"{name}.json").read_text())
+            fields = {f.get("name") for f in schema.get("fields", []) if isinstance(f, Mapping)}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not fields & set(object_permissions.OWNER_KEYS):
+            continue
+        try:
+            rows = object_records.read_collection_records(name, base_dir=data_dir)
+        except Exception:  # noqa: BLE001 - no rows yet, or unreadable: nothing to count
+            continue
+        if len(rows) > row_limit:
+            truncated.append(name)
+            rows = rows[:row_limit]
+        lost: dict[str, tuple[int, set[str]]] = {}
+        for row in rows:
+            owners = {str(row[key]) for key in object_permissions.OWNER_KEYS if row.get(key)}
+            for user_id in sorted(owners):
+                subject = object_permissions.PermissionSubject(user_id=user_id)
+                for action in _LOSS_ACTIONS:
+                    checked += 1
+                    if not object_permissions.check_permission(
+                            subject, action, policy=legacy, collection=name, record=row, now=now).allowed:
+                        continue
+                    if object_permissions.check_permission(
+                            subject, action, policy=dron_1, collection=name, record=row, now=now).allowed:
+                        continue
+                    count, who = lost.get(action, (0, set()))
+                    who.add(user_id)
+                    lost[action] = (count + 1, who)
+        for action in _LOSS_ACTIONS:
+            if action in lost:
+                losses.append({"collection": name, "action": action,
+                               "rows": lost[action][0], "owners": len(lost[action][1])})
+    suggested: dict[str, list[str]] = {}
+    for loss in losses:
+        suggested.setdefault(loss["collection"], []).append(loss["action"])
+    return {
+        "losses": losses,
+        "suggested_rules": [
+            {"effect": "allow", "principal": "owner", "actions": actions, "collection": collection,
+             "reason": "owners keep what the legacy owner fallback gave them on their own rows"}
+            for collection, actions in sorted(suggested.items())
+        ],
+        "truncated": truncated,
+        "checks": checked,
+    }
+
+
+_TO_DRON_1_TEXT = (
+    "Switching to dron-1: the owner fallback is removed, so an owner gets only what a rule grants "
+    "(an `owner` rule, or a rule filtered on an owner key); allow rules' field lists combine by union "
+    "and also bound the keys a create or update may send; a schema field's level is the highest "
+    "matching one unless one says hidden. `losses` names, per collection and action, the rows whose "
+    "owners may do it today and may not after the switch.")
+_TO_LEGACY_TEXT = (
+    "Switching to legacy: the owner fallback returns, so whoever a row's owner_id, user_id or "
+    "created_by names may read, update and delete it (and act on their own u_<id>_ objects) "
+    "whenever no rule matches and no owner_fallback deny switches it off; the first matching allow's "
+    "field lists are the decision's again; a schema field's level is the most restrictive matching one.")
+_JUDGED_WITH = (
+    "Each owner is judged with the roles the policy file gives them, not roles a sign-in adds, so a "
+    "loss may be over-counted, never missed, on the rows read. User objects (u_<id>_...) are not "
+    "counted: their owners lose the fallback's grant on them too; an `owner` rule naming no resource "
+    "for the object actions (execute, source, state, logs, files, versions, share) gives those back.")
+
+
+def combining_switch_report(
+    stored_payload: Any,
+    incoming: object_permissions.PermissionPolicy,
+    data_dir: Path | str,
+) -> dict[str, Any] | None:
+    """The report an operator confirms before a save changes the policy's
+    combining mode, or None when the mode does not change.
+
+    ``stored_payload`` is the policy file as JSON (None when there is none
+    or it cannot be read: the default policy, legacy). A stored mode this
+    server does not know reads as legacy here; such a file is unreadable
+    anyway (503) until a save replaces it."""
+    stored_mode = stored_payload.get("combining") if isinstance(stored_payload, Mapping) else None
+    before = stored_mode if stored_mode in object_permissions.COMBINING_MODES else object_permissions.COMBINING_LEGACY
+    after = object_permissions.combining_mode(incoming)
+    if before == after:
+        return None
+    report: dict[str, Any] = {"from": before, "to": after}
+    if after == object_permissions.COMBINING_DRON_1:
+        report["owner_fallback"] = "removed"
+        report["text"] = _TO_DRON_1_TEXT
+        report.update(owner_fallback_losses(incoming, data_dir))
+        report["judged_with"] = _JUDGED_WITH
+        report["write_limiting_rules"] = [
+            describe_rule(rule) for rule in object_permissions.policy_to_dict(incoming)["rules"]
+            if _limits_write_keys_under_dron_1(rule)]
+    else:
+        report["owner_fallback"] = "restored"
+        report["text"] = _TO_LEGACY_TEXT
+    return report
+
+
+def combining_report_hash(report: Mapping[str, Any]) -> str:
+    """The digest a save sends back to confirm ``report`` (sha256 over its
+    canonical JSON): a report that changed since it was shown -- new rows,
+    another policy -- has another digest, and the save is refused again."""
+    payload = json.dumps(report, sort_keys=True, separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def format_combining_report(report: Mapping[str, Any]) -> str:
+    """The report as text for a terminal or an error message."""
+    lines = [f"Rule combining {report['from']} -> {report['to']}. {report['text']}"]
+    for loss in report.get("losses") or []:
+        lines.append(f"  - {loss['collection']}: {loss['action']} lost on {loss['rows']} row(s) "
+                     f"of {loss['owners']} owner(s)")
+    if report.get("truncated"):
+        lines.append(f"  (read up to {COMBINING_REPORT_ROW_LIMIT} rows of: {', '.join(report['truncated'])})")
+    for rule in report.get("write_limiting_rules") or []:
+        lines.append(f"  * will also limit writes: {rule}")
+    if report.get("judged_with"):
+        lines.append(report["judged_with"])
+    return "\n".join(lines)

@@ -361,11 +361,9 @@ def test_with_enforcement_off_it_says_what_the_policy_would_decide(box, monkeypa
     assert off["trace"] == enforced["trace"]
 
 
-def test_dron_1_field_levels_take_hidden_first_then_the_highest(monkeypatch):
-    """A stored dron-1 policy is refused (below); the field half is decided
-    through the engine's test switch, on a policy built in code."""
-    monkeypatch.setattr(object_permissions, "_COMBINING_PREVIEW",
-                        frozenset({object_permissions.COMBINING_DRON_1}))
+def test_dron_1_field_levels_take_hidden_first_then_the_highest():
+    """On a policy built in code; a stored dron-1 policy through the route is
+    tests/test_dron_owner_fallback.py."""
     policy = PermissionPolicy(access_mode="role_based", combining=object_permissions.COMBINING_DRON_1,
                               rules=(PermissionRule.allow("registered", ["read"], collection="c",
                                                           fields=["a"]),
@@ -490,7 +488,7 @@ def _policy_file(data_dir):
 
 @pytest.mark.parametrize("contents, detail", [
     ("{ broken", "invalid"),
-    (json.dumps({**POLICY, "combining": "dron-1"}), "dron-1"),
+    (json.dumps({**POLICY, "combining": "dron-2"}), "combining must be one of"),
 ])
 def test_an_unreadable_policy_answers_503_with_detail_for_the_admin_only(box, contents, detail):
     _policy_file(box).write_text(contents)
@@ -589,8 +587,8 @@ def test_the_answer_always_equals_check_permission_over_random_policies(box):
 
 def test_explain_equals_check_permission_on_the_engine_grid():
     """The same property without HTTP, over many more cases: explain's
-    decision is check_permission's for every random policy, including the
-    dron-1 preview where field lists combine."""
+    decision is check_permission's for every random policy, under legacy
+    and under dron-1 (field lists combine, no owner fallback)."""
     rng = random.Random(7)
     cases = 0
     for _ in range(300):
@@ -599,7 +597,7 @@ def test_explain_equals_check_permission_on_the_engine_grid():
             raw = _random_rule(rng)
             rules.append(object_permissions.rule_from_dict(raw))
         policy = PermissionPolicy(access_mode=rng.choice(["role_based", "private", "registered"]),
-                                  rules=tuple(rules))
+                                  rules=tuple(rules), combining=rng.choice([None, "dron-1"]))
         for _ in range(20):
             subject = object_permissions.subject_from_dict(_random_subject(rng))
             action = rng.choice(["read", "update", "delete", "create"])

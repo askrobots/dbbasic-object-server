@@ -43,7 +43,7 @@ def _policy(*rules, combining=None):
     return PermissionPolicy(access_mode="role_based", rules=tuple(rules), combining=combining)
 
 
-MODES = [None]
+MODES = [None, "dron-1"]
 
 
 # =============================================================================

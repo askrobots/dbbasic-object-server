@@ -1691,29 +1691,44 @@ Not covered, and why:
 
 ### How the rules combine: `combining`
 
-A policy may say how its rules combine, `"combining": "legacy"`. `legacy` is
-the order above, and a policy without the key is `legacy`, so a box changes
-nothing on upgrade. `dron-1` (field lists combined by union, the highest
-schema field level unless one says `hidden`, no implicit owner fallback) is
-the planned alternative and is not available: its field half is built
-(below), its owner-fallback half is not, and saving it is refused with a 400
-that names the key and says so, and a stored file that says it cannot be read
-(non-admin requests get 503) rather than being decided as `legacy`, which
-would tell the operator they had switched when nothing had changed. The mode
-is reported by `GET /permissions/status` (`policy.combining`), in each
-collection's permission summary and in the trace. A package install or
-upgrade keeps the key, and a restore that changes it, either way, is flagged
-as a loosening that needs confirming. Require rules apply under every mode.
+A policy may say how its rules combine: `"combining": "legacy"` or
+`"combining": "dron-1"`. `legacy` is the order above, and a policy without
+the key is `legacy`, so a box changes nothing on upgrade. `dron-1` combines
+field lists by union and takes the highest schema field level unless one
+says `hidden` (below), and has no implicit owner fallback (the section after
+that). Any other value is refused at save with a 400 that names the key, and
+a stored file naming one cannot be read (non-admin requests get 503) rather
+than being decided as another mode. The mode is reported by `GET
+/permissions/status` (`policy.combining`), in each collection's permission
+summary and in the trace. A package install or upgrade keeps the key.
+
+**Switching is confirmed against a report** (owner decision A1). A `PUT
+/permissions/policy` that changes the mode, either way, writes nothing and
+answers 409 with `combining_report`: for a switch to `dron-1`, what each
+owner loses, per collection and action, counted on the box's own rows (a
+row whose owner may read, update or delete it under `legacy` and may not
+under `dron-1` with the rules being saved: exactly the grants the owner
+fallback makes that no rule replaces), an `owner` rule per collection that
+would give them back, and the allow rules whose field lists start bounding
+writes. The save goes through when it carries that report's hash as
+`confirm_combining`; a hash from before the rows or rules changed is
+refused with a fresh report. Each owner is judged with the roles the policy
+file gives them (roles a sign-in adds could only make the same answer under
+both modes, so a loss may be over-counted, never missed, on the rows read);
+a collection is read up to 2,000 rows; user objects are not counted. A
+restore that changes the mode, either way, is a loosening that needs
+confirming, and when it switches to `dron-1` its `combining` change carries
+the same losses (`owners_lose`). The request and answer are in
+[http-api-contract.md "Permissions Policy"](http-api-contract.md#permissions-policy).
+Require rules apply under every mode.
 
 #### `dron-1`: field lists and field levels (owner decisions A3, A4)
 
-The engine now decides the field half of `dron-1`. The mode is still
-refused at save and unreadable on disk, because A5 (no implicit owner
-fallback) is not built and a `dron-1` policy decided with the fallback
-would grant owners what it means to take away. Nothing on a box uses what
-follows yet; tests reach it through a switch in the engine
-(`object_permissions._COMBINING_PREVIEW`) that no file, setting or route
-can set.
+The field half of `dron-1`. (Until A5 was built the whole mode was refused
+at save and unreadable on disk, and tests reached this half through a
+test-only engine switch, `_COMBINING_PREVIEW`, now removed: a `dron-1`
+policy decided with the fallback would have granted owners what it means to
+take away.)
 
 **Rule field lists (A3).** Under `legacy` the FIRST matching allow's
 `fields` and `denied_fields` are the decision's, so which fields a person
@@ -1746,9 +1761,10 @@ row is allowed never depended on rule order, and A3 is about fields.
   refuses the row, and a require grants nothing and may not have `fields`
   or `denied_fields` (the save refuses them). Neither changes the fields of
   a row it lets through.
-- **The access mode, an admin role and the owner fallback** grant with no
-  field list (every field), as under `legacy`. Each is a step of its own:
-  when one decides, the allow rules are not consulted.
+- **The access mode and an admin role** grant with no field list (every
+  field), as under `legacy`. Each is a step of its own: when one decides,
+  the allow rules are not consulted. (The owner fallback, which also
+  granted every field, does not grant under `dron-1`: below.)
 - **Several roles**: every rule whose principal matches is in G, whichever
   role it names, so holding another role can only add fields, except by a
   deny-list.
@@ -1808,14 +1824,109 @@ check and the write check (`object_field_permissions.denied_write_fields`).
 The levels: `object_field_permissions._resolve_access`, under every read
 and write. `/ws` pushes carry no fields. Each of these asks
 `object_permissions.decides_dron_1` whether to apply `dron-1`, and it raises
-for a `dron-1` policy the server may not decide, so a policy object that got
-past the file check cannot be applied in one place and refused in another.
+for a mode the server does not know, so a policy object that got past the
+file check cannot be applied in one place and refused in another.
 
 **Trace.** `fields` and `denied_fields` are the combined lists. Under
 `dron-1` the trace also has `field_rules`, the ids of the rules in G in
 policy order (the first is the deciding rule), and the allow step's detail
 says how many rules' lists were combined; a `legacy` trace is unchanged.
 Schema levels are decided outside the engine and are not in the trace.
+
+#### `dron-1`: no implicit owner fallback (owner decision A5)
+
+Under `legacy` the engine's last step is the owner fallback ([The fallback
+applies after your rules](#the-fallback-applies-after-your-rules-not-instead-of-them)).
+Under `dron-1` there is no such step: **an owner gets what a rule grants
+and nothing else.** When no allow rule matches, the access mode's refusal
+stands, whoever owns the row.
+
+- **What gives it back** is a rule: an `owner` rule (`{"effect": "allow",
+  "principal": "owner", "actions": ["read", "update"], "collection":
+  "notes"}`), or a rule filtered on an owner key (`"row_filter":
+  {"owner_id": "$user_id"}`). Both work through the record API's
+  collection-level question ([Rules](#rules): an `owner` allow lets a
+  signed-in caller through it and each row decides).
+- **User objects.** The fallback also gave the owner of `u_<id>_...` every
+  owner action on it. Under `dron-1` the `owner` principal names that owner
+  too (under `legacy` it names a row's owner only, and the fallback grants
+  the object), so `{"effect": "allow", "principal": "owner", "actions":
+  ["execute", "source", "state", "logs", "files", "versions", "share"]}`
+  with no resource gives every user those on their own objects. Those
+  actions are asked only about objects. A rule naming no resource covers
+  every collection too, so adding `read`, `update` or `delete` to it would
+  give every owner those on their rows in every collection: the `legacy`
+  fallback back, without the opt-outs. For an object's `read`, `update` or
+  `delete` (its `PUT` and `DELETE` methods), name the object (`object_id`).
+  A deny for `owner` reaches the object owner the same way under `dron-1`.
+- **`private` access mode** is unchanged: it declares "objects are their
+  owners'" out loud, so it is the operator's rule, not the implicit
+  fallback.
+- **`owner_fallback` denies are inert**: there is nothing to switch off. An
+  owner is refused with or without one; an explicit grant beside one still
+  grants. They stay valid, so a package works under both modes.
+- **Admins, the access mode and require rules** decide exactly as under
+  `legacy`, and so does every decision the fallback did not make: on random
+  policies a `dron-1` decision is the `legacy` decision with exactly the
+  fallback's grants taken away (`tests/test_dron_owner_fallback.py`).
+
+Where the fallback reached, and so where `dron-1` refuses an owner no rule
+grants (each pinned in `tests/test_dron_owner_fallback.py`, with its
+`legacy` control):
+
+- `object_access` (pages, actions, hooks): `can`, `get`, `visible`,
+  `readable`;
+- the record API: `GET`, list, `PUT` and `DELETE /collections/{c}/records`;
+- files: `/api/files/{id}` and the WebDAV folder;
+- a file attached to an AI chat turn (a `read` of the file);
+- the object gate every object route asks: `execute`, `source`, `state`,
+  `logs`, `files`, `versions`, `share` (and `read`, `update`, `delete`) on a
+  user object;
+- `POST /permissions/why`: the decision is the box's, and the trace's
+  `owner_fallback` step says `dron-1: no implicit owner fallback`, adding
+  "legacy would have allowed it (record owner), and no rule here grants it"
+  when that is so.
+
+Each of these asks the engine (`object_permissions._evaluate`), which is the
+one place the step is skipped. The row-filter planner still proposes an
+owner's rows (a superset; the engine decides each).
+
+**The 18 owner writes nobody had decided.** Under `legacy` these were the
+collections where the fallback alone gave the owner update or delete, and
+the package did not say whether that was meant
+(`tests/test_owner_fallback_opt_out.py`, `FALLBACK_ONLY`). A5 decides them
+for `dron-1`, each the way that gives less access unless that breaks a
+stock package's working flow. None does, so every one is **refused under
+`dron-1`**, and each has a test. `legacy` is unchanged: the fallback still
+grants all 18 there.
+
+| Collection | Action | Owner key | Why refused under `dron-1` |
+|---|---|---|---|
+| attention_sources | update | owner_id | role:manager's update rule decides; the creator is not special |
+| attention_sources | delete | owner_id | the installer registers and retires sources; no rule deletes one |
+| billing_plans | update | owner_id | the price book is role:admin's; the creator is not special |
+| billing_plans | delete | owner_id | plans are cited by subscriptions; only role:admin deletes |
+| nav_entries | update | owner_id | role:manager's update rule decides; the creator is not special |
+| nav_entries | delete | owner_id | the installer registers and retires entries; no rule deletes one |
+| rate_cards | update | owner_id | setting a price is role:manager's; a former manager keeps nothing |
+| rate_cards | delete | owner_id | rates are cited by time logs; no rule deletes one |
+| cart_items | update | owner_id | app-shop's cart action changes items in process |
+| cart_items | delete | owner_id | app-shop's cart action removes items in process |
+| carts | update | owner_id | app-shop's actions change a cart (with `expected_rev`) |
+| carts | delete | owner_id | a cart is checked out or abandoned through app-shop |
+| expenses | delete | owner_id | spending is evidence once recorded; no flow deletes one |
+| scans | delete | owner_id | a scan is the receipt an expense cites; no flow deletes one |
+| feed_posts | update | owner_id | the feed is append-only: a correction is a new post |
+| feed_posts | delete | owner_id | the feed is append-only: a retraction is a new post |
+| shell_commands | update | owner_id | a history entry records what ran; its owner may delete it, not rewrite it |
+| project_access | delete | user_id | a grant is revoked by its project's owner; no flow lets a grantee leave |
+
+app-shop writes carts and their items in its own actions, which ask only
+the require fences, so a shopper's cart works under both modes. The record
+API never served any of these on a stock install except a grantee deleting
+their own `project_access` row (leaving a project), which no package offers
+as a flow. A package that wants its owners to keep one of them ships an
+`owner` rule for it, which grants under both modes.
 
 ## Asking why (owner decision A7)
 
@@ -2207,8 +2318,9 @@ u_42_report
 ```
 
 That object belongs to user `42`. Owners can read, execute, update, inspect,
-share, and delete their own user objects unless a future stricter policy blocks
-that behavior.
+share, and delete their own user objects unless a policy blocks it: an
+`owner_fallback` deny naming the object, or `"combining": "dron-1"`, under
+which only a rule grants it ([no implicit owner fallback](#dron-1-no-implicit-owner-fallback-owner-decision-a5)).
 
 Records can also carry ownership fields:
 
@@ -2231,7 +2343,9 @@ and `delete` the record (and `execute`, `source`, `state`, `logs`, `files`,
 `versions`, `share`). **Leaving an action out of a collection's rules
 therefore does not refuse it to the row's owner.** A collection whose only
 rule is "the owner may read their own rows" is, as far as the engine is
-concerned, also updatable and deletable by that owner.
+concerned, also updatable and deletable by that owner. This is `legacy`
+only: under `"combining": "dron-1"` there is no fallback, and the owner
+gets what a rule grants ([no implicit owner fallback](#dron-1-no-implicit-owner-fallback-owner-decision-a5)).
 
 Where that answer reaches:
 
@@ -2297,9 +2411,12 @@ while reading as if it did.
 
 The packages that ship one, and the collections whose packages are silent
 about whether the owner may update or delete, are both listed in
-`tests/test_owner_fallback_opt_out.py` (`OPTED_OUT`, `UNDECIDED`), which
+`tests/test_owner_fallback_opt_out.py` (`OPTED_OUT`, `FALLBACK_ONLY`), which
 fails when a new collection or a narrowed grant leaves an owner's update
-or delete resting on the fallback alone.
+or delete resting on the fallback alone. The 18 in `FALLBACK_ONLY` are
+decided for `dron-1` (all refused, the table under
+[no implicit owner fallback](#dron-1-no-implicit-owner-fallback-owner-decision-a5));
+under `legacy` the fallback still grants them.
 
 ### Who owns a record you create
 
