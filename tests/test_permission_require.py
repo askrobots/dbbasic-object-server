@@ -285,7 +285,9 @@ def test_with_require_rules_added_every_allow_is_the_frozen_engines_and_every_ne
                 raise
             cases += 1
             if live.decision.allowed or live.trace.decided_by != "require":
-                assert live.decision == frozen, (subject, action, record, live_policy)
+                assert live.decision == frozen or (trace_tests.owner_deferral(
+                    subject, action, policy=live_policy, live=live.decision, **kwargs)), (
+                    subject, action, record, live_policy)
                 continue
             narrowed += frozen.allowed
             rule = [r for r in requires if permissions.rule_id(r) == live.trace.rule_id][0]

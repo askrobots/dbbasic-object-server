@@ -645,12 +645,11 @@ def owner_fallback_losses(
         if not fields & set(object_permissions.OWNER_KEYS):
             continue
         try:
-            rows = object_records.read_collection_records(name, base_dir=data_dir)
+            rows, more = object_records.read_collection_records_head(name, row_limit, base_dir=data_dir)
         except Exception:  # noqa: BLE001 - no rows yet, or unreadable: nothing to count
             continue
-        if len(rows) > row_limit:
+        if more:
             truncated.append(name)
-            rows = rows[:row_limit]
         lost: dict[str, tuple[int, set[str]]] = {}
         for row in rows:
             owners = {str(row[key]) for key in object_permissions.OWNER_KEYS if row.get(key)}
@@ -699,9 +698,14 @@ _TO_LEGACY_TEXT = (
     "field lists are the decision's again; a schema field's level is the most restrictive matching one.")
 _JUDGED_WITH = (
     "Each owner is judged with the roles the policy file gives them, not roles a sign-in adds, so a "
-    "loss may be over-counted, never missed, on the rows read. User objects (u_<id>_...) are not "
-    "counted: their owners lose the fallback's grant on them too; an `owner` rule naming no resource "
-    "for the object actions (execute, source, state, logs, files, versions, share) gives those back.")
+    "loss may be over-counted, never missed, on the rows read.")
+_USER_OBJECTS_LOST = (
+    " User objects (u_<id>_...) are not counted: their owners lose the fallback's grant on them too; "
+    "an `owner` rule naming no resource for the object actions (execute, source, state, logs, files, "
+    "versions, share) gives those back.")
+_USER_OBJECTS_KEPT = (
+    " User objects (u_<id>_...) are not counted: under access_mode private their owners keep them, "
+    "because the access mode grants an owner their own objects, not the fallback.")
 
 
 def combining_switch_report(
@@ -726,7 +730,8 @@ def combining_switch_report(
         report["owner_fallback"] = "removed"
         report["text"] = _TO_DRON_1_TEXT
         report.update(owner_fallback_losses(incoming, data_dir))
-        report["judged_with"] = _JUDGED_WITH
+        report["judged_with"] = _JUDGED_WITH + (
+            _USER_OBJECTS_KEPT if incoming.access_mode == "private" else _USER_OBJECTS_LOST)
         report["write_limiting_rules"] = [
             describe_rule(rule) for rule in object_permissions.policy_to_dict(incoming)["rules"]
             if _limits_write_keys_under_dron_1(rule)]
@@ -736,11 +741,20 @@ def combining_switch_report(
     return report
 
 
-def combining_report_hash(report: Mapping[str, Any]) -> str:
-    """The digest a save sends back to confirm ``report`` (sha256 over its
-    canonical JSON): a report that changed since it was shown -- new rows,
-    another policy -- has another digest, and the save is refused again."""
-    payload = json.dumps(report, sort_keys=True, separators=(",", ":"), default=str)
+def combining_report_hash(
+    report: Mapping[str, Any],
+    policy: object_permissions.PermissionPolicy,
+) -> str:
+    """The digest a save sends back to confirm ``report`` for ``policy``
+    (sha256 over the canonical JSON of both): a report that changed since it
+    was shown -- new rows -- has another digest, and so does any other
+    policy, whatever its report says. The policy is bound as it will be
+    saved (object_permissions.policy_to_dict: rules, access mode, combining,
+    roles, everything), so a hash shown for policy A never saves policy B
+    (security review of A5, LOW-2: two policies with the same report, or
+    with reports that happen to match, shared a hash)."""
+    payload = json.dumps({"report": report, "policy": object_permissions.policy_to_dict(policy)},
+                         sort_keys=True, separators=(",", ":"), default=str)
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

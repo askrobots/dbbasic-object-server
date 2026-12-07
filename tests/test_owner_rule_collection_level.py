@@ -178,3 +178,64 @@ def test_another_persons_note_is_still_refused(box):
 def test_an_anonymous_caller_is_refused_before_any_row(box):
     status, _, _body = request("/collections/notes/records")
     assert status in (401, 403)
+
+
+# =============================================================================
+# A row-filtered owner rule (security review of A5, MED-1)
+# =============================================================================
+
+DRAFTS = PermissionRule.allow("owner", ["read", "update"], collection="notes",
+                              row_filter={"content": "draft"}, reason="owners edit their drafts only")
+
+
+def test_under_legacy_a_filtered_owner_rule_opens_nothing_it_did_not_before(tmp_path, monkeypatch):
+    """The reviewer's repro. Letting it through the record-less gate let the
+    owner fallback grant the rows its filter leaves out: ann's final note
+    took a PUT (200) where bd06fdf8 said 403. Under legacy it decides as
+    before the change: the gate refuses, as it did."""
+    _data, headers = make_box(tmp_path, monkeypatch, permissions.policy_to_dict(_policy(DRAFTS)))
+    status, body = _put("/collections/notes/records/n1", {"content": "draft"}, headers["ann"])
+    assert status == 403, body
+    status, _, body = request("/collections/notes/records", headers=headers["ann"])
+    assert status == 403, body
+    # Through object_access, which asks per row, legacy's fallback still
+    # grants ann's own row, as it always did.
+    assert object_access.Access({"user_id": "ann"}, base_dir=_data).can("update", "notes", ANNS)
+
+
+def test_under_dron_1_a_filtered_owner_rule_decides_each_row_by_its_filter(tmp_path, monkeypatch):
+    from test_dron_owner_fallback import _store
+
+    data, headers = make_box(tmp_path, monkeypatch, permissions.policy_to_dict(_policy()))
+    _store(data, permissions.policy_to_dict(_policy(DRAFTS, combining="dron-1")))
+    write_records(data, "notes", "id\tcontent\towner_id\nn1\tann's\tann\nn2\tbob's\tbob\nn3\tdraft\tann\n")
+    status, _, body = request("/collections/notes/records", headers=headers["ann"])
+    assert status == 200 and [row["id"] for row in body["records"]] == ["n3"], body
+    status, body = _put("/collections/notes/records/n1", {"content": "draft"}, headers["ann"])
+    assert status in (403, 404), body
+    status, body = _put("/collections/notes/records/n3", {"content": "draft"}, headers["ann"])
+    assert status == 200, body
+
+
+def test_saving_a_filtered_owner_rule_under_legacy_warns_that_it_takes_effect_under_dron_1():
+    warnings = permissions.policy_warnings(permissions.policy_to_dict(_policy(DRAFTS, OWN_NOTES)))
+    named = [w for w in warnings if w["key"] == "row_filter" and "dron-1" in w["message"]]
+    assert [w["index"] for w in named] == [0], warnings
+    assert "owner fallback" in named[0]["today"] and "dron-1" in named[0]["fix"]
+    assert not [w for w in permissions.policy_warnings(
+        permissions.policy_to_dict(_policy(DRAFTS, combining="dron-1"))) if "dron-1" in w["message"]]
+
+
+@pytest.mark.parametrize("combining", MODES)
+def test_a_system_object_named_like_the_collection_is_not_opened_by_an_owner_rule(combining):
+    """Security review of A5, LOW-4. The object gate asks about `notes_x`
+    with collection `notes` (the id's prefix) and the object id. An `owner`
+    rule on `notes` naming execute must not let every signed-in user run
+    it: the deferral is for a collection question, never an object's
+    (the `object_id is None` guard in _owner_rule_waits_for_row)."""
+    rule = PermissionRule.allow("owner", ["read", "execute", "update"], collection="notes")
+    active = _policy(rule, combining=combining)
+    for action in ("execute", "read", "update"):
+        assert not permissions.check_permission(ANN, action, policy=active, collection="notes",
+                                                object_id="notes_x").allowed, action
+        assert not object_server._object_permission_decision(ANN, action, active, "notes_x").allowed, action

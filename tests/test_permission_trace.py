@@ -135,31 +135,48 @@ def _to_frozen_policy(policy: PermissionPolicy | None):
 
 def _frozen_check_permission(subject, action, *, policy=None, collection=None, object_id=None,
                              record=None, now=None) -> PermissionDecision:
-    """check_permission at f88e2cc, through its own module; the answer is
-    converted back to today's PermissionDecision so the two compare whole.
-
-    ONE INTENDED DIFFERENCE since f88e2cc, applied here and nowhere else
-    (object_permissions._owner_rule_waits_for_row, the DRON A5
-    prerequisite): asked about a collection with no record and no object,
-    by a signed-in subject, for anything but create, an `owner` allow rule
-    lets the question through to the per-row check, exactly as a rule for
-    `registered` would. So for those questions the frozen engine is handed
-    each such rule as that `registered` rule (with the reason the live
-    engine gives an unnamed `owner` rule). Every other question, and every
-    deny or require rule for `owner`, is compared untouched."""
-    if (record is None and object_id is None and collection is not None
-            and action.lower() != permissions.CREATE and subject is not None
-            and subject.is_authenticated and policy is not None
-            and any(r.effect == "allow" and r.principal == "owner" for r in policy.rules)):
-        policy = dataclasses.replace(policy, rules=tuple(
-            dataclasses.replace(r, principal="registered", reason=r.reason or "owner rule")
-            if r.effect == "allow" and r.principal == "owner" else r
-            for r in policy.rules))
+    """check_permission at f88e2cc, through its own module, untouched; the
+    answer is converted back to today's PermissionDecision so the two
+    compare whole. The one difference since then is accepted by the
+    comparison, narrowly: owner_deferral."""
     decision = frozen.check_permission(
         _same_fields(frozen.PermissionSubject, subject) if subject is not None else None,
         action, policy=_to_frozen_policy(policy), collection=collection, object_id=object_id,
         record=record, now=now)
     return _same_fields(PermissionDecision, decision)
+
+
+def owner_deferral(subject, action, *, policy, collection=None, object_id=None, record=None,
+                   now=None, live) -> bool:
+    """Is ``live`` the ONE INTENDED DIFFERENCE since f88e2cc
+    (object_permissions._owner_rule_waits_for_row, the DRON A5
+    prerequisite)? Under legacy, asked about a collection with no record
+    and no object, by a signed-in subject, for anything but create, an
+    UNFILTERED `owner` allow lets the question through to the per-row check,
+    where f88e2cc refused it (or granted it by a later rule, whose reason
+    and handed-back filter it then gave; each row is asked again either
+    way). The comparison accepts exactly that rule's grant and nothing else: a row-filtered `owner`
+    allow (which under legacy would loosen, security review MED-1), a
+    question with a record or an object, a create or an anonymous subject
+    all have to decide as f88e2cc did. (The frozen engine used to be handed
+    every `owner` allow as `registered`, which hid MED-1: a filtered
+    `registered` allow defers too.)"""
+    if not (record is None and object_id is None and collection is not None
+            and str(action).lower() != permissions.CREATE and subject is not None
+            and subject.is_authenticated and policy is not None
+            and not permissions.decides_dron_1(policy) and live.allowed):
+        return False
+    trace = permissions.evaluate_permission(subject, action, policy=policy, collection=collection,
+                                            record=None, now=now, trace=True).trace
+    deciding = [step for step in trace.steps if step.step == "allow" and step.outcome == "allowed"]
+    if trace.decided_by != "allow" or len(deciding) != 1 or deciding[0].rule_index is None:
+        return False
+    rule = policy.rules[deciding[0].rule_index]
+    return (rule.effect == "allow" and rule.principal == "owner" and not rule.row_filter
+            and rule.object_id is None and rule.collection in (None, collection)
+            and ("*" in rule.actions or str(action).lower() in rule.actions)
+            and live == PermissionDecision.allow(rule.reason or "owner rule", fields=rule.fields,
+                                                 denied_fields=rule.denied_fields))
 
 
 def test_the_reference_is_a_separate_module_from_the_live_engine():
@@ -189,6 +206,7 @@ class Tally:
         self.cases = 0
         self.allowed = 0
         self.raised = 0
+        self.deferred = 0  # owner_deferral: the one accepted difference
         self.mismatches: list[str] = []
 
     def compare(self, subject, action, *, policy, collection=None, object_id=None, record=None, now=NOW):
@@ -202,8 +220,12 @@ class Tally:
             same = new == old and traced == old
         else:
             decision = old[1]
+            if new[0] == "ok" and new[1] != decision and owner_deferral(
+                    subject, action, live=new[1], **kwargs):
+                self.deferred += 1
+                decision = new[1]
             self.allowed += decision.allowed
-            same = new == old and traced[0] == "ok" and traced[1].decision == decision
+            same = new == ("ok", decision) and traced[0] == "ok" and traced[1].decision == decision
             if same:
                 trace = traced[1].trace
                 same = (
@@ -532,7 +554,35 @@ def test_seeded_random_policies_decide_identically():
                           now=rng.choice(CORNER_TIMES))
     assert not tally.mismatches, "\n".join(tally.mismatches)
     assert tally.allowed > 0
-    print(f"random: {tally.cases} cases, {tally.allowed} allowed, {tally.raised} raised")
+    assert tally.deferred > 0, "no unfiltered owner rule deferred: the accepted difference went unexercised"
+    print(f"random: {tally.cases} cases, {tally.allowed} allowed, {tally.raised} raised, "
+          f"{tally.deferred} owner deferrals")
+
+
+def test_a_filtered_owner_rule_decides_the_collection_question_as_f88e2cc_did_under_legacy():
+    """Security review of A5, MED-1: letting a row-filtered owner allow
+    through the record-less gate let the owner fallback grant the rows the
+    filter excludes. Under legacy it must decide as before the change; the
+    accepted difference covers the unfiltered rule only."""
+    filtered = PermissionRule.allow("owner", ["read", "update"], collection="notes",
+                                    row_filter={"content": "draft"}, reason="drafts")
+    plain = PermissionRule.allow("owner", ["read", "update"], collection="notes", reason="own")
+    ann = PermissionSubject(user_id="ann")
+    tally = Tally()
+    for rule in (filtered, plain):
+        policy = PermissionPolicy(access_mode="role_based", rules=(rule,))
+        for action in ("read", "update", "delete", "create"):
+            for record in (None, {"id": "n1", "owner_id": "ann", "content": "final"},
+                           {"id": "n2", "owner_id": "ann", "content": "draft"}):
+                tally.compare(ann, action, policy=policy, collection="notes", record=record)
+    assert not tally.mismatches, "\n".join(tally.mismatches)
+    assert tally.deferred == 2  # the unfiltered rule, read and update
+    legacy = PermissionPolicy(access_mode="role_based", rules=(filtered,))
+    assert not permissions.check_permission(ann, "update", policy=legacy, collection="notes").allowed
+    dron = dataclasses.replace(legacy, combining="dron-1")
+    assert permissions.check_permission(ann, "update", policy=dron, collection="notes").allowed
+    assert not permissions.check_permission(ann, "update", policy=dron, collection="notes",
+                                            record={"id": "n1", "owner_id": "ann", "content": "final"}).allowed
 
 
 # --- the trace ----------------------------------------------------------------------

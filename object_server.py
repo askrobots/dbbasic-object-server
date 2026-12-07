@@ -6337,7 +6337,10 @@ async def _handle_permissions_policy(
             policy_payload = _policy_payload_from_request(payload)
             # Beside "policy", never inside it: a policy has no such key.
             confirm = payload.get("confirm_combining") if "policy" in payload else None
-            policy = object_permission_store.replace_policy(
+            # Off the event loop: a switch of combining mode judges every
+            # owned row (up to the report's row limit per collection).
+            policy = await asyncio.to_thread(
+                object_permission_store.replace_policy,
                 policy_payload, _data_dir(),
                 confirm_combining=confirm if isinstance(confirm, str) else None)
             warnings = object_permission_store.policy_warnings(policy_payload, _data_dir())
@@ -7384,7 +7387,10 @@ async def _handle_package_restore(
         # digest of the one the operator saw (step one is preview: true).
         # Fail closed: if it cannot be computed, nothing is restored.
         try:
-            policy_diff = object_policy_diff.restore_policy_diff(
+            # Off the event loop: a switch to dron-1 counts owners' losses
+            # on the live rows.
+            policy_diff = await asyncio.to_thread(
+                object_policy_diff.restore_policy_diff,
                 restore_point["path"], _data_dir(), prune=True,
             )
         except object_policy_diff.PolicyDiffError as exc:

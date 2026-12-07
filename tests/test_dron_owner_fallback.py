@@ -46,6 +46,7 @@ import object_access
 import object_permission_store
 import object_permissions as permissions
 import object_policy_diff
+import object_records
 import object_server
 from object_permissions import PermissionPolicy, PermissionRule, PermissionSubject
 
@@ -247,6 +248,26 @@ def _as_object_owner_rules(policy, object_id):
         for rule in policy.rules))
 
 
+def _as_deferred_filtered_owner_rules(policy, action, collection, object_id, record):
+    """The reference's second adjustment: asked about a collection with no
+    record and no object, for anything but create, dron-1 lets a
+    row-filtered `owner` allow through to the per-row check, as a filtered
+    rule for `registered` is (legacy lets only an unfiltered one through:
+    with the fallback, a filtered one would grant what its filter leaves
+    out; security review of A5, MED-1)."""
+    if record is not None or object_id is not None or collection is None or action == "create":
+        return policy
+    return dataclasses.replace(policy, rules=tuple(
+        dataclasses.replace(rule, principal="registered", reason=rule.reason or "owner rule")
+        if rule.effect == "allow" and rule.principal == "owner" and rule.row_filter else rule
+        for rule in policy.rules))
+
+
+def _deciding_index(trace):
+    return next((step.rule_index for step in trace.steps if step.step == trace.decided_by
+                 and step.outcome != "passed"), None)
+
+
 def test_dron_1_decides_as_legacy_minus_exactly_the_fallback_grants():
     """For every question: when legacy's last step (the owner fallback)
     granted, dron-1 refuses with the access mode's refusal; otherwise dron-1
@@ -271,7 +292,9 @@ def test_dron_1_decides_as_legacy_minus_exactly_the_fallback_grants():
                 record = {f: rng.choice(POOL) for f in rng.sample(FIELDS, rng.randint(0, len(FIELDS)))}
             where = dict(collection=collection, object_id=object_id, record=record, now=NOW)
             reference = permissions.evaluate_permission(
-                subject, action, policy=_as_object_owner_rules(legacy, object_id), **where)
+                subject, action, policy=_as_deferred_filtered_owner_rules(
+                    _as_object_owner_rules(legacy, object_id), action, collection, object_id, record),
+                **where)
             got = permissions.evaluate_permission(subject, action, policy=dron, **where)
             cases += 1
             if reference.trace.decided_by == "owner_fallback" and reference.decision.allowed:
@@ -290,10 +313,10 @@ def test_dron_1_decides_as_legacy_minus_exactly_the_fallback_grants():
             assert (decision.allowed, decision.reason, decision.code, decision.http_status,
                     dict(decision.row_filter)) == (expected.allowed, expected.reason, expected.code,
                                                    expected.http_status, dict(expected.row_filter))
-            assert (got.trace.decided_by, got.trace.rule_id) == (
-                reference.trace.decided_by,
-                reference.trace.rule_id if object_id is None or not object_id.startswith("u_")
-                else got.trace.rule_id)
+            # The same step and the same rule, by position (an adjusted
+            # reference rule has another id).
+            assert (got.trace.decided_by, _deciding_index(got.trace)) == (
+                reference.trace.decided_by, _deciding_index(reference.trace))
     assert cases == 15000 and granted_by_fallback > 300, (cases, granted_by_fallback)
 
 
@@ -478,11 +501,59 @@ def test_the_confirmation_is_bound_to_the_rows_it_was_measured_on(tmp_path, monk
     object_permission_store.replace_policy(incoming, data, confirm_combining=second.value.report_hash)
 
 
+def test_the_confirmation_is_bound_to_the_policy_it_was_shown_for(tmp_path):
+    """Security review of A5, LOW-2 (the reviewer's hash_replay): an empty
+    box gives policy A and policy B the same report, so A's hash used to
+    save B -- another access mode and a rule nobody was shown. The hash
+    binds the policy as it will be saved."""
+    a = {"access_mode": "role_based", "combining": DRON_1, "rules": []}
+    b = {"access_mode": "public", "combining": DRON_1, "rules": [
+        {"effect": "allow", "principal": "registered", "actions": ["read"], "collection": "notes",
+         "reason": "x"}]}
+    with pytest.raises(object_permission_store.CombiningSwitchUnconfirmed) as shown_a:
+        object_permission_store.replace_policy(a, tmp_path)
+    with pytest.raises(object_permission_store.CombiningSwitchUnconfirmed) as shown_b:
+        object_permission_store.replace_policy(b, tmp_path, confirm_combining=shown_a.value.report_hash)
+    assert shown_a.value.report == shown_b.value.report  # the reports alone cannot tell them apart
+    assert shown_a.value.report_hash != shown_b.value.report_hash
+    assert not object_permission_store.policy_path(tmp_path).exists()
+    saved = object_permission_store.replace_policy(b, tmp_path, confirm_combining=shown_b.value.report_hash)
+    assert (saved.access_mode, saved.combining, len(saved.rules)) == ("public", DRON_1, 1)
+
+
 def test_a_collection_bigger_than_the_limit_is_read_up_to_it_and_says_so(tmp_path, monkeypatch):
+    """Only the rows up to the limit are copied and judged (LOW-3), not the
+    whole collection sliced afterwards."""
     data, _headers = _notes_box(tmp_path, monkeypatch)
     policy = permissions.policy_from_dict({**NOTES_POLICY, "combining": DRON_1})
+    judged = []
+    real = permissions.check_permission
+
+    def counting(subject, action, **kwargs):
+        judged.append(kwargs.get("record", {}).get("id"))
+        return real(subject, action, **kwargs)
+
+    monkeypatch.setattr(permissions, "check_permission", counting)
     losses = object_policy_diff.owner_fallback_losses(policy, data, row_limit=1)
     assert losses["truncated"] == ["notes"] and losses["losses"][0]["rows"] == 1
+    assert set(judged) == {"n1"}
+    rows, more = object_records.read_collection_records_head("notes", 1, base_dir=data)
+    assert [row["id"] for row in rows] == ["n1"] and more
+    rows, more = object_records.read_collection_records_head("notes", 5, base_dir=data)
+    assert [row["id"] for row in rows] == ["n1", "n2"] and not more
+
+
+def test_the_report_says_owners_keep_their_objects_under_private_access_mode(tmp_path, monkeypatch):
+    """LOW-4: under access_mode private the mode, not the fallback, gives an
+    owner their u_ objects, so the report must not say they lose them."""
+    data, _headers = _notes_box(tmp_path, monkeypatch)
+    for mode, says in (("private", "owners keep them"), ("role_based", "lose the fallback's grant")):
+        with pytest.raises(object_permission_store.CombiningSwitchUnconfirmed) as held:
+            object_permission_store.replace_policy({**NOTES_POLICY, "access_mode": mode, "combining": DRON_1}, data)
+        assert says in held.value.report["judged_with"], mode
+    seven = PermissionSubject(user_id="7")
+    private = PermissionPolicy(access_mode="private", combining=DRON_1)
+    assert permissions.check_permission(seven, "execute", policy=private, object_id="u_7_report").allowed
 
 
 def test_a_restore_that_switches_to_dron_1_names_the_same_losses(tmp_path, monkeypatch):

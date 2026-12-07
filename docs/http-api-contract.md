@@ -1416,8 +1416,12 @@ To switch, send the same policy again with the hash beside it, not inside it:
 {"policy": {"...": "...", "combining": "dron-1"}, "confirm_combining": "sha256:..."}
 ```
 
-A hash that is not the current report's (rows or rules changed since, or a
-typo) is refused with the same `409` and a fresh report. A save that keeps the
+The hash covers the report and the policy being saved, as it will be
+stored (rules, access mode, combining, roles), so a hash shown for one
+policy never saves another, even one whose report reads the same. A hash
+that is not the current one (rows or the policy changed since, or a typo)
+is refused with the same `409` and a fresh report. The report is built off
+the request loop. A save that keeps the
 mode asks nothing. Editing the file by hand skips the question: a stored
 `dron-1` file is read as written.
 

@@ -891,6 +891,26 @@ def read_collection_records(
     return [_surface_extra(record, extra_names=extra_names) for record in records]
 
 
+def read_collection_records_head(
+    collection: str,
+    limit: int,
+    *,
+    base_dir: Path | str = DEFAULT_DATA_DIR,
+    roots: Iterable[Path] | None = None,
+) -> tuple[list[dict[str, str]], bool]:
+    """The first ``limit`` records of a known collection, and whether more
+    follow. For a bounded report (object_policy_diff's combining switch
+    report): only those rows are copied and surfaced. The file itself is
+    read through the shared records cache, as every reader reads it -- an
+    append-mode file folds later updates into earlier rows, so its first N
+    lines are not its first N records."""
+    _ensure_collection_known(collection, base_dir=base_dir, roots=roots)
+    records = _cached_records_ref(collection, base_dir=base_dir)
+    extra_names = _extra_field_names(collection, base_dir=base_dir, roots=roots)
+    head = [_surface_extra(dict(record), extra_names=extra_names) for record in records[:max(limit, 0)]]
+    return head, len(records) > limit
+
+
 def read_collection_records_where(
     collection: str,
     field: str,

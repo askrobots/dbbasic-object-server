@@ -312,7 +312,7 @@ def replace_policy(
     CombiningSwitchUnconfirmed, with the report of what changes
     (object_policy_diff.combining_switch_report: for a switch to dron-1,
     what each owner loses, per collection and action, on the box's rows),
-    until ``confirm_combining`` is that report's hash.
+    until ``confirm_combining`` is that report's hash for this policy.
     """
     stored = read_stored_payload(base_dir)
     stored_rules = stored.get("rules") if isinstance(stored, dict) else None
@@ -329,7 +329,7 @@ def replace_policy(
 
     report = object_policy_diff.combining_switch_report(stored, policy, base_dir)
     if report is not None:
-        report_hash = object_policy_diff.combining_report_hash(report)
+        report_hash = object_policy_diff.combining_report_hash(report, policy)
         if confirm_combining != report_hash:
             raise CombiningSwitchUnconfirmed(report, report_hash, confirm_combining)
     save_policy(policy, base_dir=base_dir, keep_stored_mistakes=False)

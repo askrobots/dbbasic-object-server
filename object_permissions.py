@@ -739,7 +739,7 @@ def _evaluate(
         detail = ("row filter handed back: no record to judge it on"
                   if allow_rule is not None and record is None and allow_rule.row_filter else "")
         if allow_rule is not None and _owner_rule_waits_for_row(
-                allow_rule, actor, normalized_action, collection, object_id, record):
+                allow_rule, actor, normalized_action, collection, object_id, record, dron_1=dron_1):
             waits = "owner rule: no record to judge ownership on; each row is decided on its own"
             detail = f"{detail}; {waits}" if detail else waits
         if granting:
@@ -1781,6 +1781,30 @@ def _warn_user_object_rules(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
     return out
 
 
+def _warn_filtered_owner_allows(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
+    """A row-filtered `owner` allow under legacy (_owner_rule_waits_for_row,
+    security review of A5, MED-1): the owner fallback grants every row of
+    the owner's the filter leaves out, and the record API's collection-level
+    question does not take the rule, so as written it narrows nothing and
+    opens no list. It takes effect under dron-1."""
+    if (policy.payload.get("combining") or COMBINING_LEGACY) != COMBINING_LEGACY:
+        return []
+    out: list[dict[str, Any]] = []
+    for index, rule in policy.ours():
+        if rule.effect == "allow" and rule.principal == "owner" and rule.row_filter:
+            out.append(policy.warn(
+                index, "row_filter",
+                "a row-filtered owner rule only takes effect under \"combining\": \"dron-1\"",
+                "under legacy the owner fallback still grants the owner's rows this filter leaves out "
+                "(read, update, delete), and the record API's lists and pre-lookup writes do not take "
+                "this rule, so it narrows nothing",
+                "switch the policy to \"combining\": \"dron-1\" (no owner fallback; the filter then "
+                "decides), or keep legacy and write it for registered with the owner key in the filter "
+                "({\"owner_id\": \"$user_id\", ...}) plus an owner_fallback deny for the actions it "
+                "narrows (docs/permissions-model.md)"))
+    return out
+
+
 def _warn_missing_collections(policy: _PolicyUnderCheck) -> list[dict[str, Any]]:
     if policy.collections is None:
         return []
@@ -1916,6 +1940,7 @@ _POLICY_RULE_CHECKS = (
     _warn_duplicate_rules,
     _warn_broad_writes,
     _warn_user_object_rules,
+    _warn_filtered_owner_allows,
     _warn_missing_collections,
     _warn_row_filter_fields,
     _warn_create_outside_row_filter,
@@ -2635,7 +2660,9 @@ def _matching_rule(
     """The first rule of ``effect`` that applies, or None.
 
     ``owner_objects`` (dron-1 only, see _subject_owns_object): an `owner`
-    rule also matches the owner of the user object asked about.
+    rule also matches the owner of the user object asked about, and a
+    row-filtered `owner` allow passes the collection-level question
+    (_owner_rule_waits_for_row).
 
     ``misses``, when given (evaluate_permission's trace), receives
     ``(rule, why)`` for each rule of ``effect`` passed over before the
@@ -2666,7 +2693,7 @@ def _matching_rule(
                 owner_objects and rule.principal == "owner"
                 and _subject_owns_object(subject, object_id)) and not (
                 effect == "allow" and _owner_rule_waits_for_row(rule, subject, action, collection,
-                                                                object_id, record)):
+                                                                object_id, record, dron_1=owner_objects)):
             if misses is not None:
                 misses.append((rule, "principal"))
             continue
@@ -2706,6 +2733,8 @@ def _owner_rule_waits_for_row(
     collection: str | None,
     object_id: str | None,
     record: Mapping[str, Any] | None,
+    *,
+    dron_1: bool,
 ) -> bool:
     """Does an `owner` allow rule let this collection-level question through
     to the per-row check?
@@ -2736,9 +2765,26 @@ def _owner_rule_waits_for_row(
     API never asks it without one, and a record-less create question is
     what objects ask as "may this person approve" (app-counter), which this
     must not widen. Not for an anonymous subject, who owns nothing. Not
-    for a question with no collection either (nothing to defer to)."""
+    for a question with no collection either (nothing to defer to), nor one
+    about an object: a system object named like the collection
+    (``notes_x``) under an `owner` rule on ``notes`` would otherwise run for
+    every signed-in user.
+
+    UNDER LEGACY, ONLY AN UNFILTERED RULE (security review of A5, MED-1,
+    reproduced). Letting a row-filtered `owner` rule through loosened
+    legacy: `allow owner update notes row_filter {"content": "draft"}`
+    passed the gate, the row check found a non-draft outside the filter,
+    and the owner fallback then granted it anyway -- an owner could edit
+    every note of theirs through the API where before the whole route said
+    403. An unfiltered rule opens only what the fallback grants per row
+    anyway, so letting it through changes nothing but the 403. A filtered
+    one keeps its pre-A5 behaviour exactly under legacy (the save warns
+    that it only takes effect under dron-1: object_permission_store). Under
+    dron-1 there is no fallback, so every `owner` allow is let through and
+    the filter decides each row."""
     return (
         rule.principal == "owner"
+        and (dron_1 or not rule.row_filter)
         and record is None
         and object_id is None
         and collection is not None

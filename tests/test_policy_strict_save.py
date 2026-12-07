@@ -159,7 +159,13 @@ def test_every_case_the_engine_reads_loosely_is_refused_at_save(tmp_path, label,
 @pytest.mark.parametrize("label,payload", test_dron_schema.POLICY_BOTH_ACCEPT,
                          ids=[case[0] for case in test_dron_schema.POLICY_BOTH_ACCEPT])
 def test_every_policy_both_accept_saves(tmp_path, label, payload):
-    object_permission_store.replace_policy(copy.deepcopy(payload), tmp_path)
+    """A switch of combining mode saves once its report is confirmed (the
+    held save is tests/test_policy_combining.py's)."""
+    try:
+        object_permission_store.replace_policy(copy.deepcopy(payload), tmp_path)
+    except object_permission_store.CombiningSwitchUnconfirmed as held:
+        object_permission_store.replace_policy(copy.deepcopy(payload), tmp_path,
+                                               confirm_combining=held.report_hash)
 
 
 def test_a_new_rule_next_to_kept_ones_is_still_judged(tmp_path, monkeypatch):

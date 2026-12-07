@@ -9610,9 +9610,24 @@ owners such a rule was written for (a list of their own notes, a `PUT` to
 their own note) while the same rule, asked per row, said yes. It does not
 defer for `create` (a create is decided on the row as sent, so a
 record-less create question stays a refusal), for an anonymous caller, or
-for a question about an object. A deny or require for `owner` asked with
-no record still waits for the row, as before. No shipped rule names
-`owner`, so a stock box answers nothing differently.
+for a question about an object (a system object `notes_x` is asked about
+with collection `notes`, and an `owner` rule on `notes` must not let every
+signed-in user run it). A deny or require for `owner` asked with no record
+still waits for the row, as before. No shipped rule names `owner`, so a
+stock box answers nothing differently.
+
+Under `legacy` only an `owner` allow **without** a `row_filter` defers.
+With the owner fallback, a filtered one would open more than it says: an
+owner rule for ""drafts only"" let the owner through the collection-level
+question, the row check found a final note outside the filter, and the
+fallback then granted it, so every note of theirs became editable through
+the API where the route used to answer 403 (security review of A5, MED-1).
+Under `legacy` a filtered `owner` allow therefore decides exactly as it
+did before 2026-12-06, and saving one warns that it only takes effect
+under `""combining"": ""dron-1""` (or how to say it under `legacy`: a
+`registered` rule filtered on the owner key, plus an `owner_fallback` deny
+for the actions it narrows). Under `dron-1` every `owner` allow defers and
+its filter decides each row.
 
 ### Require rules: a fence every row must be inside
 
@@ -9918,7 +9933,10 @@ under `dron-1` with the rules being saved: exactly the grants the owner
 fallback makes that no rule replaces), an `owner` rule per collection that
 would give them back, and the allow rules whose field lists start bounding
 writes. The save goes through when it carries that report's hash as
-`confirm_combining`; a hash from before the rows or rules changed is
+`confirm_combining`. The hash covers the report and the policy as it will
+be saved (rules, access mode, combining, roles: everything), so a hash
+shown for one policy never saves another; a hash from before the rows or
+rules changed is
 refused with a fresh report. Each owner is judged with the roles the policy
 file gives them (roles a sign-in adds could only make the same answer under
 both modes, so a loss may be over-counted, never missed, on the rows read);
@@ -10564,8 +10582,8 @@ Where that answer reaches:
   With no update or delete rule on the collection that question is a 403,
   which is why a stock install refuses the owner. It stops refusing as
   soon as ANY allow rule for that action matches the subject at the
-  collection level, row filter or not (an `owner` rule included, see
-  [Rules](#rules)): a rule ""support may update runs
+  collection level, row filter or not (an unfiltered `owner` rule
+  included, see [Rules](#rules)): a rule ""support may update runs
   that need review"" lets a support user update their own settled runs,
   through the fallback. Do not rely on the first question as access
   control; it exists so a missing id cannot be told from a forbidden one.
@@ -16026,8 +16044,12 @@ To switch, send the same policy again with the hash beside it, not inside it:
 {""policy"": {""..."": ""..."", ""combining"": ""dron-1""}, ""confirm_combining"": ""sha256:...""}
 ```
 
-A hash that is not the current report's (rows or rules changed since, or a
-typo) is refused with the same `409` and a fresh report. A save that keeps the
+The hash covers the report and the policy being saved, as it will be
+stored (rules, access mode, combining, roles), so a hash shown for one
+policy never saves another, even one whose report reads the same. A hash
+that is not the current one (rows or the policy changed since, or a typo)
+is refused with the same `409` and a fresh report. The report is built off
+the request loop. A save that keeps the
 mode asks nothing. Editing the file by hand skips the question: a stored
 `dron-1` file is read as written.
 
