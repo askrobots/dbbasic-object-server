@@ -685,7 +685,7 @@ AGREE = [
                             "reads": ["gadgets"], "lock": "ledger",
                             "on": {"create": True, "update": ["qty"], "delete": False}}]), True, True),
     ("collection: guarded transitions", "collection",
-     set_field(1, transitions={"draft": ["posted", {"to": "draft", "when": {"owner_id": "$user_id"}}], "posted": []}), True, True),
+     set_field(1, default="draft", transitions={"draft": ["posted", {"to": "draft", "when": {"owner_id": "$user_id"}}], "posted": []}), True, True),
     ("collection: strict bound on a number", "collection", set_field(2, validation={"exclusive_min": 0, "max": 100}), True, True),
     ("collection: required_when naming another field", "collection",
      set_field(3, validation={"required_when": {"status": ["posted"]}}), True, True),
@@ -1234,7 +1234,7 @@ LOADER_ONLY += [
 # A transition guard's principal (owner decision A6): the permission rules'
 # grammar, less the deny-only owner_fallback marker.
 def _guarded(entry):
-    return set_field(1, transitions={"draft": [entry], "posted": []})
+    return set_field(1, default="draft", transitions={"draft": [entry], "posted": []})
 
 
 AGREE += [

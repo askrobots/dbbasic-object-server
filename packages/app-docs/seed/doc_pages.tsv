@@ -10386,8 +10386,15 @@ caller allowed to create cannot start a row in a guarded state (DRON A6
 review, MED-3). A value equal to the default, or a field not sent, is no
 move. `owner` matches only when the new row would be the caller's (an owner
 key names them and none names anyone else). A field with no default starts
-blank: the map's `""""` key lists the moves out of blank, and without one any
-value may be started except one only guarded moves lead to. A refused
+blank, on create and on update alike: the map's `""""` key lists the moves out of
+blank; without one, a map with no guard lets blank move anywhere, and a map with
+a guard moves from the field's default (a row stored blank before the default
+existed is read as sitting at it). A guarded field with no default and no `""""`
+key is refused when the schema is saved or installed; one already stored
+refuses any non-blank start for a non-admin caller (`403`). On a create, `when`
+is judged against the incoming row, which the creator writes, so a `when` on a
+field the creator supplies (`assigned_to: $user_id`) is met by sending it: use
+a `principal` to restrict who starts a row. A refused
 unlisted move is `400`; an unmet guard is `403`. The admin token is exempt,
 the same exemption an owner change has, so back-office entry may create an
 order `confirmed` or a subscription `past_due`; a trusted package object

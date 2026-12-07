@@ -261,20 +261,100 @@ NO_DEFAULT = {"name": "stage", "type": "enum", "enum": ["a", "b", "c"],
               "transitions": {"a": ["b"], "b": [], "c": []}}
 
 
-def test_a_field_with_no_default_starts_blank_and_is_judged_out_of_blank(tmp_path):
-    guarded = {**NO_DEFAULT, "transitions": {**NO_DEFAULT["transitions"],
-                                             "b": [{"to": "c", "principal": "role:manager"}]}}
-    fields = [{"name": "id"}, {"name": "owner_id", "type": "text"}, guarded]
+def test_an_unguarded_field_with_no_default_is_unchanged(tmp_path):
+    """No guard, no default, no "" key: any start, and blank moves anywhere."""
+    fields = [{"name": "id"}, {"name": "owner_id", "type": "text"}, NO_DEFAULT]
     with Box(tmp_path, fields=fields) as box:
         people(box)
-        # not sent: no move
         assert box.call("ann", "POST", CLAIMS, {"id": "n1"})[0] == 201
-        # "a" and "b" are reached by plain moves (or none): any may be started
-        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "stage": "b"})[0] == 201
-        # "c" is reached only by a guarded move: a start there steps round it
-        assert_refused(box.call("ann", "POST", CLAIMS, {"id": "n3", "stage": "c"}))
-        assert box.call("mia", "POST", CLAIMS, {"id": "n3", "stage": "c"})[0] == 403  # a manager too: list it under ""
-        assert box.call("admin", "POST", CLAIMS, {"id": "n4", "stage": "c"})[0] == 201
+        assert box.call("ann", "POST", CLAIMS, {"id": "n2", "stage": "c"})[0] == 201
+        assert box.call("ann", "PUT", f"{CLAIMS}/n1", {"stage": "c"})[0] == 200
+
+
+# --- MED-A / MED-B: a guarded field with no default and no "" key ------------------
+#
+# Such a field had no start: a row created blank was moved into the guarded
+# state by an update (A), and a row created directly past the guard (`paid`,
+# reached by an unguarded move from `approved`) was let through (B). Refused
+# when the schema is saved or installed; a schema already stored still loads,
+# and refuses at the write.
+
+NODEF = {"name": "status", "type": "enum", "enum": ["draft", "approved", "paid"],
+         "transitions": {"draft": [{"to": "approved", "principal": "role:manager"}],
+                         "approved": ["paid"], "paid": []}}
+NODEF_FIELDS = [{"name": "id"}, {"name": "title", "type": "text"}, {"name": "owner_id", "type": "text"}, NODEF]
+
+
+def store_schema(box, fields):
+    """A schema as an older box stored it: written to disk, never saved through the API."""
+    path = object_schemas._schema_path("claims", box.data_dir)
+    path.write_text(json.dumps({"name": "claims", "version": 1, "fields": fields}))
+
+
+def test_a_guarded_field_with_no_default_and_no_blank_key_is_refused_at_save(tmp_path):
+    with pytest.raises(ValueError, match="no default and no \"\" key"):
+        object_schemas.replace_schema("claims", {"name": "claims", "fields": NODEF_FIELDS}, base_dir=tmp_path)
+    for fix in ({"default": "draft"}, {"transitions": {**NODEF["transitions"], "": ["draft"]}}):
+        object_schemas.replace_schema("claims", {"name": "claims", "fields": [*NODEF_FIELDS[:-1], {**NODEF, **fix}]},
+                                      base_dir=tmp_path)
+    # `when` is a guard too
+    when = {**NODEF, "transitions": {"draft": [{"to": "approved", "when": {"owner_id": "$user_id"}}],
+                                     "approved": [], "paid": []}}
+    with pytest.raises(ValueError, match="no default and no \"\" key"):
+        object_schemas.replace_schema("c2", {"name": "c2", "fields": [*NODEF_FIELDS[:-1], when]}, base_dir=tmp_path)
+
+
+def test_such_a_package_schema_is_refused_at_install(tmp_path):
+    with pytest.raises(Exception, match="no default and no \"\" key"):
+        with Box(tmp_path, fields=NODEF_FIELDS):
+            pass
+
+
+def test_a_stored_schema_like_that_loads_and_refuses_a_non_blank_start(tmp_path):
+    """MED-A and MED-B: the reviewer's repros."""
+    with Box(tmp_path) as box:
+        people(box)
+        store_schema(box, NODEF_FIELDS)
+        assert object_schemas.get_schema("claims", base_dir=box.data_dir)["fields"][3]["name"] == "status"
+        for state in ("approved", "paid"):                                            # B
+            status, body = create(box, "ann", status=state)
+            assert (status, body["code"]) == (403, "forbidden"), body
+            assert '""' in body["error"]
+        assert create(box, "ann")[0] == 201                                           # blank is allowed
+        status, body = box.call("ann", "PUT", f"{CLAIMS}/n1", {"status": "approved"})  # A
+        assert (status, body["code"]) == (403, "forbidden"), body
+        assert object_records.get_collection_record("claims", "n1", base_dir=box.data_dir).get("status", "") == ""
+        assert box.call("mia", "PUT", f"{CLAIMS}/n1", {"status": "approved"})[0] == 403
+        # the admin token (the operator) repairs it
+        assert box.call("admin", "PUT", f"{CLAIMS}/n1", {"status": "approved"})[0] == 200
+        assert create(box, "admin", id="n2", status="paid")[0] == 201
+
+
+def test_update_from_blank_is_judged_by_the_blank_key(tmp_path):
+    listed = {**NODEF, "transitions": {**NODEF["transitions"], "": ["draft", {"to": "approved", "principal": "role:manager"}]}}
+    with Box(tmp_path) as box:
+        people(box)
+        store_schema(box, [*NODEF_FIELDS[:-1], listed])
+        for n in ("n1", "n2", "n3"):
+            object_records.create_collection_record("claims", {"id": n, "title": "t", "owner_id": "ann"},
+                                                    base_dir=box.data_dir)
+        assert box.call("ann", "PUT", f"{CLAIMS}/n1", {"status": "draft"})[0] == 200
+        assert box.call("ann", "PUT", f"{CLAIMS}/n2", {"status": "paid"})[0] == 400      # not listed
+        assert_refused(box.call("ann", "PUT", f"{CLAIMS}/n3", {"status": "approved"}))
+        assert box.call("mia", "PUT", f"{CLAIMS}/n3", {"status": "approved"})[0] == 200
+
+
+def test_a_row_stored_blank_before_a_default_existed_is_read_as_sitting_at_the_default(tmp_path):
+    with Box(tmp_path) as box:
+        people(box)
+        store_schema(box, NODEF_FIELDS)
+        object_records.create_collection_record("claims", {"id": "o1", "title": "t", "owner_id": "ann"},
+                                                base_dir=box.data_dir)
+        store_schema(box, [*NODEF_FIELDS[:-1], {**NODEF, "default": "draft"}])
+        assert_refused(box.call("ann", "PUT", f"{CLAIMS}/o1", {"status": "approved"}))
+        assert box.call("ann", "PUT", f"{CLAIMS}/o1", {"status": "draft"})[0] == 200
+        assert box.call("mia", "PUT", f"{CLAIMS}/o1", {"status": "approved"})[0] == 200
+        assert stored_status(box, "o1") == "approved"
 
 
 def test_a_blank_key_in_the_map_lists_the_moves_out_of_blank(tmp_path):
@@ -329,7 +409,7 @@ def test_no_principal_guard_no_notice(tmp_path):
 
 def _boolean_schema(transitions):
     return {"name": "t", "fields": [{"name": "id"}, {"name": "owner_id", "type": "text"},
-                                    {"name": "ok", "type": "boolean", "transitions": transitions}]}
+                                    {"name": "ok", "type": "boolean", "default": "false", "transitions": transitions}]}
 
 
 def test_an_alias_cannot_dodge_the_duplicate_refusal(tmp_path):

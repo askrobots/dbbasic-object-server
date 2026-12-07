@@ -1410,6 +1410,7 @@ def update_collection_record(
     judged_rev: str | None = None,
     expected_client_rev: str | None = None,
     row_check: Callable[[Mapping[str, Any]], str | None] | None = None,
+    operator: bool = False,
 ) -> dict[str, str]:
     """Update one existing record by id and return the stored row.
 
@@ -1543,6 +1544,7 @@ def update_collection_record(
             roots=roots,
             subject=transition_subject,
             policy=transition_policy,
+            operator=operator,
         )
         _run_row_check(row_check, updated)
         # Schema `locked_when`: judged here, against the row just read under
@@ -6124,20 +6126,13 @@ def recompute_computed_fields(
 _NO_POLICY = object_permissions.PermissionPolicy()
 
 
-def _only_guarded_moves_reach(transitions: Mapping[str, Any], value: str) -> bool:
-    """True when at least one entry of the map leads to ``value`` and every
-    such entry carries a guard (a ``when`` or a ``principal``)."""
-    reached = False
+def _transitions_have_guard(transitions: Mapping[str, Any]) -> bool:
+    """Does any entry of the map carry a guard (a ``when`` or a ``principal``)?"""
     for entries in transitions.values():
         for entry in entries if isinstance(entries, list) else ():
-            if isinstance(entry, str):
-                if entry == value:
-                    return False
-            elif isinstance(entry, Mapping) and str(entry.get("to", "")) == value:
-                if not entry.get("when") and not entry.get("principal"):
-                    return False
-                reached = True
-    return reached
+            if isinstance(entry, Mapping) and (entry.get("when") or entry.get("principal")):
+                return True
+    return False
 
 
 def _validate_create_transitions(
@@ -6192,7 +6187,7 @@ def _validate_create_transitions(
             owner_record[key] = ""
     _validate_field_transitions(
         collection, start, dict(record), base_dir=base_dir, roots=roots,
-        subject=subject, policy=policy, owner_record=owner_record, creating=True)
+        subject=subject, policy=policy, owner_record=owner_record)
 
 
 def _validate_field_transitions(
@@ -6205,15 +6200,26 @@ def _validate_field_transitions(
     subject: object_permissions.PermissionSubject | None = None,
     policy: object_permissions.PermissionPolicy | None = None,
     owner_record: Mapping[str, Any] | None = None,
-    creating: bool = False,
+    operator: bool = False,
 ) -> None:
     """Enforce declared value transitions on update.
 
-    ``creating`` / ``owner_record`` are for _validate_create_transitions:
-    ``existing`` is then the row at its defaults, a blank start is judged
-    (the map's ``""`` key, else "not a value only guarded moves lead to"),
-    and an ``owner`` principal reads ``owner_record`` (the row as it would
-    be owned) instead of ``existing``.
+    ``owner_record`` is for _validate_create_transitions: ``existing`` is
+    then the row at its defaults, and an ``owner`` principal reads
+    ``owner_record`` (the row as it would be owned) instead of ``existing``.
+
+    A BLANK stored value, for a subject (create from a field with no default,
+    and update of a row stored blank), is judged the same way in both:
+    - the map's ``""`` key lists the moves out of blank, guards and all;
+    - without one, a field whose map carries NO guard lets blank move
+      anywhere, as it always did;
+    - without one, a field whose map carries a guard moves from its
+      DEFAULT, when it has one (an old row stored blank before the default
+      existed is read as sitting at the default); with no default it
+      refuses any non-blank start (403, "list the allowed starts under
+      \"\""). A schema like that is refused at save and install
+      (object_schemas), so this is for one already stored.
+    ``operator`` (the admin token) and a trusted write (no subject) skip it.
 
     A field may declare which values each current value can move to. Each
     list entry is either a plain string, allowed for any caller who may
@@ -6270,17 +6276,24 @@ def _validate_field_transitions(
         if old_value == new_value:
             continue
         if _is_empty(old_value):
-            if not creating or _is_empty(new_value):
+            if subject is None or operator or _is_empty(new_value):
                 continue
-            if "" not in transitions:
-                if subject is not None and _only_guarded_moves_reach(transitions, new_value):
+            if "" in transitions:
+                old_value = ""
+            elif not _transitions_have_guard(transitions):
+                continue
+            else:
+                default = field.get("default")
+                if default is None or _is_empty(str(default)):
                     raise TransitionNotAllowedError(
                         f"Record field '{name}' cannot start at '{new_value}' for this "
-                        "subject: only guarded moves lead there (list the move under "
-                        "\"\" in the transitions map to allow it)"
+                        "subject: its transitions carry a guard and name no default or "
+                        "start (list the allowed starts under \"\" in the transitions map)"
                     )
-                continue
-            old_value = ""
+                old_value = object_schemas._canonical_state(
+                    str(default), str(field.get("type") or "text"))
+                if old_value == new_value:
+                    continue
 
         entries = transitions.get(old_value)
         entries = entries if isinstance(entries, list) else []

@@ -778,7 +778,7 @@ principal is refused, because whether several guards on one move mean "any"
 or "all" is not decided; a move listed twice with no principal means what it
 always did. A principal holds no white space or control character. A create
 through the record API is judged as the move from the field's default, for
-anyone but the admin token (known issue 13 in dron-write-semantics.md). **A package object's write is not asked the
+anyone but the admin token (known issue 13 in dron-write-semantics.md). A state field whose map carries a guard must say where a row starts: a `default`, or a `""` key listing the allowed starts; without either the schema is refused at save and install. **A package object's write is not asked the
 guards unless it passes the caller's subject** (`**access.transition_guards()`):
 the key binds the record API and objects that opt in, not every writer. Saving
 or installing a schema whose principal-guarded field package objects write

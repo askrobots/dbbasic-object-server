@@ -339,7 +339,32 @@ def normalize_schema(
         raise InvalidSchemaNameError(f"Invalid schema name: {schema}")
     normalized = _normalize_schema(schema, payload, source=source)
     _check_formula_limits(normalized["fields"], schema=schema)
+    _check_guarded_starts(normalized["fields"], schema=schema)
     return normalized
+
+
+def _check_guarded_starts(fields: list[dict[str, Any]], *, schema: str) -> None:
+    """A state field whose transitions carry a guard (a ``when`` or a
+    ``principal``) must say where a row starts: a ``default``, or a ``""``
+    key listing the allowed starts. Without either, a row is created or
+    left blank and then moved into whatever the guard protects, or created
+    past it. Refused at save and install; a schema already stored is still
+    read, and refuses at the write instead (object_records,
+    _validate_field_transitions)."""
+    for field in fields:
+        transitions = field.get("transitions")
+        if not isinstance(transitions, dict) or "" in transitions:
+            continue
+        default = field.get("default")
+        if default is not None and str(default) != "":
+            continue
+        guarded = any(isinstance(entry, Mapping) and (entry.get("when") or entry.get("principal"))
+                      for entries in transitions.values() for entry in entries)
+        if guarded:
+            raise ValueError(
+                f"{schema}: field {field.get('name')!r} has guarded transitions but no "
+                "default and no \"\" key: add a \"default\" (the state a row starts in) or "
+                "a \"\" key in its transitions listing the allowed starts")
 
 
 def _check_formula_limits(fields: list[dict[str, Any]], *, schema: str) -> None:

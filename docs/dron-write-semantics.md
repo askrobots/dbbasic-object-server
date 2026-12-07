@@ -209,10 +209,19 @@ field not sent, is no move; any other is listed under the default or is `400`
 field at its default, `principal` against the caller) that is not met is
 `403 forbidden`. `owner` on a create matches only when the new row would be the
 caller's: some owner key (`owner_id`, `user_id`, `created_by`) names them and
-none names anyone else; otherwise nobody owns it yet. A field with no default
-starts blank, judged as a move out of blank: the map's `""` key lists those
-moves if it has one; without one any value may be started except one that only
-guarded moves lead to (`403`: list it under `""` to allow it). The check runs
+none names anyone else; otherwise nobody owns it yet. On a create, `when` is judged
+against the incoming row, which the creator writes: `when: {assigned_to:
+$user_id}` is met by sending `assigned_to` as oneself, so a `when` on a field
+the creator supplies is not a restriction on a create (use a `principal`). A
+field with no default starts blank, and a blank value is judged the same way on
+create and on update: the map's `""` key lists the moves out of blank, guards
+included. Without one, a map with no guard lets blank move anywhere, as it
+always did; a map with a guard moves from the field's default when it has one
+(a row stored blank before the default existed is read as sitting at it); and
+with no default it refuses any non-blank start for a non-admin caller (`403`:
+list the allowed starts under `""`). A schema like that, a guard and neither a
+`default` nor a `""` key, is refused when it is saved or installed; one already
+stored still loads and refuses at the write. The check runs
 after the schema checks and before the `require` row check, `unique` and
 `locked_checks`, as an update orders it, so a state the map refuses is the
 map's `400` even when a `locked_check` would also refuse it. The admin token
@@ -221,7 +230,7 @@ entry may start a row in any value the `enum` allows. A trusted storage
 create (package objects, hooks, the daemon, import, seeds) passes no subject
 and may start in any value the `enum` allows; one that passes
 `**access.transition_guards()` is judged as the record API is. On update, a value that does not change is no
-move, and a blank stored value may move anywhere. States are compared in their
+move, and a blank stored value is judged as a start when the field's map carries a guard and otherwise may move anywhere. States are compared in their
 stored form, so a boolean's `"yes"` is the move to `"true"`. Otherwise the new value must
 be listed under the stored one: an unlisted move is `400 Record field '<f>'
 cannot move from '<a>' to '<b>' (allowed: <list or none>)`. A guarded entry
@@ -560,10 +569,9 @@ fix shows up as a test to update together with this page.
     the field's default, so a caller who may create cannot start a row in a
     guarded final state. The admin token is exempt (as in U5): back-office
     entry creates an order `confirmed` or a subscription `past_due`. A trusted
-    in-process create passes no subject and is not judged. A blank stored value
-    still moves anywhere on update: a row created blank in a field with no
-    default and no `""` key can then be moved into a guarded state by an
-    update; give the field a default, or list the start under `""`.
+    in-process create passes no subject and is not judged. A blank value is judged
+    like a start on update too (S27), so a guarded field needs a `default` or a
+    `""` key; the admin token may still repair a blank row.
 14. **Rule comparisons are floating point, formulas are exact (S71, S94).**
     `object_permissions._filter_number` uses `float`.
 15. **The hook runs before validation (S16, S60).** It is handed unvalidated
