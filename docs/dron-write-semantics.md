@@ -203,9 +203,18 @@ be listed under the stored one: an unlisted move is `400 Record field '<f>'
 cannot move from '<a>' to '<b>' (allowed: <list or none>)`. A guarded entry
 `{"to", "when"}` is allowed only when `when` matches the STORED row for the
 caller (the row-filter language, S92); a guard that fails is `403 forbidden`
-`... for this subject (allowed: ...)`. The admin token is a caller like any
-other here: a guard that does not match it refuses it. Storage writers are not
-asked guards, only the map.
+`... for this subject (allowed: ...)`. A guarded entry may also name a
+`principal` (DRON A6) in the permission rules' grammar; the move is then
+allowed only when the principal matches the caller AND `when` holds. `owner`
+is the STORED row's `owner_id`, `user_id` or `created_by` under both combining
+modes, with no owner fallback; an anonymous caller matches only `public`;
+roles are the caller's own and those the policy's `user_roles` gives them. The
+admin token (`user:admin` with `role:admin`) is a caller like any other here:
+a guard that does not match it refuses it, and an admin role matches only a
+guard that names it. Storage writers are not asked guards, only the map; a
+package object asks them by passing `object_access.Access.transition_guards()`.
+A move listed more than once where any of its entries names a principal is
+refused when the schema is saved or installed.
 
 ## 4. A delete, in order
 
@@ -411,7 +420,7 @@ value without an offset is UTC, and a date alone is UTC midnight; the
 server's zone plays no part. So a date bound and a `created_at` stamped with
 `Z` (S90) compare: a deny on rows before a date refuses them, and an allow
 after a date grants them. A transition guard's `when` takes equality
-conditions only. `eq`, `ne` and `in` compare text.
+conditions only (its `principal` is not a condition: S27). `eq`, `ne` and `in` compare text.
 
 **S93.** `older_than_days` ages a date alone in calendar days against the
 server process's local date, and a datetime in elapsed days from the current
@@ -554,6 +563,11 @@ fix shows up as a test to update together with this page.
 | S23 | `tests/test_field_rules.py::test_set_on_create_without_a_read_level_to_lift_is_refused_at_load` | refused at load |
 | S23 | `tests/test_field_rules.py::test_set_on_create_on_an_owner_field_is_refused_at_load` | owner fields |
 | S23 | `tests/test_field_rules.py::test_set_on_create_on_a_field_that_locks_the_record_is_refused_at_load` | `locked_when` state |
+| S27 | `tests/test_dron_guard_principal.py::test_a_principal_that_misses_refuses_even_when_the_when_holds` | a guard's principal is ANDed with `when` |
+| S27 | `tests/test_dron_guard_principal.py::test_owner_is_the_stored_rows_owner_and_nobody_else` | `owner` is the stored row's owner keys |
+| S27 | `tests/test_dron_guard_principal.py::test_an_admin_role_is_held_to_a_guard_like_anyone` | no admin bypass |
+| S27 | `tests/test_dron_guard_principal.py::test_an_anonymous_caller_meets_only_public_guards` | anonymous meets `public` only |
+| S27 | `tests/test_dron_guard_principal.py::test_a_move_listed_twice_with_a_principal_is_refused` | refused at save |
 | S15 | `tests/test_relation_requires.py::test_the_refusal_is_the_same_answer_a_missing_payment_gets` | no oracle |
 | S16 | `tests/test_pre_write_hooks.py::test_denied_write_never_reaches_the_hook` | a refused write never reaches the hook |
 | S19 | `tests/test_pre_write_hooks.py::test_hook_reject_status_is_a_4xx_or_503` | relayed or clamped status |

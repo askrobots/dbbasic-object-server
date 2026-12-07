@@ -134,8 +134,10 @@ def governs(collection: str, *, base_dir=DEFAULT_DATA_DIR,
             normalized = []
             for target in targets:
                 if isinstance(target, dict):
-                    normalized.append({"to": target.get("to"),
-                                       "when": target.get("when") or None})
+                    move = {"to": target.get("to"), "when": target.get("when") or None}
+                    if target.get("principal"):
+                        move["principal"] = target["principal"]  # DRON A6
+                    normalized.append(move)
                 else:
                     normalized.append({"to": target, "when": None})
             moves[state] = normalized
@@ -225,9 +227,10 @@ def workflow_mermaid(collection: str, *, base_dir=DEFAULT_DATA_DIR,
                 if not target["to"]:
                     continue
                 label = ""
-                if target["when"]:
-                    conds = ", ".join(f"{k}={v}" for k, v in target["when"].items())
-                    label = f'|"{conds}"|'
+                conds = [target["principal"]] if target.get("principal") else []
+                conds += [f"{k}={v}" for k, v in (target["when"] or {}).items()]
+                if conds:
+                    label = f'|"{", ".join(conds)}"|'
                 lines.append(f"    {collection}_{state} -->{label} {collection}_{target['to']}")
         lines.append("  end")
     else:

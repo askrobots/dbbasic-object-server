@@ -78,7 +78,9 @@ must all hold. The `$`-variables are a closed set: `$user_id`, `$account_id`,
 `$accessible_projects`, `$owned_projects`, `$writable_projects`,
 `$shared_records`, `$writable_shared_records`. Attention counts add one
 operator, `older_than_days`, whose threshold may be read from a named
-setting. Nothing else can be put in a filter.
+setting. Nothing else can be put in a filter. A transition guard's
+`principal` is not part of this language: it names who, in the permission
+rules' principal grammar, beside the guard's `when`.
 
 ## Regular expressions
 
@@ -331,6 +333,33 @@ refuse is read strictly (it refuses more, never less); both are described in
 permissions-model.md. Where a require does not reach (rollup and
 materialized totals, some package objects' reads) is listed there too, under
 "Require rules and reads".
+
+0.3 also lets a transition guard name a `principal` (owner decision A6):
+`{"to": "approved", "principal": "role:manager", "when": {"lvl": "low"}}`
+allows the move only when the caller is the principal AND every `when` pair
+holds on the stored row. The principal is written as a permission rule's is
+(`public`, `registered`, `owner`, `role:<name>`, `user:<id>`,
+`account:<id>`, `subscription:<plan>`; not `owner_fallback`) and is read by
+the same parser, so an unknown one is refused at save and install with the
+rules' message. It is a guard, not a grant: `owner` is the stored row's
+owner keys with no fallback under either combining mode, an admin role
+matches only a guard that names it, and an anonymous caller matches only
+`public`. A move listed more than once where any of its entries names a
+principal is refused, because whether several guards on one move mean "any"
+or "all" is not decided; a move listed twice with no principal means what it
+always did. Writers that are not asked guards (storage writers, imports,
+replication) are listed in [permissions-model.md](permissions-model.md),
+"Transition guards that name a principal". The version stays 0.3, for the
+reason 0.2 took its later additions without a bump: 0.3 has not been released
+(no tag carries `DRON_VERSION`), so this is part of it. That differs from
+`dron-1` in `combining` (A5), which stayed at 0.3 because 0.3 had introduced
+the key and reserved the value; here the key itself is new, and what keeps it
+within 0.3 is that 0.3 is unreleased. Once 0.3 is released, a new guard key
+like this one is a minor bump (0.4). A package whose schema names a guard
+principal must declare `"dron": "0.3"` or later, as a package shipping a
+require must, so a server that cannot read the key refuses the package by its
+version rather than by an "unexpected key" that reads like a typo. No shipped
+schema names one, so nothing installed decides differently.
 
 ## Known gaps in 0.3
 

@@ -345,7 +345,7 @@
           "$ref": "#/$defs/validation"
         },
         "transitions": {
-          "description": "Makes the field a state machine. Maps each current value to the values it may move to; a value not listed as a key is terminal. An entry is a plain string (anyone who may update the record) or {\"to\", \"when\"} (only when every when pair matches the stored record for the viewer). Example: {\"draft\": [\"submitted\"], \"submitted\": [{\"to\": \"approved\", \"when\": {\"owner_id\": \"$user_id\"}}], \"approved\": []}.",
+          "description": "Makes the field a state machine. Maps each current value to the values it may move to; a value not listed as a key is terminal. An entry is a plain string (anyone who may update the record) or {\"to\", \"when\", \"principal\"} (only when the viewer is the principal AND every when pair matches the stored record for the viewer; either may be left out). A move whose entry names a principal is listed once. Example: {\"draft\": [\"submitted\"], \"submitted\": [{\"to\": \"approved\", \"when\": {\"owner_id\": \"$user_id\"}}], \"approved\": []}.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -371,6 +371,11 @@
                     "when": {
                       "description": "Conditions on the stored record that must all hold for the move. Equality only. Example: {\"assigned_to\": \"$user_id\"}.",
                       "$ref": "dron-common.schema.json#/$defs/guard"
+                    },
+                    "principal": {
+                      "description": "Who may make the move, in the permission rules' grammar: public, registered, owner (whoever the STORED row's owner_id, user_id or created_by names), role:<name>, user:<id>, account:<id> or subscription:<plan>. ANDed with when. A guard, not a grant: an admin role matches only a guard naming it, and there is no owner fallback. Not owner_fallback. Example: \"role:manager\".",
+                      "type": "string",
+                      "pattern": "^(public|registered|owner|(role|user|account|subscription):.+)$"
                     }
                   }
                 }

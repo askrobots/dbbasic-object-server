@@ -534,6 +534,27 @@ class Access:
                     "so it cannot be written. Nothing was written.")
         return check
 
+    def transition_guards(self) -> dict[str, Any]:
+        """The keyword arguments that make object_records.update_collection_record
+        judge a schema's transition guards (``when`` and, DRON A6,
+        ``principal``) for this subject, as the record API's PUT does::
+
+            object_records.update_collection_record(
+                "tasks", task_id, {"status": "approved"}, base_dir=base,
+                row_check=access.row_check("update", "tasks"),
+                **access.transition_guards())
+
+        A write that does not pass them is a trusted, storage-level move:
+        the transitions map is checked, its guards are not (as for the
+        daemon, imports and every package object written before A6). No
+        identity is anonymous here as everywhere in Access, so a request
+        without ``_identity`` meets only ``public`` guards and a ``when``
+        on ``$user_id`` never holds for it. Unlike the require fences this
+        does not depend on enforcement: the record API judges guards in
+        every mode, and so does this. An unreadable policy gives the
+        subject only the roles its identity carries (fewer, never more)."""
+        return {"transition_subject": self.subject, "transition_policy": self.policy}
+
     def relation_refusal(self, collection: str, record: Mapping[str, Any],
                          existing: Mapping[str, Any] | None = None):
         """The record API's answer to a write of ``record`` that points a

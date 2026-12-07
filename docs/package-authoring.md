@@ -1472,6 +1472,20 @@ go. In the `except` form you would list `status` to let the lock be left, and
 leave it out to make the state final. Details: "Locked when settled" in
 [`validation-and-logic.md`](validation-and-logic.md).
 
+**Who may make a move** is the guard's `principal` (DRON A6), written as a
+permission rule's: `{"open": [{"to": "won", "principal": "role:sales_manager"},
+{"to": "lost", "principal": "owner"}]}`. It is ANDed with the entry's `when`,
+judged on the stored row for the caller of the record API (the admin token
+included: an admin role matches only a guard naming it), and refused at
+install when it is not a principal DRON defines. List each move once: a move
+listed twice where one entry names a principal is refused. A package that uses
+one declares `"dron": "0.3"` in its manifest. A package object that changes
+the status for a person passes `**access.transition_guards()` to
+`update_collection_record` to be judged the same way; without it the write is
+a trusted storage write that the map binds and the guard does not.
+([permissions-model.md](permissions-model.md), "Transition guards that name a
+principal".)
+
 ### Add a field and show it in a list page
 
 Five places know about a field; the list page needs the first and one of the

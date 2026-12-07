@@ -2080,6 +2080,83 @@ explain, and it is not decided against the default policy. A stored
 none was added. A tool would be routed through this endpoint with the
 caller's own credentials and get the same gate.
 
+**Transitions are not explained.** The question names an action and a
+collection, never a target value, so it cannot say whether a move is allowed:
+a transition guard (and its principal, below) is judged at the write, against
+the stored row and the value sent. The answer's field outcome for a state
+field is its field permission level only.
+
+## Transition guards that name a principal (owner decision A6)
+
+A schema's `transitions` map says which moves a state field may make; a
+guarded entry `{"to", "when"}` says on which rows. Since A6 it may also say
+who:
+
+```json
+{"name": "status", "type": "enum", "enum": ["submitted", "approved", "rejected"],
+ "transitions": {"submitted": [
+   {"to": "approved", "principal": "role:manager", "when": {"lvl": "low"}},
+   {"to": "rejected", "principal": "registered"}]}}
+```
+
+The move is allowed only when the principal matches the caller AND every
+`when` pair holds on the stored row; either may be left out. A guard without a
+principal is exactly what it was. A failed guard is `403 forbidden` (`... for
+this subject (allowed: ...)`); a move the map does not list is `400`, as
+before.
+
+**The principal.** Written as a rule's (`public`, `registered`, `owner`,
+`role:<name>`, `user:<id>`, `account:<id>`, `subscription:<plan>`) and read
+by the same parser (`object_permissions.check_principal_declaration`), so a
+spelling a rule refuses is refused here, with the same message, when the
+schema is saved (`PUT /admin/schemas/...`) or a package is installed or dry
+run. `owner_fallback` is refused: it names nobody. It is matched by
+`object_permissions.principal_matches`, the rules' own test, with the
+caller's roles and the ones the policy's `user_roles` gives them.
+
+**A guard, not a grant.** Nothing widens it:
+
+- `owner` is whoever the STORED row's `owner_id`, `user_id` or `created_by`
+  names (the row before this write, like `when`), under both combining
+  modes. There is no owner fallback, and under `dron-1` it does not also mean
+  the owner of a `u_<id>_...` object, as an `owner` rule does. A row with no
+  owner key has no owner to match.
+- An admin role is held to a guard as the admin token always was to `when`:
+  it matches only a guard naming that role. The admin token is `user:admin`
+  holding `role:admin`.
+- An anonymous caller matches only `public` (and a `when` on `$user_id`
+  never holds for it).
+
+**Several guards on one move.** A move listed more than once where any of its
+entries names a principal is refused at save and install. Whether two
+entries mean "either may" or "both must" was not decided by A6; refusing
+grants least and can be relaxed later without changing what any stored
+schema means. One entry already says "this principal and this condition". A
+move listed twice with no principal on any entry means what it always did:
+the first entry that holds allows it.
+
+**Who is asked.** Guards are a property of the caller, so only a write that
+has one judges them:
+
+| Writer | Guards (`when` and `principal`) |
+|---|---|
+| `PUT /collections/{c}/records/{id}` (and `/admin/collections/...`, the MCP `update_record` tool, a board drag, a generated form: all this one route) | judged for the request's subject, in every enforcement mode; the policy is handed down for `user_roles` |
+| A package object writing for a person through `object_records.update_collection_record(..., **access.transition_guards())` | judged for `Access`'s subject (no `_identity` is anonymous, as everywhere in `Access`) |
+| A package object, hook or action that passes no subject (every stock one today) | not judged: a trusted storage writer; the map still is |
+| The daemon (scheduled passes, auto-transitions), the CLI, seeds | not judged; the map still is |
+| `object_import` (`--update-existing`, the only bulk update) | not judged: run by the operator from the box's shell; the map still is |
+| Backup and package restore | not judged and not mapped: a restore puts files back, it makes no moves |
+| Replication apply (`object_records.apply_replicated_record`) | never: a follower stores what the primary decided, and has no caller to judge |
+
+There is no bulk record route: a client changes many rows by many PUTs, each
+judged. An in-process caller with no subject is trusted for guards exactly as
+it is for require rules: a storage write made without a `row_check` is not
+fenced either, and `Access.row_check` / `Access.transition_guards` are how an
+object writing for a person opts into both.
+
+**Version.** DRON 0.3; a package whose schema names a guard principal must
+declare `"dron": "0.3"` (docs/dron.md, "Versioning").
+
 ## Pointing at a record you may not act on
 
 A rule decides who may write a row. It says nothing about the row that row
@@ -2880,14 +2957,15 @@ field lists bound the keys a write may send.
   update or delete is the row as the writer's own `GET` shows it, so it
   leaves those keys out too (docs/http-api-contract.md, "Write answers").
   To stop writes to a field, use the field's schema `permissions`.
-- **Transition guards cannot reference roles.** A guarded move's `when` is
-  the row-filter language over the record's current values with the closed
-  set of subject variables (`$user_id`, `$account_id`, and the project and
-  shared-record sets). Each `when` value is a single string, a literal or
-  one of those variables, compared for equality: no `ne`, `in` or other
-  operators, so a guard cannot say "not your own row". To let only a role
-  make a move, put the move behind a field permission on the field it
-  changes, or a pre-write hook that gets the caller.
+- **A transition guard's `when` is equality only.** A guarded move's `when`
+  is the row-filter language over the record's current values with the
+  closed set of subject variables (`$user_id`, `$account_id`, and the
+  project and shared-record sets). Each `when` value is a single string, a
+  literal or one of those variables, compared for equality: no `ne`, `in` or
+  other operators, so a guard cannot say "not your own row". To let only a
+  role make a move, name it as the guard's `principal` ("Transition guards
+  that name a principal"); before A6 that took a field permission or a
+  pre-write hook.
 
 ### Notifications, activity feeds and history lines
 

@@ -1390,6 +1390,7 @@ def update_collection_record(
     roots: Iterable[Path] | None = None,
     actor: str | None = None,
     transition_subject: object_permissions.PermissionSubject | None = None,
+    transition_policy: object_permissions.PermissionPolicy | None = None,
     preserve_read_only: bool = False,
     allow_computed_submission: bool = False,
     expected_rev: str | None = None,
@@ -1410,6 +1411,9 @@ def update_collection_record(
     and passes it through here; direct library callers (daemon, CLI,
     tests) that don't pass one are trusted callers -- guarded moves are
     still checked for validity, just not for who is making them.
+    ``transition_policy`` is the policy a guard's ``principal`` (DRON A6)
+    reads the subject's policy-assigned roles from; without one only the
+    roles the subject carries count (fewer roles, never more).
 
     ``preserve_read_only``/``allow_computed_submission`` mirror
     create_collection_record's own flags, same "trusted, explicit, opt-in,
@@ -1520,6 +1524,7 @@ def update_collection_record(
             base_dir=base_dir,
             roots=roots,
             subject=transition_subject,
+            policy=transition_policy,
         )
         updated = _canonicalize_schema_values(
             collection, updated, base_dir=base_dir, roots=roots
@@ -6083,6 +6088,10 @@ def recompute_computed_fields(
     return changed
 
 
+# A guard principal judged with no policy: the subject's own roles only.
+_NO_POLICY = object_permissions.PermissionPolicy()
+
+
 def _validate_field_transitions(
     collection: str,
     existing: dict[str, str],
@@ -6091,6 +6100,7 @@ def _validate_field_transitions(
     base_dir: Path | str,
     roots: Iterable[Path] | None,
     subject: object_permissions.PermissionSubject | None = None,
+    policy: object_permissions.PermissionPolicy | None = None,
 ) -> None:
     """Enforce declared value transitions on update.
 
@@ -6114,6 +6124,22 @@ def _validate_field_transitions(
     framework: no hooks, no side effects, no transition callbacks. A
     current value missing from the map cannot change; an empty existing
     value may move anywhere.
+
+    A guarded entry may also name a ``principal`` (DRON A6), in the
+    permission rules' grammar (role:<name>, registered, owner, user:<id>,
+    account:<id>, subscription:<plan>, public): the move is then allowed
+    only when the principal matches the subject AND every ``when`` clause
+    holds. It is a guard, not a grant, so nothing widens it: ``owner`` is
+    the STORED row's owner keys (owner_id, user_id, created_by) under both
+    combining modes, with no owner fallback and no user-object ownership;
+    an admin role matches only a guard naming that role, exactly as an
+    admin is held to ``when`` (the admin token is ``user:admin`` holding
+    ``role:admin``); an anonymous subject matches only ``public``. The
+    principal is judged by object_permissions.principal_matches, the
+    rules' own test, with ``policy`` supplying policy-assigned roles.
+    A move whose entry names a principal is listed once (the loader
+    refuses it otherwise, object_schemas._refuse_ambiguous_principal_moves),
+    so "the first entry that holds" here is THE entry for it.
 
     Guards are enforced only when ``subject`` is supplied. The HTTP update
     path resolves and plumbs the request subject once permissions have
@@ -6152,9 +6178,12 @@ def _validate_field_transitions(
             if to_value != new_value:
                 continue
 
-            if when is None or subject is None:
+            principal = entry.get("principal") if isinstance(entry, dict) else None
+            if subject is None or (when is None and principal is None):
                 move_is_valid = True
-            elif object_permissions.record_matches_filter(existing, when, subject):
+            elif (principal is None or object_permissions.principal_matches(
+                    principal, subject, policy or _NO_POLICY, record=existing)) and (
+                    not when or object_permissions.record_matches_filter(existing, when, subject)):
                 move_is_valid = True
             else:
                 guard_failed = True

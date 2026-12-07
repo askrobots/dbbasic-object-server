@@ -13788,6 +13788,8 @@ async def _gated_update(
         base_dir=_data_dir(),
         actor=_record_change_actor(headers),
         transition_subject=permission_check["subject"],
+        # DRON A6: a guard's principal reads policy-assigned roles from it.
+        transition_policy=permission_check["policy"],
         # A client's If-Match is compared against the keyed client rev,
         # never the unkeyed fingerprint (object_records.client_record_rev).
         expected_client_rev=client_rev,

@@ -1098,6 +1098,35 @@ def did_you_mean(value: str, choices: Iterable[str]) -> str:
     return f" (did you mean {match[0]!r}?)" if match else ""
 
 
+def check_principal_declaration(principal: Any, *, owner_fallback: bool = True) -> None:
+    """Refuse a principal DRON does not define; raise ValueError saying why.
+
+    THE one reading of the principal grammar for declarations: a permission
+    rule's ``principal`` (check_rule_declaration) and a transition guard's
+    (DRON A6, object_schemas._normalize_transitions) both go through here,
+    so a spelling one accepts the other cannot refuse. ``owner_fallback``
+    False refuses that marker: it names no subject (it switches the owner
+    fallback off), so a guard naming it could only ever refuse."""
+    static = _STATIC_PRINCIPALS if owner_fallback else tuple(
+        name for name in _STATIC_PRINCIPALS if name != OWNER_FALLBACK)
+    if isinstance(principal, str) and (
+        principal in static
+        or any(principal.startswith(prefix) and len(principal) > len(prefix) for prefix in _PRINCIPAL_PREFIXES)
+    ):
+        return
+    if principal == OWNER_FALLBACK:
+        raise ValueError(
+            "principal 'owner_fallback' is a deny-only marker that names nobody; a guard "
+            "naming it could never be met")
+    hint = ""
+    if isinstance(principal, str) and principal and ":" not in principal:
+        hint = did_you_mean(principal, static) or f" (did you mean 'role:{principal}'?)"
+    raise ValueError(
+        f"principal {principal!r} is not {', '.join(static)} "
+        f"or role:/user:/account:/subscription:<name>{hint}"
+    )
+
+
 def check_rule_declaration(payload: Any) -> None:
     """Refuse a declared rule DRON refuses; raise ValueError naming the key.
 
@@ -1121,18 +1150,7 @@ def check_rule_declaration(payload: Any) -> None:
         hint = f" (DRON spells it {effect.lower()!r})" if isinstance(effect, str) and effect.lower() in RULE_EFFECTS else ""
         raise ValueError(f"effect {effect!r} is not 'allow', 'deny' or 'require'{hint}")
 
-    principal = payload["principal"]
-    if not isinstance(principal, str) or not (
-        principal in _STATIC_PRINCIPALS
-        or any(principal.startswith(prefix) and len(principal) > len(prefix) for prefix in _PRINCIPAL_PREFIXES)
-    ):
-        hint = ""
-        if isinstance(principal, str) and principal and ":" not in principal:
-            hint = did_you_mean(principal, _STATIC_PRINCIPALS) or f" (did you mean 'role:{principal}'?)"
-        raise ValueError(
-            f"principal {principal!r} is not public, registered, owner, owner_fallback "
-            f"or role:/user:/account:/subscription:<name>{hint}"
-        )
+    check_principal_declaration(payload["principal"])
 
     actions = payload["actions"]
     if not isinstance(actions, list) or not actions:

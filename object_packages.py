@@ -489,6 +489,7 @@ def install_package(
             normalized = object_schemas.normalize_declaration(entry["collection"], payload)
         except ValueError as exc:
             raise PackageInstallError(f"Package schema is invalid: {entry['path']}: {exc}") from exc
+        _refuse_guard_principal_without_dron_0_3(package_id, package_dir, entry["path"], normalized)
         schema_writes.append((entry, planned, normalized))
 
     seed_writes = []
@@ -2511,7 +2512,11 @@ def _schema_change(
         # wrong and the install is refused before anything is written.
         try:
             payload = json.loads(_package_file(package_dir, entry["path"]).read_text(encoding="utf-8"))
-            object_schemas.normalize_declaration(entry["collection"], payload)
+            normalized = object_schemas.normalize_declaration(entry["collection"], payload)
+            _refuse_guard_principal_without_dron_0_3(
+                package_dir.name, package_dir, entry["path"], normalized)
+        except PackageInstallError as exc:
+            warnings.append(str(exc))
         except json.JSONDecodeError:
             warnings.append(f"Package schema contains invalid JSON: {entry['path']}")
         except ValueError as exc:
@@ -2741,19 +2746,65 @@ def _refuse_require_without_dron_0_3(
     /packages/<id> serves."""
     if not any(rule.effect == "require" for rule in rules):
         return
-    try:
-        declared = json.loads((package_dir / MANIFEST_FILE).read_text()).get("dron")
-    except (OSError, ValueError, AttributeError):
-        declared = None
-    match = _DRON_VERSION_RE.fullmatch(declared) if isinstance(declared, str) else None
-    if match is not None and (int(match.group(1)), int(match.group(2))) >= _REQUIRE_SINCE:
+    said = _declared_dron_short_of(package_dir, _REQUIRE_SINCE)
+    if said is None:
         return
-    said = f'declares "dron": {json.dumps(declared)}' if declared is not None else "declares no dron version"
     raise PackageInstallError(
         f"Package {package_id} ships a require rule (\"effect\": \"require\", DRON "
         f"{_REQUIRE_SINCE[0]}.{_REQUIRE_SINCE[1]}) but its {MANIFEST_FILE} {said}; add "
         f'"dron": "{DRON_VERSION}" so a server that cannot read require refuses the package by its '
         "version instead of by the rule. Nothing was installed."
+    )
+
+
+def _declared_dron_short_of(package_dir: Path, since: tuple[int, int]) -> str | None:
+    """None when the package's manifest declares DRON ``since`` or later;
+    otherwise what it declares, as the refusal says it."""
+    try:
+        declared = json.loads((package_dir / MANIFEST_FILE).read_text()).get("dron")
+    except (OSError, ValueError, AttributeError):
+        declared = None
+    match = _DRON_VERSION_RE.fullmatch(declared) if isinstance(declared, str) else None
+    if match is not None and (int(match.group(1)), int(match.group(2))) >= since:
+        return None
+    return f'declares "dron": {json.dumps(declared)}' if declared is not None else "declares no dron version"
+
+
+# The DRON minor that let a transition guard name a principal (owner
+# decision A6; docs/dron.md, "Versioning").
+_GUARD_PRINCIPAL_SINCE = (0, 3)
+
+
+def _refuse_guard_principal_without_dron_0_3(
+    package_id: str,
+    package_dir: Path,
+    path: str,
+    schema: Mapping[str, Any],
+) -> None:
+    """A package whose schema names a principal on a transition guard must
+    say it was written for DRON 0.3 or later, for the reason a require rule
+    must (_refuse_require_without_dron_0_3): a server that cannot read the
+    key refuses the schema for an "unexpected key", which reads as a typo,
+    where the declared version gives the real reason. A guard only narrows,
+    so no server ever drops one silently; the version is about the message.
+    """
+    named = any(
+        isinstance(entry, Mapping) and "principal" in entry
+        for field in schema.get("fields") or ()
+        if isinstance(field, Mapping) and isinstance(field.get("transitions"), Mapping)
+        for entries in field["transitions"].values()
+        for entry in entries
+    )
+    if not named:
+        return
+    said = _declared_dron_short_of(package_dir, _GUARD_PRINCIPAL_SINCE)
+    if said is None:
+        return
+    raise PackageInstallError(
+        f"Package {package_id} schema {path} names a principal on a transition guard (DRON "
+        f"{_GUARD_PRINCIPAL_SINCE[0]}.{_GUARD_PRINCIPAL_SINCE[1]}) but its {MANIFEST_FILE} {said}; "
+        f'add "dron": "{DRON_VERSION}" so a server that cannot read guard principals refuses the '
+        "package by its version instead of by the key. Nothing was installed."
     )
 
 

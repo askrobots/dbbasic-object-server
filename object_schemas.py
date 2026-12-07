@@ -2378,7 +2378,10 @@ def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any
     string (allowed for any caller who may update the record) or an object
     ``{"to": "<value>", "when": {<field>: <$var or literal>, ...}}`` whose
     move is only allowed once a subject is available and every ``when``
-    clause matches (see object_records._validate_field_transitions). This
+    clause matches (see object_records._validate_field_transitions). An
+    object entry may also carry ``"principal"`` (DRON A6), held here to the
+    permission rules' grammar by object_permissions.check_principal_declaration
+    (owner_fallback refused) and ANDed with ``when`` at the write. This
     only validates shape; the closed set of $-variables is resolved later,
     against the record and subject, by object_permissions.
     """
@@ -2426,7 +2429,18 @@ def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any
                             )
                         normalized_when[when_key] = when_value
                     normalized_entry["when"] = normalized_when
-                extra_keys = sorted(set(entry.keys()) - {"to", "when"})
+                if "principal" in entry:
+                    # DRON A6: who may make the move, in the permission
+                    # rules' own grammar (one parser, never a fork of it).
+                    try:
+                        object_permissions.check_principal_declaration(
+                            entry["principal"], owner_fallback=False)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Schema field '{field_name}[{from_value!r}]' move to {to_value!r}: "
+                            f"{exc}") from None
+                    normalized_entry["principal"] = entry["principal"]
+                extra_keys = sorted(set(entry.keys()) - {"to", "when", "principal"})
                 if extra_keys:
                     raise ValueError(
                         f"Schema field '{field_name}[{from_value!r}]' has unexpected keys: "
@@ -2437,9 +2451,48 @@ def _normalize_transitions(value: Any, *, field_name: str) -> dict[str, list[Any
             raise ValueError(
                 f"Schema field '{field_name}[{from_value!r}]' entries must be strings or objects"
             )
+        _refuse_ambiguous_principal_moves(normalized_entries, field_name=field_name,
+                                          from_value=from_value)
         normalized[from_value] = normalized_entries
 
     return normalized
+
+
+def _refuse_ambiguous_principal_moves(entries: list[Any], *, field_name: str,
+                                      from_value: str) -> None:
+    """Refuse a move listed more than once when any of its entries names a
+    principal (DRON A6).
+
+    THE QUESTION. Before A6 a move listed twice meant "either entry will
+    do": the check takes the first entry whose `when` holds. With a
+    principal that reading turns `{"to": "approved", "principal":
+    "role:manager"}` beside a plain `"approved"` into no restriction at
+    all, and beside another guarded entry into "the manager, or the owner"
+    -- while the other reading ("every entry must hold") gives less. The
+    owner's decision (note 5eb70adc) says a guard's principal is ANDed with
+    its `when`; it says nothing about two entries for one move.
+
+    THE ANSWER, until the owner picks one: refuse the declaration. It is
+    the reading that gives the least access (nothing is granted by a
+    declaration whose meaning is open), and the only reversible one:
+    either reading can be allowed later without changing what any stored
+    schema means. A move listed twice with no principal on any of its
+    entries means what it meant before A6 (no shipped schema lists a move
+    twice). One entry already says "this principal AND this condition"."""
+    seen: dict[str, int] = {}
+    principled: set[str] = set()
+    for entry in entries:
+        to_value = entry if isinstance(entry, str) else entry["to"]
+        seen[to_value] = seen.get(to_value, 0) + 1
+        if isinstance(entry, Mapping) and "principal" in entry:
+            principled.add(to_value)
+    for to_value in sorted(principled):
+        if seen[to_value] > 1:
+            raise ValueError(
+                f"Schema field '{field_name}[{from_value!r}]' lists the move to {to_value!r} "
+                f"{seen[to_value]} times and one of them names a principal; write the move "
+                "once, with its principal and its when together (whether several guards on "
+                "one move mean any of them or all of them is not decided, so DRON refuses it)")
 
 
 def _schema_root(base_dir: Path) -> Path:

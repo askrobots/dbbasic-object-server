@@ -72,10 +72,16 @@ code, versioned and rolled back through the normal schema history.
   current stored values against the resolved subject variable
   (`$user_id`, `$account_id`, `$accessible_projects`, `$owned_projects`,
   `$writable_projects`) or a literal string — the same closed set and
-  matching rules row filters use (see docs/permissions-model.md). Guards
-  are only evaluated where a request subject is available (the HTTP
-  update path); direct library callers still get the plain validity
-  check (the move's `to` must be in the list) but not the guard.
+  matching rules row filters use (see docs/permissions-model.md). A guard
+  may also name a `principal` in the permission rules' grammar
+  (`"role:manager"`, `"owner"`, `"registered"`, ...): the move is then
+  allowed only when the caller is the principal AND `when` holds (DRON A6;
+  docs/permissions-model.md, "Transition guards that name a principal").
+  Guards are only evaluated where a request subject is available (the HTTP
+  update path, or a package object passing
+  `object_access.Access.transition_guards()`); direct library callers
+  still get the plain validity check (the move's `to` must be in the list)
+  but not the guard.
 - `relation` — a validated pointer to another collection:
 
   ```json

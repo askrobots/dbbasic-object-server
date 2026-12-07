@@ -1231,6 +1231,34 @@ LOADER_ONLY += [
 ]
 
 
+# A transition guard's principal (owner decision A6): the permission rules'
+# grammar, less the deny-only owner_fallback marker.
+def _guarded(entry):
+    return set_field(1, transitions={"draft": [entry], "posted": []})
+
+
+AGREE += [
+    ("collection: a guard principal with a when", "collection",
+     _guarded({"to": "posted", "principal": "role:manager", "when": {"owner_id": "$user_id"}}), True, True),
+    ("collection: a guard principal alone", "collection", _guarded({"to": "posted", "principal": "owner"}), True, True),
+    ("collection: a guard principal for a plan", "collection",
+     _guarded({"to": "posted", "principal": "subscription:pro"}), True, True),
+    ("collection: a guard principal that is a bare role name", "collection",
+     _guarded({"to": "posted", "principal": "manager"}), False, False),
+    ("collection: a guard principal with an empty role", "collection",
+     _guarded({"to": "posted", "principal": "role:"}), False, False),
+    ("collection: a guard principal owner_fallback", "collection",
+     _guarded({"to": "posted", "principal": "owner_fallback"}), False, False),
+    ("collection: a guard principal that is not text", "collection",
+     _guarded({"to": "posted", "principal": ["role:manager"]}), False, False),
+]
+LOADER_ONLY += [
+    ("collection: a move listed twice, one entry naming a principal", "collection",
+     set_field(1, transitions={"draft": ["posted", {"to": "posted", "principal": "role:manager"}], "posted": []}),
+     "duplicates across entries"),
+]
+
+
 # Round 4: manifest values the loader used to read as absent or as a default.
 _MANIFEST_NULLS = ("attention", "nav", "objects", "schemas", "seed", "permissions", "schedules",
                    "connectors", "dependencies", "migrations", "description", "compatibility")
