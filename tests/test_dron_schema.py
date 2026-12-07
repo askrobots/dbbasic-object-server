@@ -1499,7 +1499,6 @@ POLICY_BOTH_REFUSE = [
     ("owner_fallback on an allow", _rule(principal="owner_fallback")),
     ("on_behalf for everyone signed in", _rule(principal="registered", actions=["create"], on_behalf=True)),
     ("on_behalf as text", _rule(on_behalf="yes")),
-    ("combining dron-1, which no server decides yet", _policy(combining="dron-1")),
     ("combining that is not a mode", _policy(combining="strict")),
     ("combining in capitals", _policy(combining="Legacy")),
 ]
@@ -1516,6 +1515,7 @@ POLICY_BOTH_ACCEPT = [
                                 admin_roles=["admin"])),
     ("an on_behalf staff grant", _rule(principal="role:clerk", actions=["create"], on_behalf=True)),
     ("combining legacy, written out", _policy(combining="legacy")),
+    ("combining dron-1", _policy(combining="dron-1")),
     ("a require rule", _policy(rules=[_REQUIRE])),
 ]
 

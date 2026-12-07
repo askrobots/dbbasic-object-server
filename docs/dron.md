@@ -306,7 +306,10 @@ refused at save, and a stored file naming one cannot be read (503). The full
 statement, with the cases the decisions left open and the 18 owner writes A5
 decided, is in [permissions-model.md](permissions-model.md), "`dron-1`: field
 lists and field levels" and "`dron-1`: no implicit owner fallback". A box
-that never names `dron-1` decides nothing differently.
+that never names `dron-1` decides nothing differently. The policy schema's
+`combining` enum gains `dron-1` without raising the DRON version: 0.3
+introduced the key and reserved the value, and a server that does not decide
+it refuses the policy (fails closed) rather than misreading it.
 
 0.3 also adds a third rule effect, `require` (owner decision A2): a row the
 rule's principal reaches must match its `row_filter`, whatever allows the row,

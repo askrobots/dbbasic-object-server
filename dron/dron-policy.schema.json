@@ -21,9 +21,10 @@
       ]
     },
     "combining": {
-      "description": "How the rules combine. legacy, the only value DRON 0.3 defines and what a policy without the key means: explicit denies first, then require rules, then the access mode, then the first matching allow (its fields and denied_fields apply), then the owner fallback. Leaving the key out is the same as writing legacy, and is how a policy saved before the key existed reads. dron-1 (field lists combined by union, schema field levels, no implicit owner fallback) is reserved for a later DRON and refused at save until a server decides it; changing this key is reported as a loosening in a restore's policy difference. Example: \"legacy\".",
+      "description": "How the rules combine. legacy, and what a policy without the key means: explicit denies first, then require rules, then the access mode, then the first matching allow (its fields and denied_fields apply), then the owner fallback. Leaving the key out is the same as writing legacy, and is how a policy saved before the key existed reads. dron-1: field lists combined by union over every allow that grants the action, a schema field's level hidden if any entry says so, else the highest, and no implicit owner fallback (an owner gets only what a rule grants). A save that changes this key is held until the operator confirms a report of what owners lose, and a restore that changes it is reported as a loosening. Example: \"legacy\".",
       "enum": [
-        "legacy"
+        "legacy",
+        "dron-1"
       ]
     },
     "roles": {
